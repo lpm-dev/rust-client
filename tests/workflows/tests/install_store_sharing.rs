@@ -95,6 +95,14 @@ impl Neighbours {
             std::fs::remove_dir_all(&dest).unwrap();
         }
         copy_tree_for_test(project_link_dir, &dest);
+        // Project-local stores consolidate link metadata in `<store>/.store-index`
+        // rather than writing per-entry `.lpm-link-meta.json` sidecars; global
+        // `v2/links/<key>` entries require the per-entry sidecar for `--deep`.
+        if !dest.join(lpm_store::v2::LINK_META_FILENAME).is_file()
+            && let Ok(meta) = lpm_store::v2::LinkMeta::read_from(project_link_dir)
+        {
+            meta.write_to(&dest).unwrap();
+        }
         dest
     }
 

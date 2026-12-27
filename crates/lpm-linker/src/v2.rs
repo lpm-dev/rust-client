@@ -119,6 +119,7 @@ pub struct WarmObjectHints {
     pub readonly_files: bool,
     pub clean_package_root: bool,
     pub no_optional_peers: bool,
+    pub no_lifecycle_scripts: bool,
 }
 
 /// One LinkTarget plus the source SRI needed to resolve its v2 object
@@ -238,6 +239,11 @@ pub struct LinkPlanV2 {
     /// plans targeting a shared store still own their own pending batch and
     /// therefore flush it on `Drop`.
     has_external_store_index: bool,
+    /// GraphKey directory names whose freshly linked, unpatched CAS targets
+    /// carried `no_optional_peers = true` during `link_v2_one`, so
+    /// `link_v2_finalize` can skip re-opening `package.json` even though
+    /// `fetch.rs` attaches `warm_object_hints` to per-task `V2Target` clones.
+    observed_no_optional_peers: std::sync::Mutex<HashSet<String>>,
 }
 
 impl LinkPlanV2 {
@@ -882,6 +888,7 @@ fn link_v2_prepare_inner(
         shared_store_created_fresh: false,
         pending_store_index: Arc::new(lpm_store::v2::PendingStoreIndex::new()),
         has_external_store_index: false,
+        observed_no_optional_peers: std::sync::Mutex::new(HashSet::new()),
     })
 }
 
@@ -991,6 +998,7 @@ fn link_v2_one_inner(
             .key_map
             .get_for(target)
             .is_some_and(|key| plan.key_is_unique_in_plan(key.dir_name()));
+    let post_stage_used = post_stage.is_some();
     let entry = project_store::populate_project_link_entry(
         &plan.virtual_store_root,
         target,
@@ -1005,12 +1013,40 @@ fn link_v2_one_inner(
         direct_stage_eligible,
         &plan.pending_store_index,
     )?;
+    let destination = project_store::link_package_dir_in(&plan.virtual_store_root, &entry.key);
+    if entry.freshly_populated
+        && !post_stage_used
+        && target.target.patch_fingerprint.is_none()
+        && target.target.materialization == Materialization::CasBacked
+    {
+        if target.warm_object_hints.is_some_and(|h| h.no_optional_peers)
+            || target
+                .fresh_object
+                .as_ref()
+                .is_some_and(|obj| obj.no_optional_peers())
+        {
+            plan.observed_no_optional_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(entry.key.dir_name().to_owned());
+        }
+        if target
+            .warm_object_hints
+            .is_some_and(|h| h.no_lifecycle_scripts)
+            || target
+                .fresh_object
+                .as_ref()
+                .is_some_and(|obj| obj.no_lifecycle_scripts())
+        {
+            store.mark_verified_scriptless_pkg_dir(destination.clone());
+        }
+    }
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
         name: target.target.name.clone(),
         version: target.target.version.clone(),
         analysis_source: None,
-        destination: project_store::link_package_dir_in(&plan.virtual_store_root, &entry.key),
+        destination,
     };
     Ok((mat, entry.freshly_populated, entry.timings))
 }
@@ -1145,6 +1181,7 @@ pub fn refresh_links_after_package_mutation(
             plan.linker_mode,
             plan.strict_hoist,
             true,
+            None,
         )?;
     }
     create_bin_links_v2(
@@ -1290,6 +1327,11 @@ fn link_v2_finalize_inner(
     let reconcile_ms = stage_timer.elapsed().as_millis();
 
     let stage_timer = std::time::Instant::now();
+    let observed_no_optional_peers = plan
+        .observed_no_optional_peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let observed_ref = (!observed_no_optional_peers.is_empty()).then_some(&*observed_no_optional_peers);
     let _hidden_fallback_count = if !plan.is_shared_workspace_store {
         if plan.strict_hoist && plan.defer_store_pruning {
             0
@@ -1302,6 +1344,7 @@ fn link_v2_finalize_inner(
                 plan.linker_mode,
                 plan.strict_hoist,
                 !plan.defer_store_pruning,
+                observed_ref,
             )?
         }
     } else if !plan.strict_hoist {
@@ -1321,6 +1364,7 @@ fn link_v2_finalize_inner(
                 &plan.virtual_store_root,
                 augmented_slice,
                 &plan.key_map,
+                observed_ref,
             );
             static SHARED_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _guard = SHARED_FALLBACK_LOCK
@@ -1336,6 +1380,7 @@ fn link_v2_finalize_inner(
     } else {
         0
     };
+    drop(observed_no_optional_peers);
     let compatibility_ms = stage_timer.elapsed().as_millis();
 
     let empty_compat = CompatibilityLinks::default();

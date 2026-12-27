@@ -852,10 +852,9 @@ async fn a_failed_builds_in_place_edit_is_undone_by_the_next_install() {
         .map(|entry| entry.path())
         .find(|link| link.join("node_modules").join(PACKAGE).is_dir())
         .unwrap();
-    let has_embedded_snapshot = std::fs::read_to_string(link.join(".lpm-link-meta.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .is_some_and(|meta| meta.get("tree_snapshot").is_some_and(|v| !v.is_null()));
+    let has_embedded_snapshot = lpm_store::v2::LinkMeta::read_from(&link)
+        .expect("link metadata must remain readable")
+        .has_tree_snapshot();
     assert!(
         !link.join(".lpm-tree-snapshot.json").exists() && !has_embedded_snapshot,
         "the build removes the link's snapshot before its script writes"

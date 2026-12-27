@@ -511,6 +511,7 @@ pub struct WorkspaceMaterializationCoordinator {
     v2_streaming_lane: Arc<super::V2StreamingLane>,
     limit_v1_extraction: bool,
     v2_link_task_semaphore: Arc<Semaphore>,
+    link_finalize_semaphore: Arc<Semaphore>,
     shared_link_pool: Arc<StdMutex<SharedLinkPoolState>>,
     graph_key_cache: lpm_linker::v2::GraphKeyCache,
     object_validation_permits: Arc<Semaphore>,
@@ -568,6 +569,9 @@ impl WorkspaceMaterializationCoordinator {
             v2_link_task_semaphore: Arc::new(Semaphore::new(super::v2_link_task_concurrency(
                 Semaphore::MAX_PERMITS,
             ))),
+            link_finalize_semaphore: Arc::new(Semaphore::new(
+                lpm_common::resources::effective_cpu_count().clamp(2, 4),
+            )),
             shared_link_pool: Arc::new(StdMutex::new(SharedLinkPoolState::default())),
             graph_key_cache: lpm_linker::v2::GraphKeyCache::default(),
             object_validation_permits: Arc::new(Semaphore::new(
@@ -594,6 +598,10 @@ impl WorkspaceMaterializationCoordinator {
             script_hash_cache: dashmap::DashMap::new(),
             blocked_set_meta_cache: StdMutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn link_finalize_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.link_finalize_semaphore)
     }
 
     pub(super) fn set_allow_defer_hidden_fallback(&self, allow: bool) {

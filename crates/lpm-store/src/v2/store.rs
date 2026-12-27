@@ -927,6 +927,10 @@ pub struct ReusableObject {
     /// Cached `ObjectRecord::no_optional_peers` captured during validation so
     /// hidden-fallback reconciliation can skip reading `package.json`.
     pub no_optional_peers: bool,
+    /// Cached `ObjectRecord::no_lifecycle_scripts` captured during validation so
+    /// blocked-set capture can skip `package.json` / `binding.gyp` probes on
+    /// freshly materialized unpatched CAS packages.
+    pub no_lifecycle_scripts: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -984,20 +988,39 @@ impl ExtractedObject {
             .is_some_and(|record| record.no_optional_peers)
     }
 
+    /// Returns `true` when this freshly published object's `package.json` was
+    /// verified scriptless with no root `binding.gyp`.
+    pub fn no_lifecycle_scripts(&self) -> bool {
+        self.published_record
+            .as_ref()
+            .is_some_and(|record| record.no_lifecycle_scripts)
+    }
+
     /// Convert a freshly extracted object into its `(source_sri, ReusableObject)`
     /// pair so callers in the same install can skip redundant disk re-validation.
     pub fn into_reusable(self) -> (String, ReusableObject) {
-        let (readonly_files, clean_package_root, no_optional_peers) =
+        let (readonly_files, clean_package_root, no_optional_peers, no_lifecycle_scripts) =
             if let Some((ro, clean)) = self.materialization_flags() {
-                (ro, clean, self.no_optional_peers())
+                (
+                    ro,
+                    clean,
+                    self.no_optional_peers(),
+                    self.no_lifecycle_scripts(),
+                )
             } else if let Some(record) = read_object_record(&self.path) {
                 (
                     record.readonly_files,
                     record.clean_package_root,
                     record.no_optional_peers,
+                    record.no_lifecycle_scripts,
                 )
             } else {
-                (false, false, self.no_optional_peers())
+                (
+                    false,
+                    false,
+                    self.no_optional_peers(),
+                    self.no_lifecycle_scripts(),
+                )
             };
         (
             self.source_sri,
@@ -1007,6 +1030,7 @@ impl ExtractedObject {
                 readonly_files,
                 clean_package_root,
                 no_optional_peers,
+                no_lifecycle_scripts,
             },
         )
     }
@@ -3650,6 +3674,17 @@ impl Store {
             .contains(pkg_dir)
     }
 
+    /// Record a freshly materialized, unpatched CAS package directory whose
+    /// `ObjectRecord` was verified to have zero install-phase scripts and no
+    /// root `binding.gyp`.
+    pub fn mark_verified_scriptless_pkg_dir(&self, pkg_dir: PathBuf) {
+        self.warm_index
+            .scriptless_pkg_dirs
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(pkg_dir);
+    }
+
     /// Fast `lstat`-only check for whether the warm-link index file exists on
     /// disk without synchronously loading and decoding the index on an async
     /// worker thread.
@@ -4910,6 +4945,7 @@ impl Store {
                             readonly_files: record.readonly_files,
                             clean_package_root: false,
                             no_optional_peers: record.no_optional_peers,
+                            no_lifecycle_scripts: record.no_lifecycle_scripts,
                         }));
                     }
                 }
@@ -4921,6 +4957,7 @@ impl Store {
                     readonly_files: record.readonly_files,
                     clean_package_root: record.clean_package_root,
                     no_optional_peers: record.no_optional_peers,
+                    no_lifecycle_scripts: record.no_lifecycle_scripts,
                 }));
             }
             return Ok(None);
@@ -4931,6 +4968,7 @@ impl Store {
             readonly_files,
             clean_package_root,
             no_optional_peers,
+            no_lifecycle_scripts,
         }) = object_integrity_with_flags_or_remove_with_timings(
             &object_dir,
             "before cache reuse",
@@ -4963,6 +5001,7 @@ impl Store {
             readonly_files,
             clean_package_root: clean_package_root && !security_enabled,
             no_optional_peers,
+            no_lifecycle_scripts,
         }))
     }
 
@@ -5036,6 +5075,7 @@ impl Store {
                                 readonly_files: record.readonly_files,
                                 clean_package_root: false,
                                 no_optional_peers: record.no_optional_peers,
+                                no_lifecycle_scripts: record.no_lifecycle_scripts,
                             }),
                             timings,
                         ));
@@ -5051,6 +5091,7 @@ impl Store {
                         readonly_files: record.readonly_files,
                         clean_package_root: record.clean_package_root,
                         no_optional_peers: record.no_optional_peers,
+                        no_lifecycle_scripts: record.no_lifecycle_scripts,
                     }),
                     timings,
                 ));
@@ -5085,6 +5126,7 @@ impl Store {
             readonly_files,
             clean_package_root,
             no_optional_peers,
+            no_lifecycle_scripts,
         }) = object_integrity_with_flags_or_remove_with_timings(
             &object_dir,
             "before cache reuse",
@@ -5128,6 +5170,7 @@ impl Store {
                 readonly_files,
                 clean_package_root: clean_package_root && !security_enabled,
                 no_optional_peers,
+                no_lifecycle_scripts,
             }),
             timings,
         ))
@@ -6388,13 +6431,18 @@ impl Store {
                 )
         };
         #[cfg(target_os = "linux")]
-        let use_read_only_hardlink_objects = self.readonly_hardlink_objects
-            && self.file_cas.is_none()
-            && unsafe { libc::geteuid() } != 0
-            && !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
-                .ok()
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
-            && !super::fs_util::linux_copy::dir_supports_reflink(tmp_dir);
+        let use_read_only_hardlink_objects = {
+            static LINUX_EUID: std::sync::OnceLock<libc::uid_t> = std::sync::OnceLock::new();
+            // SAFETY: `geteuid` has no preconditions and is thread-safe.
+            let euid = *LINUX_EUID.get_or_init(|| unsafe { libc::geteuid() });
+            self.readonly_hardlink_objects
+                && self.file_cas.is_none()
+                && euid != 0
+                && !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
+                    .ok()
+                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
+                && !super::fs_util::linux_copy::dir_supports_reflink(tmp_dir)
+        };
         #[cfg(windows)]
         let use_read_only_hardlink_objects = self.readonly_hardlink_objects
             && self.file_cas.is_none()
@@ -6850,19 +6898,33 @@ impl Store {
                 ObjectIntegrityPolicy::Tree => streamed_integrities.content.clone(),
                 ObjectIntegrityPolicy::Source => source_object_integrity(sri),
             };
-            let no_optional_peers =
-                lpm_common::read_file_capped(&tmp_dir.join("package.json"), 1024 * 1024)
-                    .ok()
-                    .is_some_and(|bytes| {
+            let (no_optional_peers, no_lifecycle_scripts) =
+                match lpm_common::read_file_capped(&tmp_dir.join("package.json"), 1024 * 1024) {
+                    Ok(bytes) => {
                         const PEER_META_KEY: &[u8] = b"peerDependenciesMeta";
                         const UNICODE_ESCAPE: &[u8] = b"\\u";
-                        !bytes
+                        let no_opt = !bytes
                             .windows(PEER_META_KEY.len())
                             .any(|w| w == PEER_META_KEY)
                             && !bytes
                                 .windows(UNICODE_ESCAPE.len())
-                                .any(|w| w == UNICODE_ESCAPE)
-                    });
+                                .any(|w| w == UNICODE_ESCAPE);
+                        let has_binding_gyp = match tmp_dir.join("binding.gyp").symlink_metadata() {
+                            Ok(_) => true,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                            Err(_) => true,
+                        };
+                        let no_scripts = std::str::from_utf8(&bytes).ok().is_some_and(|text| {
+                            lpm_security::script_hash::manifest_text_is_scriptless(
+                                text,
+                                has_binding_gyp,
+                            )
+                            .unwrap_or(false)
+                        });
+                        (no_opt, no_scripts)
+                    }
+                    Err(_) => (false, false),
+                };
             let record = ObjectRecord::new(
                 sri,
                 object_identity.clone(),
@@ -6873,7 +6935,8 @@ impl Store {
                 readonly_files,
                 clean_package_root,
                 no_optional_peers,
-            );
+            )
+            .with_no_lifecycle_scripts(no_lifecycle_scripts);
             let prepared_record = if self.force_reverify {
                 None
             } else {
@@ -12428,6 +12491,12 @@ fn strip_root_os_junk_files(dir: &Path) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn acquire_volume_populate_permit() -> VolumePopulatePermit {
+    // APFS metadata/clonefile benchmarks scale through 4 concurrent writers
+    // (-23% at 3T, -36% at 4T on Apple Silicon) before volume lock contention
+    // flattens gains; Linux btrfs still peaks at 2 concurrent writers.
+    #[cfg(target_os = "macos")]
+    const MAX_SERIALIZED_VOLUME_POPULATE_WRITERS: usize = 4;
+    #[cfg(target_os = "linux")]
     const MAX_SERIALIZED_VOLUME_POPULATE_WRITERS: usize = 2;
     let (lock, cvar) = volume_populate_gate();
     let mut active = lock

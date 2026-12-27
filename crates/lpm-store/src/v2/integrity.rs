@@ -906,6 +906,7 @@ pub(crate) struct VerifiedObjectDetails {
     pub(crate) readonly_files: bool,
     pub(crate) clean_package_root: bool,
     pub(crate) no_optional_peers: bool,
+    pub(crate) no_lifecycle_scripts: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -960,14 +961,19 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
             .object_sidecar_read_ms
             .saturating_add(sidecar_start.elapsed().as_millis());
         return match result {
-            Ok((digest, readonly_files, clean_package_root, no_optional_peers)) => {
-                Ok(Some(VerifiedObjectDetails {
-                    integrity: VerifiedObjectIntegrity::new_source(digest),
-                    readonly_files,
-                    clean_package_root,
-                    no_optional_peers,
-                }))
-            }
+            Ok((
+                digest,
+                readonly_files,
+                clean_package_root,
+                no_optional_peers,
+                no_lifecycle_scripts,
+            )) => Ok(Some(VerifiedObjectDetails {
+                integrity: VerifiedObjectIntegrity::new_source(digest),
+                readonly_files,
+                clean_package_root,
+                no_optional_peers,
+                no_lifecycle_scripts,
+            })),
             Err(err) => {
                 if !object_has_identity(dir) {
                     let remove_start = std::time::Instant::now();
@@ -982,15 +988,29 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                     dir, source_sri, timings,
                 ) {
                     Ok(Some(digest)) => {
-                        let (readonly_files, clean_package_root, no_optional_peers) =
-                            read_object_record(dir).map_or((false, false, false), |r| {
-                                (r.readonly_files, r.clean_package_root, r.no_optional_peers)
-                            });
+                        let (
+                            readonly_files,
+                            clean_package_root,
+                            no_optional_peers,
+                            no_lifecycle_scripts,
+                        ) = if object_identity_is_in_tree(dir) {
+                            (false, false, false, false)
+                        } else {
+                            read_object_record(dir).map_or((false, false, false, false), |r| {
+                                (
+                                    r.readonly_files,
+                                    r.clean_package_root,
+                                    r.no_optional_peers,
+                                    r.no_lifecycle_scripts,
+                                )
+                            })
+                        };
                         return Ok(Some(VerifiedObjectDetails {
                             integrity: VerifiedObjectIntegrity::new_source(digest.digest),
                             readonly_files,
                             clean_package_root,
                             no_optional_peers,
+                            no_lifecycle_scripts,
                         }));
                     }
                     Ok(None) => {}
@@ -1038,16 +1058,26 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
     }
     match verified_tree_object_integrity_or_migrate_with_timings(dir, source_sri, timings) {
         Ok(digest) => {
-            let (readonly_files, clean_package_root, no_optional_peers) =
-                read_object_record_with_parent_check(dir, !hints.meta_parent_verified)
-                    .map_or((false, false, false), |r| {
-                        (r.readonly_files, r.clean_package_root, r.no_optional_peers)
-                    });
+            let (readonly_files, clean_package_root, no_optional_peers, no_lifecycle_scripts) =
+                if object_identity_is_in_tree(dir) {
+                    (false, false, false, false)
+                } else {
+                    read_object_record_with_parent_check(dir, !hints.meta_parent_verified)
+                        .map_or((false, false, false, false), |r| {
+                            (
+                                r.readonly_files,
+                                r.clean_package_root,
+                                r.no_optional_peers,
+                                r.no_lifecycle_scripts,
+                            )
+                        })
+                };
             Ok(Some(VerifiedObjectDetails {
                 integrity: VerifiedObjectIntegrity::new_tree(digest.digest),
                 readonly_files,
                 clean_package_root,
                 no_optional_peers,
+                no_lifecycle_scripts,
             }))
         }
         Err(err) => {
@@ -1251,16 +1281,16 @@ pub(crate) fn verified_source_object_integrity(
     source_sri: &str,
 ) -> Result<String, LpmError> {
     verified_source_object_integrity_with_flags(dir, source_sri, true)
-        .map(|(digest, _, _, _)| digest)
+        .map(|(digest, _, _, _, _)| digest)
 }
 
 fn verified_source_object_integrity_with_flags(
     dir: &Path,
     source_sri: &str,
     verify_meta_parent: bool,
-) -> Result<(String, bool, bool, bool), LpmError> {
+) -> Result<(String, bool, bool, bool, bool), LpmError> {
     let expected = source_object_integrity(source_sri);
-    let (actual, readonly_files, clean_package_root, no_optional_peers) =
+    let (actual, readonly_files, clean_package_root, no_optional_peers, no_lifecycle_scripts) =
         read_object_integrity_with_flags(dir, verify_meta_parent)?;
     if actual == expected {
         return Ok((
@@ -1268,6 +1298,7 @@ fn verified_source_object_integrity_with_flags(
             readonly_files,
             clean_package_root,
             no_optional_peers,
+            no_lifecycle_scripts,
         ));
     }
     Err(LpmError::Store(format!(
@@ -1924,13 +1955,13 @@ pub(crate) fn forget_link_tree_snapshot(dir: &Path) -> Result<bool, LpmError> {
 /// The object's policy identity: its `.lpm-object-integrity`, or, for an
 /// object whose tree holds none, its record's.
 pub(crate) fn read_object_integrity(dir: &Path) -> Result<String, LpmError> {
-    read_object_integrity_with_flags(dir, true).map(|(digest, _, _, _)| digest)
+    read_object_integrity_with_flags(dir, true).map(|(digest, _, _, _, _)| digest)
 }
 
 fn read_object_integrity_with_flags(
     dir: &Path,
     verify_meta_parent: bool,
-) -> Result<(String, bool, bool, bool), LpmError> {
+) -> Result<(String, bool, bool, bool, bool), LpmError> {
     let path = dir.join(OBJECT_INTEGRITY_FILENAME);
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_file() => {}
@@ -1941,6 +1972,7 @@ fn read_object_integrity_with_flags(
                     record.readonly_files,
                     record.clean_package_root,
                     record.no_optional_peers,
+                    record.no_lifecycle_scripts,
                 ));
             }
             return Err(LpmError::Store(format!(
@@ -1974,7 +2006,7 @@ fn read_object_integrity_with_flags(
             path.display()
         )));
     }
-    Ok((digest.to_string(), false, false, false))
+    Ok((digest.to_string(), false, false, false, false))
 }
 
 pub(crate) fn write_tree_object_integrity(dir: &Path) -> Result<TreeIntegrities, LpmError> {

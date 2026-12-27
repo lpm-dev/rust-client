@@ -1281,10 +1281,16 @@ pub(super) fn populate_project_link_entry(
             Some(pending_store_index),
         )?;
     }
+    staging_cleanup.0.take();
     // Record `LinkMeta` into the consolidated `.store-index` batch after the
     // entry directory is live (flushed once atomically on finalize/reconcile).
+    // Release the volume populate permit before in-memory index insertion so
+    // APFS/Btrfs mutator slots are held strictly across filesystem mutations.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    drop(_volume_permit);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = _volume_permit;
     pending_store_index.insert(key.dir_name().to_owned(), meta);
-    staging_cleanup.0.take();
 
     let elapsed = started.elapsed();
     Ok(PopulatedEntry {
@@ -1801,6 +1807,7 @@ pub(super) fn collect_hidden_fallback_entries(
     virtual_store_root: &Path,
     targets: &[Arc<V2Target>],
     key_map: &KeyMap,
+    observed_no_optional_peers: Option<&HashSet<String>>,
 ) -> Vec<(String, PathBuf, PathBuf)> {
     let mut excluded_optional_peers: HashSet<String> = HashSet::new();
     let mut winners: BTreeMap<&str, (&V2Target, Arc<GraphKey>)> = BTreeMap::new();
@@ -1811,6 +1818,8 @@ pub(super) fn collect_hidden_fallback_entries(
         let skip_optional_peer_scan = v2t.target.patch_fingerprint.is_none()
             && v2t.target.materialization == Materialization::CasBacked
             && (v2t.warm_object_hints.is_some_and(|h| h.no_optional_peers)
+                || observed_no_optional_peers
+                    .is_some_and(|set| set.contains(key.dir_name()))
                 || v2t
                     .fresh_object
                     .as_ref()
@@ -1878,6 +1887,7 @@ pub(super) fn reconcile_hidden_fallback_node_modules(
     _linker_mode: LinkerMode,
     strict_hoist: bool,
     prune_unlisted: bool,
+    observed_no_optional_peers: Option<&HashSet<String>>,
 ) -> Result<usize, LpmError> {
     let hidden_nm = virtual_store_root.join(PROJECT_HIDDEN_NODE_MODULES);
     if strict_hoist {
@@ -1887,7 +1897,12 @@ pub(super) fn reconcile_hidden_fallback_node_modules(
         return Ok(0);
     }
 
-    let entries = collect_hidden_fallback_entries(virtual_store_root, targets, key_map);
+    let entries = collect_hidden_fallback_entries(
+        virtual_store_root,
+        targets,
+        key_map,
+        observed_no_optional_peers,
+    );
     write_hidden_fallback_entries(&hidden_nm, &entries, prune_unlisted, prune_unlisted)
 }
 
@@ -4044,6 +4059,7 @@ mod tests {
             LinkerMode::Isolated,
             true,
             false,
+            None,
         )
         .unwrap();
         assert!(

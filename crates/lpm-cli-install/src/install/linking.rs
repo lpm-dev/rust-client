@@ -1343,6 +1343,10 @@ pub(super) async fn run_online_link_phase(
                 )?;
                 Ok(result)
             };
+            let finalize_permit = match super::workspace_materialization::current() {
+                Some(coordinator) => coordinator.link_finalize_semaphore().acquire_owned().await.ok(),
+                None => None,
+            };
             let finalize = match tokio::runtime::Handle::try_current() {
                 Ok(handle)
                     if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
@@ -1351,6 +1355,7 @@ pub(super) async fn run_online_link_phase(
                 }
                 _ => run_finalize()?,
             };
+            drop(finalize_permit);
             finalize_ms = link_finalize_start.elapsed().as_millis();
             reconcile_ms = finalize.reconcile_ms;
             root_symlinks_ms = finalize.root_symlinks_ms;

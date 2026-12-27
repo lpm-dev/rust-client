@@ -21,6 +21,9 @@ impl IntraPkgHelperSlots {
         if desired == 0 {
             return Self { count: 0 };
         }
+        #[cfg(target_os = "linux")]
+        let max_helpers = linux_helper_pool::worker_count();
+        #[cfg(not(target_os = "linux"))]
         let max_helpers = lpm_common::resources::effective_cpu_count().clamp(2, 8);
         let counter = Self::active_counter();
         let mut acquired = 0usize;
@@ -513,6 +516,209 @@ fn materialize_project_package_dir_windows(
 }
 
 #[cfg(target_os = "linux")]
+mod linux_helper_pool {
+    use std::collections::VecDeque;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    struct ScopeCompletionState {
+        remaining: usize,
+        panicked: bool,
+    }
+
+    struct ScopeCompletion {
+        state: Mutex<ScopeCompletionState>,
+        cv: Condvar,
+    }
+
+    struct ScopedJob {
+        scope_id: u64,
+        func: fn(*const ()),
+        data: *const (),
+        completion: Arc<ScopeCompletion>,
+    }
+
+    // SAFETY: `ScopedJob` carries a pointer to a `Sync` closure `work: &F`
+    // that stays alive on the submitting thread's stack until
+    // `ScopeGuard::drop` observes `completion.state.remaining == 0` under
+    // `completion.state` mutex. The completion latch itself lives on the heap
+    // in `Arc<ScopeCompletion>` so workers never touch stack memory after
+    // decrementing `remaining` or unlocking the futex.
+    unsafe impl Send for ScopedJob {}
+
+    struct PoolState {
+        queue: Mutex<VecDeque<ScopedJob>>,
+        cv: Condvar,
+        worker_count: AtomicUsize,
+        next_scope_id: AtomicU64,
+    }
+
+    fn pool() -> &'static PoolState {
+        static POOL: OnceLock<&'static PoolState> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let max_workers = lpm_common::resources::effective_cpu_count()
+                .clamp(1, 4)
+                .saturating_sub(1);
+            let state: &'static PoolState = Box::leak(Box::new(PoolState {
+                queue: Mutex::new(VecDeque::new()),
+                cv: Condvar::new(),
+                worker_count: AtomicUsize::new(0),
+                next_scope_id: AtomicU64::new(1),
+            }));
+            let mut spawned = 0usize;
+            for idx in 0..max_workers {
+                let res = std::thread::Builder::new()
+                    .name(format!("lpm-mat-helper-{idx}"))
+                    .stack_size(512 * 1024)
+                    .spawn(move || loop {
+                        let job = {
+                            let mut q = state
+                                .queue
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            loop {
+                                if let Some(job) = q.pop_front() {
+                                    break job;
+                                }
+                                q = state
+                                    .cv
+                                    .wait(q)
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            }
+                        };
+                        let panicked = catch_unwind(AssertUnwindSafe(|| {
+                            (job.func)(job.data);
+                        }))
+                        .is_err();
+                        let mut comp = job
+                            .completion
+                            .state
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if panicked {
+                            comp.panicked = true;
+                        }
+                        comp.remaining -= 1;
+                        if comp.remaining == 0 {
+                            job.completion.cv.notify_one();
+                        }
+                        // `job.completion` (Arc) stays alive until after `comp` drops.
+                    });
+                if res.is_ok() {
+                    spawned += 1;
+                }
+            }
+            state.worker_count.store(spawned, Ordering::Release);
+            state
+        })
+    }
+
+    pub(super) fn worker_count() -> usize {
+        pool().worker_count.load(Ordering::Acquire)
+    }
+
+    pub(super) fn run_with_helpers<F: Fn() + Sync>(
+        helper_count: usize,
+        work: &F,
+    ) -> Result<(), lpm_common::LpmError> {
+        let state = pool();
+        let dispatch = helper_count.min(state.worker_count.load(Ordering::Acquire));
+        if dispatch == 0 {
+            work();
+            return Ok(());
+        }
+        fn invoke<F: Fn() + Sync>(ptr: *const ()) {
+            // SAFETY: `ptr` points to `work: &F` which outlives `ScopeGuard::drop`.
+            let f = unsafe { &*(ptr as *const F) };
+            f();
+        }
+        let scope_id = state.next_scope_id.fetch_add(1, Ordering::Relaxed);
+        let completion = Arc::new(ScopeCompletion {
+            state: Mutex::new(ScopeCompletionState {
+                remaining: dispatch,
+                panicked: false,
+            }),
+            cv: Condvar::new(),
+        });
+        struct ScopeGuard {
+            state: &'static PoolState,
+            scope_id: u64,
+            completion: Arc<ScopeCompletion>,
+        }
+        impl Drop for ScopeGuard {
+            fn drop(&mut self) {
+                // Cancel any unclaimed jobs for this scope first so a finishing
+                // package never blocks behind another package occupying workers.
+                let cancelled = {
+                    let mut q = self
+                        .state
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let before = q.len();
+                    q.retain(|job| job.scope_id != self.scope_id);
+                    before - q.len()
+                };
+                let mut comp = self
+                    .completion
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                comp.remaining -= cancelled;
+                while comp.remaining != 0 {
+                    comp = self
+                        .completion
+                        .cv
+                        .wait(comp)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+        {
+            let mut q = state
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.reserve(dispatch);
+            for _ in 0..dispatch {
+                q.push_back(ScopedJob {
+                    scope_id,
+                    func: invoke::<F>,
+                    data: (work as *const F).cast::<()>(),
+                    completion: Arc::clone(&completion),
+                });
+            }
+            if dispatch == 1 {
+                state.cv.notify_one();
+            } else {
+                state.cv.notify_all();
+            }
+        }
+        // Arm the guard only after all jobs are enqueued so an allocation panic
+        // during `q.reserve` cannot deadlock waiting on unenqueued jobs.
+        let guard = ScopeGuard {
+            state,
+            scope_id,
+            completion: Arc::clone(&completion),
+        };
+        work();
+        drop(guard);
+        let panicked = completion
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .panicked;
+        if panicked {
+            return Err(lpm_common::LpmError::Store(
+                "directory materialization worker panicked".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn materialize_project_package_dir_linux(
     src: &Path,
     dst: &Path,
@@ -521,6 +727,7 @@ fn materialize_project_package_dir_linux(
     excluded_root_names: &[&str],
     hints: ProjectMaterializeHints,
 ) -> Result<(), LpmError> {
+    use std::cell::RefCell;
     use std::ffi::{CStr, CString};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -544,22 +751,6 @@ fn materialize_project_package_dir_linux(
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
-    fn open_child_dir_fd(parent_fd: libc::c_int, c_name: &CStr) -> Result<OwnedFd, LpmError> {
-        // SAFETY: `parent_fd` is a live directory fd and `c_name` is NUL-terminated.
-        let fd = unsafe {
-            libc::openat(
-                parent_fd,
-                c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(LpmError::Io(std::io::Error::last_os_error()));
-        }
-        // SAFETY: `fd` is an exclusively owned open directory descriptor.
-        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-    }
-
     fn stat_fd(fd: libc::c_int) -> std::io::Result<libc::stat> {
         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: `fd` is a live descriptor and `st` is writable.
@@ -570,39 +761,6 @@ fn materialize_project_package_dir_linux(
         Ok(unsafe { st.assume_init() })
     }
 
-    struct DirStream(*mut libc::DIR);
-    impl Drop for DirStream {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was returned by `fdopendir` and has not been closed yet.
-                unsafe {
-                    libc::closedir(self.0);
-                }
-            }
-        }
-    }
-
-    fn open_dir_stream(dir_fd: libc::c_int) -> Result<DirStream, LpmError> {
-        // Duplicate the open directory fd so `closedir` does not close `dir_fd`,
-        // avoiding a second full-path `openat` per directory.
-        // SAFETY: `dir_fd` is a live open directory descriptor.
-        let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if dup_fd < 0 {
-            return Err(LpmError::Io(std::io::Error::last_os_error()));
-        }
-        // SAFETY: `dup_fd` is exclusively owned; `fdopendir` takes ownership on success.
-        let dir = unsafe { libc::fdopendir(dup_fd) };
-        if dir.is_null() {
-            let err = std::io::Error::last_os_error();
-            // SAFETY: `fdopendir` failed so we still own `dup_fd`.
-            unsafe {
-                libc::close(dup_fd);
-            }
-            return Err(LpmError::Io(err));
-        }
-        Ok(DirStream(dir))
-    }
-
     #[derive(Clone, Copy)]
     struct WalkCfg<'a> {
         dst_dev: u64,
@@ -611,177 +769,199 @@ fn materialize_project_package_dir_linux(
         use_hardlinks: &'a AtomicBool,
     }
 
+    thread_local! {
+        // 8-byte aligned 32 KiB buffer matching `struct linux_dirent64` alignment.
+        static GETDENTS_BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 4096]);
+    }
+
     fn process_single_dir(
         src_fd: libc::c_int,
         dst_fd: libc::c_int,
         cfg: WalkCfg<'_>,
         excluded_root_names: &[&str],
     ) -> Result<Vec<CString>, LpmError> {
-        let stream = open_dir_stream(src_fd)?;
         let mut child_dirs: Vec<CString> = Vec::new();
-        loop {
-            // Reset errno before `readdir` so NULL return distinguishes EOF from error.
-            // SAFETY: `__errno_location` returns the thread-local errno pointer.
-            unsafe {
-                *libc::__errno_location() = 0;
-            }
-            // SAFETY: `stream.0` is a live `DIR*` exclusively owned by this thread.
-            let entry = unsafe { libc::readdir(stream.0) };
-            if entry.is_null() {
-                // SAFETY: reading thread-local errno immediately after `readdir`.
-                let err_no = unsafe { *libc::__errno_location() };
-                if err_no != 0 {
-                    return Err(LpmError::Io(std::io::Error::from_raw_os_error(err_no)));
-                }
-                break;
-            }
-            // SAFETY: `entry` is non-null and `d_name` is a NUL-terminated C string.
-            let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-            let name_bytes = c_name.to_bytes();
-            if name_bytes == b"." || name_bytes == b".." {
-                continue;
-            }
-            if !excluded_root_names.is_empty()
-                && std::str::from_utf8(name_bytes)
-                    .is_ok_and(|name| excluded_root_names.contains(&name))
-            {
-                continue;
-            }
-            // SAFETY: `entry` is non-null.
-            let mut d_type = unsafe { (*entry).d_type };
-            let mut cached_stat: Option<libc::stat> = None;
-            if d_type == libc::DT_UNKNOWN {
-                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-                // SAFETY: `src_fd` is live, `c_name` is NUL-terminated, `st` is writable.
-                if unsafe {
-                    libc::fstatat(
+        GETDENTS_BUF.with(|cell| -> Result<(), LpmError> {
+            let mut buf_words = cell.borrow_mut();
+            let buf_bytes_len = buf_words.len() * std::mem::size_of::<u64>();
+            loop {
+                // SAFETY: `src_fd` is a live open directory fd and `buf_words`
+                // provides `buf_bytes_len` writable 8-byte-aligned bytes.
+                let nread = unsafe {
+                    libc::syscall(
+                        libc::SYS_getdents64,
                         src_fd,
-                        c_name.as_ptr(),
-                        st.as_mut_ptr(),
-                        libc::AT_SYMLINK_NOFOLLOW,
+                        buf_words.as_mut_ptr().cast::<u8>(),
+                        buf_bytes_len,
                     )
-                } != 0
-                {
-                    return Err(LpmError::Io(std::io::Error::last_os_error()));
-                }
-                // SAFETY: `fstatat` initialized `st`.
-                let st = unsafe { st.assume_init() };
-                d_type = match st.st_mode & libc::S_IFMT {
-                    libc::S_IFDIR => libc::DT_DIR,
-                    libc::S_IFREG => libc::DT_REG,
-                    libc::S_IFLNK => libc::DT_LNK,
-                    _ => libc::DT_UNKNOWN,
                 };
-                cached_stat = Some(st);
-            }
-
-            if d_type == libc::DT_DIR {
-                // SAFETY: `dst_fd` is a live directory fd and `c_name` is NUL-terminated.
-                let rc = unsafe { libc::mkdirat(dst_fd, c_name.as_ptr(), 0o755) };
-                if rc != 0 {
+                if nread < 0 {
                     let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::AlreadyExists {
-                        return Err(err.into());
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
                     }
+                    return Err(LpmError::Io(err));
                 }
-                child_dirs.push(c_name.to_owned());
-            } else if d_type == libc::DT_LNK {
-                return Err(LpmError::Store(format!(
-                    "refusing to follow symlink while linking package store entry: {}",
-                    String::from_utf8_lossy(name_bytes)
-                )));
-            } else if d_type == libc::DT_REG {
-                let mut linked = false;
-                if cfg.use_hardlinks.load(Ordering::Relaxed) {
-                    let can_link = if cfg.source_known_readonly {
-                        true
-                    } else {
-                        let st = match cached_stat {
-                            Some(st) => Some(st),
-                            None => {
-                                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-                                // SAFETY: `src_fd` is live, `c_name` is NUL-terminated, `st` is writable.
-                                (unsafe {
-                                    libc::fstatat(
+                if nread == 0 {
+                    break;
+                }
+                let nread = nread as usize;
+                if nread > buf_bytes_len {
+                    return Err(LpmError::Store(
+                        "malformed getdents64 return size exceeding buffer".to_owned(),
+                    ));
+                }
+                // SAFETY: `buf_words` is initialized (`u64`) for `buf_bytes_len` bytes.
+                let buf = unsafe {
+                    std::slice::from_raw_parts(buf_words.as_ptr().cast::<u8>(), nread)
+                };
+                let mut pos = 0usize;
+                // `struct linux_dirent64`:
+                //   0..8:  d_ino (u64)
+                //   8..16: d_off (i64)
+                //  16..18: d_reclen (u16)
+                //  18:     d_type (u8)
+                //  19..:   d_name (NUL-terminated)
+                while pos + 19 <= nread {
+                    let reclen = u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]) as usize;
+                    if reclen < 20 || pos + reclen > nread {
+                        return Err(LpmError::Store(
+                            "malformed getdents64 directory entry record length".to_owned(),
+                        ));
+                    }
+                    let mut d_type = buf[pos + 18];
+                    let name_slice = &buf[pos + 19..pos + reclen];
+                    let c_name = CStr::from_bytes_until_nul(name_slice).map_err(|_| {
+                        LpmError::Store(
+                            "unterminated directory entry name from getdents64".to_owned(),
+                        )
+                    })?;
+                    pos += reclen;
+
+                    let name_bytes = c_name.to_bytes();
+                    if name_bytes == b"." || name_bytes == b".." {
+                        continue;
+                    }
+                    if name_bytes.is_empty() || name_bytes.contains(&b'/') {
+                        return Err(LpmError::Store(
+                            "malformed getdents64 directory entry name".to_owned(),
+                        ));
+                    }
+                    if !excluded_root_names.is_empty()
+                        && std::str::from_utf8(name_bytes)
+                            .is_ok_and(|name| excluded_root_names.contains(&name))
+                    {
+                        continue;
+                    }
+                    let mut cached_stat: Option<libc::stat> = None;
+                    if d_type == libc::DT_UNKNOWN {
+                        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                        // SAFETY: `src_fd` is live, `c_name` is NUL-terminated, `st` is writable.
+                        if unsafe {
+                            libc::fstatat(
+                                src_fd,
+                                c_name.as_ptr(),
+                                st.as_mut_ptr(),
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        } != 0
+                        {
+                            return Err(LpmError::Io(std::io::Error::last_os_error()));
+                        }
+                        // SAFETY: `fstatat` initialized `st`.
+                        let st = unsafe { st.assume_init() };
+                        d_type = match st.st_mode & libc::S_IFMT {
+                            libc::S_IFDIR => libc::DT_DIR,
+                            libc::S_IFREG => libc::DT_REG,
+                            libc::S_IFLNK => libc::DT_LNK,
+                            _ => libc::DT_UNKNOWN,
+                        };
+                        cached_stat = Some(st);
+                    }
+
+                    if d_type == libc::DT_DIR {
+                        // SAFETY: `dst_fd` is a live directory fd and `c_name` is NUL-terminated.
+                        let rc = unsafe { libc::mkdirat(dst_fd, c_name.as_ptr(), 0o755) };
+                        if rc != 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                                return Err(err.into());
+                            }
+                        }
+                        child_dirs.push(c_name.to_owned());
+                    } else if d_type == libc::DT_LNK {
+                        return Err(LpmError::Store(format!(
+                            "refusing to follow symlink while linking package store entry: {}",
+                            String::from_utf8_lossy(name_bytes)
+                        )));
+                    } else if d_type == libc::DT_REG {
+                        let mut linked = false;
+                        if cfg.use_hardlinks.load(Ordering::Relaxed) {
+                            let can_link = if cfg.source_known_readonly {
+                                true
+                            } else {
+                                let st = match cached_stat {
+                                    Some(st) => Some(st),
+                                    None => {
+                                        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                                        // SAFETY: `src_fd` is live, `c_name` is NUL-terminated, `st` is writable.
+                                        (unsafe {
+                                            libc::fstatat(
+                                                src_fd,
+                                                c_name.as_ptr(),
+                                                st.as_mut_ptr(),
+                                                libc::AT_SYMLINK_NOFOLLOW,
+                                            )
+                                        } == 0)
+                                            .then(|| unsafe { st.assume_init() })
+                                    }
+                                };
+                                st.is_some_and(|st| {
+                                    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                                        && (st.st_mode & 0o222) == 0
+                                })
+                            };
+                            if can_link {
+                                // SAFETY: both directory fds are live and `c_name` is NUL-terminated.
+                                let rc = unsafe {
+                                    libc::linkat(
                                         src_fd,
                                         c_name.as_ptr(),
-                                        st.as_mut_ptr(),
-                                        libc::AT_SYMLINK_NOFOLLOW,
+                                        dst_fd,
+                                        c_name.as_ptr(),
+                                        0,
                                     )
-                                } == 0)
-                                    .then(|| unsafe { st.assume_init() })
+                                };
+                                if rc == 0 {
+                                    linked = true;
+                                } else {
+                                    let err = std::io::Error::last_os_error();
+                                    if err.raw_os_error() == Some(libc::EXDEV) {
+                                        cfg.use_hardlinks.store(false, Ordering::Relaxed);
+                                    }
+                                }
                             }
-                        };
-                        st.is_some_and(|st| {
-                            (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                                && (st.st_mode & 0o222) == 0
-                        })
-                    };
-                    if can_link {
-                        // SAFETY: both directory fds are live and `c_name` is NUL-terminated.
-                        let rc = unsafe {
-                            libc::linkat(src_fd, c_name.as_ptr(), dst_fd, c_name.as_ptr(), 0)
-                        };
-                        if rc == 0 {
-                            linked = true;
-                        } else {
-                            let err = std::io::Error::last_os_error();
-                            if err.raw_os_error() == Some(libc::EXDEV) {
-                                cfg.use_hardlinks.store(false, Ordering::Relaxed);
-                            }
+                        }
+                        if !linked {
+                            lpm_store::v2::linux_copy_file_at_writable_io(
+                                src_fd,
+                                dst_fd,
+                                c_name,
+                                cfg.warm_source,
+                                Some(cfg.dst_dev),
+                            )?;
                         }
                     }
                 }
-                if !linked {
-                    lpm_store::v2::linux_copy_file_at_writable_io(
-                        src_fd,
-                        dst_fd,
-                        c_name,
-                        cfg.warm_source,
-                        Some(cfg.dst_dev),
-                    )?;
+                if pos != nread {
+                    return Err(LpmError::Store(
+                        "truncated trailing bytes in getdents64 buffer".to_owned(),
+                    ));
                 }
             }
-        }
-        drop(stream);
+            Ok(())
+        })?;
         Ok(child_dirs)
-    }
-
-    /// Iterative O(1)-FD subtree walk using tail-call `openat` handoff.
-    ///
-    /// Keeps at most 4 open FDs per worker regardless of directory depth (so
-    /// 96+ deep trees stay well below low `RLIMIT_NOFILE = 64` limits even
-    /// under parallel linking) while still avoiding full-path `open()` on
-    /// linear chains and tail children.
-    fn walk_subtree_bounded_fds(
-        start_src: PathBuf,
-        start_dst: PathBuf,
-        cfg: WalkCfg<'_>,
-    ) -> Result<(), LpmError> {
-        let mut stack: Vec<(PathBuf, PathBuf)> = vec![(start_src, start_dst)];
-        while let Some((mut cur_src_path, mut cur_dst_path)) = stack.pop() {
-            let mut src_fd = open_dir_fd(&cur_src_path)?;
-            let mut dst_fd = open_dir_fd(&cur_dst_path)?;
-            loop {
-                let mut child_dirs =
-                    process_single_dir(src_fd.as_raw_fd(), dst_fd.as_raw_fd(), cfg, &[])?;
-                let Some(tail_child) = child_dirs.pop() else {
-                    break;
-                };
-                for sibling in child_dirs {
-                    let os = std::ffi::OsStr::from_bytes(sibling.as_bytes());
-                    stack.push((cur_src_path.join(os), cur_dst_path.join(os)));
-                }
-                let next_src = open_child_dir_fd(src_fd.as_raw_fd(), &tail_child)?;
-                let next_dst = open_child_dir_fd(dst_fd.as_raw_fd(), &tail_child)?;
-                let tail_os = std::ffi::OsStr::from_bytes(tail_child.as_bytes());
-                cur_src_path.push(tail_os);
-                cur_dst_path.push(tail_os);
-                src_fd = next_src;
-                dst_fd = next_dst;
-            }
-        }
-        Ok(())
     }
 
     std::fs::create_dir_all(dst)?;
@@ -793,8 +973,9 @@ fn materialize_project_package_dir_linux(
         None => stat_fd(root_dst_fd.as_raw_fd())?.st_dev as u64,
     };
     let euid = hints.linux_euid.unwrap_or_else(|| {
+        static LINUX_EUID: std::sync::OnceLock<libc::uid_t> = std::sync::OnceLock::new();
         // SAFETY: `geteuid` has no preconditions and is thread-safe.
-        unsafe { libc::geteuid() }
+        *LINUX_EUID.get_or_init(|| unsafe { libc::geteuid() })
     });
     let dst_supports_reflink = hints
         .linux_dst_supports_reflink
@@ -809,113 +990,175 @@ fn materialize_project_package_dir_linux(
         use_hardlinks: &use_hardlinks,
     };
 
-    // Process depth 0 inline, and expand depth 1 inline when small so packages
-    // like `next` (whose 9,236 files live under `dist/*`) expose their subtrees
-    // for bounded intra-package parallel linking across cores.
     let depth1 = process_single_dir(
         root_src_fd.as_raw_fd(),
         root_dst_fd.as_raw_fd(),
         cfg,
         excluded_root_names,
     )?;
+    drop(root_src_fd);
+    drop(root_dst_fd);
     if depth1.is_empty() {
         return Ok(());
     }
 
-    // Collect depth-2 work units (keeping `PathBuf` only for fan-out roots so
-    // open FD count stays bounded even on huge directory trees).
-    let mut work_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if depth1.len() >= 6 {
-        for name in depth1 {
+    // Shared per-directory work queue: keeps at most 2 open FDs per worker
+    // regardless of tree depth, drains small packages single-threaded, and
+    // fans out across helper workers once >= 12 directories are queued (fixing
+    // deep/wide single-branch packages like `next/dist/*`).
+    struct DirQueue {
+        items: Vec<(PathBuf, PathBuf)>,
+        pending: usize,
+        err: Option<LpmError>,
+    }
+    let init_items: Vec<(PathBuf, PathBuf)> = depth1
+        .into_iter()
+        .map(|name| {
             let os = std::ffi::OsStr::from_bytes(name.as_bytes());
-            work_roots.push((src.join(os), dst.join(os)));
+            (src.join(os), dst.join(os))
+        })
+        .collect();
+    let init_len = init_items.len();
+    let queue = std::sync::Mutex::new(DirQueue {
+        items: init_items,
+        pending: init_len,
+        err: None,
+    });
+    let cv = std::sync::Condvar::new();
+
+    let drain_until = |stop_at: usize| {
+        // Guard against panic while `g.pending` counts a popped item so
+        // sibling workers and the submitting thread never deadlock in `cv.wait`.
+        struct PendingPanicGuard<'a> {
+            queue: &'a std::sync::Mutex<DirQueue>,
+            cv: &'a std::sync::Condvar,
+            armed: bool,
         }
-        drop(root_src_fd);
-        drop(root_dst_fd);
-    } else {
-        for name in depth1 {
-            let child_src = open_child_dir_fd(root_src_fd.as_raw_fd(), &name)?;
-            let child_dst = open_child_dir_fd(root_dst_fd.as_raw_fd(), &name)?;
-            let depth2 =
-                process_single_dir(child_src.as_raw_fd(), child_dst.as_raw_fd(), cfg, &[])?;
-            if !depth2.is_empty() {
-                let parent_os = std::ffi::OsStr::from_bytes(name.as_bytes());
-                let p_src = src.join(parent_os);
-                let p_dst = dst.join(parent_os);
-                for gname in depth2 {
-                    let gos = std::ffi::OsStr::from_bytes(gname.as_bytes());
-                    work_roots.push((p_src.join(gos), p_dst.join(gos)));
+        impl Drop for PendingPanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut g = self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.err.is_none() {
+                        g.err = Some(LpmError::Store(
+                            "directory materialization worker panicked".to_owned(),
+                        ));
+                    }
+                    g.pending = g.pending.saturating_sub(1);
+                    self.cv.notify_all();
                 }
             }
         }
-        drop(root_src_fd);
-        drop(root_dst_fd);
-    }
-
-    if work_roots.is_empty() {
-        return Ok(());
-    }
-
-    const INTRA_PKG_PARALLEL_MIN_SUBDIRS: usize = 6;
-    let desired_helpers = if work_roots.len() >= INTRA_PKG_PARALLEL_MIN_SUBDIRS {
-        lpm_common::resources::effective_cpu_count()
-            .clamp(1, 4)
-            .min(work_roots.len())
-            .saturating_sub(1)
-    } else {
-        0
-    };
-    let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
-    if helper_slots.count == 0 {
-        for (sub_src, sub_dst) in work_roots {
-            walk_subtree_bounded_fds(sub_src, sub_dst, cfg)?;
-        }
-        return Ok(());
-    }
-
-    let queue = std::sync::Mutex::new(work_roots);
-    let first_error: std::sync::Mutex<Option<LpmError>> = std::sync::Mutex::new(None);
-    let failed = AtomicBool::new(false);
-    let drain_queue = || {
         loop {
-            if failed.load(Ordering::Relaxed) {
-                break;
-            }
-            let next = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop();
-            let Some((sub_src, sub_dst)) = next else {
-                break;
-            };
-            let res = walk_subtree_bounded_fds(sub_src, sub_dst, cfg);
-            if let Err(err) = res {
-                failed.store(true, Ordering::Relaxed);
-                let mut slot = first_error
+            let (s, d) = {
+                let mut g = queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(err);
+                loop {
+                    if g.err.is_some() || g.pending == 0 {
+                        cv.notify_all();
+                        return;
+                    }
+                    if g.items.len() >= stop_at {
+                        return;
+                    }
+                    if let Some(pair) = g.items.pop() {
+                        break pair;
+                    }
+                    g = cv
+                        .wait(g)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                break;
+            };
+            let mut panic_guard = PendingPanicGuard {
+                queue: &queue,
+                cv: &cv,
+                armed: true,
+            };
+            let res = (|| -> Result<Vec<(PathBuf, PathBuf)>, LpmError> {
+                let sfd = open_dir_fd(&s)?;
+                let dfd = open_dir_fd(&d)?;
+                let kids = process_single_dir(sfd.as_raw_fd(), dfd.as_raw_fd(), cfg, &[])?;
+                let mut kid_paths = Vec::with_capacity(kids.len());
+                for kid in &kids {
+                    let os = std::ffi::OsStr::from_bytes(kid.as_bytes());
+                    kid_paths.push((s.join(os), d.join(os)));
+                }
+                Ok(kid_paths)
+            })();
+            // Inner lock block so `g` always drops BEFORE `panic_guard` on unwind,
+            // preventing self-deadlock on the non-reentrant `std::sync::Mutex`.
+            {
+                let mut g = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match res {
+                    Ok(kid_paths) => {
+                        let added = kid_paths.len();
+                        if added > 0 {
+                            g.items.reserve(added);
+                            g.items.extend(kid_paths);
+                            g.pending += added;
+                        }
+                        g.pending -= 1;
+                        if added > 0 || g.pending == 0 {
+                            cv.notify_all();
+                        }
+                    }
+                    Err(e) => {
+                        if g.err.is_none() {
+                            g.err = Some(e);
+                        }
+                        g.pending -= 1;
+                        cv.notify_all();
+                    }
+                }
+                panic_guard.armed = false;
             }
         }
     };
-    std::thread::scope(|scope| {
-        for _ in 0..helper_slots.count {
-            let _ = std::thread::Builder::new().spawn_scoped(scope, drain_queue);
+
+    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 12;
+    drain_until(INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS);
+    {
+        let g = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.err.is_some() || g.pending == 0 {
+            drop(g);
+            if let Some(err) = queue
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .err
+            {
+                return Err(err);
+            }
+            return Ok(());
         }
-        // Always execute work on the current thread too, so if OS thread
-        // creation fails under a low container PID limit we still drain cleanly.
-        drain_queue();
-    });
+    }
+
+    let desired_helpers = lpm_common::resources::effective_cpu_count()
+        .clamp(1, 4)
+        .saturating_sub(1);
+    let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
+    let drain = || drain_until(usize::MAX);
+    let helper_res = if helper_slots.count == 0 {
+        drain();
+        Ok(())
+    } else {
+        linux_helper_pool::run_with_helpers(helper_slots.count, &drain)
+    };
     drop(helper_slots);
-    if let Some(err) = first_error
+    if let Some(err) = queue
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .err
     {
         return Err(err);
     }
+    helper_res?;
     Ok(())
 }
 

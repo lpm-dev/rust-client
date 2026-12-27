@@ -683,7 +683,7 @@ impl GraphKey {
 
     /// Pre-compute the canonical `<safe_name>@<version>+<short_hex>` directory
     /// name from a validated 64-char lower-hex digest string.
-    pub(crate) fn canonical_dir_name_from_hex(
+    pub fn canonical_dir_name_from_hex(
         name: &str,
         version: &str,
         digest_hex: &str,

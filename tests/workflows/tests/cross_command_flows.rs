@@ -150,10 +150,9 @@ async fn an_install_interrupted_while_writing_a_patch_is_repaired_by_the_next_in
         .collect();
     assert_eq!(patched.len(), 1, "{patched:?}");
     let has_snapshot = patched[0].join(".lpm-tree-snapshot.json").exists()
-        || std::fs::read_to_string(patched[0].join(".lpm-link-meta.json"))
+        || lpm_store::v2::LinkMeta::read_from(&patched[0])
             .ok()
-            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .is_some_and(|meta| meta.get("tree_snapshot").is_some_and(|v| !v.is_null()));
+            .is_some_and(|meta| meta.has_tree_snapshot());
     assert!(has_snapshot);
     // What a write that stopped partway leaves below the package root.
     let residue = patched[0].join("node_modules/ms/lib/.partial-write");

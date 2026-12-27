@@ -2230,6 +2230,7 @@ pub(super) async fn run_online_fetch_phase(
                         readonly_files: reusable_object.readonly_files,
                         clean_package_root: reusable_object.clean_package_root,
                         no_optional_peers: reusable_object.no_optional_peers,
+                        no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
                     });
                     cached_link_jobs.push(p.unpacked_size, Arc::new(target));
                 }
@@ -2265,6 +2266,7 @@ pub(super) async fn run_online_fetch_phase(
                     readonly_files: reusable_object.readonly_files,
                     clean_package_root: reusable_object.clean_package_root,
                     no_optional_peers: reusable_object.no_optional_peers,
+                    no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
                 });
                 cached_link_jobs.push(p.unpacked_size, Arc::new(target));
             }
@@ -3579,6 +3581,8 @@ pub(super) async fn run_online_fetch_phase(
                                             readonly_files: reusable_object.readonly_files,
                                             clean_package_root: reusable_object.clean_package_root,
                                             no_optional_peers: reusable_object.no_optional_peers,
+                                            no_lifecycle_scripts: reusable_object
+                                                .no_lifecycle_scripts,
                                         });
                                     let store_c = std::sync::Arc::clone(store_v2);
                                     Some(spawn_v2_link_task(
@@ -8055,7 +8059,7 @@ async fn extract_v2_registry_response(
         && requested_weight <= 2
         && fetch_extract_limiter
             .as_ref()
-            .is_some_and(|limiter| limiter.permits == 4)
+            .is_some_and(|limiter| limiter.permits <= 4)
         && supplemental_permit.is_some();
     let (joined, supplemental) = if protect_critical_stream {
         let held_supplemental = supplemental_permit.take();

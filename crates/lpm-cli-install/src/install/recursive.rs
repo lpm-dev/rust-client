@@ -1705,6 +1705,7 @@ async fn run_selected_workspace_install(
                 &workspace.members,
                 &installed_paths,
                 shared_workspace_scan.as_ref(),
+                shared_virtual_store_created.is_some(),
             );
         }
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
@@ -2539,26 +2540,20 @@ pub fn explicit_workspace_install_concurrency(cli_override: Option<NonZeroUsize>
 /// Automatic lockfile-replay lane count, bounded by host CPU and memory.
 ///
 /// Targets are already scheduled in LPT order (`importer_replay_weight`
-/// descending), so heavy members (e.g. `@acme/expo`, `@acme/auth`) launch
-/// first without needing 16 simultaneous live member graphs in RAM on low-vCPU
-/// runners, while large hosts (`> 4` CPUs) retain full 16-lane parallelism.
+/// descending). Scaling by host CPUs and memory tier (`< 1 GiB` => `2..=4`,
+/// `< 4 GiB` => `2..=8`, `>= 4 GiB` => `(cpus * 4).clamp(4, 16)`, unknown
+/// memory => `cpus.clamp(2, 6)`) lets Wave 2 members dispatch their link jobs
+/// immediately instead of stalling behind Wave 1's largest packages while
+/// keeping memory pressure bounded on small containers.
 fn automatic_workspace_replay_concurrency(target_count: usize) -> usize {
     const ONE_GIB: u64 = 1024 * 1024 * 1024;
     const FOUR_GIB: u64 = 4 * ONE_GIB;
     let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-    let max_lanes = if cpus <= 4 {
-        let mem_cap = match lpm_common::resources::effective_memory_limit_bytes() {
-            Some(bytes) if bytes < ONE_GIB => 2,
-            Some(bytes) if bytes < FOUR_GIB => 4,
-            _ => 6,
-        };
-        cpus.clamp(2, mem_cap)
-    } else {
-        match lpm_common::resources::effective_memory_limit_bytes() {
-            Some(bytes) if bytes < ONE_GIB => 4,
-            Some(bytes) if bytes < FOUR_GIB => 8,
-            _ => 16,
-        }
+    let max_lanes = match lpm_common::resources::effective_memory_limit_bytes() {
+        Some(bytes) if bytes < ONE_GIB => cpus.clamp(2, 4),
+        Some(bytes) if bytes < FOUR_GIB => cpus.clamp(2, 8),
+        Some(_) => (cpus.saturating_mul(4)).clamp(4, 16),
+        None => cpus.clamp(2, 6),
     };
     max_lanes.min(target_count.max(1))
 }
@@ -2761,21 +2756,30 @@ fn finalize_workspace_virtual_stores_after_commit(
     members: &[lpm_workspace::WorkspaceMember],
     installed_paths: &[&Path],
     shared_scan: Option<&lpm_linker::v2::SharedWorkspaceScan>,
+    shared_store_created_fresh: bool,
 ) {
-    let prune_result = if let Some(scan) = shared_scan {
-        lpm_linker::v2::prune_shared_workspace_virtual_store_with_scan(workspace_root, scan)
-    } else {
-        let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
-        lpm_linker::v2::prune_shared_workspace_virtual_store(workspace_root, &all_member_dirs)
-    };
-    if let Err(error) = prune_result {
-        tracing::warn!("failed to prune stale entries in shared workspace virtual store: {error}");
+    if !shared_store_created_fresh {
+        let prune_result = if let Some(scan) = shared_scan {
+            lpm_linker::v2::prune_shared_workspace_virtual_store_with_scan(workspace_root, scan)
+        } else {
+            let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
+            lpm_linker::v2::prune_shared_workspace_virtual_store(workspace_root, &all_member_dirs)
+        };
+        if let Err(error) = prune_result {
+            tracing::warn!(
+                "failed to prune stale entries in shared workspace virtual store: {error}"
+            );
+        }
     }
     let global_cfg = lpm_cli_config::GlobalConfig::load();
     let cli_strict_override = crate::linker_config::current_strict_hoist_override();
     let shared_store_root = lpm_linker::v2::project_virtual_store_root(workspace_root);
     for member in members {
         if member.path == workspace_root || !installed_paths.contains(&member.path.as_path()) {
+            continue;
+        }
+        let local_store = lpm_linker::v2::project_virtual_store_root(&member.path);
+        if local_store.symlink_metadata().is_err() {
             continue;
         }
         let member_strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
