@@ -866,14 +866,18 @@ async fn run_inner(
     // invocations gate against the workspace root manifest, matching
     // the engine-check semantics (root manifest is the gate).
     if all && package_manifest_valid {
-        let root_package = workspace
-            .as_ref()
-            .map_or_else(
-                || package_manifest.as_deref(),
-                |workspace| Some(&workspace.root_package),
-            )
-            .expect("valid package manifest was checked above");
-        checks.extend(check_manifest_compat(root_package));
+        let (root_dir, root_package) = workspace.as_ref().map_or_else(
+            || {
+                (
+                    project_dir,
+                    package_manifest
+                        .as_deref()
+                        .expect("valid package manifest was checked above"),
+                )
+            },
+            |workspace| (workspace.root.as_path(), &workspace.root_package),
+        );
+        checks.extend(check_manifest_compat(root_dir, root_package));
     }
 
     // === Runtime ===

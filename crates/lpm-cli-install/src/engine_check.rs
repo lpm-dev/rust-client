@@ -1121,11 +1121,13 @@ fn compatible_node_selector_hint(required: &str) -> String {
 ///
 /// Renders each issue as a slim warning plus a dimmed `fix:` detail row.
 fn normalize_patch_rel_path(raw: &str) -> String {
-    let mut normalized = raw.replace('\\', "/");
-    while let Some(stripped) = normalized.strip_prefix("./") {
-        normalized = stripped.to_owned();
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.len() == normalized.len() {
+        normalized
+    } else {
+        trimmed.to_owned()
     }
-    normalized
 }
 
 fn pnpm_patch_entry_is_mirrored(project_dir: &Path, pkg: &PackageJson, key: &str) -> bool {
@@ -1176,7 +1178,7 @@ fn unhonored_workspace_yaml_patches(project_dir: &Path, pkg: &PackageJson) -> Op
     Some(entries)
 }
 
-fn filter_manifest_compat_issues(
+pub fn filter_manifest_compat_issues(
     project_dir: &Path,
     pkg: &PackageJson,
 ) -> Vec<lpm_workspace::ManifestCompatIssue> {

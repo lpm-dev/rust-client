@@ -2043,6 +2043,19 @@ impl LpmHome {
     }
 }
 
+#[cfg(not(windows))]
+fn cap_dir_identity(directory: &Dir) -> Result<HomeIdentity, LpmError> {
+    use cap_std::fs::MetadataExt as _;
+    let metadata = directory.dir_metadata().map_err(LpmError::Io)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn cap_dir_identity(directory: &Dir) -> Result<HomeIdentity, LpmError> {
+    use std::os::windows::io::AsRawHandle as _;
+    handle_identity(directory.as_raw_handle()).map_err(LpmError::Io)
+}
+
 /// The identity of the directory at `path`, links followed; `None` when it
 /// is something else.
 #[cfg(not(windows))]
@@ -2621,12 +2634,12 @@ fn collect_all_files(
     home: LpmHome,
     result: &mut Vec<TarballFile>,
 ) -> Result<(), LpmError> {
-    // A package's own `.npmignore` replaces gitignore inheritance, matching npm/pnpm.
+    // Matches npm-packlist: a member's own `.npmignore` replaces only that
+    // member's `.gitignore`, keeping ancestor ignore rules active (members can
+    // still re-include paths with `!pattern`).
     let ancestor_matchers = match canonical_root {
-        Some(root) if preferred_ignore_file(source_dir)? != Some(".npmignore") => {
-            load_ancestor_gitignores(root)?
-        }
-        _ => Vec::new(),
+        Some(root) => load_ancestor_gitignores(source_dir, root)?,
+        None => Vec::new(),
     };
     let mut matchers = Vec::new();
     collect_implicit_directory(
@@ -2644,7 +2657,7 @@ fn collect_all_files(
 fn is_publish_config_directory_of_ancestor(
     ancestor_dir: &Dir,
     ancestor_path: &Path,
-    canonical_root: &Path,
+    source_dir: &Dir,
 ) -> Result<bool, LpmError> {
     let Some(metadata) = safe_cap_metadata(ancestor_dir, Path::new("package.json"))? else {
         return Ok(false);
@@ -2667,19 +2680,22 @@ fn is_publish_config_directory_of_ancestor(
     let Ok(Some(rel_dir)) = publish_directory(&pkg_json) else {
         return Ok(false);
     };
-    Ok(lpm_workspace::is_same_directory(
-        &ancestor_path.join(rel_dir),
-        canonical_root,
-    ))
+    let Some(projected_dir) = open_cap_directory_path(ancestor_dir, &rel_dir)? else {
+        return Ok(false);
+    };
+    Ok(cap_dir_identity(&projected_dir)? == cap_dir_identity(source_dir)?)
 }
 
 fn load_ancestor_gitignores(
+    source_dir: &Dir,
     canonical_root: &Path,
 ) -> Result<Vec<ignore::gitignore::Gitignore>, LpmError> {
     if canonical_root.join(".git").symlink_metadata().is_ok() {
         return Ok(Vec::new());
     }
-    let Ok(Some(location)) = lpm_workspace::find_workspace_location(canonical_root) else {
+    let Some(location) = lpm_workspace::find_workspace_location(canonical_root)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    else {
         return Ok(Vec::new());
     };
     if location.undeclared_project.is_some()
@@ -2713,8 +2729,8 @@ fn load_ancestor_gitignores(
             Dir::open_ambient_dir(&ancestor, cap_std::ambient_authority()).map_err(LpmError::Io)?;
         // Under recursive workspace globs (e.g. `packages/**`), a built
         // `publishConfig.directory` can look like a workspace member; never apply
-        // ancestor `.gitignore` rules like `dist/` to it.
-        if is_publish_config_directory_of_ancestor(&dir, &ancestor, canonical_root)? {
+        // ancestor ignore rules like `dist/` to it.
+        if is_publish_config_directory_of_ancestor(&dir, &ancestor, source_dir)? {
             return Ok(Vec::new());
         }
         opened_ancestors.push((ancestor, dir));
@@ -2722,7 +2738,9 @@ fn load_ancestor_gitignores(
 
     let mut matchers = Vec::new();
     for (ancestor, dir) in opened_ancestors {
-        if let Some(matcher) = load_cap_ignore(&dir, &ancestor, ".gitignore")? {
+        if let Some(name) = preferred_ignore_file(&dir)?
+            && let Some(matcher) = load_cap_ignore(&dir, &ancestor, name)?
+        {
             matchers.push(matcher);
         }
     }
@@ -9235,7 +9253,8 @@ mod tests {
         );
         assert!(!built_files.iter().any(|f| f.path == "dev.sqlite"));
 
-        // 4. Member `.npmignore` opts out of ancestor `.gitignore` completely.
+        // 4. Member `.npmignore` replaces only the member's own `.gitignore`,
+        //    keeping ancestor rules active while allowing `!pattern` re-includes.
         let npmignore_dir = root.path().join("packages/with-npmignore");
         std::fs::create_dir_all(npmignore_dir.join("dist")).unwrap();
         let npmignore_pkg = serde_json::json!({"name": "with-npmignore", "version": "1.0.0"});
@@ -9244,9 +9263,11 @@ mod tests {
             npmignore_pkg.to_string(),
         )
         .unwrap();
+        std::fs::write(npmignore_dir.join(".gitignore"), "*.tmp\n").unwrap();
         std::fs::write(npmignore_dir.join(".npmignore"), "*.draft\n").unwrap();
         std::fs::write(npmignore_dir.join("dist/index.js"), "export const d = 4;\n").unwrap();
-        std::fs::write(npmignore_dir.join("keep.sqlite"), "intentional-asset").unwrap();
+        std::fs::write(npmignore_dir.join("keep.sqlite"), "secret-db").unwrap();
+        std::fs::write(npmignore_dir.join("kept.tmp"), "kept-by-npmignore-override").unwrap();
         std::fs::write(npmignore_dir.join("notes.draft"), "ignored-by-npmignore").unwrap();
         let npmignore_canon = npmignore_dir.canonicalize().unwrap();
         let npmignore_source = open_tarball_source_root(&npmignore_canon).unwrap();
@@ -9256,9 +9277,46 @@ mod tests {
             Some(&npmignore_canon),
         )
         .unwrap();
-        assert!(npmignore_files.iter().any(|f| f.path == "dist/index.js"));
-        assert!(npmignore_files.iter().any(|f| f.path == "keep.sqlite"));
+        assert!(
+            npmignore_files.iter().any(|f| f.path == "kept.tmp"),
+            "member .npmignore must replace member .gitignore: {npmignore_files:?}"
+        );
+        assert!(
+            !npmignore_files.iter().any(|f| f.path == "keep.sqlite"),
+            "root *.sqlite must stay excluded when member .npmignore only ignores *.draft: {npmignore_files:?}"
+        );
+        assert!(
+            !npmignore_files.iter().any(|f| f.path == "dist/index.js"),
+            "root dist/ must stay excluded until member .npmignore re-includes it: {npmignore_files:?}"
+        );
         assert!(!npmignore_files.iter().any(|f| f.path == "notes.draft"));
+
+        std::fs::write(
+            npmignore_dir.join(".npmignore"),
+            "*.draft\n!dist/\n!keep.sqlite\n",
+        )
+        .unwrap();
+        let reincluded_npmignore_files = collect_package_files_with_root(
+            &npmignore_pkg,
+            &npmignore_source,
+            Some(&npmignore_canon),
+        )
+        .unwrap();
+        assert!(
+            reincluded_npmignore_files
+                .iter()
+                .any(|f| f.path == "dist/index.js")
+        );
+        assert!(
+            reincluded_npmignore_files
+                .iter()
+                .any(|f| f.path == "keep.sqlite")
+        );
+        assert!(
+            !reincluded_npmignore_files
+                .iter()
+                .any(|f| f.path == "notes.draft")
+        );
 
         // 5. `publishConfig.directory` (`packages/lib/dist`) under recursive `packages/**`
         //    never inherits ancestor `.gitignore` rules (even when root ignores `dist/`
@@ -9345,6 +9403,123 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ancestor_npmignore_applies_and_overrides_ancestor_gitignore() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join(".npmignore"), "*.secret\n").unwrap();
+
+        let lib_dir = root.path().join("packages/lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib_pkg = serde_json::json!({"name": "lib", "version": "1.0.0"});
+        std::fs::write(lib_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(lib_dir.join("index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(lib_dir.join("credentials.secret"), "top-secret").unwrap();
+        std::fs::write(lib_dir.join("generated.build"), "ship-me").unwrap();
+        let lib_canon = lib_dir.canonicalize().unwrap();
+        let lib_source = open_tarball_source_root(&lib_canon).unwrap();
+
+        let files_with_npmignore_only =
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).unwrap();
+        assert!(
+            files_with_npmignore_only
+                .iter()
+                .any(|f| f.path == "index.js")
+        );
+        assert!(
+            !files_with_npmignore_only
+                .iter()
+                .any(|f| f.path == "credentials.secret")
+        );
+        assert!(
+            files_with_npmignore_only
+                .iter()
+                .any(|f| f.path == "generated.build")
+        );
+
+        // Root `.npmignore` must take precedence over root `.gitignore`.
+        std::fs::write(root.path().join(".gitignore"), "*.build\n").unwrap();
+        let files_with_both =
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).unwrap();
+        assert!(
+            files_with_both.iter().any(|f| f.path == "generated.build"),
+            "root .npmignore must override root .gitignore: {files_with_both:?}"
+        );
+        assert!(
+            !files_with_both
+                .iter()
+                .any(|f| f.path == "credentials.secret"),
+            "root .npmignore rules must still apply alongside root .gitignore: {files_with_both:?}"
+        );
+
+        // Malformed ancestor `.npmignore` must still fail closed.
+        std::fs::write(root.path().join(".npmignore"), b"\xff\xfe\n*.secret\n").unwrap();
+        assert!(
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).is_err(),
+            "invalid UTF-8 ancestor .npmignore must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_publish_config_directory_does_not_disable_ancestor_ignores() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"publishConfig":{"directory":"dist-link"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join(".gitignore"), "*.sqlite\n").unwrap();
+
+        let lib_dir = root.path().join("packages/lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib_pkg = serde_json::json!({"name": "lib", "version": "1.0.0"});
+        std::fs::write(lib_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(lib_dir.join("index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(lib_dir.join("dev.sqlite"), "secret-db").unwrap();
+        std::os::unix::fs::symlink(&lib_dir, root.path().join("dist-link")).unwrap();
+
+        let lib_canon = lib_dir.canonicalize().unwrap();
+        let lib_source = open_tarball_source_root(&lib_canon).unwrap();
+        let files =
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).unwrap();
+        assert!(files.iter().any(|f| f.path == "index.js"));
+        assert!(
+            !files.iter().any(|f| f.path == "dev.sqlite"),
+            "symlinked ancestor publishConfig.directory must not bypass ancestor ignores: {files:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_workspace_manifest_fails_closed_when_loading_ancestor_ignores() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws","private":true}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("pnpm-workspace.yaml"), "packages: [\n").unwrap();
+        std::fs::write(root.path().join(".gitignore"), "*.sqlite\n").unwrap();
+
+        let lib_dir = root.path().join("packages/lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib_pkg = serde_json::json!({"name": "lib", "version": "1.0.0"});
+        std::fs::write(lib_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(lib_dir.join("index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(lib_dir.join("dev.sqlite"), "secret-db").unwrap();
+
+        let lib_canon = lib_dir.canonicalize().unwrap();
+        let lib_source = open_tarball_source_root(&lib_canon).unwrap();
+        assert!(
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).is_err(),
+            "malformed workspace manifest must propagate instead of silently disabling ancestor ignores"
+        );
     }
 
     #[test]

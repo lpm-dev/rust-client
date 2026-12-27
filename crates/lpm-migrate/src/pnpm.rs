@@ -769,14 +769,15 @@ fn detect_format(version_value: &PnpmLockfileVersion) -> Result<PnpmFormat, LpmE
 
 /// Parse v9 key: `name@version` or `@scope/name@version`.
 ///
-/// Split at the last `@` that is not at position 0.
+/// Split at the `@` separating the package name from the version/URL so
+/// scoped tarball URLs (e.g. `https://.../@scope/pkg.tgz`) stay intact.
 fn parse_v9_key(key: &str) -> (String, String) {
-    split_at_last_at(clean_pnpm_key(key))
+    split_at_name_version_at(clean_pnpm_key(key))
 }
 
 /// Split a pnpm `<name>@<version>` (or `@scope/name@<version>`) key at the
 /// `@` separating package name from version. Uses the first `@` at index > 0
-/// so v6 `_peer@1.0.0` suffixes inside the version segment do not hijack the split.
+/// so `@` inside tarball URLs or v6 `_peer@1.0.0` suffixes does not hijack the split.
 fn split_at_name_version_at(s: &str) -> (String, String) {
     let at_pos = s
         .char_indices()
@@ -865,21 +866,6 @@ pub fn virtual_store_directory_name(key: &str) -> Result<String, LpmError> {
         )));
     }
     Ok(directory)
-}
-
-/// Split `"name@version"` at the last `@` that is not at position 0.
-fn split_at_last_at(s: &str) -> (String, String) {
-    // rfind '@' but skip position 0 (scoped package prefix)
-    let at_pos = s
-        .char_indices()
-        .rev()
-        .find(|&(i, c)| c == '@' && i > 0)
-        .map(|(i, _)| i);
-
-    match at_pos {
-        Some(pos) => (s[..pos].to_string(), s[pos + 1..].to_string()),
-        None => (s.to_string(), String::new()),
-    }
 }
 
 fn is_non_registry_spec_or_url(value: &str) -> bool {
@@ -1422,17 +1408,75 @@ packages:
     }
 
     #[test]
-    fn split_at_last_at_regular() {
-        let (name, ver) = split_at_last_at("express@4.22.1");
+    fn split_at_name_version_at_regular() {
+        let (name, ver) = split_at_name_version_at("express@4.22.1");
         assert_eq!(name, "express");
         assert_eq!(ver, "4.22.1");
     }
 
     #[test]
-    fn split_at_last_at_scoped() {
-        let (name, ver) = split_at_last_at("@babel/core@7.24.0");
+    fn split_at_name_version_at_scoped() {
+        let (name, ver) = split_at_name_version_at("@babel/core@7.24.0");
         assert_eq!(name, "@babel/core");
         assert_eq!(ver, "7.24.0");
+    }
+
+    #[test]
+    fn parse_v9_scoped_tarball_url_keys_match_normalized_dependency_edges() {
+        let (name, ver) = parse_v9_key(
+            "@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz(react@19.0.0)",
+        );
+        assert_eq!(name, "@scope/pkg");
+        assert_eq!(ver, "https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz");
+
+        let yaml = r#"
+lockfileVersion: '9.0'
+packages:
+  '@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz':
+    resolution: {integrity: sha512-scoped, tarball: https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz}
+  app@1.0.0:
+    resolution: {integrity: sha512-app}
+snapshots:
+  '@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz(react@19.0.0)': {}
+  app@1.0.0:
+    dependencies:
+      '@scope/pkg': https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz(react@19.0.0)
+      my-alias: '@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz(react@19.0.0)'
+"#;
+        let packages = parse_str(yaml).unwrap();
+        let scoped = packages.iter().find(|p| p.name == "@scope/pkg").unwrap();
+        assert_eq!(
+            scoped.version,
+            "https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz"
+        );
+        assert_eq!(
+            scoped.resolved.as_deref(),
+            Some("https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz")
+        );
+        assert_eq!(scoped.fetched_from, FetchedFrom::DependencySpec);
+
+        let (lockfile, skipped) = crate::normalize::to_lockfile(packages).unwrap();
+        assert!(skipped.is_empty());
+        let locked_scoped = lockfile
+            .packages
+            .iter()
+            .find(|p| p.name == "@scope/pkg")
+            .unwrap();
+        let locked_app = lockfile.packages.iter().find(|p| p.name == "app").unwrap();
+        assert!(
+            locked_app
+                .dependencies
+                .contains(&format!("{}@{}", locked_scoped.name, locked_scoped.version))
+        );
+        assert!(
+            locked_app
+                .dependencies
+                .contains(&format!("my-alias@{}", locked_scoped.version))
+        );
+        assert_eq!(
+            locked_app.alias_dependencies,
+            vec![["my-alias".to_string(), "@scope/pkg".to_string()]]
+        );
     }
 
     #[test]
