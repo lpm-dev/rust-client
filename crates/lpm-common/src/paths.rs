@@ -871,8 +871,11 @@ fn open_lock_file(lock_path: &Path) -> std::io::Result<std::fs::File> {
     match open_lock_file_nofollow(lock_path) {
         Ok(file) => Ok(file),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = lock_path.parent() {
-                crate::ensure_owner_only_state_dir_from_env(parent)?;
+            if let Some(parent) = lock_path.parent()
+                && !parent.as_os_str().is_empty()
+                && !crate::ensure_owner_only_store_dir_from_env(parent)?
+            {
+                std::fs::create_dir_all(parent)?;
             }
             open_lock_file_nofollow(lock_path)
         }
@@ -4040,6 +4043,70 @@ mod tests {
             let queued_res = try_with_shared_lock(&lock_path, || Ok::<_, LpmError>(77)).unwrap();
             assert_eq!(queued_res, None);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn acquire_exclusive_lock_creates_build_locks_through_symlinked_store_and_rejects_symlinked_security()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreLpmHome(Option<std::ffi::OsString>);
+        impl Drop for RestoreLpmHome {
+            fn drop(&mut self) {
+                unsafe {
+                    if let Some(prev) = self.0.take() {
+                        std::env::set_var("LPM_HOME", prev);
+                    } else {
+                        std::env::remove_var("LPM_HOME");
+                    }
+                }
+            }
+        }
+
+        let _guard = env_lock();
+        let _restore = RestoreLpmHome(std::env::var_os("LPM_HOME"));
+
+        let parent = TempDir::new().unwrap();
+        let lpm_home = parent.path().join("lpm-home");
+        let ext_store = parent.path().join("ext-store");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        std::fs::create_dir_all(&ext_store).unwrap();
+        std::fs::set_permissions(&ext_store, std::fs::Permissions::from_mode(0o775)).unwrap();
+        std::os::unix::fs::symlink(&ext_store, lpm_home.join("store")).unwrap();
+        unsafe {
+            std::env::set_var("LPM_HOME", &lpm_home);
+        }
+
+        let build_lock = lpm_home.join("store/v2/build-locks/deadbeef.lock");
+        let _lock = acquire_exclusive_lock(&build_lock)
+            .expect("build lock must succeed when LPM_HOME/store is a user-owned symlink");
+        assert!(ext_store.join("v2/build-locks/deadbeef.lock").is_file());
+        assert_eq!(
+            std::fs::symlink_metadata(&ext_store)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(ext_store.join("v2/build-locks"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let sec_victim = parent.path().join("sec-victim");
+        std::fs::create_dir_all(&sec_victim).unwrap();
+        std::os::unix::fs::symlink(&sec_victim, lpm_home.join("security")).unwrap();
+        assert!(
+            acquire_exclusive_lock(lpm_home.join("security/locks/audit.lock")).is_err(),
+            "non-store symlinks under LPM_HOME must remain rejected"
+        );
+        assert!(!sec_victim.join("locks").exists());
     }
 }
 

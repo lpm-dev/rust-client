@@ -8350,6 +8350,70 @@ fn invalidate_hardened_store_tier_clears_ancestor_cache_for_recovery_retries() {
 
 #[cfg(unix)]
 #[test]
+fn cached_store_tier_identity_mismatch_evicts_ancestor_cache_and_retightens_ancestors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let v2 = lpm_root.join("store/v2");
+    let ensure_tier = v2.join("objects");
+    let harden_tier = v2.join("links");
+
+    // Populate both tier caches and the ancestor cache.
+    crate::v2::fs_util::ensure_store_tier_dir_locked_once_for_root(Some(&lpm_root), &ensure_tier)
+        .unwrap();
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &harden_tier)
+        .unwrap();
+    assert!(
+        crate::v2::fs_util::harden_store_tier_once_if_present_for_root(
+            Some(&lpm_root),
+            &harden_tier
+        )
+        .unwrap()
+    );
+
+    // Widening `ensure_tier` triggers an identity mismatch in `ensure_store_tier_dir_locked_once`,
+    // which must evict the ancestor cache and re-tighten `store/v2`.
+    std::fs::set_permissions(&v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&ensure_tier, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::v2::fs_util::ensure_store_tier_dir_locked_once_for_root(Some(&lpm_root), &ensure_tier)
+        .unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&v2).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&ensure_tier)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // Replacing `harden_tier` with a new inode (even already 0o700) triggers an identity mismatch
+    // in `harden_store_tier_once_if_present`, which must also evict the ancestor cache.
+    std::fs::set_permissions(&v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let replacement = v2.join("links-new");
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir(&harden_tier).unwrap();
+    std::fs::rename(&replacement, &harden_tier).unwrap();
+    assert!(
+        crate::v2::fs_util::harden_store_tier_once_if_present_for_root(
+            Some(&lpm_root),
+            &harden_tier
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&v2).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn ensure_store_tier_dir_locked_allows_user_owned_symlinked_store_root() {
     use std::os::unix::fs::PermissionsExt;
 

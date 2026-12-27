@@ -5804,3 +5804,56 @@ fn managed_runtime_bins_prepend_before_host_path_and_expand_bin_read_roots() {
         "absent PATH must retain system fallback dirs after managed runtime bins: {fallback_paths:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn build_key_lock_acquires_through_symlinked_store_and_rejects_world_writable_target() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let ext_store = parent.path().join("ext-store");
+    std::fs::create_dir_all(&lpm_root).unwrap();
+    std::fs::create_dir_all(&ext_store).unwrap();
+    std::fs::set_permissions(&ext_store, std::fs::Permissions::from_mode(0o775)).unwrap();
+    std::os::unix::fs::symlink(&ext_store, lpm_root.join("store")).unwrap();
+
+    let paths = lpm_store::v2::StoreV2Paths::at(lpm_root.join("store/v2"));
+    let _lock = acquire_build_key_lock_for_root(Some(&lpm_root), &paths, "0123456789abcdef")
+        .expect("build key lock must succeed through a user-owned symlinked store");
+    assert!(
+        ext_store
+            .join("v2/build-locks/0123456789abcdef.lock")
+            .is_file()
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&ext_store)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(ext_store.join("v2/build-locks"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // A world-writable store symlink target is refused even if `build-locks` already exists.
+    let lpm_root_ww = parent.path().join("lpm-home-ww");
+    let ext_ww = parent.path().join("ext-ww");
+    std::fs::create_dir_all(&lpm_root_ww).unwrap();
+    std::fs::create_dir_all(ext_ww.join("v2/build-locks")).unwrap();
+    std::fs::set_permissions(&ext_ww, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::os::unix::fs::symlink(&ext_ww, lpm_root_ww.join("store")).unwrap();
+
+    let ww_paths = lpm_store::v2::StoreV2Paths::at(lpm_root_ww.join("store/v2"));
+    assert!(
+        acquire_build_key_lock_for_root(Some(&lpm_root_ww), &ww_paths, "0123456789abcdef").is_err(),
+        "world-writable symlinked store must be refused for build key locks"
+    );
+}

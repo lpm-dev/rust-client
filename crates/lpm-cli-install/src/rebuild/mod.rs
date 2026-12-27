@@ -1603,7 +1603,14 @@ async fn run_under_store_lock(
             result.build_cache.bypassed += 1;
         }
         let _build_key_lock = if let Some(key) = build_key.as_ref() {
-            match lpm_common::acquire_exclusive_lock(virtual_store.paths().build_lock_path(key)) {
+            let lpm_root = lpm_common::LpmRoot::from_env()
+                .ok()
+                .map(|root| root.root().to_path_buf());
+            match acquire_build_key_lock_for_root(
+                lpm_root.as_deref(),
+                virtual_store.paths(),
+                key.as_str(),
+            ) {
                 Ok(lock) => Some(lock),
                 Err(error) => {
                     tracing::warn!(
@@ -2010,6 +2017,17 @@ async fn run_under_store_lock(
             built_packages,
         })
     }
+}
+
+fn acquire_build_key_lock_for_root(
+    lpm_root: Option<&Path>,
+    paths: &lpm_store::v2::StoreV2Paths,
+    key: &str,
+) -> Result<lpm_common::ExclusiveLockHandle, LpmError> {
+    if let Some(root) = lpm_root {
+        lpm_common::ensure_owner_only_store_dir(root, paths.build_locks_root())?;
+    }
+    lpm_common::acquire_exclusive_lock(paths.build_lock_path_for_key(key))
 }
 
 fn managed_runtime_bin_dirs(hint: &lpm_runner::bin_path::ManagedRuntimeHint) -> Vec<PathBuf> {

@@ -271,6 +271,23 @@ fn hardened_store_tiers()
 /// directory with the same `(dev, ino)`, falling back to full hardening if
 /// the directory was removed, widened, or replaced.
 pub(crate) fn ensure_store_tier_dir_locked_once(path: &Path) -> std::io::Result<()> {
+    ensure_store_tier_dir_locked_once_with(path, || ensure_store_tier_dir_locked(path))
+}
+
+#[cfg(test)]
+pub(crate) fn ensure_store_tier_dir_locked_once_for_root(
+    lpm_root: Option<&Path>,
+    path: &Path,
+) -> std::io::Result<()> {
+    ensure_store_tier_dir_locked_once_with(path, || {
+        ensure_store_tier_dir_locked_for_root(lpm_root, path)
+    })
+}
+
+fn ensure_store_tier_dir_locked_once_with(
+    path: &Path,
+    ensure: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::sync::PoisonError;
 
     let cached_identity = ensured_store_tiers()
@@ -282,12 +299,9 @@ pub(crate) fn ensure_store_tier_dir_locked_once(path: &Path) -> std::io::Result<
         if read_verified_tier_identity(path) == Some(expected) {
             return Ok(());
         }
-        ensured_store_tiers()
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(path);
+        invalidate_hardened_store_tier(path);
     }
-    ensure_store_tier_dir_locked(path)?;
+    ensure()?;
     if let Some(identity) = read_verified_tier_identity(path) {
         ensured_store_tiers()
             .write()
@@ -324,6 +338,23 @@ pub(crate) fn harden_store_tier_once(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn harden_store_tier_once_if_present(path: &Path) -> std::io::Result<bool> {
+    harden_store_tier_once_if_present_with(path, || ensure_store_tier_dir_locked(path))
+}
+
+#[cfg(test)]
+pub(crate) fn harden_store_tier_once_if_present_for_root(
+    lpm_root: Option<&Path>,
+    path: &Path,
+) -> std::io::Result<bool> {
+    harden_store_tier_once_if_present_with(path, || {
+        ensure_store_tier_dir_locked_for_root(lpm_root, path)
+    })
+}
+
+fn harden_store_tier_once_if_present_with(
+    path: &Path,
+    ensure: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
     use std::sync::PoisonError;
 
     let cached_identity = hardened_store_tiers()
@@ -335,16 +366,13 @@ pub(crate) fn harden_store_tier_once_if_present(path: &Path) -> std::io::Result<
         if read_verified_tier_identity(path) == Some(expected) {
             return Ok(true);
         }
-        hardened_store_tiers()
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(path);
+        invalidate_hardened_store_tier(path);
     }
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         _ => {}
     }
-    ensure_store_tier_dir_locked(path)?;
+    ensure()?;
     if let Some(identity) = read_verified_tier_identity(path) {
         hardened_store_tiers()
             .write()

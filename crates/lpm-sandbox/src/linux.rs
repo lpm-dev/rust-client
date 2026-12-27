@@ -787,7 +787,7 @@ fn build_parent_side_ruleset(
 }
 
 /// Resolve an approved Unix socket path for Landlock `ResolveUnix` while
-/// refusing relative paths or symlinks under script-writable directories.
+/// refusing relative paths or any symlink hop under script-writable directories.
 fn resolve_approved_unix_socket_path(
     socket: &std::path::Path,
     writable_roots: &[std::path::PathBuf],
@@ -795,40 +795,91 @@ fn resolve_approved_unix_socket_path(
     if !socket.is_absolute() {
         return Err("only an absolute path names a socket".to_owned());
     }
-    if let Some(link) = symlink_under_writable_root(socket, writable_roots) {
-        return Err(format!(
-            "it resolves through {}, a link lifecycle scripts can change",
-            link.display()
-        ));
+    const MAXSYMLINKS: usize = 40;
+    enum PathStep {
+        Root,
+        Parent,
+        Normal(std::ffi::OsString),
+        RequireDir,
     }
-    std::fs::canonicalize(socket).map_err(|error| error.to_string())
-}
 
-fn symlink_under_writable_root(
-    path: &std::path::Path,
-    writable_roots: &[std::path::PathBuf],
-) -> Option<std::path::PathBuf> {
-    let mut prefix = std::path::PathBuf::with_capacity(path.as_os_str().len());
-    for component in path.components() {
-        prefix.push(component);
-        let is_link = std::fs::symlink_metadata(&prefix)
-            .is_ok_and(|metadata| metadata.file_type().is_symlink());
-        if !is_link {
-            continue;
-        }
-        let location = prefix
-            .parent()
-            .and_then(|parent| std::fs::canonicalize(parent).ok())
-            .zip(prefix.file_name())
-            .map(|(parent, name)| parent.join(name));
-        if location
-            .as_ref()
-            .is_some_and(|location| writable_roots.iter().any(|root| location.starts_with(root)))
+    fn push_front_components(
+        queue: &mut std::collections::VecDeque<PathStep>,
+        path: &std::path::Path,
+    ) {
+        if path != std::path::Path::new("/")
+            && std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).ends_with(b"/")
         {
-            return location;
+            queue.push_front(PathStep::RequireDir);
+        }
+        for component in path.components().rev() {
+            match component {
+                std::path::Component::RootDir => queue.push_front(PathStep::Root),
+                std::path::Component::ParentDir => queue.push_front(PathStep::Parent),
+                std::path::Component::CurDir => queue.push_front(PathStep::RequireDir),
+                std::path::Component::Normal(name) => {
+                    queue.push_front(PathStep::Normal(name.to_os_string()));
+                }
+                std::path::Component::Prefix(_) => {}
+            }
         }
     }
-    None
+
+    let mut remaining = std::collections::VecDeque::new();
+    push_front_components(&mut remaining, socket);
+
+    let mut resolved = std::path::PathBuf::from("/");
+    let mut is_dir = true;
+    let mut symlinks_followed = 0usize;
+
+    while let Some(step) = remaining.pop_front() {
+        match step {
+            PathStep::Root => {
+                resolved = std::path::PathBuf::from("/");
+                is_dir = true;
+            }
+            PathStep::Parent => {
+                if !is_dir {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string());
+                }
+                resolved.pop();
+                is_dir = true;
+            }
+            PathStep::RequireDir => {
+                if !is_dir {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string());
+                }
+            }
+            PathStep::Normal(name) => {
+                if !is_dir {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string());
+                }
+                resolved.push(&name);
+                let metadata =
+                    std::fs::symlink_metadata(&resolved).map_err(|error| error.to_string())?;
+                if metadata.file_type().is_symlink() {
+                    if writable_roots.iter().any(|root| resolved.starts_with(root)) {
+                        return Err(format!(
+                            "it resolves through {}, a link lifecycle scripts can change",
+                            resolved.display()
+                        ));
+                    }
+                    symlinks_followed += 1;
+                    if symlinks_followed > MAXSYMLINKS {
+                        return Err(std::io::Error::from_raw_os_error(libc::ELOOP).to_string());
+                    }
+                    let target =
+                        std::fs::read_link(&resolved).map_err(|error| error.to_string())?;
+                    resolved.pop();
+                    push_front_components(&mut remaining, &target);
+                } else {
+                    is_dir = metadata.is_dir();
+                }
+            }
+        }
+    }
+
+    Ok(resolved)
 }
 
 fn rule_access_bits(access: RuleAccess, abi: ABI, is_file: bool) -> BitFlags<AccessFs> {
@@ -1600,5 +1651,77 @@ mod tests {
         let rel_err = resolve_approved_unix_socket_path(std::path::Path::new("rel.sock"), &[])
             .expect_err("relative socket path must be refused");
         assert!(rel_err.contains("absolute"), "unexpected error: {rel_err}");
+    }
+
+    #[test]
+    fn approved_unix_socket_rejects_multi_hop_symlink_passing_through_writable_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let safe = root.join("safe");
+        let outside = root.join("agent-runtime");
+        let writable = root.join("writable-cache");
+        std::fs::create_dir_all(&safe).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&writable).unwrap();
+
+        let real_socket = outside.join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real_socket).unwrap();
+
+        // Multi-hop symlink outside writable root -> symlink inside writable root -> real socket.
+        let writable_hop = writable.join("hop.sock");
+        std::os::unix::fs::symlink(&real_socket, &writable_hop).unwrap();
+        let outer_abs_link = safe.join("agent-abs.sock");
+        std::os::unix::fs::symlink(&writable_hop, &outer_abs_link).unwrap();
+        let err =
+            resolve_approved_unix_socket_path(&outer_abs_link, std::slice::from_ref(&writable))
+                .expect_err("multi-hop symlink traversing a writable root must be refused");
+        assert!(
+            err.contains("a link lifecycle scripts can change"),
+            "unexpected error: {err}"
+        );
+
+        // Relative multi-hop symlink traversing into writable root.
+        let outer_rel_link = safe.join("agent-rel.sock");
+        std::os::unix::fs::symlink("../writable-cache/hop.sock", &outer_rel_link).unwrap();
+        let rel_err =
+            resolve_approved_unix_socket_path(&outer_rel_link, std::slice::from_ref(&writable))
+                .expect_err("relative multi-hop symlink into a writable root must be refused");
+        assert!(
+            rel_err.contains("a link lifecycle scripts can change"),
+            "unexpected error: {rel_err}"
+        );
+
+        // Multi-hop symlink whose target enters a symlinked directory inside writable root.
+        let writable_dir_hop = writable.join("dir-hop");
+        std::os::unix::fs::symlink(&outside, &writable_dir_hop).unwrap();
+        let outer_dir_link = safe.join("agent-via-dir.sock");
+        std::os::unix::fs::symlink(writable_dir_hop.join("agent.sock"), &outer_dir_link).unwrap();
+        let dir_err =
+            resolve_approved_unix_socket_path(&outer_dir_link, std::slice::from_ref(&writable))
+                .expect_err("symlink traversing a writable directory symlink must be refused");
+        assert!(
+            dir_err.contains("a link lifecycle scripts can change"),
+            "unexpected error: {dir_err}"
+        );
+
+        // Multi-hop symlink completely outside writable roots still resolves.
+        let safe_hop = safe.join("safe-hop.sock");
+        std::os::unix::fs::symlink(&real_socket, &safe_hop).unwrap();
+        let safe_chain = safe.join("safe-chain.sock");
+        std::os::unix::fs::symlink(&safe_hop, &safe_chain).unwrap();
+        let resolved =
+            resolve_approved_unix_socket_path(&safe_chain, std::slice::from_ref(&writable))
+                .expect("safe multi-hop symlink chain must resolve");
+        assert_eq!(resolved, real_socket);
+
+        // Symlink loop stops at MAXSYMLINKS.
+        let loop_a = safe.join("loop-a.sock");
+        let loop_b = safe.join("loop-b.sock");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        assert!(
+            resolve_approved_unix_socket_path(&loop_a, std::slice::from_ref(&writable)).is_err(),
+            "symlink loop must fail instead of recursing forever"
+        );
     }
 }
