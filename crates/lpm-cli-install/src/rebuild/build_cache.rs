@@ -876,7 +876,8 @@ pub(super) fn build_key_for_package(
         &package.store_path,
         &std::env::current_dir().ok()?,
     )
-    .without_pm_identity();
+    .without_pm_identity()
+    .with_npm_command("install");
     let mut phase_environments = Vec::with_capacity(package.scripts.len());
     let mut scripts = Vec::with_capacity(EXECUTED_INSTALL_PHASES.len());
     for phase in EXECUTED_INSTALL_PHASES {

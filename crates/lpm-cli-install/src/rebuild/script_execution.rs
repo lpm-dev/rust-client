@@ -263,7 +263,8 @@ impl PreparedPackageScripts {
             package_dir,
             &std::env::current_dir().map_err(|e| e.to_string())?,
         )
-        .without_pm_identity();
+        .without_pm_identity()
+        .with_npm_command("install");
         let mut dependency_read_dirs = if sandbox_options.build_cache_isolation {
             tools.isolated_build_read_dirs()
         } else {

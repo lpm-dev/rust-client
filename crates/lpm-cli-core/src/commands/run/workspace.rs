@@ -885,7 +885,8 @@ pub async fn run_workspace(
                 }
                 // A dependent runs next, so it must see the refreshed copies.
                 // Skip refresh if a stop signal already arrived.
-                let refreshed = if signals.is_stopped() {
+                let refresh_skipped = signals.is_stopped();
+                let refreshed = if refresh_skipped {
                     false
                 } else {
                     settle_refresh(
@@ -907,7 +908,7 @@ pub async fn run_workspace(
                     &mut failed_task_summaries,
                     &ws_graph.members[idx].name,
                     &report,
-                    refreshed,
+                    refreshed || refresh_skipped,
                     env_mode,
                     extra_args,
                 );
@@ -987,7 +988,8 @@ pub async fn run_workspace(
                             )?;
                             // Before the member counts as done, so a
                             // dependent never starts on stale copies.
-                            let refreshed = if worker_signals.is_stopped() {
+                            let refresh_skipped = worker_signals.is_stopped();
+                            let refreshed = if refresh_skipped {
                                 false
                             } else {
                                 settle_refresh(
@@ -1012,18 +1014,20 @@ pub async fn run_workspace(
                             } else {
                                 None
                             };
-                            Ok((report, identities, refreshed))
+                            Ok((report, identities, refreshed, refresh_skipped))
                         })
                     })
                 },
-                |idx, (report, identities, refreshed), (completed_identities, completed_states)| {
+                |idx,
+                 (report, identities, refreshed, refresh_skipped),
+                 (completed_identities, completed_states)| {
                     completed_identities[idx] = identities;
                     completed_states[idx] = Some(member_task_states(&report, refreshed));
                     collect_failed_task_summaries(
                         &mut failed_task_summaries,
                         &ws_graph.members[idx].name,
                         &report,
-                        refreshed,
+                        refreshed || refresh_skipped,
                         env_mode,
                         extra_args,
                     );
@@ -1039,19 +1043,50 @@ pub async fn run_workspace(
         }
     }
 
-    signals.check()?;
-    let elapsed = start.elapsed();
-    let total_succeeded = succeeded.load(Ordering::Relaxed);
-    let has_failed = failed_flag.load(Ordering::Relaxed);
+    let summary = WorkspaceRunSummary {
+        total,
+        succeeded: succeeded.load(Ordering::Relaxed),
+        has_failed: failed_flag.load(Ordering::Relaxed),
+        interrupted: signals.is_stopped(),
+        elapsed: start.elapsed(),
+        failed_tasks: failed_task_summaries,
+        injected_copies: std::mem::take(
+            &mut *injected_copies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
+    };
+    finalize_workspace_run(summary, json_output, signals.check(), |json| {
+        println!("{}", serde_json::to_string_pretty(json).unwrap());
+    })
+}
+
+struct WorkspaceRunSummary {
+    total: usize,
+    succeeded: usize,
+    has_failed: bool,
+    interrupted: bool,
+    elapsed: std::time::Duration,
+    failed_tasks: Vec<serde_json::Value>,
+    injected_copies: super::sync_injected::RefreshReport,
+}
+
+fn finalize_workspace_run(
+    mut summary: WorkspaceRunSummary,
+    json_output: bool,
+    signal_result: Result<(), LpmError>,
+    mut emit_json: impl FnMut(&serde_json::Value),
+) -> Result<(), LpmError> {
+    let interrupted = summary.interrupted || signal_result.is_err();
     if json_output {
         let mut json = serde_json::json!({
-            "success": !has_failed,
-            "packages": total,
-            "succeeded": total_succeeded,
-            "duration_ms": elapsed.as_millis() as u64,
+            "success": !summary.has_failed && !interrupted,
+            "packages": summary.total,
+            "succeeded": summary.succeeded,
+            "duration_ms": summary.elapsed.as_millis() as u64,
         });
-        if !failed_task_summaries.is_empty() {
-            failed_task_summaries.sort_by(|a, b| {
+        if !summary.failed_tasks.is_empty() {
+            summary.failed_tasks.sort_by(|a, b| {
                 let a_key = (
                     a["package"].as_str().unwrap_or(""),
                     a["task"].as_str().unwrap_or(""),
@@ -1062,15 +1097,10 @@ pub async fn run_workspace(
                 );
                 a_key.cmp(&b_key)
             });
-            json["failed_tasks"] = serde_json::Value::Array(failed_task_summaries);
+            json["failed_tasks"] = serde_json::Value::Array(summary.failed_tasks);
         }
-        let injected_copies = std::mem::take(
-            &mut *injected_copies
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
-        if !injected_copies.is_empty() {
-            json["injected_copies"] = injected_copies.to_json();
+        if !summary.injected_copies.is_empty() {
+            json["injected_copies"] = summary.injected_copies.to_json();
         }
         let stripped_env = lpm_common::child_env::stripped_inherited_env_names_for_policy(
             lpm_runner::shell::active_child_env_policy(),
@@ -1079,15 +1109,18 @@ pub async fn run_workspace(
             json["stripped_env"] = serde_json::json!(stripped_env);
         }
         lpm_common::secret_mask::mask_json_values_only(&mut json);
-        println!("{}", serde_json::to_string_pretty(&json).unwrap());
-    } else {
+        emit_json(&json);
+    } else if !interrupted {
         install_ui::done_untrusted(&format!(
-            "{total} packages, {total_succeeded} succeeded ({:.1}s)",
-            elapsed.as_secs_f64()
+            "{} packages, {} succeeded ({:.1}s)",
+            summary.total,
+            summary.succeeded,
+            summary.elapsed.as_secs_f64()
         ));
     }
 
-    if has_failed {
+    signal_result?;
+    if summary.has_failed {
         Err(LpmError::ExitCode(1))
     } else {
         Ok(())
@@ -1832,5 +1865,36 @@ mod tests {
 
         assert_eq!(dependencies.get("build"), Some(&vec![upstream]));
         assert!(!dependencies.contains_key("deploy"));
+    }
+
+    #[test]
+    fn interrupted_workspace_json_run_emits_summary_before_returning_signal_exit_code() {
+        let mut emitted = None;
+        let result = finalize_workspace_run(
+            WorkspaceRunSummary {
+                total: 3,
+                succeeded: 1,
+                has_failed: false,
+                interrupted: true,
+                elapsed: std::time::Duration::from_millis(42),
+                failed_tasks: Vec::new(),
+                injected_copies: super::super::sync_injected::RefreshReport::default(),
+            },
+            true,
+            Err(LpmError::ExitCode(130)),
+            |json| {
+                emitted = Some(json.clone());
+            },
+        );
+
+        assert!(
+            matches!(result, Err(LpmError::ExitCode(130))),
+            "expected signal exit code 130, got {result:?}"
+        );
+        let json = emitted.expect("interrupted --json run must emit a JSON summary");
+        assert_eq!(json["success"], false);
+        assert_eq!(json["packages"], 3);
+        assert_eq!(json["succeeded"], 1);
+        assert_eq!(json["duration_ms"], 42);
     }
 }

@@ -1506,7 +1506,7 @@ pub async fn run(
         )?)
     };
     let requested_port = port;
-    let (port, mut single_port_lease) = resolve_dev_port(port, has_services);
+    let (port, single_port_lease) = resolve_dev_port(port, has_services);
     if tunnel
         && !no_inspect
         && let Some(inspect_port) = inspect_port
@@ -2945,13 +2945,14 @@ pub async fn run(
     } else {
         None
     };
-    let (child_port_hint, mut internal_port_lease) = if https {
+    let (child_port_hint, internal_port_lease) = if https {
         let (internal_port, lease) =
             find_internal_dev_port_excluding_with_lease(port, explicit_inspector_port)?;
         (internal_port, lease)
     } else {
         (port, None)
     };
+    let mut port_leases = SingleServicePortLeases::new(single_port_lease, internal_port_lease);
     let child_requested_port = if https {
         Some(child_port_hint)
     } else {
@@ -3050,16 +3051,12 @@ pub async fn run(
         Some(Ok(None)) | None => None,
         Some(Err(error)) => {
             let _ = script_handle.await;
+            drop(port_leases);
             let result =
                 release_proxy_lease_after(Err(LpmError::Script(error)), &proxy_lease).await;
             return release_hosts_file_after(result, hosts_file_lease);
         }
     };
-    // Release startup port leases once the dev server has bound its listening
-    // endpoint (or endpoint discovery settled) so frameworks that pick their own
-    // port (e.g. Vite on 5173) do not keep port 3000 reserved for other sessions.
-    let _ = single_port_lease.take();
-    let _ = internal_port_lease.take();
 
     let setup_result = async {
         let mut frontends = None;
@@ -3067,6 +3064,12 @@ pub async fn run(
             let endpoint_owner_pid = endpoint.owner_pid;
             let endpoint_owner_identity = endpoint.owner_identity;
             let child_target = endpoint.target;
+            // Release the child's startup lease once it has bound its endpoint
+            // (so frameworks that choose their own port do not hold the default
+            // port). Under --https, keep the public port lease until the HTTPS
+            // frontend listener has bound below. When discovery timed out with
+            // `Ok(None)`, keep leases alive until the child exits.
+            port_leases.release_after_child_bound(https);
             let active_frontends = start_single_service_frontends(
                 project_dir,
                 child_target.clone(),
@@ -3077,6 +3080,7 @@ pub async fn run(
                 tls_material.as_ref(),
             )
             .await?;
+            port_leases.release_after_frontends_bound();
             let target = active_frontends.local_target.clone();
             if tunnel {
                 let tunnel_token = token
@@ -3263,6 +3267,7 @@ pub async fn run(
             (script_result, Ok(()), TunnelTaskLeft(None))
         };
     drop(frontends);
+    drop(port_leases);
     session_record.release();
     let result = release_proxy_lease_after(script_result, &proxy_lease).await;
     let result = release_hosts_file_after(result, hosts_file_lease);
@@ -4910,6 +4915,35 @@ fn format_dev_webhook_line(
 /// macOS is more lenient but we still warn to avoid confusion.
 fn is_privileged_port(port: u16) -> bool {
     port < 1024
+}
+
+struct SingleServicePortLeases {
+    public_port_lease: Option<lpm_runner::ports::PortLease>,
+    internal_port_lease: Option<lpm_runner::ports::PortLease>,
+}
+
+impl SingleServicePortLeases {
+    fn new(
+        public_port_lease: Option<lpm_runner::ports::PortLease>,
+        internal_port_lease: Option<lpm_runner::ports::PortLease>,
+    ) -> Self {
+        Self {
+            public_port_lease,
+            internal_port_lease,
+        }
+    }
+
+    fn release_after_child_bound(&mut self, https: bool) {
+        let _ = self.internal_port_lease.take();
+        if !https {
+            let _ = self.public_port_lease.take();
+        }
+    }
+
+    fn release_after_frontends_bound(&mut self) {
+        let _ = self.public_port_lease.take();
+        let _ = self.internal_port_lease.take();
+    }
 }
 
 fn resolve_dev_port(
@@ -6746,6 +6780,64 @@ mod tests {
         assert_eq!(error.error_code(), "dev");
         assert!(error.to_string().contains("requires a plain HTTP child"));
         assert!(error.to_string().contains("https://127.0.0.1:5173/"));
+    }
+
+    #[test]
+    fn single_service_port_leases_keep_https_public_port_until_frontends_bind_and_hold_on_slow_startup()
+     {
+        let public_port = lpm_runner::ports::find_available_port(43_000).unwrap();
+        let internal_port = lpm_runner::ports::find_available_port(public_port + 1).unwrap();
+        let public_lease = lpm_runner::ports::try_reserve_port(public_port)
+            .unwrap()
+            .expect("public port lease");
+        let internal_lease = lpm_runner::ports::try_reserve_port(internal_port)
+            .unwrap()
+            .expect("internal port lease");
+
+        let mut leases = SingleServicePortLeases::new(Some(public_lease), Some(internal_lease));
+
+        // Under --https, once the child binds its internal port, the internal
+        // lease is released while the public HTTPS port stays reserved until
+        // the public frontend listener binds.
+        leases.release_after_child_bound(true);
+        let reacquired_internal = lpm_runner::ports::try_reserve_port(internal_port)
+            .unwrap()
+            .expect("internal port lease should be released after child binds");
+        drop(reacquired_internal);
+        assert!(
+            lpm_runner::ports::try_reserve_port(public_port)
+                .unwrap()
+                .is_none(),
+            "public HTTPS port lease must remain held until frontends bind"
+        );
+        // Because PortLease is a lockfile reservation, binding the public port
+        // succeeds while the lease is still held.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, public_port))
+            .expect("lockfile port lease must not block binding the public port");
+        leases.release_after_frontends_bound();
+        drop(listener);
+        let reacquired_public = lpm_runner::ports::try_reserve_port(public_port)
+            .unwrap()
+            .expect("public port lease should be released after frontends bind");
+        drop(reacquired_public);
+
+        // Plain HTTP slow startup (`Ok(None)`): neither release hook runs, so
+        // the port stays leased until `leases` drops on child exit.
+        let slow_lease = lpm_runner::ports::try_reserve_port(public_port)
+            .unwrap()
+            .expect("slow startup port lease");
+        let slow_leases = SingleServicePortLeases::new(Some(slow_lease), None);
+        assert!(
+            lpm_runner::ports::try_reserve_port(public_port)
+                .unwrap()
+                .is_none(),
+            "port lease must stay held while a slow child is still starting"
+        );
+        drop(slow_leases);
+        let after_exit = lpm_runner::ports::try_reserve_port(public_port)
+            .unwrap()
+            .expect("port lease must be released when the child exits");
+        drop(after_exit);
     }
 
     #[cfg(unix)]

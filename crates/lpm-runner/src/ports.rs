@@ -1658,17 +1658,20 @@ fn stop_child_process_tree_within(
         // window for captured descendants before escalating to SIGKILL.
         wait_for_descendants_exit_until(root_pid, &snapshot.identities, deadline);
     }
-    // Only rescan descendants while the root child is still unreaped; once reaped,
-    // `root_pid` may have been reused by an unrelated process.
+    // Only rescan descendants or signal the detached group while the root child
+    // is still unreaped; once reaped, `root_pid` (and therefore `pgid`) may
+    // have been reused by an unrelated process. Surviving tracked descendants
+    // when `child_exited` is true are escalated by identity below.
     if !child_exited {
         let remaining = descendant_process_snapshot(root_pid);
         snapshot.identities.extend(remaining.identities);
         snapshot.uncertain_descendants |= remaining.uncertain_descendants;
-    }
-    if let Some(pgid) = detached_pgid {
-        // SAFETY: Best-effort group escalation for any remaining processes in our detached group.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
+        if let Some(pgid) = detached_pgid {
+            // SAFETY: `child` is still unreaped, so `pgid` cannot have been
+            // recycled and still names our `setsid` child's detached group.
+            unsafe {
+                libc::kill(-pgid, libc::SIGKILL);
+            }
         }
     }
     let mut failures = usize::from(snapshot.uncertain_descendants);
@@ -7764,6 +7767,66 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
         assert!(
             cleaned.exists(),
             "descendant cleanup handler must finish within grace before SIGKILL"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_stop_escalates_surviving_descendant_by_identity_after_leader_exits() {
+        use std::os::unix::process::CommandExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let grandchild_pid_file = dir.path().join("grandchild.pid");
+        let ready = dir.path().join("ready");
+        let script = format!(
+            "sh -c 'trap \"\" TERM; echo $$ > {pid_file}; echo ok > {ready}; while :; do sleep 0.05; done' & \
+             trap 'exit 0' TERM; while :; do sleep 0.05; done",
+            pid_file = grandchild_pid_file.display(),
+            ready = ready.display(),
+        );
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        // SAFETY: `setsid` is async-signal-safe and places the child in a detached process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ready.exists() && std::time::Instant::now() < wait_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "detached grandchild did not become ready");
+        let grandchild_pid: u32 = std::fs::read_to_string(&grandchild_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let grandchild_id =
+            process_identity_for_pid(grandchild_pid).expect("grandchild should be alive");
+
+        stop_child_process_tree_within(
+            &mut child,
+            libc::SIGTERM,
+            std::time::Duration::from_millis(150),
+            true,
+        )
+        .expect("detached stop should succeed");
+
+        let check_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while process_identity_for_pid(grandchild_pid).as_ref() == Some(&grandchild_id)
+            && std::time::Instant::now() < check_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_ne!(
+            process_identity_for_pid(grandchild_pid).as_ref(),
+            Some(&grandchild_id),
+            "surviving grandchild must be terminated by identity after detached leader exits"
         );
     }
 

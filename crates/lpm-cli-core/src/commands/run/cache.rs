@@ -874,6 +874,7 @@ fn evaluate_non_fs_cache_contract(
     child_env.extend(
         inherited_env
             .iter()
+            .filter(|(key, _)| !lpm_runner::npm_context::is_managed_key(key.as_os_str()))
             .filter(|(key, _)| {
                 cache_env
                     .as_ref()
@@ -2517,6 +2518,69 @@ mod tests {
         assert_ne!(
             strict_contract.non_fs_contract_digest, relaxed_contract.non_fs_contract_digest,
             "StrictScrub and ProjectCommand non-fs contract digests must differ"
+        );
+    }
+
+    #[test]
+    fn task_cache_key_ignores_inherited_managed_npm_config_and_bin_keys() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"cache-npm-managed","version":"1.0.0","scripts":{"build":"echo ok"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("lpm.json"),
+            r#"{"tasks":{"build":{"cache":true,"outputs":["dist/**"],"inputs":["package.json"]}}}"#,
+        )
+        .unwrap();
+        let hint = lpm_runner::bin_path::ManagedRuntimeHint::default();
+
+        let key_without_outer = {
+            let _env = crate::test_env::ScopedEnv::update([
+                ("npm_package_config_outer_only", None),
+                ("npm_package_bin_outer_only", None),
+            ]);
+            prepare_cache_context_with_config(
+                project.path(),
+                None,
+                &[],
+                "build",
+                None,
+                &[],
+                &hint,
+                None,
+                None,
+            )
+            .unwrap()
+            .expect("cache context without outer npm keys")
+            .cache_key
+        };
+
+        let key_with_outer = {
+            let _env = crate::test_env::ScopedEnv::set([
+                ("npm_package_config_outer_only", "from-outer".into()),
+                ("npm_package_bin_outer_only", "./outer-bin.js".into()),
+            ]);
+            prepare_cache_context_with_config(
+                project.path(),
+                None,
+                &[],
+                "build",
+                None,
+                &[],
+                &hint,
+                None,
+                None,
+            )
+            .unwrap()
+            .expect("cache context with outer npm keys")
+            .cache_key
+        };
+
+        assert_eq!(
+            key_without_outer, key_with_outer,
+            "inherited npm_package_config_* / npm_package_bin_* keys stripped at spawn must not cause cache misses"
         );
     }
 }

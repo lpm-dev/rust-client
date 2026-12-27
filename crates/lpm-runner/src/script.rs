@@ -2019,10 +2019,11 @@ fn run_command_buffered_named_with_config(
         env_vars.insert_runtime(key.clone(), value.clone());
     }
     if !task_name.is_empty() {
-        env_vars.apply_npm_context(
+        env_vars.apply_npm_context_with_path(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
             task_name,
             command,
+            Some(&path),
         );
     }
     mark_script_child_env(&mut env_vars);
@@ -2226,10 +2227,11 @@ fn run_command_prefixed_named_with_config(
     let mut env_vars = loaded.layers.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
-        env_vars.apply_npm_context(
+        env_vars.apply_npm_context_with_path(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
             task_name,
             command,
+            Some(&path),
         );
     }
     mark_script_child_env(&mut env_vars);
@@ -2425,10 +2427,11 @@ fn run_command_named_with_envs_and_config(
         env_vars.insert_runtime(key.clone(), value.clone());
     }
     if !task_name.is_empty() {
-        env_vars.apply_npm_context(
+        env_vars.apply_npm_context_with_path(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
             task_name,
             command,
+            Some(&path),
         );
     }
     mark_script_child_env(&mut env_vars);
@@ -3143,10 +3146,11 @@ fn run_command_captured_named_with_config(
     let mut env_vars = loaded.layers.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
-        env_vars.apply_npm_context(
+        env_vars.apply_npm_context_with_path(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
             task_name,
             command,
+            Some(&path),
         );
     }
     mark_script_child_env(&mut env_vars);
@@ -5268,5 +5272,58 @@ mod tests {
             should_apply_dev_default_port(&empty, false, Some(&required_validator), dev_ctx, false),
             "default_port must still apply when schema requires PORT without a default"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lpm_json_task_runners_resolve_npm_node_execpath_from_child_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("node_modules/.bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_node = bin_dir.join("node");
+        fs::write(&fake_node, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"task-node-path","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let expected = fake_node.to_string_lossy().into_owned();
+        let print_cmd = "printf '%s' \"$npm_node_execpath\"";
+
+        let buffered =
+            run_task_command_buffered(dir.path(), "build", print_cmd, &[], None, &Unknown)
+                .expect("buffered task runner");
+        assert_eq!(buffered.stdout.trim(), expected);
+
+        let prefixed = run_task_command_prefixed(
+            dir.path(),
+            "build",
+            print_cmd,
+            &[],
+            None,
+            "pkg",
+            "",
+            &Unknown,
+        )
+        .expect("prefixed task runner");
+        assert_eq!(prefixed.stdout.trim(), expected);
+
+        let captured =
+            run_task_command_captured(dir.path(), "build", print_cmd, &[], None, &Unknown)
+                .expect("captured task runner");
+        assert_eq!(captured.stdout.trim(), expected);
+
+        let out_file = dir.path().join("direct.out");
+        let direct_cmd = format!(
+            "printf '%s' \"$npm_node_execpath\" > {}",
+            out_file.display()
+        );
+        run_task_command(dir.path(), "build", &direct_cmd, &[], None, &Unknown)
+            .expect("direct task runner");
+        assert_eq!(fs::read_to_string(&out_file).unwrap().trim(), expected);
     }
 }

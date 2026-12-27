@@ -2423,6 +2423,7 @@ pub(super) fn prune_stale_project_store_entries(
             || name_str == ".workspace-member-bins"
             || name_str == ".workspace-member-bins-unbuilt"
             || name_str == ".package-copies"
+            || name_str == ".ephemeral-compat-claims"
         {
             continue;
         }
@@ -3694,6 +3695,30 @@ mod tests {
         assert_eq!(
             read_virtual_store_id(&corrupt_store).as_deref(),
             Some(repaired.as_str())
+        );
+    }
+
+    #[test]
+    fn prune_stale_project_store_entries_preserves_ephemeral_compat_claims() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store_root = tmp.path().join("node_modules/.lpm");
+        let claims_dir = store_root.join(".ephemeral-compat-claims");
+        let stale_pkg_dir = store_root.join("stale@1.0.0+0123456789abcdef");
+        std::fs::create_dir_all(&claims_dir).unwrap();
+        std::fs::create_dir_all(&stale_pkg_dir).unwrap();
+        let claim_file = claims_dir.join("pid-12345-0123456789abcdef");
+        std::fs::write(&claim_file, b"1").unwrap();
+
+        let active_keys = HashSet::new();
+        prune_stale_project_store_entries(&store_root, &active_keys).unwrap();
+
+        assert!(
+            claim_file.is_file(),
+            "linker pruning must preserve .ephemeral-compat-claims and active claims"
+        );
+        assert!(
+            !stale_pkg_dir.exists(),
+            "stale package store entries must still be pruned"
         );
     }
 }

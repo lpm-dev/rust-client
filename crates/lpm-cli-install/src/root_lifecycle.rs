@@ -273,7 +273,7 @@ impl RootProjectLifecycle {
             RootCommand::Named(command) => command.as_str(),
             RootCommand::NativeBuild => lpm_security::native_build::IMPLIED_INSTALL_SCRIPT,
         };
-        let mut envs = self.envs_for(project_dir, script.phase, named)?;
+        let mut envs = self.envs_for(project_dir, script.phase, named, runtime_hint)?;
         envs.extend(node_gyp);
         let result = if json_output {
             let output = lpm_runner::script::run_command_buffered_with_envs(
@@ -329,8 +329,11 @@ impl RootProjectLifecycle {
         project_dir: &Path,
         phase: &str,
         command: &str,
+        runtime_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     ) -> Result<Vec<(String, String)>, LpmError> {
         let invocation_dir = std::env::current_dir()?;
+        let child_path =
+            lpm_runner::bin_path::build_path_with_bins_pre_resolved(project_dir, runtime_hint)?;
         let context = lpm_runner::npm_context::NpmScriptContext::load(project_dir, &invocation_dir)
             .unwrap_or_else(|_| {
                 lpm_runner::npm_context::NpmScriptContext::new(
@@ -340,8 +343,10 @@ impl RootProjectLifecycle {
                     &invocation_dir,
                 )
             })
-            .without_pm_identity();
-        let mut envs = context.envs(phase, command).to_vec();
+            .without_pm_identity()
+            .with_npm_command("install");
+        let mut envs =
+            context.envs_with_path(phase, command, Some(std::ffi::OsStr::new(&child_path)));
         envs.push((
             crate::install_state::INSTALL_LIFECYCLE_ACTIVE_ENV.to_string(),
             "1".to_string(),
@@ -578,5 +583,41 @@ mod tests {
             RootProjectLifecycle::from_package(project.path(), &package(serde_json::json!({})));
 
         assert_eq!(phases(&lifecycle), ["install"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_lifecycle_envs_resolve_npm_node_execpath_from_child_path_and_set_npm_command_install() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let project = tempfile::tempdir().unwrap();
+        let bin_dir = project.path().join("node_modules/.bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_node = bin_dir.join("node");
+        std::fs::write(&fake_node, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_node, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"root-pkg","version":"1.0.0","scripts":{"prepare":"echo ok"}}"#,
+        )
+        .unwrap();
+
+        let lifecycle = RootProjectLifecycle::load(project.path()).unwrap();
+        let envs: std::collections::HashMap<_, _> = lifecycle
+            .envs_for(
+                project.path(),
+                "prepare",
+                "echo ok",
+                &ManagedRuntimeHint::Unknown,
+            )
+            .unwrap()
+            .into_iter()
+            .collect();
+
+        assert_eq!(
+            envs.get("npm_node_execpath").map(String::as_str),
+            Some(fake_node.to_string_lossy().as_ref())
+        );
+        assert_eq!(envs.get("npm_command").map(String::as_str), Some("install"));
     }
 }

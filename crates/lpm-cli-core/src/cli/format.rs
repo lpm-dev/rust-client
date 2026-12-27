@@ -2140,10 +2140,14 @@ fn clap_context_first(error: &clap::Error, kind: clap::error::ContextKind) -> Op
     clap_context_values(error, kind).into_iter().next()
 }
 
+fn strip_usage_wrappers(token: &str) -> &str {
+    let trimmed = token.trim();
+    let trimmed = trimmed.strip_suffix("...").unwrap_or(trimmed);
+    trimmed.trim_matches(|c| matches!(c, '[' | ']' | '\'' | '"' | '`'))
+}
+
 fn is_suppressed_security_suggestion(flag: &str) -> bool {
-    let trimmed = flag
-        .trim()
-        .trim_matches(|c| matches!(c, '[' | ']' | '\'' | '"' | '`'));
+    let trimmed = strip_usage_wrappers(flag);
     let name = trimmed.split_once('=').map_or(trimmed, |(f, _)| f);
     matches!(
         name,
@@ -2176,15 +2180,13 @@ fn is_suppressed_security_suggestion(flag: &str) -> bool {
 }
 
 fn suppressed_flag_takes_value(flag: &str) -> bool {
-    let trimmed = flag
-        .trim()
-        .trim_matches(|c| matches!(c, '[' | ']' | '\'' | '"' | '`'));
+    let trimmed = strip_usage_wrappers(flag);
     if trimmed.contains('=') {
         return false;
     }
     matches!(
         trimmed,
-        "--ignore-provenance-drift" | "--unverified-provenance"
+        "--ignore-provenance-drift" | "--unverified-provenance" | "--trust-manifest-hash"
     )
 }
 
@@ -2228,14 +2230,18 @@ fn strip_suppressed_flags_from_usage(usage: &str) -> String {
     while idx < tokens.len() {
         let token = tokens[idx];
         if is_suppressed_security_suggestion(token) {
+            let token_without_repeat = token.strip_suffix("...").unwrap_or(token);
+            let next_without_repeat = tokens
+                .get(idx + 1)
+                .map(|next| next.strip_suffix("...").unwrap_or(next));
             let bracketed_pair = token.starts_with('[')
-                && !token.ends_with(']')
-                && idx + 1 < tokens.len()
-                && tokens[idx + 1].ends_with(']');
+                && !token_without_repeat.ends_with(']')
+                && next_without_repeat.is_some_and(|next| next.ends_with(']'));
             let value_placeholder = suppressed_flag_takes_value(token)
-                && idx + 1 < tokens.len()
-                && tokens[idx + 1].trim_end_matches(']').starts_with('<')
-                && tokens[idx + 1].trim_end_matches(']').ends_with('>');
+                && next_without_repeat.is_some_and(|next| {
+                    let placeholder = next.trim_end_matches(']');
+                    placeholder.starts_with('<') && placeholder.ends_with('>')
+                });
             if bracketed_pair || value_placeholder {
                 idx += 2;
             } else {
@@ -3692,6 +3698,24 @@ mod tests {
         assert_eq!(
             strip_suppressed_flags_from_usage(
                 "lpm install [--ignore-provenance-drift <PKG>] [PACKAGES]..."
+            ),
+            "lpm install [PACKAGES]..."
+        );
+        assert_eq!(
+            strip_suppressed_flags_from_usage(
+                "lpm install [--ignore-provenance-drift <PKG>]... [--unverified-provenance <PKG>]... [PACKAGES]..."
+            ),
+            "lpm install [PACKAGES]..."
+        );
+        assert_eq!(
+            strip_suppressed_flags_from_usage(
+                "lpm ci --trust-manifest-hash <SHA256> [--frozen-lockfile]"
+            ),
+            "lpm ci [--frozen-lockfile]"
+        );
+        assert_eq!(
+            strip_suppressed_flags_from_usage(
+                "lpm install [--trust-manifest-hash <SHA256>] [--force]... [PACKAGES]..."
             ),
             "lpm install [PACKAGES]..."
         );
