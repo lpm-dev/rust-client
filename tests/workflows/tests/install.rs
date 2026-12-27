@@ -6518,6 +6518,12 @@ async fn install_v2_tree_integrity_cache_hit_repairs_tampered_object_before_link
         "warm v2 object should contain package index.js at {}",
         index_js.display()
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&object_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
     std::fs::write(&index_js, b"module.exports = 'tampered';").unwrap();
 
     let nm = project.path().join("node_modules");

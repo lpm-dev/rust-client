@@ -969,113 +969,118 @@ pub fn pull_env_bound_to_principal<'fut>(
 ///
 /// Returns `Ok(true)` if the cloud vault was deleted, or `Ok(false)` if it was
 /// already absent on the server (404 `missing`).
-pub async fn delete_personal_vault(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-) -> Result<bool, SyncError> {
-    delete_personal_vault_bound_to_principal(registry_url, auth_token, vault_id, None).await
+pub fn delete_personal_vault<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+) -> lpm_common::BoxFuture<'fut, Result<bool, SyncError>> {
+    Box::pin(async move {
+        delete_personal_vault_bound_to_principal(registry_url, auth_token, vault_id, None).await
+    })
 }
 
 /// Delete a personal cloud vault, verifying the server's authenticated
 /// principal matches `expected_principal_id` when the checkout is bound to an
 /// account.
-pub async fn delete_personal_vault_bound_to_principal(
-    registry_url: &str,
-    auth_token: &str,
-    vault_id: &str,
-    expected_principal_id: Option<&str>,
-) -> Result<bool, SyncError> {
-    if expected_principal_id.is_some_and(str::is_empty) {
-        return Err("expected personal cloud env principal is empty".into());
-    }
+pub fn delete_personal_vault_bound_to_principal<'fut>(
+    registry_url: &'fut str,
+    auth_token: &'fut str,
+    vault_id: &'fut str,
+    expected_principal_id: Option<&'fut str>,
+) -> lpm_common::BoxFuture<'fut, Result<bool, SyncError>> {
+    Box::pin(async move {
+        if expected_principal_id.is_some_and(str::is_empty) {
+            return Err("expected personal cloud env principal is empty".into());
+        }
 
-    let client = sync_http_client()?;
-    let url = format!(
-        "{registry_url}/api/vaults/{}/sync",
-        url_path_segment(vault_id)
-    );
+        let client = sync_http_client()?;
+        let url = format!(
+            "{registry_url}/api/vaults/{}/sync",
+            url_path_segment(vault_id)
+        );
 
-    // Verify the authenticated principal with a signed read before sending a
-    // destructive DELETE so an account switch never deletes another account's
-    // vault that happens to share the same vault ID.
-    if expected_principal_id.is_some() {
+        // Verify the authenticated principal with a signed read before sending a
+        // destructive DELETE so an account switch never deletes another account's
+        // vault that happens to share the same vault ID.
+        if expected_principal_id.is_some() {
+            match send_authenticated_sync_request(
+                client
+                    .get(format!("{url}?versionOnly=true"))
+                    .bearer_auth(auth_token)
+                    .timeout(sync_request_timeout(std::time::Duration::from_secs(30))),
+                vault_id,
+                SyncScope::Personal,
+                SyncEnvelopePolicy::Inspect,
+            )
+            .await?
+            {
+                SyncHttpResponse::Success(response) => {
+                    validate_expected_principal(&response, expected_principal_id)?;
+                }
+                SyncHttpResponse::Error { status, response }
+                    if (status == reqwest::StatusCode::NOT_FOUND
+                        && response.outcome == "missing")
+                        || (response.outcome == "rejected"
+                            && is_delete_preflight_get_only_rejection(
+                                status,
+                                response.code.as_deref(),
+                            )) =>
+                {
+                    validate_expected_principal(&response, expected_principal_id)?;
+                }
+                SyncHttpResponse::Error { status, response } => {
+                    validate_expected_principal(&response, expected_principal_id)?;
+                    let message = response
+                        .error
+                        .unwrap_or_else(|| format!("server error: {status}"));
+                    return Err(SyncError::Http {
+                        status: status.as_u16(),
+                        code: response.code,
+                        organization_id: None,
+                        caller_user_id: response.caller_user_id,
+                        server_version: response.server_version,
+                        message,
+                    });
+                }
+            }
+        }
+
         match send_authenticated_sync_request(
             client
-                .get(format!("{url}?versionOnly=true"))
+                .delete(&url)
                 .bearer_auth(auth_token)
                 .timeout(sync_request_timeout(std::time::Duration::from_secs(30))),
             vault_id,
             SyncScope::Personal,
-            SyncEnvelopePolicy::Inspect,
+            SyncEnvelopePolicy::Delete,
         )
         .await?
         {
             SyncHttpResponse::Success(response) => {
                 validate_expected_principal(&response, expected_principal_id)?;
+                Ok(true)
             }
             SyncHttpResponse::Error { status, response }
-                if (status == reqwest::StatusCode::NOT_FOUND && response.outcome == "missing")
-                    || (response.outcome == "rejected"
-                        && is_delete_preflight_get_only_rejection(
-                            status,
-                            response.code.as_deref(),
-                        )) =>
+                if status == 404 && response.outcome == "missing" =>
             {
                 validate_expected_principal(&response, expected_principal_id)?;
+                Ok(false)
             }
             SyncHttpResponse::Error { status, response } => {
-                validate_expected_principal(&response, expected_principal_id)?;
                 let message = response
                     .error
                     .unwrap_or_else(|| format!("server error: {status}"));
-                return Err(SyncError::Http {
+                Err(SyncError::Http {
                     status: status.as_u16(),
                     code: response.code,
                     organization_id: None,
                     caller_user_id: response.caller_user_id,
                     server_version: response.server_version,
                     message,
-                });
+                })
             }
         }
-    }
-
-    match send_authenticated_sync_request(
-        client
-            .delete(&url)
-            .bearer_auth(auth_token)
-            .timeout(sync_request_timeout(std::time::Duration::from_secs(30))),
-        vault_id,
-        SyncScope::Personal,
-        SyncEnvelopePolicy::Delete,
-    )
-    .await?
-    {
-        SyncHttpResponse::Success(response) => {
-            validate_expected_principal(&response, expected_principal_id)?;
-            Ok(true)
-        }
-        SyncHttpResponse::Error { status, response }
-            if status == 404 && response.outcome == "missing" =>
-        {
-            validate_expected_principal(&response, expected_principal_id)?;
-            Ok(false)
-        }
-        SyncHttpResponse::Error { status, response } => {
-            let message = response
-                .error
-                .unwrap_or_else(|| format!("server error: {status}"));
-            Err(SyncError::Http {
-                status: status.as_u16(),
-                code: response.code,
-                organization_id: None,
-                caller_user_id: response.caller_user_id,
-                server_version: response.server_version,
-                message,
-            })
-        }
-    }
+    })
 }
 
 // DELETE allows lapsed Pro plans and legacy crypto vaults even when GET ?versionOnly=true rejects them.

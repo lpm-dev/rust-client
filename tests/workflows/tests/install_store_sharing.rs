@@ -1348,17 +1348,31 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
     };
     let (healthy, envelope) = verify();
     assert!(healthy, "{envelope}");
-    insta::assert_json_snapshot!("store_verify_deep_json_envelope", envelope);
+    assert_eq!(envelope["v2_objects"]["checked"], 2, "{envelope}");
+    let rehashed = envelope["v2_objects"]["content_rehashed"]
+        .as_u64()
+        .unwrap_or_default();
+    let metadata_only = envelope["v2_objects"]["metadata_only"]
+        .as_u64()
+        .unwrap_or_default();
+    assert_eq!(rehashed + metadata_only, 2, "{envelope}");
+    insta::assert_json_snapshot!("store_verify_deep_json_envelope", envelope, {
+        ".bytes_integrity_recomputed" => "[PLATFORM_DEFAULT]",
+        ".v2_objects.content_rehashed" => "[PLATFORM_DEFAULT]",
+        ".v2_objects.metadata_only" => "[PLATFORM_DEFAULT]",
+    });
     let verify = || {
         let (healthy, envelope) = verify();
         (healthy, envelope["issues"].clone())
     };
 
-    std::fs::write(
-        edited_link.join("node_modules/edited/.DS_Store"),
-        "a file manager",
-    )
-    .unwrap();
+    let edited_pkg_dir = edited_link.join("node_modules/edited");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(&edited_pkg_dir, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::write(edited_pkg_dir.join(".DS_Store"), "a file manager").unwrap();
     assert_eq!(
         verify(),
         (true, serde_json::json!([])),
@@ -1366,14 +1380,22 @@ async fn store_verify_deep_reports_changed_files_of_shared_packages_only() {
     );
 
     for (package, link_dir) in [("edited", &edited_link), ("kysely-codegen", &kysely_link)] {
-        std::fs::write(
-            link_dir
-                .join("node_modules")
-                .join(package)
-                .join("owner.txt"),
-            "a tool",
-        )
-        .unwrap();
+        let owner = link_dir
+            .join("node_modules")
+            .join(package)
+            .join("owner.txt");
+        // Break any non-CoW Linux hardlink before writing so only the installed
+        // link entry changes while the global store object stays pristine.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(
+                owner.parent().unwrap(),
+                std::fs::Permissions::from_mode(0o755),
+            );
+            let _ = std::fs::remove_file(&owner);
+        }
+        std::fs::write(&owner, "a tool").unwrap();
     }
 
     assert_eq!(

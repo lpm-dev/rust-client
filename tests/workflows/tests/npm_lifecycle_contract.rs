@@ -710,7 +710,14 @@ async fn dependency_tools_keep_cache_keys_stable_and_track_live_helper_inputs() 
         .join("own-tool")
         .canonicalize()
         .unwrap();
-    std::fs::write(provider.join("lib.cjs"), "module.exports='second';\n").unwrap();
+    let lib_cjs = provider.join("lib.cjs");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_file(&lib_cjs).unwrap();
+    }
+    std::fs::write(&lib_cjs, "module.exports='second';\n").unwrap();
     assert_eq!(rebuild()["build_cache"]["misses"], 1);
     assert_eq!(
         std::fs::read_to_string(consumer.join("tool.txt")).unwrap(),

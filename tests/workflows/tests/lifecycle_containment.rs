@@ -869,6 +869,15 @@ async fn a_failed_builds_in_place_edit_is_undone_by_the_next_install() {
     );
 }
 
+/// Replaces the target file in place after unlinking so non-CoW Linux read-only
+/// hardlinks are broken rather than failing with EACCES or mutating the shared
+/// global store object.
+fn append_by_replacing_js(target_expr: &str, suffix: &str) -> String {
+    format!(
+        "const fs=require('fs'),path=require('path'),r=fs.realpathSync({target_expr});try{{fs.chmodSync(path.dirname(r),0o755)}}catch{{}}const d=fs.readFileSync(r,'utf8');fs.unlinkSync(r);fs.writeFileSync(r,d+'{suffix}')"
+    )
+}
+
 /// The project's own install scripts run outside the sandbox, and one can
 /// edit a dependency's files in place, as `patch-package` does. Every relink
 /// gives that script the dependency as published, and once the script is gone
@@ -883,7 +892,11 @@ async fn a_projects_own_install_script_edits_to_a_dependency_are_undone_by_every
         )
         .await;
     let edit = format!(
-        "node -e \"require('fs').appendFileSync('node_modules/{PACKAGE}/lib/index.js','//patched\\n')\""
+        "node -e \"{}\"",
+        append_by_replacing_js(
+            &format!("'node_modules/{PACKAGE}/lib/index.js'"),
+            "//patched\\n",
+        )
     );
     let manifest = |scripts: serde_json::Value| {
         serde_json::json!({
@@ -954,8 +967,9 @@ async fn an_unsandboxed_builds_edit_to_another_dependency_is_undone_by_the_next_
             }),
             &[(
                 "probe.js",
-                format!(
-                    "require('fs').appendFileSync(require.resolve('{SIBLING}/lib/index.js'),'//edited\\n');"
+                append_by_replacing_js(
+                    &format!("require.resolve('{SIBLING}/lib/index.js')"),
+                    "//edited\\n",
                 )
                 .as_bytes(),
             )],
@@ -1028,7 +1042,11 @@ async fn an_unsandboxed_rebuilds_edit_to_another_dependency_is_undone_by_the_nex
             &[(
                 "probe.js",
                 format!(
-                    "try{{require('fs').appendFileSync(require.resolve('{SIBLING}/lib/index.js'),'//edited\\n')}}catch{{}}"
+                    "try{{{}}}catch{{}}",
+                    append_by_replacing_js(
+                        &format!("require.resolve('{SIBLING}/lib/index.js')"),
+                        "//edited\\n",
+                    )
                 )
                 .as_bytes(),
             )],
@@ -1170,7 +1188,11 @@ async fn assert_linked_member_script_edit_is_undone(
         &serde_json::json!({
             "name": "@fixture/helper", "version": "1.0.0",
             "scripts": {"postinstall": format!(
-                "node -e \"require('fs').appendFileSync('../app/node_modules/{SIBLING}/lib/index.js','//edited\\n')\""
+                "node -e \"{}\"",
+                append_by_replacing_js(
+                    &format!("'../app/node_modules/{SIBLING}/lib/index.js'"),
+                    "//edited\\n",
+                )
             )}
         })
         .to_string(),
