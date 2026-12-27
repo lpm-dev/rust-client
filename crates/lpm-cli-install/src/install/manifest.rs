@@ -406,7 +406,10 @@ fn stage_packages_with_catalog_policy(
 
         let dep_key: &'static str = if save_dev {
             "devDependencies"
-        } else if in_optional && !omit_policy.optional {
+        } else if in_optional
+            && (!omit_policy.optional
+                || (!in_deps && !in_dev && !omit_policy.dev && is_bare_reinstall && !force_rewrite))
+        {
             "optionalDependencies"
         } else if in_deps {
             "dependencies"
@@ -417,14 +420,21 @@ fn stage_packages_with_catalog_policy(
         };
 
         // On a no-churn bare reinstall where the package already lives in its
-        // effective section, do NOT touch sibling sections or rewrite the file.
+        // effective section and no conflicting/shadowing sibling needs cleanup,
+        // do NOT touch sibling sections or rewrite the file.
         let existing_spec_in_target = doc
             .get(dep_key)
             .and_then(serde_json::Value::as_object)
             .and_then(|m| m.get(&name))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned);
-        if is_bare_reinstall && !force_rewrite && existing_spec_in_target.is_some() {
+        let has_conflicting_sibling = (save_dev && (in_deps || in_optional))
+            || (omit_policy.optional && dep_key != "optionalDependencies" && in_optional);
+        if is_bare_reinstall
+            && !force_rewrite
+            && !has_conflicting_sibling
+            && existing_spec_in_target.is_some()
+        {
             entries.push(StagedEntry {
                 name,
                 dep_key,
@@ -435,9 +445,11 @@ fn stage_packages_with_catalog_policy(
         }
 
         // Remove duplicates from sibling sections when moving (`-D`, `--prod`,
-        // `--omit`) or rewriting an explicit version/range/tag.
+        // `--omit`) or rewriting an explicit version/range/tag. Ordered by
+        // `manifest_install_deps` precedence so moving a duplicated package
+        // preserves the highest-precedence range.
         let mut moved_existing_spec: Option<String> = None;
-        for other_key in ["dependencies", "devDependencies", "optionalDependencies"] {
+        for other_key in ["optionalDependencies", "dependencies", "devDependencies"] {
             if other_key == dep_key {
                 continue;
             }

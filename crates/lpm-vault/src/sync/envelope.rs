@@ -1017,7 +1017,7 @@ fn validate_vault_outcome_status(
             matches!(status, 400 | 401 | 402 | 403 | 404 | 409 | 413 | 426 | 500)
         }
         (SyncEnvelopePolicy::Delete, "rejected") => {
-            matches!(status, 401 | 403 | 404 | 500)
+            matches!(status, 400 | 401 | 403 | 404 | 426 | 500)
         }
         _ => false,
     };
@@ -1824,5 +1824,69 @@ mod tests {
         let valid = r#"{"items":[{"k":1},{"k":2}],"nested":{"k":3}}"#;
         serde_json::from_slice::<RejectDuplicateKeys>(valid.as_bytes())
             .expect("distinct sibling objects may reuse the same key name");
+    }
+
+    #[test]
+    fn delete_rejected_envelope_accepts_400_and_426_and_rejects_uncontracted_statuses() {
+        for status in [400_u16, 426_u16] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "envelopeVersion": 3,
+                "operation": "vault.delete",
+                "outcome": "rejected",
+                "requestNonce": NONCE,
+                "binding": {
+                    "scope": "personal",
+                    "principalId": "user-123",
+                    "callerUserId": "user-123",
+                    "vaultId": "vault-123"
+                },
+                "data": {
+                    "code": "upgrade_required",
+                    "message": "Client upgrade required"
+                }
+            }))
+            .unwrap();
+
+            let parsed = parse_vault_response(
+                &body,
+                status,
+                "vault-123",
+                SyncScope::Personal,
+                NONCE,
+                SyncEnvelopePolicy::Delete,
+            )
+            .expect("delete rejected envelope must accept 400 and 426");
+            assert_eq!(parsed.outcome, "rejected");
+            assert_eq!(parsed.code.as_deref(), Some("upgrade_required"));
+        }
+
+        let body = serde_json::to_vec(&serde_json::json!({
+            "envelopeVersion": 3,
+            "operation": "vault.delete",
+            "outcome": "rejected",
+            "requestNonce": NONCE,
+            "binding": {
+                "scope": "personal",
+                "principalId": "user-123",
+                "callerUserId": "user-123",
+                "vaultId": "vault-123"
+            },
+            "data": {
+                "code": "service_unavailable",
+                "message": "Try again later"
+            }
+        }))
+        .unwrap();
+
+        let error = parse_vault_response(
+            &body,
+            503,
+            "vault-123",
+            SyncScope::Personal,
+            NONCE,
+            SyncEnvelopePolicy::Delete,
+        )
+        .expect_err("uncontracted delete rejection status must fail closed");
+        assert!(error.contains("unsupported outcome or status"), "{error}");
     }
 }

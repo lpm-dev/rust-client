@@ -1350,3 +1350,159 @@ fn staging_rejects_non_object_dependency_section() {
         "expected malformed dependency section error, got: {err}"
     );
 }
+
+#[test]
+fn save_dev_bare_reinstall_removes_shadowing_dependencies_entry_when_already_in_dev_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    write_manifest(
+        &pkg_path,
+        &serde_json::json!({
+            "name": "demo",
+            "dependencies": { "ms": "^2.0.0" },
+            "devDependencies": { "ms": "^1.0.0" }
+        }),
+    );
+
+    let staged = stage_packages_to_manifest(
+        &pkg_path,
+        &["ms".to_string()],
+        true,
+        crate::save_spec::SaveFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(staged.entries[0].dep_key, "devDependencies");
+    assert!(matches!(staged.entries[0].kind, StagedKind::Skipped));
+
+    let updated = read_manifest(&pkg_path);
+    assert!(
+        updated.get("dependencies").is_none(),
+        "shadowing dependencies entry must be removed when moving to devDependencies"
+    );
+    assert_eq!(updated["devDependencies"]["ms"], "^1.0.0");
+}
+
+#[test]
+fn save_dev_bare_reinstall_removes_shadowing_optional_entry_when_already_in_dev_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    write_manifest(
+        &pkg_path,
+        &serde_json::json!({
+            "name": "demo",
+            "optionalDependencies": { "ms": "^2.1.3" },
+            "devDependencies": { "ms": "^2.0.0" }
+        }),
+    );
+
+    let staged = stage_packages_to_manifest(
+        &pkg_path,
+        &["ms".to_string()],
+        true,
+        crate::save_spec::SaveFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(staged.entries[0].dep_key, "devDependencies");
+    assert!(matches!(staged.entries[0].kind, StagedKind::Skipped));
+
+    let updated = read_manifest(&pkg_path);
+    assert!(
+        updated.get("optionalDependencies").is_none(),
+        "shadowing optionalDependencies entry must be removed when moving to devDependencies"
+    );
+    assert_eq!(updated["devDependencies"]["ms"], "^2.0.0");
+}
+
+#[test]
+fn save_dev_bare_reinstall_preserves_optional_range_over_dependencies_when_moving_to_dev() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    write_manifest(
+        &pkg_path,
+        &serde_json::json!({
+            "name": "demo",
+            "dependencies": { "ms": "^2.0.0" },
+            "optionalDependencies": { "ms": "^2.1.3" }
+        }),
+    );
+
+    let staged = stage_packages_to_manifest(
+        &pkg_path,
+        &["ms".to_string()],
+        true,
+        crate::save_spec::SaveFlags::default(),
+    )
+    .unwrap();
+    assert_eq!(staged.entries[0].dep_key, "devDependencies");
+    assert!(matches!(staged.entries[0].kind, StagedKind::Skipped));
+
+    let updated = read_manifest(&pkg_path);
+    assert!(updated.get("dependencies").is_none());
+    assert!(updated.get("optionalDependencies").is_none());
+    assert_eq!(
+        updated["devDependencies"]["ms"], "^2.1.3",
+        "higher-precedence optionalDependencies range must win when deduplicating into devDependencies"
+    );
+}
+
+#[test]
+fn omit_optional_bare_reinstall_removes_shadowing_optional_entry_when_also_in_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    write_manifest(
+        &pkg_path,
+        &serde_json::json!({
+            "name": "demo",
+            "dependencies": { "ms": "^2.0.0" },
+            "optionalDependencies": { "ms": "^2.1.3" }
+        }),
+    );
+
+    let staged = super::super::manifest::stage_packages_to_manifest_with_omit(
+        &pkg_path,
+        &["ms".to_string()],
+        false,
+        crate::save_spec::SaveFlags::default(),
+        InstallOmitPolicy {
+            dev: false,
+            optional: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(staged.entries[0].dep_key, "dependencies");
+    assert!(matches!(staged.entries[0].kind, StagedKind::Skipped));
+
+    let updated = read_manifest(&pkg_path);
+    assert!(
+        updated.get("optionalDependencies").is_none(),
+        "shadowing optionalDependencies entry must be pruned under --omit=optional"
+    );
+    assert_eq!(updated["dependencies"]["ms"], "^2.0.0");
+}
+
+#[test]
+fn omit_optional_bare_reinstall_keeps_optional_only_package_out_of_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    let initial = "{\n  \"name\": \"demo\",\n  \"optionalDependencies\": {\n    \"fsevents\": \"^2.3.3\"\n  }\n}\n";
+    std::fs::write(&pkg_path, initial).unwrap();
+
+    let staged = super::super::manifest::stage_packages_to_manifest_with_omit(
+        &pkg_path,
+        &["fsevents".to_string()],
+        false,
+        crate::save_spec::SaveFlags::default(),
+        InstallOmitPolicy {
+            dev: false,
+            optional: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(staged.entries[0].dep_key, "optionalDependencies");
+    assert!(matches!(staged.entries[0].kind, StagedKind::Skipped));
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        initial,
+        "optional-only package must not be promoted into required dependencies on bare --omit=optional"
+    );
+}

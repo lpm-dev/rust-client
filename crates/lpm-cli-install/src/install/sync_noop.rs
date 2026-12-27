@@ -2293,6 +2293,7 @@ pub fn try_workspace_up_to_date(
     {
         return Ok(None);
     }
+    let store_version = lpm_store::StoreVersion::from_env();
     for target in &state.targets {
         let target_dir = if target.rel_path == "." {
             workspace_root.to_path_buf()
@@ -2304,10 +2305,11 @@ pub fn try_workspace_up_to_date(
             || target_dir.join("Package.swift").exists()
             || (target.has_node_modules
                 && (!target_dir.join("node_modules").is_dir()
-                    || crate::install_state::owned_package_symlinks_broken(
-                        &target_dir,
-                        &target_dir.join("node_modules"),
-                    )))
+                    || (store_version.uses_virtual_store()
+                        && crate::install_state::owned_package_symlinks_broken(
+                            &target_dir,
+                            &target_dir.join("node_modules"),
+                        ))))
             || (target.rel_path != "."
                 && target.local_virtual_store_id.is_some()
                 && lpm_linker::v2::read_virtual_store_id(
@@ -2382,7 +2384,6 @@ pub fn try_workspace_up_to_date(
     )
     .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
-    let store_version = lpm_store::StoreVersion::from_env();
     let platform = current_platform_key();
     let auto_install_peers = super::setup::resolve_auto_install_peers(&package, &global);
     let strict_hoist = crate::linker_config::resolve_effective_strict_hoist(

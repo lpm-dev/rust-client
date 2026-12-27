@@ -986,11 +986,54 @@ pub async fn delete_personal_vault_bound_to_principal(
     vault_id: &str,
     expected_principal_id: Option<&str>,
 ) -> Result<bool, SyncError> {
+    if expected_principal_id.is_some_and(str::is_empty) {
+        return Err("expected personal cloud env principal is empty".into());
+    }
+
     let client = sync_http_client()?;
     let url = format!(
         "{registry_url}/api/vaults/{}/sync",
         url_path_segment(vault_id)
     );
+
+    // Verify the authenticated principal with a signed read before sending a
+    // destructive DELETE so an account switch never deletes another account's
+    // vault that happens to share the same vault ID.
+    if expected_principal_id.is_some() {
+        match send_authenticated_sync_request(
+            client
+                .get(format!("{url}?versionOnly=true"))
+                .bearer_auth(auth_token)
+                .timeout(sync_request_timeout(std::time::Duration::from_secs(30))),
+            vault_id,
+            SyncScope::Personal,
+            SyncEnvelopePolicy::Inspect,
+        )
+        .await?
+        {
+            SyncHttpResponse::Success(response) => {
+                validate_expected_principal(&response, expected_principal_id)?;
+            }
+            SyncHttpResponse::Error { status, response }
+                if status == reqwest::StatusCode::NOT_FOUND && response.outcome == "missing" =>
+            {
+                validate_expected_principal(&response, expected_principal_id)?;
+            }
+            SyncHttpResponse::Error { status, response } => {
+                let message = response
+                    .error
+                    .unwrap_or_else(|| format!("server error: {status}"));
+                return Err(SyncError::Http {
+                    status: status.as_u16(),
+                    code: response.code,
+                    organization_id: None,
+                    caller_user_id: response.caller_user_id,
+                    server_version: response.server_version,
+                    message,
+                });
+            }
+        }
+    }
 
     match send_authenticated_sync_request(
         client
@@ -2804,6 +2847,19 @@ mod tests {
             "callerUserId": "other-principal",
             "vaultId": "vault-delete-wrong-principal",
         });
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-wrong-principal/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.inspect",
+                "current",
+                wrong_principal_binding.clone(),
+                serde_json::json!({ "revision": 2, "cryptoVersion": crypto::CURRENT_CRYPTO_VERSION }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
         Mock::given(method("DELETE"))
             .and(path("/api/vaults/vault-delete-wrong-principal/sync"))
             .respond_with(signed_envelope_response(
@@ -2813,7 +2869,7 @@ mod tests {
                 wrong_principal_binding,
                 serde_json::json!({ "retainedRevision": 2 }),
             ))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
 
@@ -2824,10 +2880,192 @@ mod tests {
             Some("expected-principal"),
         )
         .await
-        .expect_err("mismatched principal on delete must fail closed");
+        .expect_err("mismatched principal on delete must fail closed before DELETE");
         assert!(
             err.to_string().contains("bound to a different account"),
             "unexpected principal mismatch error: {err}"
         );
+        let delete_requests: Vec<_> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|req| {
+                req.method == wiremock::http::Method::DELETE
+                    && req.url.path() == "/api/vaults/vault-delete-wrong-principal/sync"
+            })
+            .collect();
+        assert!(
+            delete_requests.is_empty(),
+            "principal mismatch must send zero DELETE requests"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn delete_personal_vault_rejects_empty_expected_principal_without_network_requests() {
+        let _guard = env_lock_guard();
+        let _isolated = IsolatedVaultKeyEnv::new();
+        let server = MockServer::start().await;
+
+        let err = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-empty-principal",
+            Some(""),
+        )
+        .await
+        .expect_err("empty expected principal must be rejected before any HTTP call");
+        assert!(
+            err.to_string().contains("principal is empty"),
+            "unexpected empty principal error: {err}"
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "empty expected principal must send zero HTTP requests"
+        );
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn delete_personal_vault_verifies_principal_before_delete_and_on_delete_response() {
+        let _guard = env_lock_guard();
+        let _isolated = IsolatedVaultKeyEnv::new();
+        let server = MockServer::start().await;
+
+        // 1. Missing-vault preflight with mismatched principal must fail with zero DELETE requests.
+        let wrong_missing_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "other-principal",
+            "callerUserId": "other-principal",
+            "vaultId": "vault-delete-missing-mismatch",
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-missing-mismatch/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(signed_envelope_response(
+                404,
+                "vault.inspect",
+                "missing",
+                wrong_missing_binding.clone(),
+                serde_json::json!({ "retainedRevision": 0 }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-missing-mismatch/sync"))
+            .respond_with(signed_envelope_response(
+                404,
+                "vault.delete",
+                "missing",
+                wrong_missing_binding,
+                serde_json::json!({ "retainedRevision": 0 }),
+            ))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-missing-mismatch",
+            Some("expected-principal"),
+        )
+        .await
+        .expect_err("mismatched principal on missing preflight must abort before DELETE");
+        assert!(err.to_string().contains("bound to a different account"));
+
+        // 2. Matching principal on preflight proceeds to DELETE and succeeds.
+        let matching_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "expected-principal",
+            "callerUserId": "expected-principal",
+            "vaultId": "vault-delete-matching",
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-matching/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.inspect",
+                "current",
+                matching_binding.clone(),
+                serde_json::json!({ "revision": 4, "cryptoVersion": crypto::CURRENT_CRYPTO_VERSION }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-matching/sync"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.delete",
+                "committed",
+                matching_binding,
+                serde_json::json!({ "retainedRevision": 4 }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let deleted = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-matching",
+            Some("expected-principal"),
+        )
+        .await
+        .expect("matching principal preflight must allow DELETE");
+        assert!(deleted);
+
+        // 3. Defense-in-depth: mismatched principal on DELETE response still fails closed.
+        let inspect_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "expected-principal",
+            "callerUserId": "expected-principal",
+            "vaultId": "vault-delete-post-mismatch",
+        });
+        let delete_mismatch_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "other-principal",
+            "callerUserId": "other-principal",
+            "vaultId": "vault-delete-post-mismatch",
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-post-mismatch/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.inspect",
+                "current",
+                inspect_binding,
+                serde_json::json!({ "revision": 3, "cryptoVersion": crypto::CURRENT_CRYPTO_VERSION }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-post-mismatch/sync"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.delete",
+                "committed",
+                delete_mismatch_binding,
+                serde_json::json!({ "retainedRevision": 3 }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-post-mismatch",
+            Some("expected-principal"),
+        )
+        .await
+        .expect_err("post-DELETE principal mismatch must still fail closed");
+        assert!(err.to_string().contains("bound to a different account"));
     }
 }

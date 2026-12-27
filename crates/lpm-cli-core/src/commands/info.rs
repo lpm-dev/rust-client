@@ -121,10 +121,7 @@ pub async fn run(
         );
         let latest = metadata.latest_version_tag().unwrap_or("");
         for v in &versions {
-            let is_deprecated = metadata
-                .versions
-                .get(*v)
-                .is_some_and(lpm_registry::VersionMetadata::is_deprecated);
+            let is_deprecated = is_version_deprecated(&metadata, v);
             if *v == latest && is_deprecated {
                 println!(
                     "{}",
@@ -172,6 +169,13 @@ pub async fn run(
     println!();
     install_ui::done("Loaded package metadata");
     Ok(())
+}
+
+fn is_version_deprecated(metadata: &lpm_registry::PackageMetadata, version: &str) -> bool {
+    metadata
+        .versions
+        .get(version)
+        .is_some_and(|ver| ver.deprecation_message().is_some())
 }
 
 fn cache_status(timings: PackageMetadataFetchTimings) -> &'static str {
@@ -322,5 +326,34 @@ mod tests {
 
         let active = lpm_registry::VersionMetadata::default();
         assert_eq!(active.deprecation_message(), None);
+    }
+
+    #[test]
+    fn version_list_marks_publication_status_deprecated_consistently_with_header() {
+        let metadata: lpm_registry::PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "versions": {
+                "1.0.0": {
+                    "name": "demo",
+                    "version": "1.0.0",
+                    "publicationStatus": "deprecated"
+                },
+                "2.0.0": {
+                    "name": "demo",
+                    "version": "2.0.0",
+                    "deprecated": "superseded"
+                },
+                "3.0.0": {
+                    "name": "demo",
+                    "version": "3.0.0"
+                }
+            }
+        }))
+        .expect("valid test metadata");
+
+        assert!(is_version_deprecated(&metadata, "1.0.0"));
+        assert!(is_version_deprecated(&metadata, "2.0.0"));
+        assert!(!is_version_deprecated(&metadata, "3.0.0"));
+        assert!(!is_version_deprecated(&metadata, "4.0.0"));
     }
 }
