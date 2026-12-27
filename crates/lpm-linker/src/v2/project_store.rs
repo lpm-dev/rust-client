@@ -952,11 +952,29 @@ pub(super) fn populate_project_link_entry(
         } else {
             None
         };
+        let is_canonical_object_dir = v2t.target.materialization == Materialization::CasBacked
+            && store
+                .paths()
+                .object_dir(&v2t.source_sri)
+                .is_ok_and(|expected| expected == source_dir);
+        let warm_has_published_identity = v2t
+            .warm_object_hints
+            .and_then(|h| h.published_record_identity);
+        let warm_published_by_this_process = is_canonical_object_dir
+            && warm_has_published_identity.is_some_and(|id| id.matches_object_dir(&source_dir));
+        // If `warm_object_hints` carried a `published_record_identity` from
+        // this process but the on-disk record or object dir changed since
+        // extraction (e.g. concurrent `--force` or replacement with writable
+        // files), discard the stale cached flags and re-read from disk.
+        let warm_hints_trustworthy =
+            warm_has_published_identity.is_none() || warm_published_by_this_process;
         let (record_readonly, clean_package_root) =
             if v2t.target.materialization == Materialization::CasBacked {
                 fresh_flags
                     .or_else(|| {
-                        v2t.warm_object_hints
+                        warm_hints_trustworthy
+                            .then_some(v2t.warm_object_hints)
+                            .flatten()
                             .map(|h| (h.readonly_files, h.clean_package_root))
                     })
                     .unwrap_or_else(|| store.object_materialization_flags(&v2t.source_sri))
@@ -966,16 +984,23 @@ pub(super) fn populate_project_link_entry(
         let allow_o1_warm_immutability_probe = !store.force_reverify()
             && store.object_integrity_policy() == lpm_store::v2::ObjectIntegrityPolicy::Source;
 
-        // Freshly published objects owned by this process skip per-file
-        // immutability stats directly. On warm Source-policy installs, use the
-        // `package.json` probe as a fast negative (immediately latching to copy
-        // mode if a restored cache stripped read-only permissions/DACLs), while
-        // still retaining per-file immutability checks during materialization
-        // so a partially restored writable file is never hardlinked into the
-        // shared global store (DECISIONS.md #10).
+        // `fresh_flags` already verified `obj.path() == source_dir`,
+        // `adopted_link_pkg_dir.is_none()`, and `identity.matches_object_dir(&source_dir)`.
+        let fresh_published_by_this_process = fresh_flags.is_some() && is_canonical_object_dir;
+        let trusted_this_process_readonly =
+            fresh_published_by_this_process || warm_published_by_this_process;
+
+        // Freshly published objects owned by this process (with verified
+        // on-disk record identity and canonical `objects/<sri>` path) skip
+        // per-file immutability stats directly. On warm Source-policy installs,
+        // use the `package.json` probe as a fast negative (immediately latching
+        // to copy mode if a restored cache stripped read-only permissions/DACLs),
+        // while still retaining per-file immutability checks during
+        // materialization so a partially restored writable file is never
+        // hardlinked into the shared global store (DECISIONS.md #10).
         #[cfg(target_os = "linux")]
         let (source_known_readonly, restored_cache_writable) = if record_readonly {
-            if fresh_flags.is_some() {
+            if trusted_this_process_readonly {
                 (true, false)
             } else if allow_o1_warm_immutability_probe {
                 use std::os::unix::fs::PermissionsExt as _;
@@ -995,9 +1020,7 @@ pub(super) fn populate_project_link_entry(
         #[cfg(windows)]
         let (source_known_readonly, restored_cache_writable) =
             if record_readonly {
-                if v2t.fresh_object.as_ref().is_some_and(|obj| {
-                    obj.path() == source_dir && obj.was_published_by_this_process()
-                }) {
+                if trusted_this_process_readonly {
                     (true, false)
                 } else if allow_o1_warm_immutability_probe {
                     let pkg_json = source_dir.join("package.json");
@@ -1017,6 +1040,7 @@ pub(super) fn populate_project_link_entry(
             let _ = (
                 record_readonly,
                 fresh_flags,
+                trusted_this_process_readonly,
                 allow_o1_warm_immutability_probe,
             );
             (false, false)

@@ -270,6 +270,7 @@ impl ObjectRecord {
         self.source_sri == other.source_sri
             && self.object_integrity == other.object_integrity
             && self.tree_snapshot.content_integrity == other.tree_snapshot.content_integrity
+            && self.readonly_files == other.readonly_files
             && (!self.clean_package_root || other.clean_package_root)
             && (!self.no_lifecycle_scripts || other.no_lifecycle_scripts)
             && (!self.no_optional_peers || other.no_optional_peers)
@@ -360,12 +361,53 @@ pub(crate) fn read_object_record_with_parent_check(
     }
 }
 
-/// On-disk file identity for an object record, used to verify via a single
-/// `lstat` that an exclusively created or recently replaced record file has
-/// not been removed or replaced (even across inode reuse on ext4).
+/// Captured directory identity for an exclusively owned staging directory
+/// (`tmp_dir`), taken before same-parent `rename(tmp_dir, object_dir)` so
+/// [`RecordFileIdentity`] can never accidentally bind a concurrent `--force`
+/// winner's replacement directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapturedObjectDirIdentity {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(windows)]
+    identity: lpm_common::FileIdentity,
+}
+
+impl CapturedObjectDirIdentity {
+    pub(crate) fn capture(dir: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::symlink_metadata(dir).ok()?;
+            if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+                return None;
+            }
+            Some(Self {
+                dev_ino: (meta.dev(), meta.ino()),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let stamp = lpm_common::windows_dir_stamp_from_path(dir)?;
+            Some(Self {
+                identity: stamp.identity,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = dir;
+            None
+        }
+    }
+}
+
+/// On-disk file identity for an object record (and optionally its published
+/// object directory), used to verify via `lstat` that an exclusively created or
+/// recently replaced record file and its object directory have not been removed
+/// or replaced (even across inode reuse on ext4 or concurrent `--force` swaps).
 /// Intentionally excludes `ctime` because hard-linking/unlinking updates it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RecordFileIdentity {
+pub struct RecordFileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -376,12 +418,16 @@ pub(crate) struct RecordFileIdentity {
     mtime_secs: i64,
     #[cfg(unix)]
     mtime_nanos: i64,
+    #[cfg(unix)]
+    dir_dev_ino: Option<(u64, u64)>,
     #[cfg(windows)]
     identity: lpm_common::FileIdentity,
     #[cfg(windows)]
     size: u64,
     #[cfg(windows)]
     mtime_ns: u64,
+    #[cfg(windows)]
+    dir_identity: Option<lpm_common::FileIdentity>,
 }
 
 impl RecordFileIdentity {
@@ -394,6 +440,7 @@ impl RecordFileIdentity {
             size: meta.len(),
             mtime_secs: meta.mtime(),
             mtime_nanos: meta.mtime_nsec(),
+            dir_dev_ino: None,
         }
     }
 
@@ -406,6 +453,7 @@ impl RecordFileIdentity {
             size: meta.len(),
             mtime_secs: meta.mtime(),
             mtime_nanos: meta.mtime_nsec(),
+            dir_dev_ino: None,
         }
     }
 
@@ -415,6 +463,32 @@ impl RecordFileIdentity {
             identity: stamp.identity,
             size: stamp.len,
             mtime_ns: stamp.mtime_ns,
+            dir_identity: None,
+        }
+    }
+
+    /// Bind this record identity to the pre-rename directory identity captured
+    /// from the exclusively owned staging directory (`tmp_dir`) before
+    /// `rename(tmp_dir, object_dir)`.
+    pub(crate) fn with_captured_dir(
+        mut self,
+        captured: Option<CapturedObjectDirIdentity>,
+    ) -> Option<Self> {
+        let captured = captured?;
+        #[cfg(unix)]
+        {
+            self.dir_dev_ino = Some(captured.dev_ino);
+            Some(self)
+        }
+        #[cfg(windows)]
+        {
+            self.dir_identity = Some(captured.identity);
+            Some(self)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = captured;
+            None
         }
     }
 
@@ -426,13 +500,35 @@ impl RecordFileIdentity {
         if !parent_is_real_dir(path) {
             return None;
         }
-        let post =
+        let mut post =
             Self::from_windows_stamp(lpm_common::windows_regular_file_stamp_from_path(path)?);
+        post.dir_identity = self.dir_identity;
         (post.identity == self.identity && post.size == self.size && post.mtime_ns >= self.mtime_ns)
             .then_some(post)
     }
 
-    pub(crate) fn matches_object_dir(&self, object_dir: &Path) -> bool {
+    pub fn matches_object_dir(&self, object_dir: &Path) -> bool {
+        #[cfg(unix)]
+        if let Some((expected_dev, expected_ino)) = self.dir_dev_ino {
+            use std::os::unix::fs::MetadataExt as _;
+            let dir_ok = std::fs::symlink_metadata(object_dir).is_ok_and(|meta| {
+                meta.is_dir()
+                    && !lpm_common::is_symlink_or_junction(&meta)
+                    && meta.dev() == expected_dev
+                    && meta.ino() == expected_ino
+            });
+            if !dir_ok {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        if let Some(expected_dir_id) = self.dir_identity {
+            let dir_ok = lpm_common::windows_dir_stamp_from_path(object_dir)
+                .is_some_and(|stamp| stamp.identity == expected_dir_id);
+            if !dir_ok {
+                return false;
+            }
+        }
         object_record_path(object_dir).is_ok_and(|path| self.matches_path(&path))
     }
 
@@ -441,14 +537,25 @@ impl RecordFileIdentity {
         {
             parent_is_real_dir(path)
                 && std::fs::symlink_metadata(path).is_ok_and(|meta| {
-                    meta.file_type().is_file() && Self::from_std_metadata(&meta) == *self
+                    if !meta.file_type().is_file() {
+                        return false;
+                    }
+                    let current = Self::from_std_metadata(&meta);
+                    current.dev == self.dev
+                        && current.ino == self.ino
+                        && current.size == self.size
+                        && current.mtime_secs == self.mtime_secs
+                        && current.mtime_nanos == self.mtime_nanos
                 })
         }
         #[cfg(windows)]
         {
             parent_is_real_dir(path)
-                && lpm_common::windows_regular_file_stamp_from_path(path)
-                    .is_some_and(|stamp| Self::from_windows_stamp(stamp) == *self)
+                && lpm_common::windows_regular_file_stamp_from_path(path).is_some_and(|stamp| {
+                    stamp.identity == self.identity
+                        && stamp.len == self.size
+                        && stamp.mtime_ns == self.mtime_ns
+                })
         }
         #[cfg(not(any(unix, windows)))]
         {

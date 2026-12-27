@@ -1153,8 +1153,19 @@ impl WorkspaceMaterializationCoordinator {
         &self,
         store: &lpm_store::v2::Store,
         source_sri: String,
-        reusable: lpm_store::v2::ReusableObject,
+        mut reusable: lpm_store::v2::ReusableObject,
     ) {
+        if !store
+            .paths()
+            .object_dir(&source_sri)
+            .is_ok_and(|expected| expected == reusable.path)
+        {
+            // Redirected away from canonical `objects/<sri>` (e.g. adopted
+            // link dir): never carry `published_record_identity` or
+            // `readonly_files` shortcuts onto a non-object path (`DECISIONS.md` #10).
+            reusable.published_record_identity = None;
+            reusable.readonly_files = false;
+        }
         let policy = StorePolicyKey::from_store(store);
         self.validation_results_for(&policy).insert(
             source_sri,

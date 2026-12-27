@@ -401,6 +401,12 @@ pub fn register_allocator_trimmer(trimmer: fn()) {
     let _ = ALLOCATOR_TRIMMER.set(Arc::new(trimmer));
 }
 
+pub(super) fn trim_allocator_now() {
+    if let Some(trim) = ALLOCATOR_TRIMMER.get() {
+        trim();
+    }
+}
+
 impl WorkspaceUnionState {
     fn new(target_count: usize) -> Self {
         let trim_allocator = ALLOCATOR_TRIMMER

@@ -81,14 +81,20 @@ pub fn default_fetch_extract_permits_for_os(
     memory_limit: Option<u64>,
     is_macos: bool,
 ) -> usize {
+    const EIGHT_GIB: u64 = 8 * GIB;
     if memory_limit.is_some_and(|bytes| bytes <= GIB) {
         return cpus.clamp(1, 2);
     }
-    // APFS metadata serialization caps macOS extract scaling at 4 writers;
-    // Linux and Windows keep a 4-permit floor for network/disk overlap and
-    // scale up to 8 when CPU and RAM allow.
+    // APFS metadata serialization caps macOS extract scaling at 4 writers; on
+    // >= 8 GiB hosts (e.g. 3-vCPU CI runners), keep a 4-permit floor so
+    // network/decompression overlaps APFS commits cleanly. Linux and Windows
+    // keep a 4-permit floor and scale up to 8 when CPU and RAM allow.
     if is_macos {
-        cpus.clamp(1, 4)
+        if memory_limit.is_none_or(|bytes| bytes >= EIGHT_GIB) {
+            if cpus <= 1 { 2 } else { 4 }
+        } else {
+            cpus.clamp(1, 4)
+        }
     } else {
         cpus.clamp(4, 8)
     }
@@ -102,10 +108,10 @@ pub fn default_max_concurrent_downloads(memory_limit: Option<u64>) -> usize {
 /// Default concurrent tarball download ceiling parameterized by OS so
 /// cross-platform policies remain directly testable.
 pub fn default_max_concurrent_downloads_for_os(memory_limit: Option<u64>, is_macos: bool) -> usize {
+    let _ = is_macos;
     match memory_limit {
         Some(bytes) if bytes <= 512 * MIB => 8,
         Some(bytes) if bytes <= GIB => 12,
-        _ if is_macos => 36,
         _ => 48,
     }
 }
@@ -837,6 +843,22 @@ mod tests {
         assert_eq!(extract_memory_budget_bytes(None), GIB);
         assert_eq!(large_metadata_parse_permits(16, Some(32 * GIB)), 6);
         assert_eq!(
+            default_fetch_extract_permits_for_os(1, Some(8 * GIB), true),
+            2
+        );
+        assert_eq!(
+            default_fetch_extract_permits_for_os(2, Some(2 * GIB), true),
+            2
+        );
+        assert_eq!(
+            default_fetch_extract_permits_for_os(2, Some(4 * GIB), true),
+            2
+        );
+        assert_eq!(
+            default_fetch_extract_permits_for_os(3, Some(8 * GIB), true),
+            4
+        );
+        assert_eq!(
             default_fetch_extract_permits_for_os(16, Some(32 * GIB), true),
             4
         );
@@ -846,7 +868,7 @@ mod tests {
         );
         assert_eq!(
             default_max_concurrent_downloads_for_os(Some(32 * GIB), true),
-            36
+            48
         );
         assert_eq!(
             default_max_concurrent_downloads_for_os(Some(32 * GIB), false),

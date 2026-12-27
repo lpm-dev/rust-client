@@ -14142,6 +14142,8 @@ fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces
         clone_preserved: None,
         readonly_files: false,
         clean_package_root: false,
+        root_package_json: None,
+        has_root_binding_gyp: None,
     };
     let err = force_store
         .publish_staged_object(
@@ -14591,6 +14593,8 @@ fn force_reverify_publish_restores_backup_object_when_record_replacement_fails()
         clone_preserved: None,
         readonly_files: false,
         clean_package_root: false,
+        root_package_json: None,
+        has_root_binding_gyp: None,
     };
 
     let record_path = object_record_path(&obj_path).unwrap();

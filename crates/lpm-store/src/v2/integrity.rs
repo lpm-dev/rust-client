@@ -729,7 +729,7 @@ pub(crate) fn is_complete_object_dir(dir: &Path) -> bool {
 
 /// Whether `dir` keeps its identity in its own tree, as every object an
 /// earlier release wrote does, rather than in a record beside it.
-fn object_identity_is_in_tree(dir: &Path) -> bool {
+pub(crate) fn object_identity_is_in_tree(dir: &Path) -> bool {
     !matches!(
         std::fs::symlink_metadata(dir.join(OBJECT_INTEGRITY_FILENAME)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound

@@ -2990,6 +2990,8 @@ pub fn run_install_filtered_add<'fut>(
                 if first_err.is_some() {
                     materialization.cancel_and_drain_links().await;
                 }
+                lpm_extractor::drain_decode_buffer_pool();
+                super::workspace_resolution::trim_allocator_now();
                 {
                     let coordinator = Arc::clone(&materialization);
                     let flush_res = tokio::task::spawn_blocking(move || {

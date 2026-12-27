@@ -323,23 +323,29 @@ fn materialize_project_package_dir_windows(
         dst: &Path,
         cfg: WinWalkCfg<'_>,
         excluded_root_names: &[&str],
-        create_parents: bool,
     ) -> Result<Vec<(PathBuf, PathBuf)>, LpmError> {
-        if create_parents {
-            std::fs::create_dir_all(dst)?;
-        } else {
-            match std::fs::create_dir(dst) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let meta = std::fs::symlink_metadata(dst)?;
-                    if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
-                        return Err(error.into());
-                    }
+        let src_meta = std::fs::symlink_metadata(src)?;
+        if !src_meta.is_dir() || lpm_common::is_symlink_or_junction(&src_meta) {
+            return Err(LpmError::Store(format!(
+                "refusing to follow symlink or non-directory while linking package store entry: {}",
+                src.display()
+            )));
+        }
+        match std::fs::create_dir(dst) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(dst)?;
+                if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+                    return Err(error.into());
                 }
-                Err(error) => return Err(error.into()),
             }
+            Err(error) => return Err(error.into()),
         }
         let mut subdirs = Vec::new();
+        let mut src_buf = PathBuf::with_capacity(src.as_os_str().len() + 64);
+        src_buf.push(src);
+        let mut dst_buf = PathBuf::with_capacity(dst.as_os_str().len() + 64);
+        dst_buf.push(dst);
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let file_name = entry.file_name();
@@ -350,51 +356,48 @@ fn materialize_project_package_dir_windows(
             {
                 continue;
             }
-            let src_path = entry.path();
-            let dst_path = dst.join(file_name);
+            src_buf.push(&file_name);
+            dst_buf.push(&file_name);
             let file_type = entry.file_type()?;
-            if file_type.is_dir() {
-                subdirs.push((src_path, dst_path));
-            } else if file_type.is_symlink() {
+            let entry_meta = entry.metadata()?;
+            if file_type.is_symlink() || lpm_common::is_symlink_or_junction(&entry_meta) {
+                let bad = src_buf.display().to_string();
+                src_buf.pop();
+                dst_buf.pop();
                 return Err(LpmError::Store(format!(
-                    "refusing to follow symlink while linking package store entry: {}",
-                    src_path.display()
+                    "refusing to follow symlink while linking package store entry: {bad}"
                 )));
+            } else if file_type.is_dir() {
+                subdirs.push((src_buf.clone(), dst_buf.clone()));
             } else if file_type.is_file() {
                 let can_try_hardlink = cfg.allow_hardlinks.load(Ordering::Relaxed);
-                let entry_meta = (cfg.refs_support.is_some()
-                    || (can_try_hardlink && cfg.windows_verify_immutable))
-                    .then(|| entry.metadata().ok())
-                    .flatten();
-                let known_len = entry_meta.as_ref().map(|m| m.len());
+                let known_len = Some(entry_meta.len());
                 let file_can_hardlink = can_try_hardlink
                     && (!cfg.windows_verify_immutable
-                        || (entry_meta
-                            .as_ref()
-                            .is_some_and(|m| !m.permissions().readonly())
-                            && !lpm_common::windows_file_is_writable_nofollow(&src_path)));
+                        || (!entry_meta.permissions().readonly()
+                            && !lpm_common::windows_file_is_writable_nofollow(&src_buf)));
                 if !file_can_hardlink {
                     copy_regular_file(
-                        &src_path,
-                        &dst_path,
+                        &src_buf,
+                        &dst_buf,
                         cfg.warm_source,
                         cfg.refs_support,
                         known_len,
                     )?;
-                } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
+                } else if let Err(e) = std::fs::hard_link(&src_buf, &dst_buf) {
                     let is_cross_device = e.kind() == std::io::ErrorKind::CrossesDevices;
                     if is_cross_device {
                         cfg.allow_hardlinks.store(false, Ordering::Relaxed);
                     }
                     tracing::trace!(
-                        src = %src_path.display(),
-                        dst = %dst_path.display(),
+                        src = %src_buf.display(),
+                        dst = %dst_buf.display(),
                         error = %e,
                         "link_dir_recursive: hardlink failed, falling back to copy",
                     );
                     copy_regular_file(
-                        &src_path,
-                        &dst_path,
+                        &src_buf,
+                        &dst_buf,
                         false,
                         if is_cross_device {
                             None
@@ -405,23 +408,10 @@ fn materialize_project_package_dir_windows(
                     )?;
                 }
             }
+            src_buf.pop();
+            dst_buf.pop();
         }
         Ok(subdirs)
-    }
-
-    fn walk_subtree_win(
-        start_src: PathBuf,
-        start_dst: PathBuf,
-        cfg: WinWalkCfg<'_>,
-    ) -> Result<(), LpmError> {
-        let mut stack = vec![(start_src, start_dst)];
-        while let Some((src_dir, dst_dir)) = stack.pop() {
-            let subdirs = process_single_dir_win(&src_dir, &dst_dir, cfg, &[], false)?;
-            for pair in subdirs {
-                stack.push(pair);
-            }
-        }
-        Ok(())
     }
 
     std::fs::create_dir_all(dst)?;
@@ -437,78 +427,143 @@ fn materialize_project_package_dir_windows(
         allow_hardlinks: &allow_hardlinks_atomic,
     };
 
-    let depth1 = process_single_dir_win(src, dst, cfg, excluded_root_names, false)?;
+    let depth1 = process_single_dir_win(src, dst, cfg, excluded_root_names)?;
     if depth1.is_empty() {
         return Ok(());
     }
 
-    let mut work_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
-    if depth1.len() >= 6 {
-        work_roots = depth1;
-    } else {
-        for (child_src, child_dst) in depth1 {
-            let depth2 = process_single_dir_win(&child_src, &child_dst, cfg, &[], false)?;
-            work_roots.extend(depth2);
+    struct WinDirQueue {
+        items: Vec<(PathBuf, PathBuf)>,
+        pending: usize,
+        err: Option<LpmError>,
+    }
+    let init_len = depth1.len();
+    let queue = std::sync::Mutex::new(WinDirQueue {
+        items: depth1,
+        pending: init_len,
+        err: None,
+    });
+    let cv = std::sync::Condvar::new();
+    let drain_until = |stop_at: usize| {
+        struct WinPendingPanicGuard<'a> {
+            queue: &'a std::sync::Mutex<WinDirQueue>,
+            cv: &'a std::sync::Condvar,
+            armed: bool,
         }
-    }
-    if work_roots.is_empty() {
-        return Ok(());
-    }
-
-    const INTRA_PKG_PARALLEL_MIN_SUBDIRS: usize = 6;
-    let desired_helpers = if work_roots.len() >= INTRA_PKG_PARALLEL_MIN_SUBDIRS {
-        lpm_common::resources::effective_cpu_count()
-            .clamp(1, 4)
-            .min(work_roots.len())
-            .saturating_sub(1)
-    } else {
-        0
-    };
-    let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
-    if helper_slots.count == 0 {
-        for (sub_src, sub_dst) in work_roots {
-            walk_subtree_win(sub_src, sub_dst, cfg)?;
-        }
-        return Ok(());
-    }
-
-    let queue = std::sync::Mutex::new(work_roots);
-    let first_error: std::sync::Mutex<Option<LpmError>> = std::sync::Mutex::new(None);
-    let failed = AtomicBool::new(false);
-    let drain_queue = || {
-        loop {
-            if failed.load(Ordering::Relaxed) {
-                break;
+        impl Drop for WinPendingPanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut g = self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.err.is_none() {
+                        g.err = Some(LpmError::Store(
+                            "directory materialization worker panicked".to_owned(),
+                        ));
+                    }
+                    g.pending = g.pending.saturating_sub(1);
+                    self.cv.notify_all();
+                }
             }
-            let next = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop();
-            let Some((sub_src, sub_dst)) = next else {
-                break;
-            };
-            if let Err(err) = walk_subtree_win(sub_src, sub_dst, cfg) {
-                failed.store(true, Ordering::Relaxed);
-                let mut slot = first_error
+        }
+        loop {
+            let (s, d) = {
+                let mut g = queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(err);
+                loop {
+                    if g.err.is_some() || g.pending == 0 {
+                        cv.notify_all();
+                        return;
+                    }
+                    if g.items.len() >= stop_at {
+                        return;
+                    }
+                    if let Some(pair) = g.items.pop() {
+                        break pair;
+                    }
+                    g = cv
+                        .wait(g)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                 }
-                break;
+            };
+            let mut panic_guard = WinPendingPanicGuard {
+                queue: &queue,
+                cv: &cv,
+                armed: true,
+            };
+            let res = process_single_dir_win(&s, &d, cfg, &[]);
+            // Inner lock block so `g` always drops BEFORE `panic_guard` on unwind.
+            {
+                let mut g = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match res {
+                    Ok(kids) => {
+                        let added = kids.len();
+                        if added > 0 {
+                            g.items.reserve(added);
+                            g.items.extend(kids);
+                            g.pending += added;
+                        }
+                        g.pending -= 1;
+                        if added > 0 || g.pending == 0 {
+                            cv.notify_all();
+                        }
+                    }
+                    Err(err) => {
+                        if g.err.is_none() {
+                            g.err = Some(err);
+                        }
+                        g.pending -= 1;
+                        cv.notify_all();
+                    }
+                }
+                panic_guard.armed = false;
             }
         }
     };
-    std::thread::scope(|scope| {
-        for _ in 0..helper_slots.count {
-            let _ = std::thread::Builder::new().spawn_scoped(scope, drain_queue);
+
+    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 12;
+    drain_until(INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS);
+    {
+        let g = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.err.is_some() || g.pending == 0 {
+            drop(g);
+            if let Some(err) = queue
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .err
+            {
+                return Err(err);
+            }
+            return Ok(());
         }
-        drain_queue();
-    });
+    }
+
+    let desired_helpers = lpm_common::resources::effective_cpu_count()
+        .clamp(1, 4)
+        .saturating_sub(1);
+    let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
+    let drain = || drain_until(usize::MAX);
+    if helper_slots.count == 0 {
+        drain();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..helper_slots.count {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, drain);
+            }
+            drain();
+        });
+    }
     drop(helper_slots);
-    if let Some(err) = first_error
+    if let Some(err) = queue
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .err
     {
         return Err(err);
     }
@@ -1287,6 +1342,14 @@ fn materialize_dir_recursive_inner(
         }
     }
 
+    let src_meta = std::fs::symlink_metadata(src)?;
+    if !src_meta.is_dir() || lpm_common::is_symlink_or_junction(&src_meta) {
+        return Err(LpmError::Store(format!(
+            "refusing to follow symlink or non-directory while linking package store entry: {}",
+            src.display()
+        )));
+    }
+
     let mut subdirs = Vec::new();
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -1302,29 +1365,28 @@ fn materialize_dir_recursive_inner(
         let dst_path = dst.join(file_name);
 
         let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            subdirs.push((src_path, dst_path));
-        } else if file_type.is_symlink() {
+        #[cfg(windows)]
+        let entry_meta = entry.metadata()?;
+        #[cfg(windows)]
+        let is_junction = lpm_common::is_symlink_or_junction(&entry_meta);
+        #[cfg(not(windows))]
+        let is_junction = false;
+        if file_type.is_symlink() || is_junction {
             return Err(LpmError::Store(format!(
                 "refusing to follow symlink while linking package store entry: {}",
                 src_path.display()
             )));
+        } else if file_type.is_dir() {
+            subdirs.push((src_path, dst_path));
         } else if file_type.is_file() {
             #[cfg(windows)]
-            let entry_meta = (refs_support.is_some()
-                || (*allow_hardlinks && windows_verify_immutable))
-                .then(|| entry.metadata().ok())
-                .flatten();
-            #[cfg(windows)]
-            let known_len = entry_meta.as_ref().map(|m| m.len());
+            let known_len = Some(entry_meta.len());
             #[cfg(not(windows))]
             let known_len: Option<u64> = None;
             #[cfg(windows)]
             let file_can_hardlink = *allow_hardlinks
                 && (!windows_verify_immutable
-                    || (entry_meta
-                        .as_ref()
-                        .is_some_and(|m| !m.permissions().readonly())
+                    || (!entry_meta.permissions().readonly()
                         && !lpm_common::windows_file_is_writable_nofollow(&src_path)));
             #[cfg(not(windows))]
             let file_can_hardlink = *allow_hardlinks;

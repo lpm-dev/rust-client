@@ -441,10 +441,40 @@ impl WriterSetup {
     }
 }
 
+pub(super) enum JobBytes {
+    Owned(Vec<u8>),
+    SharedSlice {
+        buf: Arc<crate::DecodedBuffer>,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl JobBytes {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes.as_slice(),
+            Self::SharedSlice { buf, start, end } => &buf.as_ref()[*start..*end],
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+impl std::ops::Deref for JobBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 pub(super) struct Job {
     pub sequence: usize,
     pub target: NewFile,
-    pub bytes: Vec<u8>,
+    pub bytes: JobBytes,
     pub base_mode: u32,
     pub exec_bits: u32,
     pub compute_blake3: bool,
@@ -455,7 +485,7 @@ pub(super) struct OpenedJob {
     #[cfg(test)]
     pub sequence: usize,
     pub output: PendingFile,
-    pub bytes: Vec<u8>,
+    pub bytes: JobBytes,
     pub base_mode: u32,
     pub exec_bits: u32,
     pub compute_blake3: bool,
@@ -1111,7 +1141,7 @@ mod tests {
             Job {
                 sequence: seq,
                 target: tree.new_file(rel).unwrap(),
-                bytes: b"ok".to_vec(),
+                bytes: JobBytes::Owned(b"ok".to_vec()),
                 base_mode: 0o644,
                 exec_bits: 0,
                 compute_blake3: false,

@@ -120,6 +120,12 @@ pub struct WarmObjectHints {
     pub clean_package_root: bool,
     pub no_optional_peers: bool,
     pub no_lifecycle_scripts: bool,
+    /// Present ONLY when this object was freshly published into canonical
+    /// `objects/<sri>` by the current process (e.g. workspace replay prefetch).
+    /// Linkers MUST re-verify `identity.matches_object_dir(&source_dir)` at
+    /// link time before trusting cached flags or skipping per-file immutability
+    /// probes (`DECISIONS.md` #10).
+    pub published_record_identity: Option<lpm_store::v2::RecordFileIdentity>,
 }
 
 /// One LinkTarget plus the source SRI needed to resolve its v2 object

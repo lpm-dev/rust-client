@@ -45,32 +45,45 @@ static ALLOC: macos_allocator::SystemWithMappedLargeBlocks =
 ///
 /// glibc defaults to `8 * nproc` arenas and dynamically raises its mmap
 /// threshold up to 32 MiB after freeing a large packument buffer, trapping
-/// subsequent multi-MiB decodes inside non-shrinking arenas. Fixing the
-/// thresholds at 256 KiB / 1 MiB keeps small buffers fast in arenas
-/// while routing multi-hundred-KiB packuments straight through `mmap`/`munmap`, and
-/// honors explicit `MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`, and
-/// `MALLOC_TRIM_THRESHOLD_` overrides set by the caller.
+/// subsequent multi-MiB decodes inside non-shrinking arenas. On `<= 1 GiB`
+/// hosts we keep conservative 256 KiB / 1 MiB thresholds; on `> 1 GiB` hosts
+/// we use 2 MiB / 8 MiB to eliminate tens of thousands of minor page faults
+/// on medium buffers while returning freed pages via `malloc_trim(0)` at
+/// phase boundaries. Explicit `MALLOC_ARENA_MAX`, `MALLOC_MMAP_THRESHOLD_`,
+/// and `MALLOC_TRIM_THRESHOLD_` environment overrides are always honored.
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
 fn configure_process_allocator() {
-    // Route >=256 KiB packument/graph buffers straight through mmap/munmap so
-    // transient resolution spikes return to the OS immediately instead of being
-    // pinned across glibc arenas, and keep per-arena top-chunk retention <= 1 MiB.
-    const FIXED_MMAP_THRESHOLD_BYTES: libc::c_int = 256 * 1024;
-    const FIXED_TRIM_THRESHOLD_BYTES: libc::c_int = 1024 * 1024;
+    const ONE_GIB: u64 = 1024 * 1024 * 1024;
+    let low_memory = lpm_common::resources::effective_memory_limit_bytes()
+        .is_some_and(|bytes| bytes <= ONE_GIB);
+    let fixed_mmap_threshold_bytes: libc::c_int = if low_memory {
+        256 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
+    let fixed_trim_threshold_bytes: libc::c_int = if low_memory {
+        1024 * 1024
+    } else {
+        8 * 1024 * 1024
+    };
 
     // SAFETY: `mallopt` is called before any worker threads spawn and ignores
     // unsupported options safely.
     unsafe {
         if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
             let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-            let arenas = if cpus <= 4 { cpus.clamp(2, 4) } else { 8 } as libc::c_int;
+            let arenas = if low_memory || cpus <= 4 {
+                cpus.clamp(2, 4)
+            } else {
+                8
+            } as libc::c_int;
             libc::mallopt(libc::M_ARENA_MAX, arenas);
         }
         if std::env::var_os("MALLOC_MMAP_THRESHOLD_").is_none() {
-            libc::mallopt(libc::M_MMAP_THRESHOLD, FIXED_MMAP_THRESHOLD_BYTES);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, fixed_mmap_threshold_bytes);
         }
         if std::env::var_os("MALLOC_TRIM_THRESHOLD_").is_none() {
-            libc::mallopt(libc::M_TRIM_THRESHOLD, FIXED_TRIM_THRESHOLD_BYTES);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, fixed_trim_threshold_bytes);
         }
     }
 }

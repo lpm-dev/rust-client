@@ -1587,6 +1587,11 @@ async fn run_selected_workspace_install(
             }
             None => None,
         };
+        // All workspace members and replay prefetch have finished extracting:
+        // release retained decode buffer slabs and hint glibc to trim free
+        // arena pages once at the workspace phase boundary.
+        lpm_extractor::drain_decode_buffer_pool();
+        super::workspace_resolution::trim_allocator_now();
         // Flush every shared project-local `.store-index` and shared v2
         // store's `WarmLinkIndex` once now that all workspace members have
         // finished linking, instead of 13+ concurrent read-merge-write flushes

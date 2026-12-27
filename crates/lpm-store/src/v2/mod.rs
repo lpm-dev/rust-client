@@ -79,6 +79,7 @@ pub use link_meta::{
     PROJECT_STORE_INDEX_SCHEMA_VERSION, PendingStoreIndex, ProjectStoreIndex,
 };
 pub use local_source::local_source_fingerprint;
+pub use object_record::RecordFileIdentity;
 pub use platform::PlatformTuple;
 pub use store::{
     COMPAT_ISLAND_COMPLETE_FILENAME, CompatIslandKeyEntry, DepLink, ENV_TRUST_RESTORED_STORE,

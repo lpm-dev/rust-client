@@ -13,6 +13,17 @@ pub(super) type FetchExtractLimiter = Option<Arc<FetchExtractCapacity>>;
 pub(super) struct FetchExtractCapacity {
     semaphore: Arc<tokio::sync::Semaphore>,
     permits: usize,
+    /// Bounds how many `AdaptiveDownloadedTarball::InMemory` downloads may
+    /// queue waiting for an extract permit so 48 concurrent downloads never
+    /// overflow the in-memory tarball budget and spill to `TMPDIR`.
+    ready_in_memory_extract_slots: Arc<tokio::sync::Semaphore>,
+    /// Bounds concurrent post-extract `run_inline_project_link` calls so
+    /// releasing `extract_permit` early cannot saturate Tokio's blocking pool
+    /// when APFS/Btrfs `VolumePopulatePermit` is contended.
+    inline_link_slots: Arc<tokio::sync::Semaphore>,
+    /// Ensures at most one critical-path streaming extraction pins a
+    /// supplemental permit when `permits == 4` and 2 streaming lanes are active.
+    critical_stream_pinned: Arc<std::sync::atomic::AtomicBool>,
     ready_files: Option<Arc<ReadyFileAdmission>>,
     contention: Arc<ExtractContention>,
     #[cfg(test)]
@@ -98,9 +109,16 @@ impl FetchExtractCapacity {
                     Arc::clone(&contention),
                 ))
             });
+        let ready_in_memory_extract_slots =
+            Arc::new(tokio::sync::Semaphore::new(permits.saturating_mul(2).max(2)));
+        let inline_link_slots = Arc::new(tokio::sync::Semaphore::new(permits.clamp(2, 4)));
+        let critical_stream_pinned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
             semaphore,
             permits,
+            ready_in_memory_extract_slots,
+            inline_link_slots,
+            critical_stream_pinned,
             ready_files,
             contention,
             #[cfg(test)]
@@ -141,7 +159,7 @@ impl FetchExtractCapacity {
 }
 
 pub(super) const DEFAULT_V2_STREAMING_CONCURRENCY: usize = 2;
-pub(super) const STREAMING_V2_ROLLING_MIN_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const STREAMING_V2_ROLLING_MIN_BYTES: u64 = 48 * 1024 * 1024;
 
 pub(super) struct V2StreamingSlotGuard {
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -155,7 +173,13 @@ pub(super) struct V2StreamingLane {
 
 impl Default for V2StreamingLane {
     fn default() -> Self {
-        let slots = if lpm_common::resources::effective_cpu_count() <= 4 {
+        const ONE_GIB: u64 = 1024 * 1024 * 1024;
+        // Allow 2 concurrent direct-streaming slots on >1 GiB hosts so both
+        // `next` and `@next/swc` stream directly without allocating a ~96 MiB
+        // `SystemBuffer` mmap on 4-vCPU runners.
+        let slots = if lpm_common::resources::effective_memory_limit_bytes()
+            .is_some_and(|bytes| bytes <= ONE_GIB)
+        {
             1
         } else {
             DEFAULT_V2_STREAMING_CONCURRENCY
@@ -433,6 +457,17 @@ impl FetchCoordinator {
             return;
         }
         let (source_sri, mut reusable) = extracted.into_reusable();
+        if !store
+            .paths()
+            .object_dir(&source_sri)
+            .is_ok_and(|expected| expected == resolved_dir)
+        {
+            // Redirected away from canonical `objects/<sri>` (e.g. adopted
+            // link dir): never carry `published_record_identity` / `readonly_files`
+            // shortcuts onto a non-object path (DECISIONS.md #10).
+            reusable.published_record_identity = None;
+            reusable.readonly_files = false;
+        }
         reusable.path = resolved_dir;
         self.fresh_v2_objects.insert(
             (
@@ -515,9 +550,21 @@ impl FetchCoordinator {
             && std::fs::symlink_metadata(&resolved)
                 .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
         {
+            let is_canonical_object_dir = store
+                .paths()
+                .object_dir(source_sri)
+                .is_ok_and(|expected| expected == resolved);
             reusable.path = resolved.clone();
+            if !is_canonical_object_dir {
+                reusable.published_record_identity = None;
+                reusable.readonly_files = false;
+            }
             if let Some(mut entry) = self.fresh_v2_objects.get_mut(&key) {
                 entry.path = resolved;
+                if !is_canonical_object_dir {
+                    entry.published_record_identity = None;
+                    entry.readonly_files = false;
+                }
             }
             return Some(reusable);
         }
@@ -759,6 +806,7 @@ struct SupplementalLease {
 /// it takes free ones up to its weight, gives them all back whenever an
 /// ordinary extract waits, takes them again once none does, and drops them
 /// for good when the lease ends.
+#[cfg(test)]
 async fn await_v2_streaming_extract_task<T, E>(
     task: impl std::future::Future<Output = Result<T, E>>,
     supplemental_permit: Option<LeasedExtractPermit>,
@@ -767,6 +815,27 @@ async fn await_v2_streaming_extract_task<T, E>(
     lease_started_at: std::time::Instant,
     lease: std::time::Duration,
 ) -> (Result<T, E>, SupplementalLease) {
+    await_v2_streaming_extract_task_with_done(
+        task,
+        supplemental_permit,
+        limiter,
+        missing_supplemental,
+        lease_started_at,
+        lease,
+        None,
+    )
+    .await
+}
+
+async fn await_v2_streaming_extract_task_with_done<T, E>(
+    task: impl std::future::Future<Output = Result<T, E>>,
+    supplemental_permit: Option<LeasedExtractPermit>,
+    limiter: FetchExtractLimiter,
+    missing_supplemental: usize,
+    lease_started_at: std::time::Instant,
+    lease: std::time::Duration,
+    mut extract_done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> (Result<T, E>, SupplementalLease) {
     tokio::pin!(task);
     let mut outcome = SupplementalLease::default();
     let initial = supplemental_permit
@@ -774,6 +843,7 @@ async fn await_v2_streaming_extract_task<T, E>(
         .map_or(0, |supplemental| supplemental.permit.num_permits());
     let wanted = initial.saturating_add(missing_supplemental);
     let Some(limiter) = limiter.filter(|_| wanted > 0) else {
+        drop(extract_done_rx);
         return (task.await, outcome);
     };
     let mut held: Vec<tokio::sync::OwnedSemaphorePermit> =
@@ -805,6 +875,7 @@ async fn await_v2_streaming_extract_task<T, E>(
         Finished(Result<T, E>),
         Yielded,
         LeaseOver,
+        ExtractDone,
     }
     loop {
         // Every exit leaves this block first, so a queued upgrade is dropped
@@ -813,9 +884,21 @@ async fn await_v2_streaming_extract_task<T, E>(
             let wants_more = held_count < wanted;
             let acquire = Arc::clone(&limiter.semaphore).acquire_owned();
             tokio::pin!(acquire);
+            let wait_extract_done = async {
+                match extract_done_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 biased;
                 result = &mut task => break Step::Finished(result),
+                () = wait_extract_done => {
+                    extract_done_rx = None;
+                    break Step::ExtractDone;
+                }
                 () = limiter.contention.contended() => {
                     if held_count > 0 {
                         outcome.yields += 1;
@@ -845,12 +928,21 @@ async fn await_v2_streaming_extract_task<T, E>(
         );
         match step {
             Step::Finished(result) => return (result, outcome),
-            Step::LeaseOver => return (task.await, outcome),
+            Step::LeaseOver | Step::ExtractDone => return (task.await, outcome),
             Step::Yielded => {}
         }
+        let wait_extract_done = async {
+            match extract_done_rx.as_mut() {
+                Some(rx) => {
+                    let _ = rx.await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             result = &mut task => return (result, outcome),
+            () = wait_extract_done => return (task.await, outcome),
             () = &mut deadline => return (task.await, outcome),
             () = limiter.contention.cleared() => {}
         }
@@ -2231,6 +2323,7 @@ pub(super) async fn run_online_fetch_phase(
                         clean_package_root: reusable_object.clean_package_root,
                         no_optional_peers: reusable_object.no_optional_peers,
                         no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
+                        published_record_identity: reusable_object.published_record_identity,
                     });
                     cached_link_jobs.push(p.unpacked_size, Arc::new(target));
                 }
@@ -2267,6 +2360,7 @@ pub(super) async fn run_online_fetch_phase(
                     clean_package_root: reusable_object.clean_package_root,
                     no_optional_peers: reusable_object.no_optional_peers,
                     no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
+                    published_record_identity: reusable_object.published_record_identity,
                 });
                 cached_link_jobs.push(p.unpacked_size, Arc::new(target));
             }
@@ -3583,6 +3677,8 @@ pub(super) async fn run_online_fetch_phase(
                                             no_optional_peers: reusable_object.no_optional_peers,
                                             no_lifecycle_scripts: reusable_object
                                                 .no_lifecycle_scripts,
+                                            published_record_identity: reusable_object
+                                                .published_record_identity,
                                         });
                                     let store_c = std::sync::Arc::clone(store_v2);
                                     Some(spawn_v2_link_task(
@@ -4030,6 +4126,14 @@ pub(super) async fn run_online_fetch_phase(
             summary.walker_wall_ms,
         );
         walker_summary_final = Some(summary);
+    }
+    // Release retained decode buffer slabs and trim glibc arenas once all
+    // extraction work (main fetch + overlap + speculation) has drained. In
+    // workspace installs, `recursive.rs` drains once after all members finish
+    // so early-finishing members do not evict slabs out from under siblings.
+    if workspace_coordinator.is_none() {
+        lpm_extractor::drain_decode_buffer_pool();
+        super::workspace_resolution::trim_allocator_now();
     }
     let final_graph_keys: HashSet<String> = packages
         .iter()
@@ -7237,20 +7341,65 @@ async fn store_downloaded_registry_tarball(
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
     inline_project_link: Option<InlineProjectLink>,
 ) -> Result<RegistryFetchOutcome, LpmError> {
-    let (extract_permit, extract_permit_wait_ms) = handoff_file_download_to_extract(
+    // For ordinary in-memory tarballs, bound how many downloaded archives queue
+    // ahead of extractors BEFORE dropping `download_permit` so 48 concurrent
+    // downloads never overflow the 48 MiB in-memory tarball budget and spill
+    // hundreds of archives to `TMPDIR`. `ReadyClass::Large` bypasses this FIFO
+    // queue (it is already bounded by `large_in_memory_tarball_slot` and must
+    // preserve priority overtaking in `ReadyFileAdmission`).
+    let queue_slot_wait_start = std::time::Instant::now();
+    let is_large_ready =
+        ReadyClass::for_unpacked_size(p.unpacked_size) == ReadyClass::Large;
+    let in_memory_queue_slot = if !is_large_ready
+        && matches!(downloaded, lpm_registry::AdaptiveDownloadedTarball::InMemory(_))
+    {
+        if let Some(limiter) = fetch_extract_limiter.as_ref() {
+            Some(
+                limiter
+                    .ready_in_memory_extract_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| LpmError::Internal("in-memory extract queue closed".into()))?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let in_memory_queue_wait_ms = if in_memory_queue_slot.is_some() {
+        queue_slot_wait_start.elapsed().as_millis()
+    } else {
+        0
+    };
+    let (extract_permit, handoff_wait_ms) = handoff_file_download_to_extract(
         permit,
         fetch_extract_limiter,
         p.unpacked_size,
         store_v2.is_some(),
     )
     .await?;
+    let extract_permit_wait_ms = handoff_wait_ms.saturating_add(in_memory_queue_wait_ms);
+    drop(in_memory_queue_slot);
+    let inline_link_slots = fetch_extract_limiter
+        .as_ref()
+        .map(|limiter| Arc::clone(&limiter.inline_link_slots));
     let integrity = p.integrity.clone();
     let name = p.name.clone();
     let version = p.version.clone();
     let store = store.clone();
     let store_v2 = store_v2.cloned();
+    // Pass `extract_permit` into the closure rather than holding it across
+    // `run_inline_project_link`: releasing the extract slot right after object
+    // publish eliminates head-of-line blocking behind APFS/Btrfs
+    // `VolumePopulatePermit` while keeping the freshly extracted tree hot on
+    // the same blocking thread. Bound concurrent inline links via non-blocking
+    // `inline_link_slots.try_acquire_owned()` so saturated volume writers never
+    // pile up blocking threads (falling back to async `spawn_v2_link_task`).
     let ((stage, fresh_object, fused_link, inline_link_result, result_sri), integrity_ms) =
-        run_blocking_extract(extract_permit, move || {
+        run_blocking_extract(None, move || {
+            let mut extract_permit = extract_permit;
             if let Some(store_v2) = store_v2 {
                 if let Some(spec) = fused_spec {
                     let res = match downloaded {
@@ -7271,6 +7420,7 @@ async fn store_downloaded_registry_tarball(
                                 &spec,
                             )?,
                     };
+                    drop(extract_permit.take());
                     return Ok((
                         (
                             res.stage_timings,
@@ -7285,11 +7435,14 @@ async fn store_downloaded_registry_tarball(
                 let (object, sri, timings, integrity_ms) = match downloaded {
                     lpm_registry::AdaptiveDownloadedTarball::InMemory(mut buffered) => {
                         let bytes = std::mem::take(&mut buffered.bytes);
-                        store_v2.extract_object_from_owned_bytes_with_fresh_integrity_timed(
-                            bytes,
-                            &buffered.sha512_sri,
-                            integrity.as_deref(),
-                        )?
+                        let res = store_v2
+                            .extract_object_from_owned_bytes_with_fresh_integrity_timed(
+                                bytes,
+                                &buffered.sha512_sri,
+                                integrity.as_deref(),
+                            )?;
+                        drop(buffered);
+                        res
                     }
                     lpm_registry::AdaptiveDownloadedTarball::File(downloaded) => store_v2
                         .extract_object_from_file_with_fresh_integrity_timed(
@@ -7298,19 +7451,28 @@ async fn store_downloaded_registry_tarball(
                             integrity.as_deref(),
                         )?,
                 };
+                // Release extract permit before inline link materialization so
+                // waiting extractions start immediately instead of blocking
+                // behind `VolumePopulatePermit`.
+                drop(extract_permit.take());
                 // Fuse project-local link materialization onto the same
-                // blocking thread immediately after object publish so the
-                // freshly written tree stays hot in dcache/icache and skips
-                // a second `spawn_blocking` dispatch and Tokio channel hop.
-                // Return the link `Result` separately so link-stage errors are
-                // never misclassified by `annotate_tarball_extraction_error`.
-                let inline_link_result = inline_project_link
-                    .map(|link| run_inline_project_link(link, &sri, &object, &store_v2));
+                // blocking thread immediately after object publish only when an
+                // inline-link slot is immediately available; otherwise exit the
+                // blocking thread immediately so `spawn_v2_link_task` queues it
+                // asynchronously without saturating Tokio's blocking pool.
+                let inline_link_result = inline_project_link.and_then(|link| {
+                    let _inline_permit = match inline_link_slots.as_ref() {
+                        Some(sem) => Some(sem.clone().try_acquire_owned().ok()?),
+                        None => None,
+                    };
+                    Some(run_inline_project_link(link, &sri, &object, &store_v2))
+                });
                 return Ok((
                     (timings, Some(object), None, inline_link_result, sri),
                     integrity_ms,
                 ));
             }
+            let _extract_permit = extract_permit;
 
             let lpm_registry::AdaptiveDownloadedTarball::File(downloaded) = downloaded else {
                 return Err(LpmError::Internal(
@@ -8009,6 +8171,10 @@ async fn extract_v2_registry_response(
     let expected_integrity = expected_integrity.map(str::to_owned);
     let download_elapsed_for_reader = Arc::clone(&download_elapsed_ms);
     let worker_span = tracing::Span::current();
+    let (extract_done_tx, mut extract_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let inline_link_slots = fetch_extract_limiter
+        .as_ref()
+        .map(|limiter| Arc::clone(&limiter.inline_link_slots));
     tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
     // The reader waits on the network as the bytes arrive, so it gets a
     // thread of its own rather than a capped blocking-pool thread.
@@ -8018,7 +8184,7 @@ async fn extract_v2_registry_response(
         move || {
             let _entered = worker_span.enter();
             tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
-            let _extract_permit = base_permit;
+            let mut extract_permit = Some(base_permit);
             let sync_reader = SyncIoBridge::new(async_reader);
             let reader =
                 StreamBodyPermitReader::new(sync_reader, permit, download_elapsed_for_reader);
@@ -8031,10 +8197,21 @@ async fn extract_v2_registry_response(
                 || cancel_decoder_input.cancel(),
             );
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
+            drop(extract_permit.take());
+            let _ = extract_done_tx.send(());
             match result {
                 Ok((object, computed_sri, stage)) => {
-                    let inline_link_result = inline_project_link.map(|link| {
-                        run_inline_project_link(link, &computed_sri, &object, &store_v2)
+                    let inline_link_result = inline_project_link.and_then(|link| {
+                        let _inline_permit = match inline_link_slots.as_ref() {
+                            Some(sem) => Some(sem.clone().try_acquire_owned().ok()?),
+                            None => None,
+                        };
+                        Some(run_inline_project_link(
+                            link,
+                            &computed_sri,
+                            &object,
+                            &store_v2,
+                        ))
                     });
                     (
                         Ok((object, computed_sri, stage, inline_link_result)),
@@ -8046,23 +8223,48 @@ async fn extract_v2_registry_response(
             }
         },
     );
-    // On <=4-vCPU hosts (`permits == 4` and 1 streaming lane), keep the
-    // supplemental permit held for `>= 64 MiB` critical-path streams (e.g.
-    // `next`) instead of immediately yielding it on ordinary contention: 2
-    // permits still stay free for concurrent extractions, while preventing 4
-    // simultaneous extractors + `lpm-gzip` + writers from thrashing `next`
-    // with thousands of involuntary context switches. On >4-vCPU macOS hosts
-    // (where 2 streaming lanes share 4 extract permits), do not pin permits.
-    let protect_critical_stream = unpacked_size
+    // On <=4-vCPU hosts with 4 extract permits, allow AT MOST ONE `>= 64 MiB`
+    // critical-path stream (e.g. `next`) to pin its supplemental permit so 2
+    // concurrent streaming lanes never exhaust all permits (on 3-permit hosts
+    // with 2 streaming lanes, pinning 2 permits would leave 0 for buffered
+    // extracts). Release `held_supplemental` as soon as extraction finishes
+    // (before inline project linking) or the 2s lease expires.
+    struct CriticalStreamPinGuard(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CriticalStreamPinGuard {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let critical_pin_guard = if unpacked_size
         .is_some_and(|size| size.get() >= LARGE_V2_STREAMING_OBJECT_BYTES)
         && lpm_common::resources::effective_cpu_count() <= 4
         && requested_weight <= 2
-        && fetch_extract_limiter
-            .as_ref()
-            .is_some_and(|limiter| limiter.permits <= 4)
-        && supplemental_permit.is_some();
-    let (joined, supplemental) = if protect_critical_stream {
-        let held_supplemental = supplemental_permit.take();
+        && supplemental_permit.is_some()
+    {
+        fetch_extract_limiter.as_ref().and_then(|limiter| {
+            if limiter.permits == 4
+                && limiter
+                    .critical_stream_pinned
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                Some(CriticalStreamPinGuard(Arc::clone(
+                    &limiter.critical_stream_pinned,
+                )))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let (joined, supplemental) = if let Some(pin_guard) = critical_pin_guard {
+        let mut held_supplemental = supplemental_permit.take();
         let hold_start = held_supplemental
             .as_ref()
             .map_or(lease_started_at, |s| s.acquired_at);
@@ -8071,43 +8273,46 @@ async fn extract_v2_registry_response(
         ));
         tokio::pin!(joined);
         tokio::pin!(deadline);
-        tokio::select! {
+        let (result, expired, hold_ms) = tokio::select! {
             biased;
             result = &mut joined => {
-                drop(held_supplemental);
-                (
-                    result,
-                    SupplementalLease {
-                        expired: false,
-                        hold_ms: hold_start.elapsed().as_millis(),
-                        upgraded: 0,
-                        yields: 0,
-                    },
-                )
+                drop(held_supplemental.take());
+                drop(pin_guard);
+                (result, false, hold_start.elapsed().as_millis())
             }
-            () = &mut deadline => {
-                drop(held_supplemental);
+            _ = &mut extract_done_rx => {
+                drop(held_supplemental.take());
+                drop(pin_guard);
                 let hold_ms = hold_start.elapsed().as_millis();
                 let result = joined.await;
-                (
-                    result,
-                    SupplementalLease {
-                        expired: true,
-                        hold_ms,
-                        upgraded: 0,
-                        yields: 0,
-                    },
-                )
+                (result, false, hold_ms)
             }
-        }
+            () = &mut deadline => {
+                drop(held_supplemental.take());
+                drop(pin_guard);
+                let hold_ms = hold_start.elapsed().as_millis();
+                let result = joined.await;
+                (result, true, hold_ms)
+            }
+        };
+        (
+            result,
+            SupplementalLease {
+                expired,
+                hold_ms,
+                upgraded: 0,
+                yields: 0,
+            },
+        )
     } else {
-        await_v2_streaming_extract_task(
+        await_v2_streaming_extract_task_with_done(
             joined,
             supplemental_permit.take(),
             fetch_extract_limiter.clone(),
             missing_supplemental,
             lease_started_at,
             V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE,
+            Some(extract_done_rx),
         )
         .await
     };
