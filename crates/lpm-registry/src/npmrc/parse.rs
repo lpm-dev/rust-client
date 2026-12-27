@@ -482,6 +482,9 @@ fn is_builtin_project_npmrc_auth_var(var_name: &str) -> bool {
 }
 
 fn is_custom_suffix_project_npmrc_auth_var(var_name: &str) -> bool {
+    if is_builtin_project_npmrc_auth_var(var_name) {
+        return false;
+    }
     let valid_chars = var_name
         .bytes()
         .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');

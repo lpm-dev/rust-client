@@ -784,6 +784,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
             let home = dirs::home_dir();
             let cwd = lpm_workspace::find_project_config_root(&invocation_dir, home.as_deref())
                 .unwrap_or_else(|| invocation_dir.clone());
+            let active_registry = cli.registry.as_deref().map(|url| url.trim_end_matches('/'));
             match commands::run::try_run_multi_sync(
                 &cwd,
                 &args.scripts,
@@ -795,6 +796,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 args.no_cache,
                 args.no_verify_deps,
                 cli.json,
+                active_registry,
                 || {
                     lpm_runner::script::set_skip_env_validation(args.no_env_check);
                     if cwd != invocation_dir && !cli.json {
@@ -818,6 +820,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                     exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
                 }
             };
+            let active_registry = cli.registry.as_deref().map(|url| url.trim_end_matches('/'));
             match commands::run::try_exec_sync(
                 &cwd,
                 &args.command,
@@ -826,6 +829,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 args.no_env_check,
                 args.no_verify_deps,
                 cli.json,
+                active_registry,
             ) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
@@ -839,6 +843,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                     exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
                 }
             };
+            let active_registry = cli.registry.as_deref().map(|url| url.trim_end_matches('/'));
             match commands::run::try_run_file_sync(
                 &cwd,
                 &args.file,
@@ -848,6 +853,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 args.no_verify_deps,
                 args.plain_node,
                 cli.json,
+                active_registry,
             ) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
@@ -861,7 +867,13 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                     exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
                 }
             };
-            match commands::run::try_run_external_shortcut_sync(&cwd, args, cli.json) {
+            let active_registry = cli.registry.as_deref().map(|url| url.trim_end_matches('/'));
+            match commands::run::try_run_external_shortcut_sync(
+                &cwd,
+                args,
+                cli.json,
+                active_registry,
+            ) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
                 Err(error) => Some(Err(error)),
@@ -962,12 +974,14 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                     exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
                 }
             };
+            let active_registry = cli.registry.as_deref().map(|url| url.trim_end_matches('/'));
             match commands::tools::try_single_test_or_bench_sync(
                 &cwd,
                 "test",
                 &args.args,
                 args.no_verify_deps,
                 cli.json,
+                active_registry,
             ) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
@@ -981,12 +995,14 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                     exit_with_lpm_error(&lpm_common::LpmError::Io(error), cli.json);
                 }
             };
+            let active_registry = cli.registry.as_deref().map(|url| url.trim_end_matches('/'));
             match commands::tools::try_single_test_or_bench_sync(
                 &cwd,
                 "bench",
                 &args.args,
                 args.no_verify_deps,
                 cli.json,
+                active_registry,
             ) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
@@ -4570,6 +4586,7 @@ async fn async_main(
                         filters: args.filter.clone(),
                         no_cache: args.no_cache,
                         json: cli.json,
+                        registry_url: Some(client.base_url().to_string()),
                     },
                 )
                 .await

@@ -702,6 +702,7 @@ fn task_watch_filter(
 
 /// Run a project-local binary from node_modules/.bin.
 /// Synchronous fast path for `lpm exec` when no managed runtime needs downloading.
+#[allow(clippy::too_many_arguments)]
 pub fn try_exec_sync(
     project_dir: &Path,
     command_name: &str,
@@ -710,6 +711,7 @@ pub fn try_exec_sync(
     no_env_check: bool,
     no_verify_deps: bool,
     json_output: bool,
+    lpm_registry_url: Option<&str>,
 ) -> Result<Option<()>, LpmError> {
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
@@ -720,6 +722,7 @@ pub fn try_exec_sync(
                 project_dir,
                 no_verify_deps,
                 None,
+                lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
@@ -809,6 +812,7 @@ pub fn try_run_file_sync(
     no_verify_deps: bool,
     plain_node: bool,
     json_output: bool,
+    lpm_registry_url: Option<&str>,
 ) -> Result<Option<()>, LpmError> {
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
         check_file_target_within_focus(project_dir, file_path)?;
@@ -819,6 +823,7 @@ pub fn try_run_file_sync(
                 project_dir,
                 no_verify_deps,
                 None,
+                lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {

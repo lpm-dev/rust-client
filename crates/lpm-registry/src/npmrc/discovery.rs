@@ -517,7 +517,8 @@ fn content_contains_security_or_routing_keys(content: &str, source_label: &str) 
         lpm_common::parse_npmrc_ini_settings(stripped, source_label, &mut ignored_warnings)
     {
         let key = setting.key.as_ref();
-        if key == "registry"
+        if key.contains("${")
+            || key == "registry"
             || (key.starts_with('@') && key.ends_with(":registry"))
             || matches!(
                 key,
@@ -1923,6 +1924,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn world_writable_project_npmrc_with_interpolated_key_fails_closed() {
+        for line in [
+            "${POLICY_KEY}=true\n",
+            "${SCOPE}:registry=https://evil.example/\n",
+            "//${HOST}/:_authToken=${NPM_TOKEN}\n",
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = write_npmrc(dir.path(), line);
+            set_npmrc_mode(&path, 0o666);
+
+            let cfg = NpmrcConfig::load_from_paths_with_project_index(&[path], Some(0), &no_env);
+            assert!(
+                !cfg.errors.is_empty(),
+                "world-writable project .npmrc with interpolated key {line:?} must fail closed"
+            );
+            assert!(
+                cfg.warnings.is_empty(),
+                "fatal world-writable project .npmrc must not duplicate warning into cfg.warnings"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn null_device_symlink_and_under_dev_null_are_empty_but_regular_file_enotdir_fails_closed() {
         let dir = TempDir::new().unwrap();
 
@@ -2141,6 +2166,61 @@ mod tests {
             "error for cross-service built-in var on canonical host must not suggest LPM_TRUSTED_REGISTRIES: {:?}",
             cfg.errors
         );
+    }
+
+    #[test]
+    fn lpm_registry_token_is_rejected_on_non_lpm_canonical_hosts_even_with_explicit_trust() {
+        let proj_dir = TempDir::new().unwrap();
+        let env = fixed_env(&[
+            (
+                "LPM_TRUSTED_REGISTRIES",
+                "https://registry.npmjs.org/,https://npm.pkg.github.com/,https://npm.jsr.io/",
+            ),
+            ("LPM_REGISTRY_TOKEN", "lpm-secret-token"),
+        ]);
+
+        for (host, url) in [
+            ("registry.npmjs.org", "https://registry.npmjs.org/@acme/pkg"),
+            ("npm.pkg.github.com", "https://npm.pkg.github.com/@acme/pkg"),
+            ("npm.jsr.io", "https://npm.jsr.io/@acme/pkg"),
+        ] {
+            let proj_path = write_npmrc(
+                proj_dir.path(),
+                &format!("//{host}/:_authToken=${{LPM_REGISTRY_TOKEN}}\n"),
+            );
+            let cfg = NpmrcConfig::load_from_paths_with_project_index(&[proj_path], Some(0), &env);
+            assert_eq!(
+                cfg.errors.len(),
+                1,
+                "LPM_REGISTRY_TOKEN must be rejected for canonical host {host} even under explicit trust: {:?}",
+                cfg.errors
+            );
+            assert!(
+                !cfg.errors[0].contains("LPM_TRUSTED_REGISTRIES"),
+                "built-in LPM_REGISTRY_TOKEN rejection on {host} must not suggest LPM_TRUSTED_REGISTRIES: {:?}",
+                cfg.errors
+            );
+            assert!(
+                cfg.auth_for_url(url).is_none(),
+                "rejected LPM_REGISTRY_TOKEN must not attach auth for {host}"
+            );
+        }
+
+        let lpm_proj = write_npmrc(
+            proj_dir.path(),
+            "//registry.lpm.dev/:_authToken=${LPM_REGISTRY_TOKEN}\n",
+        );
+        let cfg = NpmrcConfig::load_from_paths_with_project_index(&[lpm_proj], Some(0), &env);
+        assert!(cfg.errors.is_empty(), "errors: {:?}", cfg.errors);
+        match cfg
+            .auth_for_url("https://registry.lpm.dev/@acme/pkg")
+            .expect("LPM_REGISTRY_TOKEN must remain allowed on registry.lpm.dev")
+        {
+            RegistryAuth::Bearer { token, .. } => {
+                assert_eq!(token.expose_secret(), "lpm-secret-token")
+            }
+            other => panic!("expected Bearer auth, got {other:?}"),
+        }
     }
 
     #[test]

@@ -677,6 +677,7 @@ pub fn try_single_test_or_bench_sync(
     args: &[String],
     no_verify_deps: bool,
     json_output: bool,
+    lpm_registry_url: Option<&str>,
 ) -> Result<Option<()>, LpmError> {
     let tool = RunnerTool::from_label(tool_label)?;
     let project_dir = lpm_workspace::find_project_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
@@ -686,7 +687,13 @@ pub fn try_single_test_or_bench_sync(
         RunnerTool::Bench => crate::verify_deps_config::VerifyDepsCommand::Bench,
     };
     if matches!(
-        crate::verify_deps::verify_deps_sync(verify_cmd, cwd, no_verify_deps, None)?,
+        crate::verify_deps::verify_deps_sync(
+            verify_cmd,
+            cwd,
+            no_verify_deps,
+            None,
+            lpm_registry_url,
+        )?,
         crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
     ) {
         return Ok(None);

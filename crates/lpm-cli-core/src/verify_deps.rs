@@ -687,6 +687,7 @@ pub(crate) fn is_install_fresh_read_only(
     workspace: Option<&lpm_workspace::Workspace>,
     validated_lockfile: &lpm_lockfile::ValidatedLockfile,
     scoped_targets: Option<&[PathBuf]>,
+    lpm_registry_url: Option<&str>,
 ) -> bool {
     let global = load_global_config_lenient();
     if let Some(ws) = workspace {
@@ -715,10 +716,11 @@ pub(crate) fn is_install_fresh_read_only(
         {
             return false;
         }
-        match crate::commands::install::sync_noop::check_workspace_fresh_fast_read_only(
+        match crate::commands::install::sync_noop::check_workspace_fresh_fast_read_only_with_lpm_registry(
             &ws.root,
             &ws.root_package,
             &global,
+            lpm_registry_url,
         ) {
             crate::commands::install::sync_noop::WorkspaceFastFreshness::Fresh => true,
             crate::commands::install::sync_noop::WorkspaceFastFreshness::Stale => false,
@@ -1299,8 +1301,16 @@ pub(crate) fn verify_deps_sync(
     project_dir: &Path,
     no_verify_deps: bool,
     preloaded: Option<(&str, &PackageJson)>,
+    lpm_registry_url: Option<&str>,
 ) -> Result<VerifyDepsSyncOutcome, LpmError> {
-    match evaluate_freshness(command, project_dir, false, no_verify_deps, preloaded, None)? {
+    match evaluate_freshness(
+        command,
+        project_dir,
+        false,
+        no_verify_deps,
+        preloaded,
+        lpm_registry_url,
+    )? {
         FreshnessDecision::Skip | FreshnessDecision::AlreadyVerified => {
             Ok(VerifyDepsSyncOutcome::Continue)
         }
@@ -1345,6 +1355,7 @@ pub(crate) fn verify_deps_sync(
 pub(crate) fn shortcut_missing_bin_needs_install(
     project_dir: &Path,
     preloaded: Option<(&str, &PackageJson)>,
+    lpm_registry_url: Option<&str>,
 ) -> Result<bool, LpmError> {
     Ok(matches!(
         evaluate_freshness(
@@ -1353,7 +1364,7 @@ pub(crate) fn shortcut_missing_bin_needs_install(
             false,
             false,
             preloaded,
-            None,
+            lpm_registry_url,
         )?,
         FreshnessDecision::Stale {
             mode: VerifyDepsMode::Install | VerifyDepsMode::Prompt,
@@ -1814,7 +1825,8 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = verify_deps_sync(VerifyDepsCommand::Run, repo.path(), false, None).unwrap();
+        let outcome =
+            verify_deps_sync(VerifyDepsCommand::Run, repo.path(), false, None, None).unwrap();
         assert_eq!(outcome, VerifyDepsSyncOutcome::Continue);
     }
 
@@ -1837,7 +1849,8 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = verify_deps_sync(VerifyDepsCommand::Run, repo.path(), false, None).unwrap();
+        let outcome =
+            verify_deps_sync(VerifyDepsCommand::Run, repo.path(), false, None, None).unwrap();
         assert_eq!(outcome, VerifyDepsSyncOutcome::Continue);
     }
 
@@ -1859,7 +1872,8 @@ mod tests {
         )
         .unwrap();
 
-        let err = verify_deps_sync(VerifyDepsCommand::Run, repo.path(), false, None).unwrap_err();
+        let err =
+            verify_deps_sync(VerifyDepsCommand::Run, repo.path(), false, None, None).unwrap_err();
         assert!(matches!(err, LpmError::InstallPolicy(_)));
     }
 
@@ -1881,7 +1895,8 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = verify_deps_sync(VerifyDepsCommand::Run, repo.path(), false, None).unwrap();
+        let outcome =
+            verify_deps_sync(VerifyDepsCommand::Run, repo.path(), false, None, None).unwrap();
         assert_eq!(outcome, VerifyDepsSyncOutcome::NeedsAsyncInstall);
     }
 
@@ -1905,7 +1920,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = verify_deps_sync(VerifyDepsCommand::Exec, &sub, false, None).unwrap_err();
+        let err = verify_deps_sync(VerifyDepsCommand::Exec, &sub, false, None, None).unwrap_err();
         assert!(matches!(err, LpmError::InstallPolicy(_)));
     }
 
@@ -1943,5 +1958,160 @@ mod tests {
             recorded_outcome_for_project(&member, Some(ws.path()), false),
             Some(VerifiedOutcome::Fresh)
         );
+    }
+
+    #[test]
+    fn sync_freshness_and_read_only_verify_honor_active_registry_override_for_project_npmrc_scope()
+    {
+        let home = TempDir::new().unwrap();
+        let _env = ScopedEnv::update([
+            (VERIFY_DEPS_BEFORE_RUN_ENV, None),
+            (lpm_runner::script::LPM_DEPS_VERIFIED_ENV, None),
+            (INSTALL_LIFECYCLE_ACTIVE_ENV, None),
+            ("HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some("file".into())),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                Some(home.path().join(".npmrc").into_os_string()),
+            ),
+            ("LPM_TOKEN", Some("scoped-lpm-token".into())),
+            ("LPM_REGISTRY_URL", None),
+            ("LPM_TRUSTED_REGISTRIES", None),
+            ("NPM_CONFIG_REGISTRY", None),
+            ("CI", None),
+            ("GITHUB_ACTIONS", None),
+        ]);
+        lpm_runner::script::clear_verified_deps_marker();
+
+        let ws = TempDir::new().unwrap();
+        let member = ws.path().join("packages/app");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"],"lpm":{"verifyDepsBeforeRun":"error"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"@ws/app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.path().join(".npmrc"),
+            "//custom-lpm.example/api/:_authToken=${LPM_TOKEN}\n",
+        )
+        .unwrap();
+
+        let active_registry = "https://custom-lpm.example/api";
+        let client = lpm_registry::RegistryClient::new().with_base_url(active_registry);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let options = RecursiveInstallOptions {
+                json_output: false,
+                emit_summary: false,
+                offline: false,
+                frozen_lockfile: FrozenLockfileMode::Auto,
+                force: false,
+                allow_new: false,
+                strict_integrity: false,
+                no_engine_strict: false,
+                strict_peer_dependencies_override: None,
+                linker_override: None,
+                lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference::Config,
+                no_security_summary: true,
+                auto_build: false,
+                script_policy_override: Some(crate::script_policy_config::ScriptPolicy::Deny),
+                advisor_override: None,
+                min_release_age_override: None,
+                min_release_age_exclude: Vec::new(),
+                resolution_mode_override: None,
+                drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy::default(),
+                verify_policy: crate::provenance_fetch::resolve_verify_policy_no_cli(),
+                omit_policy: InstallOmitPolicy::default(),
+                strict_sandbox: false,
+                no_sandbox: false,
+                verbose: false,
+                audit_after_install: false,
+                timing: false,
+                workspace_concurrency: None,
+                firewall_bypass_report: None,
+                skip_root_lifecycle: true,
+                dedupe_options: None,
+                before_cutoff_nanos: None,
+                respect_focus: true,
+            };
+            crate::commands::install::run_recursive_workspace_install(
+                &client,
+                ws.path(),
+                &[],
+                &[],
+                &[],
+                &[],
+                false,
+                options,
+            )
+            .await
+            .unwrap()
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+            .unwrap();
+        });
+        assert!(
+            ws.path()
+                .join(".lpm")
+                .join("workspace-sync-noop.json")
+                .is_file(),
+            "workspace install should record sync-noop state for the active registry"
+        );
+
+        let outcome = verify_deps_sync(
+            VerifyDepsCommand::Run,
+            ws.path(),
+            false,
+            None,
+            Some(active_registry),
+        )
+        .unwrap();
+        assert_eq!(outcome, VerifyDepsSyncOutcome::Continue);
+
+        lpm_runner::script::clear_verified_deps_marker();
+        let err =
+            verify_deps_sync(VerifyDepsCommand::Run, ws.path(), false, None, None).unwrap_err();
+        assert!(matches!(err, LpmError::InstallPolicy(_)));
+
+        let workspace = lpm_workspace::discover_workspace(ws.path())
+            .unwrap()
+            .unwrap();
+        let validated = lpm_lockfile::ValidatedLockfile::read_fast(
+            &ws.path().join(lpm_lockfile::LOCKFILE_NAME),
+        )
+        .unwrap();
+        assert!(is_install_fresh_read_only(
+            ws.path(),
+            Some(&workspace),
+            &validated,
+            None,
+            Some(active_registry),
+        ));
+        assert!(!is_install_fresh_read_only(
+            ws.path(),
+            Some(&workspace),
+            &validated,
+            None,
+            None,
+        ));
+
+        // Switch verify mode via env so workspace manifests keep their recorded stamps.
+        // SAFETY: serialized by `_env` above.
+        unsafe { std::env::set_var(VERIFY_DEPS_BEFORE_RUN_ENV, "install") };
+        lpm_runner::script::clear_verified_deps_marker();
+        assert!(
+            !shortcut_missing_bin_needs_install(ws.path(), None, Some(active_registry)).unwrap()
+        );
+        lpm_runner::script::clear_verified_deps_marker();
+        assert!(shortcut_missing_bin_needs_install(ws.path(), None, None).unwrap());
     }
 }

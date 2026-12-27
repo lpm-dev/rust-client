@@ -61,6 +61,7 @@ pub fn try_run_multi_sync(
     no_cache: bool,
     no_verify_deps: bool,
     json_output: bool,
+    lpm_registry_url: Option<&str>,
     on_commit: impl FnOnce() -> Result<(), LpmError>,
 ) -> Result<Option<()>, LpmError> {
     if scripts.is_empty() {
@@ -96,6 +97,7 @@ pub fn try_run_multi_sync(
                 project_dir,
                 no_verify_deps,
                 preloaded,
+                lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
@@ -728,9 +730,10 @@ pub fn try_run_external_shortcut_sync(
     project_dir: &Path,
     args: &[String],
     json_output: bool,
+    lpm_registry_url: Option<&str>,
 ) -> Result<Option<()>, LpmError> {
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
-        try_run_external_shortcut_sync_inner(project_dir, args, json_output)
+        try_run_external_shortcut_sync_inner(project_dir, args, json_output, lpm_registry_url)
     })
 }
 
@@ -738,6 +741,7 @@ fn try_run_external_shortcut_sync_inner(
     project_dir: &Path,
     args: &[String],
     json_output: bool,
+    lpm_registry_url: Option<&str>,
 ) -> Result<Option<()>, LpmError> {
     let Some(command_name) = args.first() else {
         return Ok(Some(()));
@@ -788,6 +792,7 @@ fn try_run_external_shortcut_sync_inner(
                 project_dir,
                 false,
                 preloaded,
+                lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
@@ -825,7 +830,11 @@ fn try_run_external_shortcut_sync_inner(
             && package
                 .as_ref()
                 .is_some_and(|pkg| !crate::verify_deps::package_has_no_dependencies(pkg))
-            && crate::verify_deps::shortcut_missing_bin_needs_install(project_dir, preloaded)?
+            && crate::verify_deps::shortcut_missing_bin_needs_install(
+                project_dir,
+                preloaded,
+                lpm_registry_url,
+            )?
         {
             crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
             return Ok(None);
@@ -840,6 +849,7 @@ fn try_run_external_shortcut_sync_inner(
             project_dir,
             false,
             preloaded,
+            lpm_registry_url,
         )?,
         crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
     ) {

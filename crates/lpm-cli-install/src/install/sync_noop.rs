@@ -1063,6 +1063,18 @@ pub fn check_workspace_fresh_fast_read_only(
     check_workspace_fresh_fast_inner(workspace_root, root_package, global, true, None)
 }
 
+/// Read-only variant of [`check_workspace_fresh_fast_with_lpm_registry`] that
+/// never restamps `.lpm/workspace-sync-noop.json` when watched directory mtimes
+/// drift.
+pub fn check_workspace_fresh_fast_read_only_with_lpm_registry(
+    workspace_root: &Path,
+    root_package: &lpm_workspace::PackageJson,
+    global: &lpm_cli_config::GlobalConfig,
+    lpm_registry_url: Option<&str>,
+) -> WorkspaceFastFreshness {
+    check_workspace_fresh_fast_inner(workspace_root, root_package, global, true, lpm_registry_url)
+}
+
 fn check_workspace_fresh_fast_inner(
     workspace_root: &Path,
     root_package: &lpm_workspace::PackageJson,
@@ -4083,5 +4095,101 @@ mod tests {
             !super::workspace_sync_noop_state_path(root).exists(),
             "writer must withhold state when member lpm.scriptPolicy is invalid even if unchanged since discovery"
         );
+    }
+
+    #[test]
+    fn read_only_workspace_freshness_check_honors_active_lpm_registry_override() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("isolated")),
+            ("LPM_TOKEN", std::ffi::OsString::from("scoped-lpm-token")),
+            ("LPM_REGISTRY_URL", std::ffi::OsString::from("")),
+            ("LPM_TRUSTED_REGISTRIES", std::ffi::OsString::from("")),
+            ("NPM_CONFIG_REGISTRY", std::ffi::OsString::from("")),
+            ("CI", std::ffi::OsString::from("")),
+            ("GITHUB_ACTIONS", std::ffi::OsString::from("")),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_a = root.join("packages/a");
+        std::fs::create_dir_all(pkg_a.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".npmrc"),
+            "//custom-lpm.example/api/:_authToken=${LPM_TOKEN}\n",
+        )
+        .unwrap();
+        let lock = lpm_lockfile::Lockfile::new();
+        lock.write_to_file(&root.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let workspace = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        let target_inputs = vec![
+            super::WorkspaceSyncNoopTargetInput {
+                name: "root",
+                path: root,
+                kind: "root",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+            super::WorkspaceSyncNoopTargetInput {
+                name: "@acme/a",
+                path: &pkg_a,
+                kind: "member",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+        ];
+        let options = crate::commands::install::recursive::test_options();
+        let active_registry = "https://custom-lpm.example/api";
+        super::write_workspace_sync_noop_state_with_flags(
+            &workspace,
+            &target_inputs,
+            &options,
+            true,
+            None,
+            None,
+            super::InitialRootConfigCheck::Unchecked,
+            Some(active_registry),
+        );
+        assert!(
+            super::workspace_sync_noop_state_path(root).exists(),
+            "writer should record workspace sync-noop state when active registry trusts project .npmrc scope"
+        );
+
+        let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        assert!(matches!(
+            super::check_workspace_fresh_fast_read_only_with_lpm_registry(
+                root,
+                &workspace.root_package,
+                &global,
+                Some(active_registry),
+            ),
+            super::WorkspaceFastFreshness::Fresh
+        ));
+        assert!(matches!(
+            super::check_workspace_fresh_fast_read_only(root, &workspace.root_package, &global),
+            super::WorkspaceFastFreshness::Stale
+        ));
     }
 }
