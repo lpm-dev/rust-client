@@ -1224,6 +1224,28 @@ pub(crate) fn open_verified_package_source_path(
 /// dependency's own directory, else the store's pristine copy of the
 /// release. Only a project without an LPM store falls back to its
 /// `node_modules` copy.
+fn find_pristine_object_dir_by_integrity(
+    lpm_root: &lpm_common::LpmRoot,
+    integrity: &str,
+) -> Option<PathBuf> {
+    let active = lpm_store::StoreVersion::from_env();
+    let versions = match active {
+        lpm_store::StoreVersion::V3 => [lpm_store::StoreVersion::V3, lpm_store::StoreVersion::V2],
+        _ => [lpm_store::StoreVersion::V2, lpm_store::StoreVersion::V3],
+    };
+    for version in versions {
+        let store = lpm_store::v2::Store::from_lpm_root_for_version(lpm_root, version);
+        if let Ok(dir) = store.resolved_object_dir(integrity)
+            && dir
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
 pub(crate) fn open_package_pristine_directory(
     project_root: Option<&cap_std::fs::Dir>,
     package: &DiscoveredPackage,
@@ -1235,14 +1257,19 @@ pub(crate) fn open_package_pristine_directory(
     }
     match lpm_root.zip(baseline_index) {
         Some((root, index)) => {
-            let baseline =
-                find_project_baseline_by_identity(index, root, package).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "the package's published bytes are not in the store",
-                    )
-                })?;
-            open_absolute_directory_nofollow(&baseline.pristine_dir)
+            if let Some(baseline) = find_project_baseline_by_identity(index, root, package) {
+                return open_absolute_directory_nofollow(&baseline.pristine_dir);
+            }
+            if index.uses_virtual_store
+                && let Some(integrity) = package.integrity.as_deref()
+                && let Some(pristine_dir) = find_pristine_object_dir_by_integrity(root, integrity)
+            {
+                return open_absolute_directory_nofollow(&pristine_dir);
+            }
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "the package's published bytes are not in the store",
+            ))
         }
         None => open_project_package_directory(project_root, &package.path),
     }
