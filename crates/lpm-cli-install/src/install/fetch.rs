@@ -6495,6 +6495,11 @@ fn is_decode_archive_error(reason: &str) -> bool {
         || reason.starts_with("not a gzip stream")
         || reason.starts_with("gzip decompression failed")
         || reason.starts_with("invalid tar metadata: truncated ")
+        || reason.starts_with("PAX record has invalid framing")
+        || reason.starts_with("PAX record length exceeds metadata payload")
+        || reason.starts_with("PAX record is missing its length separator")
+        || reason.starts_with("PAX record is missing `=`")
+        || reason.contains(" is not decimal")
         || (reason.starts_with("package body for ") && reason.contains(" is not a gzip stream ("))
 }
 
@@ -6512,6 +6517,10 @@ fn is_tar_or_gzip_decode_io_message(message: &str) -> bool {
         || lower.starts_with("corrupt deflate")
         || lower.starts_with("invalid tar")
         || lower.starts_with("tar header")
+        || lower.starts_with("archive header checksum mismatch")
+        || lower.starts_with("size overflow")
+        || lower.starts_with("malformed pax extension")
+        || lower.starts_with("invalid sparse")
         || lower.starts_with("failed to read entire block")
         || lower.starts_with("failed to iterate over archive")
         || lower.starts_with("numeric field did not have utf-8 text")
