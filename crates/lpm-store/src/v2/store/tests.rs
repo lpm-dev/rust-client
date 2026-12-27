@@ -14139,6 +14139,8 @@ fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces
             content_schema: TreeContentSchema::EntryDigestV2,
         },
         clone_preserved: None,
+        readonly_files: false,
+        clean_package_root: false,
     };
     let err = force_store
         .publish_staged_object(
@@ -14586,6 +14588,8 @@ fn force_reverify_publish_restores_backup_object_when_record_replacement_fails()
     let staged = StagedTreeDigests {
         integrities: staged_integrities,
         clone_preserved: None,
+        readonly_files: false,
+        clean_package_root: false,
     };
 
     let record_path = object_record_path(&obj_path).unwrap();

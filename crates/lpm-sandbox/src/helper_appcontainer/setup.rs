@@ -1423,6 +1423,20 @@ fn update_pinned_ace_with_identity(
     value: Option<(u32, u32)>,
 ) -> Result<(), AppContainerError> {
     if let Some((mask, inheritance)) = value {
+        if !is_directory {
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: `handle` is live and `info` is valid writable storage.
+            if unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) } == 0 {
+                return Err(last_error("inspect file link count before sandbox grant"));
+            }
+            if info.nNumberOfLinks > 1 {
+                return Err(failure(format!(
+                    "{} has multiple hard links (nlink={}); refusing to mutate DACL on shared inode",
+                    path.display(),
+                    info.nNumberOfLinks
+                )));
+            }
+        }
         let effective_inheritance = if is_directory { inheritance } else { 0 };
         if has_exact_grant(handle, path, sid, mask, effective_inheritance)? {
             return Ok(());

@@ -84,7 +84,7 @@ pub use store::{
     LinkPrecloneSessionGuard, LinkedDirectoryEntryRequest, LocalSourcePopulation,
     ObjectIntegrityPolicy, ReusableObject, ReusableObjectCheckTimings,
     ReusableObjectValidationBatch, Store, StoreV2Paths, V2ObjectVerifyOutcome,
-    VerifiedObjectIntegrity, clone_guards_distrusted, compat_island_key,
+    VerifiedObjectIntegrity, VolumePopulatePermit, clone_guards_distrusted, compat_island_key,
     declared_nested_self_dep_symlink, distrust_clone_guards, trust_restored_store_enabled,
     trust_restored_store_from_env, valid_nested_self_dep_symlink,
 };

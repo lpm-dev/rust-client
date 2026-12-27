@@ -1635,12 +1635,21 @@ pub(crate) mod windows_copy {
         FSCTL_GET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_INTEGRITY_INFORMATION,
         FSCTL_SET_INTEGRITY_INFORMATION_BUFFER, FSCTL_SET_SPARSE,
     };
-    use windows_sys::Win32::System::SystemServices::FILE_SUPPORTS_BLOCK_REFCOUNTING;
+    use windows_sys::Win32::System::SystemServices::{
+        FILE_PERSISTENT_ACLS, FILE_SUPPORTS_BLOCK_REFCOUNTING, FILE_SUPPORTS_HARD_LINKS,
+    };
 
     const WINDOWS_SMALL_COPY_MAX_BYTES: u64 = 64 * 1024;
     const MIN_REFS_CLONE_BYTES: u64 = 64 * 1024;
     const WARM_MIN_REFS_CLONE_BYTES: u64 = 4 * 1024;
     const MAX_DUPLICATE_EXTENTS_CHUNK_BYTES: u64 = 1024 * 1024 * 1024;
+
+    #[derive(Clone, Copy)]
+    struct WindowsVolumeInfo {
+        serial: u32,
+        flags: u32,
+        is_local_ntfs: bool,
+    }
 
     fn volume_mount_root(dir: &Path) -> Option<Vec<u16>> {
         let wide_dir: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -1661,7 +1670,7 @@ pub(crate) mod windows_copy {
         (!buf.is_empty()).then_some(buf)
     }
 
-    fn dir_volume_info_uncached(dir: &Path) -> Option<(u32, u32)> {
+    fn dir_volume_info_uncached(dir: &Path) -> Option<WindowsVolumeInfo> {
         let handle = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -1683,14 +1692,29 @@ pub(crate) mod windows_copy {
                 0,
             )
         };
-        (ok != 0).then_some((serial, flags))
+        if ok == 0 {
+            return None;
+        }
+        let is_local_ntfs = (flags & FILE_PERSISTENT_ACLS) != 0
+            && (flags & FILE_SUPPORTS_HARD_LINKS) != 0
+            && (flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) == 0
+            && lpm_common::volume::Volume::of(&handle).is_ok_and(|vol| {
+                vol.keeps_permissions()
+                    && !vol.is_network()
+                    && vol.file_system().eq_ignore_ascii_case("NTFS")
+            });
+        Some(WindowsVolumeInfo {
+            serial,
+            flags,
+            is_local_ntfs,
+        })
     }
 
-    fn dir_volume_info(dir: &Path) -> Option<(u32, u32)> {
+    fn dir_volume_info(dir: &Path) -> Option<WindowsVolumeInfo> {
         use std::collections::HashMap;
         use std::sync::{Mutex, OnceLock};
 
-        type VolumeInfoCache = HashMap<Vec<u16>, (u32, u32)>;
+        type VolumeInfoCache = HashMap<Vec<u16>, WindowsVolumeInfo>;
         static CACHE: OnceLock<Mutex<VolumeInfoCache>> = OnceLock::new();
         let Some(key) = volume_mount_root(dir) else {
             return dir_volume_info_uncached(dir);
@@ -1711,19 +1735,25 @@ pub(crate) mod windows_copy {
         Some(info)
     }
 
+    /// Returns `true` when `dir` resides on a local NTFS volume supporting
+    /// persistent ACLs and hard links (and not ReFS block cloning).
+    pub fn dir_is_local_ntfs(dir: &Path) -> bool {
+        dir_volume_info(dir).is_some_and(|info| info.is_local_ntfs)
+    }
+
     /// Returns `true` when `src_dir` and `dst_dir` live on the same local
     /// volume supporting `FILE_SUPPORTS_BLOCK_REFCOUNTING` (ReFS / Dev Drive).
     pub fn pair_supports_refs(src_dir: &Path, dst_dir: &Path) -> bool {
-        let Some((src_serial, src_flags)) = dir_volume_info(src_dir) else {
+        let Some(src) = dir_volume_info(src_dir) else {
             return false;
         };
-        if (src_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) == 0 {
+        if (src.flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) == 0 {
             return false;
         }
-        let Some((dst_serial, dst_flags)) = dir_volume_info(dst_dir) else {
+        let Some(dst) = dir_volume_info(dst_dir) else {
             return false;
         };
-        src_serial == dst_serial && (dst_flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0
+        src.serial == dst.serial && (dst.flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0
     }
 
     fn try_refs_block_clone(

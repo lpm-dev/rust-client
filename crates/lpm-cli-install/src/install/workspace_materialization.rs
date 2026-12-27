@@ -400,6 +400,20 @@ type SharedV2StoreKey = (std::path::PathBuf, lpm_store::StoreVersion, bool, bool
 
 type PolicyObjectValidationMap = Arc<dashmap::DashMap<String, ObjectValidation>>;
 
+struct SharedLinkWorkItem {
+    plan: Arc<lpm_linker::v2::LinkPlanV2>,
+    target: Arc<lpm_linker::v2::V2Target>,
+    store: Arc<lpm_store::v2::Store>,
+    operation: Arc<RetainedOperation<LinkMaterialization>>,
+    dispatched_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct SharedLinkPoolState {
+    queue: std::collections::VecDeque<SharedLinkWorkItem>,
+    active_workers: usize,
+}
+
 pub struct WorkspaceMaterializationCoordinator {
     unshared_local_source_roots: Box<[std::path::PathBuf]>,
     shared_v2_stores: StdMutex<HashMap<SharedV2StoreKey, Arc<lpm_store::v2::Store>>>,
@@ -410,6 +424,7 @@ pub struct WorkspaceMaterializationCoordinator {
     v2_streaming_lane: Arc<super::V2StreamingLane>,
     limit_v1_extraction: bool,
     v2_link_task_semaphore: Arc<Semaphore>,
+    shared_link_pool: Arc<StdMutex<SharedLinkPoolState>>,
     graph_key_cache: lpm_linker::v2::GraphKeyCache,
     object_validation_permits: Arc<Semaphore>,
     object_validation_results: StdMutex<HashMap<StorePolicyKey, PolicyObjectValidationMap>>,
@@ -427,6 +442,7 @@ pub struct WorkspaceMaterializationCoordinator {
     link_materializations:
         StdMutex<HashMap<LinkMaterializationKey, Arc<RetainedOperation<LinkMaterialization>>>>,
     links_cancelled: Arc<std::sync::atomic::AtomicBool>,
+    allow_defer_hidden_fallback: std::sync::atomic::AtomicBool,
     script_hash_cache: dashmap::DashMap<
         std::path::PathBuf,
         Result<Option<lpm_security::script_hash::ScriptHashWithPhaseBodies>, String>,
@@ -458,6 +474,7 @@ impl WorkspaceMaterializationCoordinator {
             v2_link_task_semaphore: Arc::new(Semaphore::new(super::v2_link_task_concurrency(
                 Semaphore::MAX_PERMITS,
             ))),
+            shared_link_pool: Arc::new(StdMutex::new(SharedLinkPoolState::default())),
             graph_key_cache: lpm_linker::v2::GraphKeyCache::default(),
             object_validation_permits: Arc::new(Semaphore::new(
                 super::concurrency::v2_cache_check_concurrency(
@@ -473,9 +490,20 @@ impl WorkspaceMaterializationCoordinator {
             local_source_populations: SingleFlight::default(),
             link_materializations: StdMutex::new(HashMap::new()),
             links_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            allow_defer_hidden_fallback: std::sync::atomic::AtomicBool::new(false),
             script_hash_cache: dashmap::DashMap::new(),
             blocked_set_meta_cache: StdMutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn set_allow_defer_hidden_fallback(&self, allow: bool) {
+        self.allow_defer_hidden_fallback
+            .store(allow, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn allow_defer_hidden_fallback(&self) -> bool {
+        self.allow_defer_hidden_fallback
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn validation_results_for(&self, policy: &StorePolicyKey) -> PolicyObjectValidationMap {
@@ -1201,6 +1229,18 @@ impl WorkspaceMaterializationCoordinator {
     pub(super) async fn cancel_and_drain_links(&self) {
         self.links_cancelled
             .store(true, std::sync::atomic::Ordering::Release);
+        {
+            let err = SharedMaterializationError::from(LpmError::Internal(
+                "workspace link cancelled".to_string(),
+            ));
+            let mut pool = self
+                .shared_link_pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while let Some(item) = pool.queue.pop_front() {
+                item.operation.complete(Err(err.clone()));
+            }
+        }
         let ops: Vec<Arc<RetainedOperation<LinkMaterialization>>> = {
             let materializations = self
                 .link_materializations
@@ -1362,44 +1402,94 @@ impl WorkspaceMaterializationCoordinator {
             }
         }
         if !work_items.is_empty() {
-            let worker_count =
-                super::concurrency::v2_cached_link_task_concurrency(work_items.len())
-                    .min(work_items.len());
-            let mut work_iter = work_items.into_iter();
-            let seeded: Vec<_> = work_iter.by_ref().take(worker_count).collect();
-            let work_queue = Arc::new(StdMutex::new(work_iter));
             let dispatched_at = std::time::Instant::now();
-            for (first_target, first_operation) in seeded {
-                let work_queue = Arc::clone(&work_queue);
+            if self.links_cancelled.load(Ordering::Acquire) {
+                let err = SharedMaterializationError::from(LpmError::Internal(
+                    "workspace link cancelled".to_string(),
+                ));
+                for (_, operation) in work_items {
+                    operation.complete(Err(err.clone()));
+                }
+                return Ok(handles);
+            }
+            let workers_to_spawn = {
+                let mut pool = self
+                    .shared_link_pool
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if self.links_cancelled.load(Ordering::Acquire) {
+                    let err = SharedMaterializationError::from(LpmError::Internal(
+                        "workspace link cancelled".to_string(),
+                    ));
+                    for (_, operation) in work_items {
+                        operation.complete(Err(err.clone()));
+                    }
+                    return Ok(handles);
+                }
+                for (target, operation) in work_items {
+                    pool.queue.push_back(SharedLinkWorkItem {
+                        plan: Arc::clone(&plan),
+                        target,
+                        store: Arc::clone(&store),
+                        operation,
+                        dispatched_at,
+                    });
+                }
+                let queued_len = pool.queue.len();
+                let total_work = pool.active_workers.saturating_add(queued_len);
+                let max_workers =
+                    super::concurrency::v2_cached_link_task_concurrency(total_work).min(total_work);
+                let needed = queued_len.min(max_workers.saturating_sub(pool.active_workers));
+                pool.active_workers += needed;
+                needed
+            };
+            for _ in 0..workers_to_spawn {
+                let shared_pool = Arc::clone(&self.shared_link_pool);
                 let semaphore = Arc::clone(&self.v2_link_task_semaphore);
                 let links_cancelled = Arc::clone(&self.links_cancelled);
-                let plan = Arc::clone(&plan);
-                let store = Arc::clone(&store);
                 let worker_span =
                     tracing::debug_span!(target: "lpm_install_timeline", "v2_link_task");
                 tokio::spawn(
                     async move {
-                        let cancel_remaining =
-                            |first: Option<Arc<RetainedOperation<LinkMaterialization>>>| {
-                                let err = SharedMaterializationError::from(LpmError::Internal(
-                                    "workspace link cancelled".to_string(),
-                                ));
-                                if let Some(op) = first {
-                                    op.complete(Err(err.clone()));
-                                }
-                                loop {
-                                    let next = work_queue
+                        struct ActiveWorkerGuard {
+                            pool: Arc<StdMutex<SharedLinkPoolState>>,
+                            released: bool,
+                        }
+                        impl Drop for ActiveWorkerGuard {
+                            fn drop(&mut self) {
+                                if !self.released {
+                                    let mut pool = self
+                                        .pool
                                         .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .next();
-                                    let Some((_, operation)) = next else {
-                                        break;
-                                    };
-                                    operation.complete(Err(err.clone()));
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    pool.active_workers = pool.active_workers.saturating_sub(1);
+                                }
+                            }
+                        }
+                        let mut active_guard = ActiveWorkerGuard {
+                            pool: Arc::clone(&shared_pool),
+                            released: false,
+                        };
+                        let drain_and_release =
+                            |guard: &mut ActiveWorkerGuard, err: SharedMaterializationError| {
+                                let mut pool = shared_pool
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                while let Some(item) = pool.queue.pop_front() {
+                                    item.operation.complete(Err(err.clone()));
+                                }
+                                if !guard.released {
+                                    pool.active_workers = pool.active_workers.saturating_sub(1);
+                                    guard.released = true;
                                 }
                             };
                         if links_cancelled.load(Ordering::Acquire) {
-                            cancel_remaining(Some(first_operation));
+                            drain_and_release(
+                                &mut active_guard,
+                                SharedMaterializationError::from(LpmError::Internal(
+                                    "workspace link cancelled".to_string(),
+                                )),
+                            );
                             return;
                         }
                         tracing::event!(
@@ -1411,26 +1501,23 @@ impl WorkspaceMaterializationCoordinator {
                         let permit = match semaphore.acquire_owned().await {
                             Ok(permit) => permit,
                             Err(_) => {
-                                let err = SharedMaterializationError::from(LpmError::Internal(
-                                    "virtual-store link semaphore closed".to_string(),
-                                ));
-                                first_operation.complete(Err(err.clone()));
-                                loop {
-                                    let next = work_queue
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                        .next();
-                                    let Some((_, operation)) = next else {
-                                        break;
-                                    };
-                                    operation.complete(Err(err.clone()));
-                                }
+                                drain_and_release(
+                                    &mut active_guard,
+                                    SharedMaterializationError::from(LpmError::Internal(
+                                        "virtual-store link semaphore closed".to_string(),
+                                    )),
+                                );
                                 return;
                             }
                         };
                         if links_cancelled.load(Ordering::Acquire) {
                             drop(permit);
-                            cancel_remaining(Some(first_operation));
+                            drain_and_release(
+                                &mut active_guard,
+                                SharedMaterializationError::from(LpmError::Internal(
+                                    "workspace link cancelled".to_string(),
+                                )),
+                            );
                             return;
                         }
                         let admitted = std::time::Instant::now();
@@ -1447,7 +1534,7 @@ impl WorkspaceMaterializationCoordinator {
                             tracing::Level::DEBUG,
                             {}
                         );
-                        let queue_for_blocking = Arc::clone(&work_queue);
+                        let pool_for_blocking = Arc::clone(&shared_pool);
                         let cancelled_for_blocking = Arc::clone(&links_cancelled);
                         let join_result = tokio::task::spawn_blocking(move || {
                             let _entered = blocking_span.enter();
@@ -1459,42 +1546,53 @@ impl WorkspaceMaterializationCoordinator {
                             );
                             let worker_started = std::time::Instant::now();
                             let mut all_ok = true;
-                            // The worker's own permit and blocking-pool waits
-                            // belong to its first entry; later entries waited
-                            // behind the ones it linked first.
-                            let mut first_waits = Some(super::timing::LinkTaskWaits {
-                                permit_ns: super::timing::nanos_between(dispatched_at, admitted),
-                                blocking_queue_ns: super::timing::nanos_between(
-                                    admitted,
-                                    worker_started,
-                                ),
-                                batch_queue_ns: 0,
-                            });
-                            let mut current = Some((first_target, first_operation));
-                            while let Some((target, operation)) = current.take().or_else(|| {
-                                queue_for_blocking
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .next()
-                            }) {
+                            let mut is_first = true;
+                            loop {
+                                let next_item = {
+                                    let mut pool = pool_for_blocking
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    if let Some(item) = pool.queue.pop_front() {
+                                        Some(item)
+                                    } else {
+                                        pool.active_workers = pool.active_workers.saturating_sub(1);
+                                        None
+                                    }
+                                };
+                                let Some(item) = next_item else {
+                                    break;
+                                };
                                 if cancelled_for_blocking.load(Ordering::Acquire) {
                                     let err = SharedMaterializationError::from(LpmError::Internal(
                                         "workspace link cancelled".to_string(),
                                     ));
-                                    operation.complete(Err(err));
+                                    item.operation.complete(Err(err));
                                     all_ok = false;
                                     continue;
                                 }
                                 let started = std::time::Instant::now();
-                                let waits = first_waits.take().unwrap_or_else(|| {
+                                let waits = if is_first {
+                                    is_first = false;
+                                    super::timing::LinkTaskWaits {
+                                        permit_ns: super::timing::nanos_between(
+                                            item.dispatched_at,
+                                            admitted,
+                                        ),
+                                        blocking_queue_ns: super::timing::nanos_between(
+                                            admitted,
+                                            worker_started,
+                                        ),
+                                        batch_queue_ns: 0,
+                                    }
+                                } else {
                                     super::timing::LinkTaskWaits {
                                         batch_queue_ns: super::timing::nanos_between(
-                                            worker_started,
+                                            item.dispatched_at,
                                             started,
                                         ),
                                         ..super::timing::LinkTaskWaits::default()
                                     }
-                                });
+                                };
                                 struct CompleteOnPanicGuard(
                                     Option<Arc<RetainedOperation<LinkMaterialization>>>,
                                 );
@@ -1511,9 +1609,11 @@ impl WorkspaceMaterializationCoordinator {
                                     }
                                 }
                                 let mut panic_guard =
-                                    CompleteOnPanicGuard(Some(Arc::clone(&operation)));
+                                    CompleteOnPanicGuard(Some(Arc::clone(&item.operation)));
                                 let result = lpm_linker::v2::link_v2_one_with_timings(
-                                    &plan, &target, &store,
+                                    &item.plan,
+                                    &item.target,
+                                    &item.store,
                                 )
                                 .map(|(materialized, freshly_populated, timings)| {
                                     LinkMaterialization {
@@ -1539,20 +1639,15 @@ impl WorkspaceMaterializationCoordinator {
                         })
                         .await;
                         drop(permit);
-                        if let Err(error) = join_result {
-                            let err = SharedMaterializationError::from(LpmError::Internal(
-                                format!("virtual-store link task panicked: {error}"),
-                            ));
-                            loop {
-                                let next = work_queue
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .next();
-                                let Some((_, operation)) = next else {
-                                    break;
-                                };
-                                operation.complete(Err(err.clone()));
-                            }
+                        if join_result.is_ok() {
+                            active_guard.released = true;
+                        } else if let Err(error) = join_result {
+                            drain_and_release(
+                                &mut active_guard,
+                                SharedMaterializationError::from(LpmError::Internal(format!(
+                                    "virtual-store link task panicked: {error}"
+                                ))),
+                            );
                         }
                     }
                     .instrument(worker_span),

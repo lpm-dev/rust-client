@@ -44,6 +44,17 @@ pub(crate) struct ObjectRecord {
     /// during the two-phase rename window before `links/<graph-key>` is visible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adopted_link_graph_key_digest: Option<String>,
+    /// True when every regular file in this object was extracted immutable
+    /// (`0o444`/`0o555` on Linux non-CoW, or No-Write-Data DACL on Windows NTFS)
+    /// so project-local linking can hardlink without per-file mode stats.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) readonly_files: bool,
+    /// True when the object directory holds only package files (no internal
+    /// `.lpm-*`/`.integrity` markers inside the tree) and, on macOS, already
+    /// carries `0o755` root permissions so `clonefile(2)` needs zero follow-up
+    /// `chmod` or marker `lstat`s.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) clean_package_root: bool,
 }
 
 const ADOPTED_LINK_PATH_MAX_BYTES: usize = 1024;
@@ -195,7 +206,19 @@ impl ObjectRecord {
             tree_snapshot,
             adopted_link_pkg_dir: None,
             adopted_link_graph_key_digest: None,
+            readonly_files: false,
+            clean_package_root: false,
         }
+    }
+
+    pub(crate) fn with_materialization_flags(
+        mut self,
+        readonly_files: bool,
+        clean_package_root: bool,
+    ) -> Self {
+        self.readonly_files = readonly_files;
+        self.clean_package_root = clean_package_root;
+        self
     }
 
     fn is_valid(&self) -> bool {

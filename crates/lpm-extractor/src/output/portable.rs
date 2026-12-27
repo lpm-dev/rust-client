@@ -386,7 +386,7 @@ impl OutputTree {
     ) -> Result<PendingFile, LpmError> {
         let file = self.new_file(path)?;
         if duplicate {
-            file.replace()
+            file.replace(mode)
         } else {
             file.create_with_mode(mode)
         }
@@ -582,7 +582,17 @@ pub(crate) struct NewFile {
 impl NewFile {
     /// Create a brand-new regular file without following a symlink or
     /// overwriting an already-existing aliased entry (e.g. 8.3 short names).
-    pub(crate) fn create_with_mode(self, _mode: u32) -> Result<PendingFile, LpmError> {
+    ///
+    /// On Windows, when `mode & 0o222 == 0` (set under `with_read_only_file_mode(true)`
+    /// for immutable local-NTFS CAS objects), creates the file atomically with
+    /// the No-Write-Data owner-only DACL via `NtCreateFile`.
+    pub(crate) fn create_with_mode(self, mode: u32) -> Result<PendingFile, LpmError> {
+        #[cfg(windows)]
+        if mode & 0o222 == 0 {
+            return self.open_immutable_windows();
+        }
+        #[cfg(not(windows))]
+        let _ = mode;
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -592,7 +602,7 @@ impl NewFile {
     }
 
     /// Remove the regular file an earlier entry wrote at this name, then create it.
-    fn replace(self) -> Result<PendingFile, LpmError> {
+    fn replace(self, mode: u32) -> Result<PendingFile, LpmError> {
         let metadata = self.directory.symlink_metadata(&self.name)?;
         if !metadata.is_file() {
             return Err(LpmError::Archive(format!(
@@ -601,12 +611,33 @@ impl NewFile {
             )));
         }
         self.directory.remove_file(&self.name)?;
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        self.open(&options)
+        self.create_with_mode(mode)
+    }
+
+    #[cfg(windows)]
+    fn open_immutable_windows(self) -> Result<PendingFile, LpmError> {
+        let file =
+            lpm_common::owner_only::create_immutable_file_in_dir(&self.directory, &self.name)
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::AlreadyExists
+                        && let Ok(meta) = self.directory.symlink_metadata(&self.name)
+                        && meta.file_type().is_symlink()
+                    {
+                        return path_error(
+                            io::Error::new(io::ErrorKind::InvalidInput, error),
+                            &self.path,
+                        );
+                    }
+                    path_error(error, &self.path)
+                })?;
+        Ok(PendingFile {
+            file,
+            directory: self.directory,
+            name: self.name,
+            committed: false,
+            private_staging: self.private_staging,
+            skip_source_stamp: self.skip_source_stamp,
+        })
     }
 
     fn open(self, options: &OpenOptions) -> Result<PendingFile, LpmError> {

@@ -1014,6 +1014,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) linker_mode: lpm_linker::LinkerMode,
     pub(super) compatibility_bin_names: &'a [String],
     pub(super) defer_script_detach: bool,
+    pub(super) defer_hidden_fallback: bool,
 }
 
 pub(super) struct OnlineFetchPhaseResult {
@@ -1283,6 +1284,7 @@ pub(super) async fn run_online_fetch_phase(
         linker_mode,
         compatibility_bin_names,
         defer_script_detach,
+        defer_hidden_fallback,
     } = input;
     let mut spec_stats = SpeculativeStats::default();
     let mut walker_summary_final: Option<lpm_resolver::WalkerSummary> = None;
@@ -1697,7 +1699,8 @@ pub(super) async fn run_online_fetch_phase(
                     plan.with_strict_hoist(strict_hoist)
                         .with_trust_existing_local_store(trust_local_store)
                         .with_deferred_store_pruning(defer_store_pruning)
-                        .with_defer_script_detach(defer_script_detach),
+                        .with_defer_script_detach(defer_script_detach)
+                        .with_defer_hidden_fallback(defer_hidden_fallback),
                 )
             })
         })

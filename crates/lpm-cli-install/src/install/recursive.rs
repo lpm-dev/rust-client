@@ -1031,6 +1031,15 @@ async fn run_selected_workspace_install(
                 unshared_local_source_roots,
             ),
         );
+        // Only allow per-member link finalization to defer additive hidden-fallback
+        // writes to the single workspace reconcile when NO scheduled member will run
+        // lifecycle hooks (`preinstall`/`install`/`postinstall`/`preprepare`/
+        // `prepare`/`postprepare`/`binding.gyp`) before that reconcile runs.
+        if options.skip_root_lifecycle
+            || !targets.iter().any(|target| target.lifecycle.has_scripts())
+        {
+            materialization_coordinator.set_allow_defer_hidden_fallback(true);
+        }
         if lockfile_replay_ready {
             let scoped_importers: Option<HashSet<String>> = (!effective_selection.selects_everything())
                 .then(|| {
@@ -1546,25 +1555,26 @@ async fn run_selected_workspace_install(
             .await;
         }
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
-        let reconciled_hidden_fallback = if !dedupe_skip_workspace_mutation {
-            match reconcile_workspace_hidden_fallback_before_commit(
-                &workspace_root,
-                &workspace.members,
-                targets_changed_state,
-            ) {
-                Ok(reconciled) => reconciled,
-                Err(error) => {
-                    let rolled_back = rollback_workspace_project_state(
-                        &workspace_project_state_coordinator,
-                        error,
-                    );
-                    restore_shared_store_on_rollback(true);
-                    return Err(rolled_back);
+        let (reconciled_hidden_fallback, shared_workspace_scan) =
+            if !dedupe_skip_workspace_mutation {
+                match reconcile_workspace_hidden_fallback_before_commit_with_scan(
+                    &workspace_root,
+                    &workspace.members,
+                    targets_changed_state,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let rolled_back = rollback_workspace_project_state(
+                            &workspace_project_state_coordinator,
+                            error,
+                        );
+                        restore_shared_store_on_rollback(true);
+                        return Err(rolled_back);
+                    }
                 }
-            }
-        } else {
-            false
-        };
+            } else {
+                (false, None)
+            };
 
         let required_importers = outcomes
             .iter()
@@ -1627,6 +1637,7 @@ async fn run_selected_workspace_install(
                 &workspace_root,
                 &workspace.members,
                 &installed_paths,
+                shared_workspace_scan.as_ref(),
             );
         }
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
@@ -2607,28 +2618,28 @@ fn reconcile_workspace_hidden_fallback_with_strict_hoist(
     members: &[lpm_workspace::WorkspaceMember],
     targets_changed_state: bool,
     root_strict_hoist: bool,
-) -> Result<bool, LpmError> {
+) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
     let should_reconcile = targets_changed_state
         || (root_strict_hoist
             && lpm_linker::v2::project_hidden_node_modules_dir(workspace_root).exists());
     if !should_reconcile {
-        return Ok(false);
+        return Ok((false, None));
     }
     let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
-    lpm_linker::v2::reconcile_shared_workspace_hidden_fallback(
+    let scan = lpm_linker::v2::reconcile_shared_workspace_hidden_fallback_with_scan(
         workspace_root,
         &all_member_dirs,
         root_strict_hoist,
     )?;
-    Ok(true)
+    Ok((true, scan))
 }
 
 #[inline(never)]
-fn reconcile_workspace_hidden_fallback_before_commit(
+fn reconcile_workspace_hidden_fallback_before_commit_with_scan(
     workspace_root: &Path,
     members: &[lpm_workspace::WorkspaceMember],
     targets_changed_state: bool,
-) -> Result<bool, LpmError> {
+) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
     let root_strict_hoist =
         crate::linker_config::resolve_effective_strict_hoist_for_project(workspace_root);
     reconcile_workspace_hidden_fallback_with_strict_hoist(
@@ -2639,18 +2650,34 @@ fn reconcile_workspace_hidden_fallback_before_commit(
     )
 }
 
+#[cfg(all(test, unix))]
+#[inline(never)]
+fn reconcile_workspace_hidden_fallback_before_commit(
+    workspace_root: &Path,
+    members: &[lpm_workspace::WorkspaceMember],
+    targets_changed_state: bool,
+) -> Result<bool, LpmError> {
+    Ok(reconcile_workspace_hidden_fallback_before_commit_with_scan(
+        workspace_root,
+        members,
+        targets_changed_state,
+    )?
+    .0)
+}
+
 #[inline(never)]
 fn restore_workspace_hidden_fallback_on_rollback(
     workspace_root: &Path,
     members: &[lpm_workspace::WorkspaceMember],
     pre_install_root_strict_hoist: bool,
 ) -> Result<bool, LpmError> {
-    reconcile_workspace_hidden_fallback_with_strict_hoist(
+    Ok(reconcile_workspace_hidden_fallback_with_strict_hoist(
         workspace_root,
         members,
         true,
         pre_install_root_strict_hoist,
-    )
+    )?
+    .0)
 }
 
 #[inline(never)]
@@ -2658,11 +2685,15 @@ fn finalize_workspace_virtual_stores_after_commit(
     workspace_root: &Path,
     members: &[lpm_workspace::WorkspaceMember],
     installed_paths: &[&Path],
+    shared_scan: Option<&lpm_linker::v2::SharedWorkspaceScan>,
 ) {
-    let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
-    if let Err(error) =
+    let prune_result = if let Some(scan) = shared_scan {
+        lpm_linker::v2::prune_shared_workspace_virtual_store_with_scan(workspace_root, scan)
+    } else {
+        let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
         lpm_linker::v2::prune_shared_workspace_virtual_store(workspace_root, &all_member_dirs)
-    {
+    };
+    if let Err(error) = prune_result {
         tracing::warn!("failed to prune stale entries in shared workspace virtual store: {error}");
     }
     let global_cfg = lpm_cli_config::GlobalConfig::load();

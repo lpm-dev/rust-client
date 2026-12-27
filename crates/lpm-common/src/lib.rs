@@ -93,12 +93,13 @@ pub use bounded_read::{
     read_stream_prefix, read_text_file_capped, read_text_file_capped_from_open_file,
     read_text_file_capped_from_open_file_with_known_size, read_text_file_capped_nofollow,
     read_text_file_capped_nofollow_with_metadata, read_text_file_capped_with_metadata,
-    read_text_regular_file_capped_with_metadata,
+    read_text_regular_file_capped_with_metadata, rename_entry_with_retry,
 };
 #[cfg(windows)]
 pub use bounded_read::{
     WindowsFileStamp, read_text_file_capped_nofollow_with_windows_stamp,
-    windows_dir_stamp_from_path, windows_open_cap_file_attributes_nofollow,
+    windows_dir_stamp_from_path, windows_file_is_writable_nofollow,
+    windows_open_cap_file_attributes_nofollow, windows_open_path_attributes_nofollow,
     windows_regular_file_stamp_from_cap_dir, windows_regular_file_stamp_from_open_file,
     windows_regular_file_stamp_from_path, windows_reparse_point_stamp_from_path,
 };

@@ -345,7 +345,7 @@ impl WorkspaceProjectStateTransaction {
                     let scope_backup = root_dir.join(&name);
                     std::fs::create_dir_all(&scope_backup)?;
                     let dst = scope_backup.join(&child_name);
-                    match std::fs::rename(&child_src, &dst) {
+                    match lpm_common::rename_entry_with_retry(&child_src, &dst) {
                         Ok(()) => self.moved_nm_entries.push((child_src, dst)),
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => return Err(error),
@@ -390,7 +390,7 @@ impl WorkspaceProjectStateTransaction {
                 }
             };
             let dst = root_dir.join(&name);
-            match std::fs::rename(&src, &dst) {
+            match lpm_common::rename_entry_with_retry(&src, &dst) {
                 Ok(()) => self.moved_nm_entries.push((src, dst)),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
@@ -408,7 +408,7 @@ impl WorkspaceProjectStateTransaction {
         };
         let backup = if existed {
             let backup = self.reserve_backup_root()?.join(backup_name);
-            std::fs::rename(&original, &backup)?;
+            lpm_common::rename_entry_with_retry(&original, &backup)?;
             Some(backup)
         } else {
             None
@@ -540,7 +540,7 @@ impl WorkspaceProjectStateTransaction {
                     ));
                     continue;
                 }
-                if let Err(error) = std::fs::rename(backup, original) {
+                if let Err(error) = lpm_common::rename_entry_with_retry(backup, original) {
                     errors.push(format!("failed to restore {}: {error}", original.display()));
                 }
             }
@@ -564,7 +564,7 @@ impl WorkspaceProjectStateTransaction {
                     continue;
                 }
                 let backup = moved.backup.as_deref().expect("existing path has a backup");
-                if let Err(error) = std::fs::rename(backup, &moved.original) {
+                if let Err(error) = lpm_common::rename_entry_with_retry(backup, &moved.original) {
                     errors.push(format!(
                         "failed to restore {}: {error}",
                         moved.original.display()

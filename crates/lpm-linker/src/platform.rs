@@ -89,15 +89,14 @@ fn detach_single_hardlinked_file(path: &Path) -> Result<(), LpmError> {
 
     lpm_common::write_file_atomic_with(
         path,
-        lpm_common::AtomicWriteOptions::new(),
+        lpm_common::AtomicWriteOptions::new().unix_mode(writable_mode),
         |destination| {
-            let mut source = std::fs::File::open(path)?;
+            let mut source = lpm_common::open_nofollow(path)?;
             std::io::copy(&mut source, destination)?;
             Ok(())
         },
     )
     .map_err(LpmError::Io)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(writable_mode))?;
     Ok(())
 }
 
@@ -152,34 +151,100 @@ pub(crate) use lpm_common::symlink::{
 /// graph. We use [`std::fs::symlink_metadata`] to inspect file type
 /// without following links.
 ///
-/// **No-op on macOS / Windows.** macOS already gets CoW from
-/// `clonefile()`; Windows already gets independent copies. The
-/// function compiles to a constant-zero return on those platforms.
+/// **No-op on macOS.** macOS already gets CoW from `clonefile()`; Linux
+/// non-CoW and Windows NTFS hardlink read-only/immutable CAS files into
+/// project-local `.lpm/` entries and detach them here before lifecycle scripts
+/// or AppContainer DACL grants run.
 ///
-/// Returns the number of files detached (always 0 on non-Linux,
-/// 0 on Linux when every file already had `nlink == 1`).
+/// Returns the number of files detached (always 0 on macOS, 0 when every file
+/// already has `nlink == 1` and writable permissions/DACL).
 pub fn detach_package_hardlinks(dir: &Path) -> Result<usize, LpmError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
+        let _dir_lock = lock_detach_dir(dir);
         detach_hardlinks_recursive(dir)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = dir;
         Ok(0)
     }
 }
 
+#[cfg(any(target_os = "linux", windows))]
+struct DetachDirGuard {
+    canonical: std::path::PathBuf,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl Drop for DetachDirGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = detach_dir_active_set();
+        let mut active = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(pos) = active.iter().position(|entry| entry == &self.canonical) {
+            active.swap_remove(pos);
+        }
+        cvar.notify_all();
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn detach_dir_active_set() -> &'static (
+    std::sync::Mutex<Vec<std::path::PathBuf>>,
+    std::sync::Condvar,
+) {
+    use std::sync::{Condvar, Mutex, OnceLock};
+    static ACTIVE: OnceLock<(Mutex<Vec<std::path::PathBuf>>, Condvar)> = OnceLock::new();
+    ACTIVE.get_or_init(|| (Mutex::new(Vec::new()), Condvar::new()))
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn lock_detach_dir(dir: &Path) -> DetachDirGuard {
+    let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let (lock, cvar) = detach_dir_active_set();
+    let mut active = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while active
+        .iter()
+        .any(|other| other.starts_with(&canonical) || canonical.starts_with(other))
+    {
+        active = cvar
+            .wait(active)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+    active.push(canonical.clone());
+    DetachDirGuard { canonical }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn is_detach_transient_name(name: &str) -> bool {
+    lpm_common::atomic_write::is_atomic_temp_name(name) || name.starts_with(".tmp-")
+}
+
 #[cfg(target_os = "linux")]
 fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     // Materialize the entry list before replacements add and remove
     // same-directory temporary entries.
-    let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+    let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.collect::<Result<_, _>>()?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
 
     let mut detached = 0usize;
     for entry in entries {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_detach_transient_name)
+        {
+            continue;
+        }
         let path = entry.path();
 
         // `symlink_metadata` does NOT follow symlinks — required so
@@ -187,7 +252,11 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
         // are left alone (their targets are other packages' live
         // dirs, which get detached by their own pre-script pass if
         // they themselves run scripts).
-        let metadata = std::fs::symlink_metadata(&path)?;
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
         let file_type = metadata.file_type();
 
         if file_type.is_symlink() {
@@ -200,28 +269,105 @@ fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
         if !file_type.is_file() {
             continue;
         }
+        let writable_mode = (metadata.mode() & 0o777) | 0o200;
         if metadata.nlink() <= 1 {
-            // Already independent (could be a copy from the
-            // cross-device fallback in `link_dir_recursive`, or a
-            // file we detached in a previous run). Idempotent skip.
-            continue;
+            // Already an independent inode. Still restore owner-write when
+            // `0o200` is missing (e.g., an immutable hardlinked CAS file whose
+            // store object was evicted or replaced via `--force` before
+            // `lpm rebuild` / `lpm approve-scripts`).
+            if (metadata.mode() & 0o200) != 0 {
+                continue;
+            }
+            match std::fs::set_permissions(&path, std::fs::Permissions::from_mode(writable_mode)) {
+                Ok(()) => {
+                    detached += 1;
+                    continue;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            }
         }
 
-        let writable_mode = (metadata.mode() & 0o777) | 0o200;
-        lpm_common::write_file_atomic_with(
+        match lpm_common::write_file_atomic_with(
             &path,
-            lpm_common::AtomicWriteOptions::new(),
+            lpm_common::AtomicWriteOptions::new().unix_mode(writable_mode),
             |destination| -> std::io::Result<()> {
-                let mut source = std::fs::File::open(&path)?;
+                let mut source = lpm_common::open_nofollow(&path)?;
                 std::io::copy(&mut source, destination)?;
                 Ok(())
             },
-        )?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(writable_mode))?;
+        ) {
+            Ok(()) => detached += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
         }
-        detached += 1;
+    }
+    Ok(detached)
+}
+
+#[cfg(windows)]
+fn detach_hardlinks_recursive(dir: &Path) -> Result<usize, LpmError> {
+    let entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.collect::<Result<_, _>>()?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err.into()),
+    };
+    let mut detached = 0usize;
+    for entry in entries {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(is_detach_transient_name)
+        {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        if lpm_common::is_symlink_or_junction(&metadata) {
+            continue;
+        }
+        if metadata.is_dir() {
+            detached += detach_hardlinks_recursive(&path)?;
+            continue;
+        }
+        if !metadata.is_file() {
+            continue;
+        }
+        let attr_handle = match lpm_common::windows_open_path_attributes_nofollow(&path) {
+            Ok(handle) => handle,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let nlink = lpm_common::link_count(&attr_handle)?;
+        drop(attr_handle);
+        // LPM's immutable Windows CAS files use `FILE_ATTRIBUTE_NORMAL` with a
+        // No-Write-Data DACL (`0x001f01a9`), never `FILE_ATTRIBUTE_READONLY`.
+        // Skip solo (`nlink <= 1`) files that are already writable or carry
+        // `FILE_ATTRIBUTE_READONLY` (e.g., `.git/objects/pack/*` or read-only
+        // source fixtures), which `write_file_atomic_with` cannot replace.
+        if nlink <= 1
+            && (metadata.permissions().readonly()
+                || lpm_common::windows_file_is_writable_nofollow(&path))
+        {
+            continue;
+        }
+        match lpm_common::write_file_atomic_with(
+            &path,
+            lpm_common::AtomicWriteOptions::new(),
+            |destination| -> std::io::Result<()> {
+                let mut source = lpm_common::open_nofollow(&path)?;
+                std::io::copy(&mut source, destination)?;
+                Ok(())
+            },
+        ) {
+            Ok(()) => detached += 1,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
+        }
     }
     Ok(detached)
 }

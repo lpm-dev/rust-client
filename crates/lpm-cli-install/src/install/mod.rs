@@ -4137,6 +4137,51 @@ async fn run_with_options_under_store_lock(
         }
     };
 
+    let (defer_script_detach, defer_hidden_fallback) = {
+        let script_policy_cfg =
+            crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(
+                policy_project_dir,
+            )
+            .ok();
+        // Use the side-effect-free raw resolver (`resolve_script_policy_with_security`
+        // can only tighten, never loosen, past `Deny`, and can emit warnings or
+        // prompt for an unlock before fetch starts).
+        let effective_policy = script_policy_cfg.as_ref().map(|cfg| {
+            crate::script_policy_config::resolve_script_policy_raw_with_global(
+                script_policy_override,
+                cfg,
+                &global_config,
+            )
+            .effective
+        });
+        let has_trusted_deps = pkg
+            .lpm
+            .as_ref()
+            .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
+        let policy_dir_has_trusted = policy_project_dir != project_dir
+            && lpm_workspace::read_package_json(&policy_project_dir.join("package.json"))
+                .ok()
+                .and_then(|root_pkg| root_pkg.lpm)
+                .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
+        let defer_detach = matches!(
+            effective_policy,
+            Some(crate::script_policy_config::ScriptPolicy::Deny)
+        ) && script_policy_cfg
+            .as_ref()
+            .is_some_and(|cfg| !cfg.auto_build && cfg.trusted_scopes.is_empty())
+            && !auto_build
+            && !has_trusted_deps
+            && !policy_dir_has_trusted;
+        let member_has_lifecycle_scripts =
+            crate::commands::root_lifecycle::RootProjectLifecycle::from_package(project_dir, &pkg)
+                .has_scripts();
+        let workspace_allows_defer_fallback = workspace_materialization::current()
+            .is_some_and(|coordinator| coordinator.allow_defer_hidden_fallback());
+        (
+            defer_detach,
+            defer_detach && !member_has_lifecycle_scripts && workspace_allows_defer_fallback,
+        )
+    };
     let fetch_phase = Box::pin(run_online_fetch_phase(OnlineFetchPhaseInput {
         start,
         arc_client: arc_client.clone(),
@@ -4189,42 +4234,8 @@ async fn run_with_options_under_store_lock(
         slow_package_timings: &mut slow_package_timings,
         linker_mode,
         compatibility_bin_names,
-        defer_script_detach: {
-            let script_policy_cfg =
-                crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(
-                    policy_project_dir,
-                )
-                .ok();
-            // Use the side-effect-free raw resolver (`resolve_script_policy_with_security`
-            // can only tighten, never loosen, past `Deny`, and can emit warnings or
-            // prompt for an unlock before fetch starts).
-            let effective_policy = script_policy_cfg.as_ref().map(|cfg| {
-                crate::script_policy_config::resolve_script_policy_raw_with_global(
-                    script_policy_override,
-                    cfg,
-                    &global_config,
-                )
-                .effective
-            });
-            let has_trusted_deps = pkg
-                .lpm
-                .as_ref()
-                .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
-            let policy_dir_has_trusted = policy_project_dir != project_dir
-                && lpm_workspace::read_package_json(&policy_project_dir.join("package.json"))
-                    .ok()
-                    .and_then(|root_pkg| root_pkg.lpm)
-                    .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
-            matches!(
-                effective_policy,
-                Some(crate::script_policy_config::ScriptPolicy::Deny)
-            ) && script_policy_cfg
-                .as_ref()
-                .is_some_and(|cfg| !cfg.auto_build && cfg.trusted_scopes.is_empty())
-                && !auto_build
-                && !has_trusted_deps
-                && !policy_dir_has_trusted
-        },
+        defer_script_detach,
+        defer_hidden_fallback,
     }));
     let OnlineFetchPhaseResult {
         packages,

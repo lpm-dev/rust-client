@@ -2395,6 +2395,17 @@ fn trees_match_pristine_object(object_dir: &Path, pkg_dir: &Path) -> bool {
                         continue;
                     }
                 }
+                #[cfg(windows)]
+                {
+                    if let (Ok(obj_id), Ok(pkg_id)) = (
+                        lpm_common::FileIdentity::from_path_nofollow(&obj_path),
+                        lpm_common::FileIdentity::from_path_nofollow(live_path),
+                    ) && obj_id.file_id != 0
+                        && obj_id == pkg_id
+                    {
+                        continue;
+                    }
+                }
                 if !files_have_identical_bytes(&obj_path, live_path) {
                     return false;
                 }
@@ -4798,6 +4809,7 @@ impl Store {
                 let mut restored = record.clone();
                 restored.adopted_link_pkg_dir = None;
                 restored.adopted_link_graph_key_digest = None;
+                restored.clean_package_root = false;
                 let _ = replace_object_record(object_dir, &restored);
                 true
             }
@@ -5640,6 +5652,8 @@ impl Store {
                         content_schema: staged.integrities.content_schema,
                     },
                     clone_preserved: None,
+                    readonly_files: false,
+                    clean_package_root: false,
                 }
             };
             drop(adopt_process_lock);
@@ -5673,6 +5687,7 @@ impl Store {
         let StagedTreeDigests {
             integrities: streamed_integrities,
             clone_preserved,
+            ..
         } = staged;
         let stats = streamed_integrities.stats;
         stage_timings.file_count = stats.file_count;
@@ -6018,13 +6033,13 @@ impl Store {
 
     fn create_stream_object_staging_dir(&self) -> Result<StreamStagingGuard, LpmError> {
         let objects_root = self.paths.objects_root();
-        ensure_store_tier_dir_locked(&objects_root).map_err(|error| {
+        ensure_store_tier_dir_locked_once(&objects_root).map_err(|error| {
             LpmError::Store(format!(
                 "failed to create virtual-store objects dir: {error}"
             ))
         })?;
         let locks_root = self.paths.root().join(STREAM_STAGING_LOCKS_DIR);
-        ensure_store_tier_dir_locked(&locks_root).map_err(|error| {
+        ensure_store_tier_dir_locked_once(&locks_root).map_err(|error| {
             LpmError::Store(format!(
                 "failed to create streamed-object staging locks dir: {error}"
             ))
@@ -6257,7 +6272,14 @@ impl Store {
                 .ok()
                 .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
             && !super::fs_util::linux_copy::dir_supports_reflink(tmp_dir);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        let use_read_only_hardlink_objects = self.readonly_hardlink_objects
+            && self.file_cas.is_none()
+            && !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
+                .ok()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
+            && super::fs_util::windows_copy::dir_is_local_ntfs(tmp_dir);
+        #[cfg(not(any(target_os = "linux", windows)))]
         let use_read_only_hardlink_objects = false;
         let compute_entry_digests =
             self.file_cas.is_some() || policy != ObjectIntegrityPolicy::Source;
@@ -6522,10 +6544,13 @@ impl Store {
             )
         })
         .flatten();
+        let clean_package_root = self.file_cas.is_none() && !source_analysis_enabled;
         let streamed_integrities = match recorded_integrities {
             Some((integrities, clone_preserved)) => Ok(StagedTreeDigests {
                 integrities,
                 clone_preserved,
+                readonly_files: use_read_only_hardlink_objects,
+                clean_package_root,
             }),
             None if !compute_entry_digests => {
                 // Fallback (e.g. Windows where `extracted.directories` is `None`,
@@ -6543,12 +6568,16 @@ impl Store {
                                 content_schema: TreeContentSchema::SequentialV1,
                             },
                             clone_preserved: None,
+                            readonly_files: use_read_only_hardlink_objects,
+                            clean_package_root,
                         }
                     })
                 } else {
                     compute_object_tree_integrities(tmp_dir).map(|integrities| StagedTreeDigests {
                         integrities,
                         clone_preserved: None,
+                        readonly_files: use_read_only_hardlink_objects,
+                        clean_package_root,
                     })
                 }
             }
@@ -6557,6 +6586,8 @@ impl Store {
                 .map(|integrities| StagedTreeDigests {
                     integrities,
                     clone_preserved: None,
+                    readonly_files: use_read_only_hardlink_objects,
+                    clean_package_root,
                 }),
         };
         timings.finalize_tree_integrity_ms = tree_integrity_start.elapsed().as_millis();
@@ -6664,7 +6695,28 @@ impl Store {
         let StagedTreeDigests {
             integrities: streamed_integrities,
             clone_preserved,
+            readonly_files,
+            clean_package_root,
         } = staged;
+        #[cfg(target_os = "macos")]
+        let clean_package_root = if clean_package_root {
+            // `objects/` is already `0o700` with inherited ACLs dropped, so setting
+            // the published package dir itself to `0o755` once before rename lets
+            // every subsequent APFS `clonefile(2)` inherit `0o755` in a single syscall.
+            // Only record `clean_package_root = true` if `chmod` actually succeeded.
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(tmp_dir, std::fs::Permissions::from_mode(0o755)).is_ok()
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "macos"))]
+        let clean_package_root = {
+            // Non-macOS staging roots retain `0o700` on Linux (or default ACLs
+            // on Windows); persist `false` so restoring a Linux store on macOS
+            // never skips the `0o755` chmod after APFS `clonefile`.
+            let _ = clean_package_root;
+            false
+        };
         // The default store keeps an object's identity in one record beside
         // its tree. v3 keeps it in the tree, where its CAS source reads it.
         let (integrities, record) = if self.file_cas.is_none() {
@@ -6677,7 +6729,8 @@ impl Store {
                 object_identity.clone(),
                 super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
                     .with_clone_preserved(clone_preserved.clone()),
-            );
+            )
+            .with_materialization_flags(readonly_files, clean_package_root);
             let prepared_record = if self.force_reverify {
                 None
             } else {
@@ -9070,6 +9123,7 @@ impl Store {
                 segment,
                 &record.tree_snapshot,
                 Some(record.source_sri.as_str()),
+                record.readonly_files,
             );
         }
 
@@ -9087,6 +9141,7 @@ impl Store {
                 segment,
                 &snapshot,
                 source_sri.as_deref(),
+                false,
             );
         }
 
@@ -9124,6 +9179,7 @@ impl Store {
             segment,
             &record.tree_snapshot,
             Some(record.source_sri.as_str()),
+            record.readonly_files,
         )
     }
 
@@ -9133,6 +9189,7 @@ impl Store {
         segment: &str,
         snapshot: &TreeSnapshot,
         source_sri: Option<&str>,
+        record_readonly_files: bool,
     ) -> Result<V2ObjectVerifyOutcome, LpmError> {
         let has_tree_content_baseline =
             source_sri.is_none_or(|sri| snapshot.content_integrity != source_object_integrity(sri));
@@ -9157,10 +9214,11 @@ impl Store {
         let readonly_hardlink_ctime_ok = {
             #[cfg(target_os = "linux")]
             {
-                no_ctime_matches && tree_is_readonly_object(tree_dir)
+                record_readonly_files && no_ctime_matches && tree_is_readonly_object(tree_dir)
             }
             #[cfg(not(target_os = "linux"))]
             {
+                let _ = record_readonly_files;
                 false
             }
         };
@@ -9464,6 +9522,17 @@ impl Store {
     fn backfill_security_cache_if_enabled(&self, object_dir: &Path, sri: &str) {
         if !self.security_analysis_policy.is_enabled() {
             return;
+        }
+        // Invalidate `clean_package_root` BEFORE writing `.lpm-security.json`
+        // so macOS `clonefile` callers never skip stripping the newly added
+        // internal marker file.
+        if let Some(mut record) = read_object_record(object_dir)
+            && record.clean_package_root
+        {
+            record.clean_package_root = false;
+            if replace_object_record(object_dir, &record).is_err() {
+                return;
+            }
         }
         match lpm_security::behavioral::backfill_cached_analysis(object_dir, sri) {
             Ok(true) => tracing::debug!(
@@ -10258,6 +10327,8 @@ struct PopulateObject<'a> {
 struct StagedTreeDigests {
     integrities: TreeIntegrities,
     clone_preserved: Option<ClonePreservedDigests>,
+    readonly_files: bool,
+    clean_package_root: bool,
 }
 
 struct PopulateIntoResult {
@@ -12101,8 +12172,7 @@ fn record_local_source_fingerprint(
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-pub(super) struct VolumePopulatePermit;
+pub struct VolumePopulatePermit;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn volume_populate_gate() -> &'static (std::sync::Mutex<usize>, std::sync::Condvar) {
@@ -12120,6 +12190,48 @@ impl Drop for VolumePopulatePermit {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *active = active.saturating_sub(1);
         cvar.notify_one();
+    }
+}
+
+impl Store {
+    /// Returns `(readonly_files, clean_package_root)` from the object's
+    /// sidecar `ObjectRecord` (if present). Used by project-local linking to
+    /// skip redundant per-file `fstatat` checks on Linux/Windows immutable
+    /// hardlink objects and skip post-`clonefile` `chmod`/marker scans on macOS.
+    pub fn object_materialization_flags(&self, sri: &str) -> (bool, bool) {
+        let Ok(object_dir) = self.paths.object_dir(sri) else {
+            return (false, false);
+        };
+        read_object_record(&object_dir)
+            .map_or((false, false), |r| (r.readonly_files, r.clean_package_root))
+    }
+
+    /// Acquire a bounded volume-populate permit when writing to a volume whose
+    /// kernel metadata lock serializes concurrent mutations (macOS APFS or
+    /// Linux btrfs). Probes `_virtual_store_root` directly (never reusing the
+    /// global store's own volume flag) so cross-volume installs remain exact.
+    pub fn acquire_project_populate_permit(
+        &self,
+        _virtual_store_root: &Path,
+    ) -> Option<VolumePopulatePermit> {
+        #[cfg(target_os = "macos")]
+        {
+            if macos_volume_is_apfs(_virtual_store_root) {
+                return Some(acquire_volume_populate_permit());
+            }
+            None
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if linux_path_needs_populate_cap(_virtual_store_root) {
+                return Some(acquire_volume_populate_permit());
+            }
+            None
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        {
+            None
+        }
     }
 }
 

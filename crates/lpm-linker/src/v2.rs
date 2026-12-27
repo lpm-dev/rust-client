@@ -91,14 +91,16 @@ use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
 pub use self::project_store::{
     PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME,
-    PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, detect_foreign_package_manager,
-    ensure_virtual_store_id, finalize_deferred_isolated_store, is_lpm_managed_symlink, link_dir_in,
-    link_package_dir_in, project_hidden_node_modules_dir, project_link_dir,
-    project_link_package_dir, project_manifest_path, project_virtual_store_root,
+    PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, SharedWorkspaceScan,
+    detect_foreign_package_manager, ensure_virtual_store_id, finalize_deferred_isolated_store,
+    is_lpm_managed_symlink, link_dir_in, link_package_dir_in, project_hidden_node_modules_dir,
+    project_link_dir, project_link_package_dir, project_manifest_path, project_virtual_store_root,
     prune_orphaned_local_store_entries, prune_shared_workspace_virtual_store,
-    read_virtual_store_id, reconcile_shared_workspace_hidden_fallback,
-    reconcile_shared_workspace_virtual_store, resolve_installed_virtual_store_root,
-    resolve_virtual_store_root, restore_pristine_project_package_dir,
+    prune_shared_workspace_virtual_store_with_scan, read_virtual_store_id,
+    reconcile_shared_workspace_hidden_fallback,
+    reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
+    resolve_installed_virtual_store_root, resolve_virtual_store_root,
+    restore_pristine_project_package_dir,
 };
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
@@ -179,9 +181,15 @@ pub struct LinkPlanV2 {
     /// When `true`, disables the hidden private fallback directory
     /// `<project>/node_modules/.lpm/node_modules/`.
     pub strict_hoist: bool,
-    /// Serializes and caches `ensure_virtual_store_ready` so concurrent
-    /// `link_v2_one` tasks never race while creating `.lpm/` or `.store-id`.
-    virtual_store_ready: std::sync::Mutex<bool>,
+    /// Serializes and caches `ensure_virtual_store_ready` and once-per-plan
+    /// filesystem capability probes so concurrent `link_v2_one` tasks never
+    /// race while creating `.lpm/` or `.store-id` and avoid repeating per-package
+    /// `stat`/`geteuid`/`getenv`/reflink probes.
+    virtual_store_ready: std::sync::Mutex<Option<project_store::VirtualStoreReadyState>>,
+    /// Graph key directory names appearing more than once across
+    /// `augmented_targets`. Direct-into-final-dir staging is disabled for any
+    /// key in this set so duplicate instances never race on `final_dir`.
+    duplicate_graph_keys: HashSet<String>,
     /// Whether already-materialized entries inside `virtual_store_root` may be
     /// reused without restaging from `~/.lpm/store/v2/objects/<sri>/`.
     pub trust_existing_local_store: bool,
@@ -189,9 +197,15 @@ pub struct LinkPlanV2 {
     /// pruning of isolated stores until after the workspace transaction commits.
     pub defer_store_pruning: bool,
     /// When `true`, unapproved lifecycle-script packages may still hardlink
-    /// read-only CAS files on Linux non-CoW filesystems because lifecycle
-    /// execution always calls `detach_package_hardlinks` before running scripts.
+    /// read-only CAS files on Linux non-CoW and Windows local NTFS filesystems
+    /// because lifecycle execution always calls `detach_package_hardlinks`
+    /// before running scripts.
     pub defer_script_detach: bool,
+    /// When `true` (shared recursive workspace install where neither dependency
+    /// auto-build nor member lifecycle scripts will run before commit), skip
+    /// the per-member additive hidden-fallback pass and let the single
+    /// pre-commit `reconcile_shared_workspace_hidden_fallback` pass write it.
+    pub defer_hidden_fallback: bool,
 }
 
 impl LinkPlanV2 {
@@ -212,26 +226,32 @@ impl LinkPlanV2 {
             *self
                 .virtual_store_ready
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         Ok(self)
     }
 
-    fn ensure_store_ready(&self) -> Result<(), LpmError> {
+    fn ensure_store_ready(&self) -> Result<project_store::VirtualStoreReadyState, LpmError> {
         let mut ready = self
             .virtual_store_ready
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *ready {
-            return Ok(());
+        if let Some(state) = *ready {
+            return Ok(state);
         }
-        project_store::ensure_virtual_store_ready(
+        let created_fresh = project_store::ensure_virtual_store_ready(
             &self.project_dir,
             &self.virtual_store_root,
             !self.is_shared_workspace_store,
         )?;
-        *ready = true;
-        Ok(())
+        let state =
+            project_store::VirtualStoreReadyState::probe(&self.virtual_store_root, created_fresh);
+        *ready = Some(state);
+        Ok(state)
+    }
+
+    fn key_is_unique_in_plan(&self, key_dir_name: &str) -> bool {
+        !self.duplicate_graph_keys.contains(key_dir_name)
     }
 
     /// Control whether pre-existing project-local virtual store entries may be
@@ -249,9 +269,19 @@ impl LinkPlanV2 {
     }
 
     /// Allow hardlinking unapproved lifecycle-script packages on non-CoW Linux
-    /// filesystems when no lifecycle scripts will run eagerly during this install.
+    /// and Windows NTFS filesystems when no lifecycle scripts will run eagerly
+    /// during this install.
     pub fn with_defer_script_detach(mut self, defer: bool) -> Self {
         self.defer_script_detach = defer;
+        self
+    }
+
+    /// Defer the per-member additive hidden-fallback write in a shared
+    /// recursive workspace install until the single pre-commit workspace pass.
+    /// Callers MUST set this only when neither dependency auto-build nor
+    /// member lifecycle scripts will run before the pre-commit reconcile.
+    pub fn with_defer_hidden_fallback(mut self, defer: bool) -> Self {
+        self.defer_hidden_fallback = defer;
         self
     }
 
@@ -412,7 +442,6 @@ pub fn link_packages_v2_with_plan(
     // sequential loop is cheaper. 32 is the cross-over point on
     // macOS APFS — below that, the thread-pool overhead exceeds
     // the parallelism gain.
-    use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let linked_count_atomic = AtomicUsize::new(0);
@@ -426,14 +455,49 @@ pub fn link_packages_v2_with_plan(
         }
         Ok(mat)
     };
-    let materialized_results: Vec<Result<MaterializedPackage, LpmError>> =
-        if augmented_slice.len() > V2_LINK_PARALLEL_THRESHOLD {
-            augmented_slice.par_iter().map(materialize_one).collect()
-        } else {
-            augmented_slice.iter().map(materialize_one).collect()
-        };
     let materialized: Vec<MaterializedPackage> =
-        materialized_results.into_iter().collect::<Result<_, _>>()?;
+        if augmented_slice.len() > V2_LINK_PARALLEL_THRESHOLD {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, std::num::NonZeroUsize::get)
+                .clamp(2, 8)
+                .min(augmented_slice.len());
+            let next_idx = AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<MaterializedPackage, LpmError>>>> = (0
+                ..augmented_slice.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let run_worker = || {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= augmented_slice.len() {
+                        break;
+                    }
+                    let result = materialize_one(&augmented_slice[idx]);
+                    *slots[idx]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+                }
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+                }
+                run_worker();
+            });
+            slots
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .expect("every target slot populated")
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            augmented_slice
+                .iter()
+                .map(materialize_one)
+                .collect::<Result<Vec<_>, _>>()?
+        };
     let linked_count = linked_count_atomic.into_inner();
 
     let finalize =
@@ -678,6 +742,15 @@ fn link_v2_prepare_inner(
         cpu: platform.cpu.clone(),
         libc: platform.libc.clone(),
     });
+    let mut seen_keys: HashSet<&str> = HashSet::with_capacity(augmented_targets.len());
+    let mut duplicate_graph_keys: HashSet<String> = HashSet::new();
+    for v2t in &augmented_targets {
+        if let Some(key) = key_map.get_for(v2t)
+            && !seen_keys.insert(key.dir_name())
+        {
+            duplicate_graph_keys.insert(key.dir_name().to_owned());
+        }
+    }
     let (virtual_store_root, is_shared_workspace_store) =
         project_store::resolve_virtual_store_root(project_dir);
     Ok(LinkPlanV2 {
@@ -690,10 +763,12 @@ fn link_v2_prepare_inner(
         meta_platform,
         linker_mode,
         strict_hoist: false,
-        virtual_store_ready: std::sync::Mutex::new(false),
+        virtual_store_ready: std::sync::Mutex::new(None),
+        duplicate_graph_keys,
         trust_existing_local_store: true,
         defer_store_pruning: false,
         defer_script_detach: false,
+        defer_hidden_fallback: false,
     })
 }
 
@@ -723,7 +798,7 @@ pub fn link_v2_one(
 }
 
 #[cfg(target_os = "macos")]
-const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 32;
+const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 12;
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 8;
 
@@ -791,7 +866,16 @@ fn link_v2_one_inner(
         version = %target.target.version,
     )
     .entered();
-    plan.ensure_store_ready()?;
+    let ready_state = plan.ensure_store_ready()?;
+    let direct_stage_eligible = ready_state.created_fresh
+        && !plan.is_shared_workspace_store
+        && post_stage.is_none()
+        && !force_restage
+        && !store.force_reverify()
+        && plan
+            .key_map
+            .get_for(target)
+            .is_some_and(|key| plan.key_is_unique_in_plan(key.dir_name()));
     let entry = project_store::populate_project_link_entry(
         &plan.virtual_store_root,
         target,
@@ -802,6 +886,8 @@ fn link_v2_one_inner(
         force_restage,
         plan.trust_existing_local_store,
         plan.defer_script_detach,
+        ready_state,
+        direct_stage_eligible,
     )?;
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
@@ -1071,21 +1157,34 @@ fn link_v2_finalize_inner(
             )?
         }
     } else if !plan.strict_hoist {
-        // Additively populate missing hidden-fallback links under the shared
-        // store so dependency lifecycle scripts running before the final
-        // workspace reconcile can resolve undeclared transitive packages.
-        static SHARED_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SHARED_FALLBACK_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        project_store::reconcile_hidden_fallback_node_modules(
-            &plan.virtual_store_root,
-            augmented_slice,
-            &plan.key_map,
-            plan.linker_mode,
-            false,
-            false,
-        )?
+        if plan.defer_store_pruning && plan.defer_hidden_fallback {
+            // In recursive workspace installs where neither dependency
+            // auto-build nor member lifecycle scripts run eagerly, defer
+            // hidden-fallback creation to the single authoritative
+            // `reconcile_shared_workspace_hidden_fallback` pass before commit.
+            0
+        } else {
+            // Additively populate missing hidden-fallback links under the shared
+            // store so dependency lifecycle scripts running before the final
+            // workspace reconcile can resolve undeclared transitive packages.
+            // Collect candidates and optional-peer exclusions BEFORE locking
+            // so `SHARED_FALLBACK_LOCK` only serializes symlink emission.
+            let entries = project_store::collect_hidden_fallback_entries(
+                &plan.virtual_store_root,
+                augmented_slice,
+                &plan.key_map,
+            );
+            static SHARED_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = SHARED_FALLBACK_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            project_store::write_hidden_fallback_entries_for_store(
+                &plan.virtual_store_root,
+                &entries,
+                false,
+                false,
+            )?
+        }
     } else {
         0
     };
