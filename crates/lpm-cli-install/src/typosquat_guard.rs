@@ -35,6 +35,8 @@ pub struct GuardedPackageSpecs {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct GuardFinding {
+    arg_index: Option<usize>,
+    is_source_spec: bool,
     package: String,
     similar_to: String,
     technique: String,
@@ -74,36 +76,51 @@ pub fn guard_prepared_package_specs(
         .map(|root| locked_direct_names(root))
         .collect();
     let all_raw: Vec<String> = packages.iter().map(|spec| spec.raw.clone()).collect();
-    let all_names: Vec<String> = packages.iter().map(|spec| spec.name.clone()).collect();
-    let mut findings = Vec::new();
-
-    for spec in packages {
-        if spec.is_local_source() {
-            continue;
-        }
-        if locked_in_every_root(&spec.name, &locked_direct_by_root) {
-            continue;
-        }
-        if let Some(finding) = analyze_name(&spec.name, TyposquatSource::CliArg) {
-            if policy.allows(&finding.package, Some(&finding.similar_to)) {
-                continue;
-            }
-            findings.push(finding);
-        }
-    }
+    let findings = collect_prepared_findings(packages, &locked_direct_by_root, &policy);
 
     let reviewed = resolve_findings(
         project_dir,
         &all_raw,
-        &all_names,
         findings,
         yes,
         json_output,
         ExplicitPromptMode::AllowRewrite,
     )?;
 
+    apply_reviewed_specs_to_prepared(packages, reviewed.specs)
+}
+
+fn collect_prepared_findings(
+    packages: &[crate::save_spec::PreparedPackageSpec],
+    locked_direct_by_root: &[BTreeSet<String>],
+    policy: &TyposquatPolicy,
+) -> Vec<GuardFinding> {
+    let mut findings = Vec::new();
+    for (arg_index, spec) in packages.iter().enumerate() {
+        if spec.is_local_source() {
+            continue;
+        }
+        if locked_in_every_root(&spec.name, locked_direct_by_root) {
+            continue;
+        }
+        if let Some(mut finding) = analyze_name(&spec.name, TyposquatSource::CliArg) {
+            if policy.allows(&finding.package, Some(&finding.similar_to)) {
+                continue;
+            }
+            finding.arg_index = Some(arg_index);
+            finding.is_source_spec = spec.is_source();
+            findings.push(finding);
+        }
+    }
+    findings
+}
+
+fn apply_reviewed_specs_to_prepared(
+    packages: &[crate::save_spec::PreparedPackageSpec],
+    reviewed_specs: Vec<String>,
+) -> Result<Vec<crate::save_spec::PreparedPackageSpec>, LpmError> {
     let mut out = packages.to_vec();
-    for (slot, updated_raw) in out.iter_mut().zip(reviewed.specs) {
+    for (slot, updated_raw) in out.iter_mut().zip(reviewed_specs) {
         if slot.raw != updated_raw {
             *slot = crate::save_spec::PreparedPackageSpec::from_registry_spec(&updated_raw)?;
         }
@@ -131,14 +148,15 @@ pub fn guard_explicit_package_specs(
         .collect();
     let mut findings = Vec::new();
 
-    for name in &package_names {
+    for (arg_index, name) in package_names.iter().enumerate() {
         if locked_in_every_root(name, &locked_direct_by_root) {
             continue;
         }
-        if let Some(finding) = analyze_name(name, TyposquatSource::CliArg) {
+        if let Some(mut finding) = analyze_name(name, TyposquatSource::CliArg) {
             if policy.allows(&finding.package, Some(&finding.similar_to)) {
                 continue;
             }
+            finding.arg_index = Some(arg_index);
             findings.push(finding);
         }
     }
@@ -146,7 +164,6 @@ pub fn guard_explicit_package_specs(
     resolve_findings(
         project_dir,
         packages,
-        &package_names,
         findings,
         yes,
         json_output,
@@ -270,7 +287,6 @@ fn parse_package_names(packages: &[String]) -> Result<Vec<String>, LpmError> {
 fn resolve_findings(
     project_dir: &Path,
     specs: &[String],
-    package_names: &[String],
     findings: Vec<GuardFinding>,
     yes: bool,
     json_output: bool,
@@ -282,9 +298,9 @@ fn resolve_findings(
         });
     }
 
-    let suggested_command = suggested_command(specs, package_names, &findings);
+    let suggested_command = suggested_command(specs, &findings);
     if can_prompt(json_output, yes) {
-        return prompt_explicit_findings(project_dir, specs, package_names, &findings, prompt_mode);
+        return prompt_explicit_findings(project_dir, specs, &findings, prompt_mode);
     }
 
     Err(error_context(
@@ -368,6 +384,8 @@ pub fn typosquat_guard_disabled_from_env_value(value: Option<&str>) -> bool {
 fn analyze_name(name: &str, source: TyposquatSource<'_>) -> Option<GuardFinding> {
     let finding = lpm_security::typosquatting::analyze_typosquatting(name)?;
     Some(GuardFinding {
+        arg_index: None,
+        is_source_spec: false,
         package: name.to_string(),
         similar_to: finding.similar.to_string(),
         technique: finding.technique.as_str().to_string(),
@@ -378,21 +396,34 @@ fn analyze_name(name: &str, source: TyposquatSource<'_>) -> Option<GuardFinding>
     })
 }
 
+fn apply_single_finding_rewrite(
+    specs: &[String],
+    finding: &GuardFinding,
+) -> Result<(String, Vec<String>), LpmError> {
+    let package_idx = finding
+        .arg_index
+        .filter(|&idx| idx < specs.len())
+        .ok_or_else(|| LpmError::Internal("internal typosquat prompt mismatch".to_string()))?;
+    let rewritten = rewrite_spec_name(
+        &specs[package_idx],
+        &finding.package,
+        &finding.similar_to,
+        finding.is_source_spec,
+    );
+    let mut updated = specs.to_vec();
+    updated[package_idx] = rewritten.clone();
+    Ok((rewritten, updated))
+}
+
 fn prompt_explicit_findings(
     project_dir: &Path,
     specs: &[String],
-    package_names: &[String],
     findings: &[GuardFinding],
     _prompt_mode: ExplicitPromptMode,
 ) -> Result<GuardedPackageSpecs, LpmError> {
     if findings.len() == 1 {
         let finding = &findings[0];
-        let package_idx = package_names
-            .iter()
-            .position(|name| name == &finding.package)
-            .ok_or_else(|| LpmError::Internal("internal typosquat prompt mismatch".to_string()))?;
-        let rewritten =
-            rewrite_spec_name(&specs[package_idx], &finding.package, &finding.similar_to);
+        let (rewritten, updated) = apply_single_finding_rewrite(specs, finding)?;
         let allow_label =
             crate::prompt::untrusted(format!("Allow {} in project policy", finding.package));
         let choice = cliclack::select(crate::prompt::untrusted(format!(
@@ -415,11 +446,7 @@ fn prompt_explicit_findings(
         .map_err(crate::prompt::prompt_err)?;
 
         return match choice {
-            TyposquatChoice::InstallSuggestion => {
-                let mut updated = specs.to_vec();
-                updated[package_idx] = rewritten;
-                Ok(GuardedPackageSpecs { specs: updated })
-            }
+            TyposquatChoice::InstallSuggestion => Ok(GuardedPackageSpecs { specs: updated }),
             TyposquatChoice::Allow => {
                 let reason = prompt_allow_reason(&finding.package, &finding.similar_to)?;
                 append_allow_entry(project_dir, &finding.package, &finding.similar_to, &reason)?;
@@ -430,7 +457,7 @@ fn prompt_explicit_findings(
             TyposquatChoice::Cancel => Err(error_context(
                 project_dir,
                 findings.to_vec(),
-                suggested_command(specs, package_names, findings),
+                suggested_command(specs, findings),
                 true,
             )),
         };
@@ -511,8 +538,8 @@ fn prompt_allow_reason(package: &str, similar_to: &str) -> Result<String, LpmErr
     Ok(trimmed.to_string())
 }
 
-fn rewrite_spec_name(spec: &str, old_name: &str, new_name: &str) -> String {
-    if spec == old_name {
+fn rewrite_spec_name(spec: &str, old_name: &str, new_name: &str, is_source_spec: bool) -> String {
+    if is_source_spec || spec == old_name {
         return new_name.to_string();
     }
     spec.strip_prefix(old_name).map_or_else(
@@ -521,17 +548,20 @@ fn rewrite_spec_name(spec: &str, old_name: &str, new_name: &str) -> String {
     )
 }
 
-fn suggested_command(
-    specs: &[String],
-    package_names: &[String],
-    findings: &[GuardFinding],
-) -> Option<String> {
-    if findings.len() != 1 || specs.len() != 1 || package_names.len() != 1 {
+fn suggested_command(specs: &[String], findings: &[GuardFinding]) -> Option<String> {
+    if findings.len() != 1 || specs.len() != 1 {
         return None;
     }
+    let finding = &findings[0];
+    let package_idx = finding.arg_index.filter(|&idx| idx < specs.len())?;
     Some(format!(
         "lpm install {}",
-        rewrite_spec_name(&specs[0], &package_names[0], &findings[0].similar_to)
+        rewrite_spec_name(
+            &specs[package_idx],
+            &finding.package,
+            &finding.similar_to,
+            finding.is_source_spec,
+        )
     ))
 }
 
@@ -1200,6 +1230,8 @@ mod tests {
         let err = error_context(
             dir.path(),
             vec![GuardFinding {
+                arg_index: Some(0),
+                is_source_spec: false,
                 package: "expres".to_string(),
                 similar_to: "express".to_string(),
                 technique: "edit_distance".to_string(),
@@ -1397,5 +1429,106 @@ mod tests {
             true,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn prepared_typosquat_rewrite_targets_flagged_arg_after_skipped_local_source_with_same_name() {
+        let local_source = crate::save_spec::PreparedPackageSpec::from_source(
+            "./local-lodahs".into(),
+            "lodahs".into(),
+            "file:./local-lodahs".into(),
+            crate::save_spec::PreparedSourceKind::LocalDir,
+        )
+        .unwrap();
+        let registry_spec =
+            crate::save_spec::PreparedPackageSpec::from_registry_spec("lodahs@^4").unwrap();
+        let packages = vec![local_source.clone(), registry_spec];
+        let all_raw: Vec<String> = packages.iter().map(|spec| spec.raw.clone()).collect();
+
+        let findings = collect_prepared_findings(&packages, &[], &TyposquatPolicy::default());
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].arg_index, Some(1));
+        assert!(!findings[0].is_source_spec);
+
+        let (rewritten, updated_raws) =
+            apply_single_finding_rewrite(&all_raw, &findings[0]).unwrap();
+        assert_eq!(rewritten, "lodash@^4");
+        assert_eq!(updated_raws, vec!["./local-lodahs", "lodash@^4"]);
+
+        let updated = apply_reviewed_specs_to_prepared(&packages, updated_raws).unwrap();
+        assert_eq!(updated[0], local_source);
+        assert_eq!(updated[1].name, "lodash");
+        assert_eq!(
+            updated[1].intent,
+            crate::save_spec::UserSaveIntent::Range("^4".into())
+        );
+    }
+
+    #[test]
+    fn prepared_typosquat_source_spec_rewrites_github_shorthand_and_tarball_directly_to_suggestion()
+    {
+        let (_home, _env) = scoped_enabled_lpm_home();
+        let dir = tempfile::tempdir().unwrap();
+
+        let gh_spec = crate::save_spec::PreparedPackageSpec::from_source(
+            "lodahs/my-pkg".into(),
+            "lodahs".into(),
+            "github:lodahs/my-pkg".into(),
+            crate::save_spec::PreparedSourceKind::GitHub,
+        )
+        .unwrap();
+        let err = guard_prepared_package_specs(
+            dir.path(),
+            std::slice::from_ref(&gh_spec),
+            &[dir.path().to_path_buf()],
+            false,
+            true,
+        )
+        .unwrap_err();
+        let LpmError::TyposquatSuspected(context) = err else {
+            panic!("expected typosquat error");
+        };
+        assert_eq!(
+            context.suggested_command.as_deref(),
+            Some("lpm install lodash")
+        );
+
+        let findings = collect_prepared_findings(
+            std::slice::from_ref(&gh_spec),
+            &[],
+            &TyposquatPolicy::default(),
+        );
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].is_source_spec);
+        let (rewritten, updated_raws) =
+            apply_single_finding_rewrite(std::slice::from_ref(&gh_spec.raw), &findings[0]).unwrap();
+        assert_eq!(rewritten, "lodash");
+        let updated = apply_reviewed_specs_to_prepared(&[gh_spec], updated_raws).unwrap();
+        assert_eq!(updated[0].name, "lodash");
+        assert_eq!(updated[0].source_kind, None);
+        assert_eq!(updated[0].intent, crate::save_spec::UserSaveIntent::Bare);
+
+        let tarball_spec = crate::save_spec::PreparedPackageSpec::from_source(
+            "https://example.com/lodahs.tgz".into(),
+            "lodahs".into(),
+            "https://example.com/lodahs.tgz".into(),
+            crate::save_spec::PreparedSourceKind::RemoteTarball,
+        )
+        .unwrap();
+        let err = guard_prepared_package_specs(
+            dir.path(),
+            &[tarball_spec],
+            &[dir.path().to_path_buf()],
+            false,
+            true,
+        )
+        .unwrap_err();
+        let LpmError::TyposquatSuspected(context) = err else {
+            panic!("expected typosquat error");
+        };
+        assert_eq!(
+            context.suggested_command.as_deref(),
+            Some("lpm install lodash")
+        );
     }
 }

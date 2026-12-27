@@ -493,7 +493,10 @@ pub fn classify_cli_source_spec(spec: &str) -> Result<Option<CliSourceSpec>, Lpm
                 lpm_common::sanitize_terminal_inline(&sensitive_key)
             )));
         }
-        if parsed.scheme() == "https" && parsed.host_str() == Some("github.com") {
+        if parsed.scheme() == "https"
+            && parsed.host_str() == Some("github.com")
+            && parsed.port().is_none()
+        {
             let trimmed_path = parsed.path().trim_matches('/');
             let segments: Vec<&str> = trimmed_path.split('/').filter(|s| !s.is_empty()).collect();
             if segments.len() == 2 && parsed.query().is_none() {
@@ -2170,6 +2173,14 @@ mod tests {
                 manifest_spec: "git+https://github.com/owner/repo.git#v1.0.0".into(),
                 url: "git+https://github.com/owner/repo.git".into(),
                 refspec: Some("v1.0.0".into()),
+            })
+        );
+        assert_eq!(
+            classify_cli_source_spec("https://github.com:8443/owner/repo").unwrap(),
+            Some(CliSourceSpec::RemoteTarball {
+                manifest_spec: "https://github.com:8443/owner/repo".into(),
+                url: "https://github.com:8443/owner/repo".into(),
+                integrity: None,
             })
         );
 

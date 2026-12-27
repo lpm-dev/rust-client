@@ -153,26 +153,38 @@ pub(super) struct ResolveCliSourceOptions<'a> {
     pub(super) strict_integrity: bool,
 }
 
-/// Resolve CLI install arguments into [`PreparedPackageSpec`] entries for one
-/// target manifest directory.
+/// Resolve CLI install arguments into [`PreparedPackageSpec`] entries.
 ///
-/// Relative local paths are interpreted relative to `invocation_dir` (usually
-/// the caller's working directory or single project root) and rewritten
-/// relative to `target_manifest_dir` when targeting a workspace member.
+/// Relative local paths are interpreted relative to `invocation_dir`. When
+/// `target_manifest_dir` is `Some`, paths are rebased and validated against
+/// that manifest directory immediately; when `None` (workspace filtered adds),
+/// target-relative validation is deferred to `rebase_prepared_specs_for_member`
+/// for each matched member.
 pub(super) async fn resolve_cli_package_specs(
     client: &RegistryClient,
     invocation_dir: &Path,
-    target_manifest_dir: &Path,
+    target_manifest_dir: Option<&Path>,
     specs: &[String],
     options: ResolveCliSourceOptions<'_>,
 ) -> Result<Vec<PreparedPackageSpec>, LpmError> {
     let mut resolved = Vec::with_capacity(specs.len());
     let mut routed_client_cache: Option<Arc<RegistryClient>> = None;
+    let released_firewall_bypasses = super::OPEN_RELEASES.open();
+    let _unsettled_notice = super::UnsettledFirewallBypassNotice {
+        released: &released_firewall_bypasses,
+        command_report: None,
+        json_output: options.json_output,
+    };
     let mut firewall_state_cache: Option<(
         crate::npm_firewall_config::RuntimeFirewall,
         super::socket_firewall::SocketFirewall,
-        super::ReleasedFirewallBypasses,
     )> = None;
+    let mut discovered_github_commits: HashMap<
+        (String, Option<String>),
+        github_source::ResolvedGitHubSource,
+    > = HashMap::new();
+    let mut discovered_github_archives: HashMap<String, (Arc<DownloadedTarball>, String)> =
+        HashMap::new();
 
     for spec in specs {
         match classify_cli_source_spec(spec)? {
@@ -185,8 +197,12 @@ pub(super) async fn resolve_cli_package_specs(
                     });
                 }
                 let abs_path = invocation_dir.join(&raw_path);
-                let manifest_path =
-                    manifest_relative_path(invocation_dir, target_manifest_dir, &raw_path);
+                let manifest_path = match target_manifest_dir {
+                    Some(target_dir) => {
+                        manifest_relative_path(invocation_dir, target_dir, &raw_path)
+                    }
+                    None => normalize_raw_local_path_separators(&raw_path),
+                };
                 let prefix = if is_link { "link" } else { "file" };
                 let manifest_spec = format!("{prefix}:{manifest_path}");
 
@@ -199,7 +215,9 @@ pub(super) async fn resolve_cli_package_specs(
                 })?;
 
                 let (pkg_name, source_kind) = if meta.is_dir() {
-                    reject_self_directory_dependency(spec, &abs_path, target_manifest_dir)?;
+                    if let Some(target_dir) = target_manifest_dir {
+                        reject_self_directory_dependency(spec, &abs_path, target_dir)?;
+                    }
                     let name = source_resolution::read_local_manifest_identity(&abs_path, None)?
                         .ok_or_else(|| {
                             LpmError::PackageJson(format!(
@@ -221,15 +239,16 @@ pub(super) async fn resolve_cli_package_specs(
                             ),
                         });
                     }
-                    source_resolution::validate_local_tarball_raw_path(&manifest_path).map_err(
-                        |reason| LpmError::Usage {
-                            kind: lpm_common::UsageKind::InvalidValue,
-                            message: format!(
-                                "invalid local tarball path '{}': {reason}",
-                                lpm_common::sanitize_terminal_inline(&manifest_path)
-                            ),
-                        },
-                    )?;
+                    if target_manifest_dir.is_some() {
+                        source_resolution::validate_local_tarball_raw_path(&manifest_path)
+                            .map_err(|reason| LpmError::Usage {
+                                kind: lpm_common::UsageKind::InvalidValue,
+                                message: format!(
+                                    "invalid local tarball path '{}': {reason}",
+                                    lpm_common::sanitize_terminal_inline(&manifest_path)
+                                ),
+                            })?;
+                    }
                     if meta.len() > MAX_LOCAL_TARBALL_BYTES {
                         return Err(LpmError::DependencySource(format!(
                             "local tarball '{}' exceeds the maximum allowed size ({} bytes)",
@@ -309,15 +328,9 @@ pub(super) async fn resolve_cli_package_specs(
                         options.policy_project_dir,
                         options.json_output,
                     )?;
-                    firewall_state_cache = Some((
-                        npm_firewall,
-                        socket_firewall,
-                        super::ReleasedFirewallBypasses::default(),
-                    ));
+                    firewall_state_cache = Some((npm_firewall, socket_firewall));
                 }
-                if let Some((npm_firewall, socket_firewall, released_bypasses)) =
-                    firewall_state_cache.as_ref()
-                {
+                if let Some((npm_firewall, socket_firewall)) = firewall_state_cache.as_ref() {
                     let firewalls = TarballFirewalls {
                         npm: Some(NpmFirewallPrecheck {
                             mode: npm_firewall.mode,
@@ -326,7 +339,7 @@ pub(super) async fn resolve_cli_package_specs(
                             bypass: &npm_firewall.bypass,
                             client: &active_client,
                             force: options.force,
-                            released_bypasses,
+                            released_bypasses: &released_firewall_bypasses,
                         }),
                         socket: socket_firewall,
                     };
@@ -381,29 +394,63 @@ pub(super) async fn resolve_cli_package_specs(
             }) => {
                 let (repository, normalized_ref) =
                     github_source::normalize_github_request(&url, refspec.as_deref())?;
-                let resolved_git = github_source::resolve_normalized_github_source(
-                    &repository,
-                    normalized_ref.as_deref(),
-                )
-                .await?;
-                let downloaded = Arc::new(
-                    github_source::download_github_archive_to_file(&resolved_git.archive_url, None)
-                        .await?,
-                );
-                let inspect_downloaded = Arc::clone(&downloaded);
-                let label = crate::install_ui::safe_url_origin(&resolved_git.archive_url);
-                let pkg_name = tokio::task::spawn_blocking(move || {
-                    read_package_name_from_tarball_file_with_label(
-                        inspect_downloaded.file.path(),
-                        &label,
+                let commit_key = (repository.canonical_source.clone(), normalized_ref.clone());
+                let resolved_git = if let Some(cached) = discovered_github_commits
+                    .get(&commit_key)
+                    .cloned()
+                    .or_else(|| {
+                        lookup_prefetched_github_commit(
+                            &repository.canonical_source,
+                            normalized_ref.as_deref(),
+                        )
+                    }) {
+                    cached
+                } else {
+                    github_source::resolve_normalized_github_source(
+                        &repository,
+                        normalized_ref.as_deref(),
                     )
-                })
-                .await
-                .map_err(|error| {
-                    LpmError::Internal(format!(
-                        "GitHub archive manifest inspect task panicked: {error}"
-                    ))
-                })??;
+                    .await?
+                };
+                let (downloaded, pkg_name) = if let Some((cached_download, cached_name)) =
+                    discovered_github_archives.get(&resolved_git.archive_url)
+                {
+                    (Arc::clone(cached_download), cached_name.clone())
+                } else {
+                    let downloaded = if let Some(cached) =
+                        lookup_prefetched_github_archive(&resolved_git.archive_url)
+                    {
+                        cached
+                    } else {
+                        Arc::new(
+                            github_source::download_github_archive_to_file(
+                                &resolved_git.archive_url,
+                                None,
+                            )
+                            .await?,
+                        )
+                    };
+                    let inspect_downloaded = Arc::clone(&downloaded);
+                    let label = crate::install_ui::safe_url_origin(&resolved_git.archive_url);
+                    let pkg_name = tokio::task::spawn_blocking(move || {
+                        read_package_name_from_tarball_file_with_label(
+                            inspect_downloaded.file.path(),
+                            &label,
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        LpmError::Internal(format!(
+                            "GitHub archive manifest inspect task panicked: {error}"
+                        ))
+                    })??;
+                    discovered_github_archives.insert(
+                        resolved_git.archive_url.clone(),
+                        (Arc::clone(&downloaded), pkg_name.clone()),
+                    );
+                    (downloaded, pkg_name)
+                };
+                discovered_github_commits.insert(commit_key, resolved_git.clone());
                 record_prefetched_github_source(
                     repository.canonical_source,
                     normalized_ref,
@@ -501,11 +548,15 @@ fn manifest_relative_path(
     if raw.is_absolute() || invocation_dir == target_manifest_dir {
         return posix_raw;
     }
-    let joined_target = invocation_dir.join(raw);
-    let abs_target = std::fs::canonicalize(&joined_target)
-        .unwrap_or_else(|_| normalize_lexical_path(&joined_target));
+    let abs_invocation = std::fs::canonicalize(invocation_dir)
+        .unwrap_or_else(|_| normalize_lexical_path(invocation_dir));
     let abs_base = std::fs::canonicalize(target_manifest_dir)
         .unwrap_or_else(|_| normalize_lexical_path(target_manifest_dir));
+    if abs_invocation == abs_base {
+        return posix_raw;
+    }
+    // Canonicalize only the base directories so symlinks in the user's target path stay intact.
+    let abs_target = normalize_lexical_path(&abs_invocation.join(raw));
     relative_path_between(&abs_base, &abs_target)
         .map_or(posix_raw, |rel| path_to_posix_string(&rel))
 }
@@ -703,7 +754,7 @@ mod tests {
         let resolved = resolve_cli_package_specs(
             &client,
             &app,
-            &app,
+            Some(&app),
             &[
                 "../lib".into(),
                 "./bundle.tgz".into(),
@@ -742,7 +793,7 @@ mod tests {
         let link_tgz_err = resolve_cli_package_specs(
             &client,
             &app,
-            &app,
+            Some(&app),
             &["link:./bundle.tgz".into()],
             ResolveCliSourceOptions {
                 policy_project_dir: &app,
@@ -778,7 +829,7 @@ mod tests {
         let self_err = resolve_cli_package_specs(
             &client,
             &app,
-            &app,
+            Some(&app),
             &[".".into()],
             ResolveCliSourceOptions {
                 policy_project_dir: &app,
@@ -794,7 +845,7 @@ mod tests {
         let root_resolved = resolve_cli_package_specs(
             &client,
             ws,
-            ws,
+            None,
             &["./bundle.tgz".into()],
             ResolveCliSourceOptions {
                 policy_project_dir: ws,
@@ -807,6 +858,245 @@ mod tests {
         .unwrap();
         let rebase_err = rebase_prepared_specs_for_member(&root_resolved, ws, &app).unwrap_err();
         assert_eq!(rebase_err.error_code(), "usage");
+    }
+
+    #[tokio::test]
+    async fn resolve_cli_package_specs_defers_member_validation_for_subdirectory_tarball_and_dot_source()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path();
+        let app = ws.join("packages/app");
+        let app_src = app.join("src");
+        let lib = ws.join("packages/lib");
+        let other = ws.join("packages/other");
+        std::fs::create_dir_all(&app_src).unwrap();
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"name":"app-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            lib.join("package.json"),
+            r#"{"name":"lib-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        write_tgz(
+            &app.join("bundle.tgz"),
+            "package/package.json",
+            r#"{"name":"app-bundle","version":"1.0.0"}"#,
+        );
+
+        let client = RegistryClient::new();
+        let options = ResolveCliSourceOptions {
+            policy_project_dir: ws,
+            json_output: true,
+            force: false,
+            strict_integrity: false,
+        };
+
+        // Running `lpm install ../bundle.tgz` from packages/app/src for member packages/app.
+        let deferred_tarball =
+            resolve_cli_package_specs(&client, &app_src, None, &["../bundle.tgz".into()], options)
+                .await
+                .unwrap();
+        let rebased_for_app =
+            rebase_prepared_specs_for_member(&deferred_tarball, &app_src, &app).unwrap();
+        assert_eq!(
+            rebased_for_app[0].intent,
+            UserSaveIntent::Source("file:./bundle.tgz".into())
+        );
+        let other_err =
+            rebase_prepared_specs_for_member(&deferred_tarball, &app_src, &other).unwrap_err();
+        assert_eq!(other_err.error_code(), "usage");
+
+        // Running `lpm install . --filter app` from packages/lib.
+        let deferred_dot = resolve_cli_package_specs(&client, &lib, None, &[".".into()], options)
+            .await
+            .unwrap();
+        let rebased_dot_for_app =
+            rebase_prepared_specs_for_member(&deferred_dot, &lib, &app).unwrap();
+        assert_eq!(
+            rebased_dot_for_app[0].intent,
+            UserSaveIntent::Source("file:../lib".into())
+        );
+        let self_dot_err = rebase_prepared_specs_for_member(&deferred_dot, &lib, &lib).unwrap_err();
+        assert_eq!(self_dot_err.error_code(), "usage");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_relative_path_preserves_target_symlink_during_member_rebase() {
+        let temp = tempfile::tempdir().unwrap();
+        let real_ws = temp.path().join("real-ws");
+        let alias_ws = temp.path().join("alias-ws");
+        let app = real_ws.join("packages/app");
+        let v1 = real_ws.join("vendor/v1");
+        let current = real_ws.join("vendor/current");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&v1).unwrap();
+        std::os::unix::fs::symlink(&v1, &current).unwrap();
+        std::os::unix::fs::symlink(&real_ws, &alias_ws).unwrap();
+
+        assert_eq!(
+            manifest_relative_path(&alias_ws, &app, "vendor/current"),
+            "../../vendor/current"
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_cli_package_specs_reuses_github_discovery_cache_for_equivalent_arguments() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let temp = tempfile::tempdir().unwrap();
+        let tgz_path = temp.path().join("gh.tgz");
+        write_tgz(
+            &tgz_path,
+            "owner-repo-aaaaaaaa/package.json",
+            r#"{"name":"cached-gh-pkg","version":"1.0.0"}"#,
+        );
+        let tgz_bytes = std::fs::read(&tgz_path).unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/commits/main"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "sha": COMMIT })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/owner/repo/tar.gz/{COMMIT}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(tgz_bytes))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let endpoint = format!("{}/", server.uri());
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_GITHUB_API_BASE_URL", endpoint.clone().into()),
+            ("LPM_GITHUB_CODELOAD_BASE_URL", endpoint.into()),
+        ]);
+
+        let client = RegistryClient::new();
+        let resolved = with_cli_prefetched_sources(resolve_cli_package_specs(
+            &client,
+            temp.path(),
+            Some(temp.path()),
+            &["owner/repo#main".into(), "github:owner/repo#main".into()],
+            ResolveCliSourceOptions {
+                policy_project_dir: temp.path(),
+                json_output: true,
+                force: false,
+                strict_integrity: false,
+            },
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(resolved.len(), 2);
+        assert_eq!(resolved[0].name, "cached-gh-pkg");
+        assert_eq!(resolved[1].name, "cached-gh-pkg");
+        assert_eq!(resolved[0].intent, resolved[1].intent);
+    }
+
+    #[tokio::test]
+    async fn resolve_cli_package_specs_records_bypassed_remote_tarball_when_discovery_fails_early()
+    {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let lpm_home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let pkg_name = "cli-discovery-early-fail-bypass-pkg";
+        let managed_policy = lpm_home.path().join("managed-security-policy.toml");
+        std::fs::write(
+            &managed_policy,
+            format!("[firewall]\nmode = \"enforce\"\nbypass = [\"{pkg_name}@1.0.0\"]\n"),
+        )
+        .unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/registry/-/npm-firewall/verdicts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "requestId": "req-cli-discovery-bypass",
+                "policyMode": "product_default",
+                "summary": {
+                    "total": 1,
+                    "allow": 0,
+                    "warn": 0,
+                    "block": 1,
+                    "unknown": 0,
+                    "matched": 1
+                },
+                "decisions": [{
+                    "decisionId": "decision-cli-discovery-bypass",
+                    "name": pkg_name,
+                    "version": "1.0.0",
+                    "action": "block",
+                    "verdict": "suspicious",
+                    "reason": "agent control surface",
+                    "matchSource": "package",
+                    "policyMode": "product_default",
+                    "enqueueScan": false,
+                    "policy": { "group": "lpm_ai_agent_control_surface" },
+                    "display": {
+                        "summary": "agent control surface",
+                        "reportUrl": format!("https://firewall.lpm.dev/npm/{pkg_name}/v/1.0.0")
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.path().as_os_str().to_owned())),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(managed_policy.as_os_str().to_owned()),
+            ),
+            ("LPM_NPM_FIREWALL", None),
+            ("LPM_SOCKET_FIREWALL", Some("off".into())),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            ),
+        ]);
+
+        let client = RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_token("firewall-token");
+        let tarball_url = format!("http://registry.npmjs.org/{pkg_name}/-/{pkg_name}-1.0.0.tgz");
+        let err = resolve_cli_package_specs(
+            &client,
+            project.path(),
+            Some(project.path()),
+            &[tarball_url],
+            ResolveCliSourceOptions {
+                policy_project_dir: project.path(),
+                json_output: true,
+                force: false,
+                strict_integrity: false,
+            },
+        )
+        .await
+        .expect_err("plain-HTTP npm tarball download must fail after firewall bypass precheck");
+        assert_ne!(err.error_code(), "npm_firewall_blocked", "{err}");
+
+        let recorded = super::super::PROCESS_FIREWALL_BYPASSES.take();
+        assert!(
+            recorded
+                .bypassed
+                .iter()
+                .any(|verdict| verdict.decision.name == pkg_name),
+            "bypassed discovery download must be flushed to PROCESS_FIREWALL_BYPASSES on early error: {recorded:?}"
+        );
     }
 
     #[test]

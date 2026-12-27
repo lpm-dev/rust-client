@@ -207,17 +207,38 @@ pub fn read_root_package_json_from_tarball_file_with_label(
     label: &str,
     max_manifest_bytes: u64,
 ) -> Result<String, LpmError> {
+    read_root_package_json_from_tarball_file_with_limits(
+        path,
+        label,
+        max_manifest_bytes,
+        DEFAULT_EXTRACTION_LIMITS,
+    )
+}
+
+fn read_root_package_json_from_tarball_file_with_limits(
+    path: &Path,
+    label: &str,
+    max_manifest_bytes: u64,
+    extraction_limits: ExtractionLimits,
+) -> Result<String, LpmError> {
     let file = std::fs::File::open(path).map_err(|error| {
         LpmError::DependencySource(format!("failed to open tarball {label}: {error}"))
     })?;
-    let decoder = BufReadGzDecoder::new(std::io::BufReader::new(file));
+    let decoder = BufReadGzDecoder::new(std::io::BufReader::with_capacity(
+        STREAM_INPUT_BUFFER_SIZE,
+        file,
+    ));
+    let limited =
+        DecompressedLimitReader::new(decoder, extraction_limits.max_decompressed_stream_size());
+    // Tar headers and small files otherwise re-enter inflate for each short read.
+    let buffered = std::io::BufReader::with_capacity(128 * 1024, limited);
     let limits = TarArchiveLimits {
-        max_entry_bytes: MAX_FILE_SIZE,
-        max_total_entry_bytes: MAX_EXTRACTION_SIZE,
-        ..TarArchiveLimits::new(MAX_FILE_COUNT)
+        max_entry_bytes: extraction_limits.max_file_size,
+        max_total_entry_bytes: extraction_limits.max_extraction_size,
+        ..TarArchiveLimits::new(extraction_limits.max_file_count)
     };
     let mut found: Option<String> = None;
-    let (_, _) = visit_tar_archive::<_, (), _>(decoder, limits, |entry| {
+    let (_, _) = visit_tar_archive::<_, (), _>(buffered, limits, |entry| {
         if !entry.header().entry_type().is_file() {
             return Ok(ControlFlow::Continue(()));
         }
@@ -6124,5 +6145,61 @@ mod tests {
             result.is_err(),
             "NFC/NFD aliasing directories on APFS must fail extraction"
         );
+    }
+
+    #[test]
+    fn read_root_package_json_from_tarball_rejects_decompressed_metadata_bomb() {
+        let temp = tempfile::tempdir().unwrap();
+        let bomb_path = temp.path().join("pax-bomb.tgz");
+        {
+            let file = std::fs::File::create(&bomb_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            // Global PAX records do not count against `max_total_entry_bytes`, so
+            // repeated records inflate the stream well past the small test cap.
+            let pax_payload = b"11 x=12345\n".repeat(400);
+            for _ in 0..8 {
+                let mut header = tar::Header::new_ustar();
+                header.set_entry_type(tar::EntryType::XGlobalHeader);
+                header.set_size(pax_payload.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "pax_global_header", &pax_payload[..])
+                    .unwrap();
+            }
+            let manifest = br#"{"name":"after-bomb","version":"1.0.0"}"#;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "package/package.json", &manifest[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let tight_limits = ExtractionLimits {
+            max_extraction_size: 8 * 1024,
+            max_file_size: 4 * 1024,
+            max_file_count: 10,
+            ..DEFAULT_EXTRACTION_LIMITS
+        };
+        let err = read_root_package_json_from_tarball_file_with_limits(
+            &bomb_path,
+            "pax-bomb.tgz",
+            1024,
+            tight_limits,
+        )
+        .expect_err("decompressed metadata bomb must exceed DecompressedLimitReader");
+        assert!(
+            err.to_string().contains("gzip decompression exceeded"),
+            "expected decompression limit error, got: {err}"
+        );
+
+        let ok =
+            read_root_package_json_from_tarball_file_with_label(&bomb_path, "pax-bomb.tgz", 1024)
+                .expect("default limits should read valid manifest through buffered limit reader");
+        assert!(ok.contains("\"after-bomb\""));
     }
 }

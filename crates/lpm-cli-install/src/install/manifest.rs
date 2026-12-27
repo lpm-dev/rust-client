@@ -1922,7 +1922,7 @@ pub fn run_add_packages<'fut>(
             let prepared = super::cli_sources::resolve_cli_package_specs(
                 client,
                 &invocation_dir,
-                project_dir,
+                Some(project_dir),
                 packages,
                 super::cli_sources::ResolveCliSourceOptions {
                     policy_project_dir: project_dir,
@@ -2404,7 +2404,7 @@ pub fn run_install_filtered_add<'fut>(
         let prepared = super::cli_sources::resolve_cli_package_specs(
             client,
             &invocation_dir,
-            &invocation_dir,
+            None,
             packages,
             super::cli_sources::ResolveCliSourceOptions {
                 policy_project_dir: &workspace_root_for_config,
