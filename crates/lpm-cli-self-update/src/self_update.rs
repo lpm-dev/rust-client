@@ -846,7 +846,17 @@ fn helper_names_for_method(method: &InstallMethod) -> &'static [&'static str] {
             "g++",
             "clang",
             "clang++",
+            "clang-cl",
+            "cl",
             "ld",
+            "lld",
+            "ld.lld",
+            "lld-link",
+            "mold",
+            "link",
+            "lib",
+            "nmake",
+            "rc",
             "ar",
             "nm",
             "strip",
@@ -7982,6 +7992,19 @@ bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  lpm-linux-x64
         assert!(cmd.contains(&revision_argument), "cmd: {cmd}");
         assert!(!cmd.contains("--tag"), "cmd: {cmd}");
         assert!(cmd.contains("--force"), "cmd: {cmd}");
+    }
+
+    #[test]
+    fn cargo_helper_trust_list_includes_msvc_and_llvm_linker_tools() {
+        let helpers = helper_names_for_method(&InstallMethod::Cargo);
+        for required in [
+            "cl", "link", "lib", "nmake", "rc", "lld", "ld.lld", "lld-link", "clang-cl", "mold",
+        ] {
+            assert!(
+                helpers.contains(&required),
+                "InstallMethod::Cargo helper list must include `{required}`"
+            );
+        }
     }
 
     #[test]

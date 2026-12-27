@@ -1360,6 +1360,15 @@ enum ReleaseTimeStreamFailure {
     Answer(LpmError),
 }
 
+fn format_release_time_json_error(context: &str, error: &str) -> LpmError {
+    let hint = if error.contains("expected top-level '{'") {
+        " (if the server returned an HTML page instead of JSON, a proxy, firewall, login page or mirror may have answered)"
+    } else {
+        ""
+    };
+    LpmError::Registry(format!("{context}: failed to parse JSON: {error}{hint}"))
+}
+
 /// Streams one answer's body through a fresh parser. Returns the metadata,
 /// the body's size and the time spent parsing, in nanoseconds.
 async fn stream_release_time_metadata(
@@ -1390,28 +1399,14 @@ async fn stream_release_time_metadata(
         }
         let parse_start = std::time::Instant::now();
         parser.feed(&chunk).map_err(|error| {
-            let hint = if error.contains("expected '{'") {
-                " (if the server returned an HTML page instead of JSON, a proxy, firewall, login page or mirror may have answered)"
-            } else {
-                ""
-            };
-            ReleaseTimeStreamFailure::Answer(LpmError::Registry(format!(
-                "{context}: failed to parse JSON: {error}{hint}"
-            )))
+            ReleaseTimeStreamFailure::Answer(format_release_time_json_error(context, &error))
         })?;
         parse_ns = parse_ns.saturating_add(parse_start.elapsed().as_nanos());
     }
 
     let finish_start = std::time::Instant::now();
     let metadata = parser.finish().map_err(|error| {
-        let hint = if error.contains("expected '{'") {
-            " (if the server returned an HTML page instead of JSON, a proxy, firewall, login page or mirror may have answered)"
-        } else {
-            ""
-        };
-        ReleaseTimeStreamFailure::Answer(LpmError::Registry(format!(
-            "{context}: failed to parse JSON: {error}{hint}"
-        )))
+        ReleaseTimeStreamFailure::Answer(format_release_time_json_error(context, &error))
     })?;
     parse_ns = parse_ns.saturating_add(finish_start.elapsed().as_nanos());
     Ok((metadata, total_bytes, parse_ns))
@@ -1653,5 +1648,74 @@ mod tests {
         );
         assert_eq!(parse_suffix_content_range("bytes 100-198/200"), None);
         assert_eq!(parse_suffix_content_range("bytes 200-199/200"), None);
+    }
+
+    #[tokio::test]
+    async fn stream_release_time_metadata_html_response_includes_proxy_login_hint() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/html-pkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/html")
+                    .set_body_string("<!doctype html><html><body>Login required</body></html>"),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/bad-json-pkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "application/json")
+                    .set_body_string(r#"{"name": }"#),
+            )
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let html_resp = client
+            .get(format!("{}/html-pkg", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        let html_err = match stream_release_time_metadata(html_resp, 1024 * 1024, "html-pkg").await
+        {
+            Err(ReleaseTimeStreamFailure::Answer(err)) => err,
+            Err(ReleaseTimeStreamFailure::BodyBrokeOff(err)) => {
+                panic!("expected Answer error for HTML body, got BodyBrokeOff({err})")
+            }
+            Ok(_) => panic!("expected Answer error for HTML body, got Ok"),
+        };
+        let html_msg = html_err.to_string();
+        assert!(
+            html_msg.contains("HTML page instead of JSON"),
+            "HTML response must include proxy/login-page hint: {html_msg}"
+        );
+        assert!(
+            html_msg.contains("proxy, firewall, login page or mirror"),
+            "{html_msg}"
+        );
+
+        let bad_json_resp = client
+            .get(format!("{}/bad-json-pkg", server.uri()))
+            .send()
+            .await
+            .unwrap();
+        let bad_json_err =
+            match stream_release_time_metadata(bad_json_resp, 1024 * 1024, "bad-json-pkg").await {
+                Err(ReleaseTimeStreamFailure::Answer(err)) => err,
+                Err(ReleaseTimeStreamFailure::BodyBrokeOff(err)) => {
+                    panic!("expected Answer error for broken JSON body, got BodyBrokeOff({err})")
+                }
+                Ok(_) => panic!("expected Answer error for broken JSON body, got Ok"),
+            };
+        let bad_json_msg = bad_json_err.to_string();
+        assert!(
+            !bad_json_msg.contains("HTML page instead of JSON"),
+            "mid-JSON syntax error must not include HTML hint: {bad_json_msg}"
+        );
     }
 }

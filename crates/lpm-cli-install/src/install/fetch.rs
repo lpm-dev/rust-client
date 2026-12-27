@@ -6491,13 +6491,78 @@ fn tarball_fetch_error(error: LpmError, package: &InstallPackage) -> LpmError {
 }
 
 fn is_decode_archive_error(reason: &str) -> bool {
-    let lower = reason.to_ascii_lowercase();
-    lower.contains("gzip")
-        || lower.contains("invalid tar")
-        || lower.contains("corrupt")
-        || lower.contains("unexpected eof")
-        || lower.contains("unexpected end")
-        || lower.contains("failed to iterate")
+    reason.starts_with("gzip stream too short")
+        || reason.starts_with("not a gzip stream")
+        || reason.starts_with("gzip decompression failed")
+        || reason.starts_with("invalid tar metadata: truncated ")
+        || (reason.starts_with("package body for ") && reason.contains(" is not a gzip stream ("))
+}
+
+fn is_limit_io_message(message: &str) -> bool {
+    message.starts_with("gzip decompression exceeded ")
+        || message.starts_with("tar stream exceeded ")
+        || message.starts_with("tarball exceeds maximum compressed size")
+        || (message.starts_with("file is ") && message.contains("exceeds local-tarball ceiling"))
+}
+
+fn is_tar_or_gzip_decode_io_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.starts_with("invalid gzip")
+        || lower.starts_with("corrupt gzip")
+        || lower.starts_with("corrupt deflate")
+        || lower.starts_with("invalid tar")
+        || lower.starts_with("tar header")
+        || lower.starts_with("failed to read entire block")
+        || lower.starts_with("failed to iterate over archive")
+        || lower.starts_with("numeric field did not have utf-8 text")
+        || lower.starts_with("numeric field was not a number")
+        || lower.starts_with("unexpected eof")
+        || lower.starts_with("unexpected end of file")
+}
+
+fn is_decode_io_error(io_err: &std::io::Error) -> bool {
+    use std::error::Error as _;
+
+    if io_err.raw_os_error().is_some() {
+        return false;
+    }
+    let top_msg = io_err.to_string();
+    if is_limit_io_message(&top_msg) {
+        return false;
+    }
+
+    // Walk the full source chain so OS errors (e.g. ENOSPC/EIO) or limit
+    // rejections wrapped in `ErrorKind::Other` (such as `tar::TarError`) are
+    // never misclassified as corrupt tarballs or HTML pages.
+    let mut deepest_io = io_err;
+    let mut current = io_err.source();
+    while let Some(err) = current {
+        if let Some(nested_io) = err.downcast_ref::<std::io::Error>() {
+            if nested_io.raw_os_error().is_some() {
+                return false;
+            }
+            if is_limit_io_message(&nested_io.to_string()) {
+                return false;
+            }
+            deepest_io = nested_io;
+        } else if is_limit_io_message(&err.to_string()) {
+            return false;
+        }
+        current = err.source();
+    }
+
+    let deepest_msg = deepest_io.to_string();
+    if deepest_msg.starts_with("failed to open tarball file ") {
+        return false;
+    }
+
+    match deepest_io.kind() {
+        std::io::ErrorKind::InvalidInput
+        | std::io::ErrorKind::InvalidData
+        | std::io::ErrorKind::UnexpectedEof => true,
+        std::io::ErrorKind::Other => is_tar_or_gzip_decode_io_message(&deepest_msg),
+        _ => false,
+    }
 }
 
 /// Enrich tarball/archive decode errors with the package coordinate and safe
@@ -6513,7 +6578,7 @@ pub(super) fn annotate_tarball_extraction_error(
     let safe_pkg = lpm_common::sanitize_terminal_inline(package_label);
     match error {
         LpmError::IntegrityMismatch { .. } => error.with_integrity_subject(safe_pkg.into_owned()),
-        LpmError::Archive(reason) if html_content_type || is_decode_archive_error(&reason) => {
+        LpmError::Archive(reason) if is_decode_archive_error(&reason) => {
             let origin = lpm_common::safe_url_origin(url);
             let message = if html_content_type {
                 format!(
@@ -6529,16 +6594,7 @@ pub(super) fn annotate_tarball_extraction_error(
             };
             LpmError::Archive(message)
         }
-        LpmError::Io(io_err)
-            if io_err.raw_os_error().is_none()
-                && matches!(
-                    io_err.kind(),
-                    std::io::ErrorKind::InvalidInput
-                        | std::io::ErrorKind::InvalidData
-                        | std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::Other
-                ) =>
-        {
+        LpmError::Io(io_err) if is_decode_io_error(&io_err) => {
             let origin = lpm_common::safe_url_origin(url);
             let message = if html_content_type {
                 format!(
@@ -6607,9 +6663,202 @@ mod extraction_error_annotation_tests {
             preserved_security.to_string(),
             "archive error: path traversal detected in archive entry"
         );
+    }
+
+    #[test]
+    fn annotate_tarball_extraction_error_preserves_security_and_limit_errors_even_with_decode_substrings_or_html_header()
+     {
+        let url = "https://registry.example.com/pkg/-/pkg-1.0.0.tgz";
+
+        // Path traversal whose entry path contains "gzip" or "corrupt" must not be rewritten.
+        for reason in [
+            "path traversal detected in tarball: ../gzip-size/index.js",
+            "path traversal detected in tarball: ../corrupt/payload.js",
+            "case-fold path collision in tarball: package/gzip conflicts with package/GZIP",
+            "gzip decompressed output exceeds 50331648-byte buffered-decode limit",
+            "tar archive exceeds the 10000-entry limit (too many files)",
+            "invalid tar metadata: PAX size override does not match the tar header",
+        ] {
+            for html_content_type in [false, true] {
+                let err = LpmError::Archive(reason.to_string());
+                let out =
+                    annotate_tarball_extraction_error(err, "pkg@1.0.0", url, html_content_type);
+                assert_eq!(
+                    out.to_string(),
+                    format!("archive error: {reason}"),
+                    "security/limit error must stay verbatim (html_content_type={html_content_type})"
+                );
+            }
+        }
+
+        // Decompression and compressed-size limit I/O rejections must stay LpmError::Io.
+        for limit_msg in [
+            "gzip decompression exceeded 5368709120-byte limit",
+            "tar stream exceeded 5368709120-byte limit",
+            "tarball exceeds maximum compressed size (104857600 bytes limit)",
+            "file is 200000000 bytes; exceeds local-tarball ceiling of 104857600 bytes",
+        ] {
+            for html_content_type in [false, true] {
+                let io_err = LpmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    limit_msg,
+                ));
+                let out =
+                    annotate_tarball_extraction_error(io_err, "pkg@1.0.0", url, html_content_type);
+                assert!(
+                    matches!(out, LpmError::Io(_)),
+                    "limit rejection `{limit_msg}` must stay LpmError::Io, got {out:?}"
+                );
+                assert!(out.to_string().contains(limit_msg), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn annotate_tarball_extraction_error_preserves_internal_other_and_wrapped_os_io_errors() {
+        let url = "https://registry.example.com/pkg/-/pkg-1.0.0.tgz";
+
+        // Worker panics, thread-spawn failures, and store CAS errors use ErrorKind::Other.
+        for internal_msg in [
+            "gzip worker panicked",
+            "tar worker panicked",
+            "decode buffer pool disconnected",
+            "injected decoder thread exhaustion",
+            "store CAS staging rename failed",
+        ] {
+            for html_content_type in [false, true] {
+                let err = LpmError::Io(std::io::Error::other(internal_msg));
+                let out =
+                    annotate_tarball_extraction_error(err, "pkg@1.0.0", url, html_content_type);
+                assert!(
+                    matches!(out, LpmError::Io(_)),
+                    "internal ErrorKind::Other `{internal_msg}` must stay LpmError::Io, got {out:?}"
+                );
+                assert!(out.to_string().contains(internal_msg), "{out}");
+            }
+        }
+
+        // A `tar::TarError` (ErrorKind::Other) wrapping an underlying OS error (e.g. ENOSPC/EIO)
+        // must remain LpmError::Io and never be rewritten as a corrupt tarball or HTML page.
+        struct FailingReader(i32);
+        impl std::io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(self.0))
+            }
+        }
+        #[cfg(unix)]
+        let raw_os_err = libc::ENOSPC;
+        #[cfg(windows)]
+        let raw_os_err = 112; // ERROR_DISK_FULL
+        let mut archive = tar::Archive::new(FailingReader(raw_os_err));
+        let wrapped_os_err = archive
+            .entries()
+            .unwrap()
+            .next()
+            .expect("reader failure must surface as an entry error")
+            .err()
+            .expect("reader failure must be Err");
+
+        let preserved =
+            annotate_tarball_extraction_error(LpmError::Io(wrapped_os_err), "pkg@1.0.0", url, true);
         assert!(
             matches!(preserved, LpmError::Io(_)),
-            "real OS I/O error must remain LpmError::Io, got {preserved:?}"
+            "tar-wrapped OS error must remain LpmError::Io, got {preserved:?}"
+        );
+
+        // Even when an ErrorKind::Other wrapper formats with a decode-like message,
+        // an underlying OS error in its Error::source() chain must prevent re-labeling.
+        #[derive(Debug)]
+        struct OtherWrappedOsError(std::io::Error);
+        impl std::fmt::Display for OtherWrappedOsError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("failed to iterate over archive")
+            }
+        }
+        impl std::error::Error for OtherWrappedOsError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let other_wrapped = std::io::Error::other(OtherWrappedOsError(
+            std::io::Error::from_raw_os_error(raw_os_err),
+        ));
+        assert_eq!(other_wrapped.kind(), std::io::ErrorKind::Other);
+        assert!(other_wrapped.raw_os_error().is_none());
+        let preserved_other =
+            annotate_tarball_extraction_error(LpmError::Io(other_wrapped), "pkg@1.0.0", url, true);
+        assert!(
+            matches!(preserved_other, LpmError::Io(_)),
+            "ErrorKind::Other wrapping an OS error via source() must remain LpmError::Io, got {preserved_other:?}"
+        );
+
+        // A `tar::TarError` wrapping a decompression limit rejection must also stay LpmError::Io.
+        struct LimitFailingReader;
+        impl std::io::Read for LimitFailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "gzip decompression exceeded 5368709120-byte limit",
+                ))
+            }
+        }
+        let mut limit_archive = tar::Archive::new(LimitFailingReader);
+        let wrapped_limit_err = limit_archive
+            .entries()
+            .unwrap()
+            .next()
+            .expect("limit failure must surface as an entry error")
+            .err()
+            .expect("limit failure must be Err");
+        let preserved_limit = annotate_tarball_extraction_error(
+            LpmError::Io(wrapped_limit_err),
+            "pkg@1.0.0",
+            url,
+            true,
+        );
+        assert!(
+            matches!(preserved_limit, LpmError::Io(_)),
+            "tar-wrapped limit rejection must remain LpmError::Io, got {preserved_limit:?}"
+        );
+
+        // A `tar::TarError` wrapping a real gzip decode failure must still be annotated.
+        struct DecodeFailingReader;
+        impl std::io::Read for DecodeFailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid gzip header",
+                ))
+            }
+        }
+        let mut decode_archive = tar::Archive::new(DecodeFailingReader);
+        let wrapped_decode_err = decode_archive
+            .entries()
+            .unwrap()
+            .next()
+            .expect("decode failure must surface as an entry error")
+            .err()
+            .expect("decode failure must be Err");
+        let annotated_decode = annotate_tarball_extraction_error(
+            LpmError::Io(wrapped_decode_err),
+            "pkg@1.0.0",
+            url,
+            true,
+        );
+        assert!(
+            matches!(annotated_decode, LpmError::Archive(ref msg) if msg.contains("returned an HTML page")),
+            "tar-wrapped gzip decode error should be annotated, got {annotated_decode:?}"
+        );
+
+        // Actual archive decode errors with text/html still get the HTML page explanation.
+        let non_gzip = LpmError::Archive(
+            "package body for pkg@1.0.0 is not a gzip stream (first bytes: 3c 21); refusing to extract"
+                .into(),
+        );
+        let annotated_html = annotate_tarball_extraction_error(non_gzip, "pkg@1.0.0", url, true);
+        assert!(
+            matches!(annotated_html, LpmError::Archive(ref msg) if msg.contains("returned an HTML page")),
+            "{annotated_html:?}"
         );
     }
 }

@@ -462,7 +462,13 @@ async fn resolve_github_commit(
             {
                 return Ok(commit);
             }
-            return Err(github_rate_limit_error(&resp, &subject, true, use_auth));
+            return Err(github_rate_limit_error(
+                &resp,
+                &subject,
+                true,
+                use_auth,
+                retried_unauthenticated_after_var,
+            ));
         }
         if let Err(err) =
             github_http_error(&resp, "GitHub commit resolution", &subject, true, use_auth)
@@ -533,6 +539,7 @@ fn github_rate_limit_error(
     subject: &str,
     is_api: bool,
     used_token: bool,
+    rejected_auth_var: Option<&str>,
 ) -> LpmError {
     let wait_hint = response
         .headers()
@@ -560,11 +567,16 @@ fn github_rate_limit_error(
         })
         .unwrap_or_default();
     let advice = if !is_api {
-        "Retry after the rate-limit window resets."
+        "Retry after the rate-limit window resets.".to_string()
     } else if used_token {
-        "Wait for the rate-limit window to reset, or pin a full 40-character commit SHA in package.json."
+        "Wait for the rate-limit window to reset, or pin a full 40-character commit SHA in package.json.".to_string()
+    } else if let Some(var_name) = rejected_auth_var {
+        format!(
+            "An ambient `{var_name}` token was rejected and the unauthenticated retry hit GitHub's rate limit. \
+             Update or unset `{var_name}` (with a valid token for 5,000 req/hr), or pin a full 40-character commit SHA in package.json."
+        )
     } else {
-        "Set `GH_TOKEN` or `GITHUB_TOKEN` for a higher quota (5,000 req/hr), or pin a full 40-character commit SHA in package.json."
+        "Set `GH_TOKEN` or `GITHUB_TOKEN` for a higher quota (5,000 req/hr), or pin a full 40-character commit SHA in package.json.".to_string()
     };
     let kind = if is_api {
         "GitHub API rate limit exceeded while resolving"
@@ -657,8 +669,42 @@ fn allowed_git_smart_http_redirect(git_base: &Url, next_url: &Url) -> bool {
             && is_github_component(repo_git.strip_suffix(".git").unwrap_or(repo_git)))
 }
 
+fn match_git_ref_priority(ref_name: &str, reference: &str) -> Option<usize> {
+    if reference == "HEAD" {
+        return (ref_name == "HEAD").then_some(0);
+    }
+    if reference.starts_with("refs/") {
+        if ref_name.strip_suffix("^{}") == Some(reference) {
+            return Some(0);
+        }
+        if ref_name == reference {
+            return Some(1);
+        }
+        return None;
+    }
+    let rest = ref_name.strip_prefix("refs/")?;
+    if rest.strip_suffix("^{}") == Some(reference) {
+        return Some(0);
+    }
+    if rest == reference {
+        return Some(1);
+    }
+    if let Some(tag) = rest.strip_prefix("tags/") {
+        if tag.strip_suffix("^{}") == Some(reference) {
+            return Some(2);
+        }
+        if tag == reference {
+            return Some(3);
+        }
+    }
+    if rest.strip_prefix("heads/") == Some(reference) {
+        return Some(4);
+    }
+    None
+}
+
 fn parse_git_smart_http_refs(body: &[u8], reference: &str) -> Option<String> {
-    let mut refs: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut best: [Option<&str>; 5] = [None; 5];
     let mut offset = 0usize;
     while offset < body.len() {
         let len_end = offset.checked_add(4)?;
@@ -687,26 +733,18 @@ fn parse_git_smart_http_refs(body: &[u8], reference: &str) -> Option<String> {
         let Some((sha, ref_name)) = line.split_once(' ') else {
             continue;
         };
-        if is_full_commit(sha) && !ref_name.is_empty() {
-            refs.insert(ref_name.to_string(), sha.to_ascii_lowercase());
+        if is_full_commit(sha)
+            && !ref_name.is_empty()
+            && let Some(priority) = match_git_ref_priority(ref_name, reference)
+        {
+            best[priority] = Some(sha);
         }
     }
 
-    if reference == "HEAD" {
-        return refs.get("HEAD").cloned();
-    }
-    if reference.starts_with("refs/") {
-        return refs
-            .get(&format!("{reference}^{{}}"))
-            .or_else(|| refs.get(reference))
-            .cloned();
-    }
-    refs.get(&format!("refs/{reference}^{{}}"))
-        .or_else(|| refs.get(&format!("refs/{reference}")))
-        .or_else(|| refs.get(&format!("refs/tags/{reference}^{{}}")))
-        .or_else(|| refs.get(&format!("refs/tags/{reference}")))
-        .or_else(|| refs.get(&format!("refs/heads/{reference}")))
-        .cloned()
+    best.into_iter()
+        .flatten()
+        .next()
+        .map(str::to_ascii_lowercase)
 }
 
 fn resolve_redirect_target(
@@ -759,11 +797,7 @@ fn allowed_github_api_redirect(api_base: &Url, next_url: &Url, expected_referenc
         return false;
     }
     let redirected_ref = rest.join("/");
-    let encoded_expected = expected_reference.replace('/', "%2F");
-    let encoded_expected_lower = expected_reference.replace('/', "%2f");
-    redirected_ref == expected_reference
-        || redirected_ref == encoded_expected
-        || redirected_ref == encoded_expected_lower
+    urlencoding::decode(&redirected_ref).is_ok_and(|decoded| decoded == expected_reference)
 }
 
 fn codeload_archive_commit<'a>(endpoints: &GitHubEndpoints, url: &'a Url) -> Option<&'a str> {
@@ -910,7 +944,7 @@ fn github_http_error(
     }
     if is_github_rate_limited(response) {
         return Err(github_rate_limit_error(
-            response, subject, is_api, used_token,
+            response, subject, is_api, used_token, None,
         ));
     }
     Err(LpmError::Http {
@@ -1434,10 +1468,11 @@ mod tests {
 
         let api_url = format!("{}/", api_server.uri());
         let git_url = format!("{}/", git_server.uri());
-        let _env = crate::test_env::ScopedEnv::set([
-            ("LPM_GITHUB_API_BASE_URL", api_url.into()),
-            ("LPM_GITHUB_GIT_BASE_URL", git_url.into()),
-            ("GITHUB_TOKEN", "ghp_test_token".into()),
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_GITHUB_API_BASE_URL", Some(api_url.into())),
+            ("LPM_GITHUB_GIT_BASE_URL", Some(git_url.into())),
+            ("GH_TOKEN", None),
+            ("GITHUB_TOKEN", Some("ghp_test_token".into())),
         ]);
 
         let renamed = resolve_github_source("git+https://github.com/old-owner/old-repo.git", None)
@@ -1477,9 +1512,10 @@ mod tests {
             .await;
 
         let api_url = format!("{}/", api_server.uri());
-        let _env = crate::test_env::ScopedEnv::set([
-            ("LPM_GITHUB_API_BASE_URL", api_url.into()),
-            ("GH_TOKEN", "ghp_expired".into()),
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_GITHUB_API_BASE_URL", Some(api_url.into())),
+            ("GH_TOKEN", Some("ghp_expired".into())),
+            ("GITHUB_TOKEN", None),
         ]);
 
         let resolved = resolve_github_source("git+https://github.com/pub/repo.git", None)
@@ -1488,14 +1524,71 @@ mod tests {
         assert_eq!(resolved.commit, commit);
     }
 
+    #[tokio::test]
+    async fn resolve_github_source_names_rejected_token_when_unauthenticated_retry_hits_rate_limit()
+    {
+        use wiremock::matchers::{header, method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let api_server = MockServer::start().await;
+        let git_server = MockServer::start().await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/pub/limited/commits/HEAD"))
+            .and(header("authorization", "Bearer ghp_expired"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&api_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/repos/pub/limited/commits/HEAD"))
+            .respond_with(
+                ResponseTemplate::new(403)
+                    .insert_header("x-ratelimit-remaining", "0")
+                    .insert_header("retry-after", "60"),
+            )
+            .expect(1)
+            .mount(&api_server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/pub/limited.git/info/refs"))
+            .and(query_param("service", "git-upload-pack"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&git_server)
+            .await;
+
+        let api_url = format!("{}/", api_server.uri());
+        let git_url = format!("{}/", git_server.uri());
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_GITHUB_API_BASE_URL", Some(api_url.into())),
+            ("LPM_GITHUB_GIT_BASE_URL", Some(git_url.into())),
+            ("GH_TOKEN", Some("ghp_expired".into())),
+            ("GITHUB_TOKEN", None),
+        ]);
+
+        let err = resolve_github_source("git+https://github.com/pub/limited.git", None)
+            .await
+            .expect_err("rate-limited retry after rejected token must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("rate limit"), "{msg}");
+        assert!(msg.contains("GH_TOKEN"), "{msg}");
+        assert!(msg.contains("rejected"), "{msg}");
+    }
+
     #[test]
-    fn allowed_github_api_redirect_handles_slashed_refs_and_rejects_mismatched_ref() {
+    fn allowed_github_api_redirect_handles_encoded_special_refs_and_rejects_mismatched_ref() {
         let base = Url::parse("https://api.github.com/").unwrap();
         let same_slashed =
             Url::parse("https://api.github.com/repos/new-org/new-repo/commits/feature/foo")
                 .unwrap();
         let same_encoded =
             Url::parse("https://api.github.com/repos/new-org/new-repo/commits/feature%2Ffoo")
+                .unwrap();
+        let double_encoded =
+            Url::parse("https://api.github.com/repos/new-org/new-repo/commits/feature%252Ffoo")
                 .unwrap();
         let wrong_ref =
             Url::parse("https://api.github.com/repos/new-org/new-repo/commits/main").unwrap();
@@ -1511,8 +1604,102 @@ mod tests {
         ));
         assert!(!allowed_github_api_redirect(
             &base,
+            &double_encoded,
+            "feature/foo"
+        ));
+        assert!(!allowed_github_api_redirect(
+            &base,
             &wrong_ref,
             "feature/foo"
         ));
+
+        let scoped_tag_encoded = Url::parse(
+            "https://api.github.com/repositories/42/commits/%40changesets%2Fcli%402.0.0",
+        )
+        .unwrap();
+        let scoped_tag_raw = Url::parse(
+            "https://api.github.com/repos/new-org/new-repo/commits/@changesets/cli@2.0.0",
+        )
+        .unwrap();
+        assert!(allowed_github_api_redirect(
+            &base,
+            &scoped_tag_encoded,
+            "@changesets/cli@2.0.0"
+        ));
+        assert!(allowed_github_api_redirect(
+            &base,
+            &scoped_tag_raw,
+            "@changesets/cli@2.0.0"
+        ));
+
+        let plus_tag_encoded =
+            Url::parse("https://api.github.com/repositories/42/commits/v1.0.0%2Bbuild").unwrap();
+        let plus_tag_lower =
+            Url::parse("https://api.github.com/repositories/42/commits/v1.0.0%2bbuild").unwrap();
+        let plus_tag_raw =
+            Url::parse("https://api.github.com/repos/new-org/new-repo/commits/v1.0.0+build")
+                .unwrap();
+        assert!(allowed_github_api_redirect(
+            &base,
+            &plus_tag_encoded,
+            "v1.0.0+build"
+        ));
+        assert!(allowed_github_api_redirect(
+            &base,
+            &plus_tag_lower,
+            "v1.0.0+build"
+        ));
+        assert!(allowed_github_api_redirect(
+            &base,
+            &plus_tag_raw,
+            "v1.0.0+build"
+        ));
+
+        let colon_ref_encoded =
+            Url::parse("https://api.github.com/repositories/42/commits/release%3A2026").unwrap();
+        assert!(allowed_github_api_redirect(
+            &base,
+            &colon_ref_encoded,
+            "release:2026"
+        ));
+    }
+
+    #[test]
+    fn parse_git_smart_http_refs_respects_priority_and_rejects_malformed_packets() {
+        fn pkt(line: &str) -> Vec<u8> {
+            let len = line.len() + 4;
+            format!("{len:04x}{line}").into_bytes()
+        }
+        let branch_sha = "1111111111111111111111111111111111111111";
+        let tag_sha = "2222222222222222222222222222222222222222";
+        let peeled_sha = "3333333333333333333333333333333333333333";
+        let mut body = Vec::new();
+        body.extend(pkt("# service=git-upload-pack\n"));
+        body.extend(b"0000");
+        body.extend(pkt(&format!("{branch_sha} refs/heads/release\n")));
+        body.extend(pkt(&format!("{tag_sha} refs/tags/release\n")));
+        body.extend(pkt(&format!("{peeled_sha} refs/tags/release^{{}}\n")));
+        body.extend(b"0000");
+
+        assert_eq!(
+            parse_git_smart_http_refs(&body, "release").as_deref(),
+            Some(peeled_sha)
+        );
+        assert_eq!(
+            parse_git_smart_http_refs(&body, "refs/tags/release").as_deref(),
+            Some(peeled_sha)
+        );
+        assert_eq!(
+            parse_git_smart_http_refs(&body, "tags/release").as_deref(),
+            Some(peeled_sha)
+        );
+        assert_eq!(
+            parse_git_smart_http_refs(&body, "refs/heads/release").as_deref(),
+            Some(branch_sha)
+        );
+
+        let mut malformed = body.clone();
+        malformed.extend(b"0002");
+        assert_eq!(parse_git_smart_http_refs(&malformed, "release"), None);
     }
 }
