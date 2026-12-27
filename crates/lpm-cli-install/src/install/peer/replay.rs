@@ -400,11 +400,14 @@ fn source_peer_matches(
         // The installing project's workspace answers a `workspace:` peer, as
         // it did when the install resolved it, from the member's folder or
         // its publish directory.
-        (Specifier::Workspace(_), Source::Directory { path: provider }) => {
+        (Specifier::Workspace(raw), Source::Directory { path: provider }) => {
+            let full_spec = format!("workspace:{raw}");
+            let target_name = lpm_workspace::parse_workspace_protocol(peer_name, &full_spec)
+                .map_or(peer_name, |(target, _)| target);
             let workspace = crate::workspace_discovery_cache::discover_workspace(project_dir)
                 .map_err(|error| LpmError::Workspace(error.to_string()))?;
             let members = workspace::workspace_member_index(workspace.as_ref())?;
-            let Some(member) = members.named(peer_name) else {
+            let Some(member) = members.named(target_name) else {
                 return Ok(false);
             };
             let Ok(provider) = project_dir.join(provider).canonicalize() else {

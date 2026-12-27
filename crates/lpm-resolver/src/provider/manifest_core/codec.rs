@@ -54,7 +54,7 @@ impl ManifestProjection {
 impl lpm_registry::MetadataProjection for ManifestProjection {
     /// Includes the crate version, so a release that changes how metadata is
     /// parsed never reads projections an older parser derived.
-    const FORMAT: &'static str = concat!("lpm-resolver-manifest/", env!("CARGO_PKG_VERSION"), "/6");
+    const FORMAT: &'static str = concat!("lpm-resolver-manifest/", env!("CARGO_PKG_VERSION"), "/7");
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         let mut reader = Reader(bytes);
@@ -153,6 +153,10 @@ impl CachedPackageInfo {
             writer.span(version.signatures);
         }
         for index in &core.version_lookup {
+            writer.u32(*index);
+        }
+        writer.len(core.deprecated_versions.len());
+        for index in &core.deprecated_versions {
             writer.u32(*index);
         }
 
@@ -317,6 +321,12 @@ impl CachedPackageInfo {
         }) {
             return None;
         }
+        let deprecated_versions = (0..reader.count(4)?)
+            .map(|_| reader.u32())
+            .collect::<Option<Box<[_]>>>()?;
+        if !version_indexes_strictly_ascending(deprecated_versions.iter().copied(), version_count) {
+            return None;
+        }
 
         let release_strings = reader.pool()?;
         let release_records = (0..reader.count(9)?)
@@ -404,6 +414,7 @@ impl CachedPackageInfo {
             covered_ranges,
             workspace_versions,
             preserve_workspace_versions: false,
+            local_override_manifests: None,
             has_stable_version,
             platform_metadata_complete: flags & PLATFORM_METADATA_COMPLETE != 0,
             platform_hydrated_versions,
@@ -420,6 +431,7 @@ impl CachedPackageInfo {
                 peers,
                 signatures,
                 extension_conflicts: Box::default(),
+                deprecated_versions,
             }),
             release: Arc::new(ReleaseOverlay {
                 strings: release_strings,
@@ -433,6 +445,7 @@ impl CachedPackageInfo {
             trust,
             trust_timeline,
             expired_within_release_age_window: false,
+            refused_exact_versions: None,
         })
     }
 }

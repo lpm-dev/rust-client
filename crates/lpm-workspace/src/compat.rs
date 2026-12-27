@@ -299,15 +299,39 @@ fn detect_pnpm_patches_drift(pkg: &PackageJson) -> Option<ManifestCompatIssue> {
     }
     entries.sort();
 
-    Some(ManifestCompatIssue {
-        code: "pnpm_patches_drift",
-        severity: ManifestCompatSeverity::Warn,
-        detail: format!(
+    let all_from_yaml = entries
+        .iter()
+        .all(|k| pkg.workspace_yaml_patched_dependency_keys.contains(k));
+    let any_from_yaml = entries
+        .iter()
+        .any(|k| pkg.workspace_yaml_patched_dependency_keys.contains(k));
+    let detail = if all_from_yaml {
+        format!(
+            "pnpm-workspace.yaml has {} `patchedDependencies` entr{} that LPM doesn't honor: {}",
+            entries.len(),
+            if entries.len() == 1 { "y" } else { "ies" },
+            preview(&entries),
+        )
+    } else if any_from_yaml {
+        format!(
+            "package.json and pnpm-workspace.yaml have {} `patchedDependencies` entr{} that LPM doesn't honor: {}",
+            entries.len(),
+            if entries.len() == 1 { "y" } else { "ies" },
+            preview(&entries),
+        )
+    } else {
+        format!(
             "package.json has {} `pnpm.patchedDependencies` entr{} that LPM doesn't honor: {}",
             entries.len(),
             if entries.len() == 1 { "y" } else { "ies" },
             preview(&entries),
-        ),
+        )
+    };
+
+    Some(ManifestCompatIssue {
+        code: "pnpm_patches_drift",
+        severity: ManifestCompatSeverity::Warn,
+        detail,
         remediation:
             "run `lpm migrate` to auto-translate (binds patch integrity from your lockfile), \
              or re-author with `lpm patch`. LPM reads `lpm.patchedDependencies` (with required \
@@ -694,6 +718,26 @@ mod tests {
         assert!(
             pkg.manifest_compat_issues().is_empty(),
             "pnpm.overrides and pnpm.packageExtensions are honored directly and should not emit drift issues"
+        );
+    }
+
+    #[test]
+    fn pnpm_patches_drift_attributes_pnpm_workspace_yaml_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        create_package_json(
+            dir.path(),
+            r#"{"name":"my-app","pnpm":{"patchedDependencies":{"foo@1.0.0":"patches/foo@1.0.0.patch"}}}"#,
+        );
+        let mut pkg = read_package_json(&dir.path().join("package.json")).unwrap();
+        pkg.workspace_yaml_patched_dependency_keys
+            .insert("foo@1.0.0".to_string());
+        let issues = pkg.manifest_compat_issues();
+        let drift = issue_with_code(&issues, "pnpm_patches_drift")
+            .expect("expected pnpm_patches_drift for pnpm-workspace.yaml entry");
+        assert!(
+            drift.detail.contains("pnpm-workspace.yaml has 1"),
+            "unexpected detail: {}",
+            drift.detail
         );
     }
 

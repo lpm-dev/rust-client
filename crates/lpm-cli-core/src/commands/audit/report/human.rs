@@ -47,7 +47,7 @@ pub(in crate::commands::audit) fn print_osv_status(osv_degraded_reason: Option<&
             "{} database unavailable; vulnerability scan incomplete",
             install_ui::yellow("OSV")
         ));
-        eprintln!(
+        audit_eprintln!(
             "  {} {}",
             install_ui::dim("reason:"),
             lpm_common::sanitize_terminal_inline(reason)
@@ -84,7 +84,7 @@ pub(in crate::commands::audit) fn print_lpm_results(
         if result.issues.iter().all(|issue| issue.is_capability()) {
             let name = lpm_common::sanitize_terminal_inline(&result.name);
             let version = lpm_common::sanitize_terminal_inline(&result.version);
-            eprintln!(
+            audit_eprintln!(
                 "  {} {}{}",
                 "✓".green(),
                 format!("{name}@{version}").dimmed(),
@@ -95,7 +95,7 @@ pub(in crate::commands::audit) fn print_lpm_results(
 
         let name = lpm_common::sanitize_terminal_inline(&result.name);
         let version = lpm_common::sanitize_terminal_inline(&result.version);
-        eprintln!(
+        audit_eprintln!(
             "\n  {} {}",
             install_ui::yellow(&name),
             format!("({version}){score_str}").dimmed(),
@@ -111,7 +111,7 @@ pub(in crate::commands::audit) fn print_lpm_results(
                 "moderate" | "medium" => "!".yellow().to_string(),
                 _ => "ℹ".blue().to_string(),
             };
-            eprintln!(
+            audit_eprintln!(
                 "    {icon} {} {}{} {}",
                 format_severity(&issue.severity),
                 lpm_common::sanitize_terminal_inline(&issue.message),
@@ -137,14 +137,14 @@ pub(in crate::commands::audit) fn print_osv_results(osv_vulns: &[OsvVulnerabilit
         return;
     }
 
-    eprintln!();
-    eprintln!("  {}", install_ui::section("Vulnerabilities"));
+    audit_eprintln!();
+    audit_eprintln!("  {}", install_ui::section("Vulnerabilities"));
 
     for vuln in osv_vulns {
         let package_safe = lpm_common::sanitize_for_terminal(&vuln.package);
         let version_safe = lpm_common::sanitize_for_terminal(&vuln.version);
         let id_safe = lpm_common::sanitize_for_terminal(&vuln.id);
-        eprintln!(
+        audit_eprintln!(
             "  {} {}@{}  {}  {}",
             "!".yellow(),
             package_safe,
@@ -158,8 +158,8 @@ pub(in crate::commands::audit) fn print_osv_results(osv_vulns: &[OsvVulnerabilit
 /// Print ignored vulnerabilities, expired ignore rules, and unused ignore rules.
 pub(in crate::commands::audit) fn print_ignore_results(ignore_eval: &AuditIgnoreEvaluation) {
     if !ignore_eval.ignored.is_empty() {
-        eprintln!();
-        eprintln!(
+        audit_eprintln!();
+        audit_eprintln!(
             "  {}",
             install_ui::section(&format!(
                 "Ignored vulnerabilities ({})",
@@ -194,7 +194,7 @@ pub(in crate::commands::audit) fn print_ignore_results(ignore_eval: &AuditIgnore
                     install_ui::dim(&format!("({})", details.join("; ")))
                 )
             };
-            eprintln!(
+            audit_eprintln!(
                 "  {} {}@{}  {}  {}{}",
                 "·".dimmed(),
                 package_safe,
@@ -207,8 +207,8 @@ pub(in crate::commands::audit) fn print_ignore_results(ignore_eval: &AuditIgnore
     }
 
     if !ignore_eval.expired_ignores.is_empty() {
-        eprintln!();
-        eprintln!(
+        audit_eprintln!();
+        audit_eprintln!(
             "  {}",
             install_ui::section(&format!(
                 "Expired audit ignores ({})",
@@ -222,7 +222,7 @@ pub(in crate::commands::audit) fn print_ignore_results(ignore_eval: &AuditIgnore
                 .as_deref()
                 .map(lpm_common::sanitize_terminal_inline)
                 .unwrap_or_default();
-            eprintln!(
+            audit_eprintln!(
                 "  {} {}  {}",
                 "!".yellow(),
                 install_ui::yellow(&id_safe),
@@ -234,8 +234,8 @@ pub(in crate::commands::audit) fn print_ignore_results(ignore_eval: &AuditIgnore
     }
 
     if !ignore_eval.unused_ignores.is_empty() {
-        eprintln!();
-        eprintln!(
+        audit_eprintln!();
+        audit_eprintln!(
             "  {}",
             install_ui::section(&format!(
                 "Unused audit ignores ({})",
@@ -244,7 +244,7 @@ pub(in crate::commands::audit) fn print_ignore_results(ignore_eval: &AuditIgnore
         );
         for rule in &ignore_eval.unused_ignores {
             let id_safe = lpm_common::sanitize_terminal_inline(&rule.id);
-            eprintln!(
+            audit_eprintln!(
                 "  {} {}  {}",
                 "ℹ".blue(),
                 install_ui::cyan(&id_safe),
@@ -312,28 +312,28 @@ pub(in crate::commands::audit) fn print_behavioral_results(
         return;
     }
 
-    eprintln!();
+    audit_eprintln!();
 
     // Critical tier — show individual packages (these are truly suspicious)
     if has_critical {
-        eprintln!("  {}", install_ui::section("Suspicious packages"));
+        audit_eprintln!("  {}", install_ui::section("Suspicious packages"));
         let mut sorted: Vec<(&String, &Vec<String>)> = critical_tags.iter().collect();
         sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
         for (message, packages) in sorted {
-            eprintln!(
+            audit_eprintln!(
                 "  {} {}  {}",
                 "✗".red(),
                 "CRITICAL".red().bold(),
                 lpm_common::sanitize_terminal_inline(message),
             );
-            eprintln!("              {}", preview_versioned_packages(packages, 4),);
+            audit_eprintln!("              {}", preview_versioned_packages(packages, 4),);
         }
-        eprintln!();
+        audit_eprintln!();
     }
 
     // Moderate tier — show counts with a few examples
     if has_moderate {
-        eprintln!("  {}", install_ui::section("Behavioral flags"));
+        audit_eprintln!("  {}", install_ui::section("Behavioral flags"));
         // Sort by count descending
         let mut sorted: Vec<(&String, &Vec<String>)> = moderate_tags.iter().collect();
         sorted.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(b.0)));
@@ -347,12 +347,12 @@ pub(in crate::commands::audit) fn print_behavioral_results(
             ]);
         }
         table.print_stderr();
-        eprintln!();
+        audit_eprintln!();
     }
 
     if !capabilities.is_empty() {
-        eprintln!("  {}", install_ui::section("Capabilities"));
-        eprintln!(
+        audit_eprintln!("  {}", install_ui::section("Capabilities"));
+        audit_eprintln!(
             "  {}",
             install_ui::dim(
                 "API use detected in source; execution and malicious intent are not established."
@@ -370,7 +370,7 @@ pub(in crate::commands::audit) fn print_behavioral_results(
             ]);
         }
         table.print_stderr();
-        eprintln!();
+        audit_eprintln!();
     }
 
     // Info tier — aggregate counts only, no package names
@@ -396,12 +396,12 @@ pub(in crate::commands::audit) fn print_behavioral_results(
                 .map(|(tag, count)| info_tag_phrase(tag, *count))
                 .collect();
             let separator = format!(" {} ", install_ui::dim("·"));
-            eprintln!(
+            audit_eprintln!(
                 "  {} · {}",
                 install_ui::section("Behavioral metadata"),
                 count_phrase(signal_count, "signal", "signals")
             );
-            eprintln!(
+            audit_eprintln!(
                 "  {} {}",
                 install_ui::dim("signals:"),
                 summary_parts.join(&separator),
@@ -420,7 +420,7 @@ pub(in crate::commands::audit) fn print_summary(
     osv_degraded: bool,
     ignore_eval: &AuditIgnoreEvaluation,
 ) {
-    eprintln!();
+    audit_eprintln!();
 
     let total_scanned = discovery.packages.len();
     let vuln_count = osv_vulns.len();
@@ -446,7 +446,8 @@ pub(in crate::commands::audit) fn print_summary(
         count => Some(format!("{count} not installed")),
     };
 
-    if osv_degraded || !behavioral.coverage.complete {
+    let behavioral_incomplete = !behavioral.coverage.complete && !behavioral.coverage.skipped;
+    if osv_degraded || behavioral_incomplete {
         let mut line = format!(
             "Audit incomplete · {total_scanned} {} scanned",
             install_ui::packages_word(total_scanned)
@@ -464,7 +465,9 @@ pub(in crate::commands::audit) fn print_summary(
         if checked_lpm > 0 {
             parts.push(format!("{checked_lpm} LPM audited"));
         }
-        if behavioral.packages_scanned > 0 {
+        if behavioral.coverage.skipped {
+            parts.push("source scan skipped (--fail-on vuln)".to_string());
+        } else if behavioral.packages_scanned > 0 {
             parts.push(format!("{} analyzed", behavioral.packages_scanned));
         }
         parts.extend(not_installed);
@@ -488,6 +491,11 @@ pub(in crate::commands::audit) fn print_summary(
             install_ui::warn_untrusted(&format!(
                 "Audit ignore policy failed · {} · {}",
                 ignore_eval.format_policy_failures(),
+                parts.join(" · ")
+            ));
+        } else if behavioral.coverage.skipped {
+            install_ui::done_untrusted(&format!(
+                "No vulnerabilities found · {}",
                 parts.join(" · ")
             ));
         } else {

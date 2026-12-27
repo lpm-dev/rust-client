@@ -692,7 +692,9 @@ fn parse_osv_event_version(version: &str) -> Result<Version, String> {
         .map_err(|error| format!("invalid semver '{version}' in OSV affected range: {error}"))
 }
 
-/// Extract the highest severity string from OSV severity entries.
+/// Extract the severity label from an OSV vulnerability, preferring
+/// `database_specific.severity` (matching GitHub Advisory ratings) before
+/// falling back to the highest usable CVSS score.
 fn extract_severity(vuln: &OsvVuln) -> String {
     extract_usable_severity(vuln)
         .unwrap_or("UNKNOWN")
@@ -700,15 +702,17 @@ fn extract_severity(vuln: &OsvVuln) -> String {
 }
 
 fn extract_usable_severity(vuln: &OsvVuln) -> Option<&'static str> {
+    if let Some(db_severity) = vuln
+        .database_specific
+        .severity
+        .as_deref()
+        .and_then(database_severity_to_usable_label)
+    {
+        return Some(db_severity);
+    }
     vuln.severity
         .iter()
         .filter_map(|entry| cvss_score_to_usable_label(&entry.score))
-        .chain(
-            vuln.database_specific
-                .severity
-                .as_deref()
-                .and_then(database_severity_to_usable_label),
-        )
         .max_by_key(|label| severity_level(label))
 }
 
@@ -826,6 +830,24 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(extract_severity(&vulnerability), "MODERATE");
+    }
+
+    #[test]
+    fn database_specific_severity_takes_precedence_over_cvss_score() {
+        let vulnerability: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "GHSA-priority",
+            "database_specific": {"severity": "MODERATE"},
+            "severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}]
+        }))
+        .unwrap();
+        assert_eq!(extract_severity(&vulnerability), "MODERATE");
+
+        let cvss_only: OsvVuln = serde_json::from_value(serde_json::json!({
+            "id": "GHSA-cvss-fallback",
+            "severity": [{"type": "CVSS_V3", "score": "9.8"}]
+        }))
+        .unwrap();
+        assert_eq!(extract_severity(&cvss_only), "CRITICAL");
     }
 
     #[test]

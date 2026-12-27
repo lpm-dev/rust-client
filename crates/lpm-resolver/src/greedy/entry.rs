@@ -257,6 +257,7 @@ pub fn resolve_greedy_with_root_dependencies_options_and_policy(
                 let info = match super::manifest::refresh_missing_range(
                     &edge,
                     info,
+                    &state,
                     &client,
                     &route_table,
                     &shared_cache,
@@ -391,6 +392,12 @@ pub fn resolve_greedy_with_root_dependencies_options_and_policy(
         // (package, raw_key), matching the pubgrub arm's contract for
         // `applied_overrides` ordering on `--json` output.
         let mut applied_overrides = state.overrides.take_hits();
+        let local_override_nodes: HashSet<lpm_common::ResolutionNodeId> = state
+            .local_override_nodes
+            .iter()
+            .copied()
+            .map(lpm_common::ResolutionNodeId::new)
+            .collect();
         let work_stats = state.work_stats;
         let peer_timing = state.peer_work_stats.snapshot();
         let packages = state.into_resolved_packages(&cache, &root_aliases);
@@ -426,6 +433,7 @@ pub fn resolve_greedy_with_root_dependencies_options_and_policy(
         // declares `npm:target@range`. Empty when no root dep uses alias syntax.
         root_aliases,
         root_resolutions,
+        local_override_nodes,
         ambient_peer_installs,
         removed_peers,
         peer_conflicts,

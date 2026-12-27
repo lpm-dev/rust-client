@@ -1506,7 +1506,7 @@ pub async fn run(
         )?)
     };
     let requested_port = port;
-    let port = resolve_dev_port(port, has_services);
+    let (port, single_port_lease) = resolve_dev_port(port, has_services);
     if tunnel
         && !no_inspect
         && let Some(inspect_port) = inspect_port
@@ -2049,13 +2049,11 @@ pub async fn run(
             relay_url,
             token: token.to_string(),
             token_provider,
-            pin_provider: Some(crate::relay_trust::pin_provider()),
             local_target: LocalTarget::loopback(LocalScheme::Http, port),
             live_local_target: None,
             domain: tunnel_domain.map(|s| s.to_string()),
             tunnel_auth: tunnel_auth_token.clone(),
             webhook_tx: Some(webhook_tx),
-            no_pin: false,
             auto_ack: false,
             ws_tx: None,
             forwarding_admission: Some(forwarding_admission),
@@ -2947,17 +2945,22 @@ pub async fn run(
     } else {
         None
     };
-    let child_port_hint = if https {
-        find_internal_dev_port_excluding(port, explicit_inspector_port)?
+    let (child_port_hint, internal_port_lease) = if https {
+        let (internal_port, lease) =
+            find_internal_dev_port_excluding_with_lease(port, explicit_inspector_port)?;
+        (internal_port, lease)
     } else {
-        port
+        (port, None)
     };
+    let mut port_leases = SingleServicePortLeases::new(single_port_lease, internal_port_lease);
     let child_requested_port = if https {
         Some(child_port_hint)
     } else {
         requested_port
     };
-    upsert_extra_env(&mut script_env, "PORT", child_port_hint.to_string());
+    if let Some(requested_port) = child_requested_port {
+        upsert_extra_env(&mut script_env, "PORT", requested_port.to_string());
+    }
     let mut script_args = extra_args.to_vec();
     if let Some(requested_port) = child_requested_port {
         script_args.extend(single_service_managed_port_args(
@@ -3005,6 +3008,7 @@ pub async fn run(
                 script_config.as_deref(),
                 lpm_runner::script::DevScriptEndpointOptions {
                     requested_port: child_requested_port,
+                    default_port: Some(child_port_hint),
                     discovery: lpm_runner::shell::EndpointDiscovery::required(endpoint_required),
                     stop_requested: script_stop_for_runner,
                     on_endpoint: Box::new(move |result| {
@@ -3047,6 +3051,7 @@ pub async fn run(
         Some(Ok(None)) | None => None,
         Some(Err(error)) => {
             let _ = script_handle.await;
+            drop(port_leases);
             let result =
                 release_proxy_lease_after(Err(LpmError::Script(error)), &proxy_lease).await;
             return release_hosts_file_after(result, hosts_file_lease);
@@ -3059,6 +3064,12 @@ pub async fn run(
             let endpoint_owner_pid = endpoint.owner_pid;
             let endpoint_owner_identity = endpoint.owner_identity;
             let child_target = endpoint.target;
+            // Release the child's startup lease once it has bound its endpoint
+            // (so frameworks that choose their own port do not hold the default
+            // port). Under --https, keep the public port lease until the HTTPS
+            // frontend listener has bound below. When discovery timed out with
+            // `Ok(None)`, keep leases alive until the child exits.
+            port_leases.release_after_child_bound(https);
             let active_frontends = start_single_service_frontends(
                 project_dir,
                 child_target.clone(),
@@ -3069,6 +3080,7 @@ pub async fn run(
                 tls_material.as_ref(),
             )
             .await?;
+            port_leases.release_after_frontends_bound();
             let target = active_frontends.local_target.clone();
             if tunnel {
                 let tunnel_token = token
@@ -3255,6 +3267,7 @@ pub async fn run(
             (script_result, Ok(()), TunnelTaskLeft(None))
         };
     drop(frontends);
+    drop(port_leases);
     session_record.release();
     let result = release_proxy_lease_after(script_result, &proxy_lease).await;
     let result = release_hosts_file_after(result, hosts_file_lease);
@@ -3528,11 +3541,16 @@ async fn ensure_local_proxy_running(
                 crate::commands::proxy::ensure_detached_started_for_config(project_dir, config)
                     .await
                     .map_err(|err| {
-                    LpmError::Proxy(format!(
-                        "local proxy auto-start failed: {err}. Start it with `{}` before using `host` in lpm.json.",
-                        local_proxy_https_start_command()
-                    ))
-                })?;
+                        let msg = err.to_string();
+                        if msg.contains("lpm proxy install") || msg.contains("proxy.port") {
+                            LpmError::Proxy(format!("local proxy auto-start failed: {msg}"))
+                        } else {
+                            LpmError::Proxy(format!(
+                                "local proxy auto-start failed: {msg}. Start it with `{}` before using `host` in lpm.json.",
+                                local_proxy_https_start_command()
+                            ))
+                        }
+                    })?;
             if start.started {
                 dev_ui::done("local proxy control daemon started in the background");
             }
@@ -3795,14 +3813,13 @@ async fn prepare_proxy_routes(
                         route.host
                     ))
                 })?;
-            let bridge =
-                lpm_proxy::start_http_frontend_on_listener(listener, route.upstream.clone())
-                    .map_err(|error| {
-                        LpmError::Dev(format!(
-                            "start local proxy bridge for `{}`: {error}",
-                            route.host
-                        ))
-                    })?;
+            let bridge = lpm_proxy::start_http_bridge_on_listener(listener, route.upstream.clone())
+                .map_err(|error| {
+                    LpmError::Dev(format!(
+                        "start local proxy bridge for `{}`: {error}",
+                        route.host
+                    ))
+                })?;
             let port = bridge.port();
             bridges.push(bridge);
             port
@@ -4416,7 +4433,11 @@ fn print_startup_banner(info: &StartupInfo, project_dir: &Path) {
 /// there is no `package.json` (nothing to install). Returning the hash
 /// avoids re-reading package.json and lockfile when install is needed.
 fn needs_install(project_dir: &std::path::Path) -> (bool, Option<String>) {
-    let state = crate::install_state::check_install_state(project_dir);
+    let target =
+        lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir).target;
+    let state = lpm_common::platform::with_sync_target_platform(target, || {
+        crate::install_state::check_install_state(project_dir)
+    });
     match state.hash {
         // No package.json → nothing to install (not stale, just absent)
         None => (false, None),
@@ -4461,11 +4482,16 @@ fn dev_deps_freshness(
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     ) {
         let global = crate::verify_deps_config::load_global_config_lenient();
-        let state = crate::install_state::check_install_state_with_content_and_config(
-            project_dir,
-            &content,
-            &global,
-        );
+        let target =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
+                .target;
+        let state = lpm_common::platform::with_sync_target_platform(target, || {
+            crate::install_state::check_install_state_with_content_and_config(
+                project_dir,
+                &content,
+                &global,
+            )
+        });
         return (
             !state.up_to_date,
             crate::commands::install::InstallOmitPolicy::default(),
@@ -4891,14 +4917,77 @@ fn is_privileged_port(port: u16) -> bool {
     port < 1024
 }
 
-fn resolve_dev_port(requested: Option<u16>, has_services: bool) -> u16 {
+struct SingleServicePortLeases {
+    public_port_lease: Option<lpm_runner::ports::PortLease>,
+    internal_port_lease: Option<lpm_runner::ports::PortLease>,
+}
+
+impl SingleServicePortLeases {
+    fn new(
+        public_port_lease: Option<lpm_runner::ports::PortLease>,
+        internal_port_lease: Option<lpm_runner::ports::PortLease>,
+    ) -> Self {
+        Self {
+            public_port_lease,
+            internal_port_lease,
+        }
+    }
+
+    fn release_after_child_bound(&mut self, https: bool) {
+        let _ = self.internal_port_lease.take();
+        if !https {
+            let _ = self.public_port_lease.take();
+        }
+    }
+
+    fn release_after_frontends_bound(&mut self) {
+        let _ = self.public_port_lease.take();
+        let _ = self.internal_port_lease.take();
+    }
+}
+
+fn resolve_dev_port(
+    requested: Option<u16>,
+    has_services: bool,
+) -> (u16, Option<lpm_runner::ports::PortLease>) {
     if let Some(port) = requested {
-        return port;
+        let lease = if has_services {
+            None
+        } else {
+            lpm_runner::ports::try_reserve_port(port).ok().flatten()
+        };
+        return (port, lease);
     }
     if has_services {
-        return 3000;
+        return (3000, None);
     }
-    lpm_runner::ports::find_available_port(3000).unwrap_or(3000)
+    match lpm_runner::ports::reserve_available_port(3000, &[]) {
+        Ok((port, lease)) => (port, Some(lease)),
+        Err(_) => (
+            lpm_runner::ports::find_available_port(3000).unwrap_or(3000),
+            None,
+        ),
+    }
+}
+
+fn find_internal_dev_port_excluding_with_lease(
+    public_port: u16,
+    excluded_port: Option<u16>,
+) -> Result<(u16, Option<lpm_runner::ports::PortLease>), LpmError> {
+    let mut excluded = vec![public_port];
+    if let Some(port) = excluded_port {
+        excluded.push(port);
+    }
+    let reserve = |start| lpm_runner::ports::reserve_available_port(start, &excluded).ok();
+    if let Some((port, lease)) = public_port
+        .checked_add(1)
+        .and_then(reserve)
+        .or_else(|| (public_port >= 3000).then(|| reserve(3000)).flatten())
+    {
+        return Ok((port, Some(lease)));
+    }
+    let port = find_internal_dev_port_excluding(public_port, excluded_port)?;
+    Ok((port, None))
 }
 
 fn find_internal_dev_port_excluding(
@@ -6693,6 +6782,64 @@ mod tests {
         assert!(error.to_string().contains("https://127.0.0.1:5173/"));
     }
 
+    #[test]
+    fn single_service_port_leases_keep_https_public_port_until_frontends_bind_and_hold_on_slow_startup()
+     {
+        let public_port = lpm_runner::ports::find_available_port(43_000).unwrap();
+        let internal_port = lpm_runner::ports::find_available_port(public_port + 1).unwrap();
+        let public_lease = lpm_runner::ports::try_reserve_port(public_port)
+            .unwrap()
+            .expect("public port lease");
+        let internal_lease = lpm_runner::ports::try_reserve_port(internal_port)
+            .unwrap()
+            .expect("internal port lease");
+
+        let mut leases = SingleServicePortLeases::new(Some(public_lease), Some(internal_lease));
+
+        // Under --https, once the child binds its internal port, the internal
+        // lease is released while the public HTTPS port stays reserved until
+        // the public frontend listener binds.
+        leases.release_after_child_bound(true);
+        let reacquired_internal = lpm_runner::ports::try_reserve_port(internal_port)
+            .unwrap()
+            .expect("internal port lease should be released after child binds");
+        drop(reacquired_internal);
+        assert!(
+            lpm_runner::ports::try_reserve_port(public_port)
+                .unwrap()
+                .is_none(),
+            "public HTTPS port lease must remain held until frontends bind"
+        );
+        // Because PortLease is a lockfile reservation, binding the public port
+        // succeeds while the lease is still held.
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, public_port))
+            .expect("lockfile port lease must not block binding the public port");
+        leases.release_after_frontends_bound();
+        drop(listener);
+        let reacquired_public = lpm_runner::ports::try_reserve_port(public_port)
+            .unwrap()
+            .expect("public port lease should be released after frontends bind");
+        drop(reacquired_public);
+
+        // Plain HTTP slow startup (`Ok(None)`): neither release hook runs, so
+        // the port stays leased until `leases` drops on child exit.
+        let slow_lease = lpm_runner::ports::try_reserve_port(public_port)
+            .unwrap()
+            .expect("slow startup port lease");
+        let slow_leases = SingleServicePortLeases::new(Some(slow_lease), None);
+        assert!(
+            lpm_runner::ports::try_reserve_port(public_port)
+                .unwrap()
+                .is_none(),
+            "port lease must stay held while a slow child is still starting"
+        );
+        drop(slow_leases);
+        let after_exit = lpm_runner::ports::try_reserve_port(public_port)
+            .unwrap()
+            .expect("port lease must be released when the child exits");
+        drop(after_exit);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn preparing_proxy_routes_keeps_the_candidate_generation_hidden() {
@@ -7898,7 +8045,7 @@ mod tests {
         // With the shim format and store key schema this release links with,
         // as the install writes them.
         let file = format!(
-            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\nu:project:none\n",
+            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\nh:fallback\nvs:.:none\nu:project:none\n",
             lpm_linker::BIN_SHIM_FORMAT,
             lpm_store::v2::GraphKey::SCHEMA_VERSION,
             lpm_security::INSTALL_SCRIPT_RULES,
@@ -8062,11 +8209,11 @@ mod tests {
         let on_disk = fs::read_to_string(p.join(".lpm").join("install-hash"))
             .expect("install-hash must exist after auto_install_if_stale");
         let lines: Vec<&str> = on_disk.lines().collect();
-        let expected_lines = if cfg!(any(unix, windows)) { 16 } else { 15 };
+        let expected_lines = if cfg!(any(unix, windows)) { 18 } else { 17 };
         assert_eq!(
             lines.len(),
             expected_lines,
-            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + u: + optional t: + v: + o:), got:\n{on_disk}\n\
+            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + u: + h: + vs: + optional t: + v: + o:), got:\n{on_disk}\n\
              A bare-hash overwrite anywhere in the dev path would fail here."
         );
         assert_eq!(
@@ -8077,11 +8224,26 @@ mod tests {
             ],
             "the record ends with the store generation and automatic install's deny script policy"
         );
+        assert!(
+            lines[12].starts_with("h:"),
+            "line 13 must record hoist mode, got {:?}",
+            lines[12]
+        );
+        assert!(
+            lines[13].starts_with("vs:"),
+            "line 14 must record virtual store identity, got {:?}",
+            lines[13]
+        );
+        assert!(
+            lines[14].starts_with("u:"),
+            "line 15 must record unshared packages, got {:?}",
+            lines[14]
+        );
         if cfg!(any(unix, windows)) {
             assert!(
-                lines[13].starts_with("t:"),
-                "line 14 must record verified descriptor stamps, got {:?}",
-                lines[13]
+                lines[15].starts_with("t:"),
+                "line 16 must record verified descriptor stamps, got {:?}",
+                lines[15]
             );
         }
         assert_eq!(lines[0].len(), 64, "line 1 must be a SHA-256 hex hash");

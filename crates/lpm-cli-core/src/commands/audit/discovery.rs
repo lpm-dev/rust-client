@@ -173,6 +173,7 @@ pub struct DiscoveryResult {
     pub packages: Vec<DiscoveredPackage>,
     pub(super) lpm_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
     pub(crate) workspace_root: Option<WorkspaceRootDiscovery>,
+    pub(crate) workspace_members: Vec<WorkspaceMemberDiscovery>,
     /// Installed paths marked `"devOptional": true` in npm `package-lock.json`.
     pub(crate) dev_optional_paths: HashSet<String>,
     /// Exact pnpm lockfile snapshot keys aligned with [`Self::packages`] (empty
@@ -207,6 +208,14 @@ pub(crate) struct WorkspaceRootDiscovery {
     pub(crate) added_keys: HashSet<String>,
 }
 
+pub(crate) struct WorkspaceMemberDiscovery {
+    pub(crate) importer: String,
+    pub(crate) project_root: PathBuf,
+    pub(crate) lockfile: Arc<lpm_lockfile::Lockfile>,
+    pub(crate) instance_id_remap:
+        HashMap<lpm_common::PackageInstanceId, lpm_common::PackageInstanceId>,
+}
+
 /// Whether an importer's install tree holds an `lpm.lock` instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Installation {
@@ -234,6 +243,7 @@ impl DiscoveryResult {
             packages: Vec::new(),
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         }
@@ -393,13 +403,12 @@ pub(super) fn discover_packages_retaining_lpm_lockfile(
     }
 }
 
-pub(super) fn discover_packages_retaining_parsed_lpm_lockfile(
-    start_dir: &Path,
-) -> Result<DiscoveryResult, LpmError> {
+pub(super) fn discover_packages_for_audit(start_dir: &Path) -> Result<DiscoveryResult, LpmError> {
     discover_packages_with_options(
         start_dir,
         DiscoveryOptions {
             retain_lockfile: true,
+            include_workspace_members: true,
             ..DiscoveryOptions::default()
         },
     )
@@ -414,12 +423,29 @@ pub(super) fn discover_packages_for_query(
     populate_lpm_dependencies: bool,
     reachability: Reachability,
 ) -> Result<DiscoveryResult, LpmError> {
+    discover_packages_for_query_with_options(
+        start_dir,
+        include_workspace_root,
+        false,
+        populate_lpm_dependencies,
+        reachability,
+    )
+}
+
+pub(super) fn discover_packages_for_query_with_options(
+    start_dir: &Path,
+    include_workspace_root: bool,
+    include_workspace_members: bool,
+    populate_lpm_dependencies: bool,
+    reachability: Reachability,
+) -> Result<DiscoveryResult, LpmError> {
     discover_packages_with_options(
         start_dir,
         DiscoveryOptions {
             retain_lockfile: true,
             reachability,
             include_workspace_root,
+            include_workspace_members,
             populate_lpm_dependencies,
             ..DiscoveryOptions::default()
         },
@@ -470,6 +496,7 @@ pub(super) fn discover_packages_within(
             lockfile_only: false,
             compute_lpm_scopes: false,
             include_workspace_root: true,
+            include_workspace_members: false,
             populate_lpm_dependencies: true,
         },
     )
@@ -489,6 +516,9 @@ struct DiscoveryOptions<'a> {
     /// a workspace member. Only needed when `:workspace-root` is queried or
     /// audit/skills need the workspace root baseline.
     include_workspace_root: bool,
+    /// Whether an audit invoked at a workspace root merges every member
+    /// importer from the union `lpm.lock` into the discovered inventory.
+    include_workspace_members: bool,
     /// Whether to populate `DiscoveredPackage.dependencies` for `lpm.lock`
     /// rows. `lpm query` reads LPM graph edges directly from `lpm_lockfile`
     /// and only needs `DiscoveredPackage.dependencies` for OSV vulnerability
@@ -505,6 +535,7 @@ impl Default for DiscoveryOptions<'_> {
             lockfile_only: false,
             compute_lpm_scopes: false,
             include_workspace_root: true,
+            include_workspace_members: false,
             populate_lpm_dependencies: true,
         }
     }
@@ -657,38 +688,64 @@ fn discover_from_lpm_lock(
         lockfile_only,
         compute_lpm_scopes,
         include_workspace_root,
+        include_workspace_members,
         populate_lpm_dependencies,
         ..
     } = options;
     let target_root = lpm_target_root(start_dir);
-    let (lockfile_path, lockfile, workspace_root) = if retain_lockfile && include_workspace_root {
-        let project = read_retained_lpm_project(&target_root)?;
-        (project.path, project.lockfile, project.workspace_root)
-    } else if retain_lockfile {
-        let view =
-            lpm_lockfile::Lockfile::read_project_view_with_path(&target_root).map_err(|e| {
-                LpmError::Lockfile(format!(
-                    "failed to read retained lpm.lock view for {}: {e}",
-                    target_root.display()
-                ))
-            })?;
-        (view.path, view.lockfile, None)
-    } else {
-        (
-            project_root.join("lpm.lock"),
-            crate::commands::install::workspace_lockfile::read_project(&target_root).map_err(
-                |e| {
+    let (lockfile_path, importer, mut lockfile, workspace_root) =
+        if retain_lockfile && include_workspace_root {
+            let project = read_retained_lpm_project(&target_root)?;
+            (
+                project.path,
+                project.importer,
+                project.lockfile,
+                project.workspace_root,
+            )
+        } else if retain_lockfile || include_workspace_members {
+            let view =
+                lpm_lockfile::Lockfile::read_project_view_with_path(&target_root).map_err(|e| {
                     LpmError::Lockfile(format!(
-                        "failed to read active lpm.lock view for {}: {e}",
+                        "failed to read retained lpm.lock view for {}: {e}",
                         target_root.display()
                     ))
-                },
-            )?,
-            None,
-        )
+                })?;
+            (view.path, view.importer, view.lockfile, None)
+        } else {
+            (
+                project_root.join("lpm.lock"),
+                ".".to_string(),
+                crate::commands::install::workspace_lockfile::read_project(&target_root).map_err(
+                    |e| {
+                        LpmError::Lockfile(format!(
+                            "failed to read active lpm.lock view for {}: {e}",
+                            target_root.display()
+                        ))
+                    },
+                )?,
+                None,
+            )
+        };
+    let full_workspace_lockfile = if include_workspace_members
+        && importer == "."
+        && lockfile_path
+            .parent()
+            .is_some_and(|parent| lpm_workspace::is_same_directory(parent, &target_root))
+    {
+        let full = lpm_lockfile::ValidatedLockfile::read_fast(&lockfile_path).map_err(|e| {
+            LpmError::Lockfile(format!(
+                "failed to read workspace lockfile {}: {e}",
+                lockfile_path.display()
+            ))
+        })?;
+        full.as_lockfile()
+            .has_workspace_projections()
+            .then_some(full)
+    } else {
+        None
     };
 
-    let packages = lpm_discovered_packages_with_options(
+    let mut packages = lpm_discovered_packages_with_options(
         &target_root,
         &lockfile,
         reachability,
@@ -696,6 +753,200 @@ fn discover_from_lpm_lock(
         compute_lpm_scopes,
         populate_lpm_dependencies,
     )?;
+
+    let mut workspace_members = Vec::new();
+    if let Some(full_lockfile) = full_workspace_lockfile
+        && full_lockfile
+            .as_lockfile()
+            .importers
+            .keys()
+            .any(|key| key != ".")
+    {
+        let materialization_key =
+            |package: &DiscoveredPackage, row: &lpm_lockfile::LockedPackage| {
+                (
+                    package.name.clone(),
+                    package.version.clone(),
+                    package.integrity.clone(),
+                    package.patch_sha256.clone(),
+                    package.local_source_dir.clone(),
+                    row.source.clone(),
+                    row.dependencies.clone(),
+                )
+            };
+        let mut seen_materializations: HashMap<_, usize> = HashMap::with_capacity(packages.len());
+        for (index, (pkg, row)) in packages.iter().zip(&lockfile.packages).enumerate() {
+            seen_materializations
+                .entry(materialization_key(pkg, row))
+                .or_insert(index);
+        }
+        let mut used_instance_ids: HashSet<lpm_common::PackageInstanceId> = lockfile
+            .packages
+            .iter()
+            .filter_map(|row| row.instance_id)
+            .collect();
+        // Avoid populating `importers["."]` when the root has packages whose
+        // scopes rely on falling back to root `package.json`.
+        let can_merge_root_importer_seeds = lockfile.packages.is_empty()
+            || lockfile.importers.get(".").is_some_and(|root_imp| {
+                !root_imp.dependencies.is_empty()
+                    || !root_imp.dev_dependencies.is_empty()
+                    || !root_imp.optional_dependencies.is_empty()
+                    || !root_imp.peer_dependencies.is_empty()
+            });
+
+        for importer_key in full_lockfile
+            .as_lockfile()
+            .importers
+            .keys()
+            .filter(|key| *key != ".")
+        {
+            let member_lockfile = full_lockfile.project_importer(importer_key).map_err(|e| {
+                LpmError::Lockfile(format!(
+                    "failed to project workspace member `{importer_key}` from {}: {e}",
+                    lockfile_path.display()
+                ))
+            })?;
+            let member_dir = target_root.join(importer_key);
+            let member_packages = lpm_discovered_packages_with_options(
+                &member_dir,
+                &member_lockfile,
+                reachability,
+                lockfile_only,
+                compute_lpm_scopes,
+                populate_lpm_dependencies,
+            )?;
+            let member_start = lockfile.packages.len();
+            let mut member_id_remap: HashMap<
+                lpm_common::PackageInstanceId,
+                lpm_common::PackageInstanceId,
+            > = HashMap::new();
+            for (mut package, row) in member_packages.into_iter().zip(&member_lockfile.packages) {
+                package.path = format!("{importer_key}/{}", package.path);
+                let key = materialization_key(&package, row);
+                if let Some(&kept_idx) = seen_materializations.get(&key) {
+                    packages[kept_idx].is_optional &= package.is_optional;
+                    packages[kept_idx].is_dev &= package.is_dev;
+                    lockfile.packages[kept_idx].optional &= row.optional;
+                    if let (Some(orig_id), Some(kept_id)) =
+                        (row.instance_id, lockfile.packages[kept_idx].instance_id)
+                        && orig_id != kept_id
+                    {
+                        member_id_remap.insert(orig_id, kept_id);
+                    }
+                    continue;
+                }
+                let mut kept_row = row.clone();
+                if let Some(orig_id) = kept_row.instance_id
+                    && !used_instance_ids.insert(orig_id)
+                {
+                    // `PackageInstanceId` does not include the workspace importer path, so two
+                    // distinct materializations at the same relative `node_modules` path can
+                    // share an ID; assign a deterministic per-importer ID for the merged graph.
+                    let mut attempt = 0_u32;
+                    let disambiguated = loop {
+                        let candidate = disambiguate_member_instance_id(
+                            importer_key,
+                            orig_id,
+                            &kept_row,
+                            attempt,
+                        );
+                        if used_instance_ids.insert(candidate) {
+                            break candidate;
+                        }
+                        attempt = attempt.saturating_add(1);
+                    };
+                    package.instance_id = Some(disambiguated);
+                    kept_row.instance_id = Some(disambiguated);
+                    member_id_remap.insert(orig_id, disambiguated);
+                }
+                let kept_idx = packages.len();
+                seen_materializations.insert(key, kept_idx);
+                packages.push(package);
+                lockfile.packages.push(kept_row);
+            }
+            if !member_id_remap.is_empty() {
+                for row in &mut lockfile.packages[member_start..] {
+                    for target_id in row.dependency_targets.values_mut() {
+                        if let Some(&mapped) = member_id_remap.get(target_id) {
+                            *target_id = mapped;
+                        }
+                    }
+                    for target_id in row.peer_targets.values_mut() {
+                        if let Some(&mapped) = member_id_remap.get(target_id) {
+                            *target_id = mapped;
+                        }
+                    }
+                }
+            }
+            for (key, value) in &member_lockfile.provenance {
+                lockfile
+                    .provenance
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+            let mut inserted_root_resolutions: HashSet<&str> = HashSet::new();
+            for (name, resolution) in &member_lockfile.root_resolutions {
+                if !lockfile.root_resolutions.contains_key(name) {
+                    let mut remapped = resolution.clone();
+                    if let Some(id) = remapped.instance_id.as_mut()
+                        && let Some(&mapped) = member_id_remap.get(id)
+                    {
+                        *id = mapped;
+                    }
+                    lockfile.root_resolutions.insert(name.clone(), remapped);
+                    inserted_root_resolutions.insert(name.as_str());
+                }
+            }
+            if can_merge_root_importer_seeds
+                && let Some(member_importer) = member_lockfile.importers.get(".")
+            {
+                let root_importer = lockfile.importers.entry(".".to_string()).or_default();
+                let can_seed = |name: &str, imp: &lpm_lockfile::ImporterSnapshot| {
+                    !(imp.dependencies.contains_key(name)
+                        || imp.dev_dependencies.contains_key(name)
+                        || imp.optional_dependencies.contains_key(name)
+                        || imp.peer_dependencies.contains_key(name))
+                        && (member_lockfile.root_resolutions.is_empty()
+                            || inserted_root_resolutions.contains(name))
+                };
+                for (name, spec) in &member_importer.dependencies {
+                    if can_seed(name, root_importer) {
+                        root_importer
+                            .dependencies
+                            .insert(name.clone(), spec.clone());
+                    }
+                }
+                for (name, spec) in &member_importer.optional_dependencies {
+                    if can_seed(name, root_importer) {
+                        root_importer
+                            .optional_dependencies
+                            .insert(name.clone(), spec.clone());
+                    }
+                }
+                for (name, spec) in &member_importer.peer_dependencies {
+                    if can_seed(name, root_importer) {
+                        root_importer
+                            .peer_dependencies
+                            .insert(name.clone(), spec.clone());
+                    }
+                }
+                for (name, spec) in &member_importer.dev_dependencies {
+                    if can_seed(name, root_importer) {
+                        root_importer
+                            .dev_dependencies
+                            .insert(name.clone(), spec.clone());
+                    }
+                }
+            }
+            workspace_members.push(WorkspaceMemberDiscovery {
+                importer: importer_key.clone(),
+                project_root: member_dir,
+                lockfile: Arc::new(member_lockfile),
+                instance_id_remap: member_id_remap,
+            });
+        }
+    }
 
     let lpm_lockfile = retain_lockfile.then(|| Arc::new(lockfile));
     Ok(DiscoveryResult {
@@ -707,9 +958,30 @@ fn discover_from_lpm_lock(
         packages,
         lpm_lockfile,
         workspace_root,
+        workspace_members,
         dev_optional_paths: HashSet::new(),
         pnpm_snapshot_keys: Vec::new(),
     })
+}
+
+fn disambiguate_member_instance_id(
+    importer: &str,
+    original: lpm_common::PackageInstanceId,
+    row: &lpm_lockfile::LockedPackage,
+    attempt: u32,
+) -> lpm_common::PackageInstanceId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-workspace-member-instance-v1\0");
+    hasher.update(importer.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(original.as_bytes());
+    hasher.update(attempt.to_le_bytes());
+    lpm_common::PackageInstanceId::derive_from_path_digest(
+        &row.name,
+        &row.version,
+        row.source.as_deref().unwrap_or(""),
+        hasher.finalize().into(),
+    )
 }
 
 fn lpm_target_root(start_dir: &Path) -> PathBuf {
@@ -718,6 +990,7 @@ fn lpm_target_root(start_dir: &Path) -> PathBuf {
 
 struct RetainedLpmProject {
     path: PathBuf,
+    importer: String,
     lockfile: lpm_lockfile::Lockfile,
     content: String,
     workspace_root: Option<WorkspaceRootDiscovery>,
@@ -732,6 +1005,7 @@ fn read_retained_lpm_project(target_root: &Path) -> Result<RetainedLpmProject, L
     })?;
     Ok(RetainedLpmProject {
         path: project.path,
+        importer: project.importer,
         lockfile: project.lockfile,
         content: project.content,
         workspace_root: project
@@ -769,6 +1043,7 @@ fn discover_lpm_snapshot(
         packages,
         lpm_lockfile: Some(Arc::clone(&lockfile)),
         workspace_root: project.workspace_root,
+        workspace_members: Vec::new(),
         dev_optional_paths: HashSet::new(),
         pnpm_snapshot_keys: Vec::new(),
     };
@@ -870,6 +1145,7 @@ fn discover_from_foreign_lockfile_only(
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        workspace_members: Vec::new(),
         dev_optional_paths,
         pnpm_snapshot_keys,
     })
@@ -1881,6 +2157,7 @@ fn discover_from_npm_lockfile(
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        workspace_members: Vec::new(),
         dev_optional_paths: parsed.dev_optional_paths,
         pnpm_snapshot_keys: Vec::new(),
     })
@@ -1913,6 +2190,7 @@ fn discover_from_pnpm_lockfile(
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        workspace_members: Vec::new(),
         dev_optional_paths: HashSet::new(),
         pnpm_snapshot_keys,
     })
@@ -1971,6 +2249,7 @@ fn discover_from_yarn_lockfile(
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        workspace_members: Vec::new(),
         dev_optional_paths: HashSet::new(),
         pnpm_snapshot_keys: Vec::new(),
     })
@@ -2004,6 +2283,7 @@ fn discover_from_bun_lockfile(
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        workspace_members: Vec::new(),
         dev_optional_paths: HashSet::new(),
         pnpm_snapshot_keys: Vec::new(),
     })
@@ -2051,6 +2331,7 @@ fn discover_from_node_modules(project_root: &Path) -> Result<DiscoveryResult, Lp
         packages,
         lpm_lockfile: None,
         workspace_root: None,
+        workspace_members: Vec::new(),
         dev_optional_paths: HashSet::new(),
         pnpm_snapshot_keys: Vec::new(),
     })
@@ -2392,6 +2673,13 @@ fn npm_installed_paths(project_root: &Path) -> Option<HashSet<String>> {
         lpm_migrate::read_lockfile_snapshot(&project_root.join("node_modules/.package-lock.json"))
             .ok()?;
     let record: serde_json::Value = serde_json::from_str(&record).ok()?;
+    if record
+        .get("_lpm_ephemeral_compat")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
     Some(
         record
             .get("packages")?
@@ -3734,6 +4022,7 @@ mod tests {
             packages: lpm_discovered_packages(project.path(), &lockfile, Reachability::Skip),
             lpm_lockfile: Some(Arc::new(lockfile)),
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -4720,6 +5009,7 @@ packages:
                 lockfile: Arc::new(root_lockfile),
                 added_keys: HashSet::new(),
             }),
+            workspace_members: Vec::new(),
             dev_optional_paths: HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -5003,5 +5293,169 @@ version = "2.0.0"
             )
             .unwrap()
         );
+    }
+
+    #[test]
+    fn workspace_root_audit_discovery_merges_members_when_union_lockfile_omits_root_importer() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path();
+        let member_dir = ws_root.join("packages/app");
+        fs::create_dir_all(&member_dir).unwrap();
+        fs::write(
+            ws_root.join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            member_dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"app-dep":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        let app_dep_sri = lpm_store::compute_sri_hash(b"app-dep@1.0.0");
+        let app_dep_id =
+            lpm_common::PackageInstanceId::derive("app-dep", "1.0.0", "", "node_modules/app-dep");
+        let mut member_standalone = lpm_lockfile::Lockfile::default();
+        member_standalone.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        member_standalone
+            .packages
+            .push(lpm_lockfile::LockedPackage {
+                name: "app-dep".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(app_dep_id),
+                integrity: Some(app_dep_sri),
+                ..Default::default()
+            });
+        member_standalone.root_resolutions.insert(
+            "app-dep".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "app-dep".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(app_dep_id),
+                source: None,
+            },
+        );
+        let mut member_imp = lpm_lockfile::ImporterSnapshot::default();
+        member_imp
+            .dependencies
+            .insert("app-dep".into(), "1.0.0".into());
+        member_standalone.importers.insert(".".into(), member_imp);
+
+        // Union lockfile records ONLY `packages/app`, omitting `"."` (as happens
+        // when the first install ran inside a workspace member).
+        let mut union_lf = lpm_lockfile::Lockfile::default();
+        union_lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        union_lf
+            .absorb_importer("packages/app", member_standalone)
+            .unwrap();
+        assert!(!union_lf.importers.contains_key("."));
+        union_lf.write_all(&ws_root.join("lpm.lock")).unwrap();
+
+        let discovery = discover_packages_for_audit(ws_root).unwrap();
+        assert_eq!(discovery.packages.len(), 1);
+        assert_eq!(discovery.packages[0].name, "app-dep");
+        assert_eq!(
+            discovery.packages[0].path,
+            "packages/app/node_modules/app-dep"
+        );
+        assert_eq!(discovery.workspace_members.len(), 1);
+        assert_eq!(discovery.workspace_members[0].importer, "packages/app");
+        let retained = discovery.retained_lpm_lockfile().unwrap();
+        assert!(retained.root_resolutions.contains_key("app-dep"));
+    }
+
+    #[test]
+    fn member_audit_discovery_ignores_stale_local_lockfile_and_does_not_merge_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path();
+        let app_dir = ws_root.join("packages/app");
+        let sibling_dir = ws_root.join("packages/other");
+        fs::create_dir_all(&app_dir).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::write(
+            ws_root.join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            app_dir.join("package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"app-dep":"1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            sibling_dir.join("package.json"),
+            r#"{"name":"other","version":"1.0.0","dependencies":{"sibling-dep":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        let make_standalone = |pkg: &str| {
+            let inst = lpm_common::PackageInstanceId::derive(
+                pkg,
+                "1.0.0",
+                "",
+                &format!("node_modules/{pkg}"),
+            );
+            let mut lf = lpm_lockfile::Lockfile::default();
+            lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+            lf.packages.push(lpm_lockfile::LockedPackage {
+                name: pkg.into(),
+                version: "1.0.0".into(),
+                instance_id: Some(inst),
+                integrity: Some(lpm_store::compute_sri_hash(pkg.as_bytes())),
+                ..Default::default()
+            });
+            lf.root_resolutions.insert(
+                pkg.into(),
+                lpm_lockfile::LockedRootResolution {
+                    package: pkg.into(),
+                    version: "1.0.0".into(),
+                    instance_id: Some(inst),
+                    source: None,
+                },
+            );
+            let mut imp = lpm_lockfile::ImporterSnapshot::default();
+            imp.dependencies.insert(pkg.into(), "1.0.0".into());
+            lf.importers.insert(".".into(), imp);
+            lf
+        };
+
+        let mut union_lf = lpm_lockfile::Lockfile::default();
+        union_lf.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION;
+        union_lf
+            .absorb_importer(".", make_standalone("root-dep"))
+            .unwrap();
+        union_lf
+            .absorb_importer("packages/app", make_standalone("app-dep"))
+            .unwrap();
+        union_lf
+            .absorb_importer("packages/other", make_standalone("sibling-dep"))
+            .unwrap();
+        union_lf.write_all(&ws_root.join("lpm.lock")).unwrap();
+
+        // Leave a stale member-local `lpm.lock` beside `packages/app/package.json`.
+        make_standalone("stale-local-dep")
+            .write_all(&app_dir.join("lpm.lock"))
+            .unwrap();
+
+        let discovery = discover_packages_for_audit(&app_dir).unwrap();
+        let names: Vec<&str> = discovery.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["app-dep"],
+            "member audit must project only its own importer from the owning ancestor union"
+        );
+        assert!(
+            discovery.workspace_members.is_empty(),
+            "member audit must never merge sibling workspace members"
+        );
+        assert!(lpm_workspace::is_same_directory(
+            discovery
+                .lockfile_path
+                .as_deref()
+                .unwrap()
+                .parent()
+                .unwrap(),
+            ws_root
+        ));
     }
 }

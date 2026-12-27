@@ -274,6 +274,7 @@ impl ReleaseAgeResolver {
             minimum_release_age_secs: secs,
             minimum_release_age_exclude,
             minimum_release_age_policy: effective_policy,
+            release_age_strict: true,
             checks_locked_versions: effective_policy.is_strict(),
             package_manager_setting: None,
         };
@@ -383,15 +384,21 @@ impl ReleaseAgeResolver {
         .filter(|age| age.secs >= authorized_floor) else {
             return Ok(config(authorized_floor, minimum_release_age_exclude));
         };
-        // What npm or pnpm excludes would skip the approved wait as well.
-        if authorized_floor == 0 {
+        // What npm or pnpm excludes (or relaxes via `minimumReleaseAgeStrict: false`)
+        // would skip the approved wait as well, so only honor them when no
+        // authorized LPM floor is active.
+        let release_age_strict = if authorized_floor == 0 {
             extend_unique_excludes(&mut minimum_release_age_exclude, age.exclude);
-        }
+            age.strict
+        } else {
+            true
+        };
         Ok(ReleaseAgeConfig {
             minimum_release_age_policy: match policy_source {
                 ReleaseAgePolicySource::Default => ReleaseAgePolicy::Strict,
                 _ => effective_policy,
             },
+            release_age_strict,
             package_manager_setting: Some(age.setting),
             ..config(age.secs, minimum_release_age_exclude)
         })

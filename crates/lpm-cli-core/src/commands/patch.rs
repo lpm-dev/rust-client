@@ -1111,13 +1111,13 @@ fn remove_patch_entries_from_value(
         LpmError::PackageJson("package.json `lpm.patchedDependencies` is not an object".into())
     })?;
     for key in removed_keys {
-        patches_obj.remove(key);
+        patches_obj.shift_remove(key);
     }
     if patches_obj.is_empty() {
-        lpm_obj.remove("patchedDependencies");
+        lpm_obj.shift_remove("patchedDependencies");
     }
     if lpm_obj.is_empty() {
-        root.remove("lpm");
+        root.shift_remove("lpm");
     }
     Ok(())
 }
@@ -1422,17 +1422,26 @@ fn sync_importer_patches_fingerprint(project_dir: &Path, lockfile: &mut Lockfile
 }
 
 fn write_package_json_value(project_dir: &Path, value: &serde_json::Value) -> Result<(), LpmError> {
-    let mut output = serde_json::to_string_pretty(value)
-        .map_err(|e| LpmError::Internal(format!("failed to re-serialize package.json: {e}")))?;
-    if !output.ends_with('\n') {
-        output.push('\n');
+    let root = crate::patch_fs::SafeRoot::open(project_dir)?;
+    let original = root
+        .read_regular_file(
+            Path::new("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let output = match original.as_deref() {
+        Some(original) => lpm_common::json_edit::format_json_like_original(original, value),
+        None => serde_json::to_string_pretty(value).map(|mut s| {
+            if !s.ends_with('\n') {
+                s.push('\n');
+            }
+            s
+        }),
     }
+    .map_err(|e| LpmError::Internal(format!("failed to re-serialize package.json: {e}")))?;
 
-    crate::patch_fs::SafeRoot::open(project_dir)?.write_regular_file(
-        Path::new("package.json"),
-        output.as_bytes(),
-        None,
-    )
+    root.write_regular_file(Path::new("package.json"), output.as_bytes(), None)
 }
 
 #[cfg(test)]

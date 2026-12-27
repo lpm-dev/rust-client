@@ -429,7 +429,8 @@ pub(super) fn run_tasks_parallel(
                 ) {
                     Ok(output) => {
                         let duration_ms = start.elapsed().as_millis() as u64;
-                        if let (Some(context), Some(task)) = (&cache_context, &task_marker)
+                        if !output.stdout_truncated
+                            && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                             && let Some(identity) = try_cache_store_with_context(
                                 CacheStoreRequest {
                                     task,
@@ -504,7 +505,8 @@ pub(super) fn run_tasks_parallel(
                 ) {
                     Ok(output) => {
                         let duration_ms = start.elapsed().as_millis() as u64;
-                        if let (Some(context), Some(task)) = (&cache_context, &task_marker)
+                        if !output.stdout_truncated
+                            && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                             && let Some(identity) = try_cache_store_with_context(
                                 CacheStoreRequest {
                                     task,
@@ -807,27 +809,28 @@ pub(super) fn run_tasks_parallel(
 
                 match result {
                     Ok(output) => {
-                        let cache_identity =
-                            if let (Some(context), Some(task)) = (&cache_context, &task_marker) {
-                                let duration_ms = start.elapsed().as_millis() as u64;
-                                try_cache_store_with_context(
-                                    CacheStoreRequest {
-                                        task,
-                                        project_dir: &dir,
-                                        workspace_contract: workspace_contract.as_ref(),
-                                        script_name: &name,
-                                        env_mode: mode.as_deref(),
-                                        extra_args: &args,
-                                        bin_hint: &hint_clone,
-                                        duration_ms,
-                                        stdout: &output.stdout,
-                                        stderr: &output.stderr,
-                                    },
-                                    context,
-                                )
-                            } else {
-                                None
-                            };
+                        let cache_identity = if !output.stdout_truncated
+                            && let (Some(context), Some(task)) = (&cache_context, &task_marker)
+                        {
+                            let duration_ms = start.elapsed().as_millis() as u64;
+                            try_cache_store_with_context(
+                                CacheStoreRequest {
+                                    task,
+                                    project_dir: &dir,
+                                    workspace_contract: workspace_contract.as_ref(),
+                                    script_name: &name,
+                                    env_mode: mode.as_deref(),
+                                    extra_args: &args,
+                                    bin_hint: &hint_clone,
+                                    duration_ms,
+                                    stdout: &output.stdout,
+                                    stderr: &output.stderr,
+                                },
+                                context,
+                            )
+                        } else {
+                            None
+                        };
                         worker_env_access.check()?;
                         Ok((
                             TaskResult {
@@ -942,7 +945,7 @@ pub(super) fn run_tasks_parallel(
     print_results_summary(&all_results, total_start.elapsed());
 
     if output_policy.report_json {
-        print_json_summary(&all_results, total_start.elapsed());
+        print_json_summary(&all_results, total_start.elapsed())?;
     }
 
     Ok(TaskRunReport::with_cache_identities(

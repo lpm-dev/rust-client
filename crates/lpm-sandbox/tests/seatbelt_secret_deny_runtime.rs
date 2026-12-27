@@ -921,3 +921,79 @@ fn seatbelt_reads_folders_named_as_starts_of_each_others_names_at_runtime() {
     assert_ne!(code, 0, "the folder's secret stays denied");
     assert!(stdout.is_empty());
 }
+
+#[test]
+fn seatbelt_project_local_virtual_store_denies_env_src_and_sibling_packages_at_runtime() {
+    let project = tempfile::tempdir().expect("project tempdir");
+    let root_buf = project.path().canonicalize().unwrap();
+    let root = root_buf.as_path();
+    let store_root = root.join("node_modules/.lpm");
+    let own_nm = store_root.join("evil@1.0.0+1111111111111111/node_modules");
+    let own_pkg = own_nm.join("evil");
+    let declared_dep =
+        store_root.join("declared-dep@1.0.0+2222222222222222/node_modules/declared-dep");
+    let sibling_pkg = store_root.join("sibling@1.0.0+3333333333333333/node_modules/sibling");
+    let hidden_nm = store_root.join("node_modules");
+    let src_dir = root.join("src");
+    for dir in [&own_pkg, &declared_dep, &sibling_pkg, &hidden_nm, &src_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(store_root.join(".manifest.json"), r#"{"schema_version":1}"#).unwrap();
+    std::fs::write(root.join("package.json"), r#"{"name":"app"}"#).unwrap();
+    std::fs::write(root.join(".env"), "TOP_SECRET=42\n").unwrap();
+    std::fs::write(src_dir.join("app.js"), "const secret = 1;\n").unwrap();
+    std::fs::write(own_pkg.join("index.js"), "own\n").unwrap();
+    std::fs::write(declared_dep.join("index.js"), "declared\n").unwrap();
+    std::fs::write(sibling_pkg.join("index.js"), "sibling-secret\n").unwrap();
+    std::os::unix::fs::symlink(
+        "../../declared-dep@1.0.0+2222222222222222/node_modules/declared-dep",
+        own_nm.join("declared-dep"),
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        "../sibling@1.0.0+3333333333333333/node_modules/sibling",
+        hidden_nm.join("sibling"),
+    )
+    .unwrap();
+
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let make_spec = || {
+        let mut spec = fixture_spec(root);
+        spec.tmpdir = scratch.path().to_path_buf();
+        spec.package_dir = own_pkg.clone();
+        spec.package_name = "evil".into();
+        spec.dependency_read_dirs = vec![declared_dep.clone()];
+        spec
+    };
+
+    for readable in [
+        own_pkg.join("index.js"),
+        own_nm.join("declared-dep/index.js"),
+        root.join("package.json"),
+    ] {
+        let (code, _, stderr) = cat_through_sandbox_with(make_spec(), &readable);
+        assert_eq!(
+            code,
+            0,
+            "{} must be readable: {}",
+            readable.display(),
+            String::from_utf8_lossy(&stderr)
+        );
+    }
+
+    for withheld in [
+        root.join(".env"),
+        src_dir.join("app.js"),
+        sibling_pkg.join("index.js"),
+        hidden_nm.join("sibling/index.js"),
+    ] {
+        let (code, stdout, _) = cat_through_sandbox_with(make_spec(), &withheld);
+        assert_ne!(
+            code,
+            0,
+            "{} must be denied by Seatbelt under project-local virtual store",
+            withheld.display()
+        );
+        assert!(stdout.is_empty(), "{} leaked bytes", withheld.display());
+    }
+}

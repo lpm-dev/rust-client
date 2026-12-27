@@ -26,7 +26,7 @@ pub(crate) fn history_store<T>(
 
 impl FileCompanion<'_> {
     fn replace_entry(&mut self, account: &CompanionAccount, value: &[u8]) -> Result<(), String> {
-        let key = Zeroizing::new(self.data_key()?);
+        let key = Zeroizing::new(self.data_key(Some(account.vault_id()), true)?);
         let sealed = seal(&key, account, value)?;
         let vault_id = account.vault_id();
         let entry = entry_name(account);

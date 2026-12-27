@@ -533,7 +533,7 @@ impl LifecycleTools {
         tools.has_nested_dependency = metadata.deps.iter().any(|edge| edge.local == metadata.name);
         let mut providers = Vec::with_capacity(metadata.deps.len());
         let mut project_providers = Vec::new();
-        let mut queue = vec![(package_dir.clone(), metadata)];
+        let mut queue = vec![(package_dir.clone(), metadata, root.clone())];
         let mut visited = HashSet::new();
         visited.insert(package_dir.clone());
         // Each granted folder with the ancestor below which its path holds
@@ -573,11 +573,11 @@ impl LifecycleTools {
                 });
                 if visited.insert(directory.clone()) {
                     tools.record_dependency(&directory, &provider);
-                    queue.push((directory, provider));
+                    queue.push((directory, provider, root.clone()));
                 }
             }
         }
-        while let Some((directory, mut metadata)) = queue.pop() {
+        while let Some((directory, mut metadata, entry_root)) = queue.pop() {
             metadata.deps.sort_unstable_by(|a, b| a.local.cmp(&b.local));
             for edge in &metadata.deps {
                 let slot = dependency_slot(&directory, &metadata.name, edge)?;
@@ -594,7 +594,7 @@ impl LifecycleTools {
                 };
                 let mut entry_link = None;
                 let mut slot_is_link = true;
-                let (provider, provider_meta) = match linked_folder_provider(&slot, &root)? {
+                let (provider, provider_meta) = match linked_folder_provider(&slot, &entry_root)? {
                     LinkedProvider::Folder(folder, meta, link) => {
                         entry_link = Some(link);
                         (without_data_volume_prefix(&folder).into_owned(), meta)
@@ -618,7 +618,7 @@ impl LifecycleTools {
                         })?;
                         let provider_meta = match entry {
                             Some((entry, meta)) if entry == provider => meta,
-                            _ => read_graph(&provider, &root)?,
+                            _ => read_graph(&provider, &entry_root)?,
                         };
                         (provider, provider_meta)
                     }
@@ -676,7 +676,7 @@ impl LifecycleTools {
                 }
                 let Some(linked_project) = linked_project else {
                     tools.record_dependency(&provider, &provider_meta);
-                    queue.push((provider, provider_meta));
+                    queue.push((provider, provider_meta, entry_root.clone()));
                     continue;
                 };
                 tools.record_identity(&provider, &provider_meta);
@@ -699,27 +699,51 @@ impl LifecycleTools {
                     if folder != project {
                         tools.read_dirs.push(project.join("node_modules"));
                     }
+                    let project_links_root =
+                        lpm_linker::v2::resolve_installed_virtual_store_root(&project)
+                            .0
+                            .canonicalize()
+                            .ok();
                     for (installed, dependency) in installed_dependencies(&project) {
-                        if dependency.starts_with(&root) {
+                        let dep_store_root = project_links_root
+                            .as_deref()
+                            .filter(|project_root| dependency.starts_with(project_root))
+                            .or_else(|| dependency.starts_with(&root).then_some(root.as_path()));
+                        if let Some(store_root) = dep_store_root {
                             if visited.insert(dependency.clone()) {
-                                let dependency_meta = read_graph(&dependency, &root)?;
+                                let dependency_meta = read_graph(&dependency, store_root)?;
                                 tools.record_dependency(&dependency, &dependency_meta);
-                                queue.push((dependency, dependency_meta));
+                                queue.push((dependency, dependency_meta, store_root.to_path_buf()));
                             }
                             continue;
                         }
-                        let (dependency, entry_meta) =
-                            match linked_folder_provider(&installed, &root) {
+                        let linked_folder = project_links_root
+                            .as_deref()
+                            .and_then(|project_root| {
+                                match linked_folder_provider(&installed, project_root) {
+                                    Ok(LinkedProvider::Folder(folder, meta, link)) => {
+                                        Some((folder, meta, link))
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .or_else(|| match linked_folder_provider(&installed, &root) {
                                 Ok(LinkedProvider::Folder(folder, meta, link)) => {
-                                    let folder = without_data_volume_prefix(&folder).into_owned();
-                                    entries_between_folders.push((folder.clone(), link));
-                                    (folder, Some(meta))
+                                    Some((folder, meta, link))
                                 }
-                                _ if workspace_folders.project_of(&dependency).is_some() => {
-                                    (dependency, None)
-                                }
-                                _ => continue,
-                            };
+                                _ => None,
+                            });
+                        let (dependency, entry_meta) = match linked_folder {
+                            Some((folder, meta, link)) => {
+                                let folder = without_data_volume_prefix(&folder).into_owned();
+                                entries_between_folders.push((folder.clone(), link));
+                                (folder, Some(meta))
+                            }
+                            None if workspace_folders.project_of(&dependency).is_some() => {
+                                (dependency, None)
+                            }
+                            None => continue,
+                        };
                         if !visited.insert(dependency.clone()) {
                             continue;
                         }

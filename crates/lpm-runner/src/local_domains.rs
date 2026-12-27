@@ -534,43 +534,46 @@ fn write_hosts_file_atomic(path: &Path, content: &str) -> Result<(), String> {
         .map_err(|err| format!("replace hosts file {}: {err}", path.display()))
 }
 
+fn strip_line_ending(raw_line: &str) -> &str {
+    raw_line
+        .strip_suffix("\r\n")
+        .or_else(|| raw_line.strip_suffix('\n'))
+        .unwrap_or(raw_line)
+}
+
 fn upsert_managed_hosts_block(
     content: &str,
     block_id: &str,
     hosts: &[String],
 ) -> Result<String, String> {
     let newline = preferred_newline(content);
-    let without_existing = remove_managed_hosts_block_with_newline(content, block_id, newline)?;
+    let without_existing = remove_managed_hosts_block(content, block_id)?;
     let block = render_managed_hosts_block(block_id, hosts, newline);
-    let trimmed = without_existing.trim_end_matches(['\r', '\n']);
-    Ok(if trimmed.is_empty() {
-        block
-    } else {
-        format!("{trimmed}{newline}{newline}{block}")
-    })
+    if without_existing.is_empty() {
+        return Ok(block);
+    }
+    let mut out = without_existing;
+    if !out.ends_with('\n') {
+        out.push_str(newline);
+    }
+    out.push_str(newline);
+    out.push_str(&block);
+    Ok(out)
 }
 
 fn remove_managed_hosts_block(content: &str, block_id: &str) -> Result<String, String> {
-    remove_managed_hosts_block_with_newline(content, block_id, preferred_newline(content))
-}
-
-fn remove_all_managed_hosts_blocks(content: &str) -> Result<(String, usize), String> {
-    remove_all_managed_hosts_blocks_with_newline(content, preferred_newline(content))
-}
-
-fn remove_managed_hosts_block_with_newline(
-    content: &str,
-    block_id: &str,
-    newline: &str,
-) -> Result<String, String> {
     validate_managed_hosts_blocks(content)?;
     let begin = managed_hosts_begin(block_id);
     let end = managed_hosts_end(block_id);
     let mut out: Vec<&str> = Vec::new();
     let mut in_block = false;
-    for line in content.lines() {
+    for raw_line in content.split_inclusive('\n') {
+        let line = strip_line_ending(raw_line);
         if line == begin {
-            if out.last().is_some_and(|previous| previous.is_empty()) {
+            if out
+                .last()
+                .is_some_and(|previous| strip_line_ending(previous).is_empty())
+            {
                 out.pop();
             }
             in_block = true;
@@ -582,25 +585,19 @@ fn remove_managed_hosts_block_with_newline(
             }
             continue;
         }
-        out.push(line);
+        out.push(raw_line);
     }
-    let mut rendered = out.join(newline);
-    if !rendered.is_empty() {
-        rendered.push_str(newline);
-    }
-    Ok(rendered)
+    Ok(out.concat())
 }
 
-fn remove_all_managed_hosts_blocks_with_newline(
-    content: &str,
-    newline: &str,
-) -> Result<(String, usize), String> {
+fn remove_all_managed_hosts_blocks(content: &str) -> Result<(String, usize), String> {
     validate_managed_hosts_blocks(content)?;
     let mut out: Vec<&str> = Vec::new();
     let mut in_block = None::<String>;
     let mut removed = 0usize;
 
-    for line in content.lines() {
+    for raw_line in content.split_inclusive('\n') {
+        let line = strip_line_ending(raw_line);
         if let Some(block_id) = in_block.as_deref() {
             if line == managed_hosts_end(block_id) {
                 in_block = None;
@@ -609,7 +606,10 @@ fn remove_all_managed_hosts_blocks_with_newline(
         }
 
         if let Some(block_id) = parse_managed_hosts_begin(line) {
-            if out.last().is_some_and(|previous| previous.is_empty()) {
+            if out
+                .last()
+                .is_some_and(|previous| strip_line_ending(previous).is_empty())
+            {
                 out.pop();
             }
             in_block = Some(block_id.to_string());
@@ -617,7 +617,7 @@ fn remove_all_managed_hosts_blocks_with_newline(
             continue;
         }
 
-        out.push(line);
+        out.push(raw_line);
     }
 
     if let Some(block_id) = in_block {
@@ -626,11 +626,7 @@ fn remove_all_managed_hosts_blocks_with_newline(
         ));
     }
 
-    let mut rendered = out.join(newline);
-    if !rendered.is_empty() {
-        rendered.push_str(newline);
-    }
-    Ok((rendered, removed))
+    Ok((out.concat(), removed))
 }
 
 fn remove_stale_managed_hosts_blocks(content: &str) -> Result<String, String> {
@@ -642,25 +638,25 @@ fn remove_stale_managed_hosts_blocks_with(
     mut process_identity: impl FnMut(u32) -> Option<crate::ports::ProcessIdentity>,
 ) -> Result<String, String> {
     validate_managed_hosts_blocks(content)?;
-    let newline = preferred_newline(content);
     let mut out = Vec::new();
     let mut managed_block = None::<(&str, bool)>;
 
-    for line in content.lines() {
+    for raw_line in content.split_inclusive('\n') {
+        let line = strip_line_ending(raw_line);
         if let Some((block_id, stale)) = managed_block {
             if line == managed_hosts_end(block_id) {
                 if !stale {
-                    out.push(line);
+                    out.push(raw_line);
                 }
                 managed_block = None;
             } else if !stale {
-                out.push(line);
+                out.push(raw_line);
             }
             continue;
         }
 
         let Some(block_id) = parse_managed_hosts_begin(line) else {
-            out.push(line);
+            out.push(raw_line);
             continue;
         };
         let stale = parse_managed_hosts_owner(block_id).is_some_and(|(pid, expected_identity)| {
@@ -669,8 +665,11 @@ fn remove_stale_managed_hosts_blocks_with(
             })
         });
         if !stale {
-            out.push(line);
-        } else if out.last().is_some_and(|previous| previous.is_empty()) {
+            out.push(raw_line);
+        } else if out
+            .last()
+            .is_some_and(|previous| strip_line_ending(previous).is_empty())
+        {
             out.pop();
         }
         managed_block = Some((block_id, stale));
@@ -682,11 +681,7 @@ fn remove_stale_managed_hosts_blocks_with(
         ));
     }
 
-    let mut rendered = out.join(newline);
-    if !rendered.is_empty() {
-        rendered.push_str(newline);
-    }
-    Ok(rendered)
+    Ok(out.concat())
 }
 
 fn parse_managed_hosts_owner(block_id: &str) -> Option<(u32, &str)> {
@@ -712,10 +707,9 @@ fn render_managed_hosts_block(block_id: &str, hosts: &[String], newline: &str) -
 }
 
 fn preferred_newline(content: &str) -> &'static str {
-    if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
+    match content.find('\n') {
+        Some(idx) if idx > 0 && content.as_bytes()[idx - 1] == b'\r' => "\r\n",
+        _ => "\n",
     }
 }
 
@@ -1379,6 +1373,52 @@ mod tests {
         })
         .unwrap();
         assert_eq!(std::fs::read_to_string(&backup).unwrap(), "first backup");
+    }
+
+    #[test]
+    fn hosts_upsert_and_remove_preserve_mixed_line_endings_and_trailing_blank_lines() {
+        let original = "127.0.0.1 localhost\n10.0.0.1 windows-box\r\n192.168.1.1 router\n\n\n";
+        let hosts = vec!["app.test".to_string()];
+
+        let updated = upsert_managed_hosts_block(original, "proj-1", &hosts).unwrap();
+        assert!(
+            updated.starts_with(original),
+            "existing mixed LF/CRLF lines and trailing blank lines must stay verbatim: {updated:?}"
+        );
+        // New managed lines follow the first line's LF ending, not the single CRLF line.
+        assert!(
+            updated.contains("# >>> lpm:proj-1 >>>\n127.0.0.1 app.test\n# <<< lpm:proj-1 <<<\n"),
+            "managed block should use LF based on first line: {updated:?}"
+        );
+
+        let restored = remove_managed_hosts_block(&updated, "proj-1").unwrap();
+        assert_eq!(
+            restored, original,
+            "removing managed block must restore exact trailing blank lines and endings"
+        );
+
+        // Second cycle must remain idempotent without consuming blank lines.
+        let updated_again = upsert_managed_hosts_block(&restored, "proj-1", &hosts).unwrap();
+        let restored_again = remove_managed_hosts_block(&updated_again, "proj-1").unwrap();
+        assert_eq!(restored_again, original);
+    }
+
+    #[test]
+    fn hosts_upsert_and_remove_preserve_pure_newline_hosts_files() {
+        let hosts = vec!["app.test".to_string()];
+
+        for original in ["", "\n", "\n\n", "\r\n", "\r\n\r\n"] {
+            let updated = upsert_managed_hosts_block(original, "proj-1", &hosts).unwrap();
+            let restored = remove_managed_hosts_block(&updated, "proj-1").unwrap();
+            assert_eq!(
+                restored, original,
+                "pure-newline hosts file {original:?} must round-trip cleanly (updated: {updated:?})"
+            );
+
+            let updated_again = upsert_managed_hosts_block(&restored, "proj-1", &hosts).unwrap();
+            let restored_again = remove_managed_hosts_block(&updated_again, "proj-1").unwrap();
+            assert_eq!(restored_again, original);
+        }
     }
 
     #[cfg(windows)]

@@ -265,13 +265,13 @@ fn set_project_exclusions(
             let lpm = lpm.as_object_mut().ok_or_else(|| {
                 LpmError::PackageJson("package.json > lpm must be an object".into())
             })?;
-            lpm.remove(PROJECT_KEY);
+            lpm.shift_remove(PROJECT_KEY);
             lpm.is_empty()
         } else {
             false
         };
         if remove_lpm {
-            root.remove("lpm");
+            root.shift_remove("lpm");
         }
         return Ok(());
     }
@@ -286,10 +286,14 @@ fn set_project_exclusions(
 }
 
 fn write_project_manifest(path: &Path, manifest: &serde_json::Value) -> Result<(), LpmError> {
-    let content = serde_json::to_string_pretty(manifest).map_err(|error| {
-        LpmError::PackageJson(format!("failed to serialize package.json: {error}"))
-    })?;
-    lpm_common::write_file_atomic(path, format!("{content}\n")).map_err(LpmError::Io)
+    let original =
+        lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES).ok();
+    let content = match original.as_deref() {
+        Some(orig) => lpm_common::json_edit::format_json_like_original(orig, manifest),
+        None => serde_json::to_string_pretty(manifest).map(|s| format!("{s}\n")),
+    }
+    .map_err(|error| LpmError::PackageJson(format!("failed to serialize package.json: {error}")))?;
+    lpm_common::write_file_atomic(path, content).map_err(LpmError::Io)
 }
 
 fn read_user_config(path: &Path) -> Result<toml::Value, LpmError> {

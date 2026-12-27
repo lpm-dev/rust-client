@@ -913,10 +913,17 @@ async fn skills_are_read_from_the_package_lpm_verified_not_its_node_modules_copy
         .path()
         .join("node_modules/browser-tool/skills/browser-tool/SKILL.md");
     let original = std::fs::read_to_string(&installed).unwrap();
+    // Break any non-CoW Linux hardlink before writing so the test edits only the
+    // node_modules copy and leaves the immutable global store object untouched.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&installed, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(
+            installed.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::remove_file(&installed).unwrap();
     }
     std::fs::write(&installed, format!("{original}\nEdited after install.\n")).unwrap();
 

@@ -222,8 +222,83 @@ where
         return args;
     }
     move_leading_recursive_flag_after_install(&mut args);
+    hoist_bundle_flags_before_positionals(&mut args);
     insert_run_file_command_for_naked_source(&mut args);
+    insert_passthrough_separator_for_child_commands(&mut args);
     args
+}
+
+fn bundle_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
+    match arg.to_str()? {
+        "--all" | "--affected" | "--fail-if-no-match" | "--json" => Some(1),
+        "--entry"
+        | "--out-dir"
+        | "--filter"
+        | "--filter-prod"
+        | "--base"
+        | "--changed-files-ignore-pattern"
+        | "--test-pattern" => Some(2),
+        value
+            if value.starts_with("--entry=")
+                || value.starts_with("--out-dir=")
+                || value.starts_with("--filter=")
+                || value.starts_with("--filter-prod=")
+                || value.starts_with("--base=")
+                || value.starts_with("--changed-files-ignore-pattern=")
+                || value.starts_with("--test-pattern=") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// Move LPM-specific `lpm bundle` flags placed after positional entry arguments
+/// (and before `--`) ahead of those positionals so `BundleArgs`'s
+/// `trailing_var_arg` does not forward LPM-only flags like `--out-dir` to
+/// rolldown, while leaving rolldown flags (`--sourcemap`, `--format`, `-v`,
+/// etc.) and incomplete trailing value flags untouched.
+fn hoist_bundle_flags_before_positionals(args: &mut Vec<std::ffi::OsString>) {
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_os_str();
+        if arg == std::ffi::OsStr::new("--") {
+            return;
+        }
+        if let Some(skip) = top_level_global_flag_width(arg) {
+            index += skip;
+            continue;
+        }
+        if arg != std::ffi::OsStr::new("bundle") {
+            return;
+        }
+        let sub_start = index + 1;
+        let mut cursor = sub_start;
+        let mut hoisted = Vec::new();
+        let mut rest = Vec::new();
+        while cursor < args.len() {
+            let token = args[cursor].as_os_str();
+            if token == std::ffi::OsStr::new("--") {
+                rest.extend_from_slice(&args[cursor..]);
+                break;
+            }
+            if let Some(width) = bundle_flag_width(token)
+                && cursor + width <= args.len()
+                && (width == 1 || args[cursor + 1].as_os_str() != std::ffi::OsStr::new("--"))
+            {
+                let end = cursor + width;
+                hoisted.extend_from_slice(&args[cursor..end]);
+                cursor = end;
+            } else {
+                rest.push(args[cursor].clone());
+                cursor += 1;
+            }
+        }
+        args.truncate(sub_start);
+        args.extend(hoisted);
+        args.extend(rest);
+        return;
+    }
 }
 
 fn move_leading_recursive_flag_after_install(args: &mut Vec<std::ffi::OsString>) {
@@ -305,12 +380,161 @@ fn top_level_global_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
 
 fn run_file_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--watch" | "--no-env-check" | "--no-verify-deps" | "--plain-node" | "--no-augment" => {
-            Some(1)
-        }
+        "--watch" | "--no-env-check" | "--no-verify-deps" | "--plain-node" | "--no-augment"
+        | "--scrub-env" => Some(1),
         "--env" => Some(2),
         value if value.starts_with("--env=") => Some(1),
         _ => None,
+    }
+}
+
+fn exec_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
+    match arg.to_str()? {
+        "--no-env-check" | "--no-verify-deps" | "--scrub-env" => Some(1),
+        "--env" => Some(2),
+        value if value.starts_with("--env=") => Some(1),
+        _ => None,
+    }
+}
+
+fn test_or_bench_flag_width(arg: &std::ffi::OsStr, is_test: bool) -> Option<usize> {
+    match arg.to_str()? {
+        "--all" | "--affected" | "--fail-if-no-match" | "--no-verify-deps" | "--json"
+        | "--insecure" => Some(1),
+        "--scrub-env" if is_test => Some(1),
+        "--filter"
+        | "--filter-prod"
+        | "--base"
+        | "--changed-files-ignore-pattern"
+        | "--test-pattern"
+        | "--workspace-concurrency"
+        | "--registry"
+        | "--token"
+        | "--color" => Some(2),
+        value
+            if value.starts_with("--filter=")
+                || value.starts_with("--filter-prod=")
+                || value.starts_with("--base=")
+                || value.starts_with("--changed-files-ignore-pattern=")
+                || value.starts_with("--test-pattern=")
+                || value.starts_with("--workspace-concurrency=")
+                || value.starts_with("--registry=")
+                || value.starts_with("--token=")
+                || value.starts_with("--color=") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+/// Prevent global LPM flags like `-v`, `-V`, `--version`, `--json`, and `--verbose`
+/// from intercepting arguments intended for the child binary or runner invoked by
+/// `lpm exec`, `lpm <file>`, `lpm test`, and `lpm bench`.
+fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsString>) {
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_os_str();
+        if arg == std::ffi::OsStr::new("--") {
+            return;
+        }
+        if let Some(skip) = top_level_global_flag_width(arg) {
+            index += skip;
+            continue;
+        }
+        let Some(subcommand) = arg.to_str() else {
+            return;
+        };
+        let mut cursor = index + 1;
+        match subcommand {
+            "exec" => {
+                while cursor < args.len() {
+                    let token = args[cursor].as_os_str();
+                    if token == std::ffi::OsStr::new("--")
+                        || matches!(token.to_str(), Some("-h" | "--help"))
+                    {
+                        return;
+                    }
+                    if let Some(skip) =
+                        exec_flag_width(token).or_else(|| top_level_global_flag_width(token))
+                    {
+                        cursor += skip;
+                        continue;
+                    }
+                    // If an unrecognized flag appears before the command name
+                    // (e.g. `lpm exec --unknown --json`), let clap report the
+                    // error without hiding trailing `--json`.
+                    if token.to_str().is_some_and(|s| s.starts_with('-')) {
+                        return;
+                    }
+                    let mut sep_pos = cursor + 1;
+                    while sep_pos < args.len() {
+                        let trailing = args[sep_pos].as_os_str();
+                        if trailing == std::ffi::OsStr::new("--") {
+                            return;
+                        }
+                        if let Some(skip) = exec_flag_width(trailing) {
+                            sep_pos += skip;
+                            continue;
+                        }
+                        args.insert(sep_pos, std::ffi::OsString::from("--"));
+                        return;
+                    }
+                    return;
+                }
+                return;
+            }
+            "__run-file" => {
+                while cursor < args.len() {
+                    let token = args[cursor].as_os_str();
+                    if token == std::ffi::OsStr::new("--")
+                        || matches!(token.to_str(), Some("-h" | "--help"))
+                    {
+                        return;
+                    }
+                    if let Some(skip) =
+                        run_file_flag_width(token).or_else(|| top_level_global_flag_width(token))
+                    {
+                        cursor += skip;
+                        continue;
+                    }
+                    let mut sep_pos = cursor + 1;
+                    while sep_pos < args.len() {
+                        let trailing = args[sep_pos].as_os_str();
+                        if trailing == std::ffi::OsStr::new("--") {
+                            return;
+                        }
+                        if let Some(skip) = run_file_flag_width(trailing) {
+                            sep_pos += skip;
+                            continue;
+                        }
+                        args.insert(sep_pos, std::ffi::OsString::from("--"));
+                        return;
+                    }
+                    return;
+                }
+                return;
+            }
+            "test" | "bench" => {
+                let is_test = subcommand == "test";
+                while cursor < args.len() {
+                    let token = args[cursor].as_os_str();
+                    if token == std::ffi::OsStr::new("--")
+                        || matches!(token.to_str(), Some("-h" | "--help"))
+                    {
+                        return;
+                    }
+                    if let Some(skip) = test_or_bench_flag_width(token, is_test) {
+                        cursor += skip;
+                        continue;
+                    }
+                    args.insert(cursor, std::ffi::OsString::from("--"));
+                    return;
+                }
+                return;
+            }
+            _ => return,
+        }
     }
 }
 
@@ -2127,5 +2351,153 @@ mod tests {
             !help.contains("internal-session-tunnel"),
             "hidden internal subcommand must not appear in top-level --help"
         );
+    }
+
+    #[test]
+    fn child_command_args_preserve_flags_without_global_interception() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        let exec_cli = parse(&["lpm", "exec", "tsc", "-v", "--json"]);
+        assert!(!exec_cli.version_flag);
+        assert!(!exec_cli.json);
+        match exec_cli.command {
+            Some(Commands::Exec(args)) => {
+                assert_eq!(args.command, "tsc");
+                assert_eq!(args.args, vec!["-v", "--json"]);
+            }
+            _ => panic!("expected Exec command"),
+        }
+
+        let exec_trailing_lpm =
+            parse(&["lpm", "exec", "scoped-tool", "--env=release", "--scrub-env"]);
+        match exec_trailing_lpm.command {
+            Some(Commands::Exec(args)) => {
+                assert_eq!(args.command, "scoped-tool");
+                assert_eq!(args.env.as_deref(), Some("release"));
+                assert!(args.scrub_env);
+                assert!(args.args.is_empty());
+            }
+            _ => panic!("expected Exec command"),
+        }
+
+        let file_help = parse(&["lpm", "script.ts", "--help"]);
+        match file_help.command {
+            Some(Commands::RunFile(args)) => {
+                assert_eq!(args.file, "script.ts");
+                assert_eq!(args.args, vec!["--help"]);
+            }
+            _ => panic!("expected RunFile command"),
+        }
+
+        let file_cli = parse(&["lpm", "script.ts", "-v", "--json"]);
+        assert!(!file_cli.version_flag);
+        assert!(!file_cli.json);
+        match file_cli.command {
+            Some(Commands::RunFile(args)) => {
+                assert_eq!(args.file, "script.ts");
+                assert_eq!(args.args, vec!["-v", "--json"]);
+            }
+            _ => panic!("expected RunFile command"),
+        }
+
+        let test_cli = parse(&["lpm", "test", "--filter", "app", "-v", "--verbose"]);
+        assert!(!test_cli.version_flag);
+        match test_cli.command {
+            Some(Commands::Test(args)) => {
+                assert_eq!(args.filter, vec!["app"]);
+                assert_eq!(args.args, vec!["-v", "--verbose"]);
+            }
+            _ => panic!("expected Test command"),
+        }
+
+        let test_json_cli = parse(&["lpm", "test", "--json"]);
+        assert!(test_json_cli.json);
+        match test_json_cli.command {
+            Some(Commands::Test(args)) => assert!(args.args.is_empty()),
+            _ => panic!("expected Test command"),
+        }
+    }
+
+    #[test]
+    fn bundle_hoists_lpm_flags_without_breaking_rolldown_flags_or_missing_values() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        let out_dir_cli = parse(&[
+            "lpm",
+            "bundle",
+            "src/a.js",
+            "--out-dir",
+            "out",
+            "--",
+            "--out-dir",
+            "passthrough",
+        ]);
+        match out_dir_cli.command {
+            Some(Commands::Bundle(args)) => {
+                assert_eq!(args.out_dir.as_deref(), Some("out"));
+                assert_eq!(
+                    args.args,
+                    vec!["src/a.js", "--", "--out-dir", "passthrough"]
+                );
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let rolldown_passthrough = parse(&[
+            "lpm",
+            "bundle",
+            "src/a.js",
+            "--sourcemap",
+            "inline",
+            "--format",
+            "umd",
+            "-v",
+        ]);
+        assert!(!rolldown_passthrough.version_flag);
+        match rolldown_passthrough.command {
+            Some(Commands::Bundle(args)) => {
+                assert!(!args.sourcemap);
+                assert_eq!(
+                    args.args,
+                    vec!["src/a.js", "--sourcemap", "inline", "--format", "umd", "-v"]
+                );
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let missing_val = parse(&["lpm", "bundle", "src/a.js", "--out-dir"]);
+        match missing_val.command {
+            Some(Commands::Bundle(args)) => {
+                assert!(
+                    args.out_dir.is_none(),
+                    "trailing --out-dir without a value must not swallow src/a.js"
+                );
+                assert_eq!(args.args, vec!["src/a.js", "--out-dir"]);
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let boundary = parse(&["lpm", "bundle", "src/a.js", "--out-dir", "--", "--json"]);
+        assert!(
+            !boundary.json,
+            "--out-dir before -- must not swallow -- and hoist --json past --"
+        );
+        match boundary.command {
+            Some(Commands::Bundle(args)) => {
+                assert!(args.out_dir.is_none());
+                assert_eq!(args.args, vec!["src/a.js", "--out-dir", "--", "--json"]);
+            }
+            _ => panic!("expected Bundle command"),
+        }
     }
 }

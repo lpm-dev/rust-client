@@ -606,9 +606,16 @@ where
 
 /// The error for a registry answer that isn't the JSON `context` expected.
 fn json_parse_error(context: &str, error: &serde_json::Error) -> LpmError {
+    let summary = json_error_without_values(error);
+    let html_hint = if error.is_syntax()
+        && ((error.line() == 1 && error.column() == 1) || summary.starts_with("expected value"))
+    {
+        " (if the server returned an HTML page instead of JSON, a proxy, firewall, login page or mirror may have answered)"
+    } else {
+        ""
+    };
     LpmError::Registry(format!(
-        "{context}: failed to parse JSON: {}",
-        json_error_without_values(error)
+        "{context}: failed to parse JSON: {summary}{html_hint}"
     ))
 }
 

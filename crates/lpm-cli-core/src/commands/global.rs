@@ -19,10 +19,7 @@ pub(crate) use local_transaction::{pending as local_link_pending, recover as rec
 const LOCAL_LINK_SPEC_PREFIX: &str = "link:";
 const GLOBAL_OUTDATED_METADATA_CONCURRENCY: usize = 4;
 
-/// Subcommands of `lpm global`. Defined here (not in `main.rs`) so the
-/// dispatcher and the implementation share the same type without needing
-/// `crate::main::*` imports — `main` is a binary entry point and isn't
-/// addressable as a module from sibling files.
+/// Subcommands for managing globally installed packages (`lpm global`).
 #[derive(Debug, clap::Subcommand)]
 pub enum GlobalCmd {
     /// List globally-installed packages with their active versions and exposed commands.
@@ -236,7 +233,10 @@ async fn run_list_outdated(
         return Ok(());
     }
 
-    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(&root.global_root())?;
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+        &root.global_root(),
+        Some(client.base_url()),
+    )?;
     let reads = crate::commands::registry_reads::RegistryReads {
         lpm: !lpm_names.is_empty(),
         npm: npm_names.iter().any(|name| {

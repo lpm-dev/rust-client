@@ -1378,3 +1378,81 @@ fn migrate_translates_turbo_json_tasks_and_restores_on_rollback() {
         "rollback must remove lpm.json created during migration"
     );
 }
+
+#[tokio::test]
+async fn migrate_preserves_locked_versions_that_satisfy_manifest_ranges() {
+    use support::lpm_with_registry;
+    use support::mock_registry::{MockRegistry, make_tarball_from_pkg_json};
+
+    let project = TempProject::empty(
+        r#"{"name":"migrate-keep","version":"1.0.0","dependencies":{"mig-pkg":"^1.0.0"}}"#,
+    );
+    let mock = MockRegistry::start().await;
+    let t100 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "mig-pkg", "version": "1.0.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.0.0';\n")],
+    );
+    let t120 = make_tarball_from_pkg_json(
+        serde_json::json!({"name": "mig-pkg", "version": "1.2.0", "main": "index.js"}),
+        &[("index.js", b"module.exports = '1.2.0';\n")],
+    );
+    mock.with_full_package_metadata(
+        "mig-pkg",
+        "1.2.0",
+        &[
+            ("1.0.0", serde_json::json!({}), Some(t100.clone())),
+            ("1.2.0", serde_json::json!({}), Some(t120)),
+        ],
+    )
+    .await;
+    let sri_100 = lpm_store::compute_sri_hash(&t100);
+    project.write_file(
+        "package-lock.json",
+        &serde_json::json!({
+            "name": "migrate-keep",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {
+                    "name": "migrate-keep",
+                    "version": "1.0.0",
+                    "dependencies": { "mig-pkg": "^1.0.0" }
+                },
+                "node_modules/mig-pkg": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.npmjs.org/mig-pkg/-/mig-pkg-1.0.0.tgz",
+                    "integrity": sri_100
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(["migrate", "--no-npmrc", "--no-ci", "--force", "--json"])
+        .output()
+        .expect("run lpm migrate --json");
+    assert!(
+        out.status.success(),
+        "migrate must succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+    assert_eq!(
+        json["locked_versions_kept"],
+        serde_json::json!(1),
+        "{json:#}"
+    );
+    assert_eq!(
+        json["locked_versions_changed"],
+        serde_json::json!(0),
+        "{json:#}"
+    );
+    let lock = lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    assert_eq!(
+        lock.find_package("mig-pkg").unwrap().version,
+        "1.0.0",
+        "migrate must preserve locked 1.0.0 instead of upgrading to 1.2.0"
+    );
+}

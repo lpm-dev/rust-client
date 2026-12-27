@@ -395,6 +395,13 @@ fn select_version_from_info(
                 ))
             }
         }
+        lpm_resolver::ExperimentalVersionSelection::BlockedByFirewall(failure) => {
+            if request.optional {
+                Ok(None)
+            } else {
+                Err(failure.into_lpm_error(&request.target_name, None))
+            }
+        }
     }
 }
 

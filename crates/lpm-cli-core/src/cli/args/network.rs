@@ -60,9 +60,8 @@ pub(crate) struct RunArgs {
     /// git ref (`[origin/main]`), forward closure (`foo...`, `foo^...`),
     /// reverse closure (`...foo`, `...^foo`), exclusion (`!foo`).
     ///
-    /// Note: removed the legacy substring matcher per design
-    /// decision D2. `--filter core` no longer matches `@babel/core` —
-    /// write `--filter '*/core'` for that.
+    /// Bare names match package names exactly; use `--filter '*/core'`
+    /// to match a scoped package by suffix.
     #[arg(long, value_parser = super::parsers::parse_workspace_filter)]
     pub(crate) filter: Vec<String>,
 
@@ -108,6 +107,10 @@ pub(crate) struct RunArgs {
     #[arg(long, requires = "scripts")]
     pub(crate) no_verify_deps: bool,
 
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long, requires = "scripts")]
+    pub(crate) scrub_env: bool,
+
     /// Re-run on file changes.
     #[arg(long, conflicts_with = "workspace_selection", requires = "scripts")]
     pub(crate) watch: bool,
@@ -130,6 +133,10 @@ pub(crate) struct ExecArgs {
     /// Skip checking whether installed dependencies are up to date before executing.
     #[arg(long)]
     pub(crate) no_verify_deps: bool,
+
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
 
     /// Project-local binary to execute.
     #[arg(value_parser = super::parsers::parse_local_bin_name)]
@@ -157,6 +164,10 @@ pub(crate) struct RunFileArgs {
     #[arg(long)]
     pub(crate) no_verify_deps: bool,
 
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
+
     /// Disable LPM's TypeScript runtime preload and child Node propagation.
     #[arg(long = "plain-node", alias = "no-augment")]
     pub(crate) plain_node: bool,
@@ -166,7 +177,7 @@ pub(crate) struct RunFileArgs {
     pub(crate) watch: bool,
 
     /// Extra arguments passed to the file. Use -- to separate from lpm flags.
-    #[arg(num_args = 0..)]
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub(crate) args: Vec<String>,
 }
 

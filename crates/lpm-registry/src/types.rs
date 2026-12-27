@@ -718,6 +718,40 @@ impl VersionMetadata {
         self.dist.as_ref()?.tarball.as_deref()
     }
 
+    /// Whether the registry marks this version deprecated (a non-empty string
+    /// or `true`; `false`, `null`, and empty strings are treated as active).
+    #[inline]
+    pub fn is_deprecated(&self) -> bool {
+        match self.deprecated.as_ref() {
+            Some(serde_json::Value::String(s)) => !s.trim().is_empty(),
+            Some(serde_json::Value::Bool(b)) => *b,
+            _ => false,
+        }
+    }
+
+    /// Returns the deprecation reason if the registry marks this version deprecated.
+    #[inline]
+    pub fn deprecation_message(&self) -> Option<&str> {
+        match self.deprecated.as_ref() {
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+            Some(serde_json::Value::Bool(true)) => return Some("deprecated"),
+            _ => {}
+        }
+        if self
+            .publication_status
+            .as_deref()
+            .is_some_and(|status| status.eq_ignore_ascii_case("deprecated"))
+        {
+            return Some("deprecated");
+        }
+        None
+    }
+
     /// Whether this record may be a Linux native build whose `libc` an
     /// abbreviated packument dropped; see
     /// [`lpm_common::platform::libc_restriction_may_be_missing`].
@@ -3300,5 +3334,33 @@ mod tests {
             }
             other => panic!("expected LpmError::Registry, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn is_deprecated_ignores_publication_status_while_deprecation_message_reports_it() {
+        let status_only: VersionMetadata = serde_json::from_str(
+            r#"{
+                "name": "demo",
+                "version": "1.0.0",
+                "publicationStatus": "deprecated"
+            }"#,
+        )
+        .unwrap();
+        assert!(
+            !status_only.is_deprecated(),
+            "is_deprecated must stay scoped to npm deprecated field so resolver behavior is unchanged"
+        );
+        assert_eq!(status_only.deprecation_message(), Some("deprecated"));
+
+        let with_reason: VersionMetadata = serde_json::from_str(
+            r#"{
+                "name": "demo",
+                "version": "1.0.0",
+                "deprecated": "use v2 instead"
+            }"#,
+        )
+        .unwrap();
+        assert!(with_reason.is_deprecated());
+        assert_eq!(with_reason.deprecation_message(), Some("use v2 instead"));
     }
 }

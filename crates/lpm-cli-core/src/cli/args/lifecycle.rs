@@ -104,6 +104,11 @@ pub(crate) struct InstallArgs {
     #[arg(long)]
     pub(crate) force: bool,
 
+    /// Ignore locked versions in lpm.lock and resolve to the newest versions
+    /// that satisfy package.json ranges.
+    #[arg(long, conflicts_with_all = ["frozen_lockfile", "offline", "packages", "global"])]
+    pub(crate) update: bool,
+
     /// Allow recently published packages (skip minimumReleaseAge check).
     #[arg(long)]
     pub(crate) allow_new: bool,
@@ -139,6 +144,16 @@ pub(crate) struct InstallArgs {
     /// overriding project or user config.
     #[arg(long, conflicts_with = "strict_peer_dependencies")]
     pub(crate) no_strict_peer_dependencies: bool,
+
+    /// Disable the hidden private fallback `node_modules/.lpm/node_modules/`
+    /// so packages can only resolve explicitly declared dependencies and peers.
+    #[arg(long, conflicts_with = "no_strict_hoist")]
+    pub(crate) strict_hoist: bool,
+
+    /// Keep the hidden private fallback `node_modules/.lpm/node_modules/`
+    /// enabled for this install, overriding project, `.npmrc`, or user config.
+    #[arg(long, conflicts_with = "strict_hoist")]
+    pub(crate) no_strict_hoist: bool,
 
     /// Override the minimumReleaseAge cooldown for this install only.
     /// Accepts `<N>m` (minutes), `<N>h` (hours), `<N>d` (days), or plain `<N>` seconds.
@@ -226,14 +241,12 @@ pub(crate) struct InstallArgs {
     /// are passed, `-all` wins and the per-package list is ignored
     /// (verification is suppressed entirely for this invocation).
     ///
-    /// This is the **per-invocation** opt-out and is loud at
-    /// install time (`tracing::warn`). For a persistent fleet-
-    /// wide posture (corporate-firewalled Rekor egress, air-
-    /// gapped environments), prefer the operator-scoped knob:
-    /// `[sigstore] verify = "off"` in `~/.lpm/config.toml`, or
-    /// `lpm config sigstore --set off`. Those persisted knobs
-    /// surface the degraded posture in `lpm doctor` so it
-    /// isn't forgotten.
+    /// This is a per-invocation opt-out and prints a warning at install
+    /// time. For a persistent fleet-wide posture (corporate-firewalled
+    /// Rekor egress, air-gapped environments), prefer the operator-scoped
+    /// knob: `[sigstore] verify = "off"` in `~/.lpm/config.toml`, or
+    /// `lpm config sigstore --set off`. Those persisted knobs surface the
+    /// degraded posture in `lpm doctor` so it isn't forgotten.
     #[arg(long)]
     pub(crate) unverified_provenance_all: bool,
 
@@ -245,8 +258,7 @@ pub(crate) struct InstallArgs {
     /// distinction is whether transitive deps are hoisted within shared
     /// link entries (hoisted) or only through each consumer's own siblings
     /// (isolated). Hoisted mode does not flatten every transitive to
-    /// the project root. Unknown values are rejected by clap at parse
-    /// time. Overrides `package.json > lpm > linker`,
+    /// the project root. Overrides `package.json > lpm > linker`,
     /// `~/.lpm/config.toml > linker`, and `LPM_LINKER`.
     #[arg(long, value_enum)]
     pub(crate) linker: Option<LinkerCli>,
@@ -765,8 +777,7 @@ pub(crate) struct UpgradeArgs {
     /// Force interactive mode even without a TTY.
     #[arg(long, short = 'i', conflicts_with_all = ["yes", "major"])]
     pub(crate) interactive: bool,
-    /// Skip interactive prompts (today's behavior). Useful to
-    /// force non-interactive when at a TTY.
+    /// Skip interactive prompts. Useful to force non-interactive mode at a TTY.
     #[arg(long, short = 'y')]
     pub(crate) yes: bool,
     /// Prefer cached registry metadata (up to 24h stale) before revalidating over the network.
@@ -978,6 +989,24 @@ pub(crate) struct RebuildArgs {
     /// `lpm install --no-engine-strict` for the precedence chain.
     #[arg(long)]
     pub(crate) no_engine_strict: bool,
+
+    /// Trust strict hash-pinned `lpm.trustedDependencies` committed in `package.json`
+    /// (verified against `lpm.lock` SRI integrity; blocked on initialized workstations
+    /// unless unlocked; never weakens sandbox containment).
+    #[arg(
+        long = "trust-committed-approvals",
+        id = "rebuild_trust_committed_approvals"
+    )]
+    pub(crate) trust_committed_approvals: bool,
+
+    /// Pin the expected SHA-256 hash of the project's committed strict
+    /// `lpm.trustedDependencies` manifest (implies `--trust-committed-approvals`).
+    #[arg(
+        long = "trust-manifest-hash",
+        id = "rebuild_trust_manifest_hash",
+        value_name = "SHA256"
+    )]
+    pub(crate) trust_manifest_hash: Option<String>,
 }
 
 #[derive(Args)]

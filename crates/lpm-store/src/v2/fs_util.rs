@@ -65,33 +65,68 @@ pub(crate) fn create_tmp_dir_locked(path: &Path) -> std::io::Result<()> {
 /// No-op on platforms without POSIX modes, where the perms knob does
 /// not apply.
 pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
-    let metadata = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !is_symlink_or_junction(&metadata) => metadata,
+    #[cfg(unix)]
+    let lpm_root = lpm_common::paths::LpmRoot::from_env()
+        .ok()
+        .map(|root| root.root().to_path_buf());
+    #[cfg(not(unix))]
+    let lpm_root: Option<PathBuf> = None;
+    ensure_store_tier_dir_locked_for_root(lpm_root.as_deref(), path)
+}
+
+pub(crate) fn ensure_store_tier_dir_locked_for_root(
+    lpm_root: Option<&Path>,
+    path: &Path,
+) -> std::io::Result<()> {
+    let pre_metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !is_symlink_or_junction(&metadata) => Some(metadata),
         Ok(_) => {
             return Err(std::io::Error::other(format!(
                 "refusing non-directory store tier at {}",
                 path.display()
             )));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                let mut builder = std::fs::DirBuilder::new();
-                builder.recursive(true);
-                builder.mode(0o700);
-                builder.create(path)?;
-            }
-            #[cfg(not(unix))]
-            std::fs::create_dir_all(path)?;
-            #[cfg(windows)]
-            if matches!(
-                path.file_name().and_then(std::ffi::OsStr::to_str),
-                Some("objects" | "links")
-            ) && let Ok(dir) =
-                cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
-            {
-                let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+
+    // Validate and tighten store ancestors before any recursive creation so a
+    // symlinked intermediate directory cannot be traversed outside `LPM_HOME`.
+    #[cfg(unix)]
+    let handled_by_lpm_root = if let Some(root) = lpm_root {
+        ensure_store_ancestors_tightened_once_for_root(root, path, pre_metadata.is_none())?
+    } else {
+        false
+    };
+    #[cfg(not(unix))]
+    let handled_by_lpm_root = {
+        let _ = lpm_root;
+        false
+    };
+
+    let metadata = match pre_metadata {
+        Some(metadata) if !handled_by_lpm_root => metadata,
+        _ => {
+            if !handled_by_lpm_root {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut builder = std::fs::DirBuilder::new();
+                    builder.recursive(true);
+                    builder.mode(0o700);
+                    builder.create(path)?;
+                }
+                #[cfg(not(unix))]
+                std::fs::create_dir_all(path)?;
+                #[cfg(windows)]
+                if matches!(
+                    path.file_name().and_then(std::ffi::OsStr::to_str),
+                    Some("objects" | "links")
+                ) && let Ok(dir) =
+                    cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+                {
+                    let _ = lpm_common::owner_only::protect_owner_only_directory(&dir);
+                }
             }
             let metadata = std::fs::symlink_metadata(path)?;
             if !metadata.is_dir() || is_symlink_or_junction(&metadata) {
@@ -102,7 +137,6 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
             }
             metadata
         }
-        Err(error) => return Err(error),
     };
 
     // Only enforce owner-only DACL on existing `"objects"` dirs: Windows
@@ -133,6 +167,51 @@ pub(crate) fn ensure_store_tier_dir_locked(path: &Path) -> std::io::Result<()> {
         let _ = metadata;
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn tightened_store_ancestors()
+-> &'static std::sync::Mutex<std::collections::HashSet<(PathBuf, PathBuf)>> {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static TIGHTENED: OnceLock<Mutex<HashSet<(PathBuf, PathBuf)>>> = OnceLock::new();
+    TIGHTENED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Tighten `LPM_HOME` store ancestors at most once per `(lpm_root, path)` per
+/// process so cold installs do not incur repeated open/fstat/close syscalls on
+/// every streamed tarball while still closing loose-umask parent directories.
+#[cfg(unix)]
+fn ensure_store_ancestors_tightened_once_for_root(
+    lpm_root: &Path,
+    path: &Path,
+    force_revalidate: bool,
+) -> std::io::Result<bool> {
+    use std::sync::PoisonError;
+
+    let key = (lpm_root.to_path_buf(), path.to_path_buf());
+    let cache = tightened_store_ancestors();
+    if force_revalidate {
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&key);
+    } else if cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&key)
+    {
+        return Ok(true);
+    }
+    let handled = lpm_common::ensure_owner_only_store_dir(&key.0, &key.1)?;
+    if handled {
+        cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key);
+    }
+    Ok(handled)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +254,16 @@ fn ensured_store_tiers()
     &ENSURED
 }
 
+fn hardened_store_tiers()
+-> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, StoreTierDirIdentity>> {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, RwLock};
+
+    static HARDENED: LazyLock<RwLock<HashMap<PathBuf, StoreTierDirIdentity>>> =
+        LazyLock::new(|| RwLock::new(HashMap::new()));
+    &HARDENED
+}
+
 /// [`ensure_store_tier_dir_locked`] memoized per directory identity so hot
 /// per-package callers avoid repeating macOS `acl_get_link_np` and
 /// `set_permissions` on the same unchanged tier directory. Every hit still
@@ -182,6 +271,23 @@ fn ensured_store_tiers()
 /// directory with the same `(dev, ino)`, falling back to full hardening if
 /// the directory was removed, widened, or replaced.
 pub(crate) fn ensure_store_tier_dir_locked_once(path: &Path) -> std::io::Result<()> {
+    ensure_store_tier_dir_locked_once_with(path, || ensure_store_tier_dir_locked(path))
+}
+
+#[cfg(all(test, unix))]
+pub(crate) fn ensure_store_tier_dir_locked_once_for_root(
+    lpm_root: Option<&Path>,
+    path: &Path,
+) -> std::io::Result<()> {
+    ensure_store_tier_dir_locked_once_with(path, || {
+        ensure_store_tier_dir_locked_for_root(lpm_root, path)
+    })
+}
+
+fn ensure_store_tier_dir_locked_once_with(
+    path: &Path,
+    ensure: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
     use std::sync::PoisonError;
 
     let cached_identity = ensured_store_tiers()
@@ -193,12 +299,9 @@ pub(crate) fn ensure_store_tier_dir_locked_once(path: &Path) -> std::io::Result<
         if read_verified_tier_identity(path) == Some(expected) {
             return Ok(());
         }
-        ensured_store_tiers()
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(path);
+        invalidate_hardened_store_tier(path);
     }
-    ensure_store_tier_dir_locked(path)?;
+    ensure()?;
     if let Some(identity) = read_verified_tier_identity(path) {
         ensured_store_tiers()
             .write()
@@ -215,6 +318,15 @@ pub(crate) fn invalidate_hardened_store_tier(path: &Path) {
         .write()
         .unwrap_or_else(PoisonError::into_inner)
         .remove(path);
+    hardened_store_tiers()
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(path);
+    #[cfg(unix)]
+    tightened_store_ancestors()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .retain(|(_, cached_path)| cached_path != path && !cached_path.starts_with(path));
 }
 
 /// [`ensure_store_tier_dir_locked`] for an existing tier a reuse reads,
@@ -226,12 +338,26 @@ pub(crate) fn harden_store_tier_once(path: &Path) -> std::io::Result<()> {
 }
 
 pub(crate) fn harden_store_tier_once_if_present(path: &Path) -> std::io::Result<bool> {
-    use std::collections::HashMap;
-    use std::sync::{LazyLock, PoisonError, RwLock};
+    harden_store_tier_once_if_present_with(path, || ensure_store_tier_dir_locked(path))
+}
 
-    static HARDENED: LazyLock<RwLock<HashMap<PathBuf, StoreTierDirIdentity>>> =
-        LazyLock::new(|| RwLock::new(HashMap::new()));
-    let cached_identity = HARDENED
+#[cfg(all(test, unix))]
+pub(crate) fn harden_store_tier_once_if_present_for_root(
+    lpm_root: Option<&Path>,
+    path: &Path,
+) -> std::io::Result<bool> {
+    harden_store_tier_once_if_present_with(path, || {
+        ensure_store_tier_dir_locked_for_root(lpm_root, path)
+    })
+}
+
+fn harden_store_tier_once_if_present_with(
+    path: &Path,
+    ensure: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    use std::sync::PoisonError;
+
+    let cached_identity = hardened_store_tiers()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .get(path)
@@ -240,18 +366,15 @@ pub(crate) fn harden_store_tier_once_if_present(path: &Path) -> std::io::Result<
         if read_verified_tier_identity(path) == Some(expected) {
             return Ok(true);
         }
-        HARDENED
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(path);
+        invalidate_hardened_store_tier(path);
     }
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         _ => {}
     }
-    ensure_store_tier_dir_locked(path)?;
+    ensure()?;
     if let Some(identity) = read_verified_tier_identity(path) {
-        HARDENED
+        hardened_store_tiers()
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(path.to_path_buf(), identity);
@@ -335,6 +458,46 @@ pub(crate) use lpm_common::symlink::create_symlink as create_fs_symlink;
 pub(crate) fn materialize_into(src: &Path, dst: &Path) -> Result<(), LpmError> {
     let allow_source_symlinks = has_local_source_sentinel(src);
     materialize_into_inner(src, src, dst, allow_source_symlinks)
+}
+
+/// Ensure every regular file copied out of an immutable (possibly read-only)
+/// store object has owner-write permission (`0o200`) on Unix so lifecycle
+/// scripts and patch edits do not fail with `EACCES`.
+pub fn ensure_tree_regular_files_owner_writable(root: &Path) -> Result<(), LpmError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn walk(dir: &Path) -> std::io::Result<()> {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let ft = entry.file_type()?;
+                let path = entry.path();
+                if ft.is_dir() {
+                    walk(&path)?;
+                } else if ft.is_file() {
+                    let mode = entry.metadata()?.permissions().mode() & 0o7777;
+                    if (mode & 0o200) == 0 {
+                        std::fs::set_permissions(
+                            &path,
+                            std::fs::Permissions::from_mode(mode | 0o200),
+                        )?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        walk(root).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to ensure owner-write permissions under {}: {error}",
+                root.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(())
 }
 
 #[tracing::instrument(
@@ -1945,6 +2108,7 @@ pub(crate) mod linux_copy {
     }
 
     static NO_REFLINK_DEVICES: DeviceFlagSet = DeviceFlagSet::new();
+    static REFLINK_SUPPORTED_DEVICES: DeviceFlagSet = DeviceFlagSet::new();
     static REFLINK_BLOCKED_PAIRS: DeviceFlagSet = DeviceFlagSet::new();
     static NO_COPY_FILE_RANGE_PAIRS: DeviceFlagSet = DeviceFlagSet::new();
     static LOCAL_LINUX_FS_DEVICES: DeviceFlagSet = DeviceFlagSet::new();
@@ -2141,6 +2305,116 @@ pub(crate) mod linux_copy {
         copied.map(|_| ())
     }
 
+    /// Return `true` when `dir` lives on a Linux filesystem that supports
+    /// `FICLONE` reflinks (e.g. XFS with `reflink=1`, Btrfs, ZFS, F2FS).
+    /// Returns `false` immediately on ext4 and tmpfs without creating files.
+    pub fn dir_supports_reflink(dir: &Path) -> bool {
+        let Ok(meta) = std::fs::metadata(dir) else {
+            return false;
+        };
+        let dev = meta.dev();
+        if NO_REFLINK_DEVICES.contains(dev) {
+            return false;
+        }
+        if REFLINK_SUPPORTED_DEVICES.contains(dev) {
+            return true;
+        }
+        if let Some(fs_type) = statfs_type_cached(dir)
+            && matches!(fs_type, EXT4_SUPER_MAGIC | TMPFS_MAGIC)
+        {
+            NO_REFLINK_DEVICES.insert(dev);
+            return false;
+        }
+        let supported = probe_dir_reflink(dir).unwrap_or(false);
+        if supported {
+            REFLINK_SUPPORTED_DEVICES.insert(dev);
+        } else {
+            NO_REFLINK_DEVICES.insert(dev);
+        }
+        supported
+    }
+
+    fn probe_dir_reflink(dir: &Path) -> std::io::Result<bool> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir_fd = open_dir_fd(dir)?;
+        let open_tmp = |suffix: &str| -> std::io::Result<(File, Option<std::path::PathBuf>)> {
+            let dot = std::ffi::CString::new(".").unwrap();
+            // SAFETY: `dir_fd` is a live directory descriptor and `dot` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    dot.as_ptr(),
+                    libc::O_RDWR | libc::O_TMPFILE | libc::O_CLOEXEC,
+                    0o600 as libc::mode_t,
+                )
+            };
+            if fd >= 0 {
+                // SAFETY: `fd` is an exclusively owned file descriptor.
+                return Ok((unsafe { File::from_raw_fd(fd) }, None));
+            }
+            let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(
+                ".lpm-reflink-probe-{}-{seq}-{suffix}",
+                std::process::id()
+            ));
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)?;
+            Ok((file, Some(path)))
+        };
+
+        let (mut src, src_path) = open_tmp("src")?;
+        let dst_res = open_tmp("dst");
+        let (dst, dst_path) = match dst_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                if let Some(p) = src_path {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(e);
+            }
+        };
+        let res = (|| -> std::io::Result<bool> {
+            let buf = [0xA5u8; 4096];
+            src.write_all(&buf)?;
+            const FICLONE: libc::Ioctl = 0x4004_9409;
+            // SAFETY: both descriptors are live regular files.
+            Ok(unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) } == 0)
+        })();
+        drop(src);
+        drop(dst);
+        if let Some(p) = src_path {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = dst_path {
+            let _ = std::fs::remove_file(p);
+        }
+        res
+    }
+
+    pub fn copy_file_at_writable_io(
+        src_dir_fd: RawFd,
+        dst_dir_fd: RawFd,
+        name: &CStr,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+    ) -> std::io::Result<()> {
+        copy_file_at_io_with_mode(
+            src_dir_fd,
+            dst_dir_fd,
+            name,
+            warm_source,
+            known_dst_dev,
+            true,
+        )
+        .map(|_| ())
+        .map_err(|(_, error)| error)
+    }
+
     pub fn copy_file_plain_io(src: &Path, dst: &Path) -> std::io::Result<()> {
         copy_file_io(src, dst, false, None)
             .map(|_| ())
@@ -2223,6 +2497,24 @@ pub(crate) mod linux_copy {
         warm_source: bool,
         known_dst_dev: Option<u64>,
     ) -> Result<Option<Metadata>, (&'static str, std::io::Error)> {
+        copy_file_at_io_with_mode(
+            src_dir_fd,
+            dst_dir_fd,
+            name,
+            warm_source,
+            known_dst_dev,
+            false,
+        )
+    }
+
+    fn copy_file_at_io_with_mode(
+        src_dir_fd: RawFd,
+        dst_dir_fd: RawFd,
+        name: &CStr,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+        ensure_owner_writable: bool,
+    ) -> Result<Option<Metadata>, (&'static str, std::io::Error)> {
         // SAFETY: `src_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
         let src_fd = unsafe {
             libc::openat(
@@ -2243,7 +2535,10 @@ pub(crate) mod linux_copy {
                 std::io::Error::other("the source is not a regular file"),
             ));
         }
-        let mode = source_metadata.permissions().mode() & 0o7777;
+        let mut mode = source_metadata.permissions().mode() & 0o7777;
+        if ensure_owner_writable {
+            mode |= 0o200;
+        }
         // SAFETY: `dst_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
         let dst_fd = unsafe {
             libc::openat(

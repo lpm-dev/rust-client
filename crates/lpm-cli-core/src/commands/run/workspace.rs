@@ -620,7 +620,14 @@ pub async fn run_workspace(
                 "succeeded": 0,
                 "duration_ms": 0,
             });
-            println!("{}", serde_json::to_string_pretty(&json).unwrap());
+            let rendered = serde_json::to_string_pretty(&json).map_err(|error| {
+                crate::output::json_output_error(error, "failed to serialize workspace run summary")
+            })?;
+            crate::output::write_stdout_line_ignoring_broken_pipe(
+                &mut std::io::stdout().lock(),
+                &rendered,
+            )
+            .map_err(LpmError::Io)?;
             return Ok(());
         }
 
@@ -784,6 +791,24 @@ pub async fn run_workspace(
         .iter()
         .filter(|runnable| **runnable)
         .count();
+    let unfiltered_workspace_run = !affected && filters.is_empty() && filter_prod.is_empty();
+    if total == 0 && (unfiltered_workspace_run || fail_if_no_match) {
+        let missing = if scripts.len() == 1 {
+            format!("script \"{}\"", scripts[0])
+        } else {
+            format!(
+                "any of scripts {}",
+                scripts
+                    .iter()
+                    .map(|s| format!("\"{s}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        return Err(LpmError::NotFound(format!(
+            "No matched workspace package defines {missing}"
+        )));
+    }
     let start = std::time::Instant::now();
     let succeeded = AtomicUsize::new(0);
     let failed_flag = AtomicBool::new(false);
@@ -794,6 +819,7 @@ pub async fn run_workspace(
         (0..ws_graph.members.len()).map(|_| None).collect();
 
     let env_access = lpm_runner::env_access::EnvAccessScope::current_or_new();
+    let signals = Arc::new(lpm_runner::execution::ExecutionSignals::new()?);
     let shared_client = Arc::new(client.clone_with_config());
     // Consumers whose copies a refresh failed to update: under --no-bail
     // they don't run on stale copies.
@@ -814,7 +840,9 @@ pub async fn run_workspace(
                 .copied()
                 .filter(|idx| runnable_members[*idx])
             {
-                if !continue_on_error && failed_flag.load(Ordering::Relaxed) {
+                if signals.is_stopped()
+                    || (!continue_on_error && failed_flag.load(Ordering::Relaxed))
+                {
                     break;
                 }
                 let member_task_plan = member_task_plans[idx].as_ref().ok_or_else(|| {
@@ -853,6 +881,7 @@ pub async fn run_workspace(
                         &workspace_dependency_identities,
                         &initially_failed_tasks,
                         session.clone(),
+                        Some(signals.as_ref()),
                     )
                 })?;
                 if !no_cache {
@@ -862,25 +891,31 @@ pub async fn run_workspace(
                     ));
                 }
                 // A dependent runs next, so it must see the refreshed copies.
-                let refreshed = settle_refresh(
-                    super::sync_injected::refresh_member_after(
-                        &ws_graph.members[idx].path,
-                        &report.succeeded_tasks(),
-                        Arc::clone(&shared_client),
-                        json_output,
+                // Skip refresh if a stop signal already arrived.
+                let refresh_skipped = signals.is_stopped();
+                let refreshed = if refresh_skipped {
+                    false
+                } else {
+                    settle_refresh(
+                        super::sync_injected::refresh_member_after(
+                            &ws_graph.members[idx].path,
+                            &report.succeeded_tasks(),
+                            Arc::clone(&shared_client),
+                            json_output,
+                            continue_on_error,
+                        )
+                        .await,
+                        &stale_consumers,
+                        &injected_copies,
                         continue_on_error,
-                    )
-                    .await,
-                    &stale_consumers,
-                    &injected_copies,
-                    continue_on_error,
-                )?;
+                    )?
+                };
                 completed_task_states[idx] = Some(member_task_states(&report, refreshed));
                 collect_failed_task_summaries(
                     &mut failed_task_summaries,
                     &ws_graph.members[idx].name,
                     &report,
-                    refreshed,
+                    refreshed || refresh_skipped,
                     env_mode,
                     extra_args,
                 );
@@ -893,9 +928,10 @@ pub async fn run_workspace(
         } else {
             let runnable_dag = runnable_dag.expect("DAG constructed for workspace_concurrency > 1");
             let mut dag_state = (&mut completed_task_identities, &mut completed_task_states);
-            runnable_dag.execute_parallel(
+            runnable_dag.execute_parallel_with_stop(
                 workspace_concurrency,
                 continue_on_error,
+                Some(signals.as_ref()),
                 &ws_graph.members,
                 &mut dag_state,
                 |idx, isolated, (completed_identities, completed_states)| {
@@ -934,6 +970,7 @@ pub async fn run_workspace(
                     let member_runtime_hint = Arc::clone(&member_runtime_hints[idx]);
                     let required_task_identities = required_task_identities[idx].clone();
                     let worker_env_access = env_access.clone();
+                    let worker_signals = Arc::clone(&signals);
                     let runtime = runtime.clone();
                     let client = Arc::clone(&shared_client);
                     Ok(move || {
@@ -954,22 +991,28 @@ pub async fn run_workspace(
                                 &workspace_dependency_identities,
                                 &initially_failed_tasks,
                                 session,
+                                Some(worker_signals.as_ref()),
                             )?;
                             // Before the member counts as done, so a
                             // dependent never starts on stale copies.
-                            let refreshed = settle_refresh(
-                                super::sync_injected::refresh_member_after_blocking(
-                                    &runtime,
-                                    &member_dir,
-                                    &report.succeeded_tasks(),
-                                    &client,
-                                    json_output,
+                            let refresh_skipped = worker_signals.is_stopped();
+                            let refreshed = if refresh_skipped {
+                                false
+                            } else {
+                                settle_refresh(
+                                    super::sync_injected::refresh_member_after_blocking(
+                                        &runtime,
+                                        &member_dir,
+                                        &report.succeeded_tasks(),
+                                        &client,
+                                        json_output,
+                                        continue_on_error,
+                                    ),
+                                    &stale_consumers,
+                                    &injected_copies,
                                     continue_on_error,
-                                ),
-                                &stale_consumers,
-                                &injected_copies,
-                                continue_on_error,
-                            )?;
+                                )?
+                            };
                             let identities = if !no_cache {
                                 Some(required_cache_identities(
                                     &report,
@@ -978,18 +1021,20 @@ pub async fn run_workspace(
                             } else {
                                 None
                             };
-                            Ok((report, identities, refreshed))
+                            Ok((report, identities, refreshed, refresh_skipped))
                         })
                     })
                 },
-                |idx, (report, identities, refreshed), (completed_identities, completed_states)| {
+                |idx,
+                 (report, identities, refreshed, refresh_skipped),
+                 (completed_identities, completed_states)| {
                     completed_identities[idx] = identities;
                     completed_states[idx] = Some(member_task_states(&report, refreshed));
                     collect_failed_task_summaries(
                         &mut failed_task_summaries,
                         &ws_graph.members[idx].name,
                         &report,
-                        refreshed,
+                        refreshed || refresh_skipped,
                         env_mode,
                         extra_args,
                     );
@@ -1005,18 +1050,57 @@ pub async fn run_workspace(
         }
     }
 
-    let elapsed = start.elapsed();
-    let total_succeeded = succeeded.load(Ordering::Relaxed);
-    let has_failed = failed_flag.load(Ordering::Relaxed);
+    let summary = WorkspaceRunSummary {
+        total,
+        succeeded: succeeded.load(Ordering::Relaxed),
+        has_failed: failed_flag.load(Ordering::Relaxed),
+        interrupted: signals.is_stopped(),
+        elapsed: start.elapsed(),
+        failed_tasks: failed_task_summaries,
+        injected_copies: std::mem::take(
+            &mut *injected_copies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        ),
+    };
+    finalize_workspace_run(summary, json_output, signals.check(), |json| {
+        let rendered = serde_json::to_string_pretty(json).map_err(|error| {
+            crate::output::json_output_error(error, "failed to serialize workspace run summary")
+        })?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
+            &mut std::io::stdout().lock(),
+            &rendered,
+        )
+        .map_err(LpmError::Io)
+    })
+}
+
+struct WorkspaceRunSummary {
+    total: usize,
+    succeeded: usize,
+    has_failed: bool,
+    interrupted: bool,
+    elapsed: std::time::Duration,
+    failed_tasks: Vec<serde_json::Value>,
+    injected_copies: super::sync_injected::RefreshReport,
+}
+
+fn finalize_workspace_run(
+    mut summary: WorkspaceRunSummary,
+    json_output: bool,
+    signal_result: Result<(), LpmError>,
+    mut emit_json: impl FnMut(&serde_json::Value) -> Result<(), LpmError>,
+) -> Result<(), LpmError> {
+    let interrupted = summary.interrupted || signal_result.is_err();
     if json_output {
         let mut json = serde_json::json!({
-            "success": !has_failed,
-            "packages": total,
-            "succeeded": total_succeeded,
-            "duration_ms": elapsed.as_millis() as u64,
+            "success": !summary.has_failed && !interrupted,
+            "packages": summary.total,
+            "succeeded": summary.succeeded,
+            "duration_ms": summary.elapsed.as_millis() as u64,
         });
-        if !failed_task_summaries.is_empty() {
-            failed_task_summaries.sort_by(|a, b| {
+        if !summary.failed_tasks.is_empty() {
+            summary.failed_tasks.sort_by(|a, b| {
                 let a_key = (
                     a["package"].as_str().unwrap_or(""),
                     a["task"].as_str().unwrap_or(""),
@@ -1027,26 +1111,30 @@ pub async fn run_workspace(
                 );
                 a_key.cmp(&b_key)
             });
-            json["failed_tasks"] = serde_json::Value::Array(failed_task_summaries);
+            json["failed_tasks"] = serde_json::Value::Array(summary.failed_tasks);
         }
-        let injected_copies = std::mem::take(
-            &mut *injected_copies
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        if !summary.injected_copies.is_empty() {
+            json["injected_copies"] = summary.injected_copies.to_json();
+        }
+        let stripped_env = lpm_common::child_env::stripped_inherited_env_names_for_policy(
+            lpm_runner::shell::active_child_env_policy(),
         );
-        if !injected_copies.is_empty() {
-            json["injected_copies"] = injected_copies.to_json();
+        if !stripped_env.is_empty() {
+            json["stripped_env"] = serde_json::json!(stripped_env);
         }
         lpm_common::secret_mask::mask_json_values_only(&mut json);
-        println!("{}", serde_json::to_string_pretty(&json).unwrap());
-    } else {
+        emit_json(&json)?;
+    } else if !interrupted {
         install_ui::done_untrusted(&format!(
-            "{total} packages, {total_succeeded} succeeded ({:.1}s)",
-            elapsed.as_secs_f64()
+            "{} packages, {} succeeded ({:.1}s)",
+            summary.total,
+            summary.succeeded,
+            summary.elapsed.as_secs_f64()
         ));
     }
 
-    if has_failed {
+    signal_result?;
+    if summary.has_failed {
         Err(LpmError::ExitCode(1))
     } else {
         Ok(())
@@ -1191,6 +1279,7 @@ fn run_workspace_package(
     workspace_dependency_identities: &WorkspaceDependencyIdentities,
     initially_failed_tasks: &HashSet<String>,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    stop: Option<&lpm_runner::execution::ExecutionSignals>,
 ) -> Result<TaskRunReport, LpmError> {
     let member_task_config = &member_task_plan.config;
     let scripts = &member_task_plan.requested_tasks;
@@ -1296,7 +1385,7 @@ fn run_workspace_package(
             initially_failed_tasks,
             session,
             Some(member_name),
-            None,
+            stop,
         )
     } else {
         let topo_order = &member_task_plan.sequential_tasks;
@@ -1316,7 +1405,7 @@ fn run_workspace_package(
             Some(&member_task_config.package_scripts),
             initially_failed_tasks,
             session,
-            None,
+            stop,
         )
     }
 }
@@ -1416,10 +1505,39 @@ impl RunnableWorkspaceDag {
         true
     }
 
+    #[cfg(test)]
     fn execute_parallel<S, T, F, Prep, Done>(
         &self,
         workspace_concurrency: usize,
         continue_on_error: bool,
+        members: &[lpm_task::graph::GraphNode],
+        state: &mut S,
+        prepare: Prep,
+        on_complete: Done,
+    ) -> Result<(), LpmError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<T, LpmError> + Send + 'static,
+        Prep: FnMut(usize, bool, &S) -> Result<F, LpmError>,
+        Done: FnMut(usize, T, &mut S) -> bool,
+    {
+        self.execute_parallel_with_stop(
+            workspace_concurrency,
+            continue_on_error,
+            None,
+            members,
+            state,
+            prepare,
+            on_complete,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_parallel_with_stop<S, T, F, Prep, Done>(
+        &self,
+        workspace_concurrency: usize,
+        continue_on_error: bool,
+        stop: Option<&lpm_runner::execution::ExecutionSignals>,
         members: &[lpm_task::graph::GraphNode],
         state: &mut S,
         mut prepare: Prep,
@@ -1447,6 +1565,7 @@ impl RunnableWorkspaceDag {
 
             loop {
                 while !stop_requested.load(Ordering::Acquire)
+                    && !stop.is_some_and(lpm_runner::execution::ExecutionSignals::is_stopped)
                     && (continue_on_error || !failed)
                     && handles.len() < concurrency
                     && let Some(idx) = ready.pop_first()
@@ -1760,5 +1879,37 @@ mod tests {
 
         assert_eq!(dependencies.get("build"), Some(&vec![upstream]));
         assert!(!dependencies.contains_key("deploy"));
+    }
+
+    #[test]
+    fn interrupted_workspace_json_run_emits_summary_before_returning_signal_exit_code() {
+        let mut emitted = None;
+        let result = finalize_workspace_run(
+            WorkspaceRunSummary {
+                total: 3,
+                succeeded: 1,
+                has_failed: false,
+                interrupted: true,
+                elapsed: std::time::Duration::from_millis(42),
+                failed_tasks: Vec::new(),
+                injected_copies: super::super::sync_injected::RefreshReport::default(),
+            },
+            true,
+            Err(LpmError::ExitCode(130)),
+            |json| {
+                emitted = Some(json.clone());
+                Ok(())
+            },
+        );
+
+        assert!(
+            matches!(result, Err(LpmError::ExitCode(130))),
+            "expected signal exit code 130, got {result:?}"
+        );
+        let json = emitted.expect("interrupted --json run must emit a JSON summary");
+        assert_eq!(json["success"], false);
+        assert_eq!(json["packages"], 3);
+        assert_eq!(json["succeeded"], 1);
+        assert_eq!(json["duration_ms"], 42);
     }
 }

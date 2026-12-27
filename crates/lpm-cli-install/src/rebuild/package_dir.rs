@@ -87,7 +87,16 @@ pub(super) fn live_package_dir_with_v2(
     // lookup below.
     let hoisted = nm.join(name);
     if hoisted.is_dir() {
+        let (virtual_links_root, _) =
+            lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
         let compatibility_root = nm.join(".lpm").join("compat");
+        if (path_resolves_under(&hoisted, &virtual_links_root)
+            || path_resolves_under(&hoisted, &nm.join(".lpm")))
+            && !path_resolves_under(&hoisted, &compatibility_root)
+            && let Ok(resolved) = std::fs::canonicalize(&hoisted)
+        {
+            return resolved;
+        }
         if !path_resolves_under(&hoisted, &compatibility_root) {
             return hoisted;
         }
@@ -110,6 +119,9 @@ pub(super) fn live_package_dir_with_v2(
         && let Some(b) = index.lookup(name, version)
     {
         return b.package_dir.clone();
+    }
+    if let Some(local_pkg) = find_project_local_link_package_dir(project_dir, name, version) {
+        return local_pkg;
     }
     // Backstop for callers without an index in scope (test fixtures,
     // defensive paths). The global walk is correct when only one link
@@ -171,7 +183,7 @@ pub(super) fn prepare_live_package_dir(
     store_root: &Path,
     baseline_index: Option<&V2BaselineIndex>,
 ) -> Result<PathBuf, String> {
-    let live = if path_is_virtual_link_entry(store_path, store_root) {
+    let live = if path_is_virtual_link_entry(store_path, project_dir, store_root) {
         store_path.to_path_buf()
     } else {
         live_package_dir(
@@ -184,7 +196,7 @@ pub(super) fn prepare_live_package_dir(
         )
     };
 
-    let is_virtual_link_entry = path_is_virtual_link_entry(&live, store_root);
+    let is_virtual_link_entry = path_is_virtual_link_entry(&live, project_dir, store_root);
     if !is_virtual_link_entry && path_lives_in_protected_store_area(&live, store_root) {
         return Err(format!(
             "package {pkg_name}@{pkg_version} not linked into project — \
@@ -227,10 +239,39 @@ fn path_is_symlink(path: &Path) -> bool {
         .is_ok_and(|metadata| metadata.file_type().is_symlink())
 }
 
-fn path_is_virtual_link_entry(path: &Path, store_root: &Path) -> bool {
-    ["v2", "v3"]
-        .iter()
-        .any(|version| path_resolves_under(path, &virtual_links_root(store_root, version)))
+fn find_project_local_link_package_dir(
+    project_dir: &Path,
+    name: &str,
+    version: &str,
+) -> Option<PathBuf> {
+    let (links_root, _) = lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
+    let entries = std::fs::read_dir(&links_root).ok()?;
+    for entry in entries.flatten() {
+        let entry_path = entry.path();
+        if !entry_path.is_dir() {
+            continue;
+        }
+        let Ok(meta) = lpm_store::v2::LinkMeta::read_from(&entry_path) else {
+            continue;
+        };
+        if meta.name == name && meta.version == version {
+            let pkg_dir = entry_path.join("node_modules").join(name);
+            if pkg_dir.is_dir() {
+                return Some(pkg_dir);
+            }
+        }
+    }
+    None
+}
+
+fn path_is_virtual_link_entry(path: &Path, project_dir: &Path, store_root: &Path) -> bool {
+    let (resolved_links, _) = lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
+    let project_links = lpm_linker::v2::project_virtual_store_root(project_dir);
+    path_resolves_under(path, &resolved_links)
+        || path_resolves_under(path, &project_links)
+        || ["v2", "v3"]
+            .iter()
+            .any(|version| path_resolves_under(path, &virtual_links_root(store_root, version)))
 }
 
 fn virtual_links_root(store_root: &Path, version: &str) -> PathBuf {

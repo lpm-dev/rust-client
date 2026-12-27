@@ -49,7 +49,8 @@ pub use greedy::{
 pub use npm_version::NpmVersion;
 pub use overrides::{
     NpmRangeMatcher, OverrideEntry, OverrideError, OverrideHit, OverrideSelector, OverrideSet,
-    OverrideSource, OverrideTarget, override_selector_target_name,
+    OverrideSource, OverrideTarget, normalized_override_selector_key,
+    override_selector_target_name, parse_override_selector,
 };
 pub use package::{CanonicalKey, ResolverPackage};
 pub use package_extensions::{PackageExtensionError, PackageExtensionInput, PackageExtensionSet};
@@ -62,8 +63,8 @@ pub use policy::{
 pub use provider::{
     CachedDistInfo, CachedPackageInfo, ManifestDependency, ManifestDependencyIter,
     ManifestDependencyRef, ManifestPeerDependency, ManifestPeerDependencyIter,
-    ManifestPeerDependencyRef, ManifestVersion, PlatformMeta, is_platform_compatible,
-    is_platform_compatible_values, is_platform_compatible_with_target,
+    ManifestPeerDependencyRef, ManifestVersion, PlatformMeta, insert_or_merge_cached_package_info,
+    is_platform_compatible, is_platform_compatible_values, is_platform_compatible_with_target,
 };
 pub use provider::{NotifyMap, SharedCache, StreamingBfsMetrics, WalkerDone};
 pub use ranges::NpmRange;

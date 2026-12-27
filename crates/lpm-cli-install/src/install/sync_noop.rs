@@ -31,6 +31,9 @@ pub fn is_up_to_date(
     let Ok(mut package) = serde_json::from_str::<lpm_workspace::PackageJson>(package_json) else {
         return Ok(false);
     };
+    if !package.invalid_dependency_specs.is_empty() {
+        return Ok(false);
+    }
     let ancestors = scan_ancestors(project_dir)?;
     if crate::install_recovery::pending(project_dir)
         || project_dir.join("Package.swift").exists()
@@ -97,7 +100,8 @@ pub fn is_up_to_date(
         super::FrozenLockfileMode::Auto => super::install_running_in_ci(),
     };
     let auto_install_peers = super::setup::resolve_auto_install_peers(&package, &global);
-    let routes = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
+    let routes =
+        lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(project_dir, None)?;
     let lock_path = project_dir.join(lpm_lockfile::LOCKFILE_NAME);
     let parsed_proof = crate::install_state::SyncNoopLockfileProof::parse_from_state(&cached_state);
 
@@ -650,9 +654,13 @@ fn lockfile_roots_and_routes_match(
         return false;
     }
     let mut manifest_deps = std::borrow::Cow::Owned(manifest_deps);
-    let Some(catalog_resolutions) =
-        super::lockfile::current_catalog_resolutions(package, None, None, &mut manifest_deps)
-    else {
+    let Some(catalog_resolutions) = super::lockfile::current_catalog_resolutions(
+        package,
+        None,
+        None,
+        Some(project_dir),
+        &mut manifest_deps,
+    ) else {
         return false;
     };
     let locked_ext = lockfile
@@ -852,6 +860,8 @@ pub struct WorkspaceSyncNoopTarget {
     pnpm_yaml_stamp: Option<FileStamp>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     manifest_name_absent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_virtual_store_id: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
@@ -864,6 +874,10 @@ struct WorkspaceSyncNoopState {
     install_script_rules: String,
     workspace_link_layout: String,
     linker: String,
+    #[serde(default)]
+    strict_hoist: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    virtual_store_id: Option<String>,
     integrity: String,
     store_version: String,
     platform: String,
@@ -1034,7 +1048,22 @@ pub fn check_workspace_fresh_fast(
     root_package: &lpm_workspace::PackageJson,
     global: &lpm_cli_config::GlobalConfig,
 ) -> WorkspaceFastFreshness {
-    check_workspace_fresh_fast_inner(workspace_root, root_package, global, false)
+    check_workspace_fresh_fast_inner(workspace_root, root_package, global, false, None)
+}
+
+pub fn check_workspace_fresh_fast_with_lpm_registry(
+    workspace_root: &Path,
+    root_package: &lpm_workspace::PackageJson,
+    global: &lpm_cli_config::GlobalConfig,
+    lpm_registry_url: Option<&str>,
+) -> WorkspaceFastFreshness {
+    check_workspace_fresh_fast_inner(
+        workspace_root,
+        root_package,
+        global,
+        false,
+        lpm_registry_url,
+    )
 }
 
 /// Read-only variant of [`check_workspace_fresh_fast`] that never restamps
@@ -1044,7 +1073,19 @@ pub fn check_workspace_fresh_fast_read_only(
     root_package: &lpm_workspace::PackageJson,
     global: &lpm_cli_config::GlobalConfig,
 ) -> WorkspaceFastFreshness {
-    check_workspace_fresh_fast_inner(workspace_root, root_package, global, true)
+    check_workspace_fresh_fast_inner(workspace_root, root_package, global, true, None)
+}
+
+/// Read-only variant of [`check_workspace_fresh_fast_with_lpm_registry`] that
+/// never restamps `.lpm/workspace-sync-noop.json` when watched directory mtimes
+/// drift.
+pub fn check_workspace_fresh_fast_read_only_with_lpm_registry(
+    workspace_root: &Path,
+    root_package: &lpm_workspace::PackageJson,
+    global: &lpm_cli_config::GlobalConfig,
+    lpm_registry_url: Option<&str>,
+) -> WorkspaceFastFreshness {
+    check_workspace_fresh_fast_inner(workspace_root, root_package, global, true, lpm_registry_url)
 }
 
 fn check_workspace_fresh_fast_inner(
@@ -1052,6 +1093,7 @@ fn check_workspace_fresh_fast_inner(
     root_package: &lpm_workspace::PackageJson,
     global: &lpm_cli_config::GlobalConfig,
     read_only: bool,
+    lpm_registry_url: Option<&str>,
 ) -> WorkspaceFastFreshness {
     let verified_at_epoch = lpm_runner::lpm_json::current_workspace_env_contract_cache_epoch();
     let state_path = workspace_sync_noop_state_path(workspace_root);
@@ -1106,13 +1148,27 @@ fn check_workspace_fresh_fast_inner(
         return WorkspaceFastFreshness::Stale;
     };
     let auto_install_peers = super::setup::resolve_auto_install_peers(root_package, global);
+    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
+        crate::linker_config::current_strict_hoist_override(),
+        Some(root_package),
+        global,
+        workspace_root,
+    );
+    let current_virtual_store_id = lpm_linker::v2::read_virtual_store_id(
+        &lpm_linker::v2::project_virtual_store_root(workspace_root),
+    );
     if linker.as_str() != state.linker
+        || strict_hoist != state.strict_hoist
+        || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
         || auto_install_peers != state.auto_install_peers
     {
         return WorkspaceFastFreshness::Stale;
     }
-    let Ok(routes) = lpm_registry::RouteTable::from_env_and_filesystem(workspace_root) else {
+    let Ok(routes) = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+        workspace_root,
+        lpm_registry_url,
+    ) else {
         return WorkspaceFastFreshness::Stale;
     };
     if routes.routing_fingerprint() != state.routes_fingerprint {
@@ -1244,6 +1300,15 @@ fn check_workspace_fresh_fast_inner(
                 if !has_nm {
                     return None;
                 }
+            }
+
+            if target.rel_path != "."
+                && target.local_virtual_store_id.is_some()
+                && lpm_linker::v2::read_virtual_store_id(
+                    &lpm_linker::v2::project_virtual_store_root(&dir_buf),
+                ) != target.local_virtual_store_id
+            {
+                return None;
             }
 
             if target.unbuilt_member_bins && !lpm_linker::v2::workspace_member_bins_ready(&dir_buf)
@@ -1601,9 +1666,14 @@ pub(super) fn write_workspace_sync_noop_state(
         None,
         None,
         InitialRootConfigCheck::Unchecked,
+        None,
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "sync-noop recording carries explicit discovery stamps and registry context"
+)]
 pub(super) fn write_workspace_sync_noop_state_with_flags(
     workspace: &lpm_workspace::Workspace,
     target_inputs: &[WorkspaceSyncNoopTargetInput<'_>],
@@ -1612,6 +1682,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
     precomputed_lockfile_flags: Option<(bool, bool)>,
     initial_engine_strict: Option<crate::engine_strict_config::ResolvedEngineStrict>,
     initial_root_config: InitialRootConfigCheck,
+    lpm_registry_url: Option<&str>,
 ) {
     let root = &workspace.root;
     let eligible = filters_empty
@@ -1761,8 +1832,11 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         let platform = current_platform_key();
         let auto_install_peers =
             super::setup::resolve_auto_install_peers(&workspace.root_package, &global);
-        let routes = lpm_registry::RouteTable::from_env_and_filesystem(root)
-            .map_err(|e| format!("routes: {e}"))?;
+        let routes = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+            root,
+            lpm_registry_url,
+        )
+        .map_err(|e| format!("routes: {e}"))?;
         let resolved_age =
             crate::release_age_config::ReleaseAgeResolver::resolve_config_for_locked_versions(
                 &global,
@@ -2031,6 +2105,13 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                     input.path.display()
                 ));
             }
+            let local_virtual_store_id = if is_root {
+                None
+            } else {
+                lpm_linker::v2::read_virtual_store_id(&lpm_linker::v2::project_virtual_store_root(
+                    input.path,
+                ))
+            };
             targets.push(WorkspaceSyncNoopTarget {
                 name: input.name.to_string(),
                 rel_path,
@@ -2046,10 +2127,20 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 lpm_toml_stamp,
                 pnpm_yaml_stamp,
                 manifest_name_absent: current_pkg.name.as_deref().is_none_or(str::is_empty),
+                local_virtual_store_id,
             });
         }
 
         let canonical = canonical_root(root);
+        let strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
+            crate::linker_config::current_strict_hoist_override(),
+            Some(&watch_snapshot.root_package),
+            &global,
+            root,
+        );
+        let virtual_store_id = lpm_linker::v2::read_virtual_store_id(
+            &lpm_linker::v2::project_virtual_store_root(root),
+        );
         Ok(WorkspaceSyncNoopState {
             schema: WORKSPACE_SYNC_NOOP_SCHEMA,
             unshared_packages: WorkspaceRecord::of(&canonical, workspace),
@@ -2060,6 +2151,8 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             install_script_rules: lpm_security::INSTALL_SCRIPT_RULES.to_string(),
             workspace_link_layout: crate::install_state::WORKSPACE_LINK_LAYOUT.to_string(),
             linker: linker.as_str().to_string(),
+            strict_hoist,
+            virtual_store_id,
             integrity: integrity.as_str().to_string(),
             store_version: store_version.to_string(),
             platform,
@@ -2189,6 +2282,9 @@ pub fn try_workspace_up_to_date(
     let Ok(package) = serde_json::from_str::<lpm_workspace::PackageJson>(package_json) else {
         return Ok(None);
     };
+    if !package.invalid_dependency_specs.is_empty() {
+        return Ok(None);
+    }
     if state.root != canonical_root(workspace_root)
         || !state.unshared_packages.is_current(&state.root, &package)
     {
@@ -2207,6 +2303,7 @@ pub fn try_workspace_up_to_date(
     {
         return Ok(None);
     }
+    let store_version = lpm_store::StoreVersion::from_env();
     for target in &state.targets {
         let target_dir = if target.rel_path == "." {
             workspace_root.to_path_buf()
@@ -2216,7 +2313,17 @@ pub fn try_workspace_up_to_date(
         if FileStamp::from_path(&target_dir.join("package.json")) != Some(target.pkg_stamp)
             || crate::install_recovery::pending(&target_dir)
             || target_dir.join("Package.swift").exists()
-            || (target.has_node_modules && !target_dir.join("node_modules").is_dir())
+            || (target.has_node_modules
+                && (!target_dir.join("node_modules").is_dir()
+                    || (store_version.uses_virtual_store()
+                        && crate::install_state::owned_package_symlinks_broken(
+                            &target_dir.join("node_modules"),
+                        ))))
+            || (target.rel_path != "."
+                && target.local_virtual_store_id.is_some()
+                && lpm_linker::v2::read_virtual_store_id(
+                    &lpm_linker::v2::project_virtual_store_root(&target_dir),
+                ) != target.local_virtual_store_id)
             || (target.unbuilt_member_bins
                 && !lpm_linker::v2::workspace_member_bins_ready(&target_dir))
         {
@@ -2286,10 +2393,20 @@ pub fn try_workspace_up_to_date(
     )
     .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
-    let store_version = lpm_store::StoreVersion::from_env();
     let platform = current_platform_key();
     let auto_install_peers = super::setup::resolve_auto_install_peers(&package, &global);
+    let strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
+        crate::linker_config::current_strict_hoist_override(),
+        Some(&package),
+        &global,
+        workspace_root,
+    );
+    let current_virtual_store_id = lpm_linker::v2::read_virtual_store_id(
+        &lpm_linker::v2::project_virtual_store_root(workspace_root),
+    );
     if linker.as_str() != state.linker
+        || strict_hoist != state.strict_hoist
+        || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
         || store_version.to_string() != state.store_version
         || platform != state.platform
@@ -2307,7 +2424,8 @@ pub fn try_workspace_up_to_date(
         return Ok(None);
     }
 
-    let routes = lpm_registry::RouteTable::from_env_and_filesystem(workspace_root)?;
+    let routes =
+        lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(workspace_root, None)?;
     if routes.routing_fingerprint() != state.routes_fingerprint {
         return Ok(None);
     }
@@ -3983,6 +4101,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Unstable,
+            None,
         );
         assert!(
             !super::workspace_sync_noop_state_path(root).exists(),
@@ -3998,6 +4117,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Stable(pre_lpm_toml_stamps),
+            None,
         );
         assert!(
             !super::workspace_sync_noop_state_path(root).exists(),
@@ -4012,6 +4132,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Stable(pre_lpm_toml_stamps),
+            None,
         );
         assert!(
             super::workspace_sync_noop_state_path(root).exists(),
@@ -4050,5 +4171,101 @@ mod tests {
             !super::workspace_sync_noop_state_path(root).exists(),
             "writer must withhold state when member lpm.scriptPolicy is invalid even if unchanged since discovery"
         );
+    }
+
+    #[test]
+    fn read_only_workspace_freshness_check_honors_active_lpm_registry_override() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("isolated")),
+            ("LPM_TOKEN", std::ffi::OsString::from("scoped-lpm-token")),
+            ("LPM_REGISTRY_URL", std::ffi::OsString::from("")),
+            ("LPM_TRUSTED_REGISTRIES", std::ffi::OsString::from("")),
+            ("NPM_CONFIG_REGISTRY", std::ffi::OsString::from("")),
+            ("CI", std::ffi::OsString::from("")),
+            ("GITHUB_ACTIONS", std::ffi::OsString::from("")),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_a = root.join("packages/a");
+        std::fs::create_dir_all(pkg_a.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join(".npmrc"),
+            "//custom-lpm.example/api/:_authToken=${LPM_TOKEN}\n",
+        )
+        .unwrap();
+        let lock = lpm_lockfile::Lockfile::new();
+        lock.write_to_file(&root.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let workspace = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        let target_inputs = vec![
+            super::WorkspaceSyncNoopTargetInput {
+                name: "root",
+                path: root,
+                kind: "root",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+            super::WorkspaceSyncNoopTargetInput {
+                name: "@acme/a",
+                path: &pkg_a,
+                kind: "member",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+        ];
+        let options = crate::commands::install::recursive::test_options();
+        let active_registry = "https://custom-lpm.example/api";
+        super::write_workspace_sync_noop_state_with_flags(
+            &workspace,
+            &target_inputs,
+            &options,
+            true,
+            None,
+            None,
+            super::InitialRootConfigCheck::Unchecked,
+            Some(active_registry),
+        );
+        assert!(
+            super::workspace_sync_noop_state_path(root).exists(),
+            "writer should record workspace sync-noop state when active registry trusts project .npmrc scope"
+        );
+
+        let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        assert!(matches!(
+            super::check_workspace_fresh_fast_read_only_with_lpm_registry(
+                root,
+                &workspace.root_package,
+                &global,
+                Some(active_registry),
+            ),
+            super::WorkspaceFastFreshness::Fresh
+        ));
+        assert!(matches!(
+            super::check_workspace_fresh_fast_read_only(root, &workspace.root_package, &global),
+            super::WorkspaceFastFreshness::Stale
+        ));
     }
 }

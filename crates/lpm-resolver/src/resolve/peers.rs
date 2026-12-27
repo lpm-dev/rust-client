@@ -27,6 +27,7 @@ use super::prelude::*;
 pub(super) fn compute_resolved_peers(
     consumer: &ResolverPackage,
     consumer_version: &NpmVersion,
+    is_local_override: bool,
     cache: &HashMap<CanonicalKey, std::sync::Arc<CachedPackageInfo>>,
     resolved_versions: &HashMap<String, Vec<(ResolverPackage, String)>>,
     policy: &ResolverPolicy,
@@ -35,8 +36,13 @@ pub(super) fn compute_resolved_peers(
     let Some(info) = cache.get(&key) else {
         return Ok(Vec::new());
     };
+    let effective_info = if is_local_override {
+        info.local_override_info().unwrap_or(info.as_ref())
+    } else {
+        info.as_ref()
+    };
     let Some(peer_dependencies) =
-        crate::effective_deps::effective_peer_dependencies(info, consumer_version)
+        crate::effective_deps::effective_peer_dependencies(effective_info, consumer_version)
     else {
         return Ok(Vec::new());
     };

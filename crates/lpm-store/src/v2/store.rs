@@ -37,12 +37,8 @@ pub use super::integrity::{
     ReusableObjectCheckTimings, VerifiedObjectIntegrity, trust_restored_store_enabled,
     trust_restored_store_from_env,
 };
-#[cfg(any(debug_assertions, test))]
-pub use super::integrity::{
-    TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test,
-};
 use super::integrity::{
-    build_clone_preserved_link_snapshot, build_link_tree_snapshot_with_fine_ctime,
+    TreeSnapshot, build_clone_preserved_link_snapshot, build_link_tree_snapshot_with_fine_ctime,
     build_tree_snapshot_with_layout_content, current_tree_content_matches_snapshot,
     drop_link_snapshot_guard, finish_object_rename_after_collision, harden_tier_of,
     has_local_source_sentinel, is_complete_object_dir, object_dir_is_reusable_or_remove,
@@ -58,6 +54,10 @@ use super::integrity::{
     write_object_integrity_for_policy_with_tree_unpublished,
     write_tree_snapshot_with_layout_content,
 };
+#[cfg(any(debug_assertions, test))]
+pub use super::integrity::{
+    TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test,
+};
 use super::local_source::{
     LocalSourceFingerprint, compute_local_source_fingerprint, local_source_snapshot_matches,
     populate_local_source_object_into, replace_local_source_object,
@@ -65,7 +65,7 @@ use super::local_source::{
     write_local_source_fingerprint,
 };
 use super::object_record::{
-    ObjectRecord, RecordFileIdentity, object_record_path, read_object_record,
+    ObjectRecord, RecordFileIdentity, has_object_record, object_record_path, read_object_record,
     remove_object_record_best_effort, replace_object_record, replace_object_record_prepared,
     replace_object_record_with_identity, resolve_adopted_link_pkg_dir,
     settle_object_record_after_publish_prepared, strip_object_metadata_names,
@@ -937,6 +937,11 @@ pub struct ExtractedObject {
 }
 
 impl ExtractedObject {
+    /// Path to the extracted object directory in the store.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Convert a freshly extracted object into its `(source_sri, ReusableObject)`
     /// pair so callers in the same install can skip redundant disk re-validation.
     pub fn into_reusable(self) -> (String, ReusableObject) {
@@ -1145,6 +1150,17 @@ pub struct Store {
     stream_staging_swept: Arc<std::sync::atomic::AtomicBool>,
     warm_index: Arc<WarmIndexCell>,
     bypass_warm_index: bool,
+    /// Force deep verification / atomic replacement of existing store objects
+    /// and link entries (`lpm install --force`).
+    force_reverify: bool,
+    /// Extract regular files as read-only (`0o444 | exec_bits`) with BLAKE3
+    /// tree digests on non-reflink Linux volumes so project-local virtual
+    /// stores can safely hardlink immutable global objects.
+    readonly_hardlink_objects: bool,
+    /// SRIs already freshly published or deeply verified during this `Store`
+    /// handle's `--force` run, avoiding repeated tree walks across shared link
+    /// entries and workspace members.
+    verified_force_sris: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Copies of objects published during this install that link entries
     /// can adopt; shared by every clone of this store.
     #[cfg(unix)]
@@ -1257,6 +1273,35 @@ pub enum LinkEntryFiles {
     Changed,
 }
 
+/// Outcome of deep-verifying a single v2 object directory or adopted object record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct V2ObjectVerifyOutcome {
+    /// True when the object's file bytes were hashed against a recorded tree content digest.
+    pub content_rehashed: bool,
+    /// True when the object was verified against its recorded tree metadata baseline.
+    pub metadata_compared: bool,
+    /// Present when the object failed verification.
+    pub issue: Option<String>,
+}
+
+impl V2ObjectVerifyOutcome {
+    fn ok(content_rehashed: bool) -> Self {
+        Self {
+            content_rehashed,
+            metadata_compared: !content_rehashed,
+            issue: None,
+        }
+    }
+
+    fn corrupted(issue: String) -> Self {
+        Self {
+            content_rehashed: false,
+            metadata_compared: false,
+            issue: Some(issue),
+        }
+    }
+}
+
 impl Store {
     /// Starts copying each object this store publishes, in the background, so
     /// link entries populated later in the install take a ready copy by
@@ -1350,6 +1395,40 @@ impl Store {
             .clone()
     }
 
+    /// Adopt a precloned copy of `object_dir` (if a background preclone worker
+    /// produced one during resolution) into `destination` via rename.
+    /// Returns `(adopted, preclone_wait_ns)`.
+    pub fn try_adopt_precloned_package_dir(
+        &self,
+        object_dir: &Path,
+        destination: &Path,
+    ) -> (bool, u64) {
+        #[cfg(unix)]
+        {
+            if has_local_source_sentinel(object_dir) {
+                return (false, 0);
+            }
+            let Some(preclones) = self.link_preclones() else {
+                return (false, 0);
+            };
+            let (Some(taken), wait_ns) = preclones.take(object_dir) else {
+                return (false, 0);
+            };
+            if taken.place(object_dir, destination).is_some() {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ =
+                    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755));
+                return (true, wait_ns);
+            }
+            (false, wait_ns)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (object_dir, destination);
+            (false, 0)
+        }
+    }
+
     pub fn from_lpm_root_for_version(lpm_root: &LpmRoot, version: StoreVersion) -> Self {
         Self::from_lpm_root_for_version_with_policies(
             lpm_root,
@@ -1427,6 +1506,9 @@ impl Store {
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
+            force_reverify: false,
+            readonly_hardlink_objects: false,
+            verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1496,6 +1578,9 @@ impl Store {
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
+            force_reverify: false,
+            readonly_hardlink_objects: false,
+            verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1561,6 +1646,9 @@ impl Store {
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
+            force_reverify: false,
+            readonly_hardlink_objects: false,
+            verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1619,6 +1707,9 @@ impl Store {
             stream_staging_swept: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             warm_index: Arc::new(WarmIndexCell::new()),
             bypass_warm_index: false,
+            force_reverify: false,
+            readonly_hardlink_objects: false,
+            verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
             #[cfg(unix)]
@@ -1680,6 +1771,699 @@ impl Store {
     pub fn with_warm_link_index_bypassed(mut self, bypass: bool) -> Self {
         self.bypass_warm_index = bypass;
         self
+    }
+
+    /// Force object extraction to replace existing store objects from verified
+    /// tarballs and force link population to deep-verify objects and restage
+    /// link entries (`lpm install --force`).
+    pub fn with_force_reverify(mut self, force: bool) -> Self {
+        if !(self.force_reverify && force) {
+            self.verified_force_sris =
+                Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        }
+        self.force_reverify = force;
+        self
+    }
+
+    /// Whether this store handle is running under `lpm install --force`.
+    #[inline]
+    pub fn force_reverify(&self) -> bool {
+        self.force_reverify
+    }
+
+    /// Enable read-only (`0o444`/`0o555`) object extraction with BLAKE3 tree
+    /// digests on Linux non-CoW volumes so project-local virtual stores can
+    /// safely hardlink global CAS files without writable shared inodes.
+    pub fn with_readonly_hardlink_objects(mut self, enabled: bool) -> Self {
+        self.readonly_hardlink_objects = enabled;
+        self
+    }
+
+    /// Record a layout-content tree snapshot on a patched project-local virtual
+    /// store link entry so subsequent warm installs detect any stray or modified
+    /// files left by an interrupted patch write.
+    pub fn record_patched_link_snapshot(
+        &self,
+        link_dir: &Path,
+        pkg_dir: &Path,
+        source_sri: &str,
+    ) -> Result<(), LpmError> {
+        let object_dir = self.paths.resolved_object_dir(source_sri)?;
+        let expected_source = super::integrity::object_integrity_for_link(
+            &object_dir,
+            source_sri,
+            self.object_integrity_policy(),
+        )?;
+        let actual_patched = super::tree_hash::compute_object_tree_integrities(pkg_dir)?;
+        super::integrity::write_tree_snapshot_with_layout_content(
+            link_dir,
+            &expected_source,
+            &actual_patched,
+        )
+    }
+
+    /// Verify that a patched project-local virtual store link entry still matches
+    /// both its pristine source object and its recorded patched layout snapshot.
+    pub fn has_patched_link_snapshot(&self, link_dir: &Path) -> bool {
+        super::integrity::read_link_tree_snapshot(link_dir)
+            .is_some_and(|snapshot| snapshot.layout_content_integrity.is_some())
+    }
+
+    pub fn verify_patched_link_snapshot(
+        &self,
+        link_dir: &Path,
+        pkg_dir: &Path,
+        source_sri: &str,
+    ) -> bool {
+        let Ok(object_dir) = self.paths.resolved_object_dir(source_sri) else {
+            return false;
+        };
+        let Ok(expected_source) = super::integrity::object_integrity_for_link(
+            &object_dir,
+            source_sri,
+            self.object_integrity_policy(),
+        ) else {
+            return false;
+        };
+        let Some(snapshot) = super::integrity::read_link_tree_snapshot(link_dir) else {
+            return false;
+        };
+        if snapshot.content_integrity != expected_source {
+            return false;
+        }
+        let Some(expected_layout) = snapshot.layout_content_integrity.as_deref() else {
+            return false;
+        };
+        let schema = snapshot.content_schema();
+        if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, schema)
+            .is_ok_and(|actual| actual.content == expected_layout)
+        {
+            return true;
+        }
+        let alt = match schema {
+            super::tree_hash::TreeContentSchema::SequentialV1 => {
+                super::tree_hash::TreeContentSchema::EntryDigestV2
+            }
+            super::tree_hash::TreeContentSchema::EntryDigestV2 => {
+                super::tree_hash::TreeContentSchema::SequentialV1
+            }
+        };
+        super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, alt)
+            .is_ok_and(|actual| actual.content == expected_layout)
+    }
+
+    /// Verify that an unpatched project-local package directory's tree content
+    /// matches the trusted immutable global store object for `source_sri`.
+    pub fn verify_project_link_tree_matches_object(
+        &self,
+        pkg_dir: &Path,
+        source_sri: &str,
+    ) -> bool {
+        if !pkg_dir
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+        {
+            return false;
+        }
+        let Ok(object_dir) = self.paths.resolved_object_dir(source_sri) else {
+            return false;
+        };
+        if !object_dir.is_dir() {
+            return false;
+        }
+        let Ok(expected) = super::integrity::object_integrity_for_link(
+            &object_dir,
+            source_sri,
+            self.object_integrity_policy(),
+        ) else {
+            return false;
+        };
+        if expected != super::integrity::source_object_integrity(source_sri) {
+            let primary_schema = super::integrity::read_object_tree_snapshot(&object_dir).map_or(
+                super::tree_hash::TreeContentSchema::SequentialV1,
+                |snapshot| snapshot.content_schema(),
+            );
+            if super::tree_hash::compute_object_tree_integrities_for_schema(pkg_dir, primary_schema)
+                .is_ok_and(|actual| actual.content == expected)
+            {
+                return true;
+            }
+            let alternate_schema = match primary_schema {
+                super::tree_hash::TreeContentSchema::SequentialV1 => {
+                    super::tree_hash::TreeContentSchema::EntryDigestV2
+                }
+                super::tree_hash::TreeContentSchema::EntryDigestV2 => {
+                    super::tree_hash::TreeContentSchema::SequentialV1
+                }
+            };
+            if super::tree_hash::compute_object_tree_integrities_for_schema(
+                pkg_dir,
+                alternate_schema,
+            )
+            .is_ok_and(|actual| actual.content == expected)
+            {
+                return true;
+            }
+        }
+        // Fallback for detached owner-writable copies (`0o644`/`0o755`) of
+        // read-only store objects (`0o444`/`0o555`), Source-policy objects,
+        // and/or a validated nested self-named dependency symlink under
+        // `<pkg>/node_modules/<self>`.
+        trees_match_pristine_object(&object_dir, pkg_dir)
+    }
+}
+
+fn is_known_lpm_root_sidecar(name: &std::ffi::OsStr) -> bool {
+    matches!(
+        name.to_str(),
+        Some(
+            ".integrity"
+                | ".lpm-local-source"
+                | ".lpm-security.json"
+                | ".lpm-tree-snapshot.json"
+                | ".lpm-object-integrity"
+        )
+    )
+}
+
+fn is_safe_virtual_store_key_dir(key: &str) -> bool {
+    if key.is_empty() || key.starts_with('.') || key.contains('/') || key.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(key).components();
+    matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
+}
+
+fn is_safe_pkg_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && !seg.starts_with('.')
+        && !seg.contains('/')
+        && !seg.contains('\\')
+        && seg != "node_modules"
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+}
+
+fn is_valid_pkg_name(name: &str) -> bool {
+    match name.split_once('/') {
+        None => is_safe_pkg_segment(name) && !name.starts_with('@'),
+        Some((scope, pkg)) => {
+            scope.starts_with('@')
+                && scope.len() > 1
+                && is_safe_pkg_segment(scope)
+                && is_safe_pkg_segment(pkg)
+                && !pkg.starts_with('@')
+        }
+    }
+}
+
+fn is_valid_graph_key_hex(s: &str) -> bool {
+    s.len() >= super::GraphKey::SHORT_HEX_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn key_dir_matches_pkg_name(key_dir: &str, pkg_name: &str) -> bool {
+    let safe = pkg_name.replace(['/', '\\'], "+");
+    key_dir
+        .strip_prefix(&safe)
+        .is_some_and(|rest| rest.starts_with('@'))
+}
+
+fn parse_virtual_store_pkg_dir(pkg_dir: &Path) -> Option<(PathBuf, PathBuf, String)> {
+    let leaf = pkg_dir.file_name()?.to_str()?;
+    if !is_safe_pkg_segment(leaf) || leaf.starts_with('@') {
+        return None;
+    }
+    let parent = pkg_dir.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    let (entry_dir, nm_dir, scope_dir, pkg_name) = if parent_name == "node_modules" {
+        (
+            parent.parent()?.to_path_buf(),
+            parent.to_path_buf(),
+            None,
+            leaf.to_string(),
+        )
+    } else if parent_name.starts_with('@')
+        && parent_name.len() > 1
+        && is_safe_pkg_segment(parent_name)
+    {
+        let nm = parent.parent()?;
+        if nm.file_name()?.to_str()? != "node_modules" {
+            return None;
+        }
+        (
+            nm.parent()?.to_path_buf(),
+            nm.to_path_buf(),
+            Some(parent.to_path_buf()),
+            format!("{parent_name}/{leaf}"),
+        )
+    } else {
+        return None;
+    };
+    let entry_key = entry_dir.file_name()?.to_str()?;
+    if !is_safe_virtual_store_key_dir(entry_key) {
+        return None;
+    }
+    let virtual_store_root = entry_dir.parent()?.to_path_buf();
+    let dirs_ok = is_real_dir(&virtual_store_root)
+        && is_real_dir(&entry_dir)
+        && is_real_dir(&nm_dir)
+        && scope_dir.as_deref().is_none_or(is_real_dir);
+    dirs_ok.then_some((virtual_store_root, entry_dir, pkg_name))
+}
+
+fn validate_nested_self_dep_target(
+    virtual_store_root: &Path,
+    pkg_name: &str,
+    expected_target_pkg: &str,
+    raw_target: &Path,
+) -> Option<String> {
+    let expected_depth =
+        3 + usize::from(pkg_name.contains('/')) + 1 + usize::from(pkg_name.contains('/'));
+    let expected_pkg_parts: Vec<&str> = expected_target_pkg.split('/').collect();
+
+    if !raw_target.is_absolute() {
+        let comps: Vec<std::path::Component<'_>> = raw_target.components().collect();
+        let expected_len = expected_depth + 2 + expected_pkg_parts.len();
+        if comps.len() != expected_len {
+            return None;
+        }
+        if !comps[..expected_depth]
+            .iter()
+            .all(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return None;
+        }
+        let std::path::Component::Normal(target_key) = comps[expected_depth] else {
+            return None;
+        };
+        let std::path::Component::Normal(nm) = comps[expected_depth + 1] else {
+            return None;
+        };
+        if nm != "node_modules" {
+            return None;
+        }
+        for (comp, expected_part) in comps[expected_depth + 2..].iter().zip(&expected_pkg_parts) {
+            let std::path::Component::Normal(seg) = comp else {
+                return None;
+            };
+            if seg.to_str() != Some(*expected_part) {
+                return None;
+            }
+        }
+        return target_key.to_str().map(str::to_string);
+    }
+
+    #[cfg(windows)]
+    {
+        let root_canon = virtual_store_root.canonicalize().ok()?;
+        let rel = match raw_target.strip_prefix(virtual_store_root) {
+            Ok(rel) => rel.to_path_buf(),
+            Err(_) => {
+                let canon_target = raw_target.canonicalize().ok()?;
+                canon_target.strip_prefix(&root_canon).ok()?.to_path_buf()
+            }
+        };
+        let comps: Vec<std::path::Component<'_>> = rel.components().collect();
+        if comps.len() != 2 + expected_pkg_parts.len() {
+            return None;
+        }
+        let std::path::Component::Normal(target_key) = comps[0] else {
+            return None;
+        };
+        let std::path::Component::Normal(nm) = comps[1] else {
+            return None;
+        };
+        if nm != "node_modules" {
+            return None;
+        }
+        for (comp, expected_part) in comps[2..].iter().zip(&expected_pkg_parts) {
+            let std::path::Component::Normal(seg) = comp else {
+                return None;
+            };
+            if seg.to_str() != Some(*expected_part) {
+                return None;
+            }
+        }
+        target_key.to_str().map(str::to_string)
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = virtual_store_root;
+        None
+    }
+}
+
+struct DeclaredNestedSelfDep {
+    virtual_store_root: PathBuf,
+    pkg_name: String,
+    expected_target_pkg: String,
+    expected_target_key: String,
+    rel_link: PathBuf,
+    rel_target: PathBuf,
+    abs_target: PathBuf,
+}
+
+fn resolve_declared_nested_self_dep(pkg_dir: &Path) -> Option<DeclaredNestedSelfDep> {
+    let (virtual_store_root, entry_dir, pkg_name) = parse_virtual_store_pkg_dir(pkg_dir)?;
+    let entry_key = entry_dir.file_name()?.to_str()?;
+    let meta = super::LinkMeta::read_from(&entry_dir).ok()?;
+    if meta.name != pkg_name
+        || meta.graph_key != entry_key
+        || !key_dir_matches_pkg_name(entry_key, &pkg_name)
+    {
+        return None;
+    }
+
+    let dep = meta.deps.iter().find(|d| d.local == pkg_name)?;
+    if !is_valid_pkg_name(&dep.target_name) || !is_valid_graph_key_hex(&dep.target_graph_key) {
+        return None;
+    }
+    let safe_target = dep.target_name.replace(['/', '\\'], "+");
+    let expected_target_key = format!(
+        "{safe_target}@{}+{}",
+        dep.target_version,
+        &dep.target_graph_key[..super::GraphKey::SHORT_HEX_LEN]
+    );
+    if !is_safe_virtual_store_key_dir(&expected_target_key)
+        || !key_dir_matches_pkg_name(&expected_target_key, &dep.target_name)
+    {
+        return None;
+    }
+
+    let target_entry_dir = virtual_store_root.join(&expected_target_key);
+    if !is_real_dir(&target_entry_dir) {
+        return None;
+    }
+    let target_nm = target_entry_dir.join("node_modules");
+    if !is_real_dir(&target_nm) {
+        return None;
+    }
+    if let Some((scope, _)) = dep.target_name.split_once('/')
+        && !is_real_dir(&target_nm.join(scope))
+    {
+        return None;
+    }
+    let mut target_pkg_dir = target_nm;
+    for part in dep.target_name.split('/') {
+        target_pkg_dir.push(part);
+    }
+    let target_pkg_meta = target_pkg_dir.symlink_metadata().ok()?;
+    let target_is_linked_dir =
+        super::LinkMeta::read_from(&target_entry_dir).is_ok_and(|m| m.linked_directory);
+    let target_pkg_ok = if target_is_linked_dir {
+        lpm_common::is_symlink_or_junction(&target_pkg_meta)
+    } else {
+        target_pkg_meta.is_dir() && !lpm_common::is_symlink_or_junction(&target_pkg_meta)
+    };
+    if !target_pkg_ok {
+        return None;
+    }
+
+    let rel_link = if let Some((scope, name)) = pkg_name.split_once('/') {
+        PathBuf::from(scope).join(name)
+    } else {
+        PathBuf::from(&pkg_name)
+    };
+    let expected_depth = 4 + 2 * usize::from(pkg_name.contains('/'));
+    let mut rel_target = PathBuf::new();
+    for _ in 0..expected_depth {
+        rel_target.push("..");
+    }
+    rel_target.push(&expected_target_key);
+    rel_target.push("node_modules");
+    for part in dep.target_name.split('/') {
+        rel_target.push(part);
+    }
+
+    Some(DeclaredNestedSelfDep {
+        virtual_store_root,
+        pkg_name,
+        expected_target_pkg: dep.target_name.clone(),
+        expected_target_key,
+        rel_link,
+        rel_target,
+        abs_target: target_pkg_dir,
+    })
+}
+
+/// Resolve and validate the declared self-named dependency for `pkg_dir` from
+/// its sibling `entry_dir/.lpm-link-meta.json` and the virtual store on disk.
+///
+/// Returns `Some((rel_link_under_node_modules, rel_target, abs_target))` when
+/// valid, without inspecting `<pkg_dir>/node_modules`.
+pub fn declared_nested_self_dep_symlink(pkg_dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let declared = resolve_declared_nested_self_dep(pkg_dir)?;
+    Some((declared.rel_link, declared.rel_target, declared.abs_target))
+}
+
+/// Validate that `<pkg_dir>/node_modules` contains ONLY the single expected
+/// self-named dependency symlink pointing to the validated virtual-store entry
+/// declared in `entry_dir/.lpm-link-meta.json`.
+///
+/// Returns `Some((rel_link_under_node_modules, raw_symlink_target))` when valid.
+pub fn valid_nested_self_dep_symlink(pkg_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    let declared = resolve_declared_nested_self_dep(pkg_dir)?;
+
+    let nested_nm = pkg_dir.join("node_modules");
+    if !is_real_dir(&nested_nm) {
+        return None;
+    }
+
+    let mut top_entries = std::fs::read_dir(&nested_nm).ok()?;
+    let first = top_entries.next()?.ok()?;
+    if top_entries.next().is_some() {
+        return None;
+    }
+
+    let link_path = if let Some((scope, name)) = declared.pkg_name.split_once('/') {
+        if first.file_name().to_str() != Some(scope) {
+            return None;
+        }
+        let scope_dir = first.path();
+        if !is_real_dir(&scope_dir) {
+            return None;
+        }
+        let mut scoped_entries = std::fs::read_dir(&scope_dir).ok()?;
+        let scoped_first = scoped_entries.next()?.ok()?;
+        if scoped_entries.next().is_some() {
+            return None;
+        }
+        if scoped_first.file_name().to_str() != Some(name) {
+            return None;
+        }
+        let link = scoped_first.path();
+        let meta = link.symlink_metadata().ok()?;
+        if !lpm_common::is_symlink_or_junction(&meta) {
+            return None;
+        }
+        link
+    } else {
+        if first.file_name().to_str() != Some(declared.pkg_name.as_str()) {
+            return None;
+        }
+        let link = first.path();
+        let meta = link.symlink_metadata().ok()?;
+        if !lpm_common::is_symlink_or_junction(&meta) {
+            return None;
+        }
+        link
+    };
+
+    let raw_target = std::fs::read_link(&link_path).ok()?;
+    let target_key = validate_nested_self_dep_target(
+        &declared.virtual_store_root,
+        &declared.pkg_name,
+        &declared.expected_target_pkg,
+        &raw_target,
+    )?;
+    if target_key != declared.expected_target_key {
+        return None;
+    }
+    Some((declared.rel_link, raw_target))
+}
+
+fn files_have_identical_bytes(left: &Path, right: &Path) -> bool {
+    use std::io::Read as _;
+    let (Ok(mut lf), Ok(mut rf)) = (std::fs::File::open(left), std::fs::File::open(right)) else {
+        return false;
+    };
+    let mut lbuf = [0u8; 64 * 1024];
+    let mut rbuf = [0u8; 64 * 1024];
+    loop {
+        let Ok(ln) = lf.read(&mut lbuf) else {
+            return false;
+        };
+        if ln == 0 {
+            let Ok(rn) = rf.read(&mut rbuf[..1]) else {
+                return false;
+            };
+            return rn == 0;
+        }
+        let mut filled = 0usize;
+        while filled < ln {
+            match rf.read(&mut rbuf[filled..ln]) {
+                Ok(0) => return false,
+                Ok(n) => filled += n,
+                Err(_) => return false,
+            }
+        }
+        if lbuf[..ln] != rbuf[..ln] {
+            return false;
+        }
+    }
+}
+
+fn trees_match_pristine_object(object_dir: &Path, pkg_dir: &Path) -> bool {
+    let allow_nested_self_nm = object_dir.join("node_modules").symlink_metadata().is_err()
+        && pkg_dir.join("node_modules").symlink_metadata().is_ok()
+        && valid_nested_self_dep_symlink(pkg_dir).is_some();
+
+    fn walk(obj: &Path, live: &Path, is_root: bool, allow_nested_self_nm: bool) -> bool {
+        let Ok(obj_entries) = std::fs::read_dir(obj) else {
+            return false;
+        };
+        let Ok(live_entries) = std::fs::read_dir(live) else {
+            return false;
+        };
+        let mut obj_map = std::collections::BTreeMap::new();
+        for entry in obj_entries {
+            let Ok(entry) = entry else { return false };
+            let name = entry.file_name();
+            if is_root
+                && (super::tree_hash::is_object_metadata_sidecar_file_name(&name)
+                    || is_known_lpm_root_sidecar(&name))
+            {
+                continue;
+            }
+            obj_map.insert(name, entry.path());
+        }
+        let mut live_map = std::collections::BTreeMap::new();
+        for entry in live_entries {
+            let Ok(entry) = entry else { return false };
+            let name = entry.file_name();
+            if is_root
+                && (is_known_lpm_root_sidecar(&name)
+                    || (allow_nested_self_nm && name == "node_modules"))
+            {
+                continue;
+            }
+            live_map.insert(name, entry.path());
+        }
+        if obj_map.len() != live_map.len() {
+            return false;
+        }
+        for (name, obj_path) in obj_map {
+            let Some(live_path) = live_map.get(&name) else {
+                return false;
+            };
+            let (Ok(om), Ok(lm)) = (obj_path.symlink_metadata(), live_path.symlink_metadata())
+            else {
+                return false;
+            };
+            let om_link = lpm_common::is_symlink_or_junction(&om);
+            let lm_link = lpm_common::is_symlink_or_junction(&lm);
+            if om_link || lm_link {
+                if !om_link || !lm_link {
+                    return false;
+                }
+                if std::fs::read_link(&obj_path).ok() != std::fs::read_link(live_path).ok() {
+                    return false;
+                }
+            } else if om.is_dir() && lm.is_dir() {
+                if !walk(&obj_path, live_path, false, false) {
+                    return false;
+                }
+            } else if om.is_file() && lm.is_file() {
+                if om.len() != lm.len() {
+                    return false;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                    let obj_mode = om.permissions().mode() & 0o7777;
+                    let live_mode = lm.permissions().mode() & 0o7777;
+                    if live_mode != obj_mode && live_mode != (obj_mode | 0o200) {
+                        return false;
+                    }
+                    if om.dev() == lm.dev() && om.ino() == lm.ino() {
+                        continue;
+                    }
+                }
+                if !files_have_identical_bytes(&obj_path, live_path) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+    walk(object_dir, pkg_dir, true, allow_nested_self_nm)
+}
+
+impl Store {
+    /// Deep-verify an existing store object (or adopted object) under `source_sri`
+    /// once per `--force` store handle, holding the per-SRI move/adopt read locks.
+    pub fn verify_object_for_force_reverify(&self, source_sri: &str) -> Result<(), LpmError> {
+        if !self.force_reverify || self.is_force_verified_sri(source_sri) {
+            return Ok(());
+        }
+        let object_dir = self.paths.object_dir(source_sri)?;
+        if has_local_source_sentinel(&object_dir) {
+            self.note_force_verified_sri(source_sri);
+            return Ok(());
+        }
+        let _move_read_guard = self
+            .object_move_lock(source_sri)
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _adopt_wait_lock = if self.file_cas.is_none() {
+            self.acquire_object_adopt_read_lock_or_readonly(source_sri)?
+        } else {
+            None
+        };
+        if self.is_force_verified_sri(source_sri) {
+            return Ok(());
+        }
+        let relative = self.paths.relative_object_path(source_sri)?;
+        if let Some(segment) = relative.strip_prefix("objects/") {
+            let outcome = if super::integrity::is_real_directory(&object_dir) {
+                Some(self.verify_object_dir_deep(&object_dir, segment)?)
+            } else if has_object_record(&object_dir) {
+                Some(self.verify_adopted_object_deep(segment)?)
+            } else {
+                None
+            };
+            if let Some(issue) = outcome.and_then(|o| o.issue) {
+                return Err(LpmError::Store(format!(
+                    "{issue} (re-run `lpm install --force` online to re-fetch)"
+                )));
+            }
+            self.note_force_verified_sri(source_sri);
+        }
+        Ok(())
+    }
+
+    fn note_force_verified_sri(&self, sri: &str) {
+        if self.force_reverify {
+            self.verified_force_sris
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(sri.to_owned());
+        }
+    }
+
+    fn is_force_verified_sri(&self, sri: &str) -> bool {
+        self.verified_force_sris
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(sri)
     }
 
     fn warm_index_allowed(&self) -> bool {
@@ -3846,6 +4630,37 @@ impl Store {
     /// this process copies from it or publishes & settles its `ObjectRecord`.
     /// Because adopters only ever non-blocking `try_lock` exclusively, holding
     /// this shared lock cannot form a deadlock cycle.
+    /// Blocking exclusive cross-process lock on `adopt-<sri>.lock` used only by
+    /// `force_reverify` object replacement. Because every caller acquires
+    /// `object_move_lock(sri)` before `adopt-<sri>.lock` and `publish_staged_object`
+    /// holds no `build_entry_lock`, this preserves the strict lock order while
+    /// excluding cross-process readers during object replacement and record settlement.
+    fn acquire_object_adopt_write_lock(
+        &self,
+        sri: &str,
+    ) -> Result<lpm_common::SingleFileExclusiveLockHandle, LpmError> {
+        let locks_root = self.paths.build_entry_locks_root();
+        ensure_store_tier_dir_locked_once(locks_root).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to create virtual-store build-entry locks dir: {error}"
+            ))
+        })?;
+        let lock_path = self.paths.object_adopt_lock_path(sri)?;
+        match lpm_common::acquire_single_file_exclusive_lock(lock_path.clone()) {
+            Ok(handle) => Ok(handle),
+            Err(_) if !locks_root.exists() => {
+                invalidate_hardened_store_tier(locks_root);
+                ensure_store_tier_dir_locked_once(locks_root).map_err(|error| {
+                    LpmError::Store(format!(
+                        "failed to create virtual-store build-entry locks dir: {error}"
+                    ))
+                })?;
+                lpm_common::acquire_single_file_exclusive_lock(lock_path)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn acquire_object_adopt_read_lock_or_readonly(
         &self,
         sri: &str,
@@ -4423,7 +5238,8 @@ impl Store {
     /// straight into `links/<graph-key>/node_modules/<pkg>` (independent of
     /// per-package spec checks).
     pub fn fused_cold_extract_supported(&self) -> bool {
-        self.uses_direct_link_rename()
+        !self.force_reverify
+            && self.uses_direct_link_rename()
             && self.file_cas.is_none()
             && self.object_integrity_policy == ObjectIntegrityPolicy::Source
             && !self.security_analysis_policy.is_enabled()
@@ -5072,6 +5888,9 @@ impl Store {
         sri: &str,
         policy: ObjectIntegrityPolicy,
     ) -> Result<Option<ExtractedObject>, LpmError> {
+        if self.force_reverify {
+            return Ok(None);
+        }
         let _move_read_guard = self
             .object_move_lock(sri)
             .read()
@@ -5387,11 +6206,21 @@ impl Store {
                     path, size,
                 )
         };
-        let compute_entry_digests =
-            self.file_cas.is_some() || policy != ObjectIntegrityPolicy::Source;
-        let extract_result = if !source_analysis_enabled {
-            let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
-            match &mut tarball_input {
+        #[cfg(target_os = "linux")]
+        let use_read_only_hardlink_objects = self.readonly_hardlink_objects
+            && self.file_cas.is_none()
+            && !super::fs_util::linux_copy::dir_supports_reflink(tmp_dir);
+        #[cfg(not(target_os = "linux"))]
+        let use_read_only_hardlink_objects = false;
+        let compute_entry_digests = self.file_cas.is_some()
+            || policy != ObjectIntegrityPolicy::Source
+            || use_read_only_hardlink_objects;
+        let extract_result = lpm_extractor::with_read_only_file_mode(
+            use_read_only_hardlink_objects,
+            || {
+                if !source_analysis_enabled {
+                    let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
+                    match &mut tarball_input {
                 TarballInput::Bytes(bytes) => {
                     lpm_extractor::extract_tarball_private_staging_with_digest_mode(
                         bytes,
@@ -5459,9 +6288,9 @@ impl Store {
                     cancel_input,
                 ),
             }
-        } else {
-            let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
-            match &mut tarball_input {
+                } else {
+                    let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
+                    match &mut tarball_input {
                 TarballInput::Bytes(bytes) => {
                     lpm_extractor::extract_tarball_private_staging_with_in_memory_inspector_and_digest_mode(
                         bytes,
@@ -5545,7 +6374,9 @@ impl Store {
                     cancel_input,
                 ),
             }
-        };
+                }
+            },
+        );
         let mut extracted = match extract_result {
             Ok(tree) => tree,
             Err(extract_err) => {
@@ -5772,10 +6603,16 @@ impl Store {
     ) -> Result<(ExtractedObject, StageTimings), LpmError> {
         let early_finalize_ms = timings.finalize_tree_integrity_ms;
         let finalize_start = std::time::Instant::now();
-        let _move_read_guard = self
-            .object_move_lock(sri)
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _move_read_guard = (!self.force_reverify).then(|| {
+            self.object_move_lock(sri)
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
+        let _move_write_guard = self.force_reverify.then(|| {
+            self.object_move_lock(sri)
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         tracing::event!(name: "sidecars_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let object_integrity_start = std::time::Instant::now();
         let StagedTreeDigests {
@@ -5795,7 +6632,11 @@ impl Store {
                 super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
                     .with_clone_preserved(clone_preserved.clone()),
             );
-            let prepared_record = write_object_record_before_publish(&object_dir, &record)?;
+            let prepared_record = if self.force_reverify {
+                None
+            } else {
+                Some(write_object_record_before_publish(&object_dir, &record)?)
+            };
             let integrities = TreeIntegrities {
                 content: object_identity,
                 ..streamed_integrities
@@ -5846,8 +6687,16 @@ impl Store {
         // fallback path where the record disappeared or changed inode.
         let needs_eager_adopt_lock = record
             .as_ref()
-            .is_some_and(|(_, prepared)| !prepared.has_exclusive_identity());
-        let mut publish_adopt_read_lock = if needs_eager_adopt_lock {
+            .and_then(|(_, prepared)| prepared.as_ref())
+            .is_some_and(|prepared| !prepared.has_exclusive_identity());
+        let _force_adopt_write_lock = if self.force_reverify {
+            Some(self.acquire_object_adopt_write_lock(sri)?)
+        } else {
+            None
+        };
+        let mut publish_adopt_read_lock = if _force_adopt_write_lock.is_some() {
+            None
+        } else if needs_eager_adopt_lock {
             self.acquire_object_adopt_read_lock_or_readonly(sri)
                 .ok()
                 .flatten()
@@ -5861,7 +6710,7 @@ impl Store {
             None
         };
         if publish_adopt_read_lock.is_some()
-            && let Some((record, prepared_record)) = &record
+            && let Some((record, Some(prepared_record))) = &record
             && !prepared_record.exclusively_created_record_intact()
             && !super::object_record::has_object_record(&object_dir)
         {
@@ -5869,11 +6718,74 @@ impl Store {
         }
         tracing::event!(name: "rename_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
         let rename_start = std::time::Instant::now();
+        struct ForceObjectBackupGuard {
+            object_dir: PathBuf,
+            backup: Option<PathBuf>,
+            swapped_new_in_place: bool,
+        }
+        impl ForceObjectBackupGuard {
+            fn commit(mut self) {
+                if let Some(backup) = self.backup.take() {
+                    let _ = lpm_common::remove_path_entry(&backup);
+                }
+            }
+        }
+        impl Drop for ForceObjectBackupGuard {
+            fn drop(&mut self) {
+                let Some(backup) = self.backup.take() else {
+                    return;
+                };
+                if self.object_dir.symlink_metadata().is_err() {
+                    let _ = rename_entry_with_retry(&backup, &self.object_dir, &[5, 15, 50, 150]);
+                    return;
+                }
+                if !self.swapped_new_in_place {
+                    let _ = lpm_common::remove_path_entry(&backup);
+                    return;
+                }
+                // Post-swap record settlement or CAS registration failed after
+                // `tmp_dir` replaced `object_dir`; move the incomplete replacement
+                // aside and restore the original usable backup before returning Err.
+                let failed_new = tmp_sibling(&self.object_dir);
+                if rename_entry_with_retry(&self.object_dir, &failed_new, &[5, 15, 50, 150]).is_ok()
+                {
+                    if rename_entry_with_retry(&backup, &self.object_dir, &[5, 15, 50, 150]).is_ok()
+                    {
+                        let _ = lpm_common::remove_path_entry(&failed_new);
+                    } else {
+                        let _ = rename_entry_with_retry(
+                            &failed_new,
+                            &self.object_dir,
+                            &[5, 15, 50, 150],
+                        );
+                    }
+                }
+            }
+        }
+        let mut force_backup_guard = ForceObjectBackupGuard {
+            object_dir: object_dir.clone(),
+            backup: None,
+            swapped_new_in_place: false,
+        };
+        if self.force_reverify && object_dir.symlink_metadata().is_ok() {
+            let backup = tmp_sibling(&object_dir);
+            rename_entry_with_retry(&object_dir, &backup, &[5, 15, 50, 150]).map_err(|error| {
+                LpmError::Store(format!(
+                    "failed to move existing virtual-store object aside for --force replacement at {}: {error}",
+                    object_dir.display()
+                ))
+            })?;
+            force_backup_guard.backup = Some(backup);
+        }
         let mut rename_result = rename_entry_with_retry(tmp_dir, &object_dir, &[5, 15, 50, 150]);
         // If an unlocked publish lost the rename race, synchronize on the
         // shared adopt lock and retry once before collision recovery so a
         // concurrent adopter cannot move `objects/<sri>` mid-recovery.
-        if rename_result.is_err() && record.is_some() && publish_adopt_read_lock.is_none() {
+        if rename_result.is_err()
+            && !self.force_reverify
+            && record.is_some()
+            && publish_adopt_read_lock.is_none()
+        {
             publish_adopt_read_lock = self
                 .acquire_object_adopt_read_lock_or_readonly(sri)
                 .ok()
@@ -5884,56 +6796,51 @@ impl Store {
         tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = rename_result.is_ok());
         let result = match rename_result {
             Ok(()) => {
+                force_backup_guard.swapped_new_in_place = true;
                 let mut published_record_identity = None;
                 if let Some((record, prepared_record)) = &record {
-                    if prepared_record.has_exclusive_identity() {
-                        if prepared_record.exclusively_created_record_intact() {
-                            published_record_identity = prepared_record.created_identity();
-                        } else {
-                            if publish_adopt_read_lock.is_none() {
-                                publish_adopt_read_lock = self
-                                    .acquire_object_adopt_read_lock_or_readonly(sri)
-                                    .ok()
-                                    .flatten();
-                            }
-                            if super::integrity::is_real_directory(&object_dir) {
-                                settle_object_record_after_publish_prepared(
-                                    &object_dir,
-                                    record,
-                                    prepared_record,
-                                )?;
-                            } else if !read_object_record(&object_dir).is_some_and(|kept| {
-                                kept.source_sri == sri
-                                    && resolve_adopted_link_pkg_dir(self.paths.root(), &kept)
-                                        .is_some()
-                            }) {
-                                return Err(LpmError::Store(format!(
-                                    "virtual-store object directory disappeared during publish settlement at {}",
-                                    object_dir.display()
-                                )));
+                    match prepared_record {
+                        None => {
+                            published_record_identity =
+                                replace_object_record_with_identity(&object_dir, record)?;
+                        }
+                        Some(prepared_record) if prepared_record.has_exclusive_identity() => {
+                            if prepared_record.exclusively_created_record_intact() {
+                                published_record_identity = prepared_record.created_identity();
+                            } else {
+                                if publish_adopt_read_lock.is_none()
+                                    && _force_adopt_write_lock.is_none()
+                                {
+                                    publish_adopt_read_lock = self
+                                        .acquire_object_adopt_read_lock_or_readonly(sri)
+                                        .ok()
+                                        .flatten();
+                                }
+                                if super::integrity::is_real_directory(&object_dir) {
+                                    settle_object_record_after_publish_prepared(
+                                        &object_dir,
+                                        record,
+                                        prepared_record,
+                                    )?;
+                                } else if !read_object_record(&object_dir).is_some_and(|kept| {
+                                    kept.source_sri == sri
+                                        && resolve_adopted_link_pkg_dir(self.paths.root(), &kept)
+                                            .is_some()
+                                }) {
+                                    return Err(LpmError::Store(format!(
+                                        "virtual-store object directory disappeared during publish settlement at {}",
+                                        object_dir.display()
+                                    )));
+                                }
                             }
                         }
-                    } else {
-                        settle_object_record_after_publish_prepared(
-                            &object_dir,
-                            record,
-                            prepared_record,
-                        )?;
-                    }
-                }
-                #[cfg(unix)]
-                {
-                    if let Some(preclones) = self.link_preclones() {
-                        preclones.schedule(&object_dir);
-                    }
-                    if !self
-                        .link_staging_swept
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        && !self
-                            .link_staging_swept
-                            .swap(true, std::sync::atomic::Ordering::AcqRel)
-                    {
-                        super::link_preclone::sweep_abandoned_in_background(self.paths.root());
+                        Some(prepared_record) => {
+                            settle_object_record_after_publish_prepared(
+                                &object_dir,
+                                record,
+                                prepared_record,
+                            )?;
+                        }
                     }
                 }
                 if matches!(
@@ -5951,6 +6858,23 @@ impl Store {
                         object_dir.display()
                     )));
                 }
+                force_backup_guard.commit();
+                self.note_force_verified_sri(sri);
+                #[cfg(unix)]
+                {
+                    if let Some(preclones) = self.link_preclones() {
+                        preclones.schedule(&object_dir);
+                    }
+                    if !self
+                        .link_staging_swept
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        && !self
+                            .link_staging_swept
+                            .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        super::link_preclone::sweep_abandoned_in_background(self.paths.root());
+                    }
+                }
                 Ok(ExtractedObject {
                     path: object_dir,
                     source_sri: sri.to_string(),
@@ -5958,6 +6882,14 @@ impl Store {
                     published_record: record.map(|(record, _)| Arc::new(record)),
                     published_record_identity,
                 })
+            }
+            Err(error) if self.force_reverify => {
+                drop(force_backup_guard);
+                let _ = std::fs::remove_dir_all(tmp_dir);
+                Err(LpmError::Store(format!(
+                    "failed to replace virtual-store object for --force at {}: {error}",
+                    object_dir.display()
+                )))
             }
             Err(error) => {
                 tracing::event!(name: "collision_recovery_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
@@ -6591,6 +7523,7 @@ impl Store {
             .transpose()?;
         let require_layout_snapshot = post_stage.is_some();
         let keeps_tool_output = graph_key.is_unshared() && !self.bypass_warm_index;
+        let force_restage = force_restage || self.force_reverify;
 
         if force_restage {
             self.invalidate_warm_link_entry(&graph_key);
@@ -6851,6 +7784,11 @@ impl Store {
                 target = %final_dir.display(),
                 "virtual store: replacing a local folder's link entry with its refreshed copy"
             );
+        } else if stale_entry && force_restage {
+            tracing::debug!(
+                target = %final_dir.display(),
+                "virtual store: force-restaging link entry"
+            );
         } else if stale_entry {
             tracing::warn!(
                 target = %final_dir.display(),
@@ -6929,15 +7867,20 @@ impl Store {
             drop(move_write_guard);
             (None, None)
         };
-        let _move_read_guard = if move_write_guard.is_none() && self.file_cas.is_none() {
-            Some(
-                self.object_move_lock(&source_sri)
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            )
-        } else {
-            None
-        };
+        let needs_force_deep_verify = self.force_reverify
+            && fresh_object_digest.is_none()
+            && !local_source
+            && !self.is_force_verified_sri(&source_sri);
+        let _move_read_guard =
+            if move_write_guard.is_none() && (self.file_cas.is_none() || needs_force_deep_verify) {
+                Some(
+                    self.object_move_lock(&source_sri)
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                )
+            } else {
+                None
+            };
         let mut _adopted_source_read_lock = None;
         let mut adopted_self_record: Option<ObjectRecord> = None;
         // Hold the blocking shared per-SRI adopt lock whenever we are NOT
@@ -6945,11 +7888,31 @@ impl Store {
         // exists — so another process cannot direct-rename `objects/<sri>` away
         // mid-copy, and so we wait cleanly if another process is mid-adoption.
         // Adopters only non-blocking `try_lock`, so no deadlock is possible.
-        let _adopt_wait_lock = if move_write_guard.is_none() && self.file_cas.is_none() {
-            self.acquire_object_adopt_read_lock_or_readonly(&source_sri)?
+        let _adopt_wait_lock =
+            if move_write_guard.is_none() && (self.file_cas.is_none() || needs_force_deep_verify) {
+                self.acquire_object_adopt_read_lock_or_readonly(&source_sri)?
+            } else {
+                None
+            };
+        let force_verify_segment = if needs_force_deep_verify {
+            self.paths
+                .relative_object_path(&source_sri)?
+                .strip_prefix("objects/")
+                .map(str::to_owned)
         } else {
             None
         };
+        if let Some(segment) = force_verify_segment.as_deref()
+            && object_dir.symlink_metadata().is_ok()
+        {
+            let outcome = self.verify_object_dir_deep(&object_dir, segment)?;
+            if let Some(issue) = outcome.issue {
+                return Err(LpmError::Store(format!(
+                    "{issue} (re-run `lpm install --force` online to re-fetch)"
+                )));
+            }
+            self.note_force_verified_sri(&source_sri);
+        }
         let adopted_copy_source = if move_write_guard.is_none()
             && self.file_cas.is_none()
             && !super::integrity::is_real_directory(&object_dir)
@@ -7002,6 +7965,17 @@ impl Store {
                 {
                     _adopted_source_read_lock =
                         self.acquire_build_entry_read_lock_or_readonly(&adopted_key_digest)?;
+                }
+                if let Some(segment) = force_verify_segment.as_deref()
+                    && !self.is_force_verified_sri(&source_sri)
+                {
+                    let outcome = self.verify_adopted_object_deep(segment)?;
+                    if let Some(issue) = outcome.issue {
+                        return Err(LpmError::Store(format!(
+                            "{issue} (re-run `lpm install --force` online to re-fetch)"
+                        )));
+                    }
+                    self.note_force_verified_sri(&source_sri);
                 }
                 let actual_metadata = compute_tree_metadata_integrities(&adopted_dir)?;
                 if actual_metadata.metadata != record.tree_snapshot.metadata_integrity {
@@ -7058,6 +8032,17 @@ impl Store {
         } else {
             None
         };
+        if let Some(segment) = force_verify_segment.as_deref()
+            && !self.is_force_verified_sri(&source_sri)
+        {
+            let outcome = self.verify_object_dir_deep(&object_dir, segment)?;
+            if let Some(issue) = outcome.issue {
+                return Err(LpmError::Store(format!(
+                    "{issue} (re-run `lpm install --force` online to re-fetch)"
+                )));
+            }
+            self.note_force_verified_sri(&source_sri);
+        }
         if self.file_cas.is_none()
             && adopted_copy_source.is_none()
             && !super::integrity::is_real_directory(&object_dir)
@@ -7095,16 +8080,13 @@ impl Store {
             }
             _ => None,
         };
+        let freshly_validated = fresh_object_digest.is_some()
+            || verified_object_digest.is_some()
+            || (self.force_reverify && self.is_force_verified_sri(&source_sri));
         let materialize_dir = self
             .file_cas
             .as_ref()
-            .map(|cas| {
-                cas.link_materialization_source(
-                    &object_dir,
-                    &source_sri,
-                    fresh_object_digest.is_some() || verified_object_digest.is_some(),
-                )
-            })
+            .map(|cas| cas.link_materialization_source(&object_dir, &source_sri, freshly_validated))
             .transpose()?;
         let materialize_dir = materialize_dir
             .as_deref()
@@ -7920,6 +8902,222 @@ impl Store {
             &object_dir,
             true,
         )?)))
+    }
+
+    /// Enumerate every non-hidden entry under `objects/` without filtering out
+    /// incomplete objects or unexpected symlinks, so `store verify --deep`
+    /// detects tampered or partially deleted object directories.
+    pub fn iter_all_object_entries_for_verify(&self) -> Result<Vec<(PathBuf, String)>, LpmError> {
+        let objects_root = self.paths.objects_root();
+        let read_dir = match std::fs::read_dir(&objects_root) {
+            Ok(rd) => rd,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut entries = Vec::new();
+        for entry in read_dir {
+            let entry = entry?;
+            let name = entry.file_name();
+            if super::fs_util::is_staging_dir_name(&name) {
+                continue;
+            }
+            let segment = name.to_string_lossy().to_string();
+            if segment.starts_with('.') {
+                continue;
+            }
+            entries.push((entry.path(), segment));
+        }
+        Ok(entries)
+    }
+
+    /// Enumerate every non-temp `.json` metadata record in
+    /// `objects/.lpm-object-meta/` whose canonical `objects/<segment>` path is
+    /// absent, keeping corrupt/unreadable records, records with mismatched
+    /// `source_sri`, and records declaring `adopted_link_pkg_dir`, while
+    /// ignoring unpublished non-adopted orphan records left before publish.
+    pub fn all_adopted_object_record_segments_for_verify(&self) -> Result<Vec<String>, LpmError> {
+        let objects_root = self.paths.objects_root();
+        let metadata_root = objects_root.join(super::integrity::OBJECT_METADATA_DIR);
+        let entries = match std::fs::read_dir(&metadata_root) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let mut segments = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(segment) = name_str.strip_suffix(".json") else {
+                continue;
+            };
+            if lpm_common::atomic_write::is_atomic_temp_name(name_str) {
+                continue;
+            }
+            let object_dir = objects_root.join(segment);
+            if object_dir.exists() {
+                continue;
+            }
+            // A valid, non-adopted record whose source_sri matches this segment
+            // is GC garbage from an interrupted publish before rename.
+            if let Some(record) = read_object_record(&object_dir)
+                && record.adopted_link_pkg_dir.is_none()
+                && self.paths.relative_object_path(&record.source_sri).ok()
+                    == Some(format!("objects/{segment}"))
+            {
+                continue;
+            }
+            segments.push(segment.to_owned());
+        }
+        Ok(segments)
+    }
+
+    /// Deep-verify one extracted v2 object directory against its recorded
+    /// `ObjectRecord` or legacy `.lpm-tree-snapshot.json`.
+    pub fn verify_object_dir_deep(
+        &self,
+        object_dir: &Path,
+        segment: &str,
+    ) -> Result<V2ObjectVerifyOutcome, LpmError> {
+        let metadata = match object_dir.symlink_metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — unreadable object directory: {error}"
+                )));
+            }
+        };
+        if !metadata.is_dir() || lpm_common::is_symlink_or_junction(&metadata) {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — expected a real directory"
+            )));
+        }
+        if !is_complete_object_dir(object_dir) {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — incomplete object directory (missing package.json or integrity markers)"
+            )));
+        }
+
+        if has_object_record(object_dir) {
+            let Some(record) = read_object_record(object_dir) else {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — unreadable or malformed object metadata record"
+                )));
+            };
+            if self.paths.relative_object_path(&record.source_sri).ok()
+                != Some(format!("objects/{segment}"))
+            {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — object metadata record source_sri does not match directory segment"
+                )));
+            }
+            return self.verify_object_tree_against_snapshot(
+                object_dir,
+                segment,
+                &record.tree_snapshot,
+                Some(record.source_sri.as_str()),
+            );
+        }
+
+        if let Some(snapshot) = read_tree_snapshot(object_dir) {
+            let source_sri = crate::read_recorded_source_integrity(object_dir);
+            if let Some(sri) = source_sri.as_deref()
+                && self.paths.relative_object_path(sri).ok() != Some(format!("objects/{segment}"))
+            {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — recorded source integrity does not match directory segment"
+                )));
+            }
+            return self.verify_object_tree_against_snapshot(
+                object_dir,
+                segment,
+                &snapshot,
+                source_sri.as_deref(),
+            );
+        }
+
+        Ok(V2ObjectVerifyOutcome::corrupted(format!(
+            "objects/{segment} — missing object metadata record and tree snapshot"
+        )))
+    }
+
+    /// Deep-verify one adopted v2 object record (whose tree was moved directly
+    /// into a link entry on non-reflink filesystems).
+    pub fn verify_adopted_object_deep(
+        &self,
+        segment: &str,
+    ) -> Result<V2ObjectVerifyOutcome, LpmError> {
+        let object_dir = self.paths.objects_root().join(segment);
+        let Some(record) = read_object_record(&object_dir) else {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — unreadable or malformed adopted object record"
+            )));
+        };
+        if self.paths.relative_object_path(&record.source_sri).ok()
+            != Some(format!("objects/{segment}"))
+        {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — adopted object record source_sri does not match directory segment"
+            )));
+        }
+        let Some(pkg_dir) = resolve_adopted_link_pkg_dir(self.paths.root(), &record) else {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — adopted link entry is missing or invalid"
+            )));
+        };
+        self.verify_object_tree_against_snapshot(
+            &pkg_dir,
+            segment,
+            &record.tree_snapshot,
+            Some(record.source_sri.as_str()),
+        )
+    }
+
+    fn verify_object_tree_against_snapshot(
+        &self,
+        tree_dir: &Path,
+        segment: &str,
+        snapshot: &TreeSnapshot,
+        source_sri: Option<&str>,
+    ) -> Result<V2ObjectVerifyOutcome, LpmError> {
+        let has_tree_content_baseline =
+            source_sri.is_none_or(|sri| snapshot.content_integrity != source_object_integrity(sri));
+        if has_tree_content_baseline {
+            let actual =
+                compute_object_tree_integrities_for_schema(tree_dir, snapshot.content_schema())?;
+            if actual.content != snapshot.content_integrity {
+                return Ok(V2ObjectVerifyOutcome {
+                    content_rehashed: true,
+                    metadata_compared: false,
+                    issue: Some(format!(
+                        "objects/{segment} — object file contents differ from recorded tree digest"
+                    )),
+                });
+            }
+            return Ok(V2ObjectVerifyOutcome::ok(true));
+        }
+
+        let actual_meta = compute_tree_metadata_integrities(tree_dir)?;
+        let matches = actual_meta.metadata == snapshot.metadata_integrity
+            || (trust_restored_store_enabled(self.object_integrity_policy)
+                && snapshot.metadata_integrity_no_ctime.as_deref()
+                    == Some(actual_meta.metadata_no_ctime.as_str()))
+            || super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(tree_dir)?
+                == snapshot.metadata_integrity;
+        if !matches {
+            return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                "objects/{segment} — object files modified after extraction"
+            )));
+        }
+        Ok(V2ObjectVerifyOutcome::ok(false))
     }
 
     /// Return a metadata digest for a cached compatibility-island entry.

@@ -36,11 +36,9 @@ pub(crate) struct Cli {
     #[command(subcommand)]
     pub(crate) command: Option<Commands>,
 
-    /// Print version and exit.
-    ///
-    /// Accepts `-V` and `-v`. Long `--version` is handled before clap
-    /// parsing so subcommands like `info` and `download` can safely use
-    /// `--version <package-version>`.
+    /// Print version and exit (also supports `--version`).
+    // Long `--version` is handled before clap parsing so subcommands like
+    // `info` and `download` can use `--version <package-version>`.
     #[arg(
         short = 'V',
         visible_short_alias = 'v',
@@ -65,9 +63,7 @@ pub(crate) struct Cli {
     pub(crate) json: bool,
 
     /// Show verbose output (debug logging).
-    ///
-    /// Long form only — `-v` was reclaimed for `--version` to match
-    /// npm/pnpm/yarn convention.
+    // Long form only: `-v` is reserved for `--version`.
     #[arg(long, global = true)]
     pub(crate) verbose: bool,
 
@@ -212,7 +208,7 @@ pub(crate) enum Commands {
 
     /// Publish a package to the LPM registry.
     #[command(visible_alias = "p")]
-    Publish(registry::PublishArgs),
+    Publish(Box<registry::PublishArgs>),
 
     /// Unpublish a version from the LPM registry.
     Unpublish(registry::UnpublishArgs),
@@ -230,7 +226,7 @@ pub(crate) enum Commands {
     Release(Box<release::ReleaseArgs>),
 
     /// Stage packages for npm publishing.
-    Stage(registry::StageArgs),
+    Stage(Box<registry::StageArgs>),
 
     /// Prove you own your npm account, to use your npm username on LPM.dev
     /// and show the npm account on your profile.
@@ -264,10 +260,9 @@ pub(crate) enum Commands {
 
     /// Upgrade outdated LPM dependencies to latest versions.
     ///
-    /// TTY-aware: at a terminal, shows an interactive multiselect so you
-    /// can pick per-package. In CI / piped output, runs non-interactively
-    /// (today's behavior). Use `-y` to force non-interactive in a TTY,
-    /// or `-i` to force interactive in a non-TTY context.
+    /// At a terminal, shows an interactive multiselect to pick packages.
+    /// In CI or piped output, runs non-interactively. Use `-y` to force
+    /// non-interactive mode at a TTY, or `-i` to force interactive mode.
     Upgrade(lifecycle::UpgradeArgs),
 
     /// Initialize a new package.
@@ -370,7 +365,7 @@ pub(crate) enum Commands {
     /// drops both containment AND env scrubbing in a single flag.
     ///
     /// Matches `npm rebuild` / `pnpm rebuild`.
-    Rebuild(lifecycle::RebuildArgs),
+    Rebuild(Box<lifecycle::RebuildArgs>),
 
     /// Health check: verify project state, runtime, store, and (with
     /// `--all`) auth, registry, tunnel, tooling, plugins, globals,
@@ -474,7 +469,7 @@ pub(crate) enum Commands {
     /// - `lpm approve-scripts --json`        — structured output for agents
     /// - `lpm approve-scripts --global`      — review global installs
     #[command(name = "approve-scripts")]
-    ApproveScripts(security::ApproveScriptsArgs),
+    ApproveScripts(Box<security::ApproveScriptsArgs>),
 
     /// Generate a local patch for an installed package, `patch-package` style.
     ///

@@ -1028,6 +1028,11 @@ fn apply_lpm_env<S: LpmEnvSink>(cmd: &mut S, project: &TempProject) {
 
     // Clear auth tokens to prevent accidental network calls with real creds
     cmd.remove_env("LPM_TOKEN");
+    cmd.remove_env("LPM_CARGO_CACHE_KEY");
+    cmd.remove_env("LPM_CARGO_CACHE_KEYS");
+    cmd.remove_env("LPM_CARGO_CACHE_HIT");
+    cmd.remove_env("LPM_CARGO_CACHE_PATHS");
+    cmd.remove_env("LPM_CARGO_CACHE_TARGET");
     cmd.remove_env("LPM_REMOTE_CACHE");
     cmd.remove_env("LPM_REMOTE_CACHE_TOKEN");
     cmd.remove_env("LPM_REMOTE_CACHE_URL");

@@ -174,7 +174,13 @@ impl fmt::Display for NotRecorded {
                 formatter.write_str("a newer LPM keeps this env project's history")
             }
             Self::Unavailable => formatter.write_str("the Keychain is unavailable"),
-            Self::Failed(error) => formatter.write_str(error),
+            Self::Failed(error) => {
+                if let Some(refusal) = crate::broker::parse_env_broker_error(error) {
+                    formatter.write_str(&refusal.message)
+                } else {
+                    formatter.write_str(error)
+                }
+            }
         }
     }
 }

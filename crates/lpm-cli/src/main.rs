@@ -253,6 +253,11 @@ fn install_masking_panic_hook() {
         // Restore raw outer terminal mode and halt stdin forwarding before any
         // panic report prints to stderr.
         lpm_runner::child_io::restore_terminal_on_panic();
+        if lpm_cli_core::is_stdout_broken_pipe_panic(info) {
+            // Suppress panic output and let normal unwinding run Drop guards;
+            // `run_async_main` / `main` catches the unwind and exits cleanly.
+            return;
+        }
         if !lpm_common::secret_mask::has_active_patterns() {
             default_hook(info);
             return;
@@ -394,7 +399,16 @@ fn main() -> Result<()> {
 
     let _mask_session = lpm_common::secret_mask::ActiveMaskSession::enter();
 
-    lpm_cli_core::run_cli(trim_allocator_after_phase)
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        lpm_cli_core::run_cli(trim_allocator_after_phase)
+    })) {
+        Ok(result) => result,
+        Err(payload) if lpm_cli_core::is_stdout_broken_pipe_payload(payload.as_ref()) => {
+            lpm_cli_core::cleanup_after_broken_pipe();
+            Ok(())
+        }
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 #[cfg(test)]
@@ -423,6 +437,28 @@ mod panic_hook_tests {
             rendered.contains("[hidden:PANIC_SECRET]"),
             "panic formatter must replace secret with hidden marker: {rendered}"
         );
+    }
+
+    #[test]
+    fn stdout_broken_pipe_classifier_matches_unix_and_windows_stdout_only() {
+        assert!(lpm_cli_core::is_stdout_broken_pipe_message(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(!lpm_cli_core::is_stdout_broken_pipe_message(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        ));
+        assert!(lpm_cli_core::is_stdout_broken_pipe_message(
+            "failed printing to stdout: The pipe has been ended. (os error 109)"
+        ));
+        assert!(lpm_cli_core::is_stdout_broken_pipe_message(
+            "failed printing to stdout: The pipe is being closed. (os error 232)"
+        ));
+        assert!(!lpm_cli_core::is_stdout_broken_pipe_message(
+            "failed writing to child stdin: Broken pipe (os error 32)"
+        ));
+        assert!(!lpm_cli_core::is_stdout_broken_pipe_message(
+            "index out of bounds: the len is 0 but the index is 1"
+        ));
     }
 
     #[test]

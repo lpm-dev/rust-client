@@ -736,7 +736,13 @@ pub(super) async fn run_install_freshness_phase(
         && compatibility_bins_ready
         && libc_answers_current;
     let route_table = fast_path_base_eligible
-        .then(|| RouteTable::from_env_and_filesystem(input.project_dir).ok())
+        .then(|| {
+            RouteTable::from_env_and_filesystem_with_lpm_registry(
+                input.project_dir,
+                Some(input.client.base_url()),
+            )
+            .ok()
+        })
         .flatten();
     let fast_path_packages = if fast_path_base_eligible {
         std::thread::scope(|scope| -> Result<_, LpmError> {
@@ -819,6 +825,7 @@ pub(super) async fn run_install_freshness_phase(
                             input.package,
                             workspace_root,
                             effective_workspace,
+                            Some(input.project_dir),
                             &mut lockfile_deps,
                         )?;
                         try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {
@@ -1019,6 +1026,16 @@ pub(super) async fn run_install_freshness_phase(
         warnings.extend(attribution.warning);
         let elapsed = input.start.elapsed();
         let total_ms = elapsed.as_millis();
+        if crate::install::workspace_materialization::current().is_none()
+            && let Ok(canonical) = std::fs::canonicalize(input.project_dir)
+        {
+            let known_path = input.lpm_root.known_projects();
+            let already_registered = lpm_common::known_projects::try_load(&known_path)
+                .is_ok_and(|reg| reg.projects.iter().any(|entry| entry.path == canonical));
+            if !already_registered {
+                let _ = lpm_common::known_projects::register(&known_path, input.project_dir);
+            }
+        }
         if input.emit_install_report && attribution.completion.is_confirmed() {
             if input.json_output {
                 let mut json = serde_json::json!({

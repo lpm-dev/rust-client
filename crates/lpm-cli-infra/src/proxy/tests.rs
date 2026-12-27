@@ -5,6 +5,76 @@ use lpm_common::LpmError;
 use std::path::{Path, PathBuf};
 
 #[test]
+fn macos_launchctl_kickstart_omits_kill_flag_to_avoid_throttle_delay() {
+    let args = macos_launchctl_kickstart_args("gui/501/dev.lpm.proxy");
+    assert_eq!(args, ["kickstart", "gui/501/dev.lpm.proxy"]);
+    assert!(!args.contains(&"-k"));
+}
+
+#[test]
+fn summarize_detached_stderr_strips_ansi_and_surfaces_bind_failure() {
+    let raw = "\n\x1b[31merror:\x1b[0m bind TLS proxy on 127.0.0.1:443: Permission denied.\nUse `lpm proxy install --privileged-ports` or set `proxy.port` to 9443.\n";
+    let summary = summarize_detached_stderr(raw).expect("non-empty summary");
+    assert!(!summary.contains("\x1b["));
+    assert!(summary.contains("127.0.0.1:443: Permission denied"));
+    assert!(summary.contains("lpm proxy install --privileged-ports"));
+    assert!(summary.contains("proxy.port"));
+    assert!(summarize_detached_stderr("   \n\t\n").is_none());
+}
+
+#[test]
+fn detached_stderr_capture_preserves_prior_content_reuses_handle_and_reads_from_spawn_offset() {
+    use std::io::Write as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("proxy-start.stderr");
+    std::fs::write(&log_path, "stale earlier failure\n").unwrap();
+
+    let mut capture = DetachedStderrCapture::create_in(dir.path()).expect("capture created");
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap(),
+        "stale earlier failure\n",
+        "create_in must not truncate pre-existing stderr content"
+    );
+    assert!(
+        capture.read_summary().is_none(),
+        "read_summary must ignore bytes written before spawn"
+    );
+
+    let stdio = capture.take_stdio();
+    assert!(
+        stdio.is_some(),
+        "take_stdio must hand out the opened handle"
+    );
+    assert!(
+        capture.take_stdio().is_none(),
+        "take_stdio must not reopen the file a second time"
+    );
+    drop(stdio);
+    assert_eq!(
+        std::fs::read_to_string(&log_path).unwrap(),
+        "stale earlier failure\n",
+        "take_stdio must not truncate pre-existing stderr content"
+    );
+
+    // Append post-spawn stderr output and verify only the new output is summarized.
+    let mut append = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_path)
+        .unwrap();
+    writeln!(append, "bind TLS proxy failed: Permission denied").unwrap();
+    drop(append);
+
+    let summary = capture
+        .read_summary()
+        .expect("post-spawn stderr output must be summarized");
+    assert!(
+        summary.contains("Permission denied") && !summary.contains("stale earlier failure"),
+        "summary must include only post-spawn output: {summary}"
+    );
+}
+
+#[test]
 fn resolve_start_options_rejects_oversized_project_configuration() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lpm.json");

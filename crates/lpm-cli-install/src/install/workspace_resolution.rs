@@ -382,14 +382,16 @@ struct WorkspaceUnionState {
     trim_allocator: AllocatorTrim,
 }
 
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Debug, Eq, Hash, PartialEq)]
 struct WorkspaceUnionGroupKey {
     overrides: String,
+    local_override_targets: Vec<(String, String, String, PathBuf, bool)>,
     policy: String,
     auto_install_peers: bool,
     include_optional_dependencies: bool,
     npm_fanout: usize,
     route: lpm_registry::WorkspaceResolutionKey,
+    target_platform: lpm_common::platform::TargetPlatform,
 }
 
 static ALLOCATOR_TRIMMER: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>> =
@@ -423,11 +425,13 @@ pub(super) struct WorkspaceUnionRequest {
     pub(super) npm_fanout: usize,
     pub(super) shared_cache: Option<lpm_resolver::SharedCache>,
     pub(super) workspace_members: Option<Arc<super::workspace::WorkspaceMemberIndex>>,
+    pub(super) local_override_targets: Vec<super::lockfile::LocalOverrideTarget>,
     pub(super) auto_install_peers: bool,
     pub(super) include_optional_dependencies: bool,
     pub(super) policy: lpm_resolver::ResolverPolicy,
     pub(super) selected_package_tx:
         Option<tokio::sync::mpsc::Sender<lpm_resolver::SelectedPackageEvent>>,
+    pub(super) target_platform: lpm_common::platform::TargetPlatform,
 }
 
 enum WorkspaceUnionResult {
@@ -1047,13 +1051,29 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
             groups.push((None, vec![index]));
             continue;
         };
+        let mut local_override_targets: Vec<(String, String, String, PathBuf, bool)> = request
+            .local_override_targets
+            .iter()
+            .map(|target| {
+                (
+                    target.selector_key.clone(),
+                    target.name.clone(),
+                    target.version.clone(),
+                    target.dir.clone(),
+                    target.is_link,
+                )
+            })
+            .collect();
+        local_override_targets.sort_unstable();
         let key = WorkspaceUnionGroupKey {
             overrides: request.overrides.fingerprint().to_string(),
+            local_override_targets,
             policy: request.policy.workspace_resolution_key(),
             auto_install_peers: request.auto_install_peers,
             include_optional_dependencies: request.include_optional_dependencies,
             npm_fanout: request.npm_fanout,
             route: route_key.clone(),
+            target_platform: request.target_platform,
         };
         if let Some(position) = group_positions.get(&key).copied() {
             groups[position].1.push(index);
@@ -1128,9 +1148,18 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
             if let Some(index) = first.workspace_members.as_ref() {
                 index.seed_resolver_cache(&cache, &first.overrides);
             }
+            if !first.local_override_targets.is_empty() {
+                super::workspace::seed_local_override_targets_into_cache(
+                    &cache,
+                    &first.local_override_targets,
+                    &first.overrides,
+                );
+            }
             cache
         });
-        let resolved =
+        let group_target_platform = first.target_platform;
+        let resolved = lpm_common::platform::scope_target_platform(
+            group_target_platform,
             lpm_resolver::resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events(
                 union_client,
                 roots,
@@ -1144,8 +1173,9 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                 union_selected_tx,
                 Some(fact_cache),
                 metadata_concurrency,
-            )
-            .await;
+            ),
+        )
+        .await;
         match resolved {
             Ok(lpm_resolver::WorkspaceResolveOutcome::Projected {
                 results: projected,
@@ -2448,10 +2478,12 @@ mod tests {
             npm_fanout: 8,
             shared_cache: Some(Arc::new(dashmap::DashMap::new())),
             workspace_members: None,
+            local_override_targets: Vec::new(),
             auto_install_peers: true,
             include_optional_dependencies: true,
             policy: lpm_resolver::ResolverPolicy::default(),
             selected_package_tx: None,
+            target_platform: lpm_common::platform::TargetPlatform::effective(),
         }
     }
 
@@ -4499,5 +4531,44 @@ mod tests {
         assert!(project_state.rollback().is_empty());
         assert!(first_project.join("node_modules/old-package").is_dir());
         assert!(!first_project.join("node_modules/new-package").exists());
+    }
+
+    #[test]
+    fn workspace_union_group_key_separates_same_version_local_overrides_with_distinct_dirs_or_protocols()
+     {
+        let route = lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct)
+            .workspace_resolution_key()
+            .expect("direct route key");
+        let make_key = |dir: &str, is_link: bool| WorkspaceUnionGroupKey {
+            overrides: "same-fingerprint".to_string(),
+            local_override_targets: vec![(
+                "ms".to_string(),
+                "ms".to_string(),
+                "2.1.98".to_string(),
+                PathBuf::from(dir),
+                is_link,
+            )],
+            policy: "default".to_string(),
+            auto_install_peers: true,
+            include_optional_dependencies: true,
+            npm_fanout: 4,
+            route: route.clone(),
+            target_platform: lpm_common::platform::TargetPlatform::host(),
+        };
+
+        let member_a_file = make_key("/repo/packages/a/shims/ms", false);
+        let member_b_file = make_key("/repo/packages/b/shims/ms", false);
+        let member_a_link = make_key("/repo/packages/a/shims/ms", true);
+        let member_a_same = make_key("/repo/packages/a/shims/ms", false);
+
+        assert_ne!(
+            member_a_file, member_b_file,
+            "members with same-version local overrides in different folders must not share a union group"
+        );
+        assert_ne!(
+            member_a_file, member_a_link,
+            "members with different local override protocols (file: vs link:) must not share a union group"
+        );
+        assert_eq!(member_a_file, member_a_same);
     }
 }

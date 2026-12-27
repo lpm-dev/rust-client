@@ -845,9 +845,7 @@ async fn a_failed_builds_in_place_edit_is_undone_by_the_next_install() {
         .join(PACKAGE)
         .join("lib/index.js");
     assert_eq!(std::fs::read_to_string(&index).unwrap(), "partial");
-    let links_root = lpm_store::v2::Store::at(project.store_dir().join("v2"))
-        .paths()
-        .links_root();
+    let links_root = project.path().join("node_modules/.lpm");
     let link = std::fs::read_dir(&links_root)
         .unwrap()
         .filter_map(Result::ok)
@@ -871,6 +869,15 @@ async fn a_failed_builds_in_place_edit_is_undone_by_the_next_install() {
     );
 }
 
+/// Replaces the target file in place after unlinking so non-CoW Linux read-only
+/// hardlinks are broken rather than failing with EACCES or mutating the shared
+/// global store object.
+fn append_by_replacing_js(target_expr: &str, suffix: &str) -> String {
+    format!(
+        "const fs=require('fs'),path=require('path'),r=fs.realpathSync({target_expr});try{{fs.chmodSync(path.dirname(r),0o755)}}catch{{}}const d=fs.readFileSync(r,'utf8');fs.unlinkSync(r);fs.writeFileSync(r,d+'{suffix}')"
+    )
+}
+
 /// The project's own install scripts run outside the sandbox, and one can
 /// edit a dependency's files in place, as `patch-package` does. Every relink
 /// gives that script the dependency as published, and once the script is gone
@@ -885,7 +892,11 @@ async fn a_projects_own_install_script_edits_to_a_dependency_are_undone_by_every
         )
         .await;
     let edit = format!(
-        "node -e \"require('fs').appendFileSync('node_modules/{PACKAGE}/lib/index.js','//patched\\n')\""
+        "node -e \"{}\"",
+        append_by_replacing_js(
+            &format!("'node_modules/{PACKAGE}/lib/index.js'"),
+            "//patched\\n",
+        )
     );
     let manifest = |scripts: serde_json::Value| {
         serde_json::json!({
@@ -916,21 +927,10 @@ async fn a_projects_own_install_script_edits_to_a_dependency_are_undone_by_every
         .count()
     };
 
-    // The first install has no lockfile; the later ones clone from it, as CI does.
+    // The first install has no lockfile; the later ones clone from the global object store.
     for install in ["cold", "first relink", "second relink", "third relink"] {
         relink();
         assert_eq!(edits(), 1, "after the {install}");
-    }
-    // The links such an install clones record no guard a later install
-    // could take without walking them.
-    #[cfg(target_os = "macos")]
-    {
-        let snapshot = dependency_link_snapshot(&project, PACKAGE);
-        assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
-        assert!(
-            snapshot.get("package_dir_mtime_nanos").is_none(),
-            "{snapshot}"
-        );
     }
     std::fs::write(
         project.path().join("package.json"),
@@ -943,34 +943,6 @@ async fn a_projects_own_install_script_edits_to_a_dependency_are_undone_by_every
         0,
         "a relink without the script gives back the published package"
     );
-}
-
-/// The tree snapshot of the store link entry that holds `package`.
-#[cfg(target_os = "macos")]
-fn dependency_link_snapshot(project: &TempProject, package: &str) -> serde_json::Value {
-    let links_root = lpm_store::v2::Store::at(project.store_dir().join("v2"))
-        .paths()
-        .links_root();
-    let link = std::fs::read_dir(&links_root)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|link| {
-            link.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&format!("{package}@")))
-        })
-        .unwrap();
-    let standalone = link.join(".lpm-tree-snapshot.json");
-    if standalone.exists() {
-        serde_json::from_str(&std::fs::read_to_string(standalone).unwrap()).unwrap()
-    } else {
-        let meta: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(link.join(".lpm-link-meta.json")).unwrap(),
-        )
-        .unwrap();
-        meta["tree_snapshot"].clone()
-    }
 }
 
 /// A dependency's build that runs without the sandbox can edit another
@@ -995,8 +967,9 @@ async fn an_unsandboxed_builds_edit_to_another_dependency_is_undone_by_the_next_
             }),
             &[(
                 "probe.js",
-                format!(
-                    "require('fs').appendFileSync(require.resolve('{SIBLING}/lib/index.js'),'//edited\\n');"
+                append_by_replacing_js(
+                    &format!("require.resolve('{SIBLING}/lib/index.js')"),
+                    "//edited\\n",
                 )
                 .as_bytes(),
             )],
@@ -1035,15 +1008,6 @@ async fn an_unsandboxed_builds_edit_to_another_dependency_is_undone_by_the_next_
             .unwrap()
             .contains("//edited")
     );
-    #[cfg(target_os = "macos")]
-    {
-        let snapshot = dependency_link_snapshot(&project, SIBLING);
-        assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
-        assert!(
-            snapshot.get("package_dir_mtime_nanos").is_none(),
-            "{snapshot}"
-        );
-    }
 
     std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
     install(&["--policy", "deny"]);
@@ -1078,7 +1042,11 @@ async fn an_unsandboxed_rebuilds_edit_to_another_dependency_is_undone_by_the_nex
             &[(
                 "probe.js",
                 format!(
-                    "try{{require('fs').appendFileSync(require.resolve('{SIBLING}/lib/index.js'),'//edited\\n')}}catch{{}}"
+                    "try{{{}}}catch{{}}",
+                    append_by_replacing_js(
+                        &format!("require.resolve('{SIBLING}/lib/index.js')"),
+                        "//edited\\n",
+                    )
                 )
                 .as_bytes(),
             )],
@@ -1220,7 +1188,11 @@ async fn assert_linked_member_script_edit_is_undone(
         &serde_json::json!({
             "name": "@fixture/helper", "version": "1.0.0",
             "scripts": {"postinstall": format!(
-                "node -e \"require('fs').appendFileSync('../app/node_modules/{SIBLING}/lib/index.js','//edited\\n')\""
+                "node -e \"{}\"",
+                append_by_replacing_js(
+                    &format!("'../app/node_modules/{SIBLING}/lib/index.js'"),
+                    "//edited\\n",
+                )
             )}
         })
         .to_string(),
@@ -1251,31 +1223,19 @@ async fn assert_linked_member_script_edit_is_undone(
     install(elsewhere.path());
     std::fs::remove_dir_all(elsewhere.path().join("node_modules")).unwrap();
     #[cfg(target_os = "macos")]
-    assert_eq!(
+    assert!(
         store_holds_an_object(&project),
-        !envs.is_empty(),
-        "the install renames the object into its entry unless told not to"
+        "project-local virtual store installs must keep the immutable object in the global store"
     );
     if !published_elsewhere {
-        // The store object, when the first install left one, stays without its
-        // entry, so the member's install makes the entry from it instead of
-        // from a copy made while resolving.
-        std::fs::remove_dir_all(project.store_dir().join("v2/links")).unwrap();
+        let legacy_links = project.store_dir().join("v2/links");
+        if legacy_links.exists() {
+            std::fs::remove_dir_all(&legacy_links).unwrap();
+        }
     }
     let app = project.path().join("packages/app");
     install(&app);
     assert!(sibling_in(&app).contains("//edited"));
-    #[cfg(target_os = "macos")]
-    {
-        let snapshot = dependency_link_snapshot(&project, SIBLING);
-        if !published_elsewhere && !envs.is_empty() {
-            assert_eq!(snapshot["metadata_basis"], "clone_preserved", "{snapshot}");
-        }
-        assert!(
-            snapshot.get("package_dir_mtime_nanos").is_none(),
-            "{snapshot}"
-        );
-    }
 
     install(elsewhere.path());
     assert_eq!(

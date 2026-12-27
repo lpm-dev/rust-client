@@ -284,11 +284,29 @@ impl PreferredVersionSet {
         }
         Some(Self::new(versions))
     }
+
+    /// Return a new set with `excluded` packages removed, or `None` when none
+    /// of them are present (avoiding a map clone).
+    pub fn without_packages(&self, excluded: &HashSet<CanonicalKey>) -> Option<Self> {
+        if excluded.is_empty()
+            || !excluded
+                .iter()
+                .any(|canonical| self.versions.contains_key(canonical))
+        {
+            return None;
+        }
+        let mut versions = self.versions.clone();
+        for canonical in excluded {
+            versions.remove(canonical);
+        }
+        Some(Self::new(versions))
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
+    release_age_strict: bool,
     cutoff_unix: Option<i64>,
     before_cutoff_nanos: Option<i128>,
     before_cutoff_secs: Option<i64>,
@@ -319,6 +337,7 @@ impl Default for ResolverPolicy {
     fn default() -> Self {
         Self {
             minimum_release_age_secs: 0,
+            release_age_strict: true,
             cutoff_unix: None,
             before_cutoff_nanos: None,
             before_cutoff_secs: None,
@@ -372,8 +391,9 @@ impl ResolverPolicy {
             .as_deref()
             .map_or("", PreferredVersionSet::fingerprint);
         format!(
-            "{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{kept_versions_key}",
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{kept_versions_key}",
             self.minimum_release_age_secs,
+            self.release_age_strict,
             self.cutoff_unix,
             self.before_cutoff_nanos,
             self.trust_policy,
@@ -507,6 +527,7 @@ impl ResolverPolicy {
             release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
+            release_age_strict: true,
             trust_policy,
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
@@ -518,6 +539,17 @@ impl ResolverPolicy {
             preferred_versions: None,
             resolution_mode: ResolutionMode::Highest,
         }
+    }
+
+    #[must_use]
+    pub fn with_release_age_strict(mut self, strict: bool) -> Self {
+        self.release_age_strict = strict;
+        self
+    }
+
+    #[inline]
+    pub const fn release_age_strict(&self) -> bool {
+        self.release_age_strict
     }
 
     #[must_use]
@@ -656,6 +688,7 @@ impl ResolverPolicy {
             release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
+            release_age_strict: true,
             trust_policy,
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
@@ -686,6 +719,7 @@ impl ResolverPolicy {
             release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
+            release_age_strict: true,
             trust_policy,
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
@@ -716,6 +750,7 @@ impl ResolverPolicy {
             release_age_kept_versions: None,
             release_time_only_packages: None,
             ignore_missing_release_time: true,
+            release_age_strict: true,
             trust_policy,
             trust_policy_exclude: None,
             trust_policy_ignore_after_secs: None,
@@ -770,6 +805,9 @@ impl ResolverPolicy {
                 secs
             }
         });
+        if !self.release_age_strict {
+            return before_worker_unix;
+        }
         match (before_worker_unix, self.cutoff_unix) {
             (Some(before), Some(release_age))
                 if self.minimum_release_age_packages.is_none()
@@ -854,7 +892,10 @@ impl ResolverPolicy {
     /// where the age doesn't apply, where a version exclusion could admit a
     /// version younger than it, or where no time is left past the margin.
     pub fn cached_metadata_window(&self, package: &CanonicalKey) -> Option<Duration> {
-        if !self.cached_metadata_reuse || !self.release_age_applies_to_package(package) {
+        if !self.cached_metadata_reuse
+            || !self.release_age_strict
+            || !self.release_age_applies_to_package(package)
+        {
             return None;
         }
         let cutoff_unix = self.cutoff_unix?;

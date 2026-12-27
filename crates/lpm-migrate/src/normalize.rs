@@ -13,6 +13,7 @@ use lpm_common::{LpmError, SriComparison, compare_sri};
 use lpm_lockfile::{
     LOCKFILE_VERSION_WITH_STRUCTURED_PEERS, LockedPackage, Lockfile, LockfileMetadata,
 };
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 /// Prefixes that indicate non-registry dependencies (to be skipped).
@@ -67,7 +68,10 @@ pub fn to_lockfile_with_registries(
             .filter_map(|package| {
                 let target = package.published_as.as_ref()?;
                 Some((
-                    (package.name.clone(), package.version.clone()),
+                    (
+                        package.name.clone(),
+                        sanitize_version_spec(&package.version).into_owned(),
+                    ),
                     target.clone(),
                 ))
             })
@@ -129,11 +133,8 @@ pub fn to_lockfile_with_registries(
         // A copy fetched from a tarball URL is a different package from a
         // registry copy of the same version, and LPM keeps both apart.
         let spec_source = (pkg.fetched_from == FetchedFrom::DependencySpec).then(|| source.clone());
-        let key = (
-            pkg.published_as.unwrap_or(pkg.name),
-            pkg.version,
-            spec_source,
-        );
+        let version = sanitize_version_spec(&pkg.version).into_owned();
+        let key = (pkg.published_as.unwrap_or(pkg.name), version, spec_source);
         if let Some(&index) = locked_at.get(&key) {
             let locked = &mut locked_packages[index];
             match (locked.integrity.as_deref(), pkg.integrity) {
@@ -163,11 +164,29 @@ pub fn to_lockfile_with_registries(
         let mut dependencies = Vec::with_capacity(pkg.dependencies.len());
         let mut alias_dependencies = Vec::new();
         for (dependency, version) in pkg.dependencies {
-            dependencies.push(format!("{dependency}@{version}"));
+            if let Some(aliased) = version.strip_prefix("npm:")
+                && let Some(at_pos) = aliased
+                    .char_indices()
+                    .find(|&(i, c)| c == '@' && i > 0)
+                    .map(|(i, _)| i)
+            {
+                let real_name = &aliased[..at_pos];
+                let real_ver = &aliased[at_pos + 1..];
+                if !real_name.is_empty() && !real_ver.is_empty() {
+                    let sanitized_ver = sanitize_version_spec(real_ver);
+                    dependencies.push(format!("{dependency}@{sanitized_ver}"));
+                    if real_name != dependency {
+                        alias_dependencies.push([dependency, real_name.to_owned()]);
+                    }
+                    continue;
+                }
+            }
+            let sanitized_version = sanitize_version_spec(&version);
+            dependencies.push(format!("{dependency}@{sanitized_version}"));
             if alias_targets.is_empty() {
                 continue;
             }
-            let edge = (dependency, version);
+            let edge = (dependency, sanitized_version.into_owned());
             if let Some(target) = alias_targets.get(&edge) {
                 alias_dependencies.push([edge.0, target.clone()]);
             }
@@ -206,6 +225,29 @@ pub fn to_lockfile_with_registries(
             tarball: None,
         });
     }
+
+    // Lockfile schema requires every `tarball+` entry to pin an SRI integrity
+    // hash (Yarn Berry's `checksum:` is a ZIP-content hash, not a tarball SRI).
+    // Skip unverified tarball URL rows cleanly so migration succeeds and
+    // `lpm install` fetches and pins their SRI from package.json.
+    locked_packages.retain(|pkg| {
+        if pkg
+            .source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("tarball+"))
+            && pkg.integrity.is_none()
+        {
+            skipped.push(SkippedPackage {
+                name: pkg.name.clone(),
+                reason:
+                    "tarball URL has no SRI integrity hash; `lpm install` will fetch and pin it"
+                        .to_string(),
+            });
+            false
+        } else {
+            true
+        }
+    });
 
     // Sort by name, then version for deterministic output
     // The lockfile orders packages by name, version, then source identity,
@@ -362,6 +404,15 @@ fn source_of(package: &MigratedPackage) -> (String, Option<CustomRegistryPackage
                 tarball_url: url.into(),
             }),
         ),
+    }
+}
+
+/// Strip credentials, query, and fragment when `raw` is an `http(s)` tarball
+/// URL; leave non-URL version specifiers untouched.
+fn sanitize_version_spec(raw: &str) -> Cow<'_, str> {
+    match public_tarball_url(raw) {
+        Some(url) => Cow::Owned(url.into()),
+        None => Cow::Borrowed(raw),
     }
 }
 
@@ -1189,5 +1240,69 @@ mod tests {
         assert!(!packages[1].is_optional);
         assert!(!packages[2].is_dev);
         assert!(packages[2].is_optional);
+    }
+
+    #[test]
+    fn aliased_dependency_with_at_in_tarball_or_auth_url_splits_at_first_package_separator() {
+        let mut app = make_pkg(
+            "app",
+            "1.0.0",
+            Some("https://registry.npmjs.org/app/-/app-1.0.0.tgz"),
+        );
+        app.dependencies = vec![
+            (
+                "scoped-tarball".to_string(),
+                "npm:@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz".to_string(),
+            ),
+            (
+                "auth-tarball".to_string(),
+                "npm:real-pkg@https://user:tok@example.com/pkg-2.0.0.tgz?token=secret#frag"
+                    .to_string(),
+            ),
+        ];
+
+        let (lockfile, skipped) = to_lockfile(vec![app]).unwrap();
+        assert!(skipped.is_empty());
+        let locked_app = lockfile.packages.iter().find(|p| p.name == "app").unwrap();
+        assert!(locked_app.dependencies.contains(
+            &"scoped-tarball@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz".to_string()
+        ));
+        assert!(
+            locked_app
+                .dependencies
+                .contains(&"auth-tarball@https://example.com/pkg-2.0.0.tgz".to_string())
+        );
+        assert!(
+            !locked_app
+                .dependencies
+                .iter()
+                .any(|dep| dep.contains("user:tok") || dep.contains("token=secret")),
+            "credentials and query parameters in aliased tarball URLs must be stripped: {:?}",
+            locked_app.dependencies
+        );
+        assert_eq!(
+            locked_app.alias_dependencies,
+            vec![
+                ["auth-tarball".to_string(), "real-pkg".to_string()],
+                ["scoped-tarball".to_string(), "@scope/pkg".to_string()],
+            ]
+        );
+    }
+
+    #[test]
+    fn tarball_url_entry_without_sri_integrity_is_skipped_instead_of_aborting_migration() {
+        let mut pkg = make_pkg(
+            "custom-tarball",
+            "1.0.0",
+            Some("https://example.com/custom-tarball-1.0.0.tgz"),
+        );
+        pkg.integrity = None;
+        pkg.fetched_from = FetchedFrom::DependencySpec;
+
+        let (lockfile, skipped) = to_lockfile(vec![pkg]).expect("migration must not abort");
+        assert!(lockfile.packages.is_empty());
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "custom-tarball");
+        assert!(skipped[0].reason.contains("SRI"), "{}", skipped[0].reason);
     }
 }

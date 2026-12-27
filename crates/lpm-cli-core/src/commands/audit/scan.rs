@@ -83,10 +83,12 @@ pub(super) async fn run_scan(
         level,
         query_filter,
         None,
+        false,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_scan_with_preloaded(
     registry: RegistryAccess<'_>,
     project_dir: &Path,
@@ -95,6 +97,7 @@ pub(super) async fn run_scan_with_preloaded(
     level: Option<AuditLevel>,
     query_filter: Option<&crate::commands::query::QueryMatchSet>,
     preloaded: Option<PreloadedAuditInput>,
+    skip_behavioral: bool,
 ) -> Result<AuditScan, LpmError> {
     let (discovery, baseline_lockfile, prebuilt_index, preloaded_analyses): (
         DiscoveryResult,
@@ -127,8 +130,7 @@ pub(super) async fn run_scan_with_preloaded(
         });
         (inventory.discovery, full_lockfile, baseline_index, analyses)
     } else {
-        let mut discovery =
-            discovery::discover_packages_retaining_parsed_lpm_lockfile(project_dir)?;
+        let mut discovery = discovery::discover_packages_for_audit(project_dir)?;
         let full_lockfile = discovery.retained_lpm_lockfile_arc();
         if let Some(match_set) = query_filter {
             let lockfile_rows = full_lockfile.as_deref().map(|lf| lf.packages.as_slice());
@@ -166,7 +168,8 @@ pub(super) async fn run_scan_with_preloaded(
         .filter(|package| package.name.starts_with("@lpm.dev/"))
         .map(|package| (package.name.clone(), package.version.clone()))
         .collect();
-    let needs_store_lock = preloaded_analyses.is_none()
+    let needs_store_lock = !skip_behavioral
+        && preloaded_analyses.is_none()
         && discovery
             .packages
             .iter()
@@ -216,7 +219,9 @@ pub(super) async fn run_scan_with_preloaded(
 
     let mut behavioral_results = Vec::with_capacity(discovery.packages.len());
 
-    let behavioral = if let Some(lock_path) = store_lock {
+    let behavioral = if skip_behavioral {
+        Ok(BehavioralSummary::skipped())
+    } else if let Some(lock_path) = store_lock {
         let mut summary = None;
         lpm_common::with_shared_lock(lock_path, || {
             summary = Some(run_behavioral_analysis_with_options(

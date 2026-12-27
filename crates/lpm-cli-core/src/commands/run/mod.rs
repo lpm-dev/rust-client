@@ -61,6 +61,7 @@ pub fn try_run_multi_sync(
     no_cache: bool,
     no_verify_deps: bool,
     json_output: bool,
+    lpm_registry_url: Option<&str>,
     on_commit: impl FnOnce() -> Result<(), LpmError>,
 ) -> Result<Option<()>, LpmError> {
     if scripts.is_empty() {
@@ -96,6 +97,7 @@ pub fn try_run_multi_sync(
                 project_dir,
                 no_verify_deps,
                 preloaded,
+                lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
@@ -190,7 +192,7 @@ impl PlanRun {
     /// run refreshed and left.
     fn finish_with(self, injected_copies: &sync_injected::RefreshReport) -> Result<(), LpmError> {
         if let Some((report, elapsed)) = &self.json_report {
-            report.print_json_summary(*elapsed, injected_copies);
+            report.print_json_summary(*elapsed, injected_copies)?;
         }
         self.result
     }
@@ -285,13 +287,14 @@ fn run_single_package_plan_sync(
     }
 
     let started = std::time::Instant::now();
+    let signals = lpm_runner::execution::ExecutionSignals::new().ok();
     let report = match execute_single_package_task_plan(
         project_dir,
         plan,
         extra_args,
         env_mode,
         TaskExecutionOptions {
-            stop: None,
+            stop: signals.as_ref(),
             defer_json_report: json_output,
             parallel,
             continue_on_error,
@@ -312,7 +315,9 @@ fn run_single_package_plan_sync(
         }
     };
     let succeeded = report.succeeded_tasks();
-    let result = if total_tasks == 1 && scripts.len() == 1 {
+    let result = if let Some(sig_err) = signals.as_ref().and_then(|s| s.check().err()) {
+        Err(sig_err)
+    } else if total_tasks == 1 && scripts.len() == 1 {
         report.single_outcome()
     } else {
         report.outcome()
@@ -728,9 +733,10 @@ pub fn try_run_external_shortcut_sync(
     project_dir: &Path,
     args: &[String],
     json_output: bool,
+    lpm_registry_url: Option<&str>,
 ) -> Result<Option<()>, LpmError> {
     lpm_runner::lpm_json::with_workspace_env_contract_cache(|| {
-        try_run_external_shortcut_sync_inner(project_dir, args, json_output)
+        try_run_external_shortcut_sync_inner(project_dir, args, json_output, lpm_registry_url)
     })
 }
 
@@ -738,12 +744,17 @@ fn try_run_external_shortcut_sync_inner(
     project_dir: &Path,
     args: &[String],
     json_output: bool,
+    lpm_registry_url: Option<&str>,
 ) -> Result<Option<()>, LpmError> {
     let Some(command_name) = args.first() else {
         return Ok(Some(()));
     };
     crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-    let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
+    let extra_args = match args.get(1..) {
+        Some(rest) if rest.first().map(String::as_str) == Some("--") => &rest[1..],
+        Some(rest) => rest,
+        None => &[],
+    };
 
     let (pkg_content, package) = {
         let pkg_json_path = project_dir.join("package.json");
@@ -788,6 +799,7 @@ fn try_run_external_shortcut_sync_inner(
                 project_dir,
                 false,
                 preloaded,
+                lpm_registry_url,
             )?,
             crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
         ) {
@@ -825,7 +837,11 @@ fn try_run_external_shortcut_sync_inner(
             && package
                 .as_ref()
                 .is_some_and(|pkg| !crate::verify_deps::package_has_no_dependencies(pkg))
-            && crate::verify_deps::shortcut_missing_bin_needs_install(project_dir, preloaded)?
+            && crate::verify_deps::shortcut_missing_bin_needs_install(
+                project_dir,
+                preloaded,
+                lpm_registry_url,
+            )?
         {
             crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
             return Ok(None);
@@ -840,6 +856,7 @@ fn try_run_external_shortcut_sync_inner(
             project_dir,
             false,
             preloaded,
+            lpm_registry_url,
         )?,
         crate::verify_deps::VerifyDepsSyncOutcome::NeedsAsyncInstall
     ) {
@@ -882,7 +899,11 @@ pub async fn run_external_shortcut(
         return Ok(());
     };
     crate::workspace_focus::check_project_dir_within_focus(project_dir)?;
-    let extra_args = if args.len() > 1 { &args[1..] } else { &[] };
+    let extra_args = match args.get(1..) {
+        Some(rest) if rest.first().map(String::as_str) == Some("--") => &rest[1..],
+        Some(rest) => rest,
+        None => &[],
+    };
 
     if script_or_task_exists(project_dir, command_name)? {
         crate::commands::env::links::ensure_folder_linked(project_dir, json_output)?;
@@ -989,9 +1010,106 @@ pub(crate) fn script_or_task_exists(project_dir: &Path, name: &str) -> Result<bo
     Ok(task.command.is_some() || !task.depends_on.is_empty())
 }
 
+fn npm_command_suggestion(command_name: &str) -> Option<&'static str> {
+    match command_name {
+        "update" | "up" => Some("lpm upgrade"),
+        "list" => Some("lpm ls"),
+        "view" | "show" => Some("lpm info"),
+        "link" => Some("lpm global link"),
+        "prune" => Some("lpm install` or `lpm cache prune"),
+        "x" => Some("lpm dlx` or `lpm exec"),
+        "adduser" => Some("lpm login"),
+        _ => None,
+    }
+}
+
+fn is_common_project_script_name(name: &str) -> bool {
+    matches!(
+        name,
+        "start"
+            | "build"
+            | "dev"
+            | "lint"
+            | "format"
+            | "check"
+            | "typecheck"
+            | "clean"
+            | "watch"
+            | "preview"
+            | "serve"
+            | "compile"
+            | "prepare"
+            | "prebuild"
+            | "postbuild"
+            | "test"
+    )
+}
+
+fn damerau_levenshtein_chars(a: &[char], b: &[char]) -> usize {
+    let (m, n) = (a.len(), b.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut prev_prev = vec![0usize; n + 1];
+    let mut prev: Vec<usize> = (0..=n).collect();
+    let mut curr = vec![0usize; n + 1];
+    for i in 1..=m {
+        curr[0] = i;
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(prev_prev[j - 2] + 1);
+            }
+            curr[j] = best;
+        }
+        std::mem::swap(&mut prev_prev, &mut prev);
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[n]
+}
+
+fn nearest_cli_subcommand(command_name: &str) -> Option<String> {
+    use clap::CommandFactory as _;
+    let a_chars: Vec<char> = command_name.chars().collect();
+    if a_chars.len() < 3 || is_common_project_script_name(command_name) {
+        return None;
+    }
+    let cmd = crate::cli::args::Cli::command();
+    let max_dist = if a_chars.len() <= 4 { 1 } else { 2 };
+    let mut best: Option<(usize, String)> = None;
+    let mut b_chars: Vec<char> = Vec::new();
+    for sub in cmd.get_subcommands() {
+        if sub.is_hide_set() {
+            continue;
+        }
+        let name = sub.get_name();
+        b_chars.clear();
+        b_chars.extend(name.chars());
+        if a_chars.len().abs_diff(b_chars.len()) > max_dist {
+            continue;
+        }
+        let dist = damerau_levenshtein_chars(&a_chars, &b_chars);
+        if dist <= max_dist && best.as_ref().is_none_or(|(best_dist, _)| dist < *best_dist) {
+            best = Some((dist, name.to_owned()));
+        }
+    }
+    best.map(|(_, name)| format!("lpm {name}"))
+}
+
 fn missing_external_shortcut_error(command_name: &str) -> LpmError {
+    let suggestion = npm_command_suggestion(command_name)
+        .map(str::to_owned)
+        .or_else(|| nearest_cli_subcommand(command_name));
+    let hint = match suggestion {
+        Some(cmd) => format!(" Did you mean `{cmd}`?"),
+        None => String::new(),
+    };
     LpmError::NotFound(format!(
-        "command '{command_name}' was not found as a package.json script, lpm.json task, or project-local binary in node_modules/.bin. Run `lpm run` to list scripts, or `lpm --help` to list commands."
+        "command '{command_name}' was not found as a package.json script, lpm.json task, or project-local binary in node_modules/.bin.{hint} Run `lpm run` to list scripts, or `lpm --help` to list commands."
     ))
 }
 

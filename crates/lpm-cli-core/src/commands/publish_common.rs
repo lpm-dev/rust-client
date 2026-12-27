@@ -267,6 +267,7 @@ pub(crate) struct TarballOptions<'a> {
     pub(crate) validated_authored_skills: &'a [PublishContentOverride<'a>],
     pub(crate) collect_quality: bool,
     pub(crate) explicit_ecosystem: Option<&'a str>,
+    pub(crate) skip_ancestor_ignores: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -584,7 +585,9 @@ fn prepare_tarball_with_source_root_and_open_hook(
     });
 
     before_file_collection();
-    let project_files = collect_package_files(pkg_json, project_source_dir)?;
+    let ancestor_root = (!options.skip_ancestor_ignores).then_some(canonical_root);
+    let project_files =
+        collect_package_files_with_root(pkg_json, project_source_dir, ancestor_root)?;
     let mut candidates = Vec::with_capacity(project_files.len());
     for file in project_files {
         push_tarball_candidate(
@@ -764,6 +767,12 @@ fn prepare_tarball_with_source_root_and_open_hook(
             candidate.secret_scan = CandidateScan::Done;
         }
     }
+    let bin_archive_paths: std::collections::HashSet<String> = manifest_entrypoints(pkg_json)
+        .filter(|(field, _)| *field == "bin")
+        .filter_map(|(_, raw)| normalize_manifest_entrypoint_path(raw).ok().flatten())
+        .map(|rel| portable_relative(&rel))
+        .collect();
+
     let (gzipped, (), hashes) = write_gzipped_tar(max_archive_bytes, |builder| {
         let mut source_cursor = TarballSourceCursor::new();
 
@@ -807,11 +816,14 @@ fn prepare_tarball_with_source_root_and_open_hook(
                     &candidate.archive_path,
                 )?)
             };
-            let archive_mode = match (&opened, &projected) {
+            let mut archive_mode = match (&opened, &projected) {
                 (Some((file, _)), _) => publish_file_mode(file).unwrap_or(0o644),
                 (None, Some((_, mode))) => *mode,
                 (None, None) => 0o644,
             };
+            if bin_archive_paths.contains(&candidate.archive_path) {
+                archive_mode |= 0o111;
+            }
             let file_size = override_content.map_or_else(
                 || opened.as_ref().map_or(0, |(_, size)| *size),
                 |content| content.len() as u64,
@@ -1615,9 +1627,10 @@ fn is_safe_entry(path: &Path, canonical_root: &Path) -> bool {
 /// dependencies, skills and manifest overrides: package-relative, `/`
 /// separated, sorted. With a `files` field, the files it selects, and else
 /// every file but the common ignores. Symbolic links are left out.
-pub(crate) fn collect_package_files(
+pub(crate) fn collect_package_files_with_root(
     pkg_json: &serde_json::Value,
     source_dir: &Dir,
+    canonical_root: Option<&Path>,
 ) -> Result<Vec<TarballFile>, LpmError> {
     let home = LpmHome::active()?;
     if home.is(&source_dir.dir_metadata()?, source_dir)? {
@@ -1643,9 +1656,18 @@ pub(crate) fn collect_package_files(
 
     if let Some(files_arr) = pkg_json.get("files").and_then(|f| f.as_array()) {
         let matcher = PublishFilesMatcher::parse(files_arr)?;
-        collect_explicit_matches(source_dir, Path::new(""), &matcher, home, &mut result)?;
+        let mut subdir_matchers = Vec::new();
+        collect_explicit_matches(
+            source_dir,
+            Path::new(""),
+            canonical_root,
+            &mut subdir_matchers,
+            &matcher,
+            home,
+            &mut result,
+        )?;
     } else {
-        collect_all_files(source_dir, home, &mut result)?;
+        collect_all_files(source_dir, canonical_root, home, &mut result)?;
     }
     collect_required_manifest_files(
         source_dir,
@@ -2039,6 +2061,19 @@ impl LpmHome {
     }
 }
 
+#[cfg(not(windows))]
+fn cap_dir_identity(directory: &Dir) -> Result<HomeIdentity, LpmError> {
+    use cap_std::fs::MetadataExt as _;
+    let metadata = directory.dir_metadata().map_err(LpmError::Io)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn cap_dir_identity(directory: &Dir) -> Result<HomeIdentity, LpmError> {
+    use std::os::windows::io::AsRawHandle as _;
+    handle_identity(directory.as_raw_handle()).map_err(LpmError::Io)
+}
+
 /// The identity of the directory at `path`, links followed; `None` when it
 /// is something else.
 #[cfg(not(windows))]
@@ -2203,16 +2238,20 @@ impl PublishFilesMatcher {
         let mut traversal_roots = Vec::with_capacity(files.len());
         for raw in files.iter().filter_map(serde_json::Value::as_str) {
             let (include, pattern) = parse_publish_files_rule(raw);
-            let normalized = normalize_publish_files_pattern(pattern)?;
+            let trimmed = pattern.trim();
+            if !trimmed.is_empty() && trimmed.bytes().all(|b| b == b'/' || b == b'\\') {
+                continue;
+            }
+            let (normalized, anchored) = normalize_publish_files_pattern(pattern)?;
             let normalized = if normalized.is_empty() {
                 "**".to_string()
             } else {
                 normalized
             };
-            let match_base = !normalized.contains('/')
-                && normalized
-                    .bytes()
-                    .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b'{' | b'('));
+            let is_glob = normalized
+                .bytes()
+                .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b'{' | b'('));
+            let match_base = !anchored && !normalized.contains('/') && is_glob;
             let matching_pattern = if match_base {
                 format!("**/{normalized}")
             } else {
@@ -2312,11 +2351,9 @@ fn portable_path_starts_with(path: &str, prefix: &str) -> bool {
             .is_some_and(|remainder| remainder.starts_with('/'))
 }
 
-fn normalize_publish_files_pattern(raw: &str) -> Result<String, LpmError> {
+fn normalize_publish_files_pattern(raw: &str) -> Result<(String, bool), LpmError> {
     let normalized = raw.replace('\\', "/");
-    if normalized.starts_with('/') {
-        return Err(unsafe_publish_files_pattern(raw));
-    }
+    let anchored = normalized.starts_with('/');
     let mut result = String::with_capacity(normalized.len());
     for segment in normalized.split('/') {
         if segment.is_empty() || segment == "." {
@@ -2330,7 +2367,7 @@ fn normalize_publish_files_pattern(raw: &str) -> Result<String, LpmError> {
         }
         result.push_str(segment);
     }
-    Ok(result)
+    Ok((result, anchored))
 }
 
 fn compile_publish_files_pattern(
@@ -2359,14 +2396,58 @@ fn unsafe_publish_files_pattern(pattern: &str) -> LpmError {
     ))
 }
 
+fn is_npm_default_excluded_entry(name: &str, is_dir: bool) -> bool {
+    if is_dir
+        && (name.eq_ignore_ascii_case(".svn")
+            || name.eq_ignore_ascii_case(".hg")
+            || name.eq_ignore_ascii_case("cvs"))
+    {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    name.eq_ignore_ascii_case(".ds_store")
+        || name.eq_ignore_ascii_case(".lock-wscript")
+        || name.eq_ignore_ascii_case("npm-debug.log")
+        || bytes.starts_with(b"._")
+        || (bytes.len() > 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b".orig"))
+        || (bytes.len() > 5
+            && bytes[0] == b'.'
+            && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".swp"))
+}
+
+fn load_subdir_ignore_tolerant(
+    directory: &Dir,
+    relative_dir: &Path,
+) -> Result<Option<ignore::gitignore::Gitignore>, LpmError> {
+    let Some(name) = preferred_ignore_file(directory)? else {
+        return Ok(None);
+    };
+    load_cap_ignore_inner(directory, relative_dir, name, true)
+}
+
 fn collect_explicit_matches(
     directory: &Dir,
     relative_dir: &Path,
+    canonical_root: Option<&Path>,
+    matchers: &mut Vec<ignore::gitignore::Gitignore>,
     matcher: &PublishFilesMatcher,
     home: LpmHome,
     result: &mut Vec<TarballFile>,
 ) -> Result<(), LpmError> {
     validate_publish_archive_path(relative_dir)?;
+    // Matching npm-packlist: root .npmignore/.gitignore are ignored when
+    // `package.json#files` is present, while nested ignore files inside
+    // selected subdirectories still apply.
+    let subdir_ignore = if !relative_dir.as_os_str().is_empty() {
+        load_subdir_ignore_tolerant(directory, relative_dir)?
+    } else {
+        None
+    };
+    let added_matcher = subdir_ignore.is_some();
+    if let Some(ignore) = subdir_ignore {
+        matchers.push(ignore);
+    }
+
     for entry in directory.entries()? {
         let entry = entry?;
         let name = entry.file_name();
@@ -2381,6 +2462,16 @@ fn collect_explicit_matches(
         if is_npm_strict_exclusion(&archive_path) {
             continue;
         }
+        let is_directory = metadata.is_dir();
+        let display_name = name.to_string_lossy();
+        if is_npm_default_excluded_entry(&display_name, is_directory) {
+            continue;
+        }
+        if !matchers.is_empty()
+            && publish_path_is_ignored(canonical_root, &[], matchers, &relative, is_directory)
+        {
+            continue;
+        }
         if metadata.is_file() {
             if archive_path != "package.json" && matcher.is_match_portable(&archive_path) {
                 push_tarball_file(
@@ -2391,15 +2482,26 @@ fn collect_explicit_matches(
                     },
                 )?;
             }
-        } else if metadata.is_dir()
+        } else if is_directory
             && publish_archive_directory_can_contain_file(&relative)
             && matcher.can_match_descendant(&relative)
         {
             let child = open_cap_directory_entry(directory, &name, &relative)?;
             if !home.is(&metadata, &child)? {
-                collect_explicit_matches(&child, &relative, matcher, home, result)?;
+                collect_explicit_matches(
+                    &child,
+                    &relative,
+                    canonical_root,
+                    matchers,
+                    matcher,
+                    home,
+                    result,
+                )?;
             }
         }
+    }
+    if added_matcher {
+        matchers.pop();
     }
     Ok(())
 }
@@ -2439,15 +2541,8 @@ fn manifest_entrypoints(
     fields.chain(bins.into_iter().map(|path| ("bin", path)))
 }
 
-fn collect_required_manifest_path(
-    source_dir: &Dir,
-    field: &str,
-    manifest_path: &str,
-    home: LpmHome,
-    result: &mut Vec<TarballFile>,
-    listings: &mut Listings,
-) -> Result<(), LpmError> {
-    let normalized = manifest_path.replace('\\', "/");
+fn normalize_manifest_entrypoint_path(manifest_path: &str) -> Result<Option<PathBuf>, LpmError> {
+    let normalized = manifest_path.trim().replace('\\', "/");
     let mut relative_path = PathBuf::new();
     for component in Path::new(&normalized).components() {
         match component {
@@ -2464,9 +2559,68 @@ fn collect_required_manifest_path(
         }
     }
     if relative_path.as_os_str().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(relative_path))
+}
+
+fn collect_required_manifest_path(
+    source_dir: &Dir,
+    field: &str,
+    manifest_path: &str,
+    home: LpmHome,
+    result: &mut Vec<TarballFile>,
+    listings: &mut Listings,
+) -> Result<(), LpmError> {
+    let normalized = manifest_path.trim().replace('\\', "/");
+    let Some(relative_path) = normalize_manifest_entrypoint_path(manifest_path)? else {
+        return Ok(());
+    };
+    if field == "main" && !normalized.ends_with('/') {
+        if collect_exact_publish_path(
+            source_dir,
+            field,
+            &relative_path,
+            true,
+            home,
+            result,
+            listings,
+        )? {
+            return Ok(());
+        }
+        if let Some(file_name) = relative_path.file_name() {
+            for ext in [".js", ".json", ".node"] {
+                let mut candidate_name = file_name.to_os_string();
+                candidate_name.push(ext);
+                let candidate = relative_path.with_file_name(candidate_name);
+                if collect_exact_publish_path(
+                    source_dir, field, &candidate, true, home, result, listings,
+                )? {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = collect_exact_publish_path(
+            source_dir,
+            field,
+            &relative_path,
+            false,
+            home,
+            result,
+            listings,
+        )?;
         return Ok(());
     }
-    collect_exact_publish_path(source_dir, field, &relative_path, home, result, listings)
+    let _ = collect_exact_publish_path(
+        source_dir,
+        field,
+        &relative_path,
+        false,
+        home,
+        result,
+        listings,
+    )?;
+    Ok(())
 }
 
 /// Paths no tarball holds, whatever `files`, `.npmignore` or `.gitignore`
@@ -2510,7 +2664,27 @@ fn collect_cap_directory(
     home: LpmHome,
     result: &mut Vec<TarballFile>,
 ) -> Result<(), LpmError> {
+    let mut matchers = Vec::new();
+    collect_cap_directory_with_ignores(directory, relative_dir, &mut matchers, home, result)
+}
+
+fn collect_cap_directory_with_ignores(
+    directory: &Dir,
+    relative_dir: &Path,
+    matchers: &mut Vec<ignore::gitignore::Gitignore>,
+    home: LpmHome,
+    result: &mut Vec<TarballFile>,
+) -> Result<(), LpmError> {
     validate_publish_archive_path(relative_dir)?;
+    let subdir_ignore = if !relative_dir.as_os_str().is_empty() {
+        load_subdir_ignore_tolerant(directory, relative_dir)?
+    } else {
+        None
+    };
+    let added_matcher = subdir_ignore.is_some();
+    if let Some(ignore) = subdir_ignore {
+        matchers.push(ignore);
+    }
     for entry in directory.entries()? {
         let entry = entry?;
         let name = entry.file_name();
@@ -2525,6 +2699,16 @@ fn collect_cap_directory(
         if is_npm_strict_exclusion(&archive_path) {
             continue;
         }
+        let is_directory = metadata.is_dir();
+        let display_name = name.to_string_lossy();
+        if is_npm_default_excluded_entry(&display_name, is_directory) {
+            continue;
+        }
+        if !matchers.is_empty()
+            && publish_path_is_ignored(None, &[], matchers, &relative, is_directory)
+        {
+            continue;
+        }
         if metadata.is_file() {
             if archive_path != "package.json" {
                 push_tarball_file(
@@ -2535,12 +2719,15 @@ fn collect_cap_directory(
                     },
                 )?;
             }
-        } else if metadata.is_dir() {
+        } else if is_directory {
             let child = open_cap_directory_entry(directory, &name, &relative)?;
             if !home.is(&metadata, &child)? {
-                collect_cap_directory(&child, &relative, home, result)?;
+                collect_cap_directory_with_ignores(&child, &relative, matchers, home, result)?;
             }
         }
+    }
+    if added_matcher {
+        matchers.pop();
     }
     Ok(())
 }
@@ -2566,16 +2753,129 @@ const ROOT_LOCK_FILES: &[&str] = &[
 
 fn collect_all_files(
     source_dir: &Dir,
+    canonical_root: Option<&Path>,
     home: LpmHome,
     result: &mut Vec<TarballFile>,
 ) -> Result<(), LpmError> {
+    // Matches npm-packlist: a member's own `.npmignore` replaces only that
+    // member's `.gitignore`, keeping ancestor ignore rules active (members can
+    // still re-include paths with `!pattern`).
+    let ancestor_matchers = match canonical_root {
+        Some(root) => load_ancestor_gitignores(source_dir, root)?,
+        None => Vec::new(),
+    };
     let mut matchers = Vec::new();
-    collect_implicit_directory(source_dir, Path::new(""), &mut matchers, 0, home, result)
+    collect_implicit_directory(
+        source_dir,
+        Path::new(""),
+        canonical_root,
+        &ancestor_matchers,
+        &mut matchers,
+        0,
+        home,
+        result,
+    )
 }
 
+fn is_publish_config_directory_of_ancestor(
+    ancestor_dir: &Dir,
+    ancestor_path: &Path,
+    source_dir: &Dir,
+) -> Result<bool, LpmError> {
+    let Some(metadata) = safe_cap_metadata(ancestor_dir, Path::new("package.json"))? else {
+        return Ok(false);
+    };
+    if !metadata.is_file() {
+        return Ok(false);
+    }
+    let display_path = ancestor_path.join("package.json");
+    let (file, size) =
+        open_tarball_source_file(ancestor_dir, Path::new("package.json"), "package.json")?;
+    let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
+        file,
+        &display_path,
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        size,
+    )?;
+    let Ok(pkg_json) = serde_json::from_str::<serde_json::Value>(&content) else {
+        return Ok(false);
+    };
+    let Ok(Some(rel_dir)) = publish_directory(&pkg_json) else {
+        return Ok(false);
+    };
+    let Some(projected_dir) = open_cap_directory_path(ancestor_dir, &rel_dir)? else {
+        return Ok(false);
+    };
+    Ok(cap_dir_identity(&projected_dir)? == cap_dir_identity(source_dir)?)
+}
+
+fn load_ancestor_gitignores(
+    source_dir: &Dir,
+    canonical_root: &Path,
+) -> Result<Vec<ignore::gitignore::Gitignore>, LpmError> {
+    if canonical_root.join(".git").symlink_metadata().is_ok() {
+        return Ok(Vec::new());
+    }
+    let Some(location) = lpm_workspace::find_workspace_location(canonical_root)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?
+    else {
+        return Ok(Vec::new());
+    };
+    if location.undeclared_project.is_some()
+        || lpm_workspace::is_same_directory(&location.root, canonical_root)
+        || !location
+            .member
+            .is_some_and(|member| lpm_workspace::is_same_directory(member, canonical_root))
+    {
+        return Ok(Vec::new());
+    }
+    let boundary = location
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| location.root.clone());
+    if boundary == canonical_root || !canonical_root.starts_with(&boundary) {
+        return Ok(Vec::new());
+    }
+
+    let mut ancestors = Vec::new();
+    for dir in canonical_root.ancestors().skip(1) {
+        ancestors.push(dir.to_path_buf());
+        if dir == boundary || dir.join(".git").symlink_metadata().is_ok() {
+            break;
+        }
+    }
+    ancestors.reverse();
+
+    let mut opened_ancestors = Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors {
+        let dir =
+            Dir::open_ambient_dir(&ancestor, cap_std::ambient_authority()).map_err(LpmError::Io)?;
+        // Under recursive workspace globs (e.g. `packages/**`), a built
+        // `publishConfig.directory` can look like a workspace member; never apply
+        // ancestor ignore rules like `dist/` to it.
+        if is_publish_config_directory_of_ancestor(&dir, &ancestor, source_dir)? {
+            return Ok(Vec::new());
+        }
+        opened_ancestors.push((ancestor, dir));
+    }
+
+    let mut matchers = Vec::new();
+    for (ancestor, dir) in opened_ancestors {
+        if let Some(name) = preferred_ignore_file(&dir)?
+            && let Some(matcher) = load_cap_ignore(&dir, &ancestor, name)?
+        {
+            matchers.push(matcher);
+        }
+    }
+    Ok(matchers)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_implicit_directory(
     directory: &Dir,
     relative_dir: &Path,
+    canonical_root: Option<&Path>,
+    ancestor_matchers: &[ignore::gitignore::Gitignore],
     matchers: &mut Vec<ignore::gitignore::Gitignore>,
     depth: usize,
     home: LpmHome,
@@ -2599,12 +2899,19 @@ fn collect_implicit_directory(
         };
         let relative = relative_dir.join(&name);
         let is_directory = metadata.is_dir();
-        if publish_path_is_ignored(matchers, &relative, is_directory) {
+        if publish_path_is_ignored(
+            canonical_root,
+            ancestor_matchers,
+            matchers,
+            &relative,
+            is_directory,
+        ) {
             continue;
         }
         let display_name = name.to_string_lossy();
         if is_directory {
             if listed_in(&display_name, IGNORE_DIRS)
+                || is_npm_default_excluded_entry(&display_name, true)
                 || depth == 0 && is_authored_skill_namespace_path(&relative)
                 || is_npm_strict_exclusion(&portable_relative(&relative))
             {
@@ -2612,10 +2919,20 @@ fn collect_implicit_directory(
             }
             let child = open_cap_directory_entry(directory, &name, &relative)?;
             if !home.is(&metadata, &child)? {
-                collect_implicit_directory(&child, &relative, matchers, depth + 1, home, result)?;
+                collect_implicit_directory(
+                    &child,
+                    &relative,
+                    canonical_root,
+                    ancestor_matchers,
+                    matchers,
+                    depth + 1,
+                    home,
+                    result,
+                )?;
             }
         } else if metadata.is_file()
             && !listed_in(&display_name, IGNORE_FILES)
+            && !is_npm_default_excluded_entry(&display_name, false)
             && !lpm_security::behavioral::secrets::is_blocked_file(&display_name)
         {
             let archive_path = portable_relative(&relative);
@@ -2653,6 +2970,15 @@ fn load_cap_ignore(
     relative_dir: &Path,
     name: &str,
 ) -> Result<Option<ignore::gitignore::Gitignore>, LpmError> {
+    load_cap_ignore_inner(directory, relative_dir, name, false)
+}
+
+fn load_cap_ignore_inner(
+    directory: &Dir,
+    relative_dir: &Path,
+    name: &str,
+    skip_invalid_globs: bool,
+) -> Result<Option<ignore::gitignore::Gitignore>, LpmError> {
     let Some(metadata) = safe_cap_metadata(directory, Path::new(name))? else {
         return Ok(None);
     };
@@ -2674,14 +3000,20 @@ fn load_cap_ignore(
         } else {
             line
         };
-        builder
-            .add_line(Some(display_path.clone()), line)
-            .map_err(|error| {
-                LpmError::Publish(format!(
-                    "invalid publish ignore rule in {}: {error}",
-                    display_path.display()
-                ))
-            })?;
+        if let Err(error) = builder.add_line(Some(display_path.clone()), line) {
+            if skip_invalid_globs {
+                tracing::warn!(
+                    "skipping invalid publish ignore rule in {} line {}: {error}",
+                    display_path.display(),
+                    index + 1
+                );
+                continue;
+            }
+            return Err(LpmError::Publish(format!(
+                "invalid publish ignore rule in {}: {error}",
+                display_path.display()
+            )));
+        }
     }
     builder.build().map(Some).map_err(|error| {
         LpmError::Publish(format!(
@@ -2692,11 +3024,29 @@ fn load_cap_ignore(
 }
 
 fn publish_path_is_ignored(
+    canonical_root: Option<&Path>,
+    ancestor_matchers: &[ignore::gitignore::Gitignore],
     matchers: &[ignore::gitignore::Gitignore],
     relative: &Path,
     is_directory: bool,
 ) -> bool {
+    // Evaluate only the current in-package path (the caller walks top-down and
+    // prunes ignored directories), so ancestor rules neither match the member's
+    // own directory path nor let an intermediate directory whitelist clear a
+    // root file exclusion, while a member `!dir/` whitelist re-includes `dir/`.
     let mut ignored = false;
+    if !ancestor_matchers.is_empty()
+        && let Some(root) = canonical_root
+    {
+        let full = root.join(relative);
+        for matcher in ancestor_matchers {
+            match matcher.matched(&full, is_directory) {
+                ignore::Match::Ignore(_) => ignored = true,
+                ignore::Match::Whitelist(_) => ignored = false,
+                ignore::Match::None => {}
+            }
+        }
+    }
     for matcher in matchers {
         match matcher.matched(relative, is_directory) {
             ignore::Match::Ignore(_) => ignored = true,
@@ -2707,30 +3057,32 @@ fn publish_path_is_ignored(
     ignored
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_exact_publish_path(
     source_dir: &Dir,
     field: &str,
     relative: &Path,
+    file_only: bool,
     home: LpmHome,
     result: &mut Vec<TarballFile>,
     listings: &mut Listings,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
     validate_publish_archive_path(relative)?;
     let mut components = relative.components().peekable();
     let mut directory = source_dir.try_clone().map_err(LpmError::Io)?;
     let mut current = PathBuf::new();
     while let Some(component) = components.next() {
         let std::path::Component::Normal(name) = component else {
-            return Ok(());
+            return Ok(false);
         };
         current.push(name);
         if is_authored_skill_namespace_path(&current)
             || is_npm_strict_exclusion(&portable_relative(&current))
         {
-            return Ok(());
+            return Ok(false);
         }
         let Some(metadata) = safe_cap_metadata(&directory, Path::new(name))? else {
-            return Ok(());
+            return Ok(false);
         };
         // A disk that folds case or Unicode form, or knows NTFS short names,
         // finds an entry under names its directory doesn't list. A disk that
@@ -2771,23 +3123,25 @@ fn collect_exact_publish_path(
                         },
                     )?;
                 }
-            } else if metadata.is_dir() {
+                return Ok(true);
+            } else if metadata.is_dir() && !file_only {
                 let child = open_cap_directory_entry(&directory, name, &current)?;
                 if !home.is(&metadata, &child)? {
                     collect_cap_directory(&child, &current, home, result)?;
                 }
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
         if !metadata.is_dir() {
-            return Ok(());
+            return Ok(false);
         }
         directory = open_cap_directory_entry(&directory, name, &current)?;
         if home.is(&metadata, &directory)? {
-            return Ok(());
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// The error for the entrypoint the manifest's `field` names as `typed`,
@@ -2997,27 +3351,25 @@ fn collect_bundled_dependencies(
         return Ok(());
     }
 
-    let links_roots = lpm_common::LpmRoot::from_env()
-        .ok()
-        .map_or_else(Vec::new, |root| {
-            [
-                lpm_store::v2::StoreV2Paths::from_lpm_root(&root).links_root(),
-                lpm_store::v2::StoreV2Paths::from_lpm_root_v3(&root).links_root(),
-            ]
-            .into_iter()
-            .filter_map(|root| root.canonicalize().ok())
-            .collect()
-        });
-    let mut collector = BundledDependencyCollector {
-        home: LpmHome::active()?,
-        project_dir: canonical_project_root,
-        project_source_dir,
-        canonical_project_root,
-        links_roots: &links_roots,
-        packed: std::collections::HashMap::with_capacity(names.len()),
-        active_roots: std::collections::HashMap::with_capacity(names.len()),
-        result,
-    };
+    let mut links_roots: Vec<PathBuf> =
+        lpm_common::LpmRoot::from_env()
+            .ok()
+            .map_or_else(Vec::new, |root| {
+                [
+                    lpm_store::v2::StoreV2Paths::from_lpm_root(&root).links_root(),
+                    lpm_store::v2::StoreV2Paths::from_lpm_root_v3(&root).links_root(),
+                ]
+                .into_iter()
+                .filter_map(|root| root.canonicalize().ok())
+                .collect()
+            });
+    let (project_virtual_root, _) =
+        lpm_linker::v2::resolve_installed_virtual_store_root(canonical_project_root);
+    if let Ok(canonical_virtual_root) = project_virtual_root.canonicalize() {
+        links_roots.push(canonical_virtual_root);
+    }
+    let mut direct_bundled = Vec::with_capacity(names.len());
+    let mut direct_names = std::collections::HashSet::with_capacity(names.len());
     for name in names {
         let source = resolve_installed_dependency(
             canonical_project_root,
@@ -3032,11 +3384,46 @@ fn collect_bundled_dependencies(
                 "bundled dependency `{name}` is not installed in a verified project or LPM store layout; run `lpm install` before publishing"
             ))
         })?;
+        direct_names.insert(name.clone());
+        direct_bundled.push((name, source));
+    }
+
+    let mut root_unbundled_deps = std::collections::HashSet::new();
+    for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
+        if let Some(entries) = pkg_json.get(field).and_then(serde_json::Value::as_object) {
+            for dep_name in entries.keys() {
+                if !direct_names.contains(dep_name) {
+                    root_unbundled_deps.insert(dep_name.clone());
+                }
+            }
+        }
+    }
+
+    let mut reserved = std::collections::HashMap::with_capacity(direct_bundled.len());
+    for (name, source) in &direct_bundled {
+        reserved.insert(format!("node_modules/{name}"), source.package_root.clone());
+    }
+
+    let mut collector = BundledDependencyCollector {
+        home: LpmHome::active()?,
+        project_dir: canonical_project_root,
+        project_source_dir,
+        canonical_project_root,
+        links_roots: &links_roots,
+        packed: std::collections::HashMap::with_capacity(direct_bundled.len()),
+        reserved,
+        root_unbundled_deps,
+        active_roots: std::collections::HashMap::with_capacity(direct_bundled.len()),
+        result,
+    };
+    let top_level_ancestors = vec!["node_modules".to_string()];
+    for (name, source) in direct_bundled {
         collector.pack(
-            &source.package_root,
-            &source.source_dir,
+            &source,
             &name,
             &format!("node_modules/{name}"),
+            &top_level_ancestors,
+            None,
         )?;
     }
     Ok(())
@@ -3110,10 +3497,38 @@ fn validate_bundle_name(name: &str) -> Result<(), LpmError> {
     Ok(())
 }
 
+enum ResolvedSourceHandle {
+    ProjectRelative(PathBuf),
+    VerifiedPath(PathBuf),
+}
+
 struct ResolvedDependency {
     package_root: PathBuf,
-    source_dir: Dir,
+    source_handle: ResolvedSourceHandle,
+    identity: DirectoryIdentity,
     package_local: bool,
+}
+
+impl ResolvedDependency {
+    fn open_dir(&self, project_source_dir: &Dir, expected_name: &str) -> Result<Dir, LpmError> {
+        let dir = match &self.source_handle {
+            ResolvedSourceHandle::ProjectRelative(relative) => {
+                open_cap_directory_path(project_source_dir, relative)?.ok_or_else(|| {
+                    LpmError::Publish(format!(
+                        "bundled dependency `{expected_name}` changed or became unavailable while packing"
+                    ))
+                })?
+            }
+            ResolvedSourceHandle::VerifiedPath(path) => open_tarball_source_root(path)?,
+        };
+        let reopened_identity = DirectoryIdentity::from_directory(&dir).map_err(LpmError::Io)?;
+        if reopened_identity != self.identity {
+            return Err(LpmError::Publish(format!(
+                "bundled dependency `{expected_name}` changed while packing"
+            )));
+        }
+        Ok(dir)
+    }
 }
 
 fn resolve_installed_dependency(
@@ -3124,8 +3539,8 @@ fn resolve_installed_dependency(
     canonical_project_root: &Path,
     links_roots: &[PathBuf],
 ) -> Result<Option<ResolvedDependency>, LpmError> {
-    if let Some((parent_path, parent_dir)) = parent_package
-        && let Some(source) = resolve_dependency_candidate(
+    if let Some((parent_path, parent_dir)) = parent_package {
+        if let Some(source) = resolve_dependency_candidate(
             parent_dir,
             parent_path,
             project_source_dir,
@@ -3133,11 +3548,34 @@ fn resolve_installed_dependency(
             canonical_project_root,
             links_roots,
             true,
-        )?
-    {
-        return Ok(Some(source));
+        )? {
+            return Ok(Some(source));
+        }
+
+        // Virtual-store packages store their dependency links as siblings in
+        // their enclosing `<store_entry>/node_modules/` rather than nested
+        // inside `<pkg>/node_modules/`. Keep `package_local = false` so shared
+        // diamond dependencies hoist cleanly to `node_modules/<name>` and only
+        // nest on real version conflicts.
+        if let Some(enclosing_entry) =
+            enclosing_virtual_store_entry_dir(parent_path, canonical_project_root, links_roots)
+        {
+            let entry_dir = open_tarball_source_root(enclosing_entry)?;
+            if let Some(source) = resolve_dependency_candidate(
+                &entry_dir,
+                enclosing_entry,
+                project_source_dir,
+                name,
+                canonical_project_root,
+                links_roots,
+                false,
+            )? {
+                return Ok(Some(source));
+            }
+        }
     }
-    resolve_dependency_candidate(
+
+    if let Some(source) = resolve_dependency_candidate(
         project_source_dir,
         project_dir,
         project_source_dir,
@@ -3145,7 +3583,58 @@ fn resolve_installed_dependency(
         canonical_project_root,
         links_roots,
         false,
-    )
+    )? {
+        return Ok(Some(source));
+    }
+
+    if let Some((parent_path, _)) = parent_package {
+        for virtual_root in links_roots {
+            if parent_path.starts_with(virtual_root) {
+                let root_dir = open_tarball_source_root(virtual_root)?;
+                if let Some(source) = resolve_dependency_candidate(
+                    &root_dir,
+                    virtual_root,
+                    project_source_dir,
+                    name,
+                    canonical_project_root,
+                    links_roots,
+                    false,
+                )? {
+                    return Ok(Some(source));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+fn enclosing_virtual_store_entry_dir<'a>(
+    parent_path: &'a Path,
+    canonical_project_root: &Path,
+    links_roots: &[PathBuf],
+) -> Option<&'a Path> {
+    let mut cursor = parent_path.parent()?;
+    while let Some(file_name) = cursor.file_name() {
+        if file_name == std::ffi::OsStr::new("node_modules") {
+            let entry_dir = cursor.parent()?;
+            if entry_dir == canonical_project_root {
+                return None;
+            }
+            let in_links_root = links_roots
+                .iter()
+                .any(|root| entry_dir.starts_with(root) && entry_dir != root.as_path());
+            let in_wrappers = entry_dir
+                .strip_prefix(canonical_project_root)
+                .is_ok_and(|rel| rel.starts_with(Path::new(".lpm/wrappers")));
+            if in_links_root || in_wrappers {
+                return Some(entry_dir);
+            }
+            return None;
+        }
+        cursor = cursor.parent()?;
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3185,9 +3674,17 @@ fn resolve_dependency_candidate(
         let candidate_path = base_path.join(&relative);
         if metadata.is_dir() && !metadata_is_link_or_reparse(&metadata) {
             let source_dir = open_cap_directory_entry(&parent, segment, &relative)?;
+            let identity = DirectoryIdentity::from_directory(&source_dir).map_err(LpmError::Io)?;
+            let source_handle = match candidate_path.strip_prefix(canonical_project_root) {
+                Ok(project_relative) => {
+                    ResolvedSourceHandle::ProjectRelative(project_relative.to_path_buf())
+                }
+                Err(_) => ResolvedSourceHandle::VerifiedPath(candidate_path.clone()),
+            };
             return Ok(Some(ResolvedDependency {
                 package_root: candidate_path,
-                source_dir,
+                source_handle,
+                identity,
                 package_local,
             }));
         }
@@ -3224,9 +3721,11 @@ fn resolve_dependency_candidate(
             else {
                 return Err(unverified_bundle_path(name, &candidate_path));
             };
+            let identity = DirectoryIdentity::from_directory(&source_dir).map_err(LpmError::Io)?;
             return Ok(Some(ResolvedDependency {
-                package_root: canonical_project_root.join(project_relative),
-                source_dir,
+                package_root: canonical_project_root.join(&project_relative),
+                source_handle: ResolvedSourceHandle::ProjectRelative(project_relative),
+                identity,
                 package_local,
             }));
         }
@@ -3251,9 +3750,13 @@ fn resolve_dependency_candidate(
             else {
                 return Err(unverified_bundle_path(name, &candidate_path));
             };
+            let identity = DirectoryIdentity::from_directory(&source_dir).map_err(LpmError::Io)?;
             return Ok(Some(ResolvedDependency {
                 package_root: canonical_project_root.join(project_relative),
-                source_dir,
+                source_handle: ResolvedSourceHandle::ProjectRelative(
+                    project_relative.to_path_buf(),
+                ),
+                identity,
                 package_local,
             }));
         }
@@ -3264,9 +3767,17 @@ fn resolve_dependency_candidate(
             return Err(unverified_bundle_path(name, &candidate_path));
         }
         let source_dir = open_tarball_source_root(&canonical_target)?;
+        let identity = DirectoryIdentity::from_directory(&source_dir).map_err(LpmError::Io)?;
+        let source_handle = match canonical_target.strip_prefix(canonical_project_root) {
+            Ok(project_relative) => {
+                ResolvedSourceHandle::ProjectRelative(project_relative.to_path_buf())
+            }
+            Err(_) => ResolvedSourceHandle::VerifiedPath(canonical_target.clone()),
+        };
         return Ok(Some(ResolvedDependency {
             package_root: canonical_target,
-            source_dir,
+            source_handle,
+            identity,
             package_local,
         }));
     }
@@ -3425,6 +3936,17 @@ fn unverified_bundle_path(name: &str, candidate: &Path) -> LpmError {
     ))
 }
 
+struct ActiveBundleRoot {
+    expected_name: String,
+    archive_roots: Vec<String>,
+}
+
+fn is_archive_descendant(archive_root: &str, ancestor_archive_root: &str) -> bool {
+    archive_root
+        .strip_prefix(ancestor_archive_root)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 struct BundledDependencyCollector<'a> {
     home: LpmHome,
     project_dir: &'a Path,
@@ -3432,18 +3954,93 @@ struct BundledDependencyCollector<'a> {
     canonical_project_root: &'a Path,
     links_roots: &'a [PathBuf],
     packed: std::collections::HashMap<String, PathBuf>,
-    active_roots: std::collections::HashMap<PathBuf, String>,
+    reserved: std::collections::HashMap<String, PathBuf>,
+    root_unbundled_deps: std::collections::HashSet<String>,
+    active_roots: std::collections::HashMap<PathBuf, ActiveBundleRoot>,
     result: &'a mut Vec<TarballCandidate>,
 }
 
 impl BundledDependencyCollector<'_> {
+    fn archive_owner(&self, archive_path: &str) -> Option<&PathBuf> {
+        self.packed
+            .get(archive_path)
+            .or_else(|| self.reserved.get(archive_path))
+    }
+
+    fn is_packed_and_visible(
+        &self,
+        package_root: &Path,
+        dep_name: &str,
+        enclosing_nm_dirs: &[String],
+    ) -> bool {
+        for nm_dir in enclosing_nm_dirs.iter().rev() {
+            let candidate = format!("{nm_dir}/{dep_name}");
+            if let Some(owner) = self.archive_owner(&candidate) {
+                if owner != package_root {
+                    return false;
+                }
+                return self
+                    .packed
+                    .get(&candidate)
+                    .is_some_and(|packed_root| packed_root == package_root);
+            }
+        }
+        false
+    }
+
+    fn choose_child_archive(
+        &self,
+        archive_root: &str,
+        enclosing_nm_dirs: &[String],
+        child: &str,
+        source: &ResolvedDependency,
+    ) -> (String, Vec<String>) {
+        let nested_nm_dir = format!("{archive_root}/node_modules");
+        let nested = || {
+            let mut ancestors = enclosing_nm_dirs.to_vec();
+            ancestors.push(nested_nm_dir.clone());
+            (format!("{nested_nm_dir}/{child}"), ancestors)
+        };
+        if source.package_local {
+            return nested();
+        }
+
+        // Walk intermediate ancestor node_modules nearest-first so Node's upward
+        // lookup never resolves a different version that shadows top-level.
+        for (idx, nm_dir) in enclosing_nm_dirs.iter().enumerate().skip(1).rev() {
+            let candidate = format!("{nm_dir}/{child}");
+            if let Some(existing) = self.archive_owner(&candidate) {
+                if existing == &source.package_root {
+                    return (candidate, enclosing_nm_dirs[..=idx].to_vec());
+                }
+                return nested();
+            }
+        }
+
+        if self.root_unbundled_deps.contains(child) {
+            return nested();
+        }
+
+        let flat_archive = format!("node_modules/{child}");
+        if self
+            .archive_owner(&flat_archive)
+            .is_some_and(|existing| existing != &source.package_root)
+        {
+            return nested();
+        }
+
+        (flat_archive, vec!["node_modules".to_string()])
+    }
+
     fn pack(
         &mut self,
-        package_root: &Path,
-        source_dir: &Dir,
+        source: &ResolvedDependency,
         expected_name: &str,
         archive_root: &str,
+        enclosing_nm_dirs: &[String],
+        requester_enclosing_nm_dirs: Option<&[String]>,
     ) -> Result<(), LpmError> {
+        let package_root = source.package_root.as_path();
         if let Some(existing) = self.packed.get(archive_root) {
             if existing != package_root {
                 return Err(LpmError::Publish(format!(
@@ -3452,134 +4049,195 @@ impl BundledDependencyCollector<'_> {
             }
             return Ok(());
         }
-        if let Some(active_name) = self.active_roots.get(package_root) {
-            if active_name != expected_name {
+        let mut recurse_children = true;
+        if let Some(active) = self.active_roots.get(package_root) {
+            if active.expected_name != expected_name {
                 return Err(LpmError::Publish(format!(
                     "bundled dependency `{expected_name}` resolved to a package with a different identity"
                 )));
             }
-            return Ok(());
+            if requester_enclosing_nm_dirs
+                .is_some_and(|dirs| self.is_packed_and_visible(package_root, expected_name, dirs))
+            {
+                return Ok(());
+            }
+            // Write the nested copy needed for visibility, but do not recurse
+            // again if this placement sits beneath an already-active copy of
+            // the same package root.
+            if active
+                .archive_roots
+                .iter()
+                .any(|active_archive| is_archive_descendant(archive_root, active_archive))
+            {
+                recurse_children = false;
+            }
         }
         self.packed
             .insert(archive_root.to_string(), package_root.to_path_buf());
         self.active_roots
-            .insert(package_root.to_path_buf(), expected_name.to_string());
-        let result = self.pack_active(package_root, source_dir, expected_name, archive_root);
-        self.active_roots.remove(package_root);
+            .entry(package_root.to_path_buf())
+            .or_insert_with(|| ActiveBundleRoot {
+                expected_name: expected_name.to_string(),
+                archive_roots: Vec::new(),
+            })
+            .archive_roots
+            .push(archive_root.to_string());
+        let result = self.pack_active(
+            source,
+            expected_name,
+            archive_root,
+            enclosing_nm_dirs,
+            recurse_children,
+        );
+        if let Some(active) = self.active_roots.get_mut(package_root) {
+            active.archive_roots.pop();
+            if active.archive_roots.is_empty() {
+                self.active_roots.remove(package_root);
+            }
+        }
         result
     }
 
     fn pack_active(
         &mut self,
-        package_root: &Path,
-        source_dir: &Dir,
+        source: &ResolvedDependency,
         expected_name: &str,
         archive_root: &str,
+        enclosing_nm_dirs: &[String],
+        recurse_children: bool,
     ) -> Result<(), LpmError> {
-        if self.home.is(&source_dir.dir_metadata()?, source_dir)? {
-            return Err(LpmError::LpmHome(format!(
-                "bundled dependency `{expected_name}` is the LPM home, which holds login and env secrets"
-            )));
-        }
-        let identity = DirectoryIdentity::from_directory(source_dir).map_err(LpmError::Io)?;
-        let source_root = Arc::new(TarballSourceRoot {
-            path: package_root.to_path_buf(),
-            directory: None,
-            identity: Some(identity),
-        });
-        let (manifest_sha256, children) = {
-            let (manifest_file, manifest_size) = open_tarball_source_file(
-                source_dir,
-                Path::new("package.json"),
-                &format!("{archive_root}/package.json"),
-            )?;
-            if manifest_size > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-                return Err(LpmError::Publish(format!(
-                    "bundled dependency `{expected_name}` package.json exceeds the {} byte limit",
-                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
+        let package_root = source.package_root.as_path();
+        let planned_children = {
+            let source_dir = source.open_dir(self.project_source_dir, expected_name)?;
+            if self.home.is(&source_dir.dir_metadata()?, &source_dir)? {
+                return Err(LpmError::LpmHome(format!(
+                    "bundled dependency `{expected_name}` is the LPM home, which holds login and env secrets"
                 )));
             }
-            let manifest_content =
-                lpm_common::read_text_file_capped_from_open_file_with_known_size(
-                    manifest_file,
-                    &package_root.join("package.json"),
-                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-                    manifest_size,
+            let source_root = Arc::new(TarballSourceRoot {
+                path: package_root.to_path_buf(),
+                directory: None,
+                identity: Some(source.identity),
+            });
+            let (manifest_sha256, children) = {
+                let (manifest_file, manifest_size) = open_tarball_source_file(
+                    &source_dir,
+                    Path::new("package.json"),
+                    &format!("{archive_root}/package.json"),
                 )?;
-            let manifest =
-                serde_json::from_str::<serde_json::Value>(&manifest_content).map_err(|error| {
-                    LpmError::Publish(format!(
-                        "bundled dependency `{expected_name}` has an invalid package.json: {error}"
-                    ))
-                })?;
-            if manifest.get("name").and_then(|value| value.as_str()) != Some(expected_name) {
-                return Err(LpmError::Publish(format!(
-                    "bundled dependency `{expected_name}` resolved to a package with a different identity"
-                )));
-            }
-            use sha2::Digest as _;
-            let manifest_sha256: [u8; 32] =
-                sha2::Sha256::digest(manifest_content.as_bytes()).into();
-            let mut children = std::collections::BTreeMap::<String, bool>::new();
-            if let Some(dependencies) = manifest
-                .get("dependencies")
-                .and_then(serde_json::Value::as_object)
-            {
-                children.extend(dependencies.keys().cloned().map(|name| (name, true)));
-            }
-            if let Some(optional_dependencies) = manifest
-                .get("optionalDependencies")
-                .and_then(serde_json::Value::as_object)
-            {
-                children.extend(
-                    optional_dependencies
-                        .keys()
-                        .cloned()
-                        .map(|name| (name, false)),
-                );
-            }
-            (manifest_sha256, children)
-        };
-
-        collect_bundle_tree(
-            source_dir,
-            Path::new(""),
-            package_root,
-            &source_root,
-            archive_root,
-            &manifest_sha256,
-            self.home,
-            self.result,
-        )?;
-
-        for (child, required) in children {
-            validate_bundle_name(&child)?;
-            let source = resolve_installed_dependency(
-                self.project_dir,
-                self.project_source_dir,
-                Some((package_root, source_dir)),
-                &child,
-                self.canonical_project_root,
-                self.links_roots,
-            )?;
-            let Some(source) = source else {
-                if required {
-                    return Err(LpmError::NotFound(format!(
-                        "bundled dependency `{expected_name}` requires `{child}`, but it is not installed; run `lpm install` before publishing"
+                if manifest_size > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
+                    return Err(LpmError::Publish(format!(
+                        "bundled dependency `{expected_name}` package.json exceeds the {} byte limit",
+                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
                     )));
                 }
-                continue;
+                let manifest_content =
+                    lpm_common::read_text_file_capped_from_open_file_with_known_size(
+                        manifest_file,
+                        &package_root.join("package.json"),
+                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                        manifest_size,
+                    )?;
+                let manifest = serde_json::from_str::<serde_json::Value>(&manifest_content)
+                    .map_err(|error| {
+                        LpmError::Publish(format!(
+                            "bundled dependency `{expected_name}` has an invalid package.json: {error}"
+                        ))
+                    })?;
+                if manifest.get("name").and_then(|value| value.as_str()) != Some(expected_name) {
+                    return Err(LpmError::Publish(format!(
+                        "bundled dependency `{expected_name}` resolved to a package with a different identity"
+                    )));
+                }
+                use sha2::Digest as _;
+                let manifest_sha256: [u8; 32] =
+                    sha2::Sha256::digest(manifest_content.as_bytes()).into();
+                let mut children = std::collections::BTreeMap::<String, bool>::new();
+                if let Some(dependencies) = manifest
+                    .get("dependencies")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    children.extend(dependencies.keys().cloned().map(|name| (name, true)));
+                }
+                if let Some(optional_dependencies) = manifest
+                    .get("optionalDependencies")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    children.extend(
+                        optional_dependencies
+                            .keys()
+                            .cloned()
+                            .map(|name| (name, false)),
+                    );
+                }
+                (manifest_sha256, children)
             };
-            let nested_archive = if source.package_local {
-                format!("{archive_root}/node_modules/{child}")
-            } else {
-                format!("node_modules/{child}")
-            };
+
+            collect_bundle_tree(
+                &source_dir,
+                Path::new(""),
+                package_root,
+                &source_root,
+                archive_root,
+                &manifest_sha256,
+                self.home,
+                self.result,
+            )?;
+
+            if !recurse_children {
+                return Ok(());
+            }
+
+            // Reserve direct child placements before recursing so sibling order
+            // cannot hide a nested child that shadows top-level for another sibling.
+            let mut planned_children = Vec::with_capacity(children.len());
+            for (child, required) in children {
+                validate_bundle_name(&child)?;
+                let child_source = resolve_installed_dependency(
+                    self.project_dir,
+                    self.project_source_dir,
+                    Some((package_root, &source_dir)),
+                    &child,
+                    self.canonical_project_root,
+                    self.links_roots,
+                )?;
+                let Some(child_source) = child_source else {
+                    if required {
+                        return Err(LpmError::NotFound(format!(
+                            "bundled dependency `{expected_name}` requires `{child}`, but it is not installed; run `lpm install` before publishing"
+                        )));
+                    }
+                    continue;
+                };
+                let (target_archive, child_ancestors) = self.choose_child_archive(
+                    archive_root,
+                    enclosing_nm_dirs,
+                    &child,
+                    &child_source,
+                );
+                let skip_active_cycle = self.active_roots.contains_key(&child_source.package_root)
+                    && self.is_packed_and_visible(
+                        &child_source.package_root,
+                        &child,
+                        enclosing_nm_dirs,
+                    );
+                if !skip_active_cycle {
+                    self.reserved
+                        .entry(target_archive.clone())
+                        .or_insert_with(|| child_source.package_root.clone());
+                }
+                planned_children.push((child, child_source, target_archive, child_ancestors));
+            }
+            planned_children
+        };
+
+        for (child, child_source, target_archive, child_ancestors) in planned_children {
             self.pack(
-                &source.package_root,
-                &source.source_dir,
+                &child_source,
                 &child,
-                &nested_archive,
+                &target_archive,
+                &child_ancestors,
+                Some(enclosing_nm_dirs),
             )?;
         }
         Ok(())
@@ -4246,6 +4904,7 @@ fn npm_payload_parts<'a>(
 
     // Clone version data and strip LPM-specific fields
     let mut npm_version = version_data.clone();
+    let mut top_level_readme: Option<serde_json::Value> = None;
     if let Some(obj) = npm_version.as_object_mut() {
         obj.remove("_qualityChecks");
         obj.remove("_qualityMeta");
@@ -4253,8 +4912,13 @@ fn npm_payload_parts<'a>(
         obj.remove("_lpmConfig");
         obj.remove("_ecosystem");
         obj.remove("_swiftManifest");
-        // Remove top-level readme from version (npm puts it at package level)
-        obj.remove("readme");
+        // Keep string readme both on the version object (libnpmpublish) and
+        // promoted to the package-level document so every npm-compatible
+        // registry renders it.
+        top_level_readme = obj.get("readme").filter(|v| v.is_string()).cloned();
+        if top_level_readme.is_none() {
+            obj.remove("readme");
+        }
     }
 
     // Set npm-specific name (may differ from LPM name)
@@ -4271,7 +4935,7 @@ fn npm_payload_parts<'a>(
     // npm CLI uses `{name}-{version}.tgz` with the full scoped name. GitHub Packages
     // is strict about this matching; npmjs.org is lenient.
     let tarball_key = format!("{npm_name}-{version}.tgz");
-    let mut fields = serde_json::Map::with_capacity(6);
+    let mut fields = serde_json::Map::with_capacity(7);
     fields.insert("_id".into(), serde_json::json!(npm_name));
     fields.insert("name".into(), serde_json::json!(npm_name));
     fields.insert(
@@ -4281,6 +4945,9 @@ fn npm_payload_parts<'a>(
             .cloned()
             .unwrap_or(serde_json::Value::Null),
     );
+    if let Some(readme) = top_level_readme {
+        fields.insert("readme".into(), readme);
+    }
     // npm sends null for an unset access. An explicit one changes the access of
     // a package the registry already has.
     fields.insert("access".into(), serde_json::json!(access));
@@ -5350,6 +6017,94 @@ mod tests {
         assert_eq!(
             tarball_contents(&prepared.data)["package/package.json"],
             manifest_bytes
+        );
+    }
+
+    #[test]
+    fn workspace_member_implicit_publish_honors_root_gitignore_and_member_negation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(".gitignore"), "*.sqlite\nconfig.local.json\n").unwrap();
+
+        let member = root.join("packages/lib");
+        std::fs::create_dir_all(&member).unwrap();
+        let manifest = serde_json::json!({"name": "@ws/lib", "version": "1.0.0"});
+        std::fs::write(
+            member.join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(member.join("index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(member.join("dev.sqlite"), "secret-db").unwrap();
+        std::fs::write(member.join("config.local.json"), "{}").unwrap();
+        std::fs::write(member.join("keep.sqlite"), "explicitly-kept").unwrap();
+        std::fs::write(member.join(".gitignore"), "!keep.sqlite\n").unwrap();
+
+        let (_, files) = create_tarball(&member, &manifest).unwrap();
+        assert!(files.iter().any(|f| f.path == "index.js"));
+        assert!(!files.iter().any(|f| f.path == "dev.sqlite"));
+        assert!(!files.iter().any(|f| f.path == "config.local.json"));
+        assert!(files.iter().any(|f| f.path == "keep.sqlite"));
+    }
+
+    #[test]
+    fn publish_files_leading_slash_anchors_pattern_to_package_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let manifest = serde_json::json!({
+            "name": "leading-slash-files",
+            "version": "1.0.0",
+            "files": ["/dist", "/*.js", "!/dist/secret.js"]
+        });
+        std::fs::create_dir_all(project.join("dist")).unwrap();
+        std::fs::create_dir_all(project.join("nested")).unwrap();
+        std::fs::write(
+            project.join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(project.join("dist/index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(project.join("dist/secret.js"), "module.exports = 2;").unwrap();
+        std::fs::write(project.join("root.js"), "module.exports = 3;").unwrap();
+        std::fs::write(project.join("nested/other.js"), "module.exports = 4;").unwrap();
+
+        let (_, files) = create_tarball(project, &manifest).unwrap();
+        assert!(files.iter().any(|f| f.path == "dist/index.js"));
+        assert!(files.iter().any(|f| f.path == "root.js"));
+        assert!(!files.iter().any(|f| f.path == "dist/secret.js"));
+        assert!(
+            !files.iter().any(|f| f.path == "nested/other.js"),
+            "root-anchored /*.js must not match nested/*.js"
+        );
+    }
+
+    #[test]
+    fn extensionless_main_includes_gitignored_js_entrypoint_in_tarball() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        let manifest = serde_json::json!({
+            "name": "extless-main",
+            "version": "1.0.0",
+            "main": "dist/index"
+        });
+        std::fs::create_dir_all(project.join("dist")).unwrap();
+        std::fs::write(
+            project.join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(project.join(".gitignore"), "dist/\n").unwrap();
+        std::fs::write(project.join("dist/index.js"), "module.exports = 42;").unwrap();
+
+        let (_, files) = create_tarball(project, &manifest).unwrap();
+        assert!(
+            files.iter().any(|f| f.path == "dist/index.js"),
+            "extensionless main must resolve and include dist/index.js even when dist/ is gitignored: {files:?}"
         );
     }
 
@@ -8872,5 +9627,1196 @@ mod tests {
             serde_json::to_value(&rewritten_from_tarball).unwrap(),
             "renamed single-pass quality report must match rewritten tarball scan"
         );
+    }
+
+    #[test]
+    fn ancestor_gitignore_applies_within_workspace_members_and_respects_overrides_and_publish_dir()
+    {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/**","dist/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join(".gitignore"), "lib/\ndist/\n*.sqlite\n").unwrap();
+        // Intermediate ancestor directory whitelist must NOT clear root `*.sqlite`.
+        std::fs::create_dir_all(root.path().join("packages")).unwrap();
+        std::fs::write(root.path().join("packages/.gitignore"), "!/lib/\n").unwrap();
+
+        // 1. Declared member `packages/lib` inherits root `*.sqlite` and `dist/`
+        //    within the package, is NOT emptied by root `lib/` matching its own
+        //    directory path, and is NOT stripped of `*.sqlite` by `packages/.gitignore` `!/lib/`.
+        let lib_dir = root.path().join("packages/lib");
+        std::fs::create_dir_all(lib_dir.join("dist")).unwrap();
+        let lib_pkg = serde_json::json!({
+            "name": "lib",
+            "version": "1.0.0",
+            "publishConfig": {"directory": "dist"}
+        });
+        std::fs::write(lib_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(lib_dir.join("index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(lib_dir.join("dev.sqlite"), "secret-db").unwrap();
+        std::fs::write(lib_dir.join("dist/bundle.js"), "export const b = 2;\n").unwrap();
+        std::fs::write(lib_dir.join("dist/leak.sqlite"), "secret-db").unwrap();
+        let lib_canon = lib_dir.canonicalize().unwrap();
+        let lib_source = open_tarball_source_root(&lib_canon).unwrap();
+        let lib_files =
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).unwrap();
+        assert!(lib_files.iter().any(|f| f.path == "index.js"));
+        assert!(!lib_files.iter().any(|f| f.path == "dev.sqlite"));
+        assert!(!lib_files.iter().any(|f| f.path == "dist/bundle.js"));
+
+        // 2. Member `.gitignore` `!dist/` re-includes `dist/bundle.js` while still
+        //    honoring root `*.sqlite` on `dist/leak.sqlite`.
+        std::fs::write(lib_dir.join(".gitignore"), "!dist/\n").unwrap();
+        let re_included_files =
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).unwrap();
+        assert!(
+            re_included_files.iter().any(|f| f.path == "dist/bundle.js"),
+            "member `!dist/` must re-include files inside dist/: {re_included_files:?}"
+        );
+        assert!(
+            !re_included_files
+                .iter()
+                .any(|f| f.path == "dist/leak.sqlite"),
+            "root `*.sqlite` must still exclude files inside re-included dist/: {re_included_files:?}"
+        );
+
+        // 3. Declared member under an ancestor directory matching root `dist/` is
+        //    NOT emptied by the rule matching its own ancestor path.
+        let built_dir = root.path().join("dist/built");
+        std::fs::create_dir_all(&built_dir).unwrap();
+        let built_pkg = serde_json::json!({"name": "built", "version": "1.0.0"});
+        std::fs::write(built_dir.join("package.json"), built_pkg.to_string()).unwrap();
+        std::fs::write(built_dir.join("index.js"), "export const c = 3;\n").unwrap();
+        std::fs::write(built_dir.join("dev.sqlite"), "secret-db").unwrap();
+        let built_canon = built_dir.canonicalize().unwrap();
+        let built_source = open_tarball_source_root(&built_canon).unwrap();
+        let built_files =
+            collect_package_files_with_root(&built_pkg, &built_source, Some(&built_canon)).unwrap();
+        assert!(
+            built_files.iter().any(|f| f.path == "index.js"),
+            "root `dist/` must not empty declared workspace member dist/built: {built_files:?}"
+        );
+        assert!(!built_files.iter().any(|f| f.path == "dev.sqlite"));
+
+        // 4. Member `.npmignore` replaces only the member's own `.gitignore`,
+        //    keeping ancestor rules active while allowing `!pattern` re-includes.
+        let npmignore_dir = root.path().join("packages/with-npmignore");
+        std::fs::create_dir_all(npmignore_dir.join("dist")).unwrap();
+        let npmignore_pkg = serde_json::json!({"name": "with-npmignore", "version": "1.0.0"});
+        std::fs::write(
+            npmignore_dir.join("package.json"),
+            npmignore_pkg.to_string(),
+        )
+        .unwrap();
+        std::fs::write(npmignore_dir.join(".gitignore"), "*.tmp\n").unwrap();
+        std::fs::write(npmignore_dir.join(".npmignore"), "*.draft\n").unwrap();
+        std::fs::write(npmignore_dir.join("dist/index.js"), "export const d = 4;\n").unwrap();
+        std::fs::write(npmignore_dir.join("keep.sqlite"), "secret-db").unwrap();
+        std::fs::write(npmignore_dir.join("kept.tmp"), "kept-by-npmignore-override").unwrap();
+        std::fs::write(npmignore_dir.join("notes.draft"), "ignored-by-npmignore").unwrap();
+        let npmignore_canon = npmignore_dir.canonicalize().unwrap();
+        let npmignore_source = open_tarball_source_root(&npmignore_canon).unwrap();
+        let npmignore_files = collect_package_files_with_root(
+            &npmignore_pkg,
+            &npmignore_source,
+            Some(&npmignore_canon),
+        )
+        .unwrap();
+        assert!(
+            npmignore_files.iter().any(|f| f.path == "kept.tmp"),
+            "member .npmignore must replace member .gitignore: {npmignore_files:?}"
+        );
+        assert!(
+            !npmignore_files.iter().any(|f| f.path == "keep.sqlite"),
+            "root *.sqlite must stay excluded when member .npmignore only ignores *.draft: {npmignore_files:?}"
+        );
+        assert!(
+            !npmignore_files.iter().any(|f| f.path == "dist/index.js"),
+            "root dist/ must stay excluded until member .npmignore re-includes it: {npmignore_files:?}"
+        );
+        assert!(!npmignore_files.iter().any(|f| f.path == "notes.draft"));
+
+        std::fs::write(
+            npmignore_dir.join(".npmignore"),
+            "*.draft\n!dist/\n!keep.sqlite\n",
+        )
+        .unwrap();
+        let reincluded_npmignore_files = collect_package_files_with_root(
+            &npmignore_pkg,
+            &npmignore_source,
+            Some(&npmignore_canon),
+        )
+        .unwrap();
+        assert!(
+            reincluded_npmignore_files
+                .iter()
+                .any(|f| f.path == "dist/index.js")
+        );
+        assert!(
+            reincluded_npmignore_files
+                .iter()
+                .any(|f| f.path == "keep.sqlite")
+        );
+        assert!(
+            !reincluded_npmignore_files
+                .iter()
+                .any(|f| f.path == "notes.draft")
+        );
+
+        // 5. `publishConfig.directory` (`packages/lib/dist`) under recursive `packages/**`
+        //    never inherits ancestor `.gitignore` rules (even when root ignores `dist/`
+        //    and `*.sqlite`).
+        let dist_dir = lib_dir.join("dist");
+        let dist_pkg = serde_json::json!({"name": "lib", "version": "1.0.0"});
+        std::fs::write(dist_dir.join("package.json"), dist_pkg.to_string()).unwrap();
+        let dist_canon = dist_dir.canonicalize().unwrap();
+        let dist_source = open_tarball_source_root(&dist_canon).unwrap();
+        let dist_files =
+            collect_package_files_with_root(&dist_pkg, &dist_source, Some(&dist_canon)).unwrap();
+        assert!(
+            dist_files.iter().any(|f| f.path == "bundle.js"),
+            "publishConfig.directory must not drop built files via ancestor .gitignore: {dist_files:?}"
+        );
+        assert!(
+            dist_files.iter().any(|f| f.path == "leak.sqlite"),
+            "publishConfig.directory must skip ancestor .gitignore under packages/**: {dist_files:?}"
+        );
+
+        // 6. `prepare_tarball_from_source_root` with `skip_ancestor_ignores: true`
+        //    also skips ancestor `.gitignore` (used by `publishConfig.directory` projection).
+        let prepared = prepare_tarball_from_source_root(
+            &dist_pkg,
+            TarballOptions {
+                skip_ancestor_ignores: true,
+                ..Default::default()
+            },
+            &dist_source,
+            &dist_canon,
+        )
+        .unwrap();
+        assert!(prepared.files.iter().any(|f| f.path == "bundle.js"));
+        assert!(prepared.files.iter().any(|f| f.path == "leak.sqlite"));
+    }
+
+    #[test]
+    fn malformed_or_invalid_utf8_ancestor_gitignore_fails_closed() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let lib_dir = root.path().join("packages/lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib_pkg = serde_json::json!({"name": "lib", "version": "1.0.0"});
+        std::fs::write(lib_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(lib_dir.join("index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(lib_dir.join("dev.sqlite"), "secret-db").unwrap();
+        let lib_canon = lib_dir.canonicalize().unwrap();
+        let lib_source = open_tarball_source_root(&lib_canon).unwrap();
+
+        // Invalid UTF-8 in ancestor `.gitignore` must fail closed instead of leaking `dev.sqlite`.
+        std::fs::write(root.path().join(".gitignore"), b"\xff\xfe\n*.sqlite\n").unwrap();
+        assert!(
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).is_err(),
+            "invalid UTF-8 ancestor .gitignore must fail closed"
+        );
+
+        // Malformed glob in ancestor `.gitignore` must fail closed instead of leaking `dev.sqlite`.
+        std::fs::write(root.path().join(".gitignore"), "[z-a]\n*.sqlite\n").unwrap();
+        assert!(
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).is_err(),
+            "malformed glob in ancestor .gitignore must fail closed"
+        );
+
+        // Unreadable ancestor `.gitignore` must fail closed instead of leaking `dev.sqlite`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let gitignore_path = root.path().join(".gitignore");
+            std::fs::write(&gitignore_path, "*.sqlite\n").unwrap();
+            std::fs::set_permissions(&gitignore_path, std::fs::Permissions::from_mode(0o000))
+                .unwrap();
+            let unreadable_for_process = std::fs::File::open(&gitignore_path).is_err();
+            let result = collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon));
+            std::fs::set_permissions(&gitignore_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            if unreadable_for_process {
+                assert!(
+                    result.is_err(),
+                    "unreadable ancestor .gitignore must fail closed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ancestor_npmignore_applies_and_overrides_ancestor_gitignore() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join(".npmignore"), "*.secret\n").unwrap();
+
+        let lib_dir = root.path().join("packages/lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib_pkg = serde_json::json!({"name": "lib", "version": "1.0.0"});
+        std::fs::write(lib_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(lib_dir.join("index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(lib_dir.join("credentials.secret"), "top-secret").unwrap();
+        std::fs::write(lib_dir.join("generated.build"), "ship-me").unwrap();
+        let lib_canon = lib_dir.canonicalize().unwrap();
+        let lib_source = open_tarball_source_root(&lib_canon).unwrap();
+
+        let files_with_npmignore_only =
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).unwrap();
+        assert!(
+            files_with_npmignore_only
+                .iter()
+                .any(|f| f.path == "index.js")
+        );
+        assert!(
+            !files_with_npmignore_only
+                .iter()
+                .any(|f| f.path == "credentials.secret")
+        );
+        assert!(
+            files_with_npmignore_only
+                .iter()
+                .any(|f| f.path == "generated.build")
+        );
+
+        // Root `.npmignore` must take precedence over root `.gitignore`.
+        std::fs::write(root.path().join(".gitignore"), "*.build\n").unwrap();
+        let files_with_both =
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).unwrap();
+        assert!(
+            files_with_both.iter().any(|f| f.path == "generated.build"),
+            "root .npmignore must override root .gitignore: {files_with_both:?}"
+        );
+        assert!(
+            !files_with_both
+                .iter()
+                .any(|f| f.path == "credentials.secret"),
+            "root .npmignore rules must still apply alongside root .gitignore: {files_with_both:?}"
+        );
+
+        // Malformed ancestor `.npmignore` must still fail closed.
+        std::fs::write(root.path().join(".npmignore"), b"\xff\xfe\n*.secret\n").unwrap();
+        assert!(
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).is_err(),
+            "invalid UTF-8 ancestor .npmignore must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_ancestor_publish_config_directory_does_not_disable_ancestor_ignores() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"],"publishConfig":{"directory":"dist-link"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join(".gitignore"), "*.sqlite\n").unwrap();
+
+        let lib_dir = root.path().join("packages/lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib_pkg = serde_json::json!({"name": "lib", "version": "1.0.0"});
+        std::fs::write(lib_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(lib_dir.join("index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(lib_dir.join("dev.sqlite"), "secret-db").unwrap();
+        std::os::unix::fs::symlink(&lib_dir, root.path().join("dist-link")).unwrap();
+
+        let lib_canon = lib_dir.canonicalize().unwrap();
+        let lib_source = open_tarball_source_root(&lib_canon).unwrap();
+        let files =
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).unwrap();
+        assert!(files.iter().any(|f| f.path == "index.js"));
+        assert!(
+            !files.iter().any(|f| f.path == "dev.sqlite"),
+            "symlinked ancestor publishConfig.directory must not bypass ancestor ignores: {files:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_workspace_manifest_fails_closed_when_loading_ancestor_ignores() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(
+            root.path().join("package.json"),
+            r#"{"name":"ws","private":true}"#,
+        )
+        .unwrap();
+        std::fs::write(root.path().join("pnpm-workspace.yaml"), "packages: [\n").unwrap();
+        std::fs::write(root.path().join(".gitignore"), "*.sqlite\n").unwrap();
+
+        let lib_dir = root.path().join("packages/lib");
+        std::fs::create_dir_all(&lib_dir).unwrap();
+        let lib_pkg = serde_json::json!({"name": "lib", "version": "1.0.0"});
+        std::fs::write(lib_dir.join("package.json"), lib_pkg.to_string()).unwrap();
+        std::fs::write(lib_dir.join("index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(lib_dir.join("dev.sqlite"), "secret-db").unwrap();
+
+        let lib_canon = lib_dir.canonicalize().unwrap();
+        let lib_source = open_tarball_source_root(&lib_canon).unwrap();
+        assert!(
+            collect_package_files_with_root(&lib_pkg, &lib_source, Some(&lib_canon)).is_err(),
+            "malformed workspace manifest must propagate instead of silently disabling ancestor ignores"
+        );
+    }
+
+    #[test]
+    fn extensionless_main_prefers_file_with_extension_over_same_named_directory_and_ignores_slash_file_entry()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "ext-main",
+            "version": "1.0.0",
+            "main": "lib/entry",
+            "files": ["/"]
+        });
+        std::fs::create_dir_all(root.path().join("lib/entry")).unwrap();
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(
+            root.path().join("lib/entry.js"),
+            "module.exports = 'file';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("lib/entry/extra.js"),
+            "module.exports = 'dir';\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("unlisted.js"), "should not match slash").unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let files = collect_package_files_with_root(&pkg, &source, None).unwrap();
+        assert!(files.iter().any(|f| f.path == "lib/entry.js"));
+        assert!(
+            !files.iter().any(|f| f.path == "lib/entry/extra.js"),
+            "extensionless main must prefer lib/entry.js over directory lib/entry/: {files:?}"
+        );
+        assert!(
+            !files.iter().any(|f| f.path == "unlisted.js"),
+            "files: [\"/\"] must not widen to matching every file: {files:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_dependencies_resolve_transitive_siblings_from_project_virtual_store() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+        let parent_entry = vstore.join("parent@1.0.0/node_modules");
+        let child_entry = vstore.join("child@1.0.0/node_modules");
+        std::fs::create_dir_all(parent_entry.join("parent")).unwrap();
+        std::fs::create_dir_all(child_entry.join("child")).unwrap();
+
+        std::fs::write(
+            parent_entry.join("parent/package.json"),
+            r#"{"name":"parent","version":"1.0.0","dependencies":{"child":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(parent_entry.join("parent/index.js"), "require('child');\n").unwrap();
+        std::fs::write(
+            child_entry.join("child/package.json"),
+            r#"{"name":"child","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(child_entry.join("child/index.js"), "module.exports = 42;\n").unwrap();
+
+        symlink(
+            "../../child@1.0.0/node_modules/child",
+            parent_entry.join("child"),
+        )
+        .unwrap();
+        symlink(".lpm/parent@1.0.0/node_modules/parent", nm.join("parent")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "parent": "^1.0.0" },
+            "bundledDependencies": ["parent"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let mut files = Vec::new();
+        collect_bundled_dependencies(&source, &pkg, &root_canon, &mut files).unwrap();
+
+        let archive_paths: Vec<&str> = files.iter().map(|f| f.archive_path.as_str()).collect();
+        assert!(
+            archive_paths.contains(&"node_modules/parent/index.js"),
+            "expected direct bundled dep in tarball: {archive_paths:?}"
+        );
+        assert!(
+            archive_paths.contains(&"node_modules/child/index.js"),
+            "expected transitive sibling dep from virtual store to be hoisted into bundled node_modules: {archive_paths:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_bundled_dependency_reserves_top_level_slot_before_transitive_hoisting() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let a_entry = vstore.join("a@1.0.0/node_modules");
+        let z1_entry = vstore.join("z@1.0.0/node_modules");
+        let z2_entry = vstore.join("z@2.0.0/node_modules");
+        std::fs::create_dir_all(a_entry.join("a")).unwrap();
+        std::fs::create_dir_all(z1_entry.join("z")).unwrap();
+        std::fs::create_dir_all(z2_entry.join("z")).unwrap();
+
+        std::fs::write(
+            a_entry.join("a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"z":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(a_entry.join("a/index.js"), "require('z');\n").unwrap();
+        std::fs::write(
+            z1_entry.join("z/package.json"),
+            r#"{"name":"z","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(z1_entry.join("z/index.js"), "module.exports = 'z1';\n").unwrap();
+        std::fs::write(
+            z2_entry.join("z/package.json"),
+            r#"{"name":"z","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(z2_entry.join("z/index.js"), "module.exports = 'z2';\n").unwrap();
+
+        symlink("../../z@1.0.0/node_modules/z", a_entry.join("z")).unwrap();
+        symlink(".lpm/a@1.0.0/node_modules/a", nm.join("a")).unwrap();
+        symlink(".lpm/z@2.0.0/node_modules/z", nm.join("z")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "a": "^1.0.0", "z": "^2.0.0" },
+            "bundledDependencies": ["a", "z"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert_eq!(
+            archive["package/node_modules/z/index.js"],
+            b"module.exports = 'z2';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/a/node_modules/z/index.js"],
+            b"module.exports = 'z1';\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_transitive_dependency_does_not_shadow_root_unbundled_dependency() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let parent_entry = vstore.join("parent@1.0.0/node_modules");
+        let child1_entry = vstore.join("child@1.0.0/node_modules");
+        let child2_entry = vstore.join("child@2.0.0/node_modules");
+        let peer1_entry = vstore.join("peer-pkg@1.0.0/node_modules");
+        std::fs::create_dir_all(parent_entry.join("parent")).unwrap();
+        std::fs::create_dir_all(child1_entry.join("child")).unwrap();
+        std::fs::create_dir_all(child2_entry.join("child")).unwrap();
+        std::fs::create_dir_all(peer1_entry.join("peer-pkg")).unwrap();
+
+        std::fs::write(
+            parent_entry.join("parent/package.json"),
+            r#"{"name":"parent","version":"1.0.0","dependencies":{"child":"^1.0.0","peer-pkg":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            parent_entry.join("parent/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            child1_entry.join("child/package.json"),
+            r#"{"name":"child","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            child1_entry.join("child/index.js"),
+            "module.exports = 'child1';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            child2_entry.join("child/package.json"),
+            r#"{"name":"child","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            child2_entry.join("child/index.js"),
+            "module.exports = 'child2';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            peer1_entry.join("peer-pkg/package.json"),
+            r#"{"name":"peer-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            peer1_entry.join("peer-pkg/index.js"),
+            "module.exports = 'peer1';\n",
+        )
+        .unwrap();
+
+        symlink(
+            "../../child@1.0.0/node_modules/child",
+            parent_entry.join("child"),
+        )
+        .unwrap();
+        symlink(
+            "../../peer-pkg@1.0.0/node_modules/peer-pkg",
+            parent_entry.join("peer-pkg"),
+        )
+        .unwrap();
+        symlink(".lpm/parent@1.0.0/node_modules/parent", nm.join("parent")).unwrap();
+        symlink(".lpm/child@2.0.0/node_modules/child", nm.join("child")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "parent": "^1.0.0", "child": "^2.0.0" },
+            "peerDependencies": { "peer-pkg": "^2.0.0" },
+            "bundledDependencies": ["parent"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert!(
+            !archive.contains_key("package/node_modules/child/index.js"),
+            "transitive child@1 must not hoist to top-level and shadow root's unbundled child@2"
+        );
+        assert!(
+            !archive.contains_key("package/node_modules/peer-pkg/index.js"),
+            "transitive peer-pkg@1 must not hoist to top-level and shadow root's peerDependency"
+        );
+        assert_eq!(
+            archive["package/node_modules/parent/node_modules/child/index.js"],
+            b"module.exports = 'child1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/parent/node_modules/peer-pkg/index.js"],
+            b"module.exports = 'peer1';\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_bundled_dependency_does_not_reuse_top_level_when_intermediate_ancestor_shadows_it() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let p_entry = vstore.join("p@1.0.0/node_modules");
+        let a1_entry = vstore.join("a@1.0.0/node_modules");
+        let a2_entry = vstore.join("a@2.0.0/node_modules");
+        let child1_entry = vstore.join("child@1.0.0/node_modules");
+        let child2_entry = vstore.join("child@2.0.0/node_modules");
+        for dir in [
+            p_entry.join("p"),
+            a1_entry.join("a"),
+            a2_entry.join("a"),
+            child1_entry.join("child"),
+            child2_entry.join("child"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        std::fs::write(
+            p_entry.join("p/package.json"),
+            r#"{"name":"p","version":"1.0.0","dependencies":{"a":"^1.0.0","child":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(p_entry.join("p/index.js"), "module.exports = 'p';\n").unwrap();
+        std::fs::write(
+            a1_entry.join("a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"child":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(a1_entry.join("a/index.js"), "module.exports = 'a1';\n").unwrap();
+        std::fs::write(
+            a2_entry.join("a/package.json"),
+            r#"{"name":"a","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(a2_entry.join("a/index.js"), "module.exports = 'a2';\n").unwrap();
+        std::fs::write(
+            child1_entry.join("child/package.json"),
+            r#"{"name":"child","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            child1_entry.join("child/index.js"),
+            "module.exports = 'child1';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            child2_entry.join("child/package.json"),
+            r#"{"name":"child","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            child2_entry.join("child/index.js"),
+            "module.exports = 'child2';\n",
+        )
+        .unwrap();
+
+        symlink("../../a@1.0.0/node_modules/a", p_entry.join("a")).unwrap();
+        symlink(
+            "../../child@2.0.0/node_modules/child",
+            p_entry.join("child"),
+        )
+        .unwrap();
+        symlink(
+            "../../child@1.0.0/node_modules/child",
+            a1_entry.join("child"),
+        )
+        .unwrap();
+        symlink(".lpm/a@2.0.0/node_modules/a", nm.join("a")).unwrap();
+        symlink(".lpm/child@1.0.0/node_modules/child", nm.join("child")).unwrap();
+        symlink(".lpm/p@1.0.0/node_modules/p", nm.join("p")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "a": "^2.0.0", "child": "^1.0.0", "p": "^1.0.0" },
+            "bundledDependencies": ["a", "child", "p"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert_eq!(
+            archive["package/node_modules/child/index.js"],
+            b"module.exports = 'child1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/p/node_modules/child/index.js"],
+            b"module.exports = 'child2';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/p/node_modules/a/node_modules/child/index.js"],
+            b"module.exports = 'child1';\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_transitive_dep_matching_root_unbundled_dep_is_still_nested() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let parent_entry = vstore.join("parent@1.0.0/node_modules");
+        let react_entry = vstore.join("react@18.3.0/node_modules");
+        std::fs::create_dir_all(parent_entry.join("parent")).unwrap();
+        std::fs::create_dir_all(react_entry.join("react")).unwrap();
+
+        std::fs::write(
+            parent_entry.join("parent/package.json"),
+            r#"{"name":"parent","version":"1.0.0","dependencies":{"react":"^18.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            parent_entry.join("parent/index.js"),
+            "module.exports = 'parent';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            react_entry.join("react/package.json"),
+            r#"{"name":"react","version":"18.3.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            react_entry.join("react/index.js"),
+            "module.exports = 'react18';\n",
+        )
+        .unwrap();
+
+        symlink(
+            "../../react@18.3.0/node_modules/react",
+            parent_entry.join("react"),
+        )
+        .unwrap();
+        symlink(".lpm/parent@1.0.0/node_modules/parent", nm.join("parent")).unwrap();
+        symlink(".lpm/react@18.3.0/node_modules/react", nm.join("react")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "parent": "^1.0.0" },
+            "peerDependencies": { "react": "^18.0.0" },
+            "bundledDependencies": ["parent"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert!(
+            !archive.contains_key("package/node_modules/react/index.js"),
+            "root peerDependency/unbundled dep must never be hoisted to top-level package/node_modules/react"
+        );
+        assert_eq!(
+            archive["package/node_modules/parent/node_modules/react/index.js"],
+            b"module.exports = 'react18';\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_cycle_nests_active_dependency_when_top_level_shadows_it() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let p_entry = vstore.join("p@1.0.0/node_modules");
+        let a1_entry = vstore.join("a@1.0.0/node_modules");
+        let a2_entry = vstore.join("a@2.0.0/node_modules");
+        let b_entry = vstore.join("b@1.0.0/node_modules");
+        for dir in [
+            p_entry.join("p"),
+            a1_entry.join("a"),
+            a2_entry.join("a"),
+            b_entry.join("b"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        std::fs::write(
+            p_entry.join("p/package.json"),
+            r#"{"name":"p","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(p_entry.join("p/index.js"), "module.exports = 'p';\n").unwrap();
+        std::fs::write(
+            a1_entry.join("a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"b":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(a1_entry.join("a/index.js"), "module.exports = 'a1';\n").unwrap();
+        std::fs::write(
+            a2_entry.join("a/package.json"),
+            r#"{"name":"a","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(a2_entry.join("a/index.js"), "module.exports = 'a2';\n").unwrap();
+        std::fs::write(
+            b_entry.join("b/package.json"),
+            r#"{"name":"b","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(b_entry.join("b/index.js"), "module.exports = 'b';\n").unwrap();
+
+        symlink("../../a@1.0.0/node_modules/a", p_entry.join("a")).unwrap();
+        symlink("../../b@1.0.0/node_modules/b", a1_entry.join("b")).unwrap();
+        symlink("../../a@1.0.0/node_modules/a", b_entry.join("a")).unwrap();
+        symlink(".lpm/a@2.0.0/node_modules/a", nm.join("a")).unwrap();
+        symlink(".lpm/p@1.0.0/node_modules/p", nm.join("p")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "a": "^2.0.0", "p": "^1.0.0" },
+            "bundledDependencies": ["a", "p"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert_eq!(
+            archive["package/node_modules/a/index.js"],
+            b"module.exports = 'a2';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/p/node_modules/a/index.js"],
+            b"module.exports = 'a1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/b/index.js"],
+            b"module.exports = 'b';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/b/node_modules/a/index.js"],
+            b"module.exports = 'a1';\n"
+        );
+        assert!(
+            !archive.contains_key("package/node_modules/b/node_modules/a/node_modules/b/index.js"),
+            "cycle must terminate once hoisted b is visible from b/node_modules/a"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_shadowed_descendant_cycle_places_nested_copy_and_terminates() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let y1_entry = vstore.join("y@1.0.0/node_modules");
+        let x1_entry = vstore.join("x@1.0.0/node_modules");
+        let y2_entry = vstore.join("y@2.0.0/node_modules");
+        let z1_entry = vstore.join("z@1.0.0/node_modules");
+        for dir in [
+            y1_entry.join("y"),
+            x1_entry.join("x"),
+            y2_entry.join("y"),
+            z1_entry.join("z"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        std::fs::write(
+            y1_entry.join("y/package.json"),
+            r#"{"name":"y","version":"1.0.0","dependencies":{"x":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(y1_entry.join("y/index.js"), "module.exports = 'y1';\n").unwrap();
+        std::fs::write(
+            x1_entry.join("x/package.json"),
+            r#"{"name":"x","version":"1.0.0","dependencies":{"y":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(x1_entry.join("x/index.js"), "module.exports = 'x1';\n").unwrap();
+        std::fs::write(
+            y2_entry.join("y/package.json"),
+            r#"{"name":"y","version":"2.0.0","dependencies":{"z":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(y2_entry.join("y/index.js"), "module.exports = 'y2';\n").unwrap();
+        std::fs::write(
+            z1_entry.join("z/package.json"),
+            r#"{"name":"z","version":"1.0.0","dependencies":{"y":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(z1_entry.join("z/index.js"), "module.exports = 'z1';\n").unwrap();
+
+        // Nest x under y@1 and z under y@2 so z sits beneath both y@1 and y@2,
+        // where y@2 shadows y@1 in z's enclosing ancestor chain.
+        std::fs::create_dir_all(y1_entry.join("y/node_modules")).unwrap();
+        std::fs::create_dir_all(y2_entry.join("y/node_modules")).unwrap();
+        symlink(
+            "../../../../x@1.0.0/node_modules/x",
+            y1_entry.join("y/node_modules/x"),
+        )
+        .unwrap();
+        symlink("../../y@2.0.0/node_modules/y", x1_entry.join("y")).unwrap();
+        symlink(
+            "../../../../z@1.0.0/node_modules/z",
+            y2_entry.join("y/node_modules/z"),
+        )
+        .unwrap();
+        symlink("../../y@1.0.0/node_modules/y", z1_entry.join("y")).unwrap();
+        symlink(".lpm/y@1.0.0/node_modules/y", nm.join("y")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "y": "^1.0.0" },
+            "bundledDependencies": ["y"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert_eq!(
+            archive["package/node_modules/y/index.js"],
+            b"module.exports = 'y1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/y/node_modules/x/index.js"],
+            b"module.exports = 'x1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/y/node_modules/x/node_modules/y/index.js"],
+            b"module.exports = 'y2';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/y/node_modules/x/node_modules/y/node_modules/z/index.js"],
+            b"module.exports = 'z1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/y/node_modules/x/node_modules/y/node_modules/z/node_modules/y/index.js"],
+            b"module.exports = 'y1';\n"
+        );
+        assert!(
+            !archive.contains_key(
+                "package/node_modules/y/node_modules/x/node_modules/y/node_modules/z/node_modules/y/node_modules/x/index.js"
+            ),
+            "shadowed descendant cycle must terminate after writing the visible nested copy"
+        );
+    }
+
+    #[test]
+    fn npm_publish_files_respect_rule_order_default_exclusions_and_nested_npmignore() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "pack-compat",
+            "version": "1.0.0",
+            "files": ["dist/", "!*.d.ts", "dist/keep.d.ts", "keys/dev.pem", "!**/*.pem"]
+        });
+        std::fs::create_dir_all(root.path().join("dist/sub")).unwrap();
+        std::fs::create_dir_all(root.path().join("dist/.DS_Store")).unwrap();
+        std::fs::create_dir_all(root.path().join("keys")).unwrap();
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(root.path().join("dist/index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(
+            root.path().join("dist/keep.d.ts"),
+            "export const a: number;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.path().join("dist/drop.d.ts"),
+            "export const b: number;\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("dist/.DS_Store/junk"), "junk").unwrap();
+        std::fs::write(root.path().join("dist/.index.js.swp"), "junk").unwrap();
+        std::fs::write(root.path().join("dist/sub/.npmignore"), "secret.txt\n").unwrap();
+        std::fs::write(root.path().join("dist/sub/secret.txt"), "hidden").unwrap();
+        std::fs::write(
+            root.path().join("dist/sub/public.js"),
+            "export const c = 3;\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("keys/dev.pem"), "private").unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let files = collect_package_files_with_root(&pkg, &source, Some(&root_canon)).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"dist/index.js"), "{paths:?}");
+        assert!(
+            paths.contains(&"dist/keep.d.ts"),
+            "later literal entry must re-include file after negation: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"dist/drop.d.ts"),
+            "wildcard negation must exclude non-matching files: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"keys/dev.pem"),
+            "later negation must override an earlier literal entry: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"dist/.DS_Store/junk") && !paths.contains(&"dist/.index.js.swp"),
+            "npm default-excluded junk files and directories must be excluded: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"dist/sub/secret.txt"),
+            "nested subdirectory .npmignore must apply under files: {paths:?}"
+        );
+        assert!(paths.contains(&"dist/sub/public.js"), "{paths:?}");
+    }
+
+    #[test]
+    fn npm_publish_sets_executable_mode_on_normalized_bin_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "pack-bin",
+            "version": "1.0.0",
+            "bin": { "pack-cli": "./bin/./cli.js" },
+            "files": ["bin/cli.js"]
+        });
+        std::fs::create_dir_all(root.path().join("bin")).unwrap();
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(root.path().join("bin/cli.js"), "#!/usr/bin/env node\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.path().join("bin/cli.js"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let prepared =
+            prepare_tarball_from_source_root(&pkg, TarballOptions::default(), &source, &root_canon)
+                .unwrap();
+        let gz = flate2::read::GzDecoder::new(prepared.data.as_slice());
+        let mut archive = tar::Archive::new(gz);
+        let mut bin_mode = None;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().unwrap().to_string_lossy() == "package/bin/cli.js" {
+                bin_mode = Some(entry.header().mode().unwrap());
+            }
+        }
+        assert_eq!(
+            bin_mode.map(|m| m & 0o111),
+            Some(0o111),
+            "published normalized bin target must have executable bits set in tarball: {bin_mode:?}"
+        );
+    }
+
+    #[test]
+    fn npm_publish_payload_preserves_readme_string() {
+        let version_data = serde_json::json!({
+            "name": "readme-pkg",
+            "version": "1.0.0",
+            "readme": "# Readme\n"
+        });
+        let hashes = TarballHashes {
+            shasum: "deadbeef".to_string(),
+            integrity: "sha512-abc".to_string(),
+        };
+        let (fields, _, _) = npm_payload_parts(
+            "https://registry.npmjs.org",
+            "readme-pkg",
+            "1.0.0",
+            &version_data,
+            &hashes,
+            Some("public"),
+            NpmPayloadOptions {
+                tag: Some("latest"),
+                provenance_attachment: None,
+            },
+        );
+        assert_eq!(fields.get("readme"), Some(&serde_json::json!("# Readme\n")));
+        assert_eq!(
+            fields["versions"]["1.0.0"].get("readme"),
+            Some(&serde_json::json!("# Readme\n"))
+        );
+    }
+
+    #[test]
+    fn nested_npmignore_read_and_utf8_errors_fail_closed_under_explicit_files() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "pack-fail-closed",
+            "version": "1.0.0",
+            "files": ["dist/"]
+        });
+        std::fs::create_dir_all(root.path().join("dist/sub")).unwrap();
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(root.path().join("dist/sub/secret.txt"), "top-secret").unwrap();
+        std::fs::write(root.path().join("dist/sub/.npmignore"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        assert!(
+            collect_package_files_with_root(&pkg, &source, Some(&root_canon)).is_err(),
+            "invalid UTF-8 nested .npmignore must fail closed rather than publishing ignored files"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ignore_path = root.path().join("dist/sub/.npmignore");
+            std::fs::write(&ignore_path, "secret.txt\n").unwrap();
+            std::fs::set_permissions(&ignore_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = std::fs::read(&ignore_path).is_err();
+            let result = collect_package_files_with_root(&pkg, &source, Some(&root_canon));
+            std::fs::set_permissions(&ignore_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            if unreadable {
+                assert!(
+                    result.is_err(),
+                    "unreadable nested .npmignore must fail closed: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_npmignore_skips_malformed_glob_line_while_retaining_valid_exclusions() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "pack-malformed-glob",
+            "version": "1.0.0",
+            "files": ["dist/"]
+        });
+        std::fs::create_dir_all(root.path().join("dist/sub")).unwrap();
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(
+            root.path().join("dist/sub/.npmignore"),
+            "{a,b\nsecret.txt\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("dist/sub/secret.txt"), "top-secret").unwrap();
+        std::fs::write(
+            root.path().join("dist/sub/public.js"),
+            "export const ok = 1;\n",
+        )
+        .unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let files = collect_package_files_with_root(&pkg, &source, Some(&root_canon)).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            !paths.contains(&"dist/sub/secret.txt"),
+            "valid exclusion rule must still apply when another line has invalid glob syntax: {paths:?}"
+        );
+        assert!(paths.contains(&"dist/sub/public.js"), "{paths:?}");
+    }
+
+    #[test]
+    fn implicit_publish_excludes_npm_default_junk_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "pack-implicit-junk",
+            "version": "1.0.0"
+        });
+        for dir in ["src", "._junk", "old.orig", ".DS_Store", ".cache.swp"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(root.path().join("src/index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.path().join("._junk/hidden.js"), "junk").unwrap();
+        std::fs::write(root.path().join("old.orig/backup.js"), "junk").unwrap();
+        std::fs::write(root.path().join(".DS_Store/meta.js"), "junk").unwrap();
+        std::fs::write(root.path().join(".cache.swp/tmp.js"), "junk").unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let files = collect_package_files_with_root(&pkg, &source, Some(&root_canon)).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"src/index.js"), "{paths:?}");
+        for excluded in [
+            "._junk/hidden.js",
+            "old.orig/backup.js",
+            ".DS_Store/meta.js",
+            ".cache.swp/tmp.js",
+        ] {
+            assert!(
+                !paths.contains(&excluded),
+                "implicit publish must exclude default junk directory file {excluded}: {paths:?}"
+            );
+        }
     }
 }

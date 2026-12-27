@@ -11,6 +11,8 @@ use serde_json::{Map, Value};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
+const MCP_JSON_SCHEMA_VERSION: u32 = 2;
+
 #[derive(clap::Subcommand)]
 pub enum McpAction {
     /// Configure the LPM server in existing editor configurations.
@@ -52,23 +54,24 @@ struct EditorConfig {
     server_key: &'static str,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum EditorSetupState {
     Configured,
     SkippedConfigNotFound,
+    Failed(String),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct EditorSetupResult {
     name: &'static str,
     state: EditorSetupState,
 }
 
 impl EditorSetupResult {
-    fn configured_name(self) -> Option<&'static str> {
-        match self.state {
+    fn configured_name(&self) -> Option<&'static str> {
+        match &self.state {
             EditorSetupState::Configured => Some(self.name),
-            EditorSetupState::SkippedConfigNotFound => None,
+            EditorSetupState::SkippedConfigNotFound | EditorSetupState::Failed(_) => None,
         }
     }
 }
@@ -206,6 +209,558 @@ fn remove_retired_runtime() {
     drop(lock);
 }
 
+fn strip_jsonc_comments_and_trailing_commas(input: &str) -> Result<String, &'static str> {
+    let stripped = lpm_common::strip_utf8_bom_str(input);
+    let bytes = stripped.as_bytes();
+    let mut no_comments = String::with_capacity(stripped.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        if in_string {
+            let ch = stripped[i..].chars().next().unwrap();
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_string = true;
+            no_comments.push('"');
+            i += 1;
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            // Preserve a whitespace separator so `1/*c*/2` does not splice into `12`.
+            no_comments.push(' ');
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment");
+            }
+        } else {
+            let ch = stripped[i..].chars().next().unwrap();
+            no_comments.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    // Remove trailing commas immediately before `}` or `]` outside strings,
+    // only when a value/entry actually preceded the comma (so `{,}` stays invalid).
+    let mut out = String::with_capacity(no_comments.len());
+    let nb = no_comments.as_bytes();
+    let mut j = 0usize;
+    in_string = false;
+    escaped = false;
+    let mut prev_non_ws: Option<u8> = None;
+    while j < nb.len() {
+        if in_string {
+            let ch = no_comments[j..].chars().next().unwrap();
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+                prev_non_ws = Some(b'"');
+            }
+            j += ch.len_utf8();
+            continue;
+        }
+        if nb[j] == b'"' {
+            in_string = true;
+            out.push('"');
+            j += 1;
+        } else if nb[j] == b',' {
+            let mut look = j + 1;
+            while look < nb.len() && matches!(nb[look], b' ' | b'\t' | b'\r' | b'\n') {
+                look += 1;
+            }
+            let preceded_by_value = !matches!(prev_non_ws, None | Some(b'{' | b'[' | b','));
+            if preceded_by_value && look < nb.len() && matches!(nb[look], b'}' | b']') {
+                j += 1;
+            } else {
+                out.push(',');
+                prev_non_ws = Some(b',');
+                j += 1;
+            }
+        } else {
+            let ch = no_comments[j..].chars().next().unwrap();
+            out.push(ch);
+            if !matches!(nb[j], b' ' | b'\t' | b'\r' | b'\n') {
+                prev_non_ws = Some(nb[j]);
+            }
+            j += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
+fn parse_config_text(path: &Path, content: &str) -> Result<(Value, bool), LpmError> {
+    let stripped = lpm_common::strip_utf8_bom_str(content);
+    if let Ok(value) = serde_json::from_str::<Value>(stripped) {
+        return Ok((value, false));
+    }
+    let clean = strip_jsonc_comments_and_trailing_commas(content).map_err(|reason| {
+        LpmError::Mcp(format!(
+            "failed to parse MCP config at {}: {reason}",
+            path.display()
+        ))
+    })?;
+    let value = serde_json::from_str(&clean).map_err(|error| {
+        LpmError::Mcp(format!(
+            "failed to parse MCP config at {}: {error}",
+            path.display()
+        ))
+    })?;
+    Ok((value, true))
+}
+
+fn skip_jsonc_ws_and_comments(bytes: &[u8], mut i: usize) -> Option<usize> {
+    while i < bytes.len() {
+        if matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return None;
+            }
+        } else {
+            break;
+        }
+    }
+    Some(i)
+}
+
+fn skip_jsonc_string(text: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(start).copied() != Some(b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            let decoded: String = serde_json::from_str(&text[start..=i]).ok()?;
+            return Some((decoded, i + 1));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn skip_jsonc_value(text: &str, start: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let i = skip_jsonc_ws_and_comments(bytes, start)?;
+    let b = *bytes.get(i)?;
+    match b {
+        b'"' => skip_jsonc_string(text, i).map(|(_, end)| end),
+        b'{' | b'[' => {
+            let mut cursor = i + 1;
+            let mut depth = 1usize;
+            while cursor < bytes.len() && depth > 0 {
+                cursor = skip_jsonc_ws_and_comments(bytes, cursor)?;
+                let ch = *bytes.get(cursor)?;
+                match ch {
+                    b'"' => cursor = skip_jsonc_string(text, cursor)?.1,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        cursor += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        cursor += 1;
+                    }
+                    _ => cursor += 1,
+                }
+            }
+            (depth == 0).then_some(cursor)
+        }
+        _ => {
+            let mut cursor = i;
+            while cursor < bytes.len()
+                && !matches!(
+                    bytes[cursor],
+                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']' | b'/'
+                )
+            {
+                cursor += 1;
+            }
+            (cursor > i).then_some(cursor)
+        }
+    }
+}
+
+struct JsoncObjectEntry {
+    key: String,
+    key_start: usize,
+    val_start: usize,
+    val_end: usize,
+    comma_pos: Option<usize>,
+}
+
+fn parse_jsonc_object_entries(
+    text: &str,
+    obj_open: usize,
+) -> Option<(Vec<JsoncObjectEntry>, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.get(obj_open).copied() != Some(b'{') {
+        return None;
+    }
+    let mut entries = Vec::new();
+    let mut cursor = skip_jsonc_ws_and_comments(bytes, obj_open + 1)?;
+    while cursor < bytes.len() {
+        if bytes[cursor] == b'}' {
+            return Some((entries, cursor));
+        }
+        let key_start = cursor;
+        let (key, after_key) = skip_jsonc_string(text, key_start)?;
+        let colon = skip_jsonc_ws_and_comments(bytes, after_key)?;
+        if bytes.get(colon).copied() != Some(b':') {
+            return None;
+        }
+        let val_start = skip_jsonc_ws_and_comments(bytes, colon + 1)?;
+        let val_end = skip_jsonc_value(text, val_start)?;
+        let after_val = skip_jsonc_ws_and_comments(bytes, val_end)?;
+        let (comma_pos, next) = if bytes.get(after_val).copied() == Some(b',') {
+            (
+                Some(after_val),
+                skip_jsonc_ws_and_comments(bytes, after_val + 1)?,
+            )
+        } else {
+            (None, after_val)
+        };
+        entries.push(JsoncObjectEntry {
+            key,
+            key_start,
+            val_start,
+            val_end,
+            comma_pos,
+        });
+        cursor = next;
+    }
+    None
+}
+
+fn detect_line_ending(text: &str) -> &'static str {
+    if let Some(pos) = text.find('\n')
+        && pos > 0
+        && text.as_bytes()[pos - 1] == b'\r'
+    {
+        return "\r\n";
+    }
+    "\n"
+}
+
+fn indent_pretty_json(value: &Value, base_indent: &str, newline: &str) -> Result<String, LpmError> {
+    let pretty = serde_json::to_string_pretty(value)?;
+    if base_indent.is_empty() && newline == "\n" {
+        return Ok(pretty);
+    }
+    let mut out = String::with_capacity(pretty.len() + base_indent.len() * 4);
+    for (idx, line) in pretty.lines().enumerate() {
+        if idx > 0 {
+            out.push_str(newline);
+            out.push_str(base_indent);
+        }
+        out.push_str(line);
+    }
+    Ok(out)
+}
+
+fn line_indent_at(text: &str, byte_pos: usize) -> &str {
+    let prefix = &text[..byte_pos];
+    let line_start = prefix.rfind('\n').map_or(0, |pos| pos + 1);
+    let line_prefix = &prefix[line_start..];
+    let ws_len = line_prefix
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    &line_prefix[..ws_len]
+}
+
+fn last_top_level_newline_end(text: &str, start: usize, end: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut i = start;
+    let mut last_nl_end = None;
+    while i < end {
+        if bytes[i] == b'\n' {
+            last_nl_end = Some(i + 1);
+            i += 1;
+        } else if bytes[i] == b'/' && i + 1 < end && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < end && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if bytes[i] == b'/' && i + 1 < end && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < end {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                break;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    last_nl_end
+}
+
+fn trim_trailing_horiz_ws_end(text: &str, start: usize, mut end: usize) -> usize {
+    let bytes = text.as_bytes();
+    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    end
+}
+
+#[allow(clippy::too_many_arguments)]
+fn jsonc_insert_property(
+    text: &str,
+    obj_open: usize,
+    entries: &[JsoncObjectEntry],
+    obj_close: usize,
+    key: &str,
+    value: &Value,
+    entry_indent: &str,
+    close_indent: &str,
+    newline: &str,
+) -> Result<String, LpmError> {
+    let encoded_key = serde_json::to_string(key)?;
+    let encoded_val = indent_pretty_json(value, entry_indent, newline)?;
+    let mut result = String::with_capacity(text.len() + encoded_key.len() + encoded_val.len() + 16);
+    let (gap_start, needs_comma) = match entries.last() {
+        Some(last) => match last.comma_pos {
+            Some(comma) => (comma + 1, false),
+            None => (last.val_end, true),
+        },
+        None => (obj_open + 1, false),
+    };
+    result.push_str(&text[..gap_start]);
+    if needs_comma {
+        result.push(',');
+    }
+    if let Some(insert_at) = last_top_level_newline_end(text, gap_start, obj_close) {
+        result.push_str(&text[gap_start..insert_at]);
+        result.push_str(entry_indent);
+        result.push_str(&encoded_key);
+        result.push_str(": ");
+        result.push_str(&encoded_val);
+        result.push_str(newline);
+        result.push_str(&text[insert_at..]);
+    } else {
+        let trimmed_end = trim_trailing_horiz_ws_end(text, gap_start, obj_close);
+        result.push_str(&text[gap_start..trimmed_end]);
+        result.push_str(newline);
+        result.push_str(entry_indent);
+        result.push_str(&encoded_key);
+        result.push_str(": ");
+        result.push_str(&encoded_val);
+        result.push_str(newline);
+        result.push_str(close_indent);
+        result.push_str(&text[obj_close..]);
+    }
+    Ok(result)
+}
+
+fn infer_object_entry_indent(
+    text: &str,
+    obj_open: usize,
+    entries: &[JsoncObjectEntry],
+    close_indent: &str,
+) -> String {
+    entries
+        .first()
+        .filter(|entry| text[obj_open..entry.key_start].contains('\n'))
+        .map_or_else(
+            || format!("{close_indent}  "),
+            |entry| line_indent_at(text, entry.key_start).to_string(),
+        )
+}
+
+fn upsert_jsonc_server_in_text(
+    raw: &str,
+    server_key: &str,
+    name: &str,
+    server_config: &Value,
+) -> Result<String, LpmError> {
+    let bom = if raw.starts_with('\u{feff}') {
+        "\u{feff}"
+    } else {
+        ""
+    };
+    let text = &raw[bom.len()..];
+    let newline = detect_line_ending(text);
+    let root_open = skip_jsonc_ws_and_comments(text.as_bytes(), 0)
+        .filter(|&i| text.as_bytes().get(i).copied() == Some(b'{'))
+        .ok_or_else(|| LpmError::Mcp("MCP config root must be a JSON object".to_string()))?;
+    let (root_entries, root_close) = parse_jsonc_object_entries(text, root_open)
+        .ok_or_else(|| LpmError::Mcp("failed to locate JSONC root object".to_string()))?;
+
+    // Match serde_json last-wins semantics when duplicate keys exist.
+    let updated = if let Some(section) = root_entries.iter().rfind(|e| e.key == server_key) {
+        let (server_entries, server_close) = parse_jsonc_object_entries(text, section.val_start)
+            .ok_or_else(|| {
+                LpmError::Mcp(format!(
+                    "MCP config key \"{server_key}\" must be a JSON object"
+                ))
+            })?;
+        if let Some(existing) = server_entries.iter().rfind(|e| e.key == name) {
+            let entry_indent = line_indent_at(text, existing.key_start);
+            let encoded_val = indent_pretty_json(server_config, entry_indent, newline)?;
+            format!(
+                "{}{}{}",
+                &text[..existing.val_start],
+                encoded_val,
+                &text[existing.val_end..]
+            )
+        } else {
+            let close_indent = line_indent_at(text, server_close);
+            let entry_indent =
+                infer_object_entry_indent(text, section.val_start, &server_entries, close_indent);
+            jsonc_insert_property(
+                text,
+                section.val_start,
+                &server_entries,
+                server_close,
+                name,
+                server_config,
+                &entry_indent,
+                close_indent,
+                newline,
+            )?
+        }
+    } else {
+        let close_indent = line_indent_at(text, root_close);
+        let entry_indent = infer_object_entry_indent(text, root_open, &root_entries, close_indent);
+        let mut map = Map::new();
+        map.insert(name.to_string(), server_config.clone());
+        jsonc_insert_property(
+            text,
+            root_open,
+            &root_entries,
+            root_close,
+            server_key,
+            &Value::Object(map),
+            &entry_indent,
+            close_indent,
+            newline,
+        )?
+    };
+    Ok(format!("{bom}{updated}"))
+}
+
+fn remove_jsonc_server_in_text(
+    raw: &str,
+    server_key: &str,
+    name: &str,
+) -> Result<Option<String>, LpmError> {
+    let bom = if raw.starts_with('\u{feff}') {
+        "\u{feff}"
+    } else {
+        ""
+    };
+    let mut current = raw[bom.len()..].to_string();
+    let mut removed_any = false;
+    loop {
+        let root_open = skip_jsonc_ws_and_comments(current.as_bytes(), 0)
+            .filter(|&i| current.as_bytes().get(i).copied() == Some(b'{'))
+            .ok_or_else(|| LpmError::Mcp("MCP config root must be a JSON object".to_string()))?;
+        let (root_entries, _) = parse_jsonc_object_entries(&current, root_open)
+            .ok_or_else(|| LpmError::Mcp("failed to locate JSONC root object".to_string()))?;
+        let Some(section) = root_entries.iter().rfind(|e| e.key == server_key) else {
+            break;
+        };
+        let (server_entries, _) = parse_jsonc_object_entries(&current, section.val_start)
+            .ok_or_else(|| {
+                LpmError::Mcp(format!(
+                    "MCP config key \"{server_key}\" must be a JSON object"
+                ))
+            })?;
+        let Some(idx) = server_entries.iter().rposition(|e| e.key == name) else {
+            break;
+        };
+        let target = &server_entries[idx];
+        let mut del_start = target.key_start;
+        if let Some(prev_nl) = current[..del_start].rfind('\n')
+            && current[prev_nl + 1..del_start]
+                .bytes()
+                .all(|b| matches!(b, b' ' | b'\t'))
+        {
+            del_start = prev_nl + 1;
+        }
+        let mut del_end = target.comma_pos.map_or(target.val_end, |c| c + 1);
+        while del_end < current.len() && matches!(current.as_bytes()[del_end], b' ' | b'\t') {
+            del_end += 1;
+        }
+        if current.as_bytes().get(del_end).copied() == Some(b'\r') {
+            del_end += 1;
+        }
+        if current.as_bytes().get(del_end).copied() == Some(b'\n') {
+            del_end += 1;
+        }
+        let mut patched = format!("{}{}", &current[..del_start], &current[del_end..]);
+        if target.comma_pos.is_none()
+            && idx > 0
+            && idx + 1 == server_entries.len()
+            && let Some(prev_comma) = server_entries[idx - 1].comma_pos
+        {
+            patched.remove(prev_comma);
+        }
+        current = patched;
+        removed_any = true;
+    }
+    Ok(removed_any.then(|| format!("{bom}{current}")))
+}
+
+#[cfg(test)]
 fn load_config(path: &Path) -> Result<Value, LpmError> {
     let content =
         match lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES) {
@@ -215,12 +770,7 @@ fn load_config(path: &Path) -> Result<Value, LpmError> {
             }
             Err(error) => return Err(error.into()),
         };
-    serde_json::from_str(&content).map_err(|error| {
-        LpmError::Mcp(format!(
-            "failed to parse MCP config at {}: {error}",
-            path.display()
-        ))
-    })
+    parse_config_text(path, &content).map(|(value, _)| value)
 }
 
 fn existing_writable_config(path: &Path) -> Result<bool, LpmError> {
@@ -232,6 +782,40 @@ fn existing_writable_config(path: &Path) -> Result<bool, LpmError> {
     if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
         return Err(LpmError::Mcp(format!(
             "MCP config at {} must be a regular file, not a symlink or directory junction",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
+fn existing_readable_config(path: &Path) -> Result<bool, LpmError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if lpm_common::is_symlink_or_junction(&metadata) {
+        let target_metadata = match std::fs::metadata(path) {
+            Ok(target_metadata) => target_metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(LpmError::Mcp(format!(
+                    "MCP config at {} is a dangling symlink and must resolve to a regular file",
+                    path.display()
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !target_metadata.is_file() {
+            return Err(LpmError::Mcp(format!(
+                "MCP config at {} must resolve to a regular file",
+                path.display()
+            )));
+        }
+        return Ok(true);
+    }
+    if !metadata.is_file() {
+        return Err(LpmError::Mcp(format!(
+            "MCP config at {} must be a regular file",
             path.display()
         )));
     }
@@ -274,6 +858,11 @@ fn read_server_map<'a>(
     config: &'a Value,
     server_key: &str,
 ) -> Result<Option<&'a Map<String, Value>>, LpmError> {
+    if !config.is_object() {
+        return Err(LpmError::Mcp(
+            "MCP config root must be a JSON object".to_string(),
+        ));
+    }
     match config.get(server_key) {
         Some(value) => value.as_object().map(Some).ok_or_else(|| {
             LpmError::Mcp(format!(
@@ -314,56 +903,137 @@ fn setup_editors(
     editors: &[EditorConfig],
     name: &str,
     server_config: &Value,
-) -> Result<Vec<EditorSetupResult>, LpmError> {
+) -> Vec<EditorSetupResult> {
     let mut results = Vec::with_capacity(editors.len());
 
     for editor in editors {
-        let path = match &editor.global_path {
-            Some(path) if existing_writable_config(path)? => path,
-            _ => {
+        let Some(path) = editor.global_path.as_ref() else {
+            results.push(EditorSetupResult {
+                name: editor.name,
+                state: EditorSetupState::SkippedConfigNotFound,
+            });
+            continue;
+        };
+        let exists = match existing_writable_config(path) {
+            Ok(exists) => exists,
+            Err(error) => {
                 results.push(EditorSetupResult {
                     name: editor.name,
-                    state: EditorSetupState::SkippedConfigNotFound,
+                    state: EditorSetupState::Failed(error.to_string()),
                 });
                 continue;
             }
         };
+        if !exists {
+            results.push(EditorSetupResult {
+                name: editor.name,
+                state: EditorSetupState::SkippedConfigNotFound,
+            });
+            continue;
+        }
 
-        let mut config = load_config(path)?;
-        add_server_to_config(&mut config, editor.server_key, name, server_config)?;
-        write_config(path, &config)?;
-        results.push(EditorSetupResult {
-            name: editor.name,
-            state: EditorSetupState::Configured,
-        });
-    }
-
-    Ok(results)
-}
-
-fn remove_from_editors(
-    editors: &[EditorConfig],
-    name: &str,
-) -> Result<Vec<&'static str>, LpmError> {
-    let mut removed_from = Vec::new();
-
-    for editor in editors {
-        let path = match &editor.global_path {
-            Some(path) if existing_writable_config(path)? => path,
-            _ => continue,
-        };
-
-        let mut config = load_config(path)?;
-        if remove_server_from_config(&mut config, editor.server_key, name)? {
-            write_config(path, &config)?;
-            removed_from.push(editor.name);
+        let outcome = (|| -> Result<(), LpmError> {
+            let raw =
+                lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)?;
+            let (mut config, used_jsonc) = parse_config_text(path, &raw)?;
+            add_server_to_config(&mut config, editor.server_key, name, server_config)?;
+            if used_jsonc {
+                let updated =
+                    upsert_jsonc_server_in_text(&raw, editor.server_key, name, server_config)?;
+                let (reparsed, _) = parse_config_text(path, &updated)?;
+                if reparsed != config {
+                    return Err(LpmError::Mcp(format!(
+                        "failed to update JSONC MCP config at {} without altering other settings",
+                        path.display()
+                    )));
+                }
+                existing_writable_config(path)?;
+                lpm_common::write_file_atomic(path, updated)?;
+                Ok(())
+            } else {
+                write_config(path, &config)
+            }
+        })();
+        match outcome {
+            Ok(()) => results.push(EditorSetupResult {
+                name: editor.name,
+                state: EditorSetupState::Configured,
+            }),
+            Err(error) => results.push(EditorSetupResult {
+                name: editor.name,
+                state: EditorSetupState::Failed(error.to_string()),
+            }),
         }
     }
 
-    Ok(removed_from)
+    results
 }
 
-fn status_for_editors(editors: &[EditorConfig]) -> Result<Vec<Value>, LpmError> {
+struct EditorRemoveOutcome {
+    removed_from: Vec<&'static str>,
+    failures: Vec<(&'static str, String)>,
+}
+
+fn remove_from_editors(editors: &[EditorConfig], name: &str) -> EditorRemoveOutcome {
+    let mut removed_from = Vec::new();
+    let mut failures = Vec::new();
+
+    for editor in editors {
+        let Some(path) = editor.global_path.as_ref() else {
+            continue;
+        };
+        match existing_writable_config(path) {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(error) => {
+                failures.push((editor.name, error.to_string()));
+                continue;
+            }
+        }
+
+        let outcome = (|| -> Result<bool, LpmError> {
+            let raw =
+                lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)?;
+            let (mut config, used_jsonc) = parse_config_text(path, &raw)?;
+            if !remove_server_from_config(&mut config, editor.server_key, name)? {
+                return Ok(false);
+            }
+            if used_jsonc {
+                let updated = remove_jsonc_server_in_text(&raw, editor.server_key, name)?
+                    .ok_or_else(|| {
+                        LpmError::Mcp(format!(
+                            "failed to remove \"{name}\" from JSONC MCP config at {}",
+                            path.display()
+                        ))
+                    })?;
+                let (reparsed, _) = parse_config_text(path, &updated)?;
+                if reparsed != config {
+                    return Err(LpmError::Mcp(format!(
+                        "failed to update JSONC MCP config at {} without altering other settings",
+                        path.display()
+                    )));
+                }
+                existing_writable_config(path)?;
+                lpm_common::write_file_atomic(path, updated)?;
+                return Ok(true);
+            }
+            write_config(path, &config)?;
+            Ok(true)
+        })();
+        match outcome {
+            Ok(true) => removed_from.push(editor.name),
+            Ok(false) => {}
+            Err(error) => failures.push((editor.name, error.to_string())),
+        }
+    }
+
+    EditorRemoveOutcome {
+        removed_from,
+        failures,
+    }
+}
+
+fn status_for_editors(editors: &[EditorConfig]) -> Vec<Value> {
     let mut results = Vec::new();
 
     for editor in editors {
@@ -372,21 +1042,48 @@ fn status_for_editors(editors: &[EditorConfig]) -> Result<Vec<Value>, LpmError> 
             None => continue,
         };
 
-        let servers = if path.exists() {
-            let config = load_config(path)?;
-            list_servers(&config, editor.server_key)?
-        } else {
-            vec![]
-        };
+        match existing_readable_config(path) {
+            Ok(true) => {}
+            Ok(false) => {
+                results.push(serde_json::json!({
+                    "editor": editor.name,
+                    "config_exists": false,
+                    "servers": [],
+                }));
+                continue;
+            }
+            Err(error) => {
+                results.push(serde_json::json!({
+                    "editor": editor.name,
+                    "config_exists": false,
+                    "servers": [],
+                    "error": error.to_string(),
+                }));
+                continue;
+            }
+        }
 
-        results.push(serde_json::json!({
-            "editor": editor.name,
-            "config_exists": path.exists(),
-            "servers": servers,
-        }));
+        let servers_result =
+            lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+                .map_err(LpmError::from)
+                .and_then(|raw| parse_config_text(path, &raw))
+                .and_then(|(config, _)| list_servers(&config, editor.server_key));
+        match servers_result {
+            Ok(servers) => results.push(serde_json::json!({
+                "editor": editor.name,
+                "config_exists": true,
+                "servers": servers,
+            })),
+            Err(error) => results.push(serde_json::json!({
+                "editor": editor.name,
+                "config_exists": true,
+                "servers": [],
+                "error": error.to_string(),
+            })),
+        }
     }
 
-    Ok(results)
+    results
 }
 
 async fn setup(
@@ -400,27 +1097,42 @@ async fn setup(
         install_ui::phase("Configuring MCP servers for supported editors");
     }
     let server_config = default_server_config()?;
-    let setup_results = setup_editors(&editors, name, &server_config)?;
+    let setup_results = setup_editors(&editors, name, &server_config);
     let configured: Vec<&'static str> = setup_results
         .iter()
         .filter_map(|result| result.configured_name())
+        .collect();
+    let failed: Vec<(&'static str, &str)> = setup_results
+        .iter()
+        .filter_map(|result| match &result.state {
+            EditorSetupState::Failed(reason) => Some((result.name, reason.as_str())),
+            _ => None,
+        })
         .collect();
     remove_retired_runtime();
     let registry_server = client.hosted_mcp_url();
 
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                "server": name,
-                "configured": configured,
-                "command": server_config["command"],
-                "args": server_config["args"],
-                "registry_server": registry_server,
-            }))
-            .unwrap()
-        );
+        let mut payload = serde_json::json!({
+            "schema_version": MCP_JSON_SCHEMA_VERSION,
+            "success": failed.is_empty(),
+            "server": name,
+            "configured": configured,
+            "command": server_config["command"],
+            "args": server_config["args"],
+            "registry_server": registry_server,
+        });
+        if !failed.is_empty() {
+            payload["error_code"] = serde_json::json!("mcp");
+            payload["error"] = serde_json::json!(failed[0].1);
+            payload["failed"] = serde_json::json!(
+                failed
+                    .iter()
+                    .map(|(editor, reason)| serde_json::json!({"editor": editor, "error": reason}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
         let editor_name_width = setup_results
             .iter()
@@ -429,7 +1141,7 @@ async fn setup(
             .unwrap_or(0);
         for result in &setup_results {
             let name = format!("{:<editor_name_width$}", result.name);
-            match result.state {
+            match &result.state {
                 EditorSetupState::Configured => install_ui::done_line(
                     install_ui::TerminalLine::new("")
                         .field(&name)
@@ -442,21 +1154,36 @@ async fn setup(
                         .text(" ")
                         .yellow("skipped (config not found)"),
                 ),
+                EditorSetupState::Failed(reason) => install_ui::warn_line(
+                    install_ui::TerminalLine::new("")
+                        .field(&name)
+                        .text(" ")
+                        .red("failed")
+                        .text(" (")
+                        .field(&lpm_common::sanitize_terminal_inline(reason))
+                        .text(")"),
+                ),
             }
         }
 
-        if configured.is_empty() {
+        if configured.is_empty() && failed.is_empty() {
             install_ui::warn("No supported editors detected");
             return Ok(());
         }
 
-        install_ui::done_line(install_ui::TerminalLine::new("Server name: ").yellow(name));
-        install_ui::detail_line(
-            install_ui::TerminalLine::new("  Registry tools come from ")
-                .field(&registry_server)
-                .text(", and install, add, and audit run here"),
-        );
-        install_ui::done("Done · restart your editor to pick up the new MCP server");
+        if !configured.is_empty() {
+            install_ui::done_line(install_ui::TerminalLine::new("Server name: ").yellow(name));
+            install_ui::detail_line(
+                install_ui::TerminalLine::new("  Registry tools come from ")
+                    .field(&registry_server)
+                    .text(", and install, add, and audit run here"),
+            );
+            install_ui::done("Done · restart your editor to pick up the new MCP server");
+        }
+    }
+
+    if !failed.is_empty() {
+        return Err(LpmError::ExitCode(1));
     }
 
     Ok(())
@@ -464,44 +1191,69 @@ async fn setup(
 
 async fn remove(name: &str, json_output: bool) -> Result<(), LpmError> {
     let editors = get_editors()?;
-    let removed_from = remove_from_editors(&editors, name)?;
+    let EditorRemoveOutcome {
+        removed_from,
+        failures,
+    } = remove_from_editors(&editors, name);
 
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                "server": name,
-                "removed_from": removed_from,
-            }))
-            .unwrap()
-        );
-    } else if removed_from.is_empty() {
-        install_ui::warn_line(
-            install_ui::TerminalLine::new("Server \"")
-                .field(name)
-                .text("\" not found in any editor config"),
-        );
+        let mut payload = serde_json::json!({
+            "schema_version": MCP_JSON_SCHEMA_VERSION,
+            "success": failures.is_empty(),
+            "server": name,
+            "removed_from": removed_from,
+        });
+        if !failures.is_empty() {
+            payload["error_code"] = serde_json::json!("mcp");
+            payload["error"] = serde_json::json!(failures[0].1);
+            payload["failed"] = serde_json::json!(
+                failures
+                    .iter()
+                    .map(|(editor, reason)| serde_json::json!({"editor": editor, "error": reason}))
+                    .collect::<Vec<_>>()
+            );
+        }
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
-        for editor in &removed_from {
+        for (editor, reason) in &failures {
+            install_ui::warn_line(
+                install_ui::TerminalLine::new("Failed to update ")
+                    .field(editor)
+                    .text(": ")
+                    .field(&lpm_common::sanitize_terminal_inline(reason)),
+            );
+        }
+        if removed_from.is_empty() && failures.is_empty() {
+            install_ui::warn_line(
+                install_ui::TerminalLine::new("Server \"")
+                    .field(name)
+                    .text("\" not found in any editor config"),
+            );
+        } else if !removed_from.is_empty() {
+            for editor in &removed_from {
+                install_ui::done_line(
+                    install_ui::TerminalLine::new("Removed \"")
+                        .field(name)
+                        .text("\" from ")
+                        .field(editor),
+                );
+            }
             install_ui::done_line(
                 install_ui::TerminalLine::new("Removed \"")
                     .field(name)
                     .text("\" from ")
-                    .field(editor),
+                    .field(&removed_from.len().to_string())
+                    .text(if removed_from.len() == 1 {
+                        " editor"
+                    } else {
+                        " editors"
+                    }),
             );
         }
-        install_ui::done_line(
-            install_ui::TerminalLine::new("Removed \"")
-                .field(name)
-                .text("\" from ")
-                .field(&removed_from.len().to_string())
-                .text(if removed_from.len() == 1 {
-                    " editor"
-                } else {
-                    " editors"
-                }),
-        );
+    }
+
+    if !failures.is_empty() {
+        return Err(LpmError::ExitCode(1));
     }
 
     Ok(())
@@ -509,18 +1261,39 @@ async fn remove(name: &str, json_output: bool) -> Result<(), LpmError> {
 
 async fn status(json_output: bool) -> Result<(), LpmError> {
     let editors = get_editors()?;
-    let results = status_for_editors(&editors)?;
+    let results = status_for_editors(&editors);
+    let any_failed = results.iter().any(|r| r.get("error").is_some());
 
     if json_output {
-        let json = serde_json::json!({
-            "success": true,
+        let mut json = serde_json::json!({
+            "schema_version": MCP_JSON_SCHEMA_VERSION,
+            "success": !any_failed,
             "editors": results,
         });
+        if let Some(first_error) = results
+            .iter()
+            .find_map(|r| r.get("error").and_then(Value::as_str))
+        {
+            json["error_code"] = serde_json::json!("mcp");
+            json["error"] = serde_json::json!(first_error);
+        }
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     } else {
         println!();
         for r in &results {
             let editor = r["editor"].as_str().unwrap_or("");
+            if let Some(error) = r["error"].as_str() {
+                println!(
+                    "{}",
+                    lpm_cli_ui::install_ui::terminal_line!(
+                        "  {} {} {}",
+                        install_ui::red("✗"),
+                        install_ui::bold(editor),
+                        install_ui::red(&lpm_common::sanitize_terminal_inline(error))
+                    )
+                );
+                continue;
+            }
             let servers = r["servers"].as_array().map_or(0, |a| a.len());
             let icon = if servers > 0 {
                 install_ui::green("✓")
@@ -549,7 +1322,13 @@ async fn status(json_output: bool) -> Result<(), LpmError> {
             );
         }
         println!();
-        install_ui::done("MCP status loaded");
+        if !any_failed {
+            install_ui::done("MCP status loaded");
+        }
+    }
+
+    if any_failed {
+        return Err(LpmError::ExitCode(1));
     }
 
     Ok(())
@@ -613,7 +1392,7 @@ mod tests {
         ];
 
         let setup_results =
-            setup_editors(&editors, "lpm-registry", &default_server_config().unwrap()).unwrap();
+            setup_editors(&editors, "lpm-registry", &default_server_config().unwrap());
         let configured: Vec<_> = setup_results
             .iter()
             .filter_map(|result| result.configured_name())
@@ -653,9 +1432,10 @@ mod tests {
         .unwrap();
 
         let editors = vec![test_editor("Claude", path.clone(), "mcpServers")];
-        let removed = remove_from_editors(&editors, "drop").unwrap();
+        let outcome = remove_from_editors(&editors, "drop");
 
-        assert_eq!(removed, vec!["Claude"]);
+        assert_eq!(outcome.removed_from, vec!["Claude"]);
+        assert!(outcome.failures.is_empty());
 
         let config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(config["mcpServers"].get("drop").is_none());
@@ -683,7 +1463,7 @@ mod tests {
             test_editor("VS Code", dir.path().join("missing.json"), "servers"),
         ];
 
-        let status = status_for_editors(&editors).unwrap();
+        let status = status_for_editors(&editors);
 
         assert_eq!(status.len(), 2);
         assert_eq!(status[0]["editor"], "Windsurf");
@@ -700,13 +1480,18 @@ mod tests {
         let original = std::fs::read_to_string(&path).unwrap();
         let editors = vec![test_editor("Claude", path.clone(), "mcpServers")];
 
-        let error =
-            setup_editors(&editors, "lpm-registry", &default_server_config().unwrap()).unwrap_err();
+        let results = setup_editors(&editors, "lpm-registry", &default_server_config().unwrap());
 
-        assert!(
-            error.to_string().contains("failed to parse MCP config"),
-            "unexpected error: {error}"
-        );
+        assert_eq!(results.len(), 1);
+        match &results[0].state {
+            EditorSetupState::Failed(message) => {
+                assert!(
+                    message.contains("failed to parse MCP config"),
+                    "unexpected error: {message}"
+                );
+            }
+            other => panic!("expected Failed state, got {other:?}"),
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 
@@ -723,8 +1508,7 @@ mod tests {
             .join("config.json");
         let editors = vec![test_editor("Cursor", nested_path.clone(), "mcpServers")];
 
-        let results = setup_editors(&editors, "lpm-registry", &default_server_config().unwrap())
-            .expect("missing config must be reported, not treated as fatal");
+        let results = setup_editors(&editors, "lpm-registry", &default_server_config().unwrap());
 
         assert_eq!(
             results,
@@ -874,9 +1658,10 @@ mod tests {
         let original = std::fs::read_to_string(&path).unwrap();
 
         let editors = vec![test_editor("Claude", path.clone(), "mcpServers")];
-        let removed = remove_from_editors(&editors, "absent").unwrap();
+        let outcome = remove_from_editors(&editors, "absent");
 
-        assert!(removed.is_empty());
+        assert!(outcome.removed_from.is_empty());
+        assert!(outcome.failures.is_empty());
         // No write should have happened — file stays byte-identical.
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
@@ -889,9 +1674,10 @@ mod tests {
         let missing = dir.path().join("does-not-exist.json");
 
         let editors = vec![test_editor("Cursor", missing.clone(), "mcpServers")];
-        let removed = remove_from_editors(&editors, "lpm-registry").unwrap();
+        let outcome = remove_from_editors(&editors, "lpm-registry");
 
-        assert!(removed.is_empty());
+        assert!(outcome.removed_from.is_empty());
+        assert!(outcome.failures.is_empty());
         assert!(
             !missing.exists(),
             "remove must not create config files for absent editors"
@@ -906,8 +1692,7 @@ mod tests {
             server_key: "mcpServers",
         }];
 
-        let results =
-            setup_editors(&editors, "lpm-registry", &default_server_config().unwrap()).unwrap();
+        let results = setup_editors(&editors, "lpm-registry", &default_server_config().unwrap());
 
         assert_eq!(
             results,
@@ -925,7 +1710,7 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
 
         let editors = vec![test_editor("Empty", path, "mcpServers")];
-        let status = status_for_editors(&editors).unwrap();
+        let status = status_for_editors(&editors);
 
         assert_eq!(status.len(), 1);
         assert!(status[0]["config_exists"].as_bool().unwrap());
@@ -933,20 +1718,144 @@ mod tests {
     }
 
     #[test]
-    fn status_for_editors_propagates_malformed_config_errors() {
-        // Per the existing setup test, malformed configs are a hard error.
-        // status() should also surface that — not silently report zero servers.
+    fn status_for_editors_reports_malformed_config_errors_without_aborting_healthy_editors() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("broken.json");
-        std::fs::write(&path, "{not valid json").unwrap();
+        let broken = dir.path().join("broken.json");
+        let healthy = dir.path().join("healthy.json");
+        std::fs::write(&broken, "{not valid json").unwrap();
+        std::fs::write(&healthy, r#"{"mcpServers":{"alpha":{}}}"#).unwrap();
 
-        let editors = vec![test_editor("Broken", path, "mcpServers")];
-        let result = status_for_editors(&editors);
+        let editors = vec![
+            test_editor("Broken", broken, "mcpServers"),
+            test_editor("Healthy", healthy, "mcpServers"),
+        ];
+        let status = status_for_editors(&editors);
 
+        assert_eq!(status.len(), 2);
         assert!(
-            result.is_err(),
-            "status must hard-error on malformed config, never silently report empty"
+            status[0]["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("failed to parse MCP config")),
+            "broken editor must carry parse error: {:?}",
+            status[0]
         );
+        assert_eq!(status[1]["editor"], "Healthy");
+        assert_eq!(status[1]["servers"], serde_json::json!(["alpha"]));
+        assert!(status[1].get("error").is_none());
+    }
+
+    #[test]
+    fn load_config_accepts_jsonc_bom_comments_and_trailing_commas() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            "\u{feff}{\n  // line comment with https://example.com\n  \"servers\": {\n    /* block comment */\n    \"existing\": { \"command\": \"node\", },\n  },\n}\n",
+        )
+        .unwrap();
+
+        let loaded = load_config(&path).unwrap();
+        assert_eq!(loaded["servers"]["existing"]["command"], "node");
+
+        // Malformed JSONC edge cases must still fail cleanly.
+        for bad in [
+            "{,}",
+            "{\"servers\":[,]}",
+            "{\"interval\":1/* units */2}",
+            "{\"flag\":tru/*x*/e}",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(
+                load_config(&path).is_err(),
+                "malformed JSONC must fail parsing: {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_and_remove_preserve_jsonc_comments_in_editor_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let original = "{\n  // Keep this top note\n  \"servers\": {\n    /* commented-out server\n    \"old\": { \"command\": \"old\" }\n    */\n    \"existing\": { \"command\": \"node\" },\n  }\n}\n";
+        std::fs::write(&path, original).unwrap();
+        let editors = vec![test_editor("VS Code", path.clone(), "servers")];
+
+        let setup_results =
+            setup_editors(&editors, "lpm-registry", &default_server_config().unwrap());
+        assert_eq!(setup_results[0].state, EditorSetupState::Configured);
+        let after_setup = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after_setup.contains("// Keep this top note"),
+            "line comment must survive setup: {after_setup}"
+        );
+        assert!(
+            after_setup.contains("/* commented-out server"),
+            "block comment must survive setup: {after_setup}"
+        );
+        let parsed = load_config(&path).unwrap();
+        assert!(parsed["servers"].get("lpm-registry").is_some());
+        assert!(parsed["servers"].get("existing").is_some());
+
+        let outcome = remove_from_editors(&editors, "lpm-registry");
+        assert_eq!(outcome.removed_from, vec!["VS Code"]);
+        assert!(outcome.failures.is_empty());
+        let after_remove = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after_remove.contains("// Keep this top note"),
+            "line comment must survive remove: {after_remove}"
+        );
+        assert!(
+            after_remove.contains("/* commented-out server"),
+            "block comment must survive remove: {after_remove}"
+        );
+        let parsed_after = load_config(&path).unwrap();
+        assert!(parsed_after["servers"].get("lpm-registry").is_none());
+        assert!(parsed_after["servers"].get("existing").is_some());
+    }
+
+    #[test]
+    fn status_for_editors_reports_non_object_root_as_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("array.json");
+        std::fs::write(&path, "[]").unwrap();
+        let editors = vec![test_editor("Broken", path, "mcpServers")];
+
+        let status = status_for_editors(&editors);
+        assert!(
+            status[0]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("must be a JSON object")),
+            "array root must report error: {:?}",
+            status[0]
+        );
+    }
+
+    #[test]
+    fn setup_and_remove_continue_for_healthy_editors_when_another_editor_config_is_malformed() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = dir.path().join("broken.json");
+        let healthy = dir.path().join("healthy.json");
+        std::fs::write(&broken, "{invalid").unwrap();
+        std::fs::write(&healthy, r#"{"mcpServers":{}}"#).unwrap();
+
+        let editors = vec![
+            test_editor("Broken", broken.clone(), "mcpServers"),
+            test_editor("Healthy", healthy, "mcpServers"),
+        ];
+
+        let setup_results =
+            setup_editors(&editors, "lpm-registry", &default_server_config().unwrap());
+        assert!(matches!(
+            setup_results[0].state,
+            EditorSetupState::Failed(_)
+        ));
+        assert_eq!(setup_results[1].state, EditorSetupState::Configured);
+        assert_eq!(std::fs::read_to_string(&broken).unwrap(), "{invalid");
+
+        let outcome = remove_from_editors(&editors, "lpm-registry");
+        assert_eq!(outcome.removed_from, vec!["Healthy"]);
+        assert_eq!(outcome.failures.len(), 1);
+        assert_eq!(outcome.failures[0].0, "Broken");
     }
 
     #[test]
@@ -1017,5 +1926,234 @@ mod tests {
         let config = load_config(&path).unwrap();
         assert!(config.is_object());
         assert_eq!(config.as_object().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn setup_and_remove_handle_single_line_jsonc_objects_with_trailing_commas_and_same_line_braces()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let single_line = dir.path().join("single-line.json");
+        std::fs::write(
+            &single_line,
+            "// header\n{\"servers\": {\"existing\": {\"command\": \"node\"}, }}\n",
+        )
+        .unwrap();
+        let same_line_braces = dir.path().join("same-line-braces.json");
+        std::fs::write(
+            &same_line_braces,
+            "{\n  // note\n  \"servers\": {\"existing\": {\"command\": \"node\"}}\n}\n",
+        )
+        .unwrap();
+
+        let editors = vec![
+            test_editor("Single", single_line.clone(), "servers"),
+            test_editor("SameLine", same_line_braces.clone(), "servers"),
+        ];
+        let server_cfg = default_server_config().unwrap();
+        let results = setup_editors(&editors, "lpm-registry", &server_cfg);
+        assert_eq!(results[0].state, EditorSetupState::Configured);
+        assert_eq!(results[1].state, EditorSetupState::Configured);
+
+        for path in [&single_line, &same_line_braces] {
+            let parsed = load_config(path).unwrap();
+            assert_eq!(parsed["servers"]["existing"]["command"], "node");
+            assert_eq!(parsed["servers"]["lpm-registry"], server_cfg);
+        }
+
+        let outcome = remove_from_editors(&editors, "lpm-registry");
+        assert_eq!(outcome.removed_from, vec!["Single", "SameLine"]);
+        assert!(outcome.failures.is_empty());
+        for path in [&single_line, &same_line_braces] {
+            let parsed = load_config(path).unwrap();
+            assert!(parsed["servers"].get("lpm-registry").is_none());
+            assert_eq!(parsed["servers"]["existing"]["command"], "node");
+        }
+    }
+
+    #[test]
+    fn setup_preserves_multiline_and_inline_block_comments_before_closing_brace() {
+        let dir = tempfile::tempdir().unwrap();
+        let server_cfg = default_server_config().unwrap();
+
+        let cases = [
+            (
+                "multiline-after-nl.json",
+                "{\n  \"servers\": {\n    \"existing\": {\"command\": \"node\"}\n    /* multiline\n       block comment */ }\n}\n",
+                "/* multiline\n       block comment */",
+            ),
+            (
+                "multiline-same-line.json",
+                "{\n  \"servers\": {\n    \"existing\": {\"command\": \"node\"} /* multiline\n       same-line comment */ }\n}\n",
+                "/* multiline\n       same-line comment */",
+            ),
+            (
+                "inline-comment.json",
+                "{\n  \"servers\": { \"existing\": {\"command\": \"node\"} /* keep me */ }\n}\n",
+                "/* keep me */",
+            ),
+            (
+                "empty-with-comment.json",
+                "{\n  \"servers\": { /* empty\n     note */ }\n}\n",
+                "/* empty\n     note */",
+            ),
+        ];
+
+        for (file_name, content, expected_comment) in cases {
+            let path = dir.path().join(file_name);
+            std::fs::write(&path, content).unwrap();
+            let editors = vec![test_editor("VS Code", path.clone(), "servers")];
+
+            let results = setup_editors(&editors, "lpm-registry", &server_cfg);
+            assert_eq!(
+                results[0].state,
+                EditorSetupState::Configured,
+                "case {file_name} failed: {:?}",
+                results[0]
+            );
+            let written = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                written.contains(expected_comment),
+                "case {file_name} dropped comment:\n{written}"
+            );
+            let parsed = load_config(&path).unwrap();
+            assert_eq!(
+                parsed["servers"]["lpm-registry"], server_cfg,
+                "case {file_name} did not parse inserted server:\n{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_and_remove_preserve_crlf_line_endings_in_jsonc_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crlf.json");
+        let original = "{\r\n  // keep crlf\r\n  \"servers\": {\r\n    \"existing\": { \"command\": \"node\" }\r\n  }\r\n}\r\n";
+        std::fs::write(&path, original).unwrap();
+        let editors = vec![test_editor("VS Code", path.clone(), "servers")];
+        let server_cfg = default_server_config().unwrap();
+
+        let results = setup_editors(&editors, "lpm-registry", &server_cfg);
+        assert_eq!(results[0].state, EditorSetupState::Configured);
+        let after_setup = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after_setup.contains("// keep crlf\r\n"),
+            "comment must keep CRLF: {after_setup:?}"
+        );
+        assert!(
+            !after_setup.replace("\r\n", "").contains('\n'),
+            "setup must not introduce bare LF in CRLF JSONC file: {after_setup:?}"
+        );
+        assert_eq!(
+            load_config(&path).unwrap()["servers"]["lpm-registry"],
+            server_cfg
+        );
+
+        let outcome = remove_from_editors(&editors, "lpm-registry");
+        assert_eq!(outcome.removed_from, vec!["VS Code"]);
+        assert!(outcome.failures.is_empty());
+        let after_remove = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !after_remove.replace("\r\n", "").contains('\n'),
+            "remove must not introduce bare LF in CRLF JSONC file: {after_remove:?}"
+        );
+        assert!(
+            load_config(&path).unwrap()["servers"]
+                .get("lpm-registry")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn setup_and_remove_match_last_wins_semantics_for_duplicate_jsonc_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dups.json");
+        let original = "{\n  // duplicate keys\n  \"servers\": {\n    \"shadowed\": { \"command\": \"old\" }\n  },\n  \"servers\": {\n    \"lpm-registry\": { \"command\": \"v1\" },\n    \"keep\": { \"command\": \"node\" },\n    \"lpm-registry\": { \"command\": \"v2\" }\n  }\n}\n";
+        std::fs::write(&path, original).unwrap();
+        let editors = vec![test_editor("VS Code", path.clone(), "servers")];
+        let server_cfg = default_server_config().unwrap();
+
+        let results = setup_editors(&editors, "lpm-registry", &server_cfg);
+        assert_eq!(results[0].state, EditorSetupState::Configured);
+        let parsed = load_config(&path).unwrap();
+        assert_eq!(parsed["servers"]["lpm-registry"], server_cfg);
+        assert_eq!(parsed["servers"]["keep"]["command"], "node");
+        assert!(parsed["servers"].get("shadowed").is_none());
+
+        let outcome = remove_from_editors(&editors, "lpm-registry");
+        assert_eq!(outcome.removed_from, vec!["VS Code"]);
+        assert!(outcome.failures.is_empty());
+        let parsed_after = load_config(&path).unwrap();
+        assert!(
+            parsed_after["servers"].get("lpm-registry").is_none(),
+            "all duplicate occurrences of target server must be removed: {parsed_after}"
+        );
+        assert_eq!(parsed_after["servers"]["keep"]["command"], "node");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_for_editors_reports_dangling_symlink_as_error_not_existing_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let dangling = dir.path().join("claude.json");
+        std::os::unix::fs::symlink(dir.path().join("missing.json"), &dangling).unwrap();
+        let editors = vec![test_editor("Claude", dangling, "mcpServers")];
+
+        let status = status_for_editors(&editors);
+        assert_eq!(status.len(), 1);
+        assert!(
+            !status[0]["config_exists"].as_bool().unwrap(),
+            "dangling symlink must not be reported as config_exists=true: {:?}",
+            status[0]
+        );
+        assert!(
+            status[0]["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("regular file")),
+            "dangling symlink must report an error: {:?}",
+            status[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_for_editors_reads_live_symlinked_config_and_rejects_symlink_to_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_file = dir.path().join("dotfiles-claude.json");
+        std::fs::write(
+            &target_file,
+            r#"{"mcpServers":{"lpm-registry":{"command":"/usr/local/bin/lpm","args":["mcp","serve"]}}}"#,
+        )
+        .unwrap();
+        let live_link = dir.path().join("claude.json");
+        std::os::unix::fs::symlink(&target_file, &live_link).unwrap();
+
+        let target_dir = dir.path().join("dotfiles-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let dir_link = dir.path().join("cursor.json");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+
+        let editors = vec![
+            test_editor("Claude", live_link, "mcpServers"),
+            test_editor("Cursor", dir_link, "mcpServers"),
+        ];
+
+        let status = status_for_editors(&editors);
+        assert_eq!(status.len(), 2);
+        assert_eq!(status[0]["config_exists"], true);
+        assert_eq!(status[0]["servers"], serde_json::json!(["lpm-registry"]));
+        assert!(
+            status[0].get("error").is_none(),
+            "live symlink to regular config must not report error: {:?}",
+            status[0]
+        );
+
+        assert_eq!(status[1]["config_exists"], false);
+        assert!(
+            status[1]["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("regular file")),
+            "symlink to directory must report an error: {:?}",
+            status[1]
+        );
     }
 }

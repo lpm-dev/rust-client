@@ -72,6 +72,10 @@ pub async fn run(
     if let Some(ver) = selected_version {
         print_field("version", &ver.version);
 
+        if let Some(reason) = ver.deprecation_message() {
+            print_field_value("deprecated", install_ui::yellow(reason));
+        }
+
         if let Some(eco) = &ver.ecosystem {
             print_field("ecosystem", eco);
         }
@@ -117,13 +121,33 @@ pub async fn run(
         );
         let latest = metadata.latest_version_tag().unwrap_or("");
         for v in &versions {
-            if *v == latest {
+            let is_deprecated = is_version_deprecated(&metadata, v);
+            if *v == latest && is_deprecated {
+                println!(
+                    "{}",
+                    crate::install_ui::terminal_line!(
+                        "  {:<12} {} {}",
+                        v,
+                        install_ui::status_ok("(latest)"),
+                        install_ui::yellow("(deprecated)")
+                    )
+                );
+            } else if *v == latest {
                 println!(
                     "{}",
                     crate::install_ui::terminal_line!(
                         "  {:<12} {}",
                         v,
                         install_ui::status_ok("(latest)")
+                    )
+                );
+            } else if is_deprecated {
+                println!(
+                    "{}",
+                    crate::install_ui::terminal_line!(
+                        "  {:<12} {}",
+                        install_ui::dim(v),
+                        install_ui::yellow("(deprecated)")
                     )
                 );
             } else {
@@ -145,6 +169,13 @@ pub async fn run(
     println!();
     install_ui::done("Loaded package metadata");
     Ok(())
+}
+
+fn is_version_deprecated(metadata: &lpm_registry::PackageMetadata, version: &str) -> bool {
+    metadata
+        .versions
+        .get(version)
+        .is_some_and(|ver| ver.deprecation_message().is_some())
 }
 
 fn cache_status(timings: PackageMetadataFetchTimings) -> &'static str {
@@ -179,6 +210,10 @@ fn cache_diagnostics_text(timings: PackageMetadataFetchTimings) -> String {
 }
 
 fn print_field(label: &'static str, value: &str) {
+    print_field_value(label, value);
+}
+
+fn print_field_value<V: install_ui::TerminalValue>(label: &'static str, value: V) {
     println!(
         "{}",
         crate::install_ui::terminal_line!(
@@ -267,5 +302,58 @@ mod tests {
                 "not_modified": true,
             })
         );
+    }
+
+    #[test]
+    fn version_metadata_deprecation_message_prefers_non_empty_reason_and_falls_back_to_status() {
+        let with_reason = lpm_registry::VersionMetadata {
+            deprecated: Some(serde_json::Value::String("use v2 instead".into())),
+            ..Default::default()
+        };
+        assert_eq!(with_reason.deprecation_message(), Some("use v2 instead"));
+
+        let bool_only = lpm_registry::VersionMetadata {
+            deprecated: Some(serde_json::Value::Bool(true)),
+            ..Default::default()
+        };
+        assert_eq!(bool_only.deprecation_message(), Some("deprecated"));
+
+        let status_only = lpm_registry::VersionMetadata {
+            publication_status: Some("deprecated".into()),
+            ..Default::default()
+        };
+        assert_eq!(status_only.deprecation_message(), Some("deprecated"));
+
+        let active = lpm_registry::VersionMetadata::default();
+        assert_eq!(active.deprecation_message(), None);
+    }
+
+    #[test]
+    fn version_list_marks_publication_status_deprecated_consistently_with_header() {
+        let metadata: lpm_registry::PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "versions": {
+                "1.0.0": {
+                    "name": "demo",
+                    "version": "1.0.0",
+                    "publicationStatus": "deprecated"
+                },
+                "2.0.0": {
+                    "name": "demo",
+                    "version": "2.0.0",
+                    "deprecated": "superseded"
+                },
+                "3.0.0": {
+                    "name": "demo",
+                    "version": "3.0.0"
+                }
+            }
+        }))
+        .expect("valid test metadata");
+
+        assert!(is_version_deprecated(&metadata, "1.0.0"));
+        assert!(is_version_deprecated(&metadata, "2.0.0"));
+        assert!(!is_version_deprecated(&metadata, "3.0.0"));
+        assert!(!is_version_deprecated(&metadata, "4.0.0"));
     }
 }

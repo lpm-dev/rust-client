@@ -151,6 +151,8 @@ pub async fn run(
     let expanded_root_overrides = lockfile_prune::preflight_workspace_lockfile_and_overrides(
         &plan.member_dir,
         &member_name,
+        dependency_mode,
+        no_optional,
         secrets.as_mut(),
     )?;
     let member = select_member_source(&plan.member_dir, None, secrets.as_mut())?;
@@ -284,6 +286,7 @@ pub async fn run(
                     bypass_lockfile_reuse: false,
                     reuse_fresh_lockfile: false,
                     pin_unchanged_locked_roots: false,
+                    is_update: false,
                     preferred_versions: Some(preferred_versions),
                     output_mode: crate::commands::install::InstallOutputMode::Full,
                     captured_lockfile: None,
@@ -368,6 +371,20 @@ pub async fn run(
             dedupe_options: deploy_dedupe_options,
             resolution_mode_override: Some(source_resolution_mode),
             before_cutoff_nanos: None,
+            extra_declared_deps: lpm_workspace::read_package_json(
+                &plan.member_dir.join("package.json"),
+            )
+            .ok()
+            .map(|pkg| {
+                pkg.dependencies
+                    .keys()
+                    .chain(pkg.dev_dependencies.keys())
+                    .chain(pkg.optional_dependencies.keys())
+                    .chain(pkg.peer_dependencies.keys())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
         }),
         lpm_common::LpmRoot::from_dir(plan.output_dir.join(".lpm")),
     )

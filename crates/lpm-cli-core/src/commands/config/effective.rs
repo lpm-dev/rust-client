@@ -27,7 +27,7 @@ const GROUP_NETWORK: &str = "Network";
 const GROUP_EXTENSIONS: &str = "Local policy extensions";
 const GROUP_ADDITIONAL: &str = "Additional saved values";
 
-const STATIC_CONFIG_ENTRY_COUNT: usize = 43;
+const STATIC_CONFIG_ENTRY_COUNT: usize = 44;
 const LEGACY_CONFIG_PATHS: &[&str] = &[
     "firewall.npm.policies.static_only_suspicious",
     "noSkills",
@@ -200,8 +200,13 @@ impl EffectiveConfig {
                 count: self.entries.len(),
                 entries: &self.entries,
             },
-        )?;
-        writeln!(output)?;
+        )
+        .map_err(|error| {
+            crate::output::stdout_json_error(error, "failed to serialize config list JSON")
+        })?;
+        writeln!(output)
+            .and_then(|()| output.flush())
+            .map_err(crate::output::stdout_io_error)?;
         Ok(())
     }
 
@@ -1033,6 +1038,55 @@ fn add_security_entries(
         GROUP_SECURITY,
     ));
 
+    let (candidate_key_storage, candidate_key_storage_source) = if let Some(raw_env) =
+        std::env::var_os(lpm_common::key_storage::KEY_STORAGE_ENV)
+        && !raw_env.to_string_lossy().trim().is_empty()
+    {
+        let value = raw_env.to_str().ok_or_else(|| {
+            LpmError::Config(format!(
+                "invalid `{}` value: expected `keyring` or `file`",
+                lpm_common::key_storage::KEY_STORAGE_ENV
+            ))
+        })?;
+        (
+            lpm_common::key_storage::KeyStorageMode::parse(value).map_err(LpmError::Config)?,
+            lpm_common::key_storage::KEY_STORAGE_ENV,
+        )
+    } else if let Some(value) = global.get_value(lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY) {
+        let raw = value.as_str().ok_or_else(|| {
+            invalid_global_value(
+                global_path,
+                lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY,
+                "keyring | file",
+            )
+        })?;
+        (
+            lpm_common::key_storage::KeyStorageMode::parse(raw).map_err(LpmError::Config)?,
+            user_source,
+        )
+    } else {
+        (
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+            DEFAULT_SOURCE,
+        )
+    };
+    if candidate_key_storage == lpm_common::key_storage::KeyStorageMode::File {
+        let root = match global_path.parent() {
+            Some(dir) => lpm_common::LpmRoot::from_dir(dir.to_path_buf()),
+            None => lpm_common::LpmRoot::from_env()?,
+        };
+        lpm_common::key_storage::check_file_key_storage_allowed_for_root(&root)
+            .map_err(LpmError::Config)?;
+        lpm_common::key_storage::check_file_key_storage_platform_policy()
+            .map_err(LpmError::Config)?;
+    }
+    entries.push(EffectiveConfigEntry::new(
+        lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY,
+        candidate_key_storage.as_str(),
+        candidate_key_storage_source,
+        GROUP_SECURITY,
+    ));
+
     let config_firewall = crate::npm_firewall_config::config_mode(global)?;
     let env_firewall = crate::npm_firewall_config::env_mode()?;
     let firewall_env_source = if std::env::var_os("LPM_NPM_FIREWALL").is_some() {
@@ -1392,6 +1446,52 @@ fn add_install_entries(
         if lpm.and_then(|lpm| lpm.strict_peer_dependencies).is_some() {
             PACKAGE_JSON_SOURCE
         } else if global_strict_peers.is_some() {
+            user_source
+        } else {
+            DEFAULT_SOURCE
+        },
+        GROUP_INSTALL,
+    ));
+    let global_strict_hoist = read_optional_bool(global, "strict-hoist", global_path)?;
+    let workspace_strict_hoist =
+        lpm_workspace::find_workspace_location_with_package(project_dir_for_verify)
+            .ok()
+            .flatten()
+            .and_then(|(location, root_pkg)| {
+                (location.undeclared_project.is_none()
+                    && !lpm_workspace::is_same_directory(&location.root, project_dir_for_verify))
+                .then(|| root_pkg.lpm.and_then(|lpm| lpm.strict_hoist))
+                .flatten()
+            });
+    let npmrc_hoist = {
+        let home = lpm_common::npm_home_dir();
+        lpm_registry::NpmrcConfig::read_setting(project_dir_for_verify, home.as_deref(), "hoist")
+            .and_then(|raw| {
+                if raw.eq_ignore_ascii_case("false") {
+                    Some(true)
+                } else if raw.eq_ignore_ascii_case("true") {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+    };
+    let strict_hoist = lpm
+        .and_then(|lpm| lpm.strict_hoist)
+        .or(workspace_strict_hoist)
+        .or(npmrc_hoist)
+        .or(global_strict_hoist)
+        .unwrap_or(false);
+    entries.push(EffectiveConfigEntry::new(
+        "strict-hoist",
+        strict_hoist,
+        if lpm.and_then(|lpm| lpm.strict_hoist).is_some() {
+            PACKAGE_JSON_SOURCE
+        } else if workspace_strict_hoist.is_some() {
+            "workspace package.json"
+        } else if npmrc_hoist.is_some() {
+            ".npmrc"
+        } else if global_strict_hoist.is_some() {
             user_source
         } else {
             DEFAULT_SOURCE

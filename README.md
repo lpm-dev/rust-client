@@ -53,7 +53,7 @@ LPM supports macOS 15 (Sequoia) or newer, Linux glibc 2.28 or newer, Linux x64 m
 npm install -g @lpm-registry/cli --allow-scripts=@lpm-registry/cli
 
 # Homebrew
-brew tap lpm-dev/lpm && brew install lpm
+brew install lpm-dev/lpm/lpm
 
 # Standalone
 curl -fsSL https://cli.lpm.dev/install | sh

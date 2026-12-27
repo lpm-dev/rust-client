@@ -772,6 +772,7 @@ fn prepare_publish_project_from_manifest_with_hook(
             validated_authored_skills: &validated_skill_overrides,
             collect_quality: true,
             explicit_ecosystem,
+            skip_ancestor_ignores: publish_control.is_some(),
         },
         &package_json_parent,
         &project_root,

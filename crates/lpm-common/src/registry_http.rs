@@ -136,7 +136,7 @@ impl RegistryHttpError {
                 "Check that the token for {host} in .npmrc ({npmrc_token}) can read this package."
             )),
             (404, RegistryKind::Lpm) => Some(
-                "Check the package name and version. `lpm search <query>` lists lpm.dev packages."
+                "Check the package name and version. `lpm search @lpm.dev/<query>` lists lpm.dev packages."
                     .into(),
             ),
             (404, RegistryKind::Npm) => Some(

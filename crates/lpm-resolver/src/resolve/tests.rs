@@ -2722,6 +2722,7 @@ fn peer_binding_uses_declared_range_when_multiple_unsplit_versions_exist() {
     let bound_peers = compute_resolved_peers(
         &plugin_pkg,
         &NpmVersion::new(1, 0, 0),
+        false,
         &cache,
         &peer_candidates,
         &ResolverPolicy::default(),
@@ -2781,6 +2782,7 @@ fn peer_binding_from_split_fallback_retains_exact_target_id() {
         &RootDependencies::default(),
         &HashMap::new(),
         Vec::new(),
+        &HashSet::new(),
         &ResolverPolicy::default(),
     )
     .expect("solution should format");
@@ -3939,4 +3941,233 @@ fn peer_check_reports_the_exact_bound_provider_even_when_another_version_satisfi
         "exact incompatible binding must not be hidden: {warnings:?}"
     );
     assert_eq!(warnings[0].resolved_version.as_deref(), Some("17.0.2"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pubgrub_resolves_unpublished_local_override_and_same_version_file_override_with_distinct_deps()
+ {
+    use crate::provider::{
+        CachedDistInfo, LpmDependencyProvider, ManifestDependency, ManifestPeerDependency,
+        ManifestVersion,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/unpub-local"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/local-only"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "local-only",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": { "name": "local-only", "version": "1.0.0" }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/peer-only"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "peer-only",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": { "name": "peer-only", "version": "1.0.0" }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let unpub_ver = NpmVersion::parse("1.0.0").unwrap();
+    let unpub_local_info = CachedPackageInfo::from_manifest_versions(
+        Some("1970-01-01T00:00:00.000Z".to_string()),
+        true,
+        false,
+        HashSet::new(),
+        HashSet::from([unpub_ver.clone()]),
+        true,
+        None,
+        vec![ManifestVersion {
+            version: unpub_ver,
+            dependencies: Vec::new(),
+            peer_dependencies: Vec::new(),
+            node_engine: None,
+            platform: None,
+            dist: CachedDistInfo::default(),
+        }],
+    );
+    let mut unpub_wrapper = CachedPackageInfo::empty();
+    unpub_wrapper.versions_complete = true;
+    unpub_wrapper.trust_metadata_complete = true;
+    unpub_wrapper.release_metadata_complete = true;
+    unpub_wrapper.platform_metadata_complete = true;
+    unpub_wrapper.local_override_manifests = Some(Arc::new(unpub_local_info));
+
+    // `ms@2.1.3` exists on registry with dep `reg-only`, while the local `file:`
+    // override at the same version `2.1.3` has dep `local-only` and peer `peer-only`.
+    let ms_ver = NpmVersion::parse("2.1.3").unwrap();
+    let mut ms_info = CachedPackageInfo::from_manifest_versions(
+        Some("2025-01-01T00:00:00.000Z".to_string()),
+        true,
+        true,
+        HashSet::new(),
+        HashSet::new(),
+        true,
+        Some(ms_ver.clone()),
+        vec![ManifestVersion {
+            version: ms_ver.clone(),
+            dependencies: vec![ManifestDependency {
+                name: "reg-only".to_string(),
+                range: "^1.0.0".to_string(),
+                alias: None,
+                optional: false,
+                bundled: false,
+            }],
+            peer_dependencies: Vec::new(),
+            node_engine: None,
+            platform: None,
+            dist: CachedDistInfo::default(),
+        }],
+    );
+    let ms_local_info = CachedPackageInfo::from_manifest_versions(
+        Some("1970-01-01T00:00:00.000Z".to_string()),
+        true,
+        false,
+        HashSet::new(),
+        HashSet::from([ms_ver.clone()]),
+        true,
+        None,
+        vec![ManifestVersion {
+            version: ms_ver,
+            dependencies: vec![ManifestDependency {
+                name: "local-only".to_string(),
+                range: "^1.0.0".to_string(),
+                alias: None,
+                optional: false,
+                bundled: false,
+            }],
+            peer_dependencies: vec![ManifestPeerDependency {
+                name: "peer-only".to_string(),
+                range: "^1.0.0".to_string(),
+                alias: None,
+                optional: false,
+            }],
+            node_engine: None,
+            platform: None,
+            dist: CachedDistInfo::default(),
+        }],
+    );
+    ms_info.local_override_manifests = Some(Arc::new(ms_local_info));
+
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    shared_cache.insert(CanonicalKey::npm("unpub-local"), Arc::new(unpub_wrapper));
+    shared_cache.insert(CanonicalKey::npm("ms"), Arc::new(ms_info));
+    shared_cache.insert(
+        CanonicalKey::npm("local-only"),
+        make_cached_info(&["1.0.0"], vec![], vec![]),
+    );
+    shared_cache.insert(
+        CanonicalKey::npm("peer-only"),
+        make_cached_info(&["1.0.0"], vec![], vec![]),
+    );
+
+    let overrides = OverrideSet::parse(
+        &HashMap::from([
+            (
+                "unpub-local".to_string(),
+                "local-override:1.0.0".to_string(),
+            ),
+            ("ms".to_string(), "local-override:2.1.3".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .expect("local overrides parse");
+
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let root_deps = RootDependencies::required(HashMap::from([
+        ("unpub-local".to_string(), "^1.0.0".to_string()),
+        ("ms".to_string(), "^2.0.0".to_string()),
+        ("peer-only".to_string(), "^1.0.0".to_string()),
+    ]));
+    let rt = tokio::runtime::Handle::current();
+    let provider = LpmDependencyProvider::new_with_root_dependencies_and_splits(
+        client,
+        rt,
+        root_deps,
+        overrides.split_targets().clone(),
+    )
+    .with_overrides(overrides)
+    .with_shared_cache(
+        shared_cache,
+        Arc::new(dashmap::DashMap::new()),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        std::time::Duration::ZERO,
+    )
+    .with_route_table(RouteTable::from_mode_only(RouteMode::Direct))
+    .with_include_optional_dependencies(true)
+    .with_policy(ResolverPolicy::default());
+
+    let (solution, provider) = tokio::task::spawn_blocking(move || {
+        let solution = pubgrub::resolve(&provider, ResolverPackage::Root, NpmVersion::new(0, 0, 0))
+            .expect("PubGrub must resolve unpublished and same-version local overrides");
+        (solution, provider)
+    })
+    .await
+    .unwrap();
+
+    let local_override_selections = provider.selected_local_override_packages(&solution);
+    let (cache, _hits, skipped_dependencies, root_aliases, root_dependencies) =
+        provider.into_parts(&solution);
+    let FormattedSolution { packages, .. } = format_solution(
+        solution,
+        &cache,
+        &root_dependencies,
+        &root_aliases,
+        skipped_dependencies,
+        &local_override_selections,
+        &ResolverPolicy::default(),
+    )
+    .expect("format_solution succeeds");
+
+    let local_override_nodes: HashSet<lpm_common::ResolutionNodeId> = packages
+        .iter()
+        .filter(|pkg| {
+            local_override_selections.contains(&(pkg.package.clone(), pkg.version.clone()))
+        })
+        .map(|pkg| pkg.resolution_id)
+        .collect();
+    let by_name: HashMap<String, &ResolvedPackage> = packages
+        .iter()
+        .map(|p| (p.package.canonical_name(), p))
+        .collect();
+
+    assert_eq!(by_name["unpub-local"].version.to_string(), "1.0.0");
+    assert!(local_override_nodes.contains(&by_name["unpub-local"].resolution_id));
+    let ms = by_name["ms"];
+    assert_eq!(ms.version.to_string(), "2.1.3");
+    assert!(local_override_nodes.contains(&ms.resolution_id));
+    assert!(
+        ms.dependencies.iter().any(|(name, _)| name == "local-only"),
+        "format_solution must preserve local file: override dependencies: {:?}",
+        ms.dependencies
+    );
+    assert!(
+        !ms.dependencies.iter().any(|(name, _)| name == "reg-only"),
+        "format_solution must not read registry dependencies for a local override: {:?}",
+        ms.dependencies
+    );
+    assert!(
+        ms.peers.iter().any(|p| p.local_name == "peer-only"),
+        "format_solution must preserve local file: override peers: {:?}",
+        ms.peers
+    );
 }

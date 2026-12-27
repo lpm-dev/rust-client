@@ -1322,13 +1322,13 @@ pub(super) fn spawn_gate(
     let counted = precheck
         .map(|precheck| precheck.covered.clone())
         .unwrap_or_default();
-    let handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(run_gate(
-        firewall.clone(),
-        selected_rx,
-        fetch_tx,
-        context,
-        counted,
-    )));
+    let target_platform = lpm_common::platform::TargetPlatform::effective();
+    let handle = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+        lpm_common::platform::scope_target_platform(
+            target_platform,
+            run_gate(firewall.clone(), selected_rx, fetch_tx, context, counted),
+        ),
+    ));
     SocketGate {
         firewall,
         handle: Some(handle),

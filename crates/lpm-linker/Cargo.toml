@@ -9,13 +9,12 @@ description = "node_modules layout manager (symlink/hoist) for LPM"
 
 [dependencies]
 lpm-common = { workspace = true }
-# Phase 66 Phase 4b: v2 linker (`src/v2.rs`) builds graph-keyed link
-# entries via `lpm_store::v2::Store`. Confined to the v2 module — v1
-# code paths don't import `lpm_store`.
+lpm-semver = { workspace = true }
 lpm-store = { workspace = true }
 lpm-workspace = { workspace = true }
 pathdiff = { workspace = true }
 rayon = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
@@ -23,6 +22,9 @@ tracing = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 flate2 = { workspace = true }

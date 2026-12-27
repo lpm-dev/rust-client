@@ -20,7 +20,78 @@ use std::process::{Command, ExitStatus, Stdio};
 
 use crate::dev_endpoint::DevEndpoint;
 
-pub(crate) use lpm_common::child_env::{inherited_env_is_stripped, strip_inherited_env_hooks};
+use lpm_common::child_env::ChildEnvPolicy;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+// Default to strict scrubbing so non-project-command spawns (such as root
+// install/migrate lifecycle hooks and internal probes) never silently inherit
+// relaxed project-command env rules; project commands (`run`, `exec`, `test`,
+// `dev`, external shortcuts) opt into `ProjectCommand` explicitly at dispatch.
+static STRICT_SCRUB_ENV: AtomicBool = AtomicBool::new(true);
+static EXPLICIT_SCRUB_ENV_FLAG: AtomicBool = AtomicBool::new(false);
+static PROJECT_COMMAND_ENV_CONFIGURED: AtomicBool = AtomicBool::new(false);
+
+/// Returns the active inherited-env policy for child spawns.
+pub fn active_child_env_policy() -> ChildEnvPolicy {
+    if STRICT_SCRUB_ENV.load(Ordering::Relaxed) {
+        ChildEnvPolicy::StrictScrub
+    } else {
+        ChildEnvPolicy::ProjectCommand
+    }
+}
+
+/// True when the current invocation explicitly passed `--scrub-env`.
+pub fn explicit_strict_scrub_requested() -> bool {
+    EXPLICIT_SCRUB_ENV_FLAG.load(Ordering::Relaxed)
+}
+
+/// True when the current invocation configured the project-command env policy
+/// (`run`, `exec`, `test`, `dev`, or external script shortcut).
+pub fn project_command_env_configured() -> bool {
+    PROJECT_COMMAND_ENV_CONFIGURED.load(Ordering::Relaxed)
+}
+
+/// Enable or disable strict inherited-env scrubbing (`--scrub-env`) for
+/// project commands in this process.
+pub fn set_strict_scrub_env(strict: bool) {
+    STRICT_SCRUB_ENV.store(strict, Ordering::Relaxed);
+    EXPLICIT_SCRUB_ENV_FLAG.store(strict, Ordering::Relaxed);
+    PROJECT_COMMAND_ENV_CONFIGURED.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn inherited_env_is_stripped(name: &str) -> bool {
+    lpm_common::child_env::inherited_env_is_stripped_with_policy(name, active_child_env_policy())
+}
+
+pub(crate) fn strip_inherited_env_hooks(cmd: &mut Command) {
+    lpm_common::child_env::strip_inherited_env_with_policy(cmd, active_child_env_policy());
+}
+
+/// Return inherited environment variables that a script child can observe
+/// under `policy`.
+pub fn inherited_child_env_with_policy(
+    policy: ChildEnvPolicy,
+) -> HashMap<std::ffi::OsString, std::ffi::OsString> {
+    std::env::vars_os()
+        .filter_map(|(key, value)| {
+            if lpm_common::child_env::inherited_env_key_is_stripped_with_policy(&key, policy) {
+                return None;
+            }
+            if policy == ChildEnvPolicy::ProjectCommand
+                && key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_OPTIONS")
+            {
+                return match lpm_common::child_env::sanitize_inherited_node_options(&value) {
+                    lpm_common::child_env::SanitizedNodeOptions::Unchanged => Some((key, value)),
+                    lpm_common::child_env::SanitizedNodeOptions::Remove => None,
+                    lpm_common::child_env::SanitizedNodeOptions::Replace(cleaned) => {
+                        Some((key, std::ffi::OsString::from(cleaned)))
+                    }
+                };
+            }
+            Some((key, value))
+        })
+        .collect()
+}
 
 /// Return inherited environment variables that a script child can observe.
 ///
@@ -28,9 +99,7 @@ pub(crate) use lpm_common::child_env::{inherited_env_is_stripped, strip_inherite
 /// inherited values after the scrub. Entries keep their exact bytes, which
 /// need not be valid UTF-8.
 pub fn inherited_child_env() -> HashMap<std::ffi::OsString, std::ffi::OsString> {
-    std::env::vars_os()
-        .filter(|(key, _)| !lpm_common::child_env::inherited_env_key_is_stripped(key))
-        .collect()
+    inherited_child_env_with_policy(active_child_env_policy())
 }
 
 /// Max bytes accumulated per captured stream (stdout OR stderr).
@@ -160,11 +229,28 @@ fn drain_captured_stream<R: std::io::Read>(reader: R, render: impl FnMut(&str)) 
     )
 }
 
+struct DrainedStream {
+    output: String,
+    stopped_early: bool,
+}
+
 fn drain_captured_stream_with_masker<R: std::io::Read>(
-    mut reader: R,
-    mut masker: lpm_common::secret_mask::ActiveStreamMasker,
+    reader: R,
+    masker: lpm_common::secret_mask::ActiveStreamMasker,
     mut render: impl FnMut(&str),
 ) -> String {
+    drain_captured_stream_with_masker_until(reader, masker, |line| {
+        render(line);
+        std::ops::ControlFlow::Continue(())
+    })
+    .output
+}
+
+fn drain_captured_stream_with_masker_until<R: std::io::Read>(
+    mut reader: R,
+    mut masker: lpm_common::secret_mask::ActiveStreamMasker,
+    mut render: impl FnMut(&str) -> std::ops::ControlFlow<()>,
+) -> DrainedStream {
     let mut captured = String::with_capacity(OUTPUT_READ_CHUNK_BYTES);
     let mut rolling_tail = RollingTail::default();
     let mut pending = Vec::with_capacity(OUTPUT_READ_CHUNK_BYTES);
@@ -175,18 +261,22 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
                              pending: &mut Vec<u8>,
                              captured: &mut String,
                              rolling_tail: &mut RollingTail,
-                             render: &mut dyn FnMut(&str)| {
+                             render: &mut dyn FnMut(&str) -> std::ops::ControlFlow<()>|
+     -> std::ops::ControlFlow<()> {
         let mut remaining = bytes;
         while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
             pending.extend_from_slice(&remaining[..newline]);
             let line = String::from_utf8_lossy(pending);
-            render(&line);
+            let flow = render(&line);
             if captured.len() >= MAX_CAPTURED_HEAD_BYTES {
                 rolling_tail.push(&line);
             } else {
                 push_capped_line(captured, &line);
             }
             pending.clear();
+            if flow.is_break() {
+                return std::ops::ControlFlow::Break(());
+            }
             remaining = &remaining[newline + 1..];
         }
         if !remaining.is_empty() && pending.len() < MAX_CAPTURED_STREAM_BYTES {
@@ -195,7 +285,9 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
                 .min(MAX_CAPTURED_STREAM_BYTES - pending.len());
             pending.extend_from_slice(&remaining[..keep]);
         }
+        std::ops::ControlFlow::Continue(())
     };
+    let mut stopped_early = false;
     loop {
         let read = match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
@@ -204,49 +296,83 @@ fn drain_captured_stream_with_masker<R: std::io::Read>(
         if masking {
             masked_chunk.clear();
             masker.feed(&chunk[..read], &mut masked_chunk);
-            if !masked_chunk.is_empty() {
-                emit_masked_bytes(
+            if !masked_chunk.is_empty()
+                && emit_masked_bytes(
                     &masked_chunk,
                     &mut pending,
                     &mut captured,
                     &mut rolling_tail,
                     &mut render,
-                );
+                )
+                .is_break()
+            {
+                stopped_early = true;
+                break;
             }
-        } else {
-            emit_masked_bytes(
-                &chunk[..read],
-                &mut pending,
-                &mut captured,
-                &mut rolling_tail,
-                &mut render,
-            );
+        } else if emit_masked_bytes(
+            &chunk[..read],
+            &mut pending,
+            &mut captured,
+            &mut rolling_tail,
+            &mut render,
+        )
+        .is_break()
+        {
+            stopped_early = true;
+            break;
         }
+    }
+    if stopped_early {
+        // Drop the reader immediately so a child writing to stdout receives
+        // SIGPIPE/EPIPE instead of keeping the pipeline alive.
+        drop(reader);
+        rolling_tail.append_to(&mut captured);
+        return DrainedStream {
+            output: captured,
+            stopped_early: true,
+        };
     }
     if masking {
         masked_chunk.clear();
         masker.finish(&mut masked_chunk);
-        if !masked_chunk.is_empty() {
-            emit_masked_bytes(
+        if !masked_chunk.is_empty()
+            && emit_masked_bytes(
                 &masked_chunk,
                 &mut pending,
                 &mut captured,
                 &mut rolling_tail,
                 &mut render,
-            );
+            )
+            .is_break()
+        {
+            rolling_tail.append_to(&mut captured);
+            return DrainedStream {
+                output: captured,
+                stopped_early: true,
+            };
         }
     }
     if !pending.is_empty() {
         let line = String::from_utf8_lossy(&pending);
-        render(&line);
+        let flow = render(&line);
         if captured.len() >= MAX_CAPTURED_HEAD_BYTES {
             rolling_tail.push(&line);
         } else {
             push_capped_line(&mut captured, &line);
         }
+        if flow.is_break() {
+            rolling_tail.append_to(&mut captured);
+            return DrainedStream {
+                output: captured,
+                stopped_early: true,
+            };
+        }
     }
     rolling_tail.append_to(&mut captured);
-    captured
+    DrainedStream {
+        output: captured,
+        stopped_early: false,
+    }
 }
 
 #[cfg(test)]
@@ -263,39 +389,60 @@ fn drain_bounded_lines<R: std::io::Read>(
     );
 }
 
+#[cfg(test)]
 fn drain_bounded_lines_with_masker<R: std::io::Read>(
+    reader: R,
+    max_line_bytes: usize,
+    masker: lpm_common::secret_mask::ActiveStreamMasker,
+    mut on_line: impl FnMut(&str),
+) {
+    drain_bounded_lines_with_masker_until(reader, max_line_bytes, masker, |line| {
+        on_line(line);
+        std::ops::ControlFlow::Continue(())
+    });
+}
+
+fn drain_bounded_lines_with_masker_until<R: std::io::Read>(
     mut reader: R,
     max_line_bytes: usize,
     mut masker: lpm_common::secret_mask::ActiveStreamMasker,
-    mut on_line: impl FnMut(&str),
+    mut on_line: impl FnMut(&str) -> std::ops::ControlFlow<()>,
 ) {
     let mut line = Vec::with_capacity(OUTPUT_READ_CHUNK_BYTES.min(max_line_bytes));
     let mut chunk = [0u8; OUTPUT_READ_CHUNK_BYTES];
     let mut masked_chunk = Vec::new();
     let mut truncated = false;
     let masking = masker.is_active();
-    let emit_bytes =
-        |bytes: &[u8], line: &mut Vec<u8>, truncated: &mut bool, on_line: &mut dyn FnMut(&str)| {
-            let mut remaining = bytes;
-            while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
-                if !*truncated {
-                    let keep = newline.min(max_line_bytes.saturating_sub(line.len()));
-                    line.extend_from_slice(&remaining[..keep]);
-                }
-                let rendered = String::from_utf8_lossy(line);
-                on_line(&rendered);
-                line.clear();
-                *truncated = false;
-                remaining = &remaining[newline + 1..];
-            }
-            if !remaining.is_empty() && !*truncated {
-                let keep = remaining
-                    .len()
-                    .min(max_line_bytes.saturating_sub(line.len()));
+    let emit_bytes = |bytes: &[u8],
+                      line: &mut Vec<u8>,
+                      truncated: &mut bool,
+                      on_line: &mut dyn FnMut(&str) -> std::ops::ControlFlow<()>|
+     -> std::ops::ControlFlow<()> {
+        let mut remaining = bytes;
+        while let Some(newline) = remaining.iter().position(|byte| *byte == b'\n') {
+            if !*truncated {
+                let keep = newline.min(max_line_bytes.saturating_sub(line.len()));
                 line.extend_from_slice(&remaining[..keep]);
-                *truncated = keep < remaining.len() || line.len() == max_line_bytes;
             }
-        };
+            let rendered = String::from_utf8_lossy(line);
+            let flow = on_line(&rendered);
+            line.clear();
+            *truncated = false;
+            if flow.is_break() {
+                return std::ops::ControlFlow::Break(());
+            }
+            remaining = &remaining[newline + 1..];
+        }
+        if !remaining.is_empty() && !*truncated {
+            let keep = remaining
+                .len()
+                .min(max_line_bytes.saturating_sub(line.len()));
+            line.extend_from_slice(&remaining[..keep]);
+            *truncated = keep < remaining.len() || line.len() == max_line_bytes;
+        }
+        std::ops::ControlFlow::Continue(())
+    };
+    let mut stopped_early = false;
     loop {
         let read = match reader.read(&mut chunk) {
             Ok(0) | Err(_) => break,
@@ -304,23 +451,35 @@ fn drain_bounded_lines_with_masker<R: std::io::Read>(
         if masking {
             masked_chunk.clear();
             masker.feed(&chunk[..read], &mut masked_chunk);
-            if !masked_chunk.is_empty() {
-                emit_bytes(&masked_chunk, &mut line, &mut truncated, &mut on_line);
+            if !masked_chunk.is_empty()
+                && emit_bytes(&masked_chunk, &mut line, &mut truncated, &mut on_line).is_break()
+            {
+                stopped_early = true;
+                break;
             }
-        } else {
-            emit_bytes(&chunk[..read], &mut line, &mut truncated, &mut on_line);
+        } else if emit_bytes(&chunk[..read], &mut line, &mut truncated, &mut on_line).is_break() {
+            stopped_early = true;
+            break;
         }
+    }
+    if stopped_early {
+        // Drop the reader immediately so a child writing to stdout receives
+        // SIGPIPE/EPIPE instead of keeping the pipeline alive.
+        drop(reader);
+        return;
     }
     if masking {
         masked_chunk.clear();
         masker.finish(&mut masked_chunk);
-        if !masked_chunk.is_empty() {
-            emit_bytes(&masked_chunk, &mut line, &mut truncated, &mut on_line);
+        if !masked_chunk.is_empty()
+            && emit_bytes(&masked_chunk, &mut line, &mut truncated, &mut on_line).is_break()
+        {
+            return;
         }
     }
     if !line.is_empty() {
         let rendered = String::from_utf8_lossy(&line);
-        on_line(&rendered);
+        let _ = on_line(&rendered);
     }
 }
 
@@ -970,15 +1129,27 @@ where
         let Some(stream) = stream else {
             return;
         };
-        drain_bounded_lines_with_masker(stream, MAX_ENDPOINT_OUTPUT_LINE_BYTES, masker, |line| {
-            publish_endpoint_candidates(line, &candidate_tx);
-            let safe = sanitize_terminal_inline(line);
-            if is_stderr {
-                eprintln!("{safe}");
-            } else {
-                println!("{safe}");
-            }
-        });
+        drain_bounded_lines_with_masker_until(
+            stream,
+            MAX_ENDPOINT_OUTPUT_LINE_BYTES,
+            masker,
+            |line| {
+                publish_endpoint_candidates(line, &candidate_tx);
+                let safe = sanitize_terminal_inline(line);
+                use std::io::Write as _;
+                if is_stderr {
+                    let _ = writeln!(std::io::stderr().lock(), "{safe}");
+                    std::ops::ControlFlow::Continue(())
+                } else {
+                    match writeln!(std::io::stdout().lock(), "{safe}") {
+                        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                            std::ops::ControlFlow::Break(())
+                        }
+                        _ => std::ops::ControlFlow::Continue(()),
+                    }
+                }
+            },
+        );
     })
 }
 
@@ -1021,6 +1192,9 @@ pub struct CapturedOutput {
     pub stdout: String,
     /// Captured stderr (also streamed to terminal).
     pub stderr: String,
+    /// True when live stdout forwarding stopped early (such as on `BrokenPipe`),
+    /// leaving `stdout` incomplete and unsuitable for task-cache storage.
+    pub stdout_truncated: bool,
 }
 
 /// Spawn a shell command with tee-captured stdout/stderr.
@@ -1056,18 +1230,39 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
-    // Tee stdout: read from pipe, write to terminal + capped buffer
+    // Tee stdout: read from pipe, write to terminal + capped buffer.
+    // Stop reading and close the child pipe immediately if stdout breaks so
+    // pipelines like `lpm run <long-script> | head -2` terminate promptly.
     let stdout_masker = lpm_common::secret_mask::ActiveStreamMasker::capture_active();
-    let stdout_handle = std::thread::spawn(move || -> String {
-        child_stdout.map_or_else(String::new, |stdout| {
-            drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
-                if reserve_stdout {
-                    eprintln!("{}", sanitize_terminal_inline(line));
-                } else {
-                    println!("{}", sanitize_terminal_inline(line));
-                }
-            })
-        })
+    let stdout_handle = std::thread::spawn(move || -> DrainedStream {
+        child_stdout.map_or_else(
+            || DrainedStream {
+                output: String::new(),
+                stopped_early: false,
+            },
+            |stdout| {
+                drain_captured_stream_with_masker_until(stdout, stdout_masker, |line| {
+                    let sanitized = sanitize_terminal_inline(line);
+                    if reserve_stdout {
+                        let _ = std::io::Write::write_fmt(
+                            &mut std::io::stderr().lock(),
+                            format_args!("{sanitized}\n"),
+                        );
+                        std::ops::ControlFlow::Continue(())
+                    } else {
+                        match std::io::Write::write_fmt(
+                            &mut std::io::stdout().lock(),
+                            format_args!("{sanitized}\n"),
+                        ) {
+                            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => {
+                                std::ops::ControlFlow::Break(())
+                            }
+                            _ => std::ops::ControlFlow::Continue(()),
+                        }
+                    }
+                })
+            },
+        )
     });
 
     // Tee stderr: read from pipe, write to terminal + capped buffer
@@ -1075,16 +1270,26 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let stderr_handle = std::thread::spawn(move || -> String {
         child_stderr.map_or_else(String::new, |stderr| {
             drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
-                eprintln!("{}", sanitize_terminal_inline(line));
+                let sanitized = sanitize_terminal_inline(line);
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr().lock(),
+                    format_args!("{sanitized}\n"),
+                );
             })
         })
     });
 
     let status = wait_with_passive_session(wait, &mut child, &mut passive_session)?;
 
-    let stdout = stdout_handle.join().unwrap_or_else(|_| {
+    let DrainedStream {
+        output: stdout,
+        stopped_early: stdout_truncated,
+    } = stdout_handle.join().unwrap_or_else(|_| {
         tracing::warn!("stdout reader thread panicked");
-        String::new()
+        DrainedStream {
+            output: String::new(),
+            stopped_early: true,
+        }
     });
     let stderr = stderr_handle.join().unwrap_or_else(|_| {
         tracing::warn!("stderr reader thread panicked");
@@ -1095,6 +1300,7 @@ pub fn spawn_shell_tee_with_reserved_stdout(
         status,
         stdout,
         stderr,
+        stdout_truncated,
     })
 }
 
@@ -1166,6 +1372,7 @@ pub fn spawn_command_capture(
         status,
         stdout,
         stderr,
+        stdout_truncated: false,
     })
 }
 
@@ -1208,10 +1415,14 @@ fn styled_output_prefix(prefix: &str, color: &str) -> String {
 
 /// Replay captured output with the same prefixes as live task output.
 pub fn print_prefixed_output(output: &str, prefix: &str, color: &str) {
+    use std::io::Write as _;
     let prefix = styled_output_prefix(prefix, color);
     let masked = lpm_common::secret_mask::mask_active_str(output);
+    let mut stderr = std::io::stderr().lock();
     for line in masked.lines() {
-        eprintln!("{prefix} {}", sanitize_terminal_inline(line));
+        if writeln!(stderr, "{prefix} {}", sanitize_terminal_inline(line)).is_err() {
+            break;
+        }
     }
 }
 
@@ -1246,8 +1457,9 @@ pub fn spawn_shell_prefixed(
     let stdout_handle = std::thread::spawn(move || -> String {
         child_stdout.map_or_else(String::new, |stdout| {
             drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
+                use std::io::Write as _;
                 let safe_line = sanitize_terminal_inline(line);
-                eprintln!("{prefix_out} {safe_line}");
+                let _ = writeln!(std::io::stderr().lock(), "{prefix_out} {safe_line}");
             })
         })
     });
@@ -1257,8 +1469,9 @@ pub fn spawn_shell_prefixed(
     let stderr_handle = std::thread::spawn(move || -> String {
         child_stderr.map_or_else(String::new, |stderr| {
             drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
+                use std::io::Write as _;
                 let safe_line = sanitize_terminal_inline(line);
-                eprintln!("{prefix_err} {safe_line}");
+                let _ = writeln!(std::io::stderr().lock(), "{prefix_err} {safe_line}");
             })
         })
     });
@@ -1272,6 +1485,7 @@ pub fn spawn_shell_prefixed(
         status,
         stdout,
         stderr,
+        stdout_truncated: false,
     })
 }
 
@@ -1432,6 +1646,20 @@ pub(crate) fn prepare_shell_command_with_extra_args(
     })
 }
 
+fn strip_inherited_npm_managed_vars(
+    command: &mut Command,
+    envs: &HashMap<String, String>,
+    case_insensitive: bool,
+) {
+    if crate::npm_context::has_lifecycle_event_with_case_policy(envs, case_insensitive) {
+        for (key, _) in std::env::vars_os() {
+            if crate::npm_context::is_managed_key_with_case_policy(&key, case_insensitive) {
+                command.env_remove(&key);
+            }
+        }
+    }
+}
+
 fn configure_command_env(
     command: &mut Command,
     cwd: &Path,
@@ -1444,6 +1672,7 @@ fn configure_command_env(
     // Strip inherited hook vars before applying project envs so a `.env` override still works,
     // and set PATH last so `.env` cannot replace the bounded tool PATH.
     strip_inherited_env_hooks(command);
+    strip_inherited_npm_managed_vars(command, envs, cfg!(windows));
     strip_command_env_keys(command, remove_envs);
     #[cfg(unix)]
     if set_unix_pwd
@@ -1976,7 +2205,9 @@ mod tests {
             return;
         }
 
+        set_strict_scrub_env(true);
         let inherited = inherited_child_env();
+        set_strict_scrub_env(false);
 
         assert!(
             !inherited
@@ -2384,6 +2615,106 @@ mod tests {
 
         assert!(captured.contains("[output truncated at 10 MiB]"));
         assert!(captured.len() <= MAX_CAPTURED_STREAM_BYTES + 64);
+    }
+
+    #[test]
+    fn drain_captured_stream_stops_reading_and_drops_reader_on_broken_pipe_break() {
+        struct CountingInfiniteReader {
+            reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl std::io::Read for CountingInfiniteReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let line = format!("line-{n}\n");
+                let bytes = line.as_bytes();
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+
+        impl Drop for CountingInfiniteReader {
+            fn drop(&mut self) {
+                self.dropped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = CountingInfiniteReader {
+            reads: std::sync::Arc::clone(&reads),
+            dropped: std::sync::Arc::clone(&dropped),
+        };
+        let mut seen = Vec::new();
+        let captured = drain_captured_stream_with_masker_until(
+            reader,
+            lpm_common::secret_mask::ActiveStreamMasker::capture_active(),
+            |line| {
+                seen.push(line.to_owned());
+                if seen.len() >= 2 {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            },
+        );
+        assert_eq!(seen, vec!["line-0", "line-1"]);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(captured.stopped_early);
+        assert!(captured.output.contains("line-0"));
+        assert!(captured.output.contains("line-1"));
+    }
+
+    #[test]
+    fn drain_bounded_lines_stops_reading_and_drops_reader_on_broken_pipe_break() {
+        struct CountingInfiniteReader {
+            reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            dropped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl std::io::Read for CountingInfiniteReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let line = format!("endpoint-line-{n}\n");
+                let bytes = line.as_bytes();
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
+        }
+
+        impl Drop for CountingInfiniteReader {
+            fn drop(&mut self) {
+                self.dropped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = CountingInfiniteReader {
+            reads: std::sync::Arc::clone(&reads),
+            dropped: std::sync::Arc::clone(&dropped),
+        };
+        let mut seen = Vec::new();
+        drain_bounded_lines_with_masker_until(
+            reader,
+            MAX_ENDPOINT_OUTPUT_LINE_BYTES,
+            lpm_common::secret_mask::ActiveStreamMasker::capture_active(),
+            |line| {
+                seen.push(line.to_owned());
+                if seen.len() >= 2 {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            },
+        );
+        assert_eq!(seen, vec!["endpoint-line-0", "endpoint-line-1"]);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]
@@ -3256,37 +3587,27 @@ mod tests {
         assert_eq!(receiver.try_iter().count(), 1);
     }
 
-    /// Each `spawn_shell` invocation must NOT inherit a parent
-    /// `LD_PRELOAD` / `NODE_OPTIONS` / `LPM_TOKEN` value into the
-    /// `sh -c` child.
-    ///
-    /// Cross-platform shape: we set the env vars on the calling
-    /// process, spawn a shell that prints them, and assert the
-    /// child saw nothing. Uses Unix shell builtins because the
-    /// `#[cfg(windows)]` shape would need a different printer; the
-    /// scrub itself is platform-agnostic (`Command::env_remove`).
+    /// Each `spawn_shell` invocation strips credentials and hijack hooks under
+    /// the default StrictScrub policy unless project-command dispatch opts into
+    /// `ProjectCommand`.
     #[cfg(unix)]
     #[test]
     fn spawn_shell_strips_inherited_credential_and_hijack_env() {
         let dir = tempfile::tempdir().unwrap();
         let path = std::env::var("PATH").unwrap_or_default();
         let envs = empty_envs();
-        // A `_SECRET`-suffix sentinel proves the suffix-shape scrub
-        // also runs (not just the named-list scrub).
-        let suffix_secret_name = format!("TEST_{}_SECRET", std::process::id());
+        let app_secret_name = format!("TEST_{}_SECRET", std::process::id());
         unsafe {
             std::env::set_var("LD_PRELOAD", "/dev/null/evil.so");
-            std::env::set_var("NODE_OPTIONS", "--require=/dev/null/evil");
+            std::env::set_var("NODE_OPTIONS", "--max-old-space-size=4096");
             std::env::set_var("LPM_TOKEN", "secret-token-value");
             std::env::set_var("CI_JOB_TOKEN", "ci-secret-token-value");
-            std::env::set_var(&suffix_secret_name, "exfil-secret");
-            // Non-stripped sentinel: a generic var that should pass
-            // through so we know the scrub is targeted, not blanket.
+            std::env::set_var(&app_secret_name, "app-secret");
             std::env::set_var("LPM_NONSCRUB_SENTINEL", "kept");
         }
 
         let cmd = format!(
-            r#"echo "LP=${{LD_PRELOAD-unset}} NO=${{NODE_OPTIONS-unset}} TK=${{LPM_TOKEN-unset}} CI=${{CI_JOB_TOKEN-unset}} SE=${{{suffix_secret_name}-unset}} S=${{LPM_NONSCRUB_SENTINEL-unset}}""#
+            r#"echo "LP=${{LD_PRELOAD-unset}} NO=${{NODE_OPTIONS-unset}} TK=${{LPM_TOKEN-unset}} CI=${{CI_JOB_TOKEN-unset}} SE=${{{app_secret_name}-unset}} S=${{LPM_NONSCRUB_SENTINEL-unset}}""#
         );
         let result = spawn_shell_capture(&ShellCommand {
             command: &cmd,
@@ -3296,13 +3617,12 @@ mod tests {
             remove_envs: &[],
         });
 
-        // Clean up our env mutations even if the assertion below fails.
         unsafe {
             std::env::remove_var("LD_PRELOAD");
             std::env::remove_var("NODE_OPTIONS");
             std::env::remove_var("LPM_TOKEN");
             std::env::remove_var("CI_JOB_TOKEN");
-            std::env::remove_var(&suffix_secret_name);
+            std::env::remove_var(&app_secret_name);
             std::env::remove_var("LPM_NONSCRUB_SENTINEL");
         }
 
@@ -3315,7 +3635,7 @@ mod tests {
         );
         assert!(
             result.stdout.contains("NO=unset"),
-            "NODE_OPTIONS must NOT reach the child: {}",
+            "NODE_OPTIONS must NOT reach the child under default StrictScrub: {}",
             result.stdout
         );
         assert!(
@@ -3325,12 +3645,12 @@ mod tests {
         );
         assert!(
             result.stdout.contains("CI=unset"),
-            "*_TOKEN suffix must NOT reach the child: {}",
+            "CI_JOB_TOKEN must NOT reach the child: {}",
             result.stdout
         );
         assert!(
             result.stdout.contains("SE=unset"),
-            "*_SECRET suffix must NOT reach the child: {}",
+            "app *_SECRET var must NOT reach the child under default StrictScrub: {}",
             result.stdout
         );
         assert!(
@@ -3366,6 +3686,47 @@ mod tests {
             result.stdout.contains("NO=--require=./project-allowed"),
             "project-supplied envs map must overwrite the scrub: {}",
             result.stdout
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_child_env_with_project_command_keeps_user_node_options_and_strips_lpm_ts_loader() {
+        const SUB_CHILD: &str = "LPM_TEST_SHELL_SELECTIVE_NODE_OPTIONS";
+        if std::env::var_os(SUB_CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "shell::tests::inherited_child_env_with_project_command_keeps_user_node_options_and_strips_lpm_ts_loader",
+                    "--nocapture",
+                ])
+                .env(SUB_CHILD, "1")
+                .env("LPM_TS_RUNTIME_TRACE", "1")
+                .env(
+                    "NODE_OPTIONS",
+                    r#"--max-old-space-size=1234 --disable-warning=ExperimentalWarning --require="/cache/lpm-ts-runtime-loader.cjs""#,
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let inherited = inherited_child_env_with_policy(ChildEnvPolicy::ProjectCommand);
+        assert_eq!(
+            inherited
+                .get(std::ffi::OsStr::new("NODE_OPTIONS"))
+                .and_then(|v| v.to_str()),
+            Some("--max-old-space-size=1234")
+        );
+        assert!(
+            !inherited.contains_key(std::ffi::OsStr::new("LPM_TS_RUNTIME_TRACE")),
+            "LPM_TS_RUNTIME_TRACE must be stripped from inherited env"
         );
     }
 
@@ -3551,5 +3912,39 @@ mod tests {
         assert!(parse_simple_command("echo.exe hi").is_none());
         assert!(parse_simple_command("cd..").is_none());
         assert!(parse_simple_command("echo+hi").is_none());
+    }
+
+    #[test]
+    fn case_insensitive_shell_strips_inherited_npm_keys_for_uppercased_lifecycle_event() {
+        const KEY: &str = "NPM_PACKAGE_CONFIG_LPM_SHELL_UPPERCASE_LIFECYCLE_TEST";
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: `KEY` is unique to this test and nothing else reads or writes it.
+                unsafe { std::env::remove_var(self.0) };
+            }
+        }
+        // SAFETY: `KEY` is unique to this test and nothing else reads or writes it.
+        unsafe { std::env::set_var(KEY, "from-outer-package") };
+        let _guard = EnvGuard(KEY);
+
+        let envs = HashMap::from([("NPM_LIFECYCLE_EVENT".to_string(), "build".to_string())]);
+        let mut insensitive_cmd = Command::new("echo");
+        strip_inherited_npm_managed_vars(&mut insensitive_cmd, &envs, true);
+        assert!(
+            insensitive_cmd
+                .get_envs()
+                .any(|(k, v)| k == std::ffi::OsStr::new(KEY) && v.is_none()),
+            "case-insensitive env stripping must remove inherited managed npm keys when NPM_LIFECYCLE_EVENT is set"
+        );
+
+        let mut sensitive_cmd = Command::new("echo");
+        strip_inherited_npm_managed_vars(&mut sensitive_cmd, &envs, false);
+        assert!(
+            !sensitive_cmd
+                .get_envs()
+                .any(|(k, _)| k == std::ffi::OsStr::new(KEY)),
+            "case-sensitive env stripping should not trigger on uppercased NPM_LIFECYCLE_EVENT"
+        );
     }
 }

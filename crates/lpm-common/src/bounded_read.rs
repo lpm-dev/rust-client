@@ -773,6 +773,33 @@ fn open_reparse_point_target(checked: &std::fs::File, path: &Path) -> io::Result
     Ok(target)
 }
 
+/// Read bounded bytes without following a linked leaf or blocking on a special file.
+pub fn read_file_capped_nofollow(path: &Path, limit: u64) -> Result<Vec<u8>, BoundedReadError> {
+    let file = open_nofollow(path).map_err(|source| {
+        if source.kind() == io::ErrorKind::NotFound {
+            BoundedReadError::NotFound {
+                path: path.to_path_buf(),
+            }
+        } else {
+            BoundedReadError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        }
+    })?;
+    let metadata = file.metadata().map_err(|source| BoundedReadError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !metadata.is_file() || metadata_is_link_or_reparse(&metadata) {
+        return Err(BoundedReadError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::InvalidData, "not a safe regular file"),
+        });
+    }
+    read_file_capped_from_open_file(file, path, limit).map(|(bytes, _)| bytes)
+}
+
 /// Read bounded UTF-8 text without following a linked leaf or blocking on a special file.
 pub fn read_text_file_capped_nofollow(path: &Path, limit: u64) -> Result<String, BoundedReadError> {
     read_text_file_capped_nofollow_with_metadata(path, limit).map(|(content, _)| content)

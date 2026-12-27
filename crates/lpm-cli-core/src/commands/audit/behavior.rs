@@ -22,11 +22,21 @@ impl BehavioralSummary {
             coverage: BehavioralCoverage::new(),
         }
     }
+
+    pub(super) fn skipped() -> Self {
+        Self {
+            packages_scanned: 0,
+            packages_with_actionable_findings: 0,
+            coverage: BehavioralCoverage::skipped(),
+        }
+    }
 }
 
 #[derive(serde::Serialize)]
 pub(super) struct BehavioralCoverage {
     pub(super) complete: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(super) skipped: bool,
     scanned_packages: usize,
     partial_packages: usize,
     unavailable_packages: usize,
@@ -47,10 +57,13 @@ struct PackageCoverageGap {
     oversized_source_files: Vec<serde_json::Value>,
 }
 
+const INCOMPLETE_COVERAGE_WARNING: &str = "Install missing package sources and rerun audit. Files beyond scan limits or with unsupported syntax require separate review.";
+
 impl BehavioralCoverage {
     fn new() -> Self {
         Self {
             complete: true,
+            skipped: false,
             scanned_packages: 0,
             partial_packages: 0,
             unavailable_packages: 0,
@@ -59,7 +72,20 @@ impl BehavioralCoverage {
         }
     }
 
-    pub(super) fn print_gaps(&self) {
+    fn skipped() -> Self {
+        Self {
+            complete: false,
+            skipped: true,
+            scanned_packages: 0,
+            partial_packages: 0,
+            unavailable_packages: 0,
+            not_installed_packages: 0,
+            packages: Vec::new(),
+        }
+    }
+
+    pub(super) fn gap_warning_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
         for gap in self.packages.iter().take(20) {
             let reason = match gap.reason {
                 "scan_limit_reached" => "scan limit reached",
@@ -67,21 +93,32 @@ impl BehavioralCoverage {
                 "source_read_failed" => "source read failed",
                 _ => "source missing or unreadable",
             };
-            crate::install_ui::warn_untrusted(&format!(
+            lines.push(format!(
                 "{}@{}: source audit incomplete ({})",
                 gap.name, gap.version, reason
             ));
         }
-        if !self.complete {
+        if !self.complete && !self.skipped {
             if self.packages.len() > 20 {
-                crate::install_ui::warn_untrusted(&format!(
+                lines.push(format!(
                     "{} additional packages have coverage gaps. Use --json for the full list.",
                     self.packages.len() - 20
                 ));
             }
-            crate::install_ui::warn(
-                "Install missing package sources and rerun audit. Files beyond scan limits or with unsupported syntax require separate review.",
-            );
+            lines.push(INCOMPLETE_COVERAGE_WARNING.to_string());
+        }
+        lines
+    }
+
+    pub(super) fn print_gaps(&self) {
+        let lines = self.gap_warning_lines();
+        let static_footer = !self.complete && !self.skipped;
+        let untrusted_count = lines.len().saturating_sub(usize::from(static_footer));
+        for line in &lines[..untrusted_count] {
+            crate::install_ui::warn_untrusted(line);
+        }
+        if static_footer {
+            crate::install_ui::warn(INCOMPLETE_COVERAGE_WARNING);
         }
     }
 }
@@ -396,6 +433,7 @@ mod tests {
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -463,6 +501,7 @@ mod tests {
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };
@@ -481,5 +520,32 @@ mod tests {
 
         assert_eq!(summary.packages_scanned, 0);
         assert!(results.is_empty());
+    }
+
+    #[test]
+    fn skipped_behavioral_coverage_emits_no_gap_warnings_while_incomplete_coverage_warns() {
+        let skipped = BehavioralCoverage::skipped();
+        assert!(
+            skipped.gap_warning_lines().is_empty(),
+            "skipped behavioral coverage (--fail-on vuln) must not emit missing-source warnings"
+        );
+
+        let mut incomplete = BehavioralCoverage::new();
+        incomplete.complete = false;
+        incomplete.unavailable_packages = 1;
+        incomplete.packages.push(PackageCoverageGap {
+            name: "missing-pkg".to_string(),
+            version: "1.0.0".to_string(),
+            instance_id: None,
+            path: "node_modules/missing-pkg".to_string(),
+            reason: "source_missing",
+            files_scanned: 0,
+            bytes_scanned: 0,
+            oversized_source_files: Vec::new(),
+        });
+        let warnings = incomplete.gap_warning_lines();
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].contains("missing-pkg@1.0.0"));
+        assert_eq!(warnings[1], INCOMPLETE_COVERAGE_WARNING);
     }
 }

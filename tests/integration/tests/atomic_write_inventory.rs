@@ -311,12 +311,32 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "this is the platform replacement boundary of the shared secure writer",
     ),
     (
+        "crates/lpm-cli-install/src/install/workspace_project_state.rs::backup_owned_node_modules_entries",
+        "moves existing LPM-owned or foreign node_modules entries into an exclusively created rollback directory without writing a temporary leaf",
+    ),
+    (
         "crates/lpm-linker/src/v2/compat_island.rs::ensure_store_compat_island",
         "writes are inside a newly created staging directory that is published as a directory transaction",
     ),
     (
         "crates/lpm-linker/src/v2/compat_island.rs::ensure_compatibility_package_copy",
         "publishes a package directory staged by the compatibility-island transaction",
+    ),
+    (
+        "crates/lpm-linker/src/v2/project_store.rs::ensure_virtual_store_id",
+        "exclusively creates a randomized same-directory temporary file and atomically renames it to .store-id",
+    ),
+    (
+        "crates/lpm-linker/src/v2/project_store.rs::publish_project_link_dir",
+        "publishes an exclusively staged project-local virtual-store link directory transaction",
+    ),
+    (
+        "crates/lpm-linker/src/v2/project_store.rs::reconcile_relative_symlink",
+        "creates a randomized temporary symlink and atomically renames it over the target symlink",
+    ),
+    (
+        "crates/lpm-linker/src/v2/project_store.rs::restore_pristine_project_package_dir",
+        "swaps a complete staged pristine package directory into place with rollback",
     ),
     (
         "crates/lpm-plugin/src/storage.rs::publish",

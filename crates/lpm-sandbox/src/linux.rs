@@ -65,35 +65,25 @@
 //!
 //! - **Strict** (default on kernels ≥ 6.7): probe landlock at ABI V4
 //!   with [`landlock::CompatLevel::HardRequirement`]. On success we
-//!   construct the strict backend, which installs filesystem rules
-//!   AND declares `AccessNet::from_all(V4)` (BindTcp + ConnectTcp)
+//!   construct the strict backend at the highest Landlock ABI the
+//!   running kernel supports (up to V9), which installs filesystem
+//!   rules AND declares `AccessNet::from_all(V4)` (BindTcp + ConnectTcp)
 //!   with NO `NetPort` allow rules — landlock then default-denies
 //!   outbound TCP. The pre_exec closure ALSO installs the
 //!   seccomp-bpf filter that denies direct
 //!   `socket(AF_INET|AF_INET6, SOCK_DGRAM|SOCK_RAW)`,
-//!   `socket(AF_PACKET, …)`, and `socket(AF_NETLINK, …)` — closing
-//!   the UDP / raw / L2 / routing-probe gap landlock V4 leaves
-//!   open. **AF_UNIX is intentionally allowed** (legitimate IPC
-//!   needs: node-ipc, husky hooks, npm daemon comms); resolver-
-//!   mediated DNS remains host-dependent (NSS may route through
-//!   AF_UNIX or TCP fallback). On V4 probe failure the kernel
-//!   reported ≥ 6.7 but landlock itself isn't reachable (LSM
-//!   disabled, etc.) — we surface [`SandboxError::KernelTooOld`]
-//!   with `required: "6.7"`.
-//!
-//!   **Accepted-posture trade-off (H14):** the AF_UNIX carve-out is
-//!   asymmetric with macOS strict (Seatbelt denies every socket
-//!   family). Any pathname socket the user can connect to stays
-//!   reachable: systemd-resolved, `$SSH_AUTH_SOCK` (typically under
-//!   `/tmp`, which is writable), and daemons that start processes on
-//!   request. The systemd user manager (`/run/user/<uid>/bus`) and a
-//!   Docker socket the user may use can start a process that has
-//!   neither the landlock domain nor the seccomp filters, sits outside
-//!   the process group, and has the network even under strict. Before
-//!   landlock ABI 9 (Linux 7.1, `AccessFs::ResolveUnix`) neither
-//!   landlock nor seccomp can gate `connect(2)` by socket path, so no
-//!   Linux posture closes that today; `lpm doctor` and the rebuild
-//!   docs state it.
+//!   `socket(AF_PACKET, …)`, `socket(AF_NETLINK, …)`,
+//!   `socket(AF_UNIX, …)`, and `socketpair(AF_UNIX, SOCK_DGRAM, …)`
+//!   (leaving `socketpair(AF_UNIX, SOCK_STREAM, …)` allowed for Node
+//!   `child_process.fork()` IPC), plus broadcast `kill(-1, *)`.
+//!   On kernels ≥ 6.12 (ABI V6+), Landlock scopes abstract Unix sockets
+//!   and cross-sandbox signals; on kernels ≥ 7.1 (ABI V9+), Landlock
+//!   masks `AccessFs::ResolveUnix` from writable roots so pathname
+//!   Unix sockets outside the sandbox domain are denied in default mode
+//!   except for explicitly approved `passEnv` sockets. On V4 probe
+//!   failure the kernel reported ≥ 6.7 but landlock itself isn't
+//!   reachable (LSM disabled, etc.) — we surface
+//!   [`SandboxError::KernelTooOld`] with `required: "6.7"`.
 //! - **Degraded** (kernel < 6.7 AND `allow_degraded = true`): probe
 //!   landlock at ABI V1 (filesystem-only). The construction-side
 //!   succeeds when V1 is reachable; the install pipeline emits the
@@ -125,7 +115,7 @@ use crate::{
 };
 use landlock::{
     ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, PathBeneath, Ruleset,
-    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetError, RulesetStatus,
+    RulesetAttr, RulesetCreated, RulesetCreatedAttr, RulesetError, RulesetStatus, Scope,
 };
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -185,11 +175,19 @@ enum BackendPosture {
 }
 
 impl BackendPosture {
-    /// Landlock ABI level the parent-side ruleset builder uses.
+    /// Highest Landlock ABI level the running kernel supports up to `ABI::V9`,
+    /// clamped to at least the minimum ABI required by this posture so strict
+    /// mode builds a ruleset matching the kernel and stays `FullyEnforced`.
     fn abi(&self) -> ABI {
-        match self {
+        let min_abi = match self {
             BackendPosture::Strict => TARGET_ABI_STRICT,
             BackendPosture::Default | BackendPosture::Degraded { .. } => TARGET_ABI_FALLBACK,
+        };
+        let detected = detected_landlock_abi().unwrap_or(min_abi);
+        if abi_rank(detected) >= abi_rank(min_abi) {
+            detected
+        } else {
+            min_abi
         }
     }
 
@@ -376,8 +374,10 @@ fn strict_remediation() -> String {
      `--no-sandbox` to skip the sandbox wholesale for one command; \
      (4) upgrade the host kernel to 6.7+ to get the strict posture \
      (filesystem-write containment + outbound TCP denial via landlock \
-     V4 + direct UDP / raw / AF_PACKET / AF_NETLINK denial via the \
-     seccomp-bpf layer; AF_UNIX intentionally allowed); \
+     V4+ + direct UDP / raw / AF_PACKET / AF_NETLINK / AF_UNIX socket \
+     denial via seccomp-bpf, preserving `socketpair(AF_UNIX, SOCK_STREAM)` \
+     IPC + V6+ signal/abstract-socket scoping on 6.12+ and V9+ pathname \
+     socket restriction on 7.1+); \
      (5) run `lpm config sandbox --set default` to drop back to the \
      recommended default posture (filesystem + env containment, \
      network allowed)."
@@ -646,6 +646,48 @@ fn cached_landlock_probe_supported(abi: ABI, with_network: bool) -> bool {
     }
 }
 
+fn abi_rank(abi: ABI) -> u8 {
+    match abi {
+        ABI::Unsupported => 0,
+        ABI::V1 => 1,
+        ABI::V2 => 2,
+        ABI::V3 => 3,
+        ABI::V4 => 4,
+        ABI::V5 => 5,
+        ABI::V6 => 6,
+        ABI::V7 => 7,
+        ABI::V8 => 8,
+        ABI::V9 => 9,
+        ABI::V10 => 10,
+        _ => u8::MAX,
+    }
+}
+
+pub(crate) fn detected_landlock_abi() -> Option<ABI> {
+    use std::sync::OnceLock;
+
+    static DETECTED: OnceLock<Option<ABI>> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        for candidate in [
+            ABI::V9,
+            ABI::V8,
+            ABI::V7,
+            ABI::V6,
+            ABI::V5,
+            ABI::V4,
+            ABI::V3,
+            ABI::V2,
+            ABI::V1,
+        ] {
+            let with_network = abi_rank(candidate) >= abi_rank(ABI::V4);
+            if probe_landlock_at(candidate, with_network).is_ok() {
+                return Some(candidate);
+            }
+        }
+        None
+    })
+}
+
 /// Parent-side landlock probe at a specific ABI. Builds a
 /// HardRequirement ruleset declaring the FS + (optionally) network
 /// access classes the constructed sandbox will install. Used by
@@ -653,40 +695,22 @@ fn cached_landlock_probe_supported(abi: ABI, with_network: bool) -> bool {
 /// to target — the probe confirms the kernel actually delivers
 /// landlock at that level (the version string can be spoofed or
 /// reported correctly while the LSM is disabled in the build).
-///
-/// On success the probe is dropped (FD closes). On failure the
-/// caller decides which `SandboxError::KernelTooOld { required: …}`
-/// minimum to surface based on which probe was tried.
 fn probe_landlock_at(abi: ABI, with_network: bool) -> Result<(), RulesetError> {
     let mut builder = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
         .handle_access(AccessFs::from_all(abi))?;
     if with_network {
-        // `AccessNet::from_all(V4)` is `BindTcp | ConnectTcp`. With
-        // HardRequirement set, calling handle_access on a kernel
-        // that doesn't expose the V4 network capabilities errors —
-        // exactly the signal we want from the probe.
         builder = builder.handle_access(AccessNet::from_all(abi))?;
+    }
+    if abi_rank(abi) >= abi_rank(ABI::V6) {
+        builder = builder.scope(Scope::AbstractUnixSocket | Scope::Signal)?;
     }
     let _ruleset = builder.create()?;
     Ok(())
 }
 
-/// Build the full landlock ruleset on the PARENT process, before
-/// fork. All heap allocation, PathFd opening, and add_rule calls
-/// happen here so the child's pre_exec body stays async-signal-safe.
-///
-/// Missing paths are skipped with a parent-side `tracing::debug!`
-/// advisory rather than failing the whole spawn — a partial rule
-/// set is a tighter security posture than no sandbox at all, and
-/// the escape hatch remains `--no-sandbox` if the user needs the
-/// missing rule's access.
-///
-/// when `posture` is [`BackendPosture::Strict`], the
-/// ruleset also declares `handle_access(AccessNet::from_all(V4))`
-/// (BindTcp + ConnectTcp) but installs no `NetPort` allow rules —
-/// landlock then default-denies every TCP bind / connect, which is
-/// the kernel-level outbound network denial ships.
+/// Build the landlock ruleset in the parent before `fork()` so the
+/// post-fork `pre_exec` hook only calls `restrict_self` (async-signal-safe).
 fn build_parent_side_ruleset(
     posture: &BackendPosture,
     rules: &[(std::path::PathBuf, RuleAccess)],
@@ -695,25 +719,54 @@ fn build_parent_side_ruleset(
     let rw = AccessFs::from_all(abi);
     let mut builder = Ruleset::default().handle_access(rw)?;
     if posture.enforces_network() {
-        // Strict V4 only: declare the network access classes so
-        // they participate in the deny-default. We deliberately add
-        // NO `NetPort` rules — landlock's contract is that a class
-        // declared via `handle_access` with no per-rule allows is
-        // default-denied. That gives us the "no outbound, no
-        // loopback exemption" posture the design note Q1 locks.
-        builder = builder.handle_access(AccessNet::from_all(abi))?;
+        // Declaring AccessNet with no NetPort allow rules default-denies all
+        // outbound TCP connect and bind calls.
+        builder = builder.handle_access(AccessNet::from_all(ABI::V4))?;
+    }
+    if abi_rank(abi) >= abi_rank(ABI::V6) {
+        builder = builder.scope(Scope::AbstractUnixSocket | Scope::Signal)?;
     }
     let mut ruleset = builder.create()?;
+    let writable_roots: Vec<std::path::PathBuf> = rules
+        .iter()
+        .filter(|(_, access)| access.is_writable())
+        .map(|(path, _)| lpm_common::canonical_identity(path))
+        .collect();
     for (path, access) in rules {
+        let target_path: std::borrow::Cow<'_, std::path::Path> =
+            if *access == RuleAccess::ResolveUnix {
+                if posture.enforces_network() {
+                    continue;
+                }
+                match resolve_approved_unix_socket_path(path, &writable_roots) {
+                    Ok(resolved) => std::borrow::Cow::Owned(resolved),
+                    Err(reason) => {
+                        tracing::warn!(
+                            "lifecycle scripts can't reach the approved socket {}: {reason}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                std::borrow::Cow::Borrowed(path.as_path())
+            };
         use std::os::unix::fs::OpenOptionsExt;
         let fd = match std::fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(path)
+            .open(&*target_path)
         {
             Ok(fd) => fd,
             Err(e) => {
-                tracing::debug!("landlock: skip {} ({e})", path.display());
+                if *access == RuleAccess::ResolveUnix {
+                    tracing::warn!(
+                        "lifecycle scripts can't reach the approved socket {}: {e}",
+                        path.display()
+                    );
+                } else {
+                    tracing::debug!("landlock: skip {} ({e})", path.display());
+                }
                 continue;
             }
         };
@@ -723,14 +776,110 @@ fn build_parent_side_ruleset(
         };
         let is_file = !metadata.is_dir();
         let access_bits = rule_access_bits(*access, abi, is_file);
-        // A listing rule on what is a file by now grants nothing, and the
-        // kernel refuses a rule without access.
+        // Skipping empty access sets avoids EINVAL from landlock_add_rule
+        // (e.g., ReadDir-only List rules on files or ResolveUnix on ABI < V9).
         if access_bits.is_empty() {
             continue;
         }
         ruleset = ruleset.add_rule(PathBeneath::new(fd, access_bits))?;
     }
     Ok(ruleset)
+}
+
+/// Resolve an approved Unix socket path for Landlock `ResolveUnix` while
+/// refusing relative paths or any symlink hop under script-writable directories.
+fn resolve_approved_unix_socket_path(
+    socket: &std::path::Path,
+    writable_roots: &[std::path::PathBuf],
+) -> Result<std::path::PathBuf, String> {
+    if !socket.is_absolute() {
+        return Err("only an absolute path names a socket".to_owned());
+    }
+    const MAXSYMLINKS: usize = 40;
+    enum PathStep {
+        Root,
+        Parent,
+        Normal(std::ffi::OsString),
+        RequireDir,
+    }
+
+    fn push_front_components(
+        queue: &mut std::collections::VecDeque<PathStep>,
+        path: &std::path::Path,
+    ) {
+        if path != std::path::Path::new("/")
+            && std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).ends_with(b"/")
+        {
+            queue.push_front(PathStep::RequireDir);
+        }
+        for component in path.components().rev() {
+            match component {
+                std::path::Component::RootDir => queue.push_front(PathStep::Root),
+                std::path::Component::ParentDir => queue.push_front(PathStep::Parent),
+                std::path::Component::CurDir => queue.push_front(PathStep::RequireDir),
+                std::path::Component::Normal(name) => {
+                    queue.push_front(PathStep::Normal(name.to_os_string()));
+                }
+                std::path::Component::Prefix(_) => {}
+            }
+        }
+    }
+
+    let mut remaining = std::collections::VecDeque::new();
+    push_front_components(&mut remaining, socket);
+
+    let mut resolved = std::path::PathBuf::from("/");
+    let mut is_dir = true;
+    let mut symlinks_followed = 0usize;
+
+    while let Some(step) = remaining.pop_front() {
+        match step {
+            PathStep::Root => {
+                resolved = std::path::PathBuf::from("/");
+                is_dir = true;
+            }
+            PathStep::Parent => {
+                if !is_dir {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string());
+                }
+                resolved.pop();
+                is_dir = true;
+            }
+            PathStep::RequireDir => {
+                if !is_dir {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string());
+                }
+            }
+            PathStep::Normal(name) => {
+                if !is_dir {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string());
+                }
+                resolved.push(&name);
+                let metadata =
+                    std::fs::symlink_metadata(&resolved).map_err(|error| error.to_string())?;
+                if metadata.file_type().is_symlink() {
+                    if writable_roots.iter().any(|root| resolved.starts_with(root)) {
+                        return Err(format!(
+                            "it resolves through {}, a link lifecycle scripts can change",
+                            resolved.display()
+                        ));
+                    }
+                    symlinks_followed += 1;
+                    if symlinks_followed > MAXSYMLINKS {
+                        return Err(std::io::Error::from_raw_os_error(libc::ELOOP).to_string());
+                    }
+                    let target =
+                        std::fs::read_link(&resolved).map_err(|error| error.to_string())?;
+                    resolved.pop();
+                    push_front_components(&mut remaining, &target);
+                } else {
+                    is_dir = metadata.is_dir();
+                }
+            }
+        }
+    }
+
+    Ok(resolved)
 }
 
 fn rule_access_bits(access: RuleAccess, abi: ABI, is_file: bool) -> BitFlags<AccessFs> {
@@ -741,8 +890,15 @@ fn rule_access_bits(access: RuleAccess, abi: ABI, is_file: bool) -> BitFlags<Acc
     };
     match access {
         RuleAccess::Read => valid & AccessFs::from_read(abi),
-        RuleAccess::ReadWrite => valid,
+        RuleAccess::ReadWrite => valid & !AccessFs::ResolveUnix,
         RuleAccess::List => valid & AccessFs::ReadDir,
+        RuleAccess::ResolveUnix => {
+            if abi_rank(abi) >= abi_rank(ABI::V9) {
+                valid & AccessFs::ResolveUnix
+            } else {
+                BitFlags::empty()
+            }
+        }
     }
 }
 
@@ -1324,6 +1480,248 @@ mod tests {
         assert!(
             !forbidden.exists(),
             "sandbox escape: forbidden file was created"
+        );
+    }
+
+    #[test]
+    fn rule_access_bits_masks_resolve_unix_from_readwrite_and_grants_it_only_for_resolve_unix() {
+        let rw_dir = rule_access_bits(RuleAccess::ReadWrite, ABI::V9, false);
+        assert!(!rw_dir.contains(AccessFs::ResolveUnix));
+        assert!(rw_dir.contains(AccessFs::WriteFile));
+
+        let resolve_file = rule_access_bits(RuleAccess::ResolveUnix, ABI::V9, true);
+        assert_eq!(resolve_file, BitFlags::from(AccessFs::ResolveUnix));
+
+        let resolve_v4 = rule_access_bits(RuleAccess::ResolveUnix, ABI::V4, true);
+        assert!(resolve_v4.is_empty());
+    }
+
+    #[test]
+    fn isolated_strict_sandbox_creates_gyp_scratch_dir_and_allows_cache_to_package_rename() {
+        let td = tempfile::tempdir().unwrap();
+        let store_root = td.path().join("store");
+        let links = store_root.join("v3").join("links");
+        let pkg_key = links.join("native-addon@1.0.0+aaaa");
+        let pkg_dir = pkg_key.join("node_modules").join("native-addon");
+        let dep_key = links.join("node-addon-api@7.1.1+bbbb");
+        let dep_dir = dep_key.join("node_modules").join("node-addon-api");
+        let project_dir = td.path().join("proj");
+        let home = td.path().join("home");
+        let tmp = td.path().join("tmp");
+        for dir in [&pkg_dir, &dep_dir, &project_dir, &home, &tmp] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(pkg_dir.join("binding.gyp"), "{}").unwrap();
+        std::fs::write(dep_dir.join("node_addon_api.gyp"), "{}").unwrap();
+        let scratch_dir = pkg_key
+            .canonicalize()
+            .unwrap()
+            .join("node-addon-api@7.1.1+bbbb");
+
+        let spec = SandboxSpec {
+            package_dir: pkg_dir.clone(),
+            project_dir,
+            package_name: "native-addon".into(),
+            package_version: "1.0.0".into(),
+            store_root,
+            home_dir: home.clone(),
+            tmpdir: tmp,
+            read_project_full: false,
+            secret_read_allow: Vec::new(),
+            dependency_read_dirs: vec![dep_dir],
+            dependency_links: Vec::new(),
+            dependency_package_roots: Vec::new(),
+            workspace_read_dirs: Vec::new(),
+            source_read_dirs: Vec::new(),
+            unix_socket_connect_allow: Vec::new(),
+            extra_write_dirs: Vec::new(),
+        };
+        crate::prepare_writable_dirs(&spec).unwrap();
+        let sb = match crate::new_for_platform_with_options(
+            spec.clone(),
+            SandboxMode::Enforce,
+            SandboxOptions {
+                allow_degraded: false,
+                deny_outbound_network: true,
+                build_cache_isolation: true,
+                ..SandboxOptions::default()
+            },
+        ) {
+            Ok(sb) => sb,
+            Err(SandboxError::KernelTooOld { .. }) => return,
+            Err(e) => panic!("factory failed: {e:?}"),
+        };
+        assert!(
+            scratch_dir.is_dir(),
+            "isolated build must still pre-create gyp scratch dir"
+        );
+
+        let mut cmd = SandboxedCommand::new("/bin/sh")
+            .arg("-c")
+            .arg(format!("touch {}/ok.o", scratch_dir.display()))
+            .current_dir(&pkg_dir)
+            .envs_cleared([("PATH", "/usr/bin:/bin")]);
+        cmd.stdout = SandboxStdio::Null;
+        cmd.stderr = SandboxStdio::Null;
+        let status = sb.spawn(cmd).unwrap().wait().unwrap();
+        assert!(
+            status.success(),
+            "isolated gyp scratch write failed: {status:?}"
+        );
+
+        // Non-isolated strict mode must allow rename(2) from ~/.cache into package_dir (no EXDEV).
+        use std::os::unix::fs::MetadataExt as _;
+        let cache_file = home.join(".cache").join("artifact.bin");
+        std::fs::write(&cache_file, b"ok").unwrap();
+        let src_meta = std::fs::metadata(&cache_file).unwrap();
+        let src_id = (src_meta.dev(), src_meta.ino());
+        let sb_strict = match crate::new_for_platform_with_options(
+            spec,
+            SandboxMode::Enforce,
+            SandboxOptions {
+                allow_degraded: false,
+                deny_outbound_network: true,
+                build_cache_isolation: false,
+                ..SandboxOptions::default()
+            },
+        ) {
+            Ok(sb) => sb,
+            Err(SandboxError::KernelTooOld { .. }) => return,
+            Err(e) => panic!("strict factory failed: {e:?}"),
+        };
+        let dst = pkg_dir.join("moved.bin");
+        let mut rename_cmd = if std::path::Path::new("/usr/bin/python3").is_file() {
+            SandboxedCommand::new("/usr/bin/python3")
+                .arg("-c")
+                .arg("import os, sys; os.rename(sys.argv[1], sys.argv[2])")
+                .arg(&cache_file)
+                .arg(&dst)
+                .current_dir(&pkg_dir)
+                .envs_cleared([("PATH", "/usr/bin:/bin")])
+        } else {
+            SandboxedCommand::new("/bin/sh")
+                .arg("-c")
+                .arg(format!("mv {} {}", cache_file.display(), dst.display()))
+                .current_dir(&pkg_dir)
+                .envs_cleared([("PATH", "/usr/bin:/bin")])
+        };
+        rename_cmd.stdout = SandboxStdio::Null;
+        rename_cmd.stderr = SandboxStdio::Null;
+        let rename_status = sb_strict.spawn(rename_cmd).unwrap().wait().unwrap();
+        assert!(
+            rename_status.success() && dst.is_file(),
+            "rename(2) from ~/.cache into package_dir must succeed in strict mode: {rename_status:?}"
+        );
+        let dst_meta = std::fs::metadata(&dst).unwrap();
+        assert_eq!(
+            (dst_meta.dev(), dst_meta.ino()),
+            src_id,
+            "rename(2) must preserve inode rather than falling back to copy+unlink on EXDEV"
+        );
+    }
+
+    #[test]
+    fn approved_unix_socket_resolves_safe_symlink_and_rejects_writable_root_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let outside = root.join("agent-runtime");
+        let writable = root.join("writable-cache");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&writable).unwrap();
+
+        let real_socket = outside.join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real_socket).unwrap();
+
+        let safe_link = root.join("ssh-auth.sock");
+        std::os::unix::fs::symlink(&real_socket, &safe_link).unwrap();
+        let resolved =
+            resolve_approved_unix_socket_path(&safe_link, std::slice::from_ref(&writable))
+                .expect("safe symlinked socket outside writable roots must resolve");
+        assert_eq!(resolved, real_socket);
+
+        let unsafe_link = writable.join("poisoned.sock");
+        std::os::unix::fs::symlink(&real_socket, &unsafe_link).unwrap();
+        let err = resolve_approved_unix_socket_path(&unsafe_link, std::slice::from_ref(&writable))
+            .expect_err("symlinked socket under a script-writable root must be refused");
+        assert!(
+            err.contains("a link lifecycle scripts can change"),
+            "unexpected error: {err}"
+        );
+
+        let rel_err = resolve_approved_unix_socket_path(std::path::Path::new("rel.sock"), &[])
+            .expect_err("relative socket path must be refused");
+        assert!(rel_err.contains("absolute"), "unexpected error: {rel_err}");
+    }
+
+    #[test]
+    fn approved_unix_socket_rejects_multi_hop_symlink_passing_through_writable_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let safe = root.join("safe");
+        let outside = root.join("agent-runtime");
+        let writable = root.join("writable-cache");
+        std::fs::create_dir_all(&safe).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&writable).unwrap();
+
+        let real_socket = outside.join("agent.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&real_socket).unwrap();
+
+        // Multi-hop symlink outside writable root -> symlink inside writable root -> real socket.
+        let writable_hop = writable.join("hop.sock");
+        std::os::unix::fs::symlink(&real_socket, &writable_hop).unwrap();
+        let outer_abs_link = safe.join("agent-abs.sock");
+        std::os::unix::fs::symlink(&writable_hop, &outer_abs_link).unwrap();
+        let err =
+            resolve_approved_unix_socket_path(&outer_abs_link, std::slice::from_ref(&writable))
+                .expect_err("multi-hop symlink traversing a writable root must be refused");
+        assert!(
+            err.contains("a link lifecycle scripts can change"),
+            "unexpected error: {err}"
+        );
+
+        // Relative multi-hop symlink traversing into writable root.
+        let outer_rel_link = safe.join("agent-rel.sock");
+        std::os::unix::fs::symlink("../writable-cache/hop.sock", &outer_rel_link).unwrap();
+        let rel_err =
+            resolve_approved_unix_socket_path(&outer_rel_link, std::slice::from_ref(&writable))
+                .expect_err("relative multi-hop symlink into a writable root must be refused");
+        assert!(
+            rel_err.contains("a link lifecycle scripts can change"),
+            "unexpected error: {rel_err}"
+        );
+
+        // Multi-hop symlink whose target enters a symlinked directory inside writable root.
+        let writable_dir_hop = writable.join("dir-hop");
+        std::os::unix::fs::symlink(&outside, &writable_dir_hop).unwrap();
+        let outer_dir_link = safe.join("agent-via-dir.sock");
+        std::os::unix::fs::symlink(writable_dir_hop.join("agent.sock"), &outer_dir_link).unwrap();
+        let dir_err =
+            resolve_approved_unix_socket_path(&outer_dir_link, std::slice::from_ref(&writable))
+                .expect_err("symlink traversing a writable directory symlink must be refused");
+        assert!(
+            dir_err.contains("a link lifecycle scripts can change"),
+            "unexpected error: {dir_err}"
+        );
+
+        // Multi-hop symlink completely outside writable roots still resolves.
+        let safe_hop = safe.join("safe-hop.sock");
+        std::os::unix::fs::symlink(&real_socket, &safe_hop).unwrap();
+        let safe_chain = safe.join("safe-chain.sock");
+        std::os::unix::fs::symlink(&safe_hop, &safe_chain).unwrap();
+        let resolved =
+            resolve_approved_unix_socket_path(&safe_chain, std::slice::from_ref(&writable))
+                .expect("safe multi-hop symlink chain must resolve");
+        assert_eq!(resolved, real_socket);
+
+        // Symlink loop stops at MAXSYMLINKS.
+        let loop_a = safe.join("loop-a.sock");
+        let loop_b = safe.join("loop-b.sock");
+        std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+        std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+        assert!(
+            resolve_approved_unix_socket_path(&loop_a, std::slice::from_ref(&writable)).is_err(),
+            "symlink loop must fail instead of recursing forever"
         );
     }
 }

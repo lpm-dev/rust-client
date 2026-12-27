@@ -435,6 +435,7 @@ pub fn install_node_with_expected_sha256<'fut>(
 
         // Rename with TOCTOU race recovery
         rename_with_fallback(&inner_dir, &target_dir)?;
+        crate::effective_runtime::invalidate_effective_runtime_cache();
 
         // Clean up temp dir
         tracing::debug!("installed node {version} to {}", target_dir.display());

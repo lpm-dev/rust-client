@@ -1031,9 +1031,27 @@ case ":$PATH:" in
   *":$INSTALL_DIR:"*) ;;
   *)
     SHELL_NAME="$(basename "$SHELL")"
+    RC_EXTRA=""
     case "$SHELL_NAME" in
       zsh)  RC="$HOME/.zshrc" ;;
-      bash) RC="$HOME/.bashrc" ;;
+      bash)
+        if [ "$OS" = "Darwin" ]; then
+          if [ -f "$HOME/.bash_profile" ]; then
+            RC="$HOME/.bash_profile"
+          elif [ -f "$HOME/.bash_login" ]; then
+            RC="$HOME/.bash_login"
+          elif [ -f "$HOME/.profile" ]; then
+            RC="$HOME/.profile"
+          else
+            RC="$HOME/.bash_profile"
+          fi
+          if [ -f "$HOME/.bashrc" ]; then
+            RC_EXTRA="$HOME/.bashrc"
+          fi
+        else
+          RC="$HOME/.bashrc"
+        fi
+        ;;
       fish) RC="$HOME/.config/fish/config.fish" ;;
       *)    RC="" ;;
     esac
@@ -1046,14 +1064,35 @@ case ":$PATH:" in
         QUOTED_INSTALL_DIR="$(printf '%s' "$INSTALL_DIR" | sed "s/'/'\\\\''/g")"
         PATH_LINE="export PATH='$QUOTED_INSTALL_DIR':\"\$PATH\""
       fi
-      mkdir -p "$(dirname "$RC")"
-      if [ ! -f "$RC" ] || ! grep -Fqx -- "$PATH_LINE" "$RC"; then
-        printf '\n%s\n' "$PATH_LINE" >> "$RC"
-        echo "Added $INSTALL_DIR to PATH in $RC"
-      else
-        echo "PATH is already configured in $RC"
+      PATH_UPDATED=0
+      append_path_line_to_rc() {
+        _rc="$1"
+        _line="$2"
+        if [ -f "$_rc" ] && grep -Fqx -- "$_line" "$_rc" 2>/dev/null; then
+          echo "PATH is already configured in $_rc"
+          PATH_UPDATED=1
+          return 0
+        fi
+        if mkdir -p "$(dirname "$_rc")" 2>/dev/null \
+          && { [ ! -e "$_rc" ] || [ -w "$_rc" ]; } \
+          && ( printf '\n%s\n' "$_line" >> "$_rc" ) 2>/dev/null; then
+          echo "Added $INSTALL_DIR to PATH in $_rc"
+          PATH_UPDATED=1
+          return 0
+        fi
+        echo "Warning: Could not update $_rc (permission denied or read-only)."
+        echo "Add this line to $_rc manually:"
+        echo "  $_line"
+        return 0
+      }
+
+      append_path_line_to_rc "$RC" "$PATH_LINE"
+      if [ -n "$RC_EXTRA" ]; then
+        append_path_line_to_rc "$RC_EXTRA" "$PATH_LINE"
       fi
-      echo "Open a new terminal to use lpm."
+      if [ "$PATH_UPDATED" -eq 1 ]; then
+        echo "Open a new terminal to use lpm."
+      fi
     else
       echo "Add $INSTALL_DIR to your PATH manually."
     fi

@@ -65,15 +65,7 @@ fn ensure_config_parent(path: &std::path::Path) -> Result<(), LpmError> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    #[cfg(unix)]
-    let create_parent = !parent.exists();
-    std::fs::create_dir_all(parent)?;
-    #[cfg(unix)]
-    if create_parent {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-    }
+    lpm_common::ensure_owner_only_state_dir_from_env(parent)?;
     Ok(())
 }
 

@@ -559,7 +559,7 @@ pub(super) fn refresh_links_after_patches(
     let plan = if let Some(plan) = plan {
         plan
     } else {
-        prepared = if authoritative_peer_context {
+        let base_plan = if authoritative_peer_context {
             lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
                 project_dir,
                 build_v2_targets(project_dir, packages, targets)?,
@@ -576,6 +576,8 @@ pub(super) fn refresh_links_after_patches(
                 compatibility_bin_names,
             )?
         };
+        prepared =
+            crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
         &prepared
     };
     lpm_linker::v2::refresh_links_after_mutated_packages(project_dir, plan, store, &mutated_dirs)
@@ -601,25 +603,37 @@ pub(super) fn relink_bins_after_lifecycle_build(
             object_integrity_policy,
         );
         let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
-        if authoritative_peer_context {
-            lpm_linker::v2::finalize_existing_link_entries_with_authoritative_peer_context_and_compatibility_bin_names(
+        let base_plan = if authoritative_peer_context {
+            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
                 project_dir,
                 v2_targets,
                 &store_v2,
                 linker_mode,
-                self_package_name,
                 compatibility_bin_names,
             )?
         } else {
-            lpm_linker::v2::finalize_existing_link_entries_with_compatibility_bin_names(
+            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
                 project_dir,
                 v2_targets,
                 &store_v2,
                 linker_mode,
-                self_package_name,
                 compatibility_bin_names,
             )?
-        }
+        };
+        let plan =
+            crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
+        let is_shared = plan.is_shared_workspace_store;
+        let finalized = lpm_linker::v2::finalize_existing_link_entries_with_plan(
+            project_dir,
+            plan,
+            &store_v2,
+            self_package_name,
+        )?;
+        crate::linker_config::reconcile_shared_workspace_store_if_standalone(
+            project_dir,
+            is_shared,
+        )?;
+        finalized
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
@@ -861,30 +875,41 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     current_lockfile_patches: &lpm_lockfile::LockfilePatches,
     require_locked_applied: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
+    let allow_trust_local_store = true;
     if current_patches.is_empty()
         || !v2_targets
             .iter()
             .any(|t| t.target.patch_fingerprint.is_some())
     {
-        let link_result = if authoritative_peer_context {
-            lpm_linker::v2::link_packages_v2_with_authoritative_peer_context_and_compatibility_bin_names(
+        let base_plan = if authoritative_peer_context {
+            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
                 project_dir,
                 v2_targets,
                 store_v2,
                 linker_mode,
-                package_name,
                 compatibility_bin_names,
             )?
         } else {
-            lpm_linker::v2::link_packages_v2_with_compatibility_bin_names(
+            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
                 project_dir,
                 v2_targets,
                 store_v2,
                 linker_mode,
-                package_name,
                 compatibility_bin_names,
             )?
         };
+        let plan = crate::linker_config::configure_link_plan_for_project(
+            project_dir,
+            base_plan,
+            allow_trust_local_store,
+        )?;
+        let is_shared = plan.is_shared_workspace_store;
+        let link_result =
+            lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, store_v2, package_name)?;
+        crate::linker_config::reconcile_shared_workspace_store_if_standalone(
+            project_dir,
+            is_shared,
+        )?;
         return Ok((link_result, SealedV2PatchCounts::new()));
     }
 
@@ -896,7 +921,7 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
         store_v2,
         &v2_targets,
     )?;
-    let plan = if authoritative_peer_context {
+    let base_plan = if authoritative_peer_context {
         lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
             project_dir,
             v2_targets,
@@ -913,6 +938,11 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
             compatibility_bin_names,
         )?
     };
+    let plan = crate::linker_config::configure_link_plan_for_project(
+        project_dir,
+        base_plan,
+        allow_trust_local_store,
+    )?;
 
     let target_total = plan.augmented_targets.len();
     let unpatched_targets: Vec<&lpm_linker::v2::V2Target> = plan
@@ -1024,6 +1054,10 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     }
 
     let finalize = lpm_linker::v2::link_v2_finalize(project_dir, &plan, store_v2, package_name)?;
+    crate::linker_config::reconcile_shared_workspace_store_if_standalone(
+        project_dir,
+        plan.is_shared_workspace_store,
+    )?;
     let link_result = LinkResult {
         linked: linked_count,
         symlinked: finalize.symlinked,
@@ -1225,14 +1259,19 @@ pub(super) async fn run_online_link_phase(
             // mutating `node_modules` concurrently with workspace rollback.
             let flush_warm_index = super::workspace_materialization::current()
                 .is_none_or(|coordinator| !coordinator.owns_shared_v2_store(&store_v2));
-            let run_finalize = || {
-                lpm_linker::v2::link_v2_finalize_with_flush(
+            let run_finalize = || -> Result<lpm_linker::v2::LinkV2FinalizeResult, LpmError> {
+                let result = lpm_linker::v2::link_v2_finalize_with_flush(
                     project_dir,
                     &plan,
                     &store_v2,
                     package_name,
                     flush_warm_index,
-                )
+                )?;
+                crate::linker_config::reconcile_shared_workspace_store_if_standalone(
+                    project_dir,
+                    plan.is_shared_workspace_store,
+                )?;
+                Ok(result)
             };
             let finalize = match tokio::runtime::Handle::try_current() {
                 Ok(handle)
@@ -1260,7 +1299,8 @@ pub(super) async fn run_online_link_phase(
             let store_for_link = store_v2
                 .as_ref()
                 .clone()
-                .with_warm_link_index_bypassed(force);
+                .with_warm_link_index_bypassed(force)
+                .with_force_reverify(force);
             let (result, sealed) = link_v2_packages_with_patched_entries_sealed(
                 project_dir,
                 v2_targets,
@@ -1458,7 +1498,9 @@ pub(super) async fn run_link_and_finish(
                 object_integrity_policy,
                 security_analysis_policy,
             )
-            .with_warm_link_index_bypassed(force),
+            .with_readonly_hardlink_objects(true)
+            .with_warm_link_index_bypassed(force)
+            .with_force_reverify(force),
         )
     });
     let mut link_result = if let Some(store_v2) = store_v2_for_offline.as_ref() {
@@ -1653,6 +1695,13 @@ pub(super) async fn run_link_and_finish(
         &link_result.materialized,
         store_version.uses_virtual_store(),
     )?;
+    let git_prepare_warnings =
+        super::lifecycle::collect_git_prepare_script_warnings(&packages, &capture_packages);
+    if !json_output {
+        for warning in &git_prepare_warnings {
+            install_ui::warn_untrusted(warning);
+        }
+    }
     let mut blocked_capture = crate::build_state::capture_blocked_set_after_install_with_options(
         project_dir,
         &capture_packages,
@@ -1848,7 +1897,7 @@ pub(super) async fn run_link_and_finish(
                 "socket_firewall": socket_verdicts.to_json(),
                 "policy_extensions": policy_extension_stats.to_json(),
             },
-            "warnings": [],
+            "warnings": git_prepare_warnings,
             "errors": [],
         });
         attach_target_timing_semantics(&mut json["timing"]);

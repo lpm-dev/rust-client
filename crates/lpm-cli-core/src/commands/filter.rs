@@ -419,8 +419,12 @@ mod tests {
     fn no_match_hint_fires_for_bare_unscoped_name() {
         let hint = format_no_match_hint(&["core".to_string()]).expect("hint should fire");
         assert!(
-            hint.contains("D2"),
-            "hint must reference design decision D2"
+            hint.contains("match package names exactly"),
+            "hint must explain exact matching: {hint}"
+        );
+        assert!(
+            !hint.contains("D2"),
+            "hint must not expose internal design note IDs: {hint}"
         );
         assert!(
             hint.contains("\"*core*\""),

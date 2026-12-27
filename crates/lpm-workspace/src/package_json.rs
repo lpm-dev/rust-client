@@ -80,10 +80,19 @@ pub struct PackageJson {
     /// parse errors attribute them to `pnpm-workspace.yaml` rather than `package.json`.
     pub workspace_yaml_override_keys: std::collections::HashSet<String>,
 
+    /// Top-level `patchedDependencies` keys merged in from `pnpm-workspace.yaml` so
+    /// drift checks and install guards attribute them accurately.
+    pub workspace_yaml_patched_dependency_keys: std::collections::HashSet<String>,
+
     /// Top-level `overrides` and `resolutions` entries whose values are
     /// not strings. The supported entries remain usable; compatibility
     /// checks surface these ignored entries without rejecting the manifest.
     pub unsupported_override_values: Vec<String>,
+
+    /// Non-object dependency sections or non-string dependency version values
+    /// observed during parsing. Third-party `node_modules` manifests stay
+    /// lenient; project and workspace installs call [`Self::validate_dependency_specs`].
+    pub invalid_dependency_specs: Vec<String>,
 
     pub workspaces: Option<WorkspacesConfig>,
 
@@ -114,6 +123,9 @@ pub struct PackageJson {
 
     /// Scripts defined in package.json (e.g., "build": "tsup", "dev": "vite dev").
     pub scripts: HashMap<String, String>,
+
+    /// Arbitrary key-value config declared in package.json `"config"` (exported as `npm_package_config_*`).
+    pub config: HashMap<String, serde_json::Value>,
 
     /// `gypfile`: `false` says the `binding.gyp` beside the manifest isn't
     /// to be built by an install that names no `install` script.
@@ -178,6 +190,28 @@ impl PackageJson {
             .as_ref()
             .and_then(|lpm| lpm.sync_injected_deps_after_scripts.as_deref())
             .unwrap_or_default()
+    }
+
+    /// Reject non-object dependency sections and non-string dependency version
+    /// specifiers recorded during deserialization. Callers parsing project or
+    /// workspace manifests call this so invalid dependency shapes fail clearly
+    /// instead of being silently skipped.
+    pub fn validate_dependency_specs(&self) -> Result<(), String> {
+        self.validate_dependency_specs_at(None)
+    }
+
+    pub fn validate_dependency_specs_at(&self, manifest_path: Option<&Path>) -> Result<(), String> {
+        if self.invalid_dependency_specs.is_empty() {
+            return Ok(());
+        }
+        let target = manifest_path.map_or_else(
+            || "package.json".to_string(),
+            |path| path.display().to_string(),
+        );
+        Err(format!(
+            "invalid dependency specification in {target}: {}",
+            self.invalid_dependency_specs.join("; ")
+        ))
     }
 }
 
@@ -365,6 +399,101 @@ impl<'de> Deserialize<'de> for PackageJson {
                     }
                 }
                 d.deserialize_any(V)
+            }
+        }
+
+        struct DependencySectionSeed<'a> {
+            section: &'a str,
+            invalid: &'a mut Vec<String>,
+        }
+        impl<'de> serde::de::DeserializeSeed<'de> for DependencySectionSeed<'_> {
+            type Value = HashMap<String, String>;
+            fn deserialize<D: serde::Deserializer<'de>>(
+                self,
+                d: D,
+            ) -> Result<Self::Value, D::Error> {
+                struct V<'a> {
+                    section: &'a str,
+                    invalid: &'a mut Vec<String>,
+                }
+                impl<'de> serde::de::Visitor<'de> for V<'_> {
+                    type Value = HashMap<String, String>;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a dependency map")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut out = HashMap::with_capacity(map.size_hint().unwrap_or(0));
+                        let mut bad_keys = std::collections::BTreeSet::new();
+                        while let Some((k, v)) = map.next_entry::<KeyStr<'de>, LossyString>()? {
+                            if let Some(s) = v.0 {
+                                bad_keys.remove(k.0.as_ref());
+                                out.insert(k.0.into_owned(), s);
+                            } else {
+                                out.remove(k.0.as_ref());
+                                bad_keys.insert(k.0.into_owned());
+                            }
+                        }
+                        for key in bad_keys {
+                            self.invalid.push(format!(
+                                "`{}.{key}` must be a string version specifier",
+                                self.section
+                            ));
+                        }
+                        Ok(out)
+                    }
+                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                        self.invalid
+                            .push(format!("`{}` must be a JSON object", self.section));
+                        Ok(HashMap::new())
+                    }
+                    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(HashMap::new())
+                    }
+                    fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                        Ok(HashMap::new())
+                    }
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: A,
+                    ) -> Result<Self::Value, A::Error> {
+                        let mut non_empty = false;
+                        while seq.next_element::<ValidatedIgnoredJson>()?.is_some() {
+                            non_empty = true;
+                        }
+                        if non_empty {
+                            self.invalid
+                                .push(format!("`{}` must be a JSON object", self.section));
+                        }
+                        Ok(HashMap::new())
+                    }
+                }
+                d.deserialize_any(V {
+                    section: self.section,
+                    invalid: self.invalid,
+                })
             }
         }
 
@@ -624,19 +753,42 @@ impl<'de> Deserialize<'de> for PackageJson {
                     match key.0.as_ref() {
                         "name" => pkg.name = map.next_value::<LossyString>()?.0,
                         "version" => pkg.version = map.next_value::<LossyString>()?.0,
-                        "dependencies" => pkg.dependencies = map.next_value::<LossyStringMap>()?.0,
+                        "dependencies" => {
+                            pkg.invalid_dependency_specs
+                                .retain(|e| !e.starts_with("`dependencies"));
+                            pkg.dependencies = map.next_value_seed(DependencySectionSeed {
+                                section: "dependencies",
+                                invalid: &mut pkg.invalid_dependency_specs,
+                            })?;
+                        }
                         "devDependencies" => {
-                            pkg.dev_dependencies = map.next_value::<LossyStringMap>()?.0;
+                            pkg.invalid_dependency_specs
+                                .retain(|e| !e.starts_with("`devDependencies"));
+                            pkg.dev_dependencies = map.next_value_seed(DependencySectionSeed {
+                                section: "devDependencies",
+                                invalid: &mut pkg.invalid_dependency_specs,
+                            })?;
                         }
                         "peerDependencies" => {
-                            pkg.peer_dependencies = map.next_value::<LossyStringMap>()?.0;
+                            pkg.invalid_dependency_specs
+                                .retain(|e| !e.starts_with("`peerDependencies"));
+                            pkg.peer_dependencies = map.next_value_seed(DependencySectionSeed {
+                                section: "peerDependencies",
+                                invalid: &mut pkg.invalid_dependency_specs,
+                            })?;
                         }
                         "peerDependenciesMeta" => {
                             let val = map.next_value::<serde_json::Value>()?;
                             pkg.peer_dependencies_meta = peer_meta_map_from_value(Some(&val));
                         }
                         "optionalDependencies" => {
-                            pkg.optional_dependencies = map.next_value::<LossyStringMap>()?.0;
+                            pkg.invalid_dependency_specs
+                                .retain(|e| !e.starts_with("`optionalDependencies"));
+                            pkg.optional_dependencies =
+                                map.next_value_seed(DependencySectionSeed {
+                                    section: "optionalDependencies",
+                                    invalid: &mut pkg.invalid_dependency_specs,
+                                })?;
                         }
                         "dependenciesMeta" => {
                             let val = map.next_value::<serde_json::Value>()?;
@@ -669,6 +821,13 @@ impl<'de> Deserialize<'de> for PackageJson {
                         "cpu" => pkg.cpu = map.next_value::<LossyStringVec>()?.0,
                         "libc" => pkg.libc = map.next_value::<LossyStringVec>()?.0,
                         "scripts" => pkg.scripts = map.next_value::<LossyStringMap>()?.0,
+                        "config" => {
+                            let val = map.next_value::<serde_json::Value>()?;
+                            if let Some(obj) = val.as_object() {
+                                pkg.config =
+                                    obj.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                            }
+                        }
                         "gypfile" => pkg.gypfile = map.next_value::<LossyBool>()?.0,
                         "bin" => pkg.bin = map.next_value::<LossyBinConfig>()?.0,
                         "catalog" => {
@@ -1296,6 +1455,12 @@ pub struct LpmConfig {
     /// fail loudly rather than silently falling back.
     #[serde(default)]
     pub linker: Option<String>,
+
+    /// When `true`, disables the hidden private fallback directory
+    /// `node_modules/.lpm/node_modules/` so packages can only resolve
+    /// explicitly declared dependencies and peers.
+    #[serde(default, rename = "strictHoist")]
+    pub strict_hoist: Option<bool>,
 
     /// Packages trusted to run lifecycle scripts (postinstall, etc).
     ///
@@ -4180,5 +4345,65 @@ mod tests {
             "]".repeat(200)
         );
         assert!(serde_json::from_str::<PackageJson>(&deep).is_err());
+    }
+
+    #[test]
+    fn validate_dependency_specs_accepts_null_and_empty_array_while_rejecting_other_invalid_types()
+    {
+        let bad: PackageJson =
+            serde_json::from_str(r#"{"name":"x","dependencies":{"ms":123,"ok":"^1.0.0"}}"#)
+                .unwrap();
+        let err = bad
+            .validate_dependency_specs_at(Some(Path::new("packages/app/package.json")))
+            .unwrap_err();
+        assert!(err.contains("packages/app/package.json"), "{err}");
+        assert!(err.contains("dependencies.ms"), "{err}");
+
+        for section in [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ] {
+            let raw = format!(r#"{{"name":"x","{section}":null}}"#);
+            let null_sec: PackageJson = serde_json::from_str(&raw).unwrap();
+            assert!(
+                null_sec.validate_dependency_specs().is_ok(),
+                "{section}: null must be accepted as an empty dependency map"
+            );
+        }
+
+        for invalid in [
+            r#"{"name":"x","dependencies":123}"#,
+            r#"{"name":"x","dependencies":"^1.0.0"}"#,
+            r#"{"name":"x","dependencies":true}"#,
+            r#"{"name":"x","dependencies":["ms"]}"#,
+        ] {
+            let pkg: PackageJson = serde_json::from_str(invalid).unwrap();
+            assert!(
+                pkg.validate_dependency_specs().is_err(),
+                "invalid non-null section type must be rejected: {invalid}"
+            );
+        }
+
+        let empty_arr: PackageJson =
+            serde_json::from_str(r#"{"name":"x","dependencies":[]}"#).unwrap();
+        assert!(
+            empty_arr.validate_dependency_specs().is_ok(),
+            "empty array from PHP json_encode must remain accepted"
+        );
+
+        let overwritten: PackageJson = serde_json::from_str(
+            r#"{"name":"x","dependencies":{"ms":false},"dependencies":{"ms":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        assert!(
+            overwritten.validate_dependency_specs().is_ok(),
+            "overwritten duplicate dependency section must clear stale diagnostics"
+        );
+        assert_eq!(
+            overwritten.dependencies.get("ms").map(String::as_str),
+            Some("^2.0.0")
+        );
     }
 }

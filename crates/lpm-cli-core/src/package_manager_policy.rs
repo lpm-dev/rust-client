@@ -642,6 +642,7 @@ fn exact_stable_lpm_pin_from_dev_engines(
 #[derive(Debug, Clone, Copy)]
 struct EvalContext<'a> {
     manifest_path: &'a Path,
+    workspace_root: Option<&'a Path>,
     configured: ConfiguredPmOnFail,
     current_version: &'a str,
     compat_version: &'a str,
@@ -788,8 +789,22 @@ fn evaluate_classification(
                 mode
             };
             let expected = format_dev_engine_entries(&entries);
+            let migrated_lockfile_exists = manifest_path
+                .with_file_name(lpm_lockfile::LOCKFILE_NAME)
+                .exists()
+                || ctx
+                    .workspace_root
+                    .is_some_and(|root| root.join(lpm_lockfile::LOCKFILE_NAME).exists());
             let hint = if has_only_known_foreign_pms(&entries) {
-                format!("Run `lpm migrate` to migrate this project to LPM, or {SILENCE_HINT}.")
+                if migrated_lockfile_exists {
+                    format!(
+                        "Update `devEngines.packageManager` in package.json to complete the migration to LPM, or {SILENCE_HINT}."
+                    )
+                } else {
+                    format!(
+                        "Run `lpm migrate` and update `devEngines.packageManager` to migrate this project to LPM, or {SILENCE_HINT}."
+                    )
+                }
             } else if entries
                 .iter()
                 .any(|entry| entry.name.eq_ignore_ascii_case("lpm"))
@@ -870,10 +885,22 @@ fn evaluate_classification(
             let is_known_foreign = KNOWN_FOREIGN_PMS
                 .iter()
                 .any(|known| name.eq_ignore_ascii_case(known));
+            let migrated_lockfile_exists = manifest_path
+                .with_file_name(lpm_lockfile::LOCKFILE_NAME)
+                .exists()
+                || ctx
+                    .workspace_root
+                    .is_some_and(|root| root.join(lpm_lockfile::LOCKFILE_NAME).exists());
             let hint = if is_known_foreign {
-                format!(
-                    "Run `lpm migrate` and update `packageManager` to migrate this project to LPM, or {SILENCE_HINT}."
-                )
+                if migrated_lockfile_exists {
+                    format!(
+                        "Update `packageManager` in package.json to complete the migration to LPM, or {SILENCE_HINT}."
+                    )
+                } else {
+                    format!(
+                        "Run `lpm migrate` and update `packageManager` to migrate this project to LPM, or {SILENCE_HINT}."
+                    )
+                }
             } else {
                 format!("You can {SILENCE_HINT}.")
             };
@@ -1018,6 +1045,7 @@ pub fn enforce_on_install_fast_lane(
         classification,
         EvalContext {
             manifest_path: &manifest_path,
+            workspace_root: workspace_root.as_deref(),
             configured,
             current_version,
             compat_version,
@@ -1134,6 +1162,7 @@ pub fn enforce_for_invocation_dir(
         classification,
         EvalContext {
             manifest_path: &active_manifest,
+            workspace_root: workspace_root.as_deref(),
             configured,
             current_version,
             compat_version,
@@ -1161,6 +1190,7 @@ mod tests {
             class,
             EvalContext {
                 manifest_path: Path::new("package.json"),
+                workspace_root: None,
                 configured,
                 current_version: current,
                 compat_version: compat,
@@ -1533,6 +1563,7 @@ mod tests {
                 class,
                 EvalContext {
                     manifest_path: Path::new("package.json"),
+                    workspace_root: None,
                     configured: download_cfg,
                     current_version: "0.90.0",
                     compat_version: "0.90.0",

@@ -916,7 +916,11 @@ impl BfsWalker {
                 info.versions.len() as u64,
             );
         }
-        self.shared_cache.insert(key.clone(), info.clone());
+        let info = crate::provider::insert_or_merge_cached_package_info(
+            &self.shared_cache,
+            key.clone(),
+            info,
+        );
 
         // (2) Fire per-canonical waiters.
         if let Some(n) = self.notify_map.get(&key) {

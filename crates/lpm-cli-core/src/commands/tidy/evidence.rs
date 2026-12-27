@@ -201,6 +201,7 @@ struct EvidenceFile {
     is_tsconfig: bool,
     is_component: bool,
     runs_commands: bool,
+    strip_shell_comments: bool,
 }
 
 /// Finds candidates in the files of a package, or of several in turn.
@@ -290,6 +291,8 @@ impl<'a> CandidateScanner<'a> {
                     is_tsconfig,
                     is_component: matches!(extension, "vue" | "svelte" | "astro"),
                     runs_commands: runs_commands(&relative, extension),
+                    strip_shell_comments: is_git_hook(&relative)
+                        || matches!(extension, "sh" | "bash" | "zsh"),
                     relative,
                 })
             })
@@ -352,7 +355,12 @@ impl<'a> CandidateScanner<'a> {
                 self.mark(&[&types], wanted, used);
             }
         }
-        self.finder.find_as(&content, file.mention, |pattern| {
+        let scan_bytes: std::borrow::Cow<'_, [u8]> = if file.strip_shell_comments {
+            std::borrow::Cow::Owned(strip_shell_comment_lines(&content))
+        } else {
+            std::borrow::Cow::Borrowed(&content)
+        };
+        self.finder.find_as(&scan_bytes, file.mention, |pattern| {
             let (index, is_command) = self.owners[pattern];
             if wanted[index] && (!is_command || file.runs_commands) {
                 used[index].store(true, Ordering::Relaxed);
@@ -519,11 +527,59 @@ fn listed_types(tsconfig: &str) -> Vec<String> {
         .collect()
 }
 
+fn strip_shell_comment_lines(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for (line_index, line) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+        if line_index == 0 && line.starts_with(b"#!") {
+            out.extend_from_slice(line);
+            continue;
+        }
+        let trimmed = line.iter().copied().find(|b| !matches!(b, b' ' | b'\t'));
+        if trimmed == Some(b'#') {
+            out.push(b'\n');
+            continue;
+        }
+        // Strip unquoted trailing `# comment` (preceded by whitespace) so
+        // comments like `# enable debug output` do not mark `debug` as used.
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut cut = line.len();
+        for (i, &b) in line.iter().enumerate() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' if !in_single => escaped = true,
+                b'\'' if !in_double => in_single = !in_single,
+                b'"' if !in_single => in_double = !in_double,
+                b'#' if !in_single
+                    && !in_double
+                    && (i == 0 || matches!(line[i - 1], b' ' | b'\t')) =>
+                {
+                    cut = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        out.extend_from_slice(&line[..cut]);
+        if cut < line.len() && line.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
 /// Whether a file mostly lists commands to run, so a package's command in it
 /// is a use of the package.
 fn runs_commands(relative: &Path, extension: &str) -> bool {
     is_git_hook(relative)
-        || matches!(extension, "yaml" | "yml" | "sh")
+        || matches!(
+            extension,
+            "yaml" | "yml" | "sh" | "bash" | "zsh" | "ps1" | "cmd" | "bat"
+        )
         || relative
             .file_name()
             .and_then(|name| name.to_str())
@@ -636,6 +692,7 @@ fn mention_in(relative: &Path, extension: &str) -> Option<Mention> {
                 depth == 1 || hidden || name.contains("config") || name.contains("rc.");
             (is_settings && !names_packages_without_using_them(name)).then_some(Mention::Anywhere)
         }
+        "sh" | "bash" | "zsh" | "ps1" | "cmd" | "bat" => Some(Mention::Anywhere),
         _ => (is_command_file(name)
             || is_git_hook(relative)
             || (depth == 1 && name.starts_with('.') && name.ends_with("rc")))
@@ -870,5 +927,111 @@ mod tests {
         ] {
             assert_eq!(started_programs(script), programs, "{script}");
         }
+    }
+
+    #[test]
+    fn evidence_detects_shell_scripts_ignores_comments_and_ast_detects_runtime_plugin_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("scripts/build.sh"),
+            "#!/usr/bin/env bash\n# enable debug output\nesbuild src/index.ts --bundle # unused-pkg\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/server.js"),
+            "import { createRequire as cr } from 'node:module';\nlet req; req = cr(import.meta.url);\nreq('lodash');\nrequire['resolve']('chalk');\napp.set('view engine', 'ejs');\nconst logger = pino({ transport: { target: 'pino-pretty' } });\n",
+        )
+        .unwrap();
+
+        let candidates = vec![
+            Candidate {
+                name: "esbuild",
+                commands: vec!["esbuild"],
+            },
+            Candidate {
+                name: "debug",
+                commands: vec![],
+            },
+            Candidate {
+                name: "unused-pkg",
+                commands: vec![],
+            },
+        ];
+        let unparsed = HashSet::new();
+        let evidence = used_in_files(
+            dir.path(),
+            candidates,
+            Scope::Unscanned {
+                unparsed: &unparsed,
+            },
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(evidence.used, vec![true, false, false]);
+
+        let (ast_imports, _) =
+            lpm_ast::scan_dependency_imports_checked(dir.path(), None, &[], None).unwrap();
+        let ast_pkgs: HashSet<&str> = ast_imports
+            .iter()
+            .filter_map(|imp| imp.package_name.as_deref())
+            .collect();
+        assert!(ast_pkgs.contains("ejs"), "expected ejs in {ast_pkgs:?}");
+        assert!(
+            ast_pkgs.contains("pino-pretty"),
+            "expected pino-pretty in {ast_pkgs:?}"
+        );
+        assert!(
+            ast_pkgs.contains("lodash"),
+            "expected lodash in {ast_pkgs:?}"
+        );
+        assert!(ast_pkgs.contains("chalk"), "expected chalk in {ast_pkgs:?}");
+    }
+
+    #[test]
+    fn shell_evidence_preserves_shebang_executables_while_stripping_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::write(
+            dir.path().join("scripts/run.sh"),
+            "#!/usr/bin/env -S dotenv -e .env -- bash\n# debug comment\n#!tsx-on-line-3\necho ok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("scripts/exec.sh"),
+            "#!/usr/bin/env tsx\n# comment mentioning prettier\n",
+        )
+        .unwrap();
+
+        let candidates = vec![
+            Candidate {
+                name: "dotenv-cli",
+                commands: vec!["dotenv"],
+            },
+            Candidate {
+                name: "tsx",
+                commands: vec!["tsx"],
+            },
+            Candidate {
+                name: "debug",
+                commands: vec![],
+            },
+            Candidate {
+                name: "prettier",
+                commands: vec!["prettier"],
+            },
+        ];
+        let unparsed = HashSet::new();
+        let evidence = used_in_files(
+            dir.path(),
+            candidates,
+            Scope::Unscanned {
+                unparsed: &unparsed,
+            },
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(evidence.used, vec![true, true, false, false]);
     }
 }

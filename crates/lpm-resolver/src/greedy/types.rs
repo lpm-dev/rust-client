@@ -71,6 +71,10 @@ pub(super) struct PeerRequirement {
     /// An override set [`Self::range`], so the override, not the
     /// project's own copy of the package, decides the provider.
     pub(super) range_overridden: bool,
+    /// True when a local (`link:`/`file:`) override selected this peer
+    /// requirement so synthesis reads `local_override_manifests` and never
+    /// collides with regular registry peers.
+    pub(super) from_local_override: bool,
 }
 
 /// One best-effort peer-conflict report. Surfaced when a peer canonical
@@ -107,6 +111,9 @@ pub(super) struct DepBehavior {
     /// is read from the parent when the edge is handled, since the parent can
     /// become required after the edge was queued.
     pub(super) optional: bool,
+    /// True for synthesized ambient peer edges whose target came from a local
+    /// (`link:`/`file:`) override rather than the registry.
+    pub(super) from_local_override: bool,
 }
 
 /// Per-canonical manifest state.

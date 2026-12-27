@@ -215,6 +215,9 @@ pub(crate) fn build_rerun_argv(
     extra_args: &[String],
 ) -> Vec<String> {
     let mut argv = vec!["lpm".to_string(), "run".to_string()];
+    if lpm_runner::shell::explicit_strict_scrub_requested() {
+        argv.push("--scrub-env".to_string());
+    }
     if let Some(filter) = filter {
         argv.push("--filter".to_string());
         argv.push(filter.to_string());
@@ -362,13 +365,20 @@ impl TaskRunReport {
         &self,
         elapsed: std::time::Duration,
         injected_copies: &super::sync_injected::RefreshReport,
-    ) {
+    ) -> Result<(), LpmError> {
         let mut json = json_summary(&self.results, elapsed);
         if !injected_copies.is_empty() {
             json["injected_copies"] = injected_copies.to_json();
         }
         lpm_common::secret_mask::mask_json_values_only(&mut json);
-        println!("{}", serde_json::to_string_pretty(&json).unwrap());
+        let rendered = serde_json::to_string_pretty(&json).map_err(|error| {
+            crate::output::json_output_error(error, "failed to serialize run summary")
+        })?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
+            &mut std::io::stdout().lock(),
+            &rendered,
+        )
+        .map_err(LpmError::Io)
     }
 
     pub(super) fn task_states(&self) -> HashMap<String, bool> {
@@ -571,10 +581,17 @@ pub(super) fn format_duration(d: std::time::Duration) -> String {
 }
 
 /// Print a JSON summary of task results.
-pub(super) fn print_json_summary(results: &[TaskResult], elapsed: std::time::Duration) {
+pub(super) fn print_json_summary(
+    results: &[TaskResult],
+    elapsed: std::time::Duration,
+) -> Result<(), LpmError> {
     let mut json = json_summary(results, elapsed);
     lpm_common::secret_mask::mask_json_value(&mut json);
-    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    let rendered = serde_json::to_string_pretty(&json).map_err(|error| {
+        crate::output::json_output_error(error, "failed to serialize run summary")
+    })?;
+    crate::output::write_stdout_line_ignoring_broken_pipe(&mut std::io::stdout().lock(), &rendered)
+        .map_err(LpmError::Io)
 }
 
 fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_json::Value {
@@ -612,7 +629,7 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
     let skipped = results.iter().filter(|r| r.skipped).count();
     let cached = results.iter().filter(|r| r.cached).count();
 
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "success": failed == 0,
         "tasks": tasks,
         "total": results.len(),
@@ -621,7 +638,14 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
         "skipped": skipped,
         "cached": cached,
         "duration_ms": elapsed.as_millis() as u64,
-    })
+    });
+    let stripped_env = lpm_common::child_env::stripped_inherited_env_names_for_policy(
+        lpm_runner::shell::active_child_env_policy(),
+    );
+    if !stripped_env.is_empty() {
+        json["stripped_env"] = serde_json::json!(stripped_env);
+    }
+    json
 }
 
 pub(super) fn task_failure(error: &LpmError) -> (Option<i32>, Option<String>) {

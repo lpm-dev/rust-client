@@ -296,11 +296,50 @@ fn matches_ignore_ascii_case(value: &str, expected: &[&str]) -> bool {
         .any(|candidate| value.eq_ignore_ascii_case(candidate))
 }
 
+#[cfg(test)]
+pub(super) const DEFAULT_HELPER_NAMES: &[&str] = &[
+    "node",
+    "nodejs",
+    "npm",
+    "pnpm",
+    "bun",
+    "yarn",
+    "volta",
+    "brew",
+    "cargo",
+    "rustc",
+    "rustup",
+    "lpm",
+    "env",
+    "sh",
+    "bash",
+    "dash",
+    "zsh",
+    "cmd",
+    "powershell",
+    "pwsh",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SanitizedPathResult {
+    pub(super) path: OsString,
+    pub(super) rejected_directories: Vec<(PathBuf, PathBuf)>,
+}
+
 /// `path`, a `PATH` value, without the entries an update must not run from.
+#[cfg(test)]
 pub(super) fn sanitized_path(
     path: &std::ffi::OsStr,
     excluded_root: Option<&Path>,
 ) -> Result<OsString, LpmError> {
+    sanitized_path_for_helpers(path, excluded_root, DEFAULT_HELPER_NAMES).map(|r| r.path)
+}
+
+pub(super) fn sanitized_path_for_helpers(
+    path: &std::ffi::OsStr,
+    excluded_root: Option<&Path>,
+    helper_names: &[&str],
+) -> Result<SanitizedPathResult, LpmError> {
     let resolved_excluded_root = excluded_root
         .map(resolve_for_containment)
         .transpose()
@@ -312,6 +351,7 @@ pub(super) fn sanitized_path(
     let account_home = super::canonical_account_home()?;
     let mut entries = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut rejected_directories = Vec::new();
     for entry in std::env::split_paths(&path) {
         if !entry.is_absolute() || path_has_node_modules_bin(&entry) {
             continue;
@@ -325,26 +365,37 @@ pub(super) fn sanitized_path(
             || resolved_excluded_root
                 .as_ref()
                 .is_some_and(|root| entry.starts_with(root))
-            || !trusted_search_directory(&entry, &account_home)
-            || !trusted_search_executables(
-                &entry,
-                &account_home,
-                resolved_excluded_root.as_deref(),
-                if cfg!(windows) {
-                    HelperLinks::Reject
-                } else {
-                    HelperLinks::Trusted
-                },
-            )
         {
+            continue;
+        }
+        if !trusted_search_directory(&entry, &account_home) {
+            rejected_directories.push((entry.clone(), entry));
+            continue;
+        }
+        if let Err(offender) = trusted_search_executables(
+            &entry,
+            &account_home,
+            resolved_excluded_root.as_deref(),
+            if cfg!(windows) {
+                HelperLinks::Reject
+            } else {
+                HelperLinks::Trusted
+            },
+            helper_names,
+        ) {
+            rejected_directories.push((entry, offender));
             continue;
         }
         entries.push(entry);
     }
-    std::env::join_paths(entries).map_err(|error| {
+    let joined = std::env::join_paths(entries).map_err(|error| {
         LpmError::SelfUpdate(format!(
             "could not build a sanitized PATH for self-update: {error}"
         ))
+    })?;
+    Ok(SanitizedPathResult {
+        path: joined,
+        rejected_directories,
     })
 }
 
@@ -386,56 +437,52 @@ fn trusted_search_executables(
     account_home: &Path,
     excluded_root: Option<&Path>,
     helper_links: HelperLinks,
-) -> bool {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return false;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
-            return false;
-        };
-        let path = entry.path();
+    helper_names: &[&str],
+) -> Result<(), PathBuf> {
+    for &name in helper_names {
         #[cfg(windows)]
-        if !path
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|extension| {
-                matches_ignore_ascii_case(extension, &["exe", "cmd", "com", "bat"])
-            })
-        {
-            continue;
-        }
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            return false;
-        };
-        let metadata = if lpm_common::is_symlink_or_junction(&metadata) {
-            // Windows reparse entries need a no-follow DACL check, which this
-            // updater does not support. Reject them before inspecting targets.
-            if matches!(helper_links, HelperLinks::Reject) {
-                return false;
-            }
-            let Ok(target) = std::fs::metadata(&path) else {
-                return false;
+        let candidates: Vec<PathBuf> = ["exe", "cmd", "com", "bat"]
+            .iter()
+            .map(|ext| directory.join(format!("{name}.{ext}")))
+            .collect();
+        #[cfg(not(windows))]
+        let candidates = [directory.join(name)];
+
+        for path in candidates {
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(path),
             };
-            target
-        } else {
-            metadata
-        };
-        if !metadata.is_file() {
-            continue;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if metadata.permissions().mode() & 0o111 == 0 {
+            let metadata = if lpm_common::is_symlink_or_junction(&metadata) {
+                // Windows reparse entries need a no-follow DACL check, which this
+                // updater does not support. Reject them before inspecting targets.
+                if matches!(helper_links, HelperLinks::Reject) {
+                    return Err(path);
+                }
+                let Ok(target) = std::fs::metadata(&path) else {
+                    return Err(path);
+                };
+                target
+            } else {
+                metadata
+            };
+            if !metadata.is_file() {
                 continue;
             }
-        }
-        if !trusted_helper_path(&path, account_home, excluded_root) {
-            return false;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if metadata.permissions().mode() & 0o111 == 0 {
+                    continue;
+                }
+            }
+            if !trusted_helper_path(&path, account_home, excluded_root) {
+                return Err(path);
+            }
         }
     }
-    true
+    Ok(())
 }
 
 fn trusted_helper_path(path: &Path, account_home: &Path, excluded_root: Option<&Path>) -> bool {
@@ -536,10 +583,46 @@ impl ResolvedProgram {
         })
     }
 
-    fn on_path(name: &str, path: &OsStr, project_root: Option<&Path>) -> Result<Self, LpmError> {
+    fn on_path(
+        name: &str,
+        path: &OsStr,
+        project_root: Option<&Path>,
+        rejected_directories: &[(PathBuf, PathBuf)],
+    ) -> Result<Self, LpmError> {
         resolve_program_on_path(name, path, project_root).ok_or_else(|| {
+            let reason_suffix = rejected_directories
+                .iter()
+                .find(|(dir, _)| {
+                    #[cfg(windows)]
+                    {
+                        ["exe", "cmd", "com", "bat"]
+                            .iter()
+                            .any(|ext| dir.join(format!("{name}.{ext}")).symlink_metadata().is_ok())
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        dir.join(name).symlink_metadata().is_ok()
+                    }
+                })
+                .map(|(dir, offender)| {
+                    let dir_str = dir.display().to_string();
+                    let safe_dir = lpm_common::sanitize_terminal_inline(&dir_str);
+                    if dir == offender {
+                        format!(
+                            " (skipped PATH directory `{safe_dir}` because directory permissions failed trust checks)"
+                        )
+                    } else {
+                        let offender_str = offender.display().to_string();
+                        let safe_offender =
+                            lpm_common::sanitize_terminal_inline(&offender_str);
+                        format!(
+                            " (skipped PATH directory `{safe_dir}` because helper `{safe_offender}` failed trust checks)"
+                        )
+                    }
+                })
+                .unwrap_or_default();
             LpmError::SelfUpdate(format!(
-                "cannot verify self-update because `{name}` does not resolve to an absolute non-project executable on PATH"
+                "cannot verify self-update because `{name}` does not resolve to an absolute non-project executable on PATH{reason_suffix}"
             ))
         })
     }
@@ -571,6 +654,7 @@ pub(super) struct BoundUpdateCommand {
 }
 
 impl BoundUpdateCommand {
+    #[cfg(test)]
     pub(super) fn bind(
         logical_name: &'static str,
         args: &[OsString],
@@ -580,7 +664,35 @@ impl BoundUpdateCommand {
         account_home: &Path,
         current_executable: &Path,
     ) -> Result<Self, LpmError> {
-        let mut program = ResolvedProgram::on_path(logical_name, sanitized_path, project_root)?;
+        Self::bind_with_diagnostics(
+            logical_name,
+            args,
+            sanitized_path,
+            &[],
+            project_root,
+            environment_exclusion_root,
+            account_home,
+            current_executable,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bind_with_diagnostics(
+        logical_name: &'static str,
+        args: &[OsString],
+        sanitized_path: &OsStr,
+        rejected_directories: &[(PathBuf, PathBuf)],
+        project_root: Option<&Path>,
+        environment_exclusion_root: Option<&Path>,
+        account_home: &Path,
+        current_executable: &Path,
+    ) -> Result<Self, LpmError> {
+        let mut program = ResolvedProgram::on_path(
+            logical_name,
+            sanitized_path,
+            project_root,
+            rejected_directories,
+        )?;
         let resolved_target = std::fs::canonicalize(&program.path).map_err(|error| {
             LpmError::SelfUpdate(format!(
                 "cannot bind the resolved {logical_name} executable: {error}"
@@ -922,12 +1034,14 @@ impl VersionProbe {
         .verify(version, "in the staged macOS app bundle", false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn bind_and_preflight(
         use_current_executable: bool,
         current_version: &str,
         current_executable: &Path,
         working_dir: &Path,
         sanitized_path: &OsStr,
+        rejected_directories: &[(PathBuf, PathBuf)],
         project_root: Option<&Path>,
         account_home: &Path,
     ) -> Result<Self, LpmError> {
@@ -938,7 +1052,7 @@ impl VersionProbe {
             let path = environment.path.as_deref().ok_or_else(|| {
                 LpmError::SelfUpdate("launcher probe has no sanitized PATH".to_string())
             })?;
-            ResolvedProgram::on_path("lpm", path, project_root)?
+            ResolvedProgram::on_path("lpm", path, project_root, rejected_directories)?
         };
         let launcher_dir = launcher_program
             .path
@@ -3015,20 +3129,67 @@ mod tests {
         for destination in [&target, &target_directory] {
             let alias = bin.join("node.exe");
             symlink(destination, &alias).unwrap();
-            assert!(!trusted_search_executables(
-                &bin,
-                &root,
-                None,
-                HelperLinks::Reject
-            ));
+            assert!(
+                trusted_search_executables(&bin, &root, None, HelperLinks::Reject, &["node.exe"])
+                    .is_err()
+            );
             std::fs::remove_file(alias).unwrap();
         }
         std::fs::copy(target, bin.join("node.exe")).unwrap();
-        assert!(trusted_search_executables(
-            &bin,
-            &root,
-            None,
-            HelperLinks::Reject
-        ));
+        assert!(
+            trusted_search_executables(&bin, &root, None, HelperLinks::Reject, &["node.exe"])
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sanitized_path_for_npm_ignores_unrelated_untrusted_yarn_symlink_and_reports_offending_helper()
+     {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let account_home = super::super::canonical_account_home().unwrap();
+        let directory = tempfile::tempdir_in(account_home).unwrap();
+        let root = std::fs::canonicalize(directory.path()).unwrap();
+        let bin = root.join("bin");
+        let shared = root.join("shared");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let npm = bin.join("npm");
+        let node = bin.join("node");
+        let untrusted_yarn = shared.join("yarn");
+        for exe in [&npm, &node, &untrusted_yarn] {
+            std::fs::write(exe, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        symlink(&untrusted_yarn, bin.join("yarn")).unwrap();
+
+        // Npm helper list excludes yarn, so bin/ remains trusted.
+        let npm_res =
+            sanitized_path_for_helpers(bin.as_os_str(), None, &["npm", "node", "lpm", "sh"])
+                .unwrap();
+        let entries: Vec<PathBuf> = std::env::split_paths(&npm_res.path).collect();
+        assert_eq!(entries, vec![bin.clone()]);
+        assert!(npm_res.rejected_directories.is_empty());
+
+        // Yarn helper list includes yarn, so bin/ is rejected with diagnostic naming bin/yarn.
+        let yarn_res =
+            sanitized_path_for_helpers(bin.as_os_str(), None, &["yarn", "node", "lpm", "sh"])
+                .unwrap();
+        assert!(yarn_res.path.is_empty());
+        assert_eq!(
+            yarn_res.rejected_directories,
+            vec![(bin.clone(), bin.join("yarn"))]
+        );
+        let err =
+            ResolvedProgram::on_path("yarn", &yarn_res.path, None, &yarn_res.rejected_directories)
+                .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("does not resolve to an absolute non-project executable on PATH")
+                && msg.contains("yarn"),
+            "unexpected diagnostic message: {msg}"
+        );
     }
 }

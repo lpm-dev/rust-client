@@ -403,6 +403,7 @@ fn prepare_override_resolution_state_resolves_catalog_backed_override_maps() {
         package: &package,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("catalog-backed overrides should resolve");
@@ -465,6 +466,7 @@ fn prepare_override_resolution_state_inherits_root_maps_with_member_precedence()
         package: &member_package,
         workspace_root: Some(&workspace.root_package),
         workspace: Some(&workspace),
+        project_dir: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("workspace override maps should merge");
@@ -527,6 +529,7 @@ fn prepare_override_resolution_state_honors_pnpm_overrides_and_package_extension
         package: &root_package,
         workspace_root: Some(&root_package),
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("pnpm.overrides and pnpm.packageExtensions should resolve");
@@ -614,6 +617,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
         package: &root_package,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut catalog_resolutions,
     })
     .expect("$pkg override refs should expand");
@@ -659,6 +663,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
         package: &missing,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -679,6 +684,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
             package: &recursive,
             workspace_root: None,
             workspace: None,
+            project_dir: None,
             catalog_resolutions: &mut empty_cats,
         })
         .is_err()
@@ -692,6 +698,7 @@ fn prepare_override_resolution_state_expands_dollar_root_refs_and_catalogs_fail_
         package: &recursive,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -749,6 +756,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &root_pkg,
         workspace_root: Some(&root_pkg),
         workspace: Some(&workspace),
+        project_dir: None,
         catalog_resolutions: &mut catalogs,
     })
     .expect("workspace:* overrides must expand against workspace members");
@@ -785,6 +793,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &escape_pkg,
         workspace_root: Some(&escape_pkg),
         workspace: Some(&workspace),
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -800,6 +809,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &unknown_pkg,
         workspace_root: Some(&unknown_pkg),
         workspace: Some(&workspace),
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -818,6 +828,7 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &spoof_pkg,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .err()
@@ -834,11 +845,866 @@ fn prepare_override_resolution_state_expands_workspace_protocol_targets_and_enfo
         package: &standalone_res_pkg,
         workspace_root: None,
         workspace: None,
+        project_dir: None,
         catalog_resolutions: &mut empty_cats,
     })
     .expect("standalone Yarn resolutions with workspace: must filter cleanly");
     assert!(!standalone_state.override_set.has_workspace_targets());
     assert!(standalone_state.resolutions.is_empty());
+}
+
+#[test]
+fn prepare_override_resolution_state_expands_link_and_file_local_overrides_and_enforces_containment()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let shim_dir = root.join("shims/ms");
+    let copy_dir = root.join("shims/copy-lib");
+    std::fs::create_dir_all(&shim_dir).unwrap();
+    std::fs::create_dir_all(&copy_dir).unwrap();
+    std::fs::write(
+        shim_dir.join("package.json"),
+        r#"{"name":"ms","version":"2.1.98","main":"index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        copy_dir.join("package.json"),
+        r#"{"name":"copy-lib","version":"1.2.3","dependencies":{"is-number":"^7.0.0"}}"#,
+    )
+    .unwrap();
+
+    let mut root_pkg = lpm_workspace::PackageJson {
+        name: Some("root".to_string()),
+        version: Some("1.0.0".to_string()),
+        lpm: Some(lpm_workspace::LpmConfig {
+            overrides: HashMap::from([
+                ("ms".to_string(), "link:./shims/ms".to_string()),
+                ("copy-lib".to_string(), "file:./shims/copy-lib".to_string()),
+            ]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    root_pkg
+        .workspace_yaml_override_keys
+        .insert("ms".to_string());
+    root_pkg
+        .workspace_yaml_override_keys
+        .insert("copy-lib".to_string());
+
+    let workspace = lpm_workspace::Workspace {
+        root: root.clone(),
+        root_package: root_pkg.clone(),
+        members: Vec::new(),
+    };
+    let mut catalogs = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &root_pkg,
+        workspace_root: Some(&root_pkg),
+        workspace: Some(&workspace),
+        project_dir: Some(&root),
+        catalog_resolutions: &mut catalogs,
+    })
+    .expect("link: and file: local overrides must expand cleanly");
+
+    assert_eq!(
+        state.lpm_overrides.get("ms").map(String::as_str),
+        Some("local-override:2.1.98")
+    );
+    assert_eq!(
+        state.lpm_overrides.get("copy-lib").map(String::as_str),
+        Some("local-override:1.2.3")
+    );
+    let link_target = state
+        .local_override_targets
+        .iter()
+        .find(|t| t.name == "ms")
+        .expect("ms link target recorded");
+    assert!(link_target.is_link);
+    assert!(link_target.dependencies.is_empty());
+
+    let file_target = state
+        .local_override_targets
+        .iter()
+        .find(|t| t.name == "copy-lib")
+        .expect("copy-lib file target recorded");
+    assert!(!file_target.is_link);
+    assert_eq!(
+        file_target.dependencies,
+        vec![("is-number".to_string(), "^7.0.0".to_string(), false)]
+    );
+
+    // Escaping path in pnpm-workspace.yaml must return LpmError::Workspace (not PackageJson).
+    let mut escape_pkg = lpm_workspace::PackageJson {
+        lpm: Some(lpm_workspace::LpmConfig {
+            overrides: HashMap::from([("ms".to_string(), "link:../outside".to_string())]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    escape_pkg
+        .workspace_yaml_override_keys
+        .insert("ms".to_string());
+    let mut empty = Vec::new();
+    let escape_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &escape_pkg,
+        workspace_root: Some(&escape_pkg),
+        workspace: Some(&workspace),
+        project_dir: Some(&root),
+        catalog_resolutions: &mut empty,
+    })
+    .err()
+    .expect("escaping link: override must fail closed");
+    assert!(
+        matches!(escape_err, LpmError::Workspace(_)),
+        "pnpm-workspace.yaml override error must be LpmError::Workspace, got: {escape_err:?}"
+    );
+    assert!(escape_err.to_string().contains("escapes"), "{escape_err}");
+
+    // Root self-pointer `link:.` / `file:.` must be rejected.
+    let self_ptr_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([("root".to_string(), "link:.".to_string())]),
+        ..Default::default()
+    };
+    let mut empty = Vec::new();
+    let self_ptr_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &self_ptr_pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut empty,
+    })
+    .err()
+    .expect("root self-pointer override must fail");
+    assert!(
+        self_ptr_err.to_string().contains("project root itself"),
+        "{self_ptr_err}"
+    );
+
+    // Two distinct directories with the same name@version must error rather than silently collide.
+    let shim_a = root.join("shims/a");
+    let shim_b = root.join("shims/b");
+    std::fs::create_dir_all(&shim_a).unwrap();
+    std::fs::create_dir_all(&shim_b).unwrap();
+    std::fs::write(
+        shim_a.join("package.json"),
+        r#"{"name":"child","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        shim_b.join("package.json"),
+        r#"{"name":"child","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    let collision_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([
+            ("parent-a>child".to_string(), "file:./shims/a".to_string()),
+            ("parent-b>child".to_string(), "file:./shims/b".to_string()),
+        ]),
+        ..Default::default()
+    };
+    let mut empty = Vec::new();
+    let collision_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &collision_pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut empty,
+    })
+    .err()
+    .expect("conflicting local override directories must fail");
+    assert!(
+        collision_err
+            .to_string()
+            .contains("conflicting local overrides"),
+        "{collision_err}"
+    );
+
+    // Invalid local pnpm.overrides entry is skipped rather than failing install.
+    let pnpm_invalid_pkg: lpm_workspace::PackageJson = serde_json::from_str(
+        r#"{"name":"root","version":"1.0.0","pnpm":{"overrides":{"ms":"link:./does-not-exist"}}}"#,
+    )
+    .unwrap();
+    let mut empty = Vec::new();
+    let pnpm_state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &pnpm_invalid_pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut empty,
+    })
+    .expect("invalid pnpm.overrides local path must be skipped gracefully");
+    assert!(pnpm_state.local_override_targets.is_empty());
+
+    // Transitive local override declared in package.json is authorized during lockfile prescan.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4"},"overrides":{"ms":"link:./shims/ms"}}"#,
+    )
+    .unwrap();
+    let mk_pkg = |name: &str, version: &str, source: &str, is_direct: bool| InstallPackage {
+        instance_id: None,
+        name: name.to_string(),
+        version: version.to_string(),
+        source: source.to_string(),
+        dependencies: Vec::new(),
+        dependency_targets: HashMap::new(),
+        aliases: HashMap::new(),
+        root_link_names: None,
+        is_direct,
+        is_lpm: false,
+        optional_dependencies: None,
+        peers: Vec::new(),
+        peer_targets: HashMap::new(),
+        integrity: None,
+        unpacked_size: None,
+        registry_signatures: Vec::new(),
+        registry_published_at: None,
+        platform: None,
+        node_engine: None,
+        optional: false,
+        tarball_url: None,
+        metadata_checked_for_tarball: false,
+        manifest_fingerprint: None,
+    };
+    let ms_id =
+        lpm_common::PackageInstanceId::derive("ms", "2.1.98", "link+shims/ms", "root/debug/ms");
+    let debug_id = lpm_common::PackageInstanceId::derive(
+        "debug",
+        "4.3.4",
+        DEFAULT_REGISTRY_SOURCE,
+        "root/debug",
+    );
+    let other_id = lpm_common::PackageInstanceId::derive(
+        "other",
+        "1.0.0",
+        DEFAULT_REGISTRY_SOURCE,
+        "root/other",
+    );
+    let mut debug_pkg = mk_pkg("debug", "4.3.4", DEFAULT_REGISTRY_SOURCE, true);
+    debug_pkg.instance_id = Some(debug_id);
+    debug_pkg
+        .dependencies
+        .push(("ms".to_string(), "2.1.98".to_string()));
+    debug_pkg.dependency_targets.insert("ms".to_string(), ms_id);
+    let mut ms_pkg = mk_pkg("ms", "2.1.98", "link+shims/ms", false);
+    ms_pkg.instance_id = Some(ms_id);
+    enforce_block_exotic_subdeps_after_prescan(&[debug_pkg.clone(), ms_pkg.clone()], &root, &[])
+        .expect("root overrides authorize transitive link+ subdep during lockfile replay");
+
+    // Detached local override row with no parent must be rejected.
+    let detached_err = enforce_block_exotic_subdeps_after_prescan(&[ms_pkg.clone()], &root, &[])
+        .expect_err("detached link+ row with no parent must be blocked");
+    assert!(
+        detached_err.to_string().contains("block-exotic-subdeps"),
+        "{detached_err}"
+    );
+
+    // Scoped path override `debug>ms` authorizes `debug -> ms`, but rejects an unrelated parent.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4","other":"^1.0.0"},"overrides":{"debug>ms":"link:./shims/ms"}}"#,
+    )
+    .unwrap();
+    enforce_block_exotic_subdeps_after_prescan(&[debug_pkg.clone(), ms_pkg.clone()], &root, &[])
+        .expect("scoped debug>ms override authorizes debug -> ms");
+    let mut other_pkg = mk_pkg("other", "1.0.0", DEFAULT_REGISTRY_SOURCE, true);
+    other_pkg.instance_id = Some(other_id);
+    other_pkg
+        .dependencies
+        .push(("ms".to_string(), "2.1.98".to_string()));
+    other_pkg.dependency_targets.insert("ms".to_string(), ms_id);
+    let wrong_parent_err =
+        enforce_block_exotic_subdeps_after_prescan(&[other_pkg, ms_pkg.clone()], &root, &[])
+            .expect_err("scoped debug>ms override must NOT authorize unrelated parent");
+    assert!(
+        wrong_parent_err
+            .to_string()
+            .contains("block-exotic-subdeps"),
+        "{wrong_parent_err}"
+    );
+
+    // Shadowed lower-precedence link: override must NOT authorize the directory.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4"},"lpm":{"overrides":{"ms":"2.1.3"}},"overrides":{"ms":"link:./shims/ms"}}"#,
+    )
+    .unwrap();
+    let shadowed_err = enforce_block_exotic_subdeps_after_prescan(
+        &[debug_pkg.clone(), ms_pkg.clone()],
+        &root,
+        &[],
+    )
+    .expect_err("shadowed overrides.ms link: must NOT authorize link+shims/ms");
+    assert!(
+        shadowed_err.to_string().contains("block-exotic-subdeps"),
+        "{shadowed_err}"
+    );
+
+    // Peer edge pointing to an instance already authorized by a dependency edge is allowed.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4","plugin":"^1.0.0"},"overrides":{"debug>ms":"link:./shims/ms"}}"#,
+    )
+    .unwrap();
+    let plugin_id = lpm_common::PackageInstanceId::derive(
+        "plugin",
+        "1.0.0",
+        DEFAULT_REGISTRY_SOURCE,
+        "root/plugin",
+    );
+    let mut plugin_pkg = mk_pkg("plugin", "1.0.0", DEFAULT_REGISTRY_SOURCE, true);
+    plugin_pkg.instance_id = Some(plugin_id);
+    plugin_pkg
+        .peers
+        .push(lpm_common::PeerEdge::registry("ms", "ms", "2.1.98"));
+    plugin_pkg.peer_targets.insert("ms".to_string(), ms_id);
+    enforce_block_exotic_subdeps_after_prescan(
+        &[debug_pkg.clone(), plugin_pkg.clone(), ms_pkg.clone()],
+        &root,
+        &[],
+    )
+    .expect("peer edge bound to a dependency-authorized local override instance must be allowed");
+
+    // Alias on declared package name (`my-ms -> npm:ms`) is authorized by `"ms": "link:./shims/ms"`,
+    // while an unrelated non-aliased slot (`sneaky -> ms`) must be blocked.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4"},"overrides":{"ms":"link:./shims/ms"}}"#,
+    )
+    .unwrap();
+    let mut aliased_parent = mk_pkg("debug", "4.3.4", DEFAULT_REGISTRY_SOURCE, true);
+    aliased_parent.instance_id = Some(debug_id);
+    aliased_parent
+        .dependencies
+        .push(("my-ms".to_string(), "2.1.98".to_string()));
+    aliased_parent
+        .dependency_targets
+        .insert("my-ms".to_string(), ms_id);
+    aliased_parent
+        .aliases
+        .insert("my-ms".to_string(), "ms".to_string());
+    enforce_block_exotic_subdeps_after_prescan(&[aliased_parent, ms_pkg.clone()], &root, &[])
+        .expect("aliased dependency edge declaring target ms must be authorized by ms override");
+
+    let mut tampered_slot_parent = mk_pkg("debug", "4.3.4", DEFAULT_REGISTRY_SOURCE, true);
+    tampered_slot_parent.instance_id = Some(debug_id);
+    tampered_slot_parent
+        .dependencies
+        .push(("sneaky".to_string(), "2.1.98".to_string()));
+    tampered_slot_parent
+        .dependency_targets
+        .insert("sneaky".to_string(), ms_id);
+    let tampered_err = enforce_block_exotic_subdeps_after_prescan(
+        &[tampered_slot_parent, ms_pkg.clone()],
+        &root,
+        &[],
+    )
+    .expect_err("unrelated dependency slot without alias must NOT be authorized by ms override");
+    assert!(
+        tampered_err.to_string().contains("block-exotic-subdeps"),
+        "{tampered_err}"
+    );
+
+    // Competing more-specific registry override (`debug>ms: 2.1.3`) prevents a broad
+    // `"ms": "link:./shims/ms"` override from authorizing `debug -> link+shims/ms`, while
+    // `other -> link+shims/ms` remains authorized.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4","other":"^1.0.0"},"overrides":{"ms":"link:./shims/ms","debug>ms":"2.1.3"}}"#,
+    )
+    .unwrap();
+    let competing_err = enforce_block_exotic_subdeps_after_prescan(
+        &[debug_pkg.clone(), ms_pkg.clone()],
+        &root,
+        &[],
+    )
+    .expect_err("broad ms link: override must NOT authorize debug when debug>ms wins");
+    assert!(
+        competing_err.to_string().contains("block-exotic-subdeps"),
+        "{competing_err}"
+    );
+    let mut other_allowed = mk_pkg("other", "1.0.0", DEFAULT_REGISTRY_SOURCE, true);
+    other_allowed.instance_id = Some(other_id);
+    other_allowed
+        .dependencies
+        .push(("ms".to_string(), "2.1.98".to_string()));
+    other_allowed
+        .dependency_targets
+        .insert("ms".to_string(), ms_id);
+    enforce_block_exotic_subdeps_after_prescan(&[other_allowed, ms_pkg.clone()], &root, &[])
+        .expect("broad ms link: override still authorizes non-competing parent");
+
+    // Competing higher-specificity parent-range override (`debug@4>ms: 2.1.3`) beats
+    // leaf-ranged `debug>ms@<2.0.0: link:./shims/ms` for debug@4.3.4.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4"},"overrides":{"debug>ms@<2.0.0":"link:./shims/ms","debug@4>ms":"2.1.3"}}"#,
+    )
+    .unwrap();
+    let ranged_competing_err =
+        enforce_block_exotic_subdeps_after_prescan(&[debug_pkg, ms_pkg], &root, &[])
+            .expect_err("debug@4>ms registry override must preempt debug>ms@<2.0.0 link: override");
+    assert!(
+        ranged_competing_err
+            .to_string()
+            .contains("block-exotic-subdeps"),
+        "{ranged_competing_err}"
+    );
+}
+
+#[test]
+fn local_override_precedence_normalizes_selectors_evicts_shadowed_and_rejects_protocol_conflicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let shim_a = root.join("shims/a");
+    let shim_b = root.join("shims/b");
+    let ws_child = root.join("packages/child");
+    std::fs::create_dir_all(&shim_a).unwrap();
+    std::fs::create_dir_all(&shim_b).unwrap();
+    std::fs::create_dir_all(&ws_child).unwrap();
+    for p in [&shim_a, &shim_b, &ws_child] {
+        std::fs::write(
+            p.join("package.json"),
+            r#"{"name":"child","version":"2.0.0"}"#,
+        )
+        .unwrap();
+    }
+
+    // npm `a>child` cleanly supersedes Yarn `a/child` without false directory conflict.
+    let superseded_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([("a>child".to_string(), "link:./shims/b".to_string())]),
+        resolutions: HashMap::from([("a/child".to_string(), "link:./shims/a".to_string())]),
+        ..Default::default()
+    };
+    let mut catalogs = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &superseded_pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut catalogs,
+    })
+    .expect("npm a>child must cleanly supersede Yarn a/child");
+    assert_eq!(state.local_override_targets.len(), 1);
+    assert_eq!(
+        state.local_override_targets[0].dir,
+        shim_b.canonicalize().unwrap()
+    );
+
+    // Higher-precedence `workspace:*` evicts lower-precedence `link:` on normalized selector.
+    let ws_pkg = lpm_workspace::PackageJson {
+        name: Some("root".to_string()),
+        version: Some("1.0.0".to_string()),
+        overrides: HashMap::from([("a>child".to_string(), "workspace:*".to_string())]),
+        resolutions: HashMap::from([("a/child".to_string(), "link:./shims/a".to_string())]),
+        ..Default::default()
+    };
+    let workspace = lpm_workspace::Workspace {
+        root: root.clone(),
+        root_package: ws_pkg.clone(),
+        members: vec![lpm_workspace::WorkspaceMember {
+            path: ws_child,
+            package: lpm_workspace::PackageJson {
+                name: Some("child".to_string()),
+                version: Some("2.0.0".to_string()),
+                ..Default::default()
+            },
+        }],
+    };
+    let mut catalogs = Vec::new();
+    let ws_state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &ws_pkg,
+        workspace_root: Some(&ws_pkg),
+        workspace: Some(&workspace),
+        project_dir: Some(&root),
+        catalog_resolutions: &mut catalogs,
+    })
+    .expect("workspace:* override must evict shadowed Yarn link: override");
+    assert!(
+        ws_state.local_override_targets.is_empty(),
+        "shadowed Yarn link: override must be evicted when workspace:* wins"
+    );
+
+    // Same directory with different protocols (`link:` vs `file:`) must fail deterministically.
+    let proto_conflict_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([
+            ("a>child".to_string(), "link:./shims/a".to_string()),
+            ("b>child".to_string(), "file:./shims/a".to_string()),
+        ]),
+        ..Default::default()
+    };
+    let mut catalogs = Vec::new();
+    let proto_err = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &proto_conflict_pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut catalogs,
+    })
+    .err()
+    .expect("mixed link: and file: protocols for same name@version must error");
+    assert!(
+        proto_err.to_string().contains("different protocols"),
+        "{proto_err}"
+    );
+}
+
+#[test]
+fn yarn_resolutions_skips_invalid_file_overrides_directly_and_via_ref_or_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let pkg = lpm_workspace::PackageJson {
+        name: Some("root".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: HashMap::from([("ref-dep".to_string(), "file:./missing-ref".to_string())]),
+        catalogs: HashMap::from([(
+            "default".to_string(),
+            HashMap::from([("cat-dep".to_string(), "file:./missing-cat".to_string())]),
+        )]),
+        resolutions: HashMap::from([
+            (
+                "direct-dep".to_string(),
+                "file:./missing-direct".to_string(),
+            ),
+            ("ref-dep".to_string(), "$ref-dep".to_string()),
+            ("cat-dep".to_string(), "catalog:".to_string()),
+            ("keep-dep".to_string(), "1.2.3".to_string()),
+        ]),
+        ..Default::default()
+    };
+    let mut catalogs = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut catalogs,
+    })
+    .expect("invalid Yarn file: resolutions must be warned-and-skipped");
+    assert_eq!(state.resolutions.len(), 1);
+    assert_eq!(
+        state.resolutions.get("keep-dep").map(String::as_str),
+        Some("1.2.3")
+    );
+    assert!(state.local_override_targets.is_empty());
+}
+
+#[test]
+fn member_ref_and_catalog_local_overrides_resolve_relative_to_workspace_root_and_snapshot_prefers_pointer()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let root_shim = root.join("shims/root-shim");
+    let member_dir = root.join("packages/app");
+    let member_shim = member_dir.join("shims/member-shim");
+    std::fs::create_dir_all(&root_shim).unwrap();
+    std::fs::create_dir_all(&member_shim).unwrap();
+    std::fs::write(
+        root_shim.join("package.json"),
+        r#"{"name":"root-shim","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member_shim.join("package.json"),
+        r#"{"name":"member-shim","version":"2.0.0"}"#,
+    )
+    .unwrap();
+
+    // Give root and member the same name to verify pointer-equality wins over name fallback.
+    let root_pkg = lpm_workspace::PackageJson {
+        name: Some("shared-name".to_string()),
+        version: Some("1.0.0".to_string()),
+        dependencies: HashMap::from([(
+            "root-shim".to_string(),
+            "file:./shims/root-shim".to_string(),
+        )]),
+        catalogs: HashMap::from([(
+            "default".to_string(),
+            HashMap::from([("cat-shim".to_string(), "link:./shims/root-shim".to_string())]),
+        )]),
+        overrides: HashMap::from([(
+            "root-shim".to_string(),
+            "file:./shims/root-shim".to_string(),
+        )]),
+        ..Default::default()
+    };
+    let member_pkg = lpm_workspace::PackageJson {
+        name: Some("shared-name".to_string()),
+        version: Some("1.0.0".to_string()),
+        overrides: HashMap::from([
+            ("root-shim".to_string(), "$root-shim".to_string()),
+            ("cat-shim".to_string(), "catalog:".to_string()),
+            (
+                "member-shim".to_string(),
+                "file:./shims/member-shim".to_string(),
+            ),
+        ]),
+        ..Default::default()
+    };
+    let workspace = lpm_workspace::Workspace {
+        root,
+        root_package: root_pkg,
+        members: vec![lpm_workspace::WorkspaceMember {
+            path: member_dir,
+            package: member_pkg,
+        }],
+    };
+
+    let root_snap = compute_root_override_snapshots(&workspace)
+        .expect("root snapshot must resolve against root_dir even when member shares name");
+    assert_eq!(
+        root_snap.overrides.get("root-shim").map(String::as_str),
+        Some("local-override:1.0.0")
+    );
+
+    let member_snap =
+        compute_importer_override_snapshots(&workspace, &workspace.members[0].package)
+            .expect("member $ref and catalog: local overrides must resolve against root_dir");
+    assert_eq!(
+        member_snap.overrides.get("root-shim").map(String::as_str),
+        Some("local-override:1.0.0")
+    );
+    assert_eq!(
+        member_snap.overrides.get("cat-shim").map(String::as_str),
+        Some("npm:root-shim@local-override:1.0.0")
+    );
+    assert_eq!(
+        member_snap.overrides.get("member-shim").map(String::as_str),
+        Some("local-override:2.0.0")
+    );
+}
+
+#[tokio::test]
+async fn scoped_local_override_does_not_leak_to_unrelated_parent_or_wipe_workspace_member() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let shim_ms = root.join("shims/ms");
+    let ws_ms = root.join("packages/ms");
+    std::fs::create_dir_all(&shim_ms).unwrap();
+    std::fs::create_dir_all(&ws_ms).unwrap();
+    std::fs::write(
+        shim_ms.join("package.json"),
+        r#"{"name":"ms","version":"2.1.98"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws_ms.join("package.json"),
+        r#"{"name":"ms","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    // Verify shared_cache seeding merges into an existing workspace member entry without wiping it.
+    let root_pkg = lpm_workspace::PackageJson {
+        name: Some("root".to_string()),
+        version: Some("1.0.0".to_string()),
+        overrides: HashMap::from([("debug>ms".to_string(), "link:./shims/ms".to_string())]),
+        ..Default::default()
+    };
+    let mut catalogs = Vec::new();
+    let override_state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &root_pkg,
+        workspace_root: None,
+        workspace: None,
+        project_dir: Some(&root),
+        catalog_resolutions: &mut catalogs,
+    })
+    .expect("scoped local override expands");
+
+    let shared_cache: lpm_resolver::SharedCache = Arc::new(dashmap::DashMap::new());
+    let ws_members = vec![WorkspaceMemberLink {
+        name: "ms".to_string(),
+        link_name: "ms".to_string(),
+        version: "1.0.0".to_string(),
+        package_dir: ws_ms.clone(),
+        source_dir: ws_ms.clone(),
+        optional: false,
+    }];
+    seed_workspace_resolver_cache(&shared_cache, &ws_members, &override_state.override_set);
+    seed_local_override_targets_into_cache(
+        &shared_cache,
+        &override_state.local_override_targets,
+        &override_state.override_set,
+    );
+    let cached_ms = shared_cache
+        .get(&CanonicalKey::from_dep_name("ms"))
+        .expect("ms seeded");
+    assert!(
+        cached_ms
+            .workspace_versions
+            .contains(&lpm_resolver::NpmVersion::parse("1.0.0").unwrap()),
+        "seeding a scoped local override must not wipe out an existing workspace member in shared_cache"
+    );
+    assert!(
+        cached_ms.has_local_override_version(&lpm_resolver::NpmVersion::parse("2.1.98").unwrap()),
+        "scoped local override must be stored in local_override_manifests"
+    );
+    drop(cached_ms);
+
+    // End-to-end resolution: `debug` and `other` both depend on `ms@2.1.98` (also published on
+    // the registry). `debug>ms: link:./shims/ms` must rewrite ONLY `debug`'s `ms@2.1.98`, leaving
+    // `other`'s `ms@2.1.98` as a registry package with its tarball URL and integrity intact.
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/debug"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "debug",
+            "dist-tags": { "latest": "4.3.4" },
+            "versions": {
+                "4.3.4": {
+                    "name": "debug",
+                    "version": "4.3.4",
+                    "dependencies": { "ms": "^2.0.0" },
+                    "dist": {
+                        "tarball": format!("{}/debug/-/debug-4.3.4.tgz", server.uri()),
+                        "integrity": "sha512-debug"
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/other"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "other",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "other",
+                    "version": "1.0.0",
+                    "dependencies": { "ms": "2.1.98" },
+                    "dist": {
+                        "tarball": format!("{}/other/-/other-1.0.0.tgz", server.uri()),
+                        "integrity": "sha512-other"
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ms"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "ms",
+            "dist-tags": { "latest": "2.1.98" },
+            "versions": {
+                "2.1.98": {
+                    "name": "ms",
+                    "version": "2.1.98",
+                    "dist": {
+                        "tarball": format!("{}/ms/-/ms-2.1.98.tgz", server.uri()),
+                        "integrity": "sha512-registry-ms"
+                    }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Arc::new(
+        lpm_registry::RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let resolve_cache: lpm_resolver::SharedCache = Arc::new(dashmap::DashMap::new());
+    seed_local_override_targets_into_cache(
+        &resolve_cache,
+        &override_state.local_override_targets,
+        &override_state.override_set,
+    );
+    let deps = HashMap::from([
+        ("debug".to_string(), "^4.3.4".to_string()),
+        ("other".to_string(), "^1.0.0".to_string()),
+    ]);
+    let route_table = lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+    let resolved = lpm_resolver::resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        deps.clone(),
+        override_state.override_set.clone(),
+        route_table.clone(),
+        4,
+        None,
+        resolve_cache,
+        true,
+        true,
+        lpm_resolver::ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve must succeed with both scoped local shim and registry ms@2.1.98");
+
+    let install_pkgs = resolved_to_install_packages_with_workspace_members(
+        &resolved.packages,
+        &deps,
+        &resolved.root_aliases,
+        &resolved.root_resolutions,
+        &resolved.ambient_peer_installs,
+        &resolved.cache,
+        RegistrySourceContext::new(&route_table, client.as_ref()),
+        &[],
+        &override_state.local_override_targets,
+        &resolved.local_override_nodes,
+        &root,
+    )
+    .expect("rewrite must succeed");
+
+    let by_id: HashMap<_, _> = install_pkgs
+        .iter()
+        .filter_map(|p| p.instance_id.map(|id| (id, p)))
+        .collect();
+    let debug_inst = install_pkgs.iter().find(|p| p.name == "debug").unwrap();
+    let other_inst = install_pkgs.iter().find(|p| p.name == "other").unwrap();
+    let debug_ms = by_id[debug_inst.dependency_targets.get("ms").unwrap()];
+    let other_ms = by_id[other_inst.dependency_targets.get("ms").unwrap()];
+
+    assert_eq!(debug_ms.source, "link+shims/ms");
+    assert!(debug_ms.integrity.is_none());
+    assert!(
+        other_ms.source.starts_with("registry+"),
+        "unrelated parent `other` must keep registry ms@2.1.98, got: {}",
+        other_ms.source
+    );
+    assert_eq!(other_ms.integrity.as_deref(), Some("sha512-registry-ms"));
+}
+
+#[test]
+fn prepare_override_resolution_state_expands_workspace_alias_override_targets() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    let ui_dir = root.join("packages/ui");
+    std::fs::create_dir_all(&ui_dir).unwrap();
+    let root_pkg = lpm_workspace::PackageJson {
+        overrides: HashMap::from([("legacy-ui".to_string(), "workspace:@acme/ui@*".to_string())]),
+        ..Default::default()
+    };
+    let workspace = lpm_workspace::Workspace {
+        root: root.clone(),
+        root_package: root_pkg.clone(),
+        members: vec![lpm_workspace::WorkspaceMember {
+            path: ui_dir,
+            package: lpm_workspace::PackageJson {
+                name: Some("@acme/ui".to_string()),
+                version: Some("3.1.0".to_string()),
+                ..Default::default()
+            },
+        }],
+    };
+    let mut catalogs = Vec::new();
+    let state = prepare_override_resolution_state(OverrideResolutionInput {
+        package: &root_pkg,
+        workspace_root: Some(&root_pkg),
+        workspace: Some(&workspace),
+        project_dir: Some(&root),
+        catalog_resolutions: &mut catalogs,
+    })
+    .expect("workspace alias override must expand");
+    assert_eq!(
+        state.overrides.get("legacy-ui").map(String::as_str),
+        Some("npm:@acme/ui@workspace:3.1.0")
+    );
 }
 
 fn catalog_resolution(
@@ -5535,4 +6401,108 @@ fn enforce_block_exotic_subdeps_rejects_tampered_lockfile_transitive_exotic_entr
         true,
     )
     .expect("workspace member declaring file: tarball and sibling git dep must allow both rows");
+}
+
+#[test]
+fn locked_versions_partitions_workspace_memo_by_route_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let member_a = root.join("packages/a");
+    let member_b = root.join("packages/b");
+    std::fs::create_dir_all(&member_a).unwrap();
+    std::fs::create_dir_all(&member_b).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member_a.join("package.json"),
+        r#"{"name":"a","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member_b.join("package.json"),
+        r#"{"name":"b","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let lockfile_path = root.join(lpm_lockfile::LOCKFILE_NAME);
+    let mut lockfile = current_leaf_lockfile(
+        "pkg-npm",
+        "1.0.0",
+        &format!("registry+{}", lpm_common::NPM_REGISTRY_URL),
+    );
+    let mut custom =
+        current_leaf_lockfile("pkg-custom", "2.0.0", "registry+https://custom.example");
+    lockfile.root_resolutions.extend(custom.root_resolutions);
+    lockfile.add_package(custom.packages.remove(0));
+    lockfile.write_all(&lockfile_path).unwrap();
+
+    let client = RegistryClient::new();
+    let default_routes = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+    let custom_npmrc =
+        lpm_registry::NpmrcConfig::parse("registry=https://custom.example\n", "test", &|_| None);
+    let custom_routes = RouteTable::new(lpm_registry::RouteMode::Direct, custom_npmrc).unwrap();
+
+    let versions_a =
+        super::super::locked_versions(&member_a, &lockfile_path, &default_routes, &client);
+    let versions_b =
+        super::super::locked_versions(&member_b, &lockfile_path, &custom_routes, &client);
+
+    assert_eq!(
+        versions_a
+            .get(&lpm_resolver::CanonicalKey::npm("pkg-npm"))
+            .map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        Some(vec!["1.0.0".to_string()])
+    );
+    assert!(
+        versions_a
+            .get(&lpm_resolver::CanonicalKey::npm("pkg-custom"))
+            .is_none(),
+        "default routes must filter out custom-registry packages"
+    );
+    assert_eq!(
+        versions_b
+            .get(&lpm_resolver::CanonicalKey::npm("pkg-custom"))
+            .map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>()),
+        Some(vec!["2.0.0".to_string()]),
+        "custom routes must keep custom-registry packages instead of reusing member A's memoized set"
+    );
+    assert!(
+        versions_b
+            .get(&lpm_resolver::CanonicalKey::npm("pkg-npm"))
+            .is_none(),
+        "custom routes must filter out public-npm packages"
+    );
+}
+
+#[test]
+fn locked_importer_resolution_mode_matches_reads_metadata_shared() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        r#"{"name":"mode-test","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let mut lockfile = lpm_lockfile::Lockfile::default();
+    lockfile.importers.insert(
+        ".".into(),
+        lpm_lockfile::ImporterSnapshot {
+            resolution_mode: Some("lowest-direct".into()),
+            ..Default::default()
+        },
+    );
+    lockfile
+        .write_all(&dir.path().join(lpm_lockfile::LOCKFILE_NAME))
+        .unwrap();
+
+    assert!(super::super::locked_importer_resolution_mode_matches(
+        dir.path(),
+        lpm_resolver::ResolutionMode::LowestDirect,
+    ));
+    assert!(!super::super::locked_importer_resolution_mode_matches(
+        dir.path(),
+        lpm_resolver::ResolutionMode::Highest,
+    ));
 }

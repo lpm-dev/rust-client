@@ -173,6 +173,7 @@ fn edge_for_range(name: &str, range: &str) -> Edge {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     }
 }
@@ -423,6 +424,9 @@ fn picked(p: VersionPick) -> NpmVersion {
         VersionPick::BlockedByTrustPolicy { version, reason } => {
             panic!("expected Picked, got trust-policy block for {version}: {reason}")
         }
+        VersionPick::BlockedByFirewall(failure) => {
+            panic!("expected Picked, got firewall block: {failure}")
+        }
     }
 }
 
@@ -662,6 +666,53 @@ fn find_best_version_preferred_versions_still_enforces_release_age_policy() {
 }
 
 #[test]
+fn find_best_version_prefers_non_deprecated_version_in_range_and_falls_back_when_all_deprecated() {
+    let mut info = mk_info(&["1.1.0", "1.0.0"], &[]);
+    info.latest_version = Some(NpmVersion::parse("1.1.0").unwrap());
+    info.preferred_latest = Some(NpmVersion::parse("1.1.0").unwrap());
+    info.mark_version_deprecated_for_test(&NpmVersion::parse("1.1.0").unwrap());
+
+    let canonical = CanonicalKey::npm("dep-pref");
+    let caret = NpmRange::parse("^1.0.0").unwrap();
+    assert!(
+        !info.preferred_latest_satisfies(&caret),
+        "preferred_latest_satisfies must reject a deprecated latest for range queries"
+    );
+    assert_eq!(
+        picked(find_best_version(&info, &caret)).to_string(),
+        "1.0.0",
+        "range resolution must skip deprecated 1.1.0 in favor of non-deprecated 1.0.0"
+    );
+    assert_eq!(
+        picked(find_best_version(&info, &NpmRange::parse("1.1.0").unwrap())).to_string(),
+        "1.1.0",
+        "explicit exact pin must still pick deprecated 1.1.0"
+    );
+    assert_eq!(
+        picked(find_best_version(
+            &info,
+            &NpmRange::parse("^1.1.0").unwrap()
+        ))
+        .to_string(),
+        "1.1.0",
+        "range matching only deprecated versions must still fall back to 1.1.0"
+    );
+
+    let mut preferred = crate::PreferredVersionMap::new();
+    preferred.insert(canonical.clone(), vec![NpmVersion::parse("1.1.0").unwrap()]);
+    let policy = ResolverPolicy::default()
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)));
+    assert_eq!(
+        picked(find_best_version_with_policy(
+            &canonical, &info, &caret, &policy
+        ))
+        .to_string(),
+        "1.1.0",
+        "locked preferred version 1.1.0 must remain pinned even if deprecated"
+    );
+}
+
+#[test]
 fn find_best_version_lowest_direct_honors_explicit_dist_tag_and_ignores_implicit_latest() {
     let mut info = mk_info(&["2.0.0", "1.5.0", "1.0.0"], &[]);
     info.latest_version = Some(NpmVersion::parse("1.5.0").unwrap());
@@ -770,6 +821,7 @@ async fn preferred_tree_compatible_version_reuses_cached_subtree_status_for_trus
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     let policy = ResolverPolicy::new(0, TrustPolicyMode::NoDowngrade);
@@ -806,6 +858,7 @@ async fn preferred_tree_compatible_version_skips_subtree_walk_for_scoped_release
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     let policy = ResolverPolicy::with_cutoff_unix_and_release_age_packages(
@@ -843,6 +896,7 @@ async fn preferred_tree_compatible_version_skips_subtree_walk_for_transitive_edg
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     let policy = ResolverPolicy::with_cutoff_unix(86_400, 1_735_776_000, Default::default());
@@ -888,6 +942,7 @@ async fn preferred_tree_compatible_version_uses_bounded_release_age_lookahead() 
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     let policy = ResolverPolicy::with_cutoff_unix(86_400, 1_735_776_000, TrustPolicyMode::Off);
@@ -1491,6 +1546,7 @@ fn process_edge_reuses_node_when_edges_select_the_same_version() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     });
 
@@ -1539,6 +1595,7 @@ fn transitive_edge_prefers_a_satisfying_root_selection_over_its_newer_natural_ta
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
 
@@ -1574,6 +1631,7 @@ fn unchanged_override_selection_does_not_reuse_a_different_satisfying_root_versi
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
 
@@ -1609,6 +1667,7 @@ fn overlapping_range_targets(broad_first: bool) -> (String, String) {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     let broad = Edge {
@@ -1619,6 +1678,7 @@ fn overlapping_range_targets(broad_first: bool) -> (String, String) {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     let edges = if broad_first {
@@ -1677,6 +1737,7 @@ fn process_edge_records_work_stats_for_allocation_and_reuse() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     process_edge(&reuse_edge, &info, &mut state).unwrap();
@@ -1813,6 +1874,7 @@ fn process_edge_emits_selected_package_event_only_for_new_nodes() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     process_edge(&reuse_edge, &info, &mut state).unwrap();
@@ -1859,6 +1921,7 @@ fn process_edge_allocates_second_version_on_incompatible_range() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     });
 
@@ -2088,6 +2151,7 @@ fn process_edge_path_selector_splits_two_parents() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     });
     // Root edge second — must allocate natural 4.17.21, NOT reuse
@@ -2100,6 +2164,7 @@ fn process_edge_path_selector_splits_two_parents() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     });
 
@@ -2214,6 +2279,7 @@ fn process_edge_path_selector_does_not_leak_to_sibling_parent() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     });
     // Redux's lodash edge second (no path-selector match, must
@@ -2226,6 +2292,7 @@ fn process_edge_path_selector_does_not_leak_to_sibling_parent() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     });
 
@@ -2966,6 +3033,7 @@ fn mk_peer_req(
         range: NpmRange::parse(range).unwrap(),
         optional,
         range_overridden: false,
+        from_local_override: false,
     }
 }
 
@@ -3043,6 +3111,7 @@ fn process_edge_reuses_existing_node_for_the_natural_target_version() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     let info = mk_info(&["1.9.0", "1.2.0"], &[]);
@@ -3071,6 +3140,7 @@ fn root_edge_allocates_best_version_when_only_lower_existing_version_satisfies_r
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     let info = mk_info(&["1.9.0", "1.2.0"], &[]);
@@ -5413,6 +5483,7 @@ fn handle_no_version_optional_skips() {
         behavior: DepBehavior {
             peer: false,
             optional: true,
+            from_local_override: false,
         },
     };
     let mut state = ResolveState::new(HashMap::new(), OverrideSet::empty());
@@ -5431,6 +5502,7 @@ fn handle_no_version_optional_platform_filtered_increments_counter() {
         behavior: DepBehavior {
             peer: false,
             optional: true,
+            from_local_override: false,
         },
     };
     let mut state = ResolveState::new(HashMap::new(), OverrideSet::empty());
@@ -5449,6 +5521,7 @@ fn handle_no_version_required_errors() {
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     let mut state = ResolveState::new(HashMap::new(), OverrideSet::empty());
@@ -7891,6 +7964,7 @@ async fn fusion_terminates_on_optional_fetch_failure() {
         behavior: DepBehavior {
             peer: false,
             optional: true,
+            from_local_override: false,
         },
     };
     let err = ResolveError::DependencyFetch {
@@ -9819,6 +9893,7 @@ fn process_edge_defers_selected_event_under_incompatible_optional_and_promotes_o
         behavior: DepBehavior {
             peer: false,
             optional: true,
+            from_local_override: false,
         },
     };
     process_edge(&foreign_edge, &foreign_info, &mut state).unwrap();
@@ -9838,6 +9913,7 @@ fn process_edge_defers_selected_event_under_incompatible_optional_and_promotes_o
             behavior: DepBehavior {
                 peer: false,
                 optional: false,
+                from_local_override: false,
             },
         };
         process_edge(&edge, info, &mut state).unwrap();
@@ -9858,6 +9934,7 @@ fn process_edge_defers_selected_event_under_incompatible_optional_and_promotes_o
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     process_edge(&compat_edge, &compat_info, &mut state).unwrap();
@@ -9871,6 +9948,7 @@ fn process_edge_defers_selected_event_under_incompatible_optional_and_promotes_o
         behavior: DepBehavior {
             peer: false,
             optional: false,
+            from_local_override: false,
         },
     };
     process_edge(&diamond_edge, &shared_info, &mut state).unwrap();
@@ -10126,6 +10204,426 @@ async fn fusion_fetches_the_packument_for_a_range_that_waited_on_a_refused_exact
         .collect();
     assert_eq!(shared, ["1.0.1"]);
     server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_cache_persists_firewall_refusal_across_passes_for_ranges_and_exact_pins() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let packument = serde_json::json!({
+        "name": "shared",
+        "dist-tags": { "latest": "1.0.1" },
+        "versions": {
+            "1.0.0": {
+                "name": "shared",
+                "version": "1.0.0",
+                "dependencies": {},
+                "dist": {
+                    "tarball": "https://example.invalid/shared-1.0.0.tgz",
+                    "integrity": "sha512-100"
+                }
+            },
+            "1.0.1": {
+                "name": "shared",
+                "version": "1.0.1",
+                "dependencies": {},
+                "dist": {
+                    "tarball": "https://example.invalid/shared-1.0.1.tgz",
+                    "integrity": "sha512-101"
+                }
+            }
+        },
+        "time": {
+            "1.0.0": "2025-01-01T00:00:00.000Z",
+            "1.0.1": "2025-01-02T00:00:00.000Z"
+        }
+    });
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/shared/1.0.0"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "blocked_by_lpm_firewall",
+            "package": "shared@1.0.0",
+            "verdict": "malicious",
+            "reason": "the registry policy refused this download"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(packument))
+        .with_priority(5)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    let policy = ResolverPolicy::default().with_preferred_versions(Arc::new(
+        crate::PreferredVersionSet::new(AHashMap::from([(
+            CanonicalKey::npm("shared"),
+            vec![NpmVersion::new(1, 0, 0)],
+        )])),
+    ));
+
+    let pass1 = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([("shared".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::clone(&shared_cache),
+        true,
+        true,
+        policy.clone(),
+    )
+    .await
+    .expect("pass 1 should skip refused preferred 1.0.0 and resolve 1.0.1");
+    assert_eq!(pass1.packages[0].version.to_string(), "1.0.1");
+
+    // Second pass over the same shared_cache with the same preferred lockfile
+    // must remember that 1.0.0 was firewall-refused without re-picking it.
+    let pass2 = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([("shared".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::clone(&shared_cache),
+        true,
+        true,
+        policy,
+    )
+    .await
+    .expect("pass 2 over shared_cache must still skip refused 1.0.0");
+    assert_eq!(pass2.packages[0].version.to_string(), "1.0.1");
+
+    // A later pass with an explicit exact pin for the refused version must
+    // propagate the stored firewall error instead of selecting 1.0.0 from cache.
+    let pass3 = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        HashMap::from([("shared".to_string(), "1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await;
+    assert!(
+        matches!(
+            pass3,
+            Err(ResolveError::Registry {
+                failure: crate::RegistryFetchFailure::FirewallBlocked(_),
+                ..
+            })
+        ),
+        "exact pin in follow-up pass must propagate FirewallBlocked, got: {:?}",
+        pass3.err()
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn coalesced_exact_pin_on_refused_preferred_fetch_propagates_firewall_error() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let packument = |name: &str, latest: &str, versions: serde_json::Value| {
+        let time: serde_json::Map<String, serde_json::Value> = versions
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|version| {
+                (
+                    version.clone(),
+                    serde_json::json!("2025-01-01T00:00:00.000Z"),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": latest },
+            "versions": versions,
+            "time": time
+        })
+    };
+    let manifest = |name: &str, version: &str, deps: serde_json::Value| {
+        serde_json::json!({
+            "name": name,
+            "version": version,
+            "dependencies": deps,
+            "dist": {
+                "tarball": format!("https://example.invalid/{name}-{version}.tgz"),
+                "integrity": "sha512-test"
+            }
+        })
+    };
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+    // `ranger` resolves immediately and starts the preferred-only exact fetch `/shared/1.0.0`.
+    Mock::given(method("GET"))
+        .and(path("/ranger"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(packument(
+            "ranger",
+            "1.0.0",
+            serde_json::json!({
+                "1.0.0": manifest("ranger", "1.0.0", serde_json::json!({ "shared": "^1.0.0" }))
+            }),
+        )))
+        .mount(&server)
+        .await;
+    // `pinner` arrives while `/shared/1.0.0` is in flight so its explicit exact
+    // pin coalesces onto the preferred-only fetch.
+    Mock::given(method("GET"))
+        .and(path("/pinner"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(packument(
+                    "pinner",
+                    "1.0.0",
+                    serde_json::json!({
+                        "1.0.0": manifest("pinner", "1.0.0", serde_json::json!({ "shared": "1.0.0" }))
+                    }),
+                ))
+                .set_delay(std::time::Duration::from_millis(120)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shared/1.0.0"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({
+                    "error": "blocked_by_lpm_firewall",
+                    "package": "shared@1.0.0",
+                    "verdict": "malicious",
+                    "reason": "the registry policy refused this download"
+                }))
+                .set_delay(std::time::Duration::from_millis(350)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(packument(
+            "shared",
+            "1.0.1",
+            serde_json::json!({
+                "1.0.0": manifest("shared", "1.0.0", serde_json::json!({})),
+                "1.0.1": manifest("shared", "1.0.1", serde_json::json!({}))
+            }),
+        )))
+        .with_priority(5)
+        .mount(&server)
+        .await;
+
+    let policy = ResolverPolicy::default().with_preferred_versions(Arc::new(
+        crate::PreferredVersionSet::new(AHashMap::from([(
+            CanonicalKey::npm("shared"),
+            vec![NpmVersion::new(1, 0, 0)],
+        )])),
+    ));
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::new(
+            RegistryClient::new()
+                .with_base_url(server.uri())
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        HashMap::from([
+            ("ranger".to_string(), "^1.0.0".to_string()),
+            ("pinner".to_string(), "^1.0.0".to_string()),
+        ]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        policy,
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(ResolveError::Registry {
+                failure: crate::RegistryFetchFailure::FirewallBlocked(_),
+                ..
+            })
+        ),
+        "coalesced explicit exact pin must propagate FirewallBlocked instead of selecting 1.0.0, got: {:?}",
+        result.err()
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn range_matching_only_firewall_refused_version_surfaces_firewall_error() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/only-blocked/1.0.0"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "blocked_by_lpm_firewall",
+            "package": "only-blocked@1.0.0",
+            "verdict": "malicious",
+            "reason": "the registry policy refused this download"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/only-blocked"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "only-blocked",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "only-blocked",
+                    "version": "1.0.0",
+                    "dependencies": {},
+                    "dist": {
+                        "tarball": "https://example.invalid/only-blocked-1.0.0.tgz",
+                        "integrity": "sha512-only"
+                    }
+                }
+            },
+            "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
+        })))
+        .with_priority(5)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let policy = ResolverPolicy::default().with_preferred_versions(Arc::new(
+        crate::PreferredVersionSet::new(AHashMap::from([(
+            CanonicalKey::npm("only-blocked"),
+            vec![NpmVersion::new(1, 0, 0)],
+        )])),
+    ));
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::new(
+            RegistryClient::new()
+                .with_base_url(server.uri())
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        HashMap::from([("only-blocked".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        policy,
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(ResolveError::Registry {
+                failure: crate::RegistryFetchFailure::FirewallBlocked(_),
+                ..
+            })
+        ),
+        "range with only firewall-refused candidate must surface FirewallBlocked instead of NoVersionFound, got: {:?}",
+        result.err()
+    );
+    server.verify().await;
+}
+
+#[test]
+fn override_and_peer_selectors_filter_firewall_refused_versions() {
+    let mut info = mk_info(&["1.0.1", "1.0.0"], &[]);
+    info.latest_version = Some(NpmVersion::new(1, 0, 0));
+    let failure = crate::RegistryFetchFailure::FirewallBlocked(Box::new(
+        lpm_common::NpmFirewallBlockedErrorContext::registry(
+            lpm_common::NpmFirewallBlockedPackage {
+                name: "shared".to_string(),
+                version: Some("1.0.0".to_string()),
+                verdict: "malicious".to_string(),
+                reason: "the registry policy refused this download".to_string(),
+                decision_id: None,
+                match_source: None,
+                policy_group: None,
+                summary: None,
+                report_url: None,
+                block_class: None,
+                bypassable: false,
+            },
+        ),
+    ));
+    info.record_refused_exact_version(NpmVersion::new(1, 0, 0), failure);
+
+    let canonical = CanonicalKey::npm("shared");
+    let policy = ResolverPolicy::default();
+
+    // Override range targeting ^1.0.0 skips refused 1.0.0 and picks 1.0.1.
+    let empty = HashMap::new();
+    let overrides = OverrideSet::parse(
+        &HashMap::from([("shared".to_string(), "^1.0.0".to_string())]),
+        &empty,
+        &empty,
+    )
+    .unwrap();
+    let entry = overrides
+        .find_match_with_parent_version("shared", Some(&NpmVersion::new(1, 0, 1)), None, None)
+        .expect("override should match");
+    let forced = crate::provider::select_override_target_for_edge(
+        &canonical,
+        &info,
+        &entry.target,
+        &policy,
+        false,
+    )
+    .expect("override range should pick non-refused 1.0.1");
+    assert_eq!(forced, NpmVersion::new(1, 0, 1));
+
+    // Override pinned to refused 1.0.0 reports FirewallBlocked.
+    let pin_overrides = OverrideSet::parse(
+        &HashMap::from([("shared".to_string(), "1.0.0".to_string())]),
+        &empty,
+        &empty,
+    )
+    .unwrap();
+    let pin_entry = pin_overrides
+        .find_match_with_parent_version("shared", Some(&NpmVersion::new(1, 0, 1)), None, None)
+        .expect("pin override should match");
+    let pin_res = crate::provider::select_override_target_for_edge(
+        &canonical,
+        &info,
+        &pin_entry.target,
+        &policy,
+        false,
+    );
+    assert!(matches!(
+        pin_res,
+        Err(crate::provider::OverrideTargetRejection::FirewallBlocked(_))
+    ));
 }
 
 /// Make every file under `root` two hours past its expiry, as a cache left
@@ -12512,4 +13010,600 @@ async fn required_promotion_reaches_dependencies_queued_through_an_optional_pare
         });
         assert!(failure.to_string().contains("missing"), "{failure}");
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn non_strict_release_age_prefers_mature_version_and_falls_back_to_immature_when_needed() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/fresh-only"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "fresh-only",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": version_document_json("fresh-only", "1.0.0", &[])
+            },
+            "time": {
+                "1.0.0": "2026-12-26T00:00:00.000Z"
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/mixed-age"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "mixed-age",
+            "dist-tags": { "latest": "1.1.0" },
+            "versions": {
+                "1.0.0": version_document_json("mixed-age", "1.0.0", &[]),
+                "1.1.0": version_document_json("mixed-age", "1.1.0", &[])
+            },
+            "time": {
+                "1.0.0": "2025-01-01T00:00:00.000Z",
+                "1.1.0": "2026-12-26T00:00:00.000Z"
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let cutoff_unix = 1_760_000_000; // between 2025-01-01 and 2026-12-26
+    let strict_policy = ResolverPolicy::with_cutoff_unix(86_400, cutoff_unix, Default::default());
+    let non_strict_policy = strict_policy.clone().with_release_age_strict(false);
+
+    // Strict mode refuses `fresh-only` because its only matching version is immature.
+    let strict_err = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([("fresh-only".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        4,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        strict_policy,
+    )
+    .await
+    .err()
+    .expect("strict release age must refuse immature-only package");
+    assert!(
+        strict_err.to_string().contains("fresh-only")
+            && (strict_err.to_string().contains("release")
+                || strict_err.to_string().contains("cooldown")
+                || strict_err.to_string().contains("age")
+                || strict_err.to_string().contains("recent")),
+        "expected release-age refusal, got: {strict_err}"
+    );
+
+    // Non-strict mode still prefers mature 1.0.0 for `mixed-age` AND falls back to immature
+    // 1.0.0 for `fresh-only` instead of aborting.
+    let non_strict = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([
+            ("fresh-only".to_string(), "^1.0.0".to_string()),
+            ("mixed-age".to_string(), "^1.0.0".to_string()),
+        ]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        4,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        non_strict_policy,
+    )
+    .await
+    .expect("non-strict release age must fall back when no mature version exists");
+
+    let by_name: HashMap<String, String> = non_strict
+        .packages
+        .iter()
+        .map(|p| (p.package.canonical_name(), p.version.to_string()))
+        .collect();
+    assert_eq!(by_name.get("fresh-only").map(String::as_str), Some("1.0.0"));
+    assert_eq!(
+        by_name.get("mixed-age").map(String::as_str),
+        Some("1.0.0"),
+        "non-strict mode must still prefer mature versions when one satisfies the range"
+    );
+}
+
+#[tokio::test]
+async fn peer_drain_binds_out_of_range_optional_peer_to_installed_root_provider() {
+    let (mut state, declared, _required) = state_with_declared_react("*", OverrideSet::empty());
+    state.peer_requirements.clear();
+    let optional = push_node(&mut state, CanonicalKey::npm("optional-host"), "1.0.0");
+    state.peer_requirements.push(mk_peer_req(
+        optional,
+        "react",
+        CanonicalKey::npm("react"),
+        "^18.0.0",
+        true,
+    ));
+
+    let synthesized = drain_with_info(&mut state, mk_info_arc(&["19.1.4", "18.3.1"], &[])).await;
+    assert!(
+        synthesized.is_empty(),
+        "an out-of-range optional peer must not synthesize a second copy"
+    );
+    assert_eq!(
+        state
+            .peer_bindings
+            .get(&optional)
+            .and_then(|bindings| bindings.get("react")),
+        Some(&declared),
+        "an out-of-range optional peer must bind to the installed root provider"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn unconditional_and_alias_local_overrides_resolve_for_published_and_unpublished_packages() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+
+    // `ms` IS published on the registry at 1.0.0 (does not satisfy ^2.0.0),
+    // while `unpub-pkg` and `custom-alias` are unpublished (404 on registry).
+    Mock::given(method("GET"))
+        .and(path("/ms"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "ms",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": version_document_json("ms", "1.0.0", &[])
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/unpub-pkg"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/old-ms"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/custom-alias"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+
+    let make_local_wrapper = |version_str: &str, unconditional: bool| {
+        let ver = NpmVersion::parse(version_str).unwrap();
+        let local_info = CachedPackageInfo::from_manifest_versions(
+            Some("1970-01-01T00:00:00.000Z".to_string()),
+            true,
+            false,
+            HashSet::new(),
+            HashSet::from([ver.clone()]),
+            true,
+            None,
+            vec![crate::provider::ManifestVersion {
+                version: ver,
+                dependencies: Vec::new(),
+                peer_dependencies: Vec::new(),
+                node_engine: None,
+                platform: None,
+                dist: Default::default(),
+            }],
+        );
+        let mut wrapper = CachedPackageInfo::empty();
+        wrapper.versions_complete = unconditional;
+        wrapper.trust_metadata_complete = unconditional;
+        wrapper.release_metadata_complete = unconditional;
+        wrapper.platform_metadata_complete = unconditional;
+        wrapper.local_override_manifests = Some(Arc::new(local_info));
+        Arc::new(wrapper)
+    };
+
+    let overrides = OverrideSet::parse(
+        &HashMap::from([
+            ("ms".to_string(), "local-override:2.1.98".to_string()),
+            ("unpub-pkg".to_string(), "local-override:1.0.0".to_string()),
+            (
+                "old-ms".to_string(),
+                "npm:custom-alias@local-override:3.0.0".to_string(),
+            ),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .expect("local-override targets parse");
+
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    shared_cache.insert(CanonicalKey::npm("ms"), make_local_wrapper("2.1.98", true));
+    shared_cache.insert(
+        CanonicalKey::npm("unpub-pkg"),
+        make_local_wrapper("1.0.0", true),
+    );
+    shared_cache.insert(
+        CanonicalKey::npm("custom-alias"),
+        make_local_wrapper("3.0.0", false),
+    );
+
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        HashMap::from([
+            ("ms".to_string(), "^2.0.0".to_string()),
+            ("unpub-pkg".to_string(), "^1.0.0".to_string()),
+            ("old-ms".to_string(), "^1.0.0".to_string()),
+        ]),
+        overrides,
+        RouteTable::from_mode_only(RouteMode::Direct),
+        4,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("published, unpublished, and aliased local overrides must all resolve");
+
+    let by_name: HashMap<String, &crate::ResolvedPackage> = result
+        .packages
+        .iter()
+        .map(|p| (p.package.canonical_name(), p))
+        .collect();
+    assert_eq!(by_name["ms"].version.to_string(), "2.1.98");
+    assert!(
+        result
+            .local_override_nodes
+            .contains(&by_name["ms"].resolution_id)
+    );
+    assert_eq!(by_name["unpub-pkg"].version.to_string(), "1.0.0");
+    assert!(
+        result
+            .local_override_nodes
+            .contains(&by_name["unpub-pkg"].resolution_id)
+    );
+    assert_eq!(by_name["custom-alias"].version.to_string(), "3.0.0");
+    assert!(
+        result
+            .local_override_nodes
+            .contains(&by_name["custom-alias"].resolution_id)
+    );
+    assert_eq!(
+        result.root_aliases.get("old-ms").map(String::as_str),
+        Some("custom-alias")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn workspace_override_resolves_workspace_member_instead_of_same_version_scoped_local_override()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+
+    for (name, deps) in [
+        ("debug", &[("ms", "^1.0.0")][..]),
+        ("other", &[("ms", "^1.0.0")][..]),
+        ("ws-only-dep", &[][..]),
+        ("shim-only-dep", &[][..]),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": name,
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": version_document_json(name, "1.0.0", deps)
+                }
+            })))
+            .mount(&server)
+            .await;
+    }
+
+    let ver = NpmVersion::parse("1.0.0").unwrap();
+    let ws_ms = CachedPackageInfo::from_manifest_versions(
+        Some("1970-01-01T00:00:00.000Z".to_string()),
+        true,
+        true,
+        HashSet::new(),
+        HashSet::from([ver.clone()]),
+        true,
+        None,
+        vec![crate::provider::ManifestVersion {
+            version: ver.clone(),
+            dependencies: vec![crate::provider::ManifestDependency {
+                name: "ws-only-dep".to_string(),
+                range: "^1.0.0".to_string(),
+                alias: None,
+                optional: false,
+                bundled: false,
+            }],
+            peer_dependencies: Vec::new(),
+            node_engine: None,
+            platform: None,
+            dist: Default::default(),
+        }],
+    );
+    let local_ms = CachedPackageInfo::from_manifest_versions(
+        Some("1970-01-01T00:00:00.000Z".to_string()),
+        true,
+        false,
+        HashSet::new(),
+        HashSet::from([ver.clone()]),
+        true,
+        None,
+        vec![crate::provider::ManifestVersion {
+            version: ver,
+            dependencies: vec![crate::provider::ManifestDependency {
+                name: "shim-only-dep".to_string(),
+                range: "^1.0.0".to_string(),
+                alias: None,
+                optional: false,
+                bundled: false,
+            }],
+            peer_dependencies: Vec::new(),
+            node_engine: None,
+            platform: None,
+            dist: Default::default(),
+        }],
+    );
+    let mut combined_ms = ws_ms;
+    combined_ms.preserve_workspace_versions = true;
+    combined_ms.local_override_manifests = Some(Arc::new(local_ms));
+
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    shared_cache.insert(CanonicalKey::npm("ms"), Arc::new(combined_ms));
+
+    let overrides = OverrideSet::parse(
+        &HashMap::from([
+            ("debug>ms".to_string(), "local-override:1.0.0".to_string()),
+            ("other>ms".to_string(), "workspace:1.0.0".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .expect("both workspace and local-override rules parse");
+
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        HashMap::from([
+            ("debug".to_string(), "^1.0.0".to_string()),
+            ("other".to_string(), "^1.0.0".to_string()),
+        ]),
+        overrides,
+        RouteTable::from_mode_only(RouteMode::Direct),
+        4,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("workspace member and same-version local shim must coexist cleanly");
+
+    let by_id: HashMap<lpm_common::ResolutionNodeId, &crate::ResolvedPackage> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let debug = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "debug")
+        .unwrap();
+    let other = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "other")
+        .unwrap();
+    let debug_ms_id = debug.dependency_targets["ms"];
+    let other_ms_id = other.dependency_targets["ms"];
+
+    assert_ne!(
+        debug_ms_id, other_ms_id,
+        "scoped local override and workspace member at 1.0.0 must be distinct nodes"
+    );
+    assert!(
+        result.local_override_nodes.contains(&debug_ms_id),
+        "debug>ms must resolve to local override node"
+    );
+    assert!(
+        !result.local_override_nodes.contains(&other_ms_id),
+        "other>ms: workspace:* must resolve to the workspace member, NOT the local shim"
+    );
+    assert!(
+        by_id[&debug_ms_id]
+            .dependencies
+            .iter()
+            .any(|(name, _)| name == "shim-only-dep")
+    );
+    assert!(
+        by_id[&other_ms_id]
+            .dependencies
+            .iter()
+            .any(|(name, _)| name == "ws-only-dep")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scoped_local_peer_override_resolves_locally_without_leaking_to_unrelated_peer() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+
+    Mock::given(method("GET"))
+        .and(path("/host-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "host-a",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "host-a",
+                    "version": "1.0.0",
+                    "peerDependencies": { "ms": "^2.0.0" }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/host-b"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "host-b",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "host-b",
+                    "version": "1.0.0",
+                    "peerDependencies": { "ms": "^2.0.0" }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ms"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "ms",
+            "dist-tags": { "latest": "2.1.3" },
+            "versions": {
+                "2.1.3": version_document_json("ms", "2.1.3", &[])
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shim-peer-dep"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "shim-peer-dep",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": version_document_json("shim-peer-dep", "1.0.0", &[])
+            }
+        })))
+        .mount(&server)
+        .await;
+
+    let local_ver = NpmVersion::parse("2.1.98").unwrap();
+    let local_info = CachedPackageInfo::from_manifest_versions(
+        Some("1970-01-01T00:00:00.000Z".to_string()),
+        true,
+        false,
+        HashSet::new(),
+        HashSet::from([local_ver.clone()]),
+        true,
+        None,
+        vec![crate::provider::ManifestVersion {
+            version: local_ver,
+            dependencies: vec![crate::provider::ManifestDependency {
+                name: "shim-peer-dep".to_string(),
+                range: "^1.0.0".to_string(),
+                alias: None,
+                optional: false,
+                bundled: false,
+            }],
+            peer_dependencies: Vec::new(),
+            node_engine: None,
+            platform: None,
+            dist: Default::default(),
+        }],
+    );
+    let mut wrapper = CachedPackageInfo::empty();
+    wrapper.versions_complete = false;
+    wrapper.local_override_manifests = Some(Arc::new(local_info));
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    shared_cache.insert(CanonicalKey::npm("ms"), Arc::new(wrapper));
+
+    let overrides = OverrideSet::parse(
+        &HashMap::from([("host-a>ms".to_string(), "local-override:2.1.98".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .expect("scoped peer local override parses");
+
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        HashMap::from([
+            ("host-a".to_string(), "^1.0.0".to_string()),
+            ("host-b".to_string(), "^1.0.0".to_string()),
+        ]),
+        overrides,
+        RouteTable::from_mode_only(RouteMode::Direct),
+        4,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("overridden peer resolves locally while unrelated peer resolves from registry");
+
+    let by_id: HashMap<lpm_common::ResolutionNodeId, &crate::ResolvedPackage> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let host_a = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "host-a")
+        .unwrap();
+    let host_b = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "host-b")
+        .unwrap();
+    let host_a_ms = host_a.peer_targets["ms"];
+    let host_b_ms = host_b.peer_targets["ms"];
+
+    assert_eq!(by_id[&host_a_ms].version.to_string(), "2.1.98");
+    assert!(
+        result.local_override_nodes.contains(&host_a_ms),
+        "host-a>ms peer must resolve to the local override node"
+    );
+    assert!(
+        by_id[&host_a_ms]
+            .dependencies
+            .iter()
+            .any(|(name, _)| name == "shim-peer-dep")
+    );
+    assert_eq!(
+        by_id[&host_b_ms].version.to_string(),
+        "2.1.3",
+        "unrelated peer host-b must resolve from registry and NOT pick up host-a's scoped local override"
+    );
+    assert!(
+        !result.local_override_nodes.contains(&host_b_ms),
+        "unrelated peer host-b must not bind to a local_override_node"
+    );
 }

@@ -387,7 +387,7 @@ async fn dev_executes_patched_compatibility_copy() {
         );
         let root = project
             .path()
-            .join("node_modules/.lpm/compat")
+            .join("node_modules/.lpm")
             .canonicalize()
             .unwrap();
         let package = project

@@ -1,3 +1,16 @@
+/// Writes a human-mode audit diagnostic line to stderr without panicking on a
+/// closed stderr stream so fail-policy exit checks always run.
+macro_rules! audit_eprintln {
+    () => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock());
+    }};
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
 pub mod cache;
 pub mod discovery;
 pub mod inventory;
@@ -225,6 +238,7 @@ pub async fn run(
                 crate::commands::query::QueryEvalOptions {
                     keep_omitted_rows: true,
                     populate_lpm_dependencies: true,
+                    include_workspace_members: true,
                 },
             )
             .await?;
@@ -244,6 +258,9 @@ pub async fn run(
         None => (None, None),
     };
 
+    let skip_behavioral = matches!(fail_policy, FailPolicy::Vuln);
+    let require_behavioral_coverage = !matches!(fail_policy, FailPolicy::Vuln);
+
     let scan::AuditScan {
         discovery,
         lpm_packages,
@@ -260,6 +277,7 @@ pub async fn run(
         level,
         query_match_set.as_ref(),
         preloaded_audit,
+        skip_behavioral,
     )
     .await?;
 
@@ -287,10 +305,47 @@ pub async fn run(
         }
     };
     let now_unix = lpm_common::Timestamp::now().unix_seconds();
+    let has_uncovered_workspace_members = if discovery.manager == discovery::ManagerKind::Lpm
+        && !loaded_audit_config.workspace_member_roots.is_empty()
+    {
+        let merged_paths: std::collections::HashSet<&Path> = discovery
+            .workspace_members
+            .iter()
+            .map(|merged| merged.project_root.as_path())
+            .collect();
+        let mut merged_identities: Option<
+            std::collections::HashSet<lpm_workspace::DirectoryIdentity>,
+        > = None;
+        loaded_audit_config
+            .workspace_member_roots
+            .iter()
+            .any(|member_root| {
+                if merged_paths.contains(member_root.as_path()) {
+                    return false;
+                }
+                let identities = merged_identities.get_or_insert_with(|| {
+                    discovery
+                        .workspace_members
+                        .iter()
+                        .filter_map(|merged| {
+                            lpm_workspace::directory_identity(&merged.project_root)
+                        })
+                        .collect()
+                });
+                !lpm_workspace::directory_identity(member_root)
+                    .is_some_and(|identity| identities.contains(&identity))
+            })
+    } else {
+        false
+    };
     let track_unused = osv_degraded_reason.is_none()
         && query_match_set.is_none()
-        && !(loaded_audit_config.is_workspace_root_with_members
-            && discovery.manager == discovery::ManagerKind::Lpm);
+        && !has_uncovered_workspace_members;
+    let unused_ignore_skip_warning = unused_ignore_skip_warning(
+        osv_degraded_reason.is_some(),
+        query_match_set.is_some(),
+        has_uncovered_workspace_members,
+    );
     let mut ignore_eval = ignore::evaluate_audit_ignores(
         raw_osv_vulns,
         &loaded_audit_config.config,
@@ -318,7 +373,8 @@ pub async fn run(
                 0,
                 &behavioral_results,
                 &ignore_eval,
-            );
+                require_behavioral_coverage,
+            )?;
         } else {
             if let Some(match_set) = query_match_set.as_ref() {
                 install_ui::warn_untrusted(&format!(
@@ -332,10 +388,9 @@ pub async fn run(
             if ignore_options.strict_ignores
                 && !ignore_eval.unused_ignores_checked
                 && !ignore_eval.ignores_disabled
+                && let Some(warning) = unused_ignore_skip_warning
             {
-                install_ui::warn(
-                    "Unused audit ignore tracking was skipped for this scoped audit (--query or multi-member workspace root).",
-                );
+                install_ui::warn(warning);
             }
             if !ignore_eval.policy_failures.is_empty() {
                 install_ui::warn_untrusted(&format!(
@@ -360,7 +415,8 @@ pub async fn run(
             checked_lpm,
             &behavioral_results,
             &ignore_eval,
-        );
+            require_behavioral_coverage,
+        )?;
     } else {
         // Human-readable output — three-tier separation
         print_discovery_summary(&discovery);
@@ -376,10 +432,9 @@ pub async fn run(
         if ignore_options.strict_ignores
             && !ignore_eval.unused_ignores_checked
             && !ignore_eval.ignores_disabled
+            && let Some(warning) = unused_ignore_skip_warning
         {
-            install_ui::warn(
-                "Unused audit ignore tracking was skipped for this scoped audit (--query or multi-member workspace root).",
-            );
+            install_ui::warn(warning);
         }
 
         // Section 3: Suspicious behaviors (from behavioral analysis)
@@ -389,10 +444,10 @@ pub async fn run(
         if !lpm_packages.is_empty() {
             let confusion_warnings = check_dependency_confusion(&lpm_packages);
             if !confusion_warnings.is_empty() {
-                eprintln!();
-                eprintln!("  {}", install_ui::section("Dependency confusion warnings"));
+                audit_eprintln!();
+                audit_eprintln!("  {}", install_ui::section("Dependency confusion warnings"));
                 for w in &confusion_warnings {
-                    eprintln!(
+                    audit_eprintln!(
                         "  {} {} shares name with npm package {}",
                         "!".yellow(),
                         install_ui::yellow(&w.lpm_package),
@@ -414,7 +469,9 @@ pub async fn run(
         );
     }
 
-    if osv_degraded_reason.is_some() || !behavioral_results.coverage.complete {
+    if osv_degraded_reason.is_some()
+        || (require_behavioral_coverage && !behavioral_results.coverage.complete)
+    {
         return Err(LpmError::ExitCode(1));
     }
 
@@ -456,4 +513,35 @@ pub async fn run(
     }
 
     Ok(())
+}
+
+fn unused_ignore_skip_warning(
+    osv_degraded: bool,
+    has_query: bool,
+    has_uncovered_workspace_members: bool,
+) -> Option<&'static str> {
+    match (osv_degraded, has_query, has_uncovered_workspace_members) {
+        (false, false, false) => None,
+        (true, false, false) => Some(
+            "Unused audit ignore tracking was skipped because OSV vulnerability lookup was degraded.",
+        ),
+        (false, true, false) => {
+            Some("Unused audit ignore tracking was skipped for this scoped audit (--query).")
+        }
+        (false, false, true) => Some(
+            "Unused audit ignore tracking was skipped because some workspace members were not covered by this audit.",
+        ),
+        (true, true, false) => Some(
+            "Unused audit ignore tracking was skipped (OSV lookup degraded; scoped --query audit).",
+        ),
+        (true, false, true) => Some(
+            "Unused audit ignore tracking was skipped (OSV lookup degraded; some workspace members were not covered).",
+        ),
+        (false, true, true) => Some(
+            "Unused audit ignore tracking was skipped (scoped --query audit; some workspace members were not covered).",
+        ),
+        (true, true, true) => Some(
+            "Unused audit ignore tracking was skipped (OSV lookup degraded; scoped --query audit; some workspace members were not covered).",
+        ),
+    }
 }

@@ -64,6 +64,18 @@ impl LpmDependencyProvider {
         );
     }
 
+    pub(super) fn has_local_override_selection(
+        &self,
+        package: &ResolverPackage,
+        version: &NpmVersion,
+    ) -> bool {
+        let guard = self.local_override_selections.lock();
+        !guard.is_empty()
+            && guard
+                .values()
+                .any(|(child, forced)| child == package && forced == version)
+    }
+
     /// Pick a policy-allowed version within the supplied constraint.
     pub(super) fn pick_natural_version(
         &self,
@@ -74,8 +86,29 @@ impl LpmDependencyProvider {
         let info = self.cache.get(&key)?;
         let info = info.value();
 
+        if let Some(singleton) = range.as_singleton()
+            && self.has_local_override_selection(package, singleton)
+        {
+            return Some(singleton.clone());
+        }
+
         let preferred_locked = self.policy.preferred_versions_for(&key);
-        if let Some(preferred) = preferred_locked {
+        let is_exact_singleton = range.as_singleton().is_some();
+        let prefer_non_deprecated = info.has_deprecated_versions() && !is_exact_singleton;
+        let allowed_for = |v: &NpmVersion, relax_age: bool| {
+            if relax_age {
+                super::policy::version_allowed_by_policy_non_strict_fallback(
+                    &key,
+                    info,
+                    v,
+                    &self.policy,
+                )
+            } else {
+                version_allowed_by_policy(&key, info, v, &self.policy)
+            }
+        };
+        let pick_preferred = |relax_age: bool| -> Option<NpmVersion> {
+            let preferred = preferred_locked?;
             for version in preferred {
                 if !info.contains_version(version) {
                     continue;
@@ -83,36 +116,64 @@ impl LpmDependencyProvider {
                 if !range.contains(version) {
                     continue;
                 }
-                if !version_allowed_by_policy(&key, info, version, &self.policy) {
+                if !allowed_for(version, relax_age) {
                     continue;
                 }
                 return Some(version.clone());
             }
-        }
-
-        if let Some(latest) = info.latest_version.as_ref()
-            && !preferred_locked.is_some_and(|list| list.contains(latest))
-            && range.contains(latest)
-            && version_allowed_by_policy(&key, info, latest, &self.policy)
-        {
-            return Some(latest.clone());
-        }
-
-        // Versions are sorted newest-first; first match wins.
-        for version in info.versions.iter() {
-            if info.latest_version.as_ref() == Some(version)
-                || preferred_locked.is_some_and(|list| list.contains(version))
+            None
+        };
+        let pick_pass = |allow_deprecated: bool, relax_age: bool| -> Option<NpmVersion> {
+            if let Some(latest) = info.latest_version.as_ref()
+                && !preferred_locked.is_some_and(|list| list.contains(latest))
+                && (allow_deprecated || !info.is_version_deprecated(latest))
+                && range.contains(latest)
+                && allowed_for(latest, relax_age)
             {
-                continue;
-            }
-            if !range.contains(version) {
-                continue;
-            }
-            if !version_allowed_by_policy(&key, info, version, &self.policy) {
-                continue;
+                return Some(latest.clone());
             }
 
-            return Some(version.clone());
+            // Versions are sorted newest-first; first match wins.
+            for version in info.versions.iter() {
+                if info.latest_version.as_ref() == Some(version)
+                    || preferred_locked.is_some_and(|list| list.contains(version))
+                {
+                    continue;
+                }
+                if !allow_deprecated && info.is_version_deprecated(version) {
+                    continue;
+                }
+                if !range.contains(version) {
+                    continue;
+                }
+                if !allowed_for(version, relax_age) {
+                    continue;
+                }
+
+                return Some(version.clone());
+            }
+            None
+        };
+
+        let age_passes: &[bool] = if self.policy.release_age_strict() {
+            &[false]
+        } else {
+            &[false, true]
+        };
+        for &relax_age in age_passes {
+            if let Some(version) = pick_preferred(relax_age) {
+                return Some(version);
+            }
+            if prefer_non_deprecated {
+                if let Some(version) = pick_pass(false, relax_age) {
+                    return Some(version);
+                }
+                if let Some(version) = pick_pass(true, relax_age) {
+                    return Some(version);
+                }
+            } else if let Some(version) = pick_pass(true, relax_age) {
+                return Some(version);
+            }
         }
         None
     }
@@ -145,23 +206,32 @@ impl LpmDependencyProvider {
         if self.overrides.is_empty() {
             return original;
         }
-        self.override_edges.lock().remove(&(
+        let edge_key = (
             parent.clone(),
             parent_version.clone(),
             local_name.to_string(),
-        ));
+        );
+        self.override_edges.lock().remove(&edge_key);
+        self.local_override_selections.lock().remove(&edge_key);
         let canonical = child.canonical_name();
         let natural = self.pick_natural_version(child, &original);
         let parent_name = (!parent.is_root()).then(|| parent.canonical_name());
-        let Some(entry) = self.overrides.find_match_optional(
+        let parent_ver = (!parent.is_root()).then_some(parent_version);
+        let Some(entry) = self.overrides.find_match_with_parent_version(
             &canonical,
             natural.as_ref(),
             parent_name.as_deref(),
+            parent_ver,
         ) else {
             return original;
         };
         match self.apply_override_target(child, &entry.target) {
             Ok(forced) => {
+                if entry.target.is_local_version() {
+                    self.local_override_selections
+                        .lock()
+                        .insert(edge_key.clone(), (child.clone(), forced.clone()));
+                }
                 if let Some(hit) = OverrideHit::changed_selection(
                     entry,
                     canonical,
@@ -169,14 +239,9 @@ impl LpmDependencyProvider {
                     &forced,
                     parent_name.as_deref(),
                 ) {
-                    let hit =
-                        hit.with_parent_version((!parent.is_root()).then_some(parent_version));
+                    let hit = hit.with_parent_version(parent_ver);
                     self.override_edges.lock().insert(
-                        (
-                            parent.clone(),
-                            parent_version.clone(),
-                            local_name.to_string(),
-                        ),
+                        edge_key,
                         PendingOverride {
                             child: child.clone(),
                             hit,
@@ -196,6 +261,20 @@ impl LpmDependencyProvider {
                 original
             }
         }
+    }
+
+    pub(crate) fn selected_local_override_packages(
+        &self,
+        solution: &PubGrubSolution,
+    ) -> HashSet<(ResolverPackage, NpmVersion)> {
+        self.local_override_selections
+            .lock()
+            .iter()
+            .filter(|((parent, parent_version, _), (child, forced))| {
+                solution.get(parent) == Some(parent_version) && solution.get(child) == Some(forced)
+            })
+            .map(|(_, (child, forced))| (child.clone(), forced.clone()))
+            .collect()
     }
 
     pub(super) fn selected_override_hits(&self, solution: &PubGrubSolution) -> Vec<OverrideHit> {
@@ -436,7 +515,8 @@ impl DependencyProvider for LpmDependencyProvider {
 
                 let range =
                     self.effective_dependency_range(package, version, dep_name, &pkg, range);
-                if edge_is_optional && !available.iter().any(|version| range.contains(version)) {
+                if edge_is_optional && !self.range_has_selectable_version(&pkg, &range, &available)
+                {
                     tracing::debug!(
                         "optional root dep {dep_name}@{range_str} has no matching version; skipping"
                     );
@@ -467,11 +547,19 @@ impl DependencyProvider for LpmDependencyProvider {
                     )));
                 }
             };
-            let selected_from_workspace = info.workspace_versions.contains(version);
-            let dependencies = match crate::effective_deps::effective_dependencies(&info, version) {
-                Some(dependencies) => dependencies,
-                None => return Ok(Dependencies::Available(DependencyConstraints::default())),
+            let is_local_override = self.has_local_override_selection(package, version);
+            let effective_info = if is_local_override {
+                info.local_override_info().unwrap_or(&info)
+            } else {
+                &info
             };
+            let selected_from_workspace =
+                is_local_override || effective_info.workspace_versions.contains(version);
+            let dependencies =
+                match crate::effective_deps::effective_dependencies(effective_info, version) {
+                    Some(dependencies) => dependencies,
+                    None => return Ok(Dependencies::Available(DependencyConstraints::default())),
+                };
             let mut deps = Vec::with_capacity(dependencies.len());
             let mut bundled_count = 0usize;
             for dependency in dependencies {
@@ -729,15 +817,18 @@ impl DependencyProvider for LpmDependencyProvider {
             };
 
             let range = if let Some(entry) = rescued_override {
-                self.override_edges.lock().remove(&(
-                    package.clone(),
-                    version.clone(),
-                    dep_name.clone(),
-                ));
+                let edge_key = (package.clone(), version.clone(), dep_name.clone());
+                self.override_edges.lock().remove(&edge_key);
+                self.local_override_selections.lock().remove(&edge_key);
                 let canonical = pkg.canonical_name();
                 let parent_name = (!package.is_root()).then(|| package.canonical_name());
                 match self.apply_override_target(&pkg, &entry.target) {
                     Ok(forced) => {
+                        if entry.target.is_local_version() {
+                            self.local_override_selections
+                                .lock()
+                                .insert(edge_key.clone(), (pkg.clone(), forced.clone()));
+                        }
                         if let Some(hit) = OverrideHit::changed_selection(
                             &entry,
                             canonical,
@@ -748,7 +839,7 @@ impl DependencyProvider for LpmDependencyProvider {
                             let hit =
                                 hit.with_parent_version((!package.is_root()).then_some(version));
                             self.override_edges.lock().insert(
-                                (package.clone(), version.clone(), dep_name.clone()),
+                                edge_key,
                                 PendingOverride {
                                     child: pkg.clone(),
                                     hit,
@@ -765,6 +856,7 @@ impl DependencyProvider for LpmDependencyProvider {
                                 | OverrideTargetRejection::MissingReleaseTime
                                 | OverrideTargetRejection::NewerThanKeptDocument
                                 | OverrideTargetRejection::TrustPolicy(_)
+                                | OverrideTargetRejection::FirewallBlocked(_)
                         );
                         tracing::warn!(
                             "override {} could not select target {} for {}: {}",
@@ -797,7 +889,7 @@ impl DependencyProvider for LpmDependencyProvider {
             } else {
                 self.effective_dependency_range(package, version, dep_name, &pkg, range)
             };
-            if !available.iter().any(|version| range.contains(version)) {
+            if !self.range_has_selectable_version(&pkg, &range, &available) {
                 let host = Platform::current();
                 let shown_range = crate::spec_without_url_secrets(dep_range_str);
                 let detail = format!(

@@ -91,7 +91,10 @@ pub fn print_line(line: &str) {
     let region = region();
     match region.as_deref() {
         Some(drawn) if !drawn.is_empty() => print_above(drawn, &masked),
-        _ => eprintln!("{masked}"),
+        _ => {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "{masked}");
+        }
     }
 }
 

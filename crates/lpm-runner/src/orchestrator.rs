@@ -352,17 +352,31 @@ pub fn dashboard_owns_terminal() -> bool {
 }
 
 macro_rules! terminal_eprintln {
+    () => {
+        if !dashboard_owns_terminal() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock());
+        }
+    };
     ($($arg:tt)*) => {
         if !dashboard_owns_terminal() {
-            eprintln!($($arg)*);
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr().lock(), $($arg)*);
         }
     };
 }
 
 macro_rules! terminal_println {
+    () => {
+        if !dashboard_owns_terminal() {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout().lock());
+        }
+    };
     ($($arg:tt)*) => {
         if !dashboard_owns_terminal() {
-            println!($($arg)*);
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout().lock(), $($arg)*);
         }
     };
 }
@@ -1286,12 +1300,54 @@ fn find_available_service_port(
     }
 }
 
+fn lookup_env_key<'a>(
+    map: &'a HashMap<String, String>,
+    key: &str,
+    case_insensitive: bool,
+) -> Option<&'a str> {
+    if let Some(val) = map.get(key) {
+        return Some(val.as_str());
+    }
+    if case_insensitive {
+        map.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    } else {
+        None
+    }
+}
+
+fn parse_nonzero_port(raw: &str) -> Option<u16> {
+    raw.trim().parse::<u16>().ok().filter(|&p| p > 0)
+}
+
+fn resolve_service_env_port(
+    service_env: &HashMap<String, String>,
+    composed_vars: &HashMap<String, String>,
+    is_primary: bool,
+    inherited_shell_port: Option<u16>,
+    case_insensitive: bool,
+) -> Option<u16> {
+    let declares_service_port = lookup_env_key(service_env, "PORT", case_insensitive).is_some();
+    if !declares_service_port && !is_primary {
+        return None;
+    }
+    let composed_port =
+        lookup_env_key(composed_vars, "PORT", case_insensitive).and_then(parse_nonzero_port);
+    if is_primary {
+        composed_port.or(inherited_shell_port)
+    } else {
+        composed_port
+    }
+}
+
 fn primary_service_name(
     services: &HashMap<String, ServiceConfig>,
 ) -> Result<Option<&str>, LpmError> {
     service_graph::primary_service_name(services).map_err(LpmError::Dev)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assign_service_ports(
     project_dir: &Path,
     active_services: &HashMap<String, ServiceConfig>,
@@ -1300,6 +1356,7 @@ fn assign_service_ports(
     primary_command_port: Option<u16>,
     manage_primary_endpoint: bool,
     reserved_frontend_port: Option<u16>,
+    service_env_ports: &HashMap<String, u16>,
 ) -> Result<AssignedServicePorts, LpmError> {
     let port_overrides = port_allocation.read_overrides(project_dir);
     let configured_primary = primary_service_name(active_services)?;
@@ -1325,23 +1382,47 @@ fn assign_service_ports(
         if !needs_managed_port && config.port.is_none() {
             continue;
         }
-        let cli_port = is_primary.then_some(primary_port).flatten();
-        let command_port = is_primary.then_some(primary_command_port).flatten();
-        let requested_port = cli_port
-            .or_else(|| port_overrides.get(name).copied())
-            .or(config.port)
-            .or(command_port);
+        #[derive(Clone, Copy)]
+        enum RequestedPortSource {
+            Persistent,
+            Ephemeral,
+        }
+
+        let cli_port = is_primary
+            .then_some(primary_port)
+            .flatten()
+            .map(|p| (p, RequestedPortSource::Ephemeral));
+        let command_port = is_primary
+            .then_some(primary_command_port)
+            .flatten()
+            .map(|p| (p, RequestedPortSource::Ephemeral));
+        let env_port = service_env_ports
+            .get(name)
+            .copied()
+            .map(|p| (p, RequestedPortSource::Ephemeral));
+        let override_port = port_overrides
+            .get(name)
+            .copied()
+            .map(|p| (p, RequestedPortSource::Persistent));
+        let configured_port = config.port.map(|p| (p, RequestedPortSource::Persistent));
+        let requested = if config.port.is_some() {
+            cli_port
+                .or(override_port)
+                .or(configured_port)
+                .or(command_port)
+                .or(env_port)
+        } else {
+            cli_port.or(command_port).or(env_port).or(override_port)
+        };
+        let requested_port = requested.map(|(p, _)| p);
         let Some(port) =
             requested_port.or_else(|| needs_managed_port.then_some(HOST_ONLY_DEFAULT_PORT_START))
         else {
             continue;
         };
-        // `--port` applies to one run, and a port written into the command
-        // can't move, so neither leaves a saved assignment behind: a saved
-        // reassignment of either would replace the project's port on every
-        // later run.
-        let reassignment_is_saved =
-            cli_port.is_none() && !(command_port.is_some() && requested_port == command_port);
+        // `--port`, command-embedded ports, and env-provided `PORT` apply to
+        // the current run and must not persist a saved reassignment override.
+        let reassignment_is_saved = !matches!(requested, Some((_, RequestedPortSource::Ephemeral)));
 
         match reserve_service_port(port, &reserved_ports, port_allocation)? {
             ServicePortReservation::Conflict(reason) => {
@@ -1469,6 +1550,38 @@ pub fn run_services_with_config(
     // Topological sort
     let groups = service_graph::topological_sort(&active_services).map_err(LpmError::Dev)?;
 
+    let env_scope = crate::env_access::EnvAccessScope::current_or_new();
+    let _env_scope_binding = env_scope.bind();
+    let loaded = crate::script::resolve_and_load_env_with_schema_validation(
+        project_dir,
+        "dev",
+        options.env_mode.as_deref(),
+        config,
+        false,
+        crate::dotenv::OverridePolicy::Apply,
+    )?;
+    let _mask_guard = loaded.activate_masking();
+
+    let inherited_shell_port = std::env::var("PORT")
+        .ok()
+        .and_then(|v| parse_nonzero_port(&v));
+    let mut base_service_envs = HashMap::with_capacity(active_services.len());
+    let mut service_env_ports = HashMap::new();
+    for (name, service) in active_services.iter() {
+        let env = loaded.layers.compose_service(&service.env)?;
+        let is_primary = primary_service == Some(name.as_str());
+        if let Some(port) = resolve_service_env_port(
+            &service.env,
+            env.vars(),
+            is_primary,
+            inherited_shell_port,
+            cfg!(windows),
+        ) {
+            service_env_ports.insert(name.clone(), port);
+        }
+        base_service_envs.insert(name.clone(), env);
+    }
+
     let mut port_allocation = ports::acquire_port_allocation()?;
     let AssignedServicePorts {
         port_map,
@@ -1482,6 +1595,7 @@ pub fn run_services_with_config(
         options.primary_command_port,
         options.manage_primary_endpoint,
         options.reserved_frontend_port,
+        &service_env_ports,
     )?;
     drop(port_allocation);
     let _port_leases = port_leases;
@@ -1495,17 +1609,6 @@ pub fn run_services_with_config(
     let cross_env =
         ports::build_cross_service_env(active_services.keys(), &port_map, options.https);
 
-    let env_scope = crate::env_access::EnvAccessScope::current_or_new();
-    let _env_scope_binding = env_scope.bind();
-    let loaded = crate::script::resolve_and_load_env_with_schema_validation(
-        project_dir,
-        "dev",
-        options.env_mode.as_deref(),
-        config,
-        false,
-        crate::dotenv::OverridePolicy::Apply,
-    )?;
-    let _mask_guard = loaded.activate_masking();
     let validate_schema = !crate::script::should_skip_env_validation();
     let validator = config
         .filter(|_| validate_schema)
@@ -1513,8 +1616,10 @@ pub fn run_services_with_config(
         .map(lpm_env::EnvValidator::new);
     let mut service_paths = HashMap::with_capacity(active_services.len());
     let mut service_envs = HashMap::with_capacity(active_services.len());
-    for (name, service) in active_services.iter() {
-        let mut env = loaded.layers.compose_service(&service.env)?;
+    for name in active_services.keys() {
+        let mut env = base_service_envs.remove(name).ok_or_else(|| {
+            LpmError::Internal(format!("missing composed environment for service '{name}'"))
+        })?;
         if let Some(peer_env) = cross_env.get(name) {
             env.merge_runtime(peer_env)?;
         }
@@ -4525,6 +4630,7 @@ mod tests {
             None,
             false,
             None,
+            &HashMap::new(),
         )
         .unwrap();
         assert!(assigned.port_map.is_empty());
@@ -4836,6 +4942,7 @@ mod tests {
                 None,
                 false,
                 None,
+                &HashMap::new(),
             )
             .unwrap();
 
@@ -4876,6 +4983,7 @@ mod tests {
             None,
             false,
             None,
+            &HashMap::new(),
         )
         .unwrap();
 
@@ -4914,6 +5022,7 @@ mod tests {
             primary_command_port,
             true,
             None,
+            &HashMap::new(),
         )
         .unwrap();
 
@@ -4929,6 +5038,148 @@ mod tests {
         assert!(!busy_port_reassignment_is_saved(Some(busy), None, None));
         assert!(!busy_port_reassignment_is_saved(None, Some(busy), None));
         assert!(busy_port_reassignment_is_saved(None, None, Some(busy)));
+    }
+
+    #[test]
+    fn configured_port_reassignment_persists_even_when_env_port_matches_numerically() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let busy = listener.local_addr().unwrap().port();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let services = HashMap::from([(
+            "web".to_string(),
+            ServiceConfig {
+                command: "true".to_string(),
+                port: Some(busy),
+                primary: true,
+                ..Default::default()
+            },
+        )]);
+        let mut allocation = ports::PortAllocation::acquire_for_root_and_lease_dir(
+            lpm_common::LpmRoot::from_dir(dir.path().join(".lpm")),
+            dir.path().join("port-leases"),
+        )
+        .unwrap();
+        let service_env_ports = HashMap::from([("web".to_string(), busy)]);
+
+        let assigned = assign_service_ports(
+            dir.path(),
+            &services,
+            &mut allocation,
+            None,
+            None,
+            true,
+            None,
+            &service_env_ports,
+        )
+        .unwrap();
+
+        assert!(assigned.reassignments.contains_key("web"));
+        assert!(
+            allocation.read_overrides(dir.path()).contains_key("web"),
+            "config.port conflict reassignment must persist even when .env PORT has the same number"
+        );
+
+        // Without config.port, an ephemeral env PORT reassignment must not persist.
+        let ephemeral_dir = tempfile::TempDir::new().unwrap();
+        let ephemeral_services = HashMap::from([(
+            "web".to_string(),
+            ServiceConfig {
+                command: "true".to_string(),
+                port: None,
+                primary: true,
+                ..Default::default()
+            },
+        )]);
+        let mut ephemeral_allocation = ports::PortAllocation::acquire_for_root_and_lease_dir(
+            lpm_common::LpmRoot::from_dir(ephemeral_dir.path().join(".lpm")),
+            ephemeral_dir.path().join("port-leases"),
+        )
+        .unwrap();
+        let ephemeral_assigned = assign_service_ports(
+            ephemeral_dir.path(),
+            &ephemeral_services,
+            &mut ephemeral_allocation,
+            None,
+            None,
+            true,
+            None,
+            &service_env_ports,
+        )
+        .unwrap();
+        assert!(ephemeral_assigned.reassignments.contains_key("web"));
+        assert!(
+            !ephemeral_allocation
+                .read_overrides(ephemeral_dir.path())
+                .contains_key("web"),
+            "ephemeral env PORT conflict reassignment must not be persisted"
+        );
+    }
+
+    #[test]
+    fn resolve_service_env_port_preserves_personal_overrides_and_windows_casing() {
+        // Non-primary service declaring PORT gets the composed value (including Layer 4 override).
+        let service_env = HashMap::from([("PORT".to_string(), "4000".to_string())]);
+        let composed_with_override = HashMap::from([("PORT".to_string(), "4500".to_string())]);
+        assert_eq!(
+            resolve_service_env_port(
+                &service_env,
+                &composed_with_override,
+                false,
+                Some(9999),
+                false
+            ),
+            Some(4500),
+            "composed personal override must win over raw service.env PORT"
+        );
+
+        // If Layer 4 personal override unsets PORT on a non-primary service, do not fall back to raw or shell.
+        let composed_unset = HashMap::new();
+        assert_eq!(
+            resolve_service_env_port(&service_env, &composed_unset, false, Some(9999), false),
+            None
+        );
+
+        // Non-primary service without PORT in service.env ignores project-wide/shell PORT.
+        let empty_service_env = HashMap::new();
+        assert_eq!(
+            resolve_service_env_port(
+                &empty_service_env,
+                &composed_with_override,
+                false,
+                Some(9999),
+                false
+            ),
+            None
+        );
+
+        // Case-insensitive lookup handles lowercase `port` on Windows for both service.env and composed vars.
+        let lowercase_service_env = HashMap::from([("port".to_string(), "4000".to_string())]);
+        let lowercase_composed = HashMap::from([("port".to_string(), "4600".to_string())]);
+        assert_eq!(
+            resolve_service_env_port(
+                &lowercase_service_env,
+                &lowercase_composed,
+                false,
+                None,
+                true
+            ),
+            Some(4600)
+        );
+        assert_eq!(
+            resolve_service_env_port(
+                &empty_service_env,
+                &lowercase_composed,
+                true,
+                Some(9999),
+                true
+            ),
+            Some(4600)
+        );
+        assert_eq!(
+            resolve_service_env_port(&empty_service_env, &composed_unset, true, Some(9999), false),
+            Some(9999)
+        );
     }
 
     #[test]
@@ -4950,6 +5201,7 @@ mod tests {
             None,
             true,
             None,
+            &HashMap::new(),
         )
         .unwrap();
 
@@ -4983,11 +5235,54 @@ mod tests {
             None,
             true,
             None,
+            &HashMap::new(),
         )
         .unwrap();
 
         assert!(assigned_ports.port_map.contains_key("web"));
         assert!(!assigned_ports.port_map.contains_key("api"));
+    }
+
+    #[test]
+    fn assign_service_ports_honors_service_env_port_when_no_explicit_port_is_configured() {
+        for _ in 0..8 {
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let env_port = listener.local_addr().unwrap().port();
+            drop(listener);
+
+            let mut services = HashMap::new();
+            services.insert(
+                "web".to_string(),
+                ServiceConfig {
+                    command: "true".to_string(),
+                    primary: true,
+                    ..Default::default()
+                },
+            );
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut allocation = ports::PortAllocation::acquire_for_root_and_lease_dir(
+                lpm_common::LpmRoot::from_dir(dir.path().join(".lpm")),
+                dir.path().join("port-leases"),
+            )
+            .unwrap();
+            let service_env_ports = HashMap::from([("web".to_string(), env_port)]);
+            let assigned = assign_service_ports(
+                dir.path(),
+                &services,
+                &mut allocation,
+                None,
+                None,
+                true,
+                None,
+                &service_env_ports,
+            )
+            .unwrap();
+            if assigned.port_map.get("web") == Some(&env_port) {
+                assert!(assigned.reassignments.is_empty());
+                return;
+            }
+        }
+        panic!("the allocator moved an available env PORT eight times");
     }
 
     #[test]

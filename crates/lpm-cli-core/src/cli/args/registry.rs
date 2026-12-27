@@ -134,6 +134,10 @@ pub(crate) struct PublishArgs {
     /// Publish to a custom npm-compatible registry.
     #[arg(long = "publish-registry", value_name = "URL")]
     pub(crate) publish_registry: Option<String>,
+
+    /// Access level for npm-compatible registries ("public" or "restricted").
+    #[arg(long, value_parser = ["public", "restricted"])]
+    pub(crate) access: Option<String>,
 }
 
 #[derive(Args)]

@@ -34,7 +34,7 @@ pub(super) fn print_dry_run(
     root.security = security;
     if json_output {
         let failed = |error| {
-            crate::output::json_output_error(error, "failed to serialize add dry-run output")
+            crate::output::stdout_json_error(error, "failed to serialize add dry-run output")
         };
         warnings.extend(crate::oidc::take_spent_by_the_firewall_warning_for_document());
         let document = DryRunDocument {
@@ -44,7 +44,10 @@ pub(super) fn print_dry_run(
         let stdout = std::io::stdout();
         let mut stdout = stdout.lock();
         serde_json::to_writer_pretty(&mut stdout, &document).map_err(failed)?;
-        stdout.write_all(b"\n")?;
+        stdout
+            .write_all(b"\n")
+            .and_then(|()| stdout.flush())
+            .map_err(crate::output::stdout_io_error)?;
     } else {
         eprintln!("\n  Dry run -- no project files will be modified.\n");
         for package in std::iter::once(&root).chain(root.source_dependencies.iter()) {

@@ -1089,13 +1089,17 @@ pub(super) fn own_workspace_peer_links(
                 };
                 path_member
             } else {
-                let Some(member) = member else {
+                let target_name = lpm_workspace::parse_workspace_protocol(name, range)
+                    .map_or(name, |(target, _)| target);
+                let Some(member) = members.named(target_name) else {
                     leave_out(&format_args!("{range} names no workspace member"));
                     continue;
                 };
-                if let Err(reason) =
-                    lpm_workspace::validate_workspace_protocol_version(name, range, &member.version)
-                {
+                if let Err(reason) = lpm_workspace::validate_workspace_protocol_version(
+                    target_name,
+                    range,
+                    &member.version,
+                ) {
                     leave_out(&reason);
                     continue;
                 }
@@ -1201,7 +1205,7 @@ impl WorkspaceMemberIndex {
             } else {
                 Arc::clone(base_info)
             };
-            shared_cache.insert(key.clone(), entry);
+            lpm_resolver::insert_or_merge_cached_package_info(shared_cache, key.clone(), entry);
         }
     }
 
@@ -1694,8 +1698,10 @@ pub(super) fn extract_workspace_protocol_deps(
 
     let mut extracted = Vec::with_capacity(workspace_names.len());
     for (name, range) in &workspace_names {
+        let target_name = lpm_workspace::parse_workspace_protocol(name, range)
+            .map_or(name.as_str(), |(target, _)| target);
         let matches: Vec<_> = linkable_workspace_packages(workspace)
-            .filter(|(package, _)| package.name.as_deref() == Some(name.as_str()))
+            .filter(|(package, _)| package.name.as_deref() == Some(target_name))
             .collect();
         if matches.len() > 1 {
             let mut paths: Vec<String> = matches
@@ -1704,27 +1710,27 @@ pub(super) fn extract_workspace_protocol_deps(
                 .collect();
             paths.sort_unstable();
             return Err(LpmError::Workspace(format!(
-                "{range} references ambiguous package '{name}' declared by multiple workspace members: {}",
+                "{range} references ambiguous package '{target_name}' declared by multiple workspace members: {}",
                 paths.join(", ")
             )));
         }
         let (package, package_dir) = matches.into_iter().next().ok_or_else(|| {
             not_a_workspace_member(
                 range,
-                name,
+                target_name,
                 linkable_workspace_packages(workspace)
                     .filter_map(|(package, _)| package.name.as_deref()),
             )
         })?;
 
         let version = package.version.as_deref().unwrap_or("0.0.0").to_string();
-        validate_workspace_package_identity(name, &version)?;
-        lpm_workspace::validate_workspace_protocol_version(name, range, &version)
+        validate_workspace_package_identity(target_name, &version)?;
+        lpm_workspace::validate_workspace_protocol_version(target_name, range, &version)
             .map_err(LpmError::Workspace)?;
         let source_dir = workspace_package_link_source(package, package_dir)?;
 
         extracted.push(WorkspaceMemberLink {
-            name: name.clone(),
+            name: target_name.to_string(),
             link_name: name.clone(),
             version,
             package_dir: package_dir.to_path_buf(),
@@ -1760,12 +1766,14 @@ pub(super) fn extract_indexed_workspace_protocol_deps(
     workspace_names.sort_unstable();
     let mut extracted = Vec::with_capacity(workspace_names.len());
     for (name, range) in workspace_names {
-        let member = match members.named_checked(name) {
+        let target_name = lpm_workspace::parse_workspace_protocol(name, range)
+            .map_or(name.as_str(), |(target, _)| target);
+        let member = match members.named_checked(target_name) {
             Ok(Some(member)) => member,
             Ok(None) => {
                 return Err(not_a_workspace_member(
                     range,
-                    name,
+                    target_name,
                     members.members().iter().map(|member| member.name.as_str()),
                 ));
             }
@@ -1776,11 +1784,11 @@ pub(super) fn extract_indexed_workspace_protocol_deps(
                     .collect::<Vec<_>>()
                     .join(", ");
                 return Err(LpmError::Workspace(format!(
-                    "{range} references ambiguous package '{name}' declared by multiple workspace members: {path_list}"
+                    "{range} references ambiguous package '{target_name}' declared by multiple workspace members: {path_list}"
                 )));
             }
         };
-        lpm_workspace::validate_workspace_protocol_version(name, range, &member.version)
+        lpm_workspace::validate_workspace_protocol_version(target_name, range, &member.version)
             .map_err(LpmError::Workspace)?;
         extracted.push(WorkspaceMemberLink {
             link_name: name.clone(),
@@ -1863,19 +1871,25 @@ fn peer_selects_member(
     member: &WorkspaceMemberLink,
     catalogs: &HashMap<String, HashMap<String, String>>,
 ) -> bool {
-    if member.name != name {
-        return false;
-    }
     let Ok(resolved) = lpm_workspace::resolve_catalog_reference(name, raw_range, catalogs) else {
         return false;
     };
     let range = resolved.unwrap_or(raw_range);
     if range.starts_with("workspace:") {
-        lpm_workspace::workspace_relative_path(range).is_some()
-            || lpm_workspace::validate_workspace_protocol_version(name, range, &member.version)
-                .is_ok()
+        if lpm_workspace::workspace_relative_path(range).is_some() {
+            return member.name == name;
+        }
+        let target_name =
+            lpm_workspace::parse_workspace_protocol(name, range).map_or(name, |(target, _)| target);
+        member.name == target_name
+            && lpm_workspace::validate_workspace_protocol_version(
+                target_name,
+                range,
+                &member.version,
+            )
+            .is_ok()
     } else {
-        member_satisfies_semver_range(member, range)
+        member.name == name && member_satisfies_semver_range(member, range)
     }
 }
 
@@ -1916,6 +1930,107 @@ fn workspace_member_cache_info(
     ))
 }
 
+fn local_override_manifest_version(
+    target: &LocalOverrideTarget,
+) -> Option<(lpm_resolver::NpmVersion, lpm_resolver::ManifestVersion)> {
+    let version = lpm_resolver::NpmVersion::parse(&target.version).ok()?;
+    let dependencies = target
+        .dependencies
+        .iter()
+        .map(|(name, range, optional)| {
+            let (effective_range, alias) = match lpm_resolver::ranges::parse_npm_alias(range) {
+                Some(parsed) => (parsed.range, Some(parsed.target)),
+                None => (range.clone(), None),
+            };
+            lpm_resolver::ManifestDependency {
+                name: name.clone(),
+                range: effective_range,
+                alias,
+                optional: *optional,
+                bundled: false,
+            }
+        })
+        .collect();
+    let peer_dependencies = target
+        .peer_dependencies
+        .iter()
+        .map(|(name, range, optional)| {
+            let (effective_range, alias) = match lpm_resolver::ranges::parse_npm_alias(range) {
+                Some(parsed) => (parsed.range, Some(parsed.target)),
+                None => (range.clone(), None),
+            };
+            lpm_resolver::ManifestPeerDependency {
+                name: name.clone(),
+                range: effective_range,
+                alias,
+                optional: *optional,
+            }
+        })
+        .collect();
+    let manifest = lpm_resolver::ManifestVersion {
+        version: version.clone(),
+        dependencies,
+        peer_dependencies,
+        node_engine: None,
+        platform: None,
+        dist: lpm_resolver::CachedDistInfo {
+            published_at: Some("1970-01-01T00:00:00.000Z".to_string()),
+            published_at_unix: Some(0),
+            ..lpm_resolver::CachedDistInfo::default()
+        },
+    };
+    Some((version, manifest))
+}
+
+pub(super) fn seed_local_override_targets_into_cache(
+    shared_cache: &lpm_resolver::SharedCache,
+    targets: &[LocalOverrideTarget],
+    override_set: &lpm_resolver::OverrideSet,
+) {
+    let mut grouped: HashMap<&str, Vec<&LocalOverrideTarget>> = HashMap::new();
+    for target in targets {
+        grouped
+            .entry(target.name.as_str())
+            .or_default()
+            .push(target);
+    }
+    for (name, group) in grouped {
+        let mut versions = HashSet::new();
+        let mut manifests = Vec::new();
+        for target in group {
+            if let Some((ver, manifest)) = local_override_manifest_version(target)
+                && versions.insert(ver)
+            {
+                manifests.push(manifest);
+            }
+        }
+        if manifests.is_empty() {
+            continue;
+        }
+        let local_info = lpm_resolver::CachedPackageInfo::from_manifest_versions(
+            Some("1970-01-01T00:00:00.000Z".to_string()),
+            true,
+            false,
+            HashSet::new(),
+            versions,
+            true,
+            None,
+            manifests,
+        );
+        let unconditional = override_set
+            .unconditional_local_override(name)
+            .is_some_and(|version| local_info.workspace_versions.contains(version));
+        let mut wrapper = lpm_resolver::CachedPackageInfo::empty();
+        wrapper.versions_complete = unconditional;
+        wrapper.trust_metadata_complete = unconditional;
+        wrapper.release_metadata_complete = unconditional;
+        wrapper.platform_metadata_complete = unconditional;
+        wrapper.local_override_manifests = Some(Arc::new(local_info));
+        let key = lpm_resolver::CanonicalKey::from_dep_name(name);
+        lpm_resolver::insert_or_merge_cached_package_info(shared_cache, key, Arc::new(wrapper));
+    }
+}
+
 pub(super) fn seed_workspace_resolver_cache(
     shared_cache: &lpm_resolver::SharedCache,
     members: &[WorkspaceMemberLink],
@@ -1942,7 +2057,7 @@ pub(super) fn seed_workspace_resolver_cache(
             info.preserve_workspace_versions = true;
         }
         let key = lpm_resolver::CanonicalKey::from_dep_name(&member.name);
-        shared_cache.insert(key, Arc::new(info));
+        lpm_resolver::insert_or_merge_cached_package_info(shared_cache, key, Arc::new(info));
     }
 }
 
@@ -1954,12 +2069,13 @@ pub(super) fn validate_workspace_self_dependencies(
         return Ok(());
     };
 
-    let is_self_workspace_spec = |spec: &str| {
+    let is_self_workspace_spec = |dep_key: &str, spec: &str| {
         if !spec.starts_with("workspace:") {
             return false;
         }
         match lpm_workspace::workspace_relative_path(spec) {
-            None => true,
+            None => lpm_workspace::parse_workspace_protocol(dep_key, spec)
+                .is_some_and(|(target, _)| target == package_name),
             Some(rel) => Path::new(rel)
                 .components()
                 .all(|c| matches!(c, std::path::Component::CurDir)),
@@ -1971,45 +2087,70 @@ pub(super) fn validate_workspace_self_dependencies(
         ("peerDependencies", &pkg.peer_dependencies),
         ("optionalDependencies", &pkg.optional_dependencies),
     ] {
-        let Some(spec) = deps.get(package_name) else {
-            continue;
-        };
-        if is_self_workspace_spec(spec) {
-            return Err(LpmError::Workspace(format!(
-                "workspace member `{package_name}` depends on itself via {section}.{package_name} = `{spec}`"
-            )));
+        for (dep_key, spec) in deps {
+            if is_self_workspace_spec(dep_key, spec) {
+                return Err(LpmError::Workspace(format!(
+                    "workspace member `{package_name}` depends on itself via {section}.{dep_key} = `{spec}`"
+                )));
+            }
         }
     }
 
-    if !pkg.dependencies.contains_key(package_name)
-        && pkg
-            .dev_dependencies
-            .get(package_name)
-            .is_some_and(|spec| is_self_workspace_spec(spec))
-    {
-        install_deps.remove(package_name);
+    let dev_self_keys: Vec<String> = pkg
+        .dev_dependencies
+        .iter()
+        .filter(|(dep_key, spec)| {
+            !pkg.dependencies.contains_key(*dep_key) && is_self_workspace_spec(dep_key, spec)
+        })
+        .map(|(dep_key, _)| dep_key.clone())
+        .collect();
+    for dep_key in dev_self_keys {
+        install_deps.remove(&dep_key);
     }
 
     Ok(())
 }
 
-pub(super) fn workspace_member_source(project_dir: &Path, source_dir: &Path) -> String {
-    let source_path =
-        pathdiff::diff_paths(source_dir, project_dir).unwrap_or_else(|| source_dir.to_path_buf());
+fn relative_local_source_path(project_dir: &Path, source_dir: &Path) -> String {
+    let source_path = match (
+        crate::workspace_discovery_cache::canonicalize_cached(project_dir),
+        crate::workspace_discovery_cache::canonicalize_cached(source_dir),
+    ) {
+        (Ok(base), Ok(target)) => pathdiff::diff_paths(&target, &base),
+        _ => pathdiff::diff_paths(source_dir, project_dir),
+    }
+    .unwrap_or_else(|| source_dir.to_path_buf());
     let mut source = source_path.to_string_lossy().replace('\\', "/");
     if source.is_empty() {
         source.push('.');
     }
-    format!("directory+{source}")
+    source
+}
+
+pub(super) fn workspace_member_source(project_dir: &Path, source_dir: &Path) -> String {
+    format!(
+        "directory+{}",
+        relative_local_source_path(project_dir, source_dir)
+    )
+}
+
+pub(super) fn local_link_source(project_dir: &Path, source_dir: &Path) -> String {
+    format!(
+        "link+{}",
+        relative_local_source_path(project_dir, source_dir)
+    )
 }
 
 pub(super) fn rewrite_workspace_resolved_sources(
+    resolved: &[lpm_resolver::ResolvedPackage],
     packages: &mut [InstallPackage],
     resolver_cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
     workspace_members: &[WorkspaceMemberLink],
+    local_override_targets: &[LocalOverrideTarget],
+    local_override_nodes: &HashSet<lpm_common::ResolutionNodeId>,
     project_dir: &Path,
 ) -> Result<(), LpmError> {
-    if workspace_members.is_empty() {
+    if workspace_members.is_empty() && local_override_targets.is_empty() {
         return Ok(());
     }
     let mut members_by_name: HashMap<&str, Option<&WorkspaceMemberLink>> =
@@ -2021,22 +2162,61 @@ pub(super) fn rewrite_workspace_resolved_sources(
             .or_insert(Some(member));
     }
 
-    for package in packages {
-        let Some(Some(member)) = members_by_name.get(package.name.as_str()) else {
-            continue;
-        };
+    for (resolved_pkg, package) in resolved.iter().zip(packages.iter_mut()) {
         let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version) else {
             continue;
         };
+        if local_override_nodes.contains(&resolved_pkg.resolution_id)
+            && let Some(target) = local_override_targets.iter().find(|target| {
+                target.name == package.name
+                    && lpm_resolver::NpmVersion::parse(&target.version)
+                        .ok()
+                        .map_or(package.version == target.version, |tv| tv == version)
+            })
+        {
+            package.source = if target.is_link {
+                local_link_source(project_dir, &target.dir)
+            } else {
+                workspace_member_source(project_dir, &target.dir)
+            };
+            package.is_lpm = false;
+            package.integrity = None;
+            package.registry_signatures.clear();
+            package.registry_published_at = None;
+            package.tarball_url = None;
+            package.metadata_checked_for_tarball = false;
+            if target.is_link {
+                if let Some(linked) = read_linked_manifest_semantics(&target.dir, &package.name)? {
+                    package.platform = linked.platform;
+                    package.node_engine = linked.node_engine;
+                    package.manifest_fingerprint = Some(linked.fingerprint);
+                } else {
+                    package.platform = None;
+                    package.node_engine = None;
+                    package.manifest_fingerprint = None;
+                }
+            } else {
+                let semantics = read_local_manifest_semantics(&target.dir)?;
+                package.platform = semantics.platform;
+                package.node_engine = semantics.node_engine;
+                package.manifest_fingerprint = Some(semantics.fingerprint);
+            }
+            continue;
+        }
         let canonical = CanonicalKey::from_dep_name(&package.name);
         let selected_from_workspace = resolver_cache
             .get(&canonical)
             .is_some_and(|info| info.workspace_versions.contains(&version));
+        if !selected_from_workspace {
+            continue;
+        }
+        let Some(Some(member)) = members_by_name.get(package.name.as_str()) else {
+            continue;
+        };
         let member_version = lpm_resolver::NpmVersion::parse(&member.version).ok();
-        if !selected_from_workspace
-            || member_version
-                .as_ref()
-                .map_or(package.version != member.version, |mv| *mv != version)
+        if member_version
+            .as_ref()
+            .map_or(package.version != member.version, |mv| *mv != version)
         {
             continue;
         }
@@ -2720,7 +2900,7 @@ fn recursive_target() -> Option<RecursiveTarget> {
 }
 
 /// Whether this install runs as a target of a recursive install.
-pub(super) fn in_recursive_install() -> bool {
+pub(crate) fn in_recursive_install() -> bool {
     RECURSIVE_TARGET.try_with(|_| ()).is_ok()
 }
 

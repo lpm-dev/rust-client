@@ -52,7 +52,7 @@ pub(crate) use lpm_cli_config::{
     lpm_insights_config, lpm_skills_config, precedence, socket_config, verify_deps_config,
     workspace_concurrency_config, workspace_filter_config,
 };
-pub(crate) use lpm_cli_infra::{relay_trust, tunnel_session_auth, vercel};
+pub(crate) use lpm_cli_infra::{tunnel_session_auth, vercel};
 pub(crate) use lpm_cli_install::{
     before_config, build_state, engine_check, engine_strict_config, install_recovery,
     install_state, intelligence, linker_config, manifest_dependency, manifest_tx,
@@ -148,4 +148,25 @@ pub fn run_cli(trim_allocator: fn()) -> miette::Result<()> {
     commands::install::register_allocator_trimmer(trim_allocator);
     commands::install_host::register();
     cli::run()
+}
+
+/// Runs process-exit cleanup after the main thread unwound a stdout
+/// broken-pipe panic so active broker sessions and refreshes settle cleanly.
+pub fn cleanup_after_broken_pipe() {
+    cli::cleanup_after_broken_pipe();
+}
+
+/// Returns true when a panic message originated from a stdout broken-pipe write.
+pub fn is_stdout_broken_pipe_message(payload: &str) -> bool {
+    cli::is_stdout_broken_pipe_message(payload)
+}
+
+/// Returns true when a caught panic payload originated from a stdout broken-pipe write.
+pub fn is_stdout_broken_pipe_payload(payload: &(dyn std::any::Any + Send)) -> bool {
+    cli::is_stdout_broken_pipe_payload(payload)
+}
+
+/// Returns true when a panic hook event originated from a stdout broken-pipe write.
+pub fn is_stdout_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
+    cli::is_stdout_broken_pipe_panic(info)
 }

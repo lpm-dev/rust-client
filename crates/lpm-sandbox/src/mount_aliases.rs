@@ -34,7 +34,7 @@ pub(crate) fn refuse_state_aliases(
     );
     let mut writable: Vec<PathBuf> = Vec::new();
     for (path, access) in rules {
-        if *access == crate::landlock_rules::RuleAccess::ReadWrite
+        if access.is_writable()
             && let Ok(canonical) = std::fs::canonicalize(path)
             && !writable.contains(&canonical)
         {

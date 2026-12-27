@@ -84,6 +84,9 @@ pub(crate) struct ConfigArgs {
     ///   `lpm config lpm-insights --set false`
     #[arg(long = "set", value_name = "VALUE")]
     pub(crate) set: Option<String>,
+    /// Allow `lpm config set` to save an arbitrary custom key that LPM does not recognize.
+    #[arg(long)]
+    pub(crate) custom: bool,
 }
 
 #[derive(Args)]
@@ -133,7 +136,8 @@ pub(crate) struct AuditArgs {
   secrets  — only hardcoded secret findings from --secrets mode\n\
   all      — vulnerabilities and high/critical findings in regular mode, or secrets in --secrets mode\n\n\
 Without --fail-on, regular audits fail on vulnerabilities and critical findings.\n\
-Secret scans fail on any secret finding. Incomplete scans always fail."
+`--fail-on vuln` skips behavioral source scanning and only requires OSV/registry completeness.\n\
+Secret scans fail on any secret finding. Incomplete scans fail for the enabled scan phases."
     )]
     pub(crate) fail_on: Option<commands::audit::FailPolicy>,
 
@@ -194,10 +198,8 @@ pub(crate) struct QueryArgs {
     )]
     pub(crate) check: Option<String>,
 
-    /// Show tag details for each match. Long form only — `-V`
-    /// is reserved globally for `--version`; a duplicate short
-    /// here trips a clap structural assertion under
-    /// `clap_complete::generate`.
+    /// Show tag details for each match.
+    // Long form only: `-V` is reserved globally for `--version`.
     #[arg(long)]
     pub(crate) query_verbose: bool,
 
@@ -343,9 +345,25 @@ pub(crate) struct ApproveScriptsArgs {
         long,
         value_name = "SELECTOR",
         value_parser = commands::query::parse_query_selector,
-        conflicts_with_all = ["package", "global", "group"]
+        conflicts_with_all = ["package", "global", "group", "sync_committed"]
     )]
     pub(crate) query: Option<commands::query::QuerySelector>,
+
+    /// Review and ratify strict hash-pinned `lpm.trustedDependencies` committed in
+    /// `package.json` into this workstation's signed approval store.
+    #[arg(
+        long = "sync-committed",
+        conflicts_with_all = ["package", "list", "global", "group", "query"]
+    )]
+    pub(crate) sync_committed: bool,
+
+    /// Verify the committed approval manifest matches this SHA-256 hash before ratifying.
+    #[arg(
+        long = "trust-manifest-hash",
+        value_name = "SHA256",
+        requires = "sync_committed"
+    )]
+    pub(crate) trust_manifest_hash: Option<String>,
 }
 
 #[derive(Args)]

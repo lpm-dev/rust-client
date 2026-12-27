@@ -325,7 +325,7 @@ fn ensure_real_lpm_home(root: &LpmRoot) -> Result<(), LpmError> {
             ));
         }
     }
-    std::fs::create_dir_all(root.root())
+    ensure_owner_only_dir(root.root())
         .map_err(|error| contextual_io_error(error, "LPM home directory", root.root(), "create"))?;
     let metadata = std::fs::symlink_metadata(root.root()).map_err(|error| {
         contextual_io_error(error, "LPM home directory", root.root(), "inspect")
@@ -335,6 +335,447 @@ fn ensure_real_lpm_home(root: &LpmRoot) -> Result<(), LpmError> {
             "refusing LPM home directory that is not a real directory: {}",
             root.root().display()
         ))));
+    }
+    Ok(())
+}
+
+pub(crate) fn wrap_state_dir_io_error(
+    path: &Path,
+    err: std::io::Error,
+    inside_lpm_home: bool,
+) -> std::io::Error {
+    let kind = err.kind();
+    if !matches!(
+        kind,
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem | ErrorKind::NotFound
+    ) {
+        return err;
+    }
+    let msg = err.to_string();
+    let path_str = path.display().to_string();
+    if msg.contains(&path_str) {
+        return err;
+    }
+    if inside_lpm_home
+        && matches!(
+            kind,
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+        )
+    {
+        std::io::Error::new(
+            kind,
+            format!("cannot access {path_str}: {err} (set LPM_HOME to a writable directory)"),
+        )
+    } else {
+        std::io::Error::new(kind, format!("cannot access {path_str}: {err}"))
+    }
+}
+
+pub(crate) fn path_is_inside_lpm_home_from_env(path: &Path) -> bool {
+    LpmRoot::from_env()
+        .ok()
+        .is_some_and(|root| relative_inside_lpm_root(root.root(), path).is_some())
+}
+
+/// Create `target` inside `lpm_root` with owner-only `0o700` permissions on
+/// Unix, walking every component below `lpm_root` without following symlinks.
+///
+/// - `lpm_root` itself may be a symlink (for example `LPM_HOME` redirected to
+///   another volume); if it already exists, only group/other write bits are
+///   removed (`mode & !0o022`) so shared read-only setups keep working while
+///   blocking local tampering under loose umasks.
+/// - Missing parents above `lpm_root` are created with the process's normal
+///   umask; `lpm_root` itself is created `0o700` when absent.
+/// - Every subdirectory under `lpm_root` (`store`, `security`, locks, etc.) is
+///   created non-recursively and tightened to `0o700` via `O_DIRECTORY |
+///   O_NOFOLLOW | O_CLOEXEC` + `fchmod`, so no intermediate symlink can ever
+///   be traversed or chmodded.
+/// - If `target` lies outside `lpm_root`, missing directories are created
+///   without altering permissions on pre-existing external directories.
+pub fn ensure_owner_only_state_dir(lpm_root: &Path, target: &Path) -> std::io::Result<()> {
+    let Some(rel) = relative_inside_lpm_root(lpm_root, target) else {
+        return std::fs::create_dir_all(target)
+            .map_err(|e| wrap_state_dir_io_error(target, e, false));
+    };
+    let resolved_root = ensure_lpm_root_not_group_or_world_writable(lpm_root)?;
+    #[cfg(unix)]
+    {
+        let mut cursor = resolved_root;
+        for component in rel.components() {
+            match component {
+                Component::CurDir => continue,
+                Component::Normal(segment) => {
+                    cursor.push(segment);
+                    create_single_dir_owner_only(&cursor, || true)?;
+                    tighten_dir_if_owned(&cursor, 0o700, 0o077, || true)?;
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing non-normalized path component under LPM state dir: {}",
+                            target.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let dest = resolved_root.join(rel);
+        std::fs::create_dir_all(&dest).map_err(|e| wrap_state_dir_io_error(&dest, e, true))
+    }
+}
+
+/// Create `target` inside `lpm_root` for store directories with owner-only
+/// `0o700` permissions on Unix.
+///
+/// Unlike [`ensure_owner_only_state_dir`], which strictly refuses symlinks at
+/// every component below `lpm_root`, this allows a single user-owned symlink
+/// at `<lpm_root>/store` or `<lpm_root>/store/v2` for cross-disk store
+/// layouts. The symlink itself and its target are verified to be owned by the
+/// current effective user; the target is resolved once, verified to be a real
+/// directory that is not world-writable, and tightened to `0o700` via
+/// `fchmod`. Every component beneath it is created and validated strictly with
+/// `O_NOFOLLOW`.
+///
+/// Returns `Ok(true)` when `target` lies inside `lpm_root`, or `Ok(false)`
+/// when `target` is outside `lpm_root`.
+pub fn ensure_owner_only_store_dir(lpm_root: &Path, target: &Path) -> std::io::Result<bool> {
+    let Some(rel) = relative_inside_lpm_root(lpm_root, target) else {
+        return Ok(false);
+    };
+    let resolved_root = ensure_lpm_root_not_group_or_world_writable(lpm_root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let mut cursor = resolved_root;
+        let mut depth = 0usize;
+        let mut first_was_store = false;
+        let mut resolved_store_symlink = false;
+        for component in rel.components() {
+            match component {
+                Component::CurDir => continue,
+                Component::Normal(segment) => {
+                    cursor.push(segment);
+                    let allows_store_symlink = !resolved_store_symlink
+                        && ((depth == 0 && segment == OsStr::new("store"))
+                            || (depth == 1 && first_was_store && segment == OsStr::new("v2")));
+                    if depth == 0 && segment == OsStr::new("store") {
+                        first_was_store = true;
+                    }
+                    depth += 1;
+
+                    if allows_store_symlink
+                        && let Ok(meta) = std::fs::symlink_metadata(&cursor)
+                        && meta.file_type().is_symlink()
+                    {
+                        // SAFETY: `geteuid` has no preconditions and always succeeds.
+                        let euid = unsafe { libc::geteuid() };
+                        cursor = resolve_and_tighten_user_owned_store_symlink_for_uid(
+                            &cursor,
+                            meta.uid(),
+                            euid,
+                        )?;
+                        resolved_store_symlink = true;
+                        continue;
+                    }
+                    create_single_dir_owner_only(&cursor, || true)?;
+                    tighten_dir_if_owned(&cursor, 0o700, 0o077, || true)?;
+                }
+                _ => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        format!(
+                            "refusing non-normalized path component under LPM store dir: {}",
+                            target.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(true)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(resolved_root.join(rel))?;
+        Ok(true)
+    }
+}
+
+/// Convenience wrapper for [`ensure_owner_only_store_dir`] using `LpmRoot::from_env()`.
+pub fn ensure_owner_only_store_dir_from_env(target: &Path) -> std::io::Result<bool> {
+    if let Ok(root) = LpmRoot::from_env() {
+        ensure_owner_only_store_dir(root.root(), target)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Convenience wrapper for [`ensure_owner_only_state_dir`] using `LpmRoot::from_env()`.
+pub fn ensure_owner_only_state_dir_from_env(target: &Path) -> std::io::Result<()> {
+    if let Ok(root) = LpmRoot::from_env() {
+        ensure_owner_only_state_dir(root.root(), target)
+    } else {
+        std::fs::create_dir_all(target).map_err(|e| wrap_state_dir_io_error(target, e, true))
+    }
+}
+
+/// Create `dir` with `0o700` mode on Unix and tighten `dir` itself if owned
+/// by the current effective user.
+pub fn ensure_owner_only_dir(dir: &Path) -> std::io::Result<()> {
+    if let Some(parent) = dir.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            wrap_state_dir_io_error(parent, e, path_is_inside_lpm_home_from_env(dir))
+        })?;
+    }
+    create_single_dir_owner_only(dir, || path_is_inside_lpm_home_from_env(dir))?;
+    #[cfg(unix)]
+    tighten_dir_if_owned(dir, 0o700, 0o077, || path_is_inside_lpm_home_from_env(dir))?;
+    Ok(())
+}
+
+fn canonicalize_nearest_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            let mut result = canon;
+            for component in tail.into_iter().rev() {
+                result.push(component);
+            }
+            return Some(result);
+        }
+        let name = cursor.file_name()?;
+        tail.push(name.to_os_string());
+        cursor = cursor.parent()?;
+    }
+}
+
+fn relative_inside_lpm_root(lpm_root: &Path, target: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = target.strip_prefix(lpm_root) {
+        return Some(rel.to_path_buf());
+    }
+    let mut root_candidates = Vec::with_capacity(3);
+    root_candidates.push(lpm_root.to_path_buf());
+    if let Ok(canon_root) = std::fs::canonicalize(lpm_root)
+        && !root_candidates.contains(&canon_root)
+    {
+        if let Ok(rel) = target.strip_prefix(&canon_root) {
+            return Some(rel.to_path_buf());
+        }
+        root_candidates.push(canon_root);
+    }
+    // Handle OS prefix aliases above `lpm_root` (such as macOS `/var` vs
+    // `/private/var`) in both directions without following symlinks inside
+    // `lpm_root`.
+    if let (Some(parent), Some(name)) = (lpm_root.parent(), lpm_root.file_name())
+        && let Some(canon_parent) = canonicalize_nearest_existing_ancestor(parent)
+    {
+        let alt_root = canon_parent.join(name);
+        if !root_candidates.contains(&alt_root) {
+            if let Ok(rel) = target.strip_prefix(&alt_root) {
+                return Some(rel.to_path_buf());
+            }
+            root_candidates.push(alt_root);
+        }
+    }
+    // Walk `target` prefixes shallowest-to-deepest so prefix aliases above
+    // `lpm_root` resolve before any symlink beneath `lpm_root`.
+    let components: Vec<_> = target.components().collect();
+    let mut prefix = PathBuf::new();
+    for (idx, component) in components.iter().enumerate() {
+        prefix.push(component);
+        let Ok(canon_prefix) = std::fs::canonicalize(&prefix) else {
+            break;
+        };
+        let mut normalized = canon_prefix;
+        for rest in &components[idx + 1..] {
+            normalized.push(rest);
+        }
+        for candidate in &root_candidates {
+            if let Ok(rel) = normalized.strip_prefix(candidate) {
+                return Some(rel.to_path_buf());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn resolve_and_tighten_user_owned_store_symlink_for_uid(
+    link: &Path,
+    link_uid: u32,
+    expected_uid: u32,
+) -> std::io::Result<PathBuf> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    if link_uid != expected_uid {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlinked store directory {} that is not owned by the current user",
+                link.display()
+            ),
+        ));
+    }
+    let raw_target = std::fs::read_link(link)?;
+    let joined = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        link.parent()
+            .unwrap_or_else(|| Path::new(""))
+            .join(raw_target)
+    };
+    // Strip trailing slashes so `O_NOFOLLOW` validates the target itself
+    // rather than traversing a second symlink.
+    let target: PathBuf = joined.components().collect();
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&target)?;
+    let meta = file.metadata()?;
+    if meta.uid() != expected_uid {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlinked store directory {} whose target {} is not owned by the current user",
+                link.display(),
+                target.display()
+            ),
+        ));
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o002 != 0 {
+        return Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlinked store directory {} whose target {} is world-writable (mode {:04o})",
+                link.display(),
+                target.display(),
+                mode & 0o7777
+            ),
+        ));
+    }
+    if mode & 0o077 != 0 {
+        // SAFETY: `file` is an open directory fd verified non-symlink and owned by expected_uid.
+        let rc = unsafe { libc::fchmod(file.as_raw_fd(), 0o700) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    std::fs::canonicalize(&target)
+}
+
+fn ensure_lpm_root_not_group_or_world_writable(lpm_root: &Path) -> std::io::Result<PathBuf> {
+    if !lpm_root.exists() {
+        if let Some(parent) = lpm_root.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| wrap_state_dir_io_error(parent, e, true))?;
+        }
+        create_single_dir_owner_only(lpm_root, || true)?;
+    }
+    let resolved =
+        std::fs::canonicalize(lpm_root).map_err(|e| wrap_state_dir_io_error(lpm_root, e, true))?;
+    #[cfg(unix)]
+    strip_group_other_write_if_owned(&resolved)?;
+    Ok(resolved)
+}
+
+fn create_single_dir_owner_only(
+    dir: &Path,
+    inside_lpm_home: impl FnOnce() -> bool,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(wrap_state_dir_io_error(dir, err, inside_lpm_home())),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::create_dir(dir) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(wrap_state_dir_io_error(dir, err, inside_lpm_home())),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn tighten_dir_if_owned(
+    dir: &Path,
+    target_mode: libc::mode_t,
+    forbidden_mask: u32,
+    inside_lpm_home: impl Fn() -> bool,
+) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| wrap_state_dir_io_error(dir, e, inside_lpm_home()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| wrap_state_dir_io_error(dir, e, inside_lpm_home()))?;
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() == euid && (meta.permissions().mode() & forbidden_mask) != 0 {
+        // SAFETY: `file` is an open directory fd verified non-symlink and owned by euid.
+        let rc = unsafe { libc::fchmod(file.as_raw_fd(), target_mode) };
+        if rc != 0 {
+            return Err(wrap_state_dir_io_error(
+                dir,
+                std::io::Error::last_os_error(),
+                inside_lpm_home(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn strip_group_other_write_if_owned(dir: &Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)
+        .map_err(|e| wrap_state_dir_io_error(dir, e, true))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| wrap_state_dir_io_error(dir, e, true))?;
+    // SAFETY: `geteuid` has no preconditions and always succeeds.
+    let euid = unsafe { libc::geteuid() };
+    let mode = meta.permissions().mode();
+    if meta.uid() == euid && (mode & 0o022) != 0 {
+        let tightened = (mode & 0o7777 & !0o022) as libc::mode_t;
+        // SAFETY: `file` is an open directory fd verified non-symlink and owned by euid.
+        let rc = unsafe { libc::fchmod(file.as_raw_fd(), tightened) };
+        if rc != 0 {
+            return Err(wrap_state_dir_io_error(
+                dir,
+                std::io::Error::last_os_error(),
+                true,
+            ));
+        }
     }
     Ok(())
 }
@@ -447,6 +888,26 @@ mod tests {
     use super::GlobalStateDirectories;
     #[cfg(unix)]
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn wrap_state_dir_io_error_names_path_and_restricts_lpm_home_hint_to_home_paths() {
+        let path = std::path::Path::new("/readonly-home/.lpm/cache");
+        let home_err = super::wrap_state_dir_io_error(
+            path,
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+            true,
+        );
+        assert!(home_err.to_string().contains("/readonly-home/.lpm/cache"));
+        assert!(home_err.to_string().contains("LPM_HOME"));
+
+        let project_err = super::wrap_state_dir_io_error(
+            std::path::Path::new("/project/.lpm/lock"),
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied"),
+            false,
+        );
+        assert!(project_err.to_string().contains("/project/.lpm/lock"));
+        assert!(!project_err.to_string().contains("LPM_HOME"));
+    }
 
     #[test]
     fn the_global_folder_opens_only_once_it_exists() {
@@ -632,5 +1093,336 @@ mod tests {
 
         assert!(!home.path().join("global/installs/pkg@1.0.0").exists());
         assert!(home.path().join("global/installs").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_owner_only_state_dir_tightens_world_writable_ancestors_under_lpm_home() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = TempDir::new().unwrap();
+        let lpm_root = parent.path().join("lpm-home");
+        let store_dir = lpm_root.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::set_permissions(&lpm_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+
+        let target = store_dir.join("v2").join("objects");
+        super::ensure_owner_only_state_dir(&lpm_root, &target).unwrap();
+
+        let root_mode = std::fs::symlink_metadata(&lpm_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            root_mode & 0o022,
+            0,
+            "lpm_root must not remain group/world writable: {root_mode:o}"
+        );
+
+        for dir in [&store_dir, &store_dir.join("v2"), &target] {
+            let mode = std::fs::symlink_metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "expected 0700 on {}, got {mode:o}",
+                dir.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_owner_only_state_dir_supports_symlinked_lpm_home_and_rejects_intermediate_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = TempDir::new().unwrap();
+        let real_home = parent.path().join("disk-lpm-home");
+        let linked_home = parent.path().join("lpm-link");
+        let victim = parent.path().join("victim");
+        std::fs::create_dir_all(&real_home).unwrap();
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&real_home, &linked_home).unwrap();
+
+        let valid_target = linked_home.join("store").join("v2");
+        super::ensure_owner_only_state_dir(&linked_home, &valid_target).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(real_home.join("store/v2"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        let intermediate_link = linked_home.join("security");
+        symlink(&victim, &intermediate_link).unwrap();
+        let escaped = intermediate_link.join("nested");
+        let err = super::ensure_owner_only_state_dir(&linked_home, &escaped).unwrap_err();
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)),
+            "expected symlink refusal error, got: {err:?}"
+        );
+        assert!(
+            !victim.join("nested").exists(),
+            "intermediate symlink must never be created through"
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(&victim)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_owner_only_state_dir_leaves_external_directories_untouched() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let parent = TempDir::new().unwrap();
+        let lpm_root = parent.path().join("lpm-home");
+        let external = parent.path().join("project").join(".lpm");
+        std::fs::create_dir_all(&external).unwrap();
+        std::fs::set_permissions(&external, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        super::ensure_owner_only_state_dir(&lpm_root, &external).unwrap();
+        assert_eq!(
+            std::fs::symlink_metadata(&external)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_owner_only_store_dir_supports_user_owned_store_and_v2_symlinks_and_rejects_unsafe_targets()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Symlinked `~/.lpm/store` pointing to a user-owned 0o755 directory is accepted and tightened.
+        let parent = TempDir::new().unwrap();
+        let lpm_root = parent.path().join("lpm-home");
+        let ext_store = parent.path().join("ext-store");
+        std::fs::create_dir_all(&lpm_root).unwrap();
+        std::fs::create_dir_all(&ext_store).unwrap();
+        std::fs::set_permissions(&ext_store, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&ext_store, lpm_root.join("store")).unwrap();
+
+        let handled = super::ensure_owner_only_store_dir(
+            &lpm_root,
+            &lpm_root.join("store").join("v2").join("objects"),
+        )
+        .unwrap();
+        assert!(handled);
+        assert_eq!(
+            std::fs::symlink_metadata(&ext_store)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(ext_store.join("v2/objects"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Symlinked `~/.lpm/store/v2` pointing to a user-owned 0o755 directory is accepted and tightened.
+        let lpm_root_v2 = parent.path().join("lpm-home-v2");
+        let ext_v2 = parent.path().join("ext-v2");
+        std::fs::create_dir_all(lpm_root_v2.join("store")).unwrap();
+        std::fs::create_dir_all(&ext_v2).unwrap();
+        std::fs::set_permissions(&ext_v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&ext_v2, lpm_root_v2.join("store/v2")).unwrap();
+
+        let handled_v2 =
+            super::ensure_owner_only_store_dir(&lpm_root_v2, &lpm_root_v2.join("store/v2/links"))
+                .unwrap();
+        assert!(handled_v2);
+        assert_eq!(
+            std::fs::symlink_metadata(&ext_v2)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(ext_v2.join("links"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // World-writable target for `~/.lpm/store` is refused without chmodding or creating inside it.
+        let lpm_root_ww = parent.path().join("lpm-home-ww");
+        let ext_ww = parent.path().join("ext-ww");
+        std::fs::create_dir_all(&lpm_root_ww).unwrap();
+        std::fs::create_dir_all(&ext_ww).unwrap();
+        std::fs::set_permissions(&ext_ww, std::fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&ext_ww, lpm_root_ww.join("store")).unwrap();
+
+        let err =
+            super::ensure_owner_only_store_dir(&lpm_root_ww, &lpm_root_ww.join("store/v2/objects"))
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!ext_ww.join("v2").exists());
+        assert_eq!(
+            std::fs::symlink_metadata(&ext_ww)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o777
+        );
+
+        // User-owned group-writable (`0o775`, common under umask 002) target is tightened to `0o700`.
+        let lpm_root_gw = parent.path().join("lpm-home-gw");
+        let ext_gw = parent.path().join("ext-gw");
+        std::fs::create_dir_all(&lpm_root_gw).unwrap();
+        std::fs::create_dir_all(&ext_gw).unwrap();
+        std::fs::set_permissions(&ext_gw, std::fs::Permissions::from_mode(0o775)).unwrap();
+        symlink(&ext_gw, lpm_root_gw.join("store")).unwrap();
+
+        let handled_gw =
+            super::ensure_owner_only_store_dir(&lpm_root_gw, &lpm_root_gw.join("store/v2/objects"))
+                .unwrap();
+        assert!(handled_gw);
+        assert_eq!(
+            std::fs::symlink_metadata(&ext_gw)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::symlink_metadata(ext_gw.join("v2/objects"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+
+        // Symlinked `security/` remains refused by `ensure_owner_only_state_dir` and `ensure_owner_only_store_dir`.
+        let sec_victim = parent.path().join("sec-victim");
+        std::fs::create_dir_all(&sec_victim).unwrap();
+        std::fs::set_permissions(&sec_victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&sec_victim, lpm_root.join("security")).unwrap();
+        let err_state =
+            super::ensure_owner_only_state_dir(&lpm_root, &lpm_root.join("security/certs"))
+                .unwrap_err();
+        assert!(matches!(
+            err_state.raw_os_error(),
+            Some(libc::ELOOP) | Some(libc::ENOTDIR)
+        ));
+        assert!(!sec_victim.join("certs").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn store_symlink_rejects_foreign_symlink_uid_and_foreign_target_uid_without_chmod() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let parent = TempDir::new().unwrap();
+        let lpm_root = parent.path().join("lpm-home");
+        let ext_store = parent.path().join("ext-store");
+        std::fs::create_dir_all(&lpm_root).unwrap();
+        std::fs::create_dir_all(&ext_store).unwrap();
+        std::fs::set_permissions(&ext_store, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let link = lpm_root.join("store");
+        symlink(&ext_store, &link).unwrap();
+
+        let actual_uid = std::fs::symlink_metadata(&link).unwrap().uid();
+        let other_uid = actual_uid.wrapping_add(1);
+
+        // Symlink itself owned by another user is refused even when target is user-owned.
+        let link_err = super::resolve_and_tighten_user_owned_store_symlink_for_uid(
+            &link, other_uid, actual_uid,
+        )
+        .unwrap_err();
+        assert_eq!(link_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::symlink_metadata(&ext_store)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o775
+        );
+
+        // Target owned by another user is refused even when symlink UID matches expected UID.
+        let target_err = super::resolve_and_tighten_user_owned_store_symlink_for_uid(
+            &link, other_uid, other_uid,
+        )
+        .unwrap_err();
+        assert_eq!(target_err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            std::fs::symlink_metadata(&ext_store)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o775
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_inside_lpm_root_handles_parent_prefix_alias_in_both_directions() {
+        let parent = TempDir::new().unwrap();
+        let real_base = parent.path().join("real-base");
+        let alias_base = parent.path().join("alias-base");
+        std::fs::create_dir_all(real_base.join("lpm-home")).unwrap();
+        symlink(&real_base, &alias_base).unwrap();
+
+        let canonical_root = std::fs::canonicalize(real_base.join("lpm-home")).unwrap();
+        let aliased_root = alias_base.join("lpm-home");
+
+        // Canonical root + aliased target (e.g. macOS `/private/var` root + `/var` target)
+        let rel_forward = super::relative_inside_lpm_root(
+            &canonical_root,
+            &aliased_root.join("store/v2/objects"),
+        );
+        assert_eq!(
+            rel_forward,
+            Some(std::path::PathBuf::from("store/v2/objects"))
+        );
+
+        // Aliased root + canonical target (e.g. macOS `/var` root + `/private/var` target)
+        let rel_reverse = super::relative_inside_lpm_root(
+            &aliased_root,
+            &canonical_root.join("store/v2/objects"),
+        );
+        assert_eq!(
+            rel_reverse,
+            Some(std::path::PathBuf::from("store/v2/objects"))
+        );
+
+        // Symlink inside `lpm_root` must still resolve to its relative path rather than escaping.
+        let victim = parent.path().join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        symlink(&victim, canonical_root.join("security")).unwrap();
+        let rel_inner_link =
+            super::relative_inside_lpm_root(&canonical_root, &aliased_root.join("security/nested"));
+        assert_eq!(
+            rel_inner_link,
+            Some(std::path::PathBuf::from("security/nested"))
+        );
     }
 }

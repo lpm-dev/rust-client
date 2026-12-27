@@ -140,6 +140,33 @@ impl Table {
         }
     }
 
+    /// Prints the table to stdout, fitted to the terminal when stdout is one,
+    /// ignoring `BrokenPipe` and propagating other I/O errors.
+    pub fn try_print_stdout_ignoring_broken_pipe(&self) -> std::io::Result<()> {
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        self.write_lines_ignoring_broken_pipe(&mut stdout, stdout_columns())
+    }
+
+    fn write_lines_ignoring_broken_pipe(
+        &self,
+        writer: &mut impl std::io::Write,
+        max_width: Option<usize>,
+    ) -> std::io::Result<()> {
+        for line in self.render(max_width) {
+            match writeln!(writer, "{line}") {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+                Err(error) => return Err(error),
+            }
+        }
+        match writer.flush() {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Prints the table as slim-UI detail rows on stderr, fitted to the
     /// terminal when stderr is one.
     pub fn print_stderr(&self) {
@@ -583,5 +610,39 @@ mod tests {
         table.row([plain("abcde"), plain("y")]);
 
         assert_eq!(visible(&table.render(None)), ["日本   x", "abcde  y"]);
+    }
+
+    #[test]
+    fn table_stdout_writer_ignores_broken_pipe_and_propagates_real_io_errors() {
+        struct ClosedPipe;
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct DiskFull;
+        impl std::io::Write for DiskFull {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut table = Table::new().indent(0);
+        table.row([plain("pkg"), plain("1.0.0")]);
+
+        table
+            .write_lines_ignoring_broken_pipe(&mut ClosedPipe, None)
+            .expect("broken pipe should be ignored");
+        let err = table
+            .write_lines_ignoring_broken_pipe(&mut DiskFull, None)
+            .expect_err("storage full must propagate");
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
     }
 }

@@ -124,6 +124,7 @@ impl<'ast> Visit<'ast> for VaultScopeVisitor {
                 normalized_keychain,
                 "keychain::recover_project_transaction_unlocked"
                     | "keychain::any_project_protected"
+                    | "keychain::has_existing_macos_keychain_vault_state"
                     | "keychain::has_pending_transaction_affecting_marker"
                     | "keychain::review_companion_data"
                     | "keychain::repair_companion_data"

@@ -291,6 +291,9 @@ pub(crate) struct TestArgs {
     /// Skip checking whether installed dependencies are up to date before running tests.
     #[arg(long)]
     pub(crate) no_verify_deps: bool,
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
     /// Limit concurrently running workspace packages.
     #[arg(
         long = "workspace-concurrency",
@@ -342,6 +345,9 @@ pub(crate) struct BenchArgs {
     /// Skip checking whether installed dependencies are up to date before running benchmarks.
     #[arg(long)]
     pub(crate) no_verify_deps: bool,
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
     /// Limit concurrently running workspace packages.
     #[arg(
         long = "workspace-concurrency",
@@ -408,6 +414,14 @@ pub(crate) struct CiArgs {
         conflicts_with = "ci_strict_peer_dependencies"
     )]
     pub(crate) no_strict_peer_dependencies: bool,
+
+    /// Disable the hidden private fallback `node_modules/.lpm/node_modules/`.
+    #[arg(long, id = "ci_strict_hoist", conflicts_with = "ci_no_strict_hoist")]
+    pub(crate) strict_hoist: bool,
+
+    /// Keep the hidden private fallback `node_modules/.lpm/node_modules/` enabled.
+    #[arg(long, id = "ci_no_strict_hoist", conflicts_with = "ci_strict_hoist")]
+    pub(crate) no_strict_hoist: bool,
 
     /// Override the minimumReleaseAge cooldown for this install only.
     #[arg(long, value_name = "DUR")]
@@ -536,6 +550,24 @@ pub(crate) struct CiArgs {
         conflicts_with_all = ["ci_strict_sandbox", "ci_paranoid"],
     )]
     pub(crate) no_sandbox: bool,
+
+    /// Trust strict hash-pinned `lpm.trustedDependencies` committed in `package.json`
+    /// (verified against `lpm.lock` SRI integrity; blocked on initialized workstations
+    /// unless unlocked; never weakens sandbox containment).
+    #[arg(
+        long = "trust-committed-approvals",
+        id = "ci_trust_committed_approvals"
+    )]
+    pub(crate) trust_committed_approvals: bool,
+
+    /// Pin the expected SHA-256 hash of the project's committed strict
+    /// `lpm.trustedDependencies` manifest (implies `--trust-committed-approvals`).
+    #[arg(
+        long = "trust-manifest-hash",
+        id = "ci_trust_manifest_hash",
+        value_name = "SHA256"
+    )]
+    pub(crate) trust_manifest_hash: Option<String>,
 }
 
 #[derive(Args)]
@@ -591,6 +623,10 @@ pub(crate) struct DevArgs {
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
     #[arg(long)]
     pub(crate) no_env_check: bool,
+
+    /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
+    #[arg(long)]
+    pub(crate) scrub_env: bool,
 
     /// Require auth token to access the tunnel URL.
     /// Generates a random token per session and prints it in the tunnel banner.

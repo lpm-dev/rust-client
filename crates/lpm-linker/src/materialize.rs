@@ -1,6 +1,8 @@
 use crate::platform::create_fs_symlink;
 use lpm_common::LpmError;
 use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
 
 /// Materialize a `Source::Directory`
 /// (file: directory dep) into the consumer's `.lpm/<wrapper>/...`
@@ -133,7 +135,7 @@ fn walk_directory_source(
 /// 2. Hardlink (same filesystem, zero disk cost, shared inode)
 /// 3. Copy (fallback for cross-device or permissions)
 pub(crate) fn link_dir_recursive(src: &Path, dst: &Path) -> Result<(), LpmError> {
-    materialize_dir_recursive(src, dst, true, false)
+    materialize_dir_recursive(src, dst, true, false, &[])
 }
 
 /// Recursively copy a directory without sharing writable file inodes.
@@ -144,7 +146,237 @@ pub(crate) fn copy_dir_recursive(
     dst: &Path,
     warm_source: bool,
 ) -> Result<(), LpmError> {
-    materialize_dir_recursive(src, dst, false, warm_source)
+    copy_dir_recursive_excluding(src, dst, warm_source, &[])
+}
+
+/// Recursively copy a directory without sharing writable file inodes,
+/// skipping any top-level entries whose names appear in `excluded_root_names`
+/// (except on macOS directory `clonefile`, where callers strip markers afterward).
+pub(crate) fn copy_dir_recursive_excluding(
+    src: &Path,
+    dst: &Path,
+    warm_source: bool,
+    excluded_root_names: &[&str],
+) -> Result<(), LpmError> {
+    materialize_dir_recursive(src, dst, false, warm_source, excluded_root_names)
+}
+
+/// Materialize a package tree from the global store into a project-local
+/// virtual store entry (`<virtual_store_root>/<key>/node_modules/<pkg>/`).
+///
+/// Strategy priority:
+/// - macOS APFS: single-syscall `clonefile()` CoW directory clone (writable).
+/// - Linux CoW (XFS/Btrfs/ZFS/F2FS): `FICLONE` CoW file clones (writable).
+/// - Linux non-CoW (ext4/tmpfs/overlayfs): `linkat(2)` hardlinks for strictly
+///   read-only (`mode & 0o222 == 0`) store files when `allow_hardlinks` is true
+///   and `src`/`dst` share a filesystem; falls back to detached owner-writable
+///   copies for scripted, patched, project-scoped, writable, or cross-device files.
+/// - Windows: ReFS block clone when supported, else detached file copy.
+#[tracing::instrument(
+    target = "lpm_install_timeline",
+    level = "debug",
+    name = "link_materialize",
+    skip_all
+)]
+pub(crate) fn materialize_project_package_dir(
+    src: &Path,
+    dst: &Path,
+    allow_hardlinks: bool,
+    excluded_root_names: &[&str],
+) -> Result<(), LpmError> {
+    #[cfg(target_os = "linux")]
+    {
+        materialize_project_package_dir_linux(src, dst, allow_hardlinks, excluded_root_names)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = allow_hardlinks;
+        materialize_dir_recursive(src, dst, false, false, excluded_root_names)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn materialize_project_package_dir_linux(
+    src: &Path,
+    dst: &Path,
+    allow_hardlinks: bool,
+    excluded_root_names: &[&str],
+) -> Result<(), LpmError> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    fn open_dir_fd(path: &Path) -> Result<OwnedFd, LpmError> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+            LpmError::Store(format!("invalid NUL byte in path: {}", path.display()))
+        })?;
+        // SAFETY: `c_path` is NUL-terminated.
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(LpmError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` is an exclusively owned open directory descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    fn stat_fd(fd: libc::c_int) -> std::io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is a live descriptor and `st` is writable.
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        Ok(unsafe { st.assume_init() })
+    }
+
+    fn walk_fds(
+        src_path: &Path,
+        dst_path: &Path,
+        dst_dev: u64,
+        use_hardlinks: &mut bool,
+        excluded_root_names: &[&str],
+    ) -> Result<(), LpmError> {
+        // Scope `src_fd`, `dst_fd`, and `read_dir` inside this block so all
+        // directory descriptors are closed BEFORE descending into `subdirs`,
+        // bounding open file descriptors to O(1) regardless of tree depth.
+        let subdirs = {
+            let src_fd = open_dir_fd(src_path)?;
+            let dst_fd = open_dir_fd(dst_path)?;
+            let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+            for entry in std::fs::read_dir(src_path)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                if !excluded_root_names.is_empty()
+                    && file_name
+                        .to_str()
+                        .is_some_and(|name| excluded_root_names.contains(&name))
+                {
+                    continue;
+                }
+                let file_type = entry.file_type()?;
+                let c_name = CString::new(file_name.as_bytes()).map_err(|_| {
+                    LpmError::Store(format!(
+                        "invalid NUL byte in filename under {}",
+                        src_path.display()
+                    ))
+                })?;
+                if file_type.is_dir() {
+                    // SAFETY: `dst_fd` is a live directory fd and `c_name` is NUL-terminated.
+                    let rc = unsafe { libc::mkdirat(dst_fd.as_raw_fd(), c_name.as_ptr(), 0o755) };
+                    if rc != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(err.into());
+                        }
+                    }
+                    subdirs.push((entry.path(), dst_path.join(file_name)));
+                } else if file_type.is_symlink() {
+                    return Err(LpmError::Store(format!(
+                        "refusing to follow symlink while linking package store entry: {}",
+                        entry.path().display()
+                    )));
+                } else if file_type.is_file() {
+                    let mut linked = false;
+                    if *use_hardlinks {
+                        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                        // SAFETY: `src_fd` is live, `c_name` is NUL-terminated, `st` is writable.
+                        let stat_ok = unsafe {
+                            libc::fstatat(
+                                src_fd.as_raw_fd(),
+                                c_name.as_ptr(),
+                                st.as_mut_ptr(),
+                                libc::AT_SYMLINK_NOFOLLOW,
+                            )
+                        } == 0;
+                        if stat_ok {
+                            // SAFETY: `fstatat` initialized `st`.
+                            let st = unsafe { st.assume_init() };
+                            let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+                            let is_readonly = (st.st_mode & 0o222) == 0;
+                            if is_reg && is_readonly {
+                                // SAFETY: both directory fds are live and `c_name` is NUL-terminated.
+                                let rc = unsafe {
+                                    libc::linkat(
+                                        src_fd.as_raw_fd(),
+                                        c_name.as_ptr(),
+                                        dst_fd.as_raw_fd(),
+                                        c_name.as_ptr(),
+                                        0,
+                                    )
+                                };
+                                if rc == 0 {
+                                    linked = true;
+                                } else {
+                                    let err = std::io::Error::last_os_error();
+                                    if err.raw_os_error() == Some(libc::EXDEV) {
+                                        *use_hardlinks = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !linked {
+                        lpm_store::v2::linux_copy_file_at_writable_io(
+                            src_fd.as_raw_fd(),
+                            dst_fd.as_raw_fd(),
+                            &c_name,
+                            false,
+                            Some(dst_dev),
+                        )?;
+                    }
+                }
+            }
+            subdirs
+        };
+        for (child_src_path, child_dst_path) in subdirs {
+            walk_fds(
+                &child_src_path,
+                &child_dst_path,
+                dst_dev,
+                use_hardlinks,
+                &[],
+            )?;
+        }
+        Ok(())
+    }
+
+    std::fs::create_dir_all(dst)?;
+    let (src_dev, dst_dev) = {
+        let src_fd = open_dir_fd(src)?;
+        let dst_fd = open_dir_fd(dst)?;
+        (
+            stat_fd(src_fd.as_raw_fd())?.st_dev as u64,
+            stat_fd(dst_fd.as_raw_fd())?.st_dev as u64,
+        )
+    };
+    // SAFETY: `geteuid` has no preconditions and is thread-safe.
+    let euid = unsafe { libc::geteuid() };
+    let mut use_hardlinks =
+        should_use_linux_hardlinks(allow_hardlinks, src_dev, dst_dev, euid, dst);
+    walk_fds(src, dst, dst_dev, &mut use_hardlinks, excluded_root_names)
+}
+
+#[cfg(target_os = "linux")]
+fn should_use_linux_hardlinks(
+    allow_hardlinks: bool,
+    src_dev: u64,
+    dst_dev: u64,
+    euid: libc::uid_t,
+    dst: &Path,
+) -> bool {
+    // Root ignores `0o444` via `CAP_DAC_OVERRIDE`, so hardlinking could let a
+    // root process mutate shared global CAS objects in place. Probe `dst` (the
+    // caller's private staging dir, already verified on the same device as
+    // `src`) so no probe file is ever created inside immutable CAS objects.
+    allow_hardlinks
+        && euid != 0
+        && src_dev == dst_dev
+        && !lpm_store::v2::linux_dir_supports_reflink(dst)
 }
 
 fn materialize_dir_recursive(
@@ -152,6 +384,7 @@ fn materialize_dir_recursive(
     dst: &Path,
     allow_hardlinks: bool,
     warm_source: bool,
+    excluded_root_names: &[&str],
 ) -> Result<(), LpmError> {
     let mut allow_hardlinks = allow_hardlinks;
     #[cfg(windows)]
@@ -169,9 +402,11 @@ fn materialize_dir_recursive(
         refs_capable,
         true,
         true,
+        excluded_root_names,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_dir_recursive_inner(
     src: &Path,
     dst: &Path,
@@ -180,10 +415,21 @@ fn materialize_dir_recursive_inner(
     refs_capable: bool,
     allow_clonefile: bool,
     create_parents: bool,
+    excluded_root_names: &[&str],
 ) -> Result<(), LpmError> {
-    // On macOS, try clonefile first (copies entire directory tree as CoW in one syscall)
+    // On macOS, try clonefile first (copies entire directory tree as CoW in one syscall).
+    // Reset the cloned root directory mode to 0o755 so project-local packages do not
+    // inherit the owner-only 0o700 mode of `~/.lpm/store/v2/objects/<sri>/`.
     #[cfg(target_os = "macos")]
     if allow_clonefile && try_clonefile(src, dst) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755));
+        for &marker in excluded_root_names {
+            let path = dst.join(marker);
+            if path.symlink_metadata().is_ok() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
         return Ok(());
     }
     #[cfg(not(target_os = "macos"))]
@@ -205,22 +451,23 @@ fn materialize_dir_recursive_inner(
         }
     }
 
+    let mut subdirs = Vec::new();
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let file_name = entry.file_name();
+        if !excluded_root_names.is_empty()
+            && file_name
+                .to_str()
+                .is_some_and(|name| excluded_root_names.contains(&name))
+        {
+            continue;
+        }
         let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let dst_path = dst.join(file_name);
 
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            materialize_dir_recursive_inner(
-                &src_path,
-                &dst_path,
-                allow_hardlinks,
-                warm_source,
-                refs_capable,
-                false,
-                false,
-            )?;
+            subdirs.push((src_path, dst_path));
         } else if file_type.is_symlink() {
             return Err(LpmError::Store(format!(
                 "refusing to follow symlink while linking package store entry: {}",
@@ -251,6 +498,20 @@ fn materialize_dir_recursive_inner(
                 )?;
             }
         }
+    }
+    // `ReadDir` is dropped above before descending, bounding open directory
+    // file descriptors to 1 regardless of tree depth under low RLIMIT_NOFILE.
+    for (src_path, dst_path) in subdirs {
+        materialize_dir_recursive_inner(
+            &src_path,
+            &dst_path,
+            allow_hardlinks,
+            warm_source,
+            refs_capable,
+            false,
+            false,
+            &[],
+        )?;
     }
 
     Ok(())
@@ -306,11 +567,19 @@ pub(crate) fn try_clonefile(src: &Path, dst: &Path) -> bool {
         Err(_) => return false,
     };
 
-    // SAFETY: clonefile takes two NUL-terminated C strings and a flags
-    // word. Both pointers are valid for the duration of the call (the
-    // CStrings outlive it), and we pass `0` for flags (no special
-    // behavior). Returns 0 on success, -1 on failure.
-    let result = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), 0) };
+    let _span = tracing::debug_span!(target: "lpm_install_timeline", "clonefile").entered();
+
+    // SAFETY: clonefile takes two NUL-terminated C strings and a flags word.
+    // Both pointers outlive the call; CLONE_NOFOLLOW (0x0001) refuses to
+    // follow a symlink at `src`. Returns 0 on success, -1 on failure.
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    let result = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
+    tracing::event!(
+        name: "clone_result",
+        target: "lpm_install_timeline",
+        tracing::Level::DEBUG,
+        success = result == 0
+    );
 
     if result == 0 {
         tracing::debug!("clonefile: {} → {}", src.display(), dst.display());
@@ -347,7 +616,14 @@ mod tests {
         std::fs::write(dst_file.join("empty-sub"), b"not a directory").unwrap();
         assert!(
             materialize_dir_recursive_inner(
-                &src, &dst_file, &mut false, false, false, false, false
+                &src,
+                &dst_file,
+                &mut false,
+                false,
+                false,
+                false,
+                false,
+                &[]
             )
             .is_err(),
             "empty source directory must not materialize over an existing regular file"
@@ -362,11 +638,96 @@ mod tests {
             std::os::unix::fs::symlink(&real_dir, dst_link.join("empty-sub")).unwrap();
             assert!(
                 materialize_dir_recursive_inner(
-                    &src, &dst_link, &mut false, false, false, false, false
+                    &src,
+                    &dst_link,
+                    &mut false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    &[]
                 )
                 .is_err(),
                 "materialization must not follow an existing directory symlink at destination"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_hardlink_guard_disables_hardlinks_for_root_euid() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(
+            !should_use_linux_hardlinks(true, 1, 1, 0, dir.path()),
+            "root (UID 0) must never hardlink shared CAS objects"
+        );
+        assert!(
+            !should_use_linux_hardlinks(false, 1, 1, 1000, dir.path()),
+            "allow_hardlinks=false must disable hardlinks"
+        );
+        assert!(
+            !should_use_linux_hardlinks(true, 1, 2, 1000, dir.path()),
+            "cross-device src/dst must disable hardlinks"
+        );
+        let expected = !lpm_store::v2::linux_dir_supports_reflink(dir.path());
+        assert_eq!(
+            should_use_linux_hardlinks(true, 1, 1, 1000, dir.path()),
+            expected
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_materialize_project_package_dir_never_probes_readonly_source_and_writes_owner_writable_copies()
+     {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("readonly-object");
+        std::fs::create_dir_all(&src).unwrap();
+        let src_file = src.join("index.js");
+        let src_bin = src.join("cli.js");
+        std::fs::write(&src_file, b"module.exports = 1;\n").unwrap();
+        std::fs::write(&src_bin, b"#!/usr/bin/env node\n").unwrap();
+        std::fs::set_permissions(&src_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&src_bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreDirMode(src.clone());
+
+        let dst_copy = dir.path().join("dst-copy");
+        materialize_project_package_dir(&src, &dst_copy, false, &[]).unwrap();
+        let copy_file_meta = std::fs::symlink_metadata(dst_copy.join("index.js")).unwrap();
+        let copy_bin_meta = std::fs::symlink_metadata(dst_copy.join("cli.js")).unwrap();
+        assert_eq!(copy_file_meta.permissions().mode() & 0o777, 0o644);
+        assert_eq!(copy_bin_meta.permissions().mode() & 0o777, 0o755);
+        assert_ne!(
+            copy_file_meta.ino(),
+            std::fs::symlink_metadata(&src_file).unwrap().ino()
+        );
+
+        let dst_hl = dir.path().join("dst-hardlink");
+        materialize_project_package_dir(&src, &dst_hl, true, &[]).unwrap();
+        assert_eq!(
+            std::fs::read(dst_hl.join("index.js")).unwrap(),
+            b"module.exports = 1;\n"
+        );
+        // Verify no probe debris was ever created inside `src`.
+        let src_names: Vec<String> = std::fs::read_dir(&src)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !src_names
+                .iter()
+                .any(|n| n.starts_with(".lpm-reflink-probe-")),
+            "reflink probe must never write into source object dir: {src_names:?}"
+        );
     }
 }

@@ -147,13 +147,76 @@ fn workspace_target_selection_no_match_path_suggests_glob_migration() {
     );
     let hint = hint.unwrap();
     assert!(
-        hint.contains("D2"),
-        "hint must reference the compatibility note"
+        hint.contains("match package names exactly"),
+        "hint must explain exact matching: {hint}"
+    );
+    assert!(
+        !hint.contains("D2"),
+        "hint must not leak internal design note IDs: {hint}"
     );
     assert!(
         hint.contains("\"*pkg*\"") || hint.contains("\"*/pkg\""),
         "hint must suggest at least one glob form"
     );
+}
+
+#[test]
+fn missing_external_shortcut_suggests_real_commands_and_skips_common_scripts() {
+    use clap::CommandFactory as _;
+    let cli_cmd = crate::cli::args::Cli::command();
+    let subcommands: std::collections::HashSet<&str> = cli_cmd
+        .get_subcommands()
+        .filter(|s| !s.is_hide_set())
+        .flat_map(|s| std::iter::once(s.get_name()).chain(s.get_all_aliases()))
+        .collect();
+
+    for npm_cmd in [
+        "update", "up", "list", "view", "show", "link", "prune", "x", "adduser",
+    ] {
+        let suggestion = super::npm_command_suggestion(npm_cmd)
+            .unwrap_or_else(|| panic!("expected suggestion for {npm_cmd}"));
+        for candidate in suggestion.split("` or `") {
+            let first = candidate
+                .strip_prefix("lpm ")
+                .unwrap_or(candidate)
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(
+                subcommands.contains(first),
+                "suggested command `{candidate}` for `{npm_cmd}` is not a real lpm subcommand"
+            );
+        }
+    }
+
+    assert_eq!(super::npm_command_suggestion("dist-tag"), None);
+    assert_eq!(
+        super::nearest_cli_subcommand("instal").as_deref(),
+        Some("lpm install")
+    );
+    assert_eq!(
+        super::nearest_cli_subcommand("tset").as_deref(),
+        Some("lpm test")
+    );
+    assert_eq!(super::nearest_cli_subcommand("start"), None);
+    assert_eq!(super::nearest_cli_subcommand("build"), None);
+    assert_eq!(
+        super::nearest_cli_subcommand("definitely-not-a-subcommand"),
+        None
+    );
+
+    let dist = |a: &str, b: &str| {
+        let a_chars: Vec<char> = a.chars().collect();
+        let b_chars: Vec<char> = b.chars().collect();
+        super::damerau_levenshtein_chars(&a_chars, &b_chars)
+    };
+    assert_eq!(dist("", "abc"), 3);
+    assert_eq!(dist("abc", ""), 3);
+    assert_eq!(dist("ab", "ba"), 1);
+    assert_eq!(dist("tset", "test"), 1);
+    assert_eq!(dist("isntall", "install"), 1);
+    assert_eq!(dist("audti", "audit"), 1);
+    assert_eq!(dist("install", "uninstall"), 2);
 }
 
 // --- output truncation ---
@@ -927,7 +990,7 @@ fn json_summary_format() {
 
     // Just verify it doesn't panic — output goes to stdout
     // which is captured by the test harness
-    print_json_summary(&results, std::time::Duration::from_millis(300));
+    print_json_summary(&results, std::time::Duration::from_millis(300)).unwrap();
 }
 
 // --- dependsOn expansion: single script with deps should expand ---

@@ -532,26 +532,55 @@ async fn run_inner(
             lpm_linker::InstallHealth::Healthy {
                 layout: lpm_linker::LinkerLayout::Isolated,
             } => {
-                checks.push(Check::pass(
-                    &doctor_catalog::NODE_MODULES_ISOLATED_HEALTHY,
-                    "exists with .lpm/wrappers store",
-                ));
+                if let Some(check) = check_direct_deps_materialized(
+                    project_dir,
+                    workspace.as_ref().map(|ws| ws.root.as_path()),
+                    package_manifest.as_deref(),
+                ) {
+                    checks.push(check);
+                } else {
+                    checks.push(Check::pass(
+                        &doctor_catalog::NODE_MODULES_ISOLATED_HEALTHY,
+                        "exists with .lpm/wrappers store",
+                    ));
+                }
             }
             lpm_linker::InstallHealth::Healthy {
                 layout: lpm_linker::LinkerLayout::Hoisted,
             } => {
-                checks.push(Check::pass(
-                    &doctor_catalog::NODE_MODULES_HOISTED_HEALTHY,
-                    "exists with hoisted layout",
-                ));
+                if let Some(check) = check_direct_deps_materialized(
+                    project_dir,
+                    workspace.as_ref().map(|ws| ws.root.as_path()),
+                    package_manifest.as_deref(),
+                ) {
+                    checks.push(check);
+                } else {
+                    checks.push(Check::pass(
+                        &doctor_catalog::NODE_MODULES_HOISTED_HEALTHY,
+                        "exists with hoisted layout",
+                    ));
+                }
             }
             lpm_linker::InstallHealth::Healthy {
                 layout: lpm_linker::LinkerLayout::Virtual,
             } => {
-                checks.push(Check::pass(
-                    &doctor_catalog::NODE_MODULES_VIRTUAL_HEALTHY,
-                    "symlinks into the global virtual store",
-                ));
+                if let Some(check) = check_direct_deps_materialized(
+                    project_dir,
+                    workspace.as_ref().map(|ws| ws.root.as_path()),
+                    package_manifest.as_deref(),
+                ) {
+                    checks.push(check);
+                } else {
+                    let detail = if lpm_linker::v2::project_manifest_path(project_dir).is_file() {
+                        "uses project-local virtual store"
+                    } else {
+                        "symlinks into the global virtual store"
+                    };
+                    checks.push(Check::pass(
+                        &doctor_catalog::NODE_MODULES_VIRTUAL_HEALTHY,
+                        detail,
+                    ));
+                }
             }
             lpm_linker::InstallHealth::Healthy {
                 layout: lpm_linker::LinkerLayout::Mixed,
@@ -861,14 +890,18 @@ async fn run_inner(
     // invocations gate against the workspace root manifest, matching
     // the engine-check semantics (root manifest is the gate).
     if all && package_manifest_valid {
-        let root_package = workspace
-            .as_ref()
-            .map_or_else(
-                || package_manifest.as_deref(),
-                |workspace| Some(&workspace.root_package),
-            )
-            .expect("valid package manifest was checked above");
-        checks.extend(check_manifest_compat(root_package));
+        let (root_dir, root_package) = workspace.as_ref().map_or_else(
+            || {
+                (
+                    project_dir,
+                    package_manifest
+                        .as_deref()
+                        .expect("valid package manifest was checked above"),
+                )
+            },
+            |workspace| (workspace.root.as_path(), &workspace.root_package),
+        );
+        checks.extend(check_manifest_compat(root_dir, root_package));
     }
 
     // === Runtime ===
@@ -1306,8 +1339,8 @@ async fn run_inner(
         );
         serde_json::to_writer_pretty(&mut output, &payload)?;
         output.push(b'\n');
-        use std::io::Write as _;
-        std::io::stdout().lock().write_all(&output)?;
+        crate::output::write_stdout_ignoring_broken_pipe(&mut std::io::stdout().lock(), &output)
+            .map_err(LpmError::Io)?;
     } else {
         let failed = checks.iter().filter(|c| !c.passed).count();
         let warned = checks
@@ -1344,20 +1377,23 @@ async fn run_inner(
             .max()
             .unwrap_or(0);
 
-        println!();
+        use std::fmt::Write as _;
+        let mut rendered = String::new();
+        rendered.push('\n');
         for check in visible_checks {
             let icon = match check.severity {
                 Severity::Pass => "✓".green().to_string(),
                 Severity::Fail => "✗".red().to_string(),
                 Severity::Warn => "!".yellow().to_string(),
             };
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {icon} {:<name_width$} {}",
                 check.name(),
                 install_ui::dim(&check.detail)
             );
         }
-        println!();
+        rendered.push('\n');
 
         if fix_failed {
             let repair_count = fix_report.failed.len();
@@ -1366,7 +1402,8 @@ async fn run_inner(
             } else {
                 "repairs"
             };
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {} doctor found {}; {} failed {}",
                 "✗".red(),
                 format_doctor_issue_summary_colored(failed, warned),
@@ -1374,32 +1411,42 @@ async fn run_inner(
                 repair_word,
             );
         } else if failed == 0 && warned == 0 {
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {} All {} checks passed",
                 "✓".green(),
                 install_ui::green(&total.to_string())
             );
             if !all {
-                println!(
+                let _ = writeln!(
+                    rendered,
                     "\n  Run {} for registry, auth, tunnel, tooling, plugin, global,\n  \
                      sandbox, and full manifest-compat diagnostics.",
                     "lpm doctor --all".bold()
                 );
             }
         } else if failed == 0 {
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {} doctor found {}",
                 "!".yellow(),
                 format_doctor_issue_summary_colored(0, warned)
             );
         } else {
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {} doctor found {}",
                 "✗".red(),
                 format_doctor_issue_summary_colored(failed, warned)
             );
         }
-        println!();
+        rendered.push('\n');
+
+        crate::output::write_stdout_ignoring_broken_pipe(
+            &mut std::io::stdout().lock(),
+            rendered.as_bytes(),
+        )
+        .map_err(LpmError::Io)?;
     }
 
     // Exit code 1 when any check has hard failures (not warnings)
@@ -1560,6 +1607,107 @@ fn replace_project_node_modules_link(project_dir: &Path) -> Result<(), LpmError>
     lpm_linker::ensure_project_node_modules(project_dir)
 }
 
+fn is_safe_direct_dep_name(name: &str) -> bool {
+    let mut parts = name.split('/');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(pkg), None, None) => {
+            !pkg.is_empty()
+                && pkg != "."
+                && pkg != ".."
+                && !pkg.contains('\\')
+                && !pkg.contains(':')
+        }
+        (Some(scope), Some(pkg), None) => {
+            scope.starts_with('@')
+                && scope.len() > 1
+                && !pkg.is_empty()
+                && pkg != "."
+                && pkg != ".."
+                && !scope.contains('\\')
+                && !scope.contains(':')
+                && !pkg.contains('\\')
+                && !pkg.contains(':')
+        }
+        _ => false,
+    }
+}
+
+fn recorded_omit_dev(project_dir: &Path) -> bool {
+    let path = lpm_cli_install::install_state::omit_install_state_path(project_dir);
+    let Ok(bytes) = lpm_common::read_file_capped(&path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    else {
+        return false;
+    };
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|v| v.get("omit_dev").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn check_direct_deps_materialized(
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+    package_manifest: Option<&lpm_workspace::PackageJson>,
+) -> Option<Check> {
+    let pkg = package_manifest?;
+    let omit_dev = recorded_omit_dev(project_dir);
+    let local_nm = project_dir.join("node_modules");
+    let root_nm = workspace_root
+        .filter(|root| !lpm_workspace::is_same_directory(root, project_dir))
+        .map(|root| root.join("node_modules"));
+
+    let mut missing = Vec::new();
+    let deps_iter = pkg.dependencies.keys().chain(
+        if omit_dev {
+            None
+        } else {
+            Some(pkg.dev_dependencies.keys())
+        }
+        .into_iter()
+        .flatten(),
+    );
+
+    for name in deps_iter {
+        if !is_safe_direct_dep_name(name) || pkg.optional_dependencies.contains_key(name) {
+            continue;
+        }
+        let present = local_nm.join(name).is_dir()
+            || root_nm.as_ref().is_some_and(|nm| nm.join(name).is_dir());
+        if !present {
+            missing.push(name.as_str());
+        }
+    }
+
+    if missing.is_empty() {
+        return None;
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    let total = missing.len();
+    let preview: Vec<String> = missing
+        .iter()
+        .take(5)
+        .map(|name| lpm_common::sanitize_terminal_inline(name).into_owned())
+        .collect();
+    let suffix = if total > 5 {
+        format!(" (+{} more)", total - 5)
+    } else {
+        String::new()
+    };
+    let noun = if total == 1 {
+        "dependency"
+    } else {
+        "dependencies"
+    };
+    Some(Check::warn(
+        &doctor_catalog::NODE_MODULES_INCOMPLETE,
+        &format!(
+            "missing {total} direct {noun}: {}{suffix} — run: lpm install",
+            preview.join(", ")
+        ),
+    ))
+}
+
 async fn check_named_queries(
     client: &RegistryClient,
     project_dir: &Path,
@@ -1635,5 +1783,41 @@ async fn check_named_queries(
                 lpm_common::sanitize_terminal_inline(&error.to_string())
             ),
         ),
+    }
+}
+
+#[cfg(test)]
+mod direct_deps_tests {
+    use super::*;
+
+    #[test]
+    fn doctor_warns_node_modules_incomplete_when_direct_dependency_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/present-pkg")).unwrap();
+        let pkg: lpm_workspace::PackageJson = serde_json::from_value(serde_json::json!({
+            "name": "demo",
+            "version": "1.0.0",
+            "dependencies": {
+                "present-pkg": "^1.0.0",
+                "missing-pkg": "^2.0.0"
+            },
+            "devDependencies": {
+                "missing-dev": "^1.0.0"
+            }
+        }))
+        .unwrap();
+
+        let warn = check_direct_deps_materialized(dir.path(), None, Some(&pkg))
+            .expect("missing direct dependencies must trigger NODE_MODULES_INCOMPLETE");
+        assert_eq!(warn.code(), doctor_catalog::NODE_MODULES_INCOMPLETE.code);
+        assert!(warn.detail.contains("missing-pkg"));
+        assert!(warn.detail.contains("missing-dev"));
+
+        std::fs::create_dir_all(dir.path().join("node_modules/missing-pkg")).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/missing-dev")).unwrap();
+        assert!(
+            check_direct_deps_materialized(dir.path(), None, Some(&pkg)).is_none(),
+            "once all direct dependencies are present, check must pass"
+        );
     }
 }

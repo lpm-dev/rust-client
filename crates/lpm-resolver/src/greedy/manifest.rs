@@ -39,7 +39,8 @@ pub(super) async fn ensure_manifest(
     // per cold install.
     let cached = shared_cache
         .get(canonical)
-        .map(|entry| entry.value().clone());
+        .map(|entry| entry.value().clone())
+        .filter(|info| info.versions_complete || !info.versions.is_empty());
     if let Some(info) = cached {
         return ensure_policy_metadata_for_cached_manifest(
             canonical,
@@ -69,7 +70,8 @@ pub(super) async fn ensure_manifest(
         // and now.
         let cached = shared_cache
             .get(canonical)
-            .map(|entry| entry.value().clone());
+            .map(|entry| entry.value().clone())
+            .filter(|info| info.versions_complete || !info.versions.is_empty());
         if let Some(info) = cached {
             return ensure_policy_metadata_for_cached_manifest(
                 canonical,
@@ -90,7 +92,8 @@ pub(super) async fn ensure_manifest(
                 Ok(()) => {
                     let cached = shared_cache
                         .get(canonical)
-                        .map(|entry| entry.value().clone());
+                        .map(|entry| entry.value().clone())
+                        .filter(|info| info.versions_complete || !info.versions.is_empty());
                     if let Some(info) = cached {
                         return ensure_policy_metadata_for_cached_manifest(
                             canonical,
@@ -121,7 +124,7 @@ pub(super) async fn ensure_manifest(
         trace_metadata_fetches,
     )
     .await?;
-    shared_cache.insert(canonical.clone(), info_arc.clone());
+    let info_arc = insert_or_merge_cached_package_info(shared_cache, canonical.clone(), info_arc);
     if let Some(n) = notify_map.get(canonical) {
         n.notify_waiters();
     }
@@ -153,6 +156,7 @@ pub(super) struct FetchedMetadata {
     pub(super) info: Arc<CachedPackageInfo>,
     pub(super) shared_fact: Option<Arc<CachedPackageInfo>>,
     pub(super) latest_version: Option<NpmVersion>,
+    pub(super) refused_exact_version: Option<(NpmVersion, crate::RegistryFetchFailure)>,
 }
 
 pub(super) type FetchResult = Result<FetchedMetadata, ResolveError>;
@@ -1459,6 +1463,7 @@ pub(super) fn parse_borrowed_fetched_metadata(
         shared_fact: Some(Arc::clone(&info)),
         info,
         latest_version,
+        refused_exact_version: None,
     }
 }
 
@@ -1502,6 +1507,7 @@ fn parse_fetched_metadata_with_cache_completeness(
         shared_fact: Some(Arc::clone(&info)),
         info,
         latest_version,
+        refused_exact_version: None,
     }
 }
 
@@ -1557,6 +1563,7 @@ fn fetched_metadata_from_arc(
         info,
         shared_fact: None,
         latest_version,
+        refused_exact_version: None,
     }
 }
 
@@ -1613,12 +1620,18 @@ impl MissingRangeRefreshes {
 pub(super) async fn refresh_missing_range(
     edge: &Edge,
     info: Arc<CachedPackageInfo>,
+    state: &ResolveState,
     client: &RegistryClient,
     route_table: &RouteTable,
     shared_cache: &SharedCache,
     policy: &ResolverPolicy,
     refreshes: &mut MissingRangeRefreshes,
 ) -> Result<Arc<CachedPackageInfo>, ResolveError> {
+    if info.local_override_manifests.is_some()
+        && super::edge::edge_resolves_to_local_override(edge, &info, state)
+    {
+        return Ok(info);
+    }
     // A range the earlier document already answers keeps resolving against
     // it, so another edge's refresh never changes this edge's version, in
     // whichever order the edges arrive.
@@ -1670,6 +1683,13 @@ pub(super) async fn refresh_missing_range(
 /// resolves against a document the release-age window kept past its registry
 /// lifetime.
 fn range_resolves_against(info: &CachedPackageInfo, edge: &Edge) -> bool {
+    if edge
+        .range
+        .exact_version_ref()
+        .is_some_and(|version| info.is_version_refused(version))
+    {
+        return true;
+    }
     let tag_on_expired_document =
         info.expired_within_release_age_window && edge.range.dist_tag().is_some();
     !tag_on_expired_document
@@ -1690,8 +1710,11 @@ async fn revalidate_manifest(
     let metadata = crate::provider::revalidate_metadata(client, route_table, canonical)
         .await
         .map_err(|error| metadata_fetch_error(canonical, error))?;
-    let fresh = Arc::new(parse_owned_metadata_to_cache_info(metadata));
-    shared_cache.insert(canonical.clone(), fresh.clone());
+    let fresh = crate::provider::replace_preserving_local_overrides(
+        shared_cache,
+        canonical.clone(),
+        Arc::new(parse_owned_metadata_to_cache_info(metadata)),
+    );
     ensure_policy_metadata_for_cached_manifest_inner(
         canonical,
         fresh,
@@ -1823,6 +1846,7 @@ async fn hydrate_cached_manifest_for_edge_inner(
             latest_version: info.latest_version.clone(),
             info,
             shared_fact: None,
+            refused_exact_version: None,
         });
     }
     if !needs_trust && !(revalidate_full_metadata && client.prefer_offline()) {
@@ -1970,6 +1994,17 @@ async fn hydrate_cached_manifest_for_edge_inner(
     )
     .await?;
     share_manifest_core_with_base(&mut fetched, &info);
+    if let Some(local_overrides) = info.local_override_manifests.as_ref()
+        && fetched.info.local_override_manifests.is_none()
+    {
+        let mut merged_info = (*fetched.info).clone();
+        merged_info.local_override_manifests = Some(Arc::clone(local_overrides));
+        let merged_info = Arc::new(merged_info);
+        fetched.info = Arc::clone(&merged_info);
+        if let Some(speculation) = &mut fetched.speculation {
+            speculation.info = merged_info;
+        }
+    }
     if let Some(start) = policy_start {
         let elapsed = start.elapsed().as_millis();
         lpm_registry::timing::record_metadata_fetch_detail(
@@ -2049,8 +2084,11 @@ async fn ensure_policy_metadata_for_cached_manifest_inner(
         revalidate_full_metadata,
     )
     .await?;
-    let merged = fetched.info;
-    shared_cache.insert(canonical.clone(), merged.clone());
+    let merged = crate::provider::replace_preserving_local_overrides(
+        shared_cache,
+        canonical.clone(),
+        fetched.info,
+    );
     Ok(merged)
 }
 
@@ -2421,10 +2459,18 @@ pub(super) fn complete_metadata_fetch(
         Ok(fetched) => {
             let FetchedMetadata {
                 speculation,
-                info,
-                shared_fact,
+                mut info,
+                mut shared_fact,
                 latest_version,
+                refused_exact_version,
             } = fetched;
+            if let Some((version, failure)) = refused_exact_version {
+                Arc::make_mut(&mut info)
+                    .record_refused_exact_version(version.clone(), failure.clone());
+                if let Some(fact) = shared_fact.as_mut() {
+                    Arc::make_mut(fact).record_refused_exact_version(version, failure);
+                }
+            }
             publish_direct_base_fact(
                 completion.shared_fact_cache,
                 completion.route_table,
@@ -2485,19 +2531,45 @@ pub(super) fn complete_metadata_fetch(
             Ok(true)
         }
         Err(error) => {
+            let refused = match (&request.exact_version, &error) {
+                (
+                    Some(version),
+                    ResolveError::Registry {
+                        failure: failure @ crate::RegistryFetchFailure::FirewallBlocked(_),
+                        ..
+                    },
+                ) => Some((version.as_str(), failure)),
+                _ => None,
+            };
+            if let Some((version, failure)) = refused
+                && let Ok(parsed) = NpmVersion::parse(version)
+            {
+                crate::provider::record_refused_exact_version_in_cache(
+                    completion.shared_cache,
+                    &canonical,
+                    parsed.clone(),
+                    failure.clone(),
+                );
+                if let (Some(shared_fact_cache), CanonicalKey::Npm { name }) =
+                    (completion.shared_fact_cache, &canonical)
+                    && matches!(
+                        completion.route_table.route_for_package(name),
+                        UpstreamRoute::NpmDirect
+                    )
+                {
+                    crate::provider::record_refused_exact_version_in_cache(
+                        shared_fact_cache,
+                        &canonical,
+                        parsed,
+                        failure.clone(),
+                    );
+                }
+            }
             if let Some(edges) = completion.parked.remove(&request) {
                 // A firewall refusal of one exact version answers only the
                 // edges that pin it; a range that waited on the same request
                 // fetches the packument instead.
-                let refused_version = request.exact_version.as_deref().filter(|_| {
-                    matches!(
-                        error,
-                        ResolveError::Registry {
-                            failure: crate::RegistryFetchFailure::FirewallBlocked(_),
-                            ..
-                        }
-                    )
-                });
+                let refused_version = refused.map(|(version, _)| version);
                 let mut waiting_ranges = Vec::new();
                 for edge in edges {
                     if let Some(version) = refused_version
@@ -2966,6 +3038,7 @@ mod tests {
             behavior: super::super::types::DepBehavior {
                 peer: false,
                 optional: false,
+                from_local_override: false,
             },
         };
         let unauthorized =

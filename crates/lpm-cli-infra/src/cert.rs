@@ -214,7 +214,34 @@ fn run_status(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
     Ok(())
 }
 
+fn macos_trust_prompt_message(
+    ca_cert_path: Option<&Path>,
+    wants_constraints: bool,
+) -> &'static str {
+    let constrained = match ca_cert_path {
+        Some(path) if path.symlink_metadata().is_ok() => {
+            lpm_cert::ca::cert_has_name_constraints(path).ok()
+        }
+        _ => Some(wants_constraints),
+    };
+    match constrained {
+        Some(true) => {
+            "macOS will ask for your password to trust LPM's local root certificate (local names only)"
+        }
+        Some(false) => {
+            "macOS will ask for your password to trust LPM's local root certificate (no name constraints — may sign any name)"
+        }
+        None => "macOS will ask for your password to trust LPM's local root certificate",
+    }
+}
+
 fn run_trust(json_output: bool) -> Result<(), LpmError> {
+    if !json_output && cfg!(target_os = "macos") {
+        let ca_path = lpm_cert::paths::ca_cert_path().ok();
+        let msg =
+            macos_trust_prompt_message(ca_path.as_deref(), lpm_cert::ca::wants_name_constraints());
+        install_ui::phase(msg);
+    }
     let result = lpm_cert::trust_ca()?;
     if result.generated && !json_output {
         install_ui::done("root CA generated");
@@ -237,6 +264,11 @@ fn run_trust(json_output: bool) -> Result<(), LpmError> {
 }
 
 fn run_uninstall(json_output: bool) -> Result<(), LpmError> {
+    if !json_output && cfg!(target_os = "macos") {
+        install_ui::phase(
+            "macOS may ask for your password to remove LPM's local root certificate from the login keychain",
+        );
+    }
     let result = lpm_cert::uninstall_active_ca()?;
 
     if json_output {
@@ -452,6 +484,11 @@ fn run_generate(
 async fn run_rotate(extras: ExtraArgs, json_output: bool) -> Result<(), LpmError> {
     let active_tls_consumers = active_tls_consumers().await?;
     validate_rotation_runtime_safety(extras.keep_old_trusted_days, &active_tls_consumers)?;
+    if !json_output && cfg!(target_os = "macos") {
+        install_ui::phase(
+            "macOS may ask for your password to update LPM's local certificate trust settings",
+        );
+    }
     let opts = lpm_cert::rotate::RotateOptions {
         extra_projects: extras.extra_projects,
         skip_missing: !extras.fail_on_missing,
@@ -513,6 +550,11 @@ async fn run_reconcile(extras: ExtraArgs, json_output: bool) -> Result<(), LpmEr
                 "refusing CA reconciliation while local TLS is active ({}). Stop these `lpm dev` or proxy sessions, restart them so they load the current certificate chain, then retry `lpm cert reconcile`",
                 active_tls_consumers.join(", ")
             )));
+        }
+        if !json_output && cfg!(target_os = "macos") {
+            install_ui::phase(
+                "macOS may ask for your password to update LPM's local root certificate in the login keychain",
+            );
         }
     }
     let result = lpm_cert::reconcile::reconcile(lpm_cert::reconcile::ReconcileOptions {
@@ -699,5 +741,56 @@ mod tests {
     #[test]
     fn grace_window_ca_rotation_allows_active_tls_consumers() {
         validate_rotation_runtime_safety(Some(1), &["local proxy daemon".to_string()]).unwrap();
+    }
+
+    #[test]
+    fn macos_trust_prompt_reflects_existing_ca_constraints_and_falls_back_when_absent() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let constrained_path = dir.path().join("constrained-rootCA.pem");
+        let (constrained_pem, _) =
+            lpm_cert::ca::generate_ca_with_options(lpm_cert::ca::CaOptions {
+                name_constraints: true,
+            })
+            .unwrap();
+        std::fs::write(&constrained_path, constrained_pem).unwrap();
+        assert!(
+            macos_trust_prompt_message(Some(&constrained_path), false)
+                .contains("(local names only)"),
+            "existing constrained CA on disk must report local names only regardless of env fallback"
+        );
+
+        let unconstrained_path = dir.path().join("unconstrained-rootCA.pem");
+        let (unconstrained_pem, _) =
+            lpm_cert::ca::generate_ca_with_options(lpm_cert::ca::CaOptions {
+                name_constraints: false,
+            })
+            .unwrap();
+        std::fs::write(&unconstrained_path, unconstrained_pem).unwrap();
+        let unconstrained_msg = macos_trust_prompt_message(Some(&unconstrained_path), true);
+        assert!(
+            !unconstrained_msg.contains("(local names only)")
+                && unconstrained_msg.contains("no name constraints"),
+            "existing unconstrained CA on disk must warn instead of claiming local names only: {unconstrained_msg}"
+        );
+
+        let missing_path = dir.path().join("missing-rootCA.pem");
+        assert!(
+            macos_trust_prompt_message(Some(&missing_path), true).contains("(local names only)")
+        );
+        let missing_unconstrained = macos_trust_prompt_message(Some(&missing_path), false);
+        assert!(
+            !missing_unconstrained.contains("(local names only)")
+                && missing_unconstrained.contains("no name constraints")
+        );
+
+        let corrupt_path = dir.path().join("corrupt-rootCA.pem");
+        std::fs::write(&corrupt_path, "not a pem certificate").unwrap();
+        let corrupt_msg = macos_trust_prompt_message(Some(&corrupt_path), true);
+        assert!(
+            !corrupt_msg.contains("(local names only)")
+                && !corrupt_msg.contains("no name constraints"),
+            "unreadable or corrupt on-disk CA must use a neutral prompt: {corrupt_msg}"
+        );
     }
 }

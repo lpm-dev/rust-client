@@ -2621,3 +2621,128 @@ fn an_unpublished_workspace_member_falls_back_to_its_workspace_copy_on_a_404() {
 
     assert!(provider.cache.get(&key).unwrap().versions_complete);
 }
+
+#[test]
+fn pubgrub_non_strict_release_age_falls_back_for_sole_immature_and_preferred_locked_versions() {
+    let make_timed_info = |specs: &[(&str, &str, i64)], latest: &str| {
+        let versions = specs
+            .iter()
+            .map(
+                |(ver, published_at, published_at_unix)| crate::ManifestVersion {
+                    version: NpmVersion::parse(ver).unwrap(),
+                    dependencies: Vec::new(),
+                    peer_dependencies: Vec::new(),
+                    node_engine: None,
+                    platform: None,
+                    dist: crate::CachedDistInfo {
+                        published_at: Some((*published_at).to_string()),
+                        published_at_unix: Some(*published_at_unix),
+                        ..Default::default()
+                    },
+                },
+            )
+            .collect();
+        CachedPackageInfo::from_manifest_versions(
+            None,
+            true,
+            true,
+            HashSet::new(),
+            HashSet::new(),
+            true,
+            Some(NpmVersion::parse(latest).unwrap()),
+            versions,
+        )
+    };
+
+    let cutoff_unix = 1_760_000_000;
+    let base_non_strict = ResolverPolicy::with_cutoff_unix(86_400, cutoff_unix, Default::default())
+        .with_release_age_strict(false);
+
+    // 1. Sole immature version is visible to available_versions and chosen by pick_natural_version.
+    let sole_pkg = ResolverPackage::npm("sole-immature");
+    let sole_info = make_timed_info(
+        &[("1.0.0", "2026-12-26T00:00:00.000Z", 1_798_243_200)],
+        "1.0.0",
+    );
+    let sole_provider =
+        make_provider_with_cache(HashMap::new(), vec![(sole_pkg.clone(), sole_info.clone())])
+            .with_policy(base_non_strict.clone());
+    let avail = sole_provider.available_versions(&sole_pkg);
+    assert_eq!(avail.as_ref(), &[NpmVersion::new(1, 0, 0)]);
+    let range = NpmRange::parse("^1.0.0").unwrap().to_pubgrub_ranges(&avail);
+    assert_eq!(
+        sole_provider.pick_natural_version(&sole_pkg, &range),
+        Some(NpmVersion::new(1, 0, 0))
+    );
+
+    // 2. Mature 1.0.0 is still preferred over immature 1.1.0 when both satisfy ^1.0.0.
+    let mixed_pkg = ResolverPackage::npm("mixed-age");
+    let mixed_info = make_timed_info(
+        &[
+            ("1.1.0", "2026-12-26T00:00:00.000Z", 1_798_243_200),
+            ("1.0.0", "2025-01-01T00:00:00.000Z", 1_735_689_600),
+        ],
+        "1.1.0",
+    );
+    let mixed_provider =
+        make_provider_with_cache(HashMap::new(), vec![(mixed_pkg.clone(), mixed_info)])
+            .with_policy(base_non_strict.clone());
+    let mixed_avail = mixed_provider.available_versions(&mixed_pkg);
+    let mixed_range = NpmRange::parse("^1.0.0")
+        .unwrap()
+        .to_pubgrub_ranges(&mixed_avail);
+    assert_eq!(
+        mixed_provider.pick_natural_version(&mixed_pkg, &mixed_range),
+        Some(NpmVersion::new(1, 0, 0))
+    );
+
+    // 3. Immature preferred_locked version is accepted on the relaxed pass instead of returning
+    // None (when sole) or drifting to a newer immature version.
+    let locked_pkg = ResolverPackage::npm("locked-immature");
+    let locked_info = make_timed_info(
+        &[
+            ("2.1.0", "2026-12-26T00:00:00.000Z", 1_798_243_200),
+            ("2.0.0", "2026-12-26T00:00:00.000Z", 1_798_243_200),
+        ],
+        "2.1.0",
+    );
+    let mut pref_map = crate::PreferredVersionMap::default();
+    pref_map.insert(
+        CanonicalKey::from(&locked_pkg),
+        vec![NpmVersion::new(2, 0, 0)],
+    );
+    pref_map.insert(
+        CanonicalKey::from(&sole_pkg),
+        vec![NpmVersion::new(1, 0, 0)],
+    );
+    let locked_policy = base_non_strict
+        .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(pref_map)));
+    let locked_provider = make_provider_with_cache(
+        HashMap::new(),
+        vec![
+            (locked_pkg.clone(), locked_info),
+            (sole_pkg.clone(), sole_info),
+        ],
+    )
+    .with_policy(locked_policy);
+
+    let locked_avail = locked_provider.available_versions(&locked_pkg);
+    let locked_range = NpmRange::parse("^2.0.0")
+        .unwrap()
+        .to_pubgrub_ranges(&locked_avail);
+    assert_eq!(
+        locked_provider.pick_natural_version(&locked_pkg, &locked_range),
+        Some(NpmVersion::new(2, 0, 0)),
+        "relaxed pass must keep immature preferred_locked 2.0.0 instead of drifting to 2.1.0"
+    );
+
+    let sole_locked_avail = locked_provider.available_versions(&sole_pkg);
+    let sole_locked_range = NpmRange::parse("^1.0.0")
+        .unwrap()
+        .to_pubgrub_ranges(&sole_locked_avail);
+    assert_eq!(
+        locked_provider.pick_natural_version(&sole_pkg, &sole_locked_range),
+        Some(NpmVersion::new(1, 0, 0)),
+        "relaxed pass must accept sole immature preferred_locked 1.0.0 instead of returning None"
+    );
+}

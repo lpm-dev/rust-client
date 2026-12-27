@@ -180,7 +180,41 @@ fn exit_with_clap_error(error: clap::Error, json_output: bool, help_hint: Option
     }
 }
 
+pub fn is_stdout_broken_pipe_message(payload: &str) -> bool {
+    payload.starts_with("failed printing to stdout:")
+        && (payload.contains("Broken pipe")
+            || payload.contains("os error 32")
+            || payload.contains("os error 109")
+            || payload.contains("os error 232"))
+}
+
+pub fn is_stdout_broken_pipe_payload(payload: &(dyn std::any::Any + Send)) -> bool {
+    let text = if let Some(s) = payload.downcast_ref::<&str>() {
+        *s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        return false;
+    };
+    is_stdout_broken_pipe_message(text)
+}
+
+pub fn is_stdout_broken_pipe_panic(info: &std::panic::PanicHookInfo<'_>) -> bool {
+    is_stdout_broken_pipe_payload(info.payload())
+}
+
+pub(crate) fn cleanup_after_broken_pipe() {
+    super::install_timeline::finish("incomplete");
+    super::dispatch::keep_state_ignored_at_exit();
+    super::dispatch::finish_session_refreshes_at_exit();
+    lpm_runner::broker_session::close_all_active_sessions(true);
+}
+
 pub(super) fn exit_with_lpm_error(error: &lpm_common::LpmError, json_output: bool) -> ! {
+    if matches!(error, lpm_common::LpmError::StdoutBrokenPipe) {
+        cleanup_after_broken_pipe();
+        std::process::exit(0);
+    }
     let classified = classified(error);
     let error = classified.as_ref().unwrap_or(error);
     // The process exits without dropping an install still running in another
@@ -212,6 +246,7 @@ pub(super) fn exit_with_lpm_error(error: &lpm_common::LpmError, json_output: boo
 /// when it ran one, the parser's status for an argument mistake, else 1.
 fn exit_status(error: &lpm_common::LpmError) -> i32 {
     match error {
+        lpm_common::LpmError::StdoutBrokenPipe => 0,
         lpm_common::LpmError::ExitCode(code)
         | lpm_common::LpmError::ScriptPhase { code, .. }
         | lpm_common::LpmError::ScriptWithOutput { code, .. } => *code,
@@ -231,10 +266,9 @@ fn usage_hint(args: &[std::ffi::OsString]) -> String {
 }
 
 pub(crate) fn print_json_clap_error(error: &clap::Error, help_hint: Option<&str>) {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&clap_error_json(error, help_hint)).unwrap()
-    );
+    use std::io::Write as _;
+    let rendered = serde_json::to_string_pretty(&clap_error_json(error, help_hint)).unwrap();
+    let _ = writeln!(std::io::stdout().lock(), "{rendered}");
 }
 
 /// The JSON envelope for a parser error. Every field comes from the
@@ -305,8 +339,10 @@ fn print_json_error(
     firewall_bypassed: &crate::commands::install::FirewallBypassRecord,
     usage_hint: Option<&str>,
 ) {
+    use std::io::Write as _;
     let json = json_error_envelope(error, firewall_bypassed, usage_hint);
-    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    let rendered = serde_json::to_string_pretty(&json).unwrap();
+    let _ = writeln!(std::io::stdout().lock(), "{rendered}");
 }
 
 /// The JSON a failed command prints: the shared envelope, plus what the
@@ -1315,6 +1351,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         lpm_common::LpmError::Script(reason) => {
             diagnostic_lines("Script error", Some(reason), error)
         }
+        lpm_common::LpmError::DependencyBuild(reason) => {
+            diagnostic_lines("Dependency build error", Some(reason), error)
+        }
         lpm_common::LpmError::Cert(reason) => {
             diagnostic_lines("Certificate error", Some(reason), error)
         }
@@ -1377,6 +1416,7 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
                 install_ui::red(&code.to_string()),
             ))]
         }
+        lpm_common::LpmError::StdoutBrokenPipe => Vec::new(),
         lpm_common::LpmError::Io(reason) => {
             diagnostic_lines("I/O error", Some(&reason.to_string()), error)
         }
@@ -2137,12 +2177,127 @@ fn clap_context_first(error: &clap::Error, kind: clap::error::ContextKind) -> Op
     clap_context_values(error, kind).into_iter().next()
 }
 
+fn strip_usage_wrappers(token: &str) -> &str {
+    let trimmed = token.trim();
+    let trimmed = trimmed.strip_suffix("...").unwrap_or(trimmed);
+    trimmed.trim_matches(|c| matches!(c, '[' | ']' | '\'' | '"' | '`'))
+}
+
+fn is_suppressed_security_suggestion(flag: &str) -> bool {
+    let trimmed = strip_usage_wrappers(flag);
+    let name = trimmed.split_once('=').map_or(trimmed, |(f, _)| f);
+    matches!(
+        name,
+        "--no-sandbox"
+            | "--yolo"
+            | "--insecure"
+            | "--allow-new"
+            | "--ignore-provenance-drift"
+            | "--ignore-provenance-drift-all"
+            | "--unverified-provenance"
+            | "--unverified-provenance-all"
+            | "--allow-secrets"
+            | "--trust-committed-approvals"
+            | "--trust-manifest-hash"
+            | "--no-verify-deps"
+            | "--no-env-check"
+            | "--no-engine-strict"
+            | "--no-audit-after-install"
+            | "--no-security-summary"
+            | "--no-frozen-lockfile"
+            | "--no-provenance"
+            | "--allow-unverified"
+            | "--allow-registry-change"
+            | "--allow-ca-bootstrap"
+            | "--skip-verify"
+            | "--no-name-constraints"
+            | "--force"
+            | "-f"
+    )
+}
+
+fn suppressed_flag_takes_value(flag: &str) -> bool {
+    let trimmed = strip_usage_wrappers(flag);
+    if trimmed.contains('=') {
+        return false;
+    }
+    matches!(
+        trimmed,
+        "--ignore-provenance-drift" | "--unverified-provenance" | "--trust-manifest-hash"
+    )
+}
+
+fn curated_npm_flag_hint(invalid_arg: &str, command_path: &[&str]) -> Option<&'static str> {
+    let is_install_like = matches!(
+        command_path.first().copied(),
+        Some("install" | "i" | "add" | "ci" | "upgrade" | "update")
+    );
+    if !is_install_like {
+        return None;
+    }
+    let flag = invalid_arg
+        .trim()
+        .split_once('=')
+        .map_or(invalid_arg.trim(), |(f, _)| f);
+    match flag {
+        "--save-exact" | "-E" => Some(
+            "Use `--exact` to save an exact version in package.json (or set `save-exact = true` in lpm.toml).",
+        ),
+        "--save" => Some("LPM saves packages to `dependencies` by default; omit `--save`."),
+        "--no-save" => Some(
+            "Use `lpm dlx <pkg>` to run a package without modifying package.json, or run `lpm install --help`.",
+        ),
+        "--ignore-scripts" => Some(
+            "LPM denies dependency lifecycle scripts by default; omit `--ignore-scripts` or pass `--policy=deny`.",
+        ),
+        "--ignore-engines" => Some(
+            "Check the package's `engines.node` requirement or run `lpm install --help` for options.",
+        ),
+        "--legacy-peer-deps" => Some(
+            "LPM resolves peer dependencies automatically; omit `--legacy-peer-deps` or run `lpm install --help`.",
+        ),
+        _ => None,
+    }
+}
+
+fn strip_suppressed_flags_from_usage(usage: &str) -> String {
+    let tokens: Vec<&str> = usage.split_whitespace().collect();
+    let mut kept = Vec::with_capacity(tokens.len());
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let token = tokens[idx];
+        if is_suppressed_security_suggestion(token) {
+            let token_without_repeat = token.strip_suffix("...").unwrap_or(token);
+            let next_without_repeat = tokens
+                .get(idx + 1)
+                .map(|next| next.strip_suffix("...").unwrap_or(next));
+            let bracketed_pair = token.starts_with('[')
+                && !token_without_repeat.ends_with(']')
+                && next_without_repeat.is_some_and(|next| next.ends_with(']'));
+            let value_placeholder = suppressed_flag_takes_value(token)
+                && next_without_repeat.is_some_and(|next| {
+                    let placeholder = next.trim_end_matches(']');
+                    placeholder.starts_with('<') && placeholder.ends_with('>')
+                });
+            if bracketed_pair || value_placeholder {
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+            continue;
+        }
+        kept.push(token);
+        idx += 1;
+    }
+    kept.join(" ")
+}
+
 fn clap_context_values(error: &clap::Error, kind: clap::error::ContextKind) -> Vec<String> {
     let Some(value) = error.get(kind) else {
         return Vec::new();
     };
 
-    match value {
+    let mut values = match value {
         clap::error::ContextValue::None => Vec::new(),
         clap::error::ContextValue::Bool(value) => vec![value.to_string()],
         clap::error::ContextValue::String(value) => one_non_empty(value),
@@ -2157,7 +2312,11 @@ fn clap_context_values(error: &clap::Error, kind: clap::error::ContextKind) -> V
             .collect(),
         clap::error::ContextValue::Number(value) => vec![value.to_string()],
         _ => one_non_empty(&value.to_string()),
+    };
+    if kind == clap::error::ContextKind::SuggestedArg {
+        values.retain(|suggestion| !is_suppressed_security_suggestion(suggestion));
     }
+    values
 }
 
 fn one_non_empty(value: &str) -> Vec<String> {
@@ -2177,7 +2336,7 @@ fn clap_usage(error: &clap::Error) -> Option<String> {
             .unwrap_or(&usage)
             .trim()
             .to_owned();
-        normalize_clap_program_name(&usage)
+        strip_suppressed_flags_from_usage(&normalize_clap_program_name(&usage))
     })
 }
 
@@ -2257,18 +2416,23 @@ fn clap_help_hint(error: &clap::Error, fallback: Option<&str>) -> String {
         lpm_http::redact_urls_in_text(fallback.unwrap_or("Run `lpm --help` for usage."))
             .into_owned()
     };
-    let Some(usage) = clap_usage(error) else {
-        return fallback_hint();
-    };
-
-    let mut parts = usage.split_whitespace();
-    let _program = parts.next();
-    let mut command_path = Vec::new();
-    for part in parts {
-        if part.starts_with('-') || part.starts_with('[') || part.starts_with('<') {
-            break;
+    let usage = clap_usage(error);
+    let mut command_path: Vec<&str> = Vec::new();
+    if let Some(usage) = usage.as_deref() {
+        let mut parts = usage.split_whitespace();
+        let _program = parts.next();
+        for part in parts {
+            if part.starts_with('-') || part.starts_with('[') || part.starts_with('<') {
+                break;
+            }
+            command_path.push(part);
         }
-        command_path.push(part);
+    }
+
+    if let Some(invalid_arg) = clap_context_first(error, clap::error::ContextKind::InvalidArg)
+        && let Some(curated) = curated_npm_flag_hint(&invalid_arg, &command_path)
+    {
+        return curated.to_owned();
     }
 
     if command_path.is_empty() {
@@ -2638,6 +2802,25 @@ mod tests {
             plain.iter().all(|line| !line.contains("Error:")),
             "slim error rows must not include miette framing: {plain:?}"
         );
+    }
+
+    #[test]
+    fn dependency_build_error_uses_its_own_headline_code_and_help() {
+        let error = lpm_common::LpmError::DependencyBuild("1 package(s) failed to build".into());
+
+        let plain: Vec<_> = slim_error_lines(&error)
+            .iter()
+            .map(plain_slim_line)
+            .collect();
+        assert_eq!(plain[0], "Dependency build error");
+        assert_eq!(plain[1], "  reason 1 package(s) failed to build");
+        assert!(
+            plain
+                .iter()
+                .all(|line| !line.contains("package.json scripts")),
+            "dependency build error must not point to project scripts: {plain:?}"
+        );
+        assert_eq!(error.error_code(), "dependency_build");
     }
 
     #[test]
@@ -3526,5 +3709,113 @@ mod tests {
           }
         }
         "###);
+    }
+
+    #[test]
+    fn unknown_npm_flags_suppress_security_weakening_suggestions_and_offer_curated_hints() {
+        use clap::Parser;
+
+        let err = super::super::args::Cli::try_parse_from(["lpm", "install", "--no-save", "ms"])
+            .err()
+            .expect("--no-save should fail clap parsing");
+        let lines = slim_clap_error_lines(&err, None)
+            .iter()
+            .map(plain_slim_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !lines.contains("--no-sandbox"),
+            "security-weakening flag --no-sandbox must never be suggested:\n{lines}"
+        );
+        // Stripping a boolean suppressed flag from usage must preserve the positional `<COMMAND>`.
+        assert_eq!(
+            strip_suppressed_flags_from_usage("lpm exec --no-verify-deps <COMMAND>"),
+            "lpm exec <COMMAND>"
+        );
+        assert_eq!(
+            strip_suppressed_flags_from_usage(
+                "lpm install [--ignore-provenance-drift <PKG>] [PACKAGES]..."
+            ),
+            "lpm install [PACKAGES]..."
+        );
+        assert_eq!(
+            strip_suppressed_flags_from_usage(
+                "lpm install [--ignore-provenance-drift <PKG>]... [--unverified-provenance <PKG>]... [PACKAGES]..."
+            ),
+            "lpm install [PACKAGES]..."
+        );
+        assert_eq!(
+            strip_suppressed_flags_from_usage(
+                "lpm ci --trust-manifest-hash <SHA256> [--frozen-lockfile]"
+            ),
+            "lpm ci [--frozen-lockfile]"
+        );
+        assert_eq!(
+            strip_suppressed_flags_from_usage(
+                "lpm install [--trust-manifest-hash <SHA256>] [--force]... [PACKAGES]..."
+            ),
+            "lpm install [PACKAGES]..."
+        );
+        // Curated install-flag hints must not fire on unrelated subcommands like `lpm run`.
+        assert!(curated_npm_flag_hint("--save-exact", &["run"]).is_none());
+        assert!(curated_npm_flag_hint("--save-exact", &["install"]).is_some());
+        assert!(
+            lines.contains("lpm dlx"),
+            "curated hint for --no-save should appear:\n{lines}"
+        );
+
+        let json = clap_error_json(&err, None);
+        let json_str = serde_json::to_string(&json).unwrap();
+        assert!(
+            !json_str.contains("--no-sandbox"),
+            "JSON error must also suppress --no-sandbox: {json_str}"
+        );
+        assert!(
+            json["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("lpm dlx"),
+            "JSON error must include curated hint: {json_str}"
+        );
+
+        let exact_err =
+            super::super::args::Cli::try_parse_from(["lpm", "install", "--save-exact", "ms"])
+                .err()
+                .expect("--save-exact should fail clap parsing");
+        let exact_json = clap_error_json(&exact_err, None);
+        assert!(
+            exact_json["hint"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("--exact"),
+            "JSON error for --save-exact must suggest --exact: {exact_json}"
+        );
+    }
+
+    #[test]
+    fn exit_status_returns_zero_only_for_stdout_broken_pipe_not_generic_io_broken_pipe() {
+        assert_eq!(exit_status(&lpm_common::LpmError::StdoutBrokenPipe), 0);
+        let socket_broken_pipe =
+            lpm_common::LpmError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert_eq!(exit_status(&socket_broken_pipe), 1);
+    }
+
+    #[test]
+    fn stdout_broken_pipe_classifier_rejects_stderr_and_non_stdout_messages() {
+        assert!(is_stdout_broken_pipe_message(
+            "failed printing to stdout: Broken pipe (os error 32)"
+        ));
+        assert!(is_stdout_broken_pipe_message(
+            "failed printing to stdout: The pipe has been ended. (os error 109)"
+        ));
+        assert!(is_stdout_broken_pipe_message(
+            "failed printing to stdout: The pipe is being closed. (os error 232)"
+        ));
+        assert!(!is_stdout_broken_pipe_message(
+            "failed printing to stderr: Broken pipe (os error 32)"
+        ));
+        assert!(!is_stdout_broken_pipe_message(
+            "failed writing to child stdin: Broken pipe (os error 32)"
+        ));
     }
 }

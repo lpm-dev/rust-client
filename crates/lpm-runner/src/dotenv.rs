@@ -711,10 +711,37 @@ impl ChildEnv {
         phase: &str,
         command: &str,
     ) {
+        self.apply_npm_context_with_path(context, phase, command, None);
+    }
+
+    pub fn apply_npm_context_with_path(
+        &mut self,
+        context: &crate::npm_context::NpmScriptContext,
+        phase: &str,
+        command: &str,
+        path: Option<&str>,
+    ) {
         for key in crate::npm_context::KEYS {
             self.origins.release(key);
         }
-        context.apply(&mut self.vars, phase, command);
+        for key in context.extra_keys() {
+            self.origins.release(key);
+        }
+        let stale_managed: Vec<String> = self
+            .vars
+            .keys()
+            .filter(|key| crate::npm_context::is_managed_key(std::ffi::OsStr::new(key.as_str())))
+            .cloned()
+            .collect();
+        for key in stale_managed {
+            self.origins.release(&key);
+        }
+        context.apply_with_path(
+            &mut self.vars,
+            phase,
+            command,
+            path.map(std::ffi::OsStr::new),
+        );
     }
 
     /// The schema's verdict on this environment, which the schema may
@@ -2648,6 +2675,8 @@ fn evaluate_child_env_with_case_policy(
     } = child;
     validate_process_values(vars)?;
     if let Some(validator) = validator {
+        let strips_inherited_npm =
+            crate::npm_context::has_lifecycle_event_with_case_policy(vars, case_insensitive);
         let schema = validator.schema();
         let schema_names = if case_insensitive {
             lpm_env::align_declared_casing(vars, schema)
@@ -2692,10 +2721,16 @@ fn evaluate_child_env_with_case_policy(
         };
         let mut inherited_values = Vec::with_capacity(schema.vars.len().min(32));
         // The marker an outer lpm passed this one is LPM's, never a value the
-        // schema checks. Keys stripped by vaultEnv are also removed before spawn.
+        // schema checks. Keys stripped by vaultEnv or npm lifecycle context are
+        // also removed before spawn.
         let inherited_is_checked = |key: &str| {
             !is_stripped_key(key)
                 && !crate::shell::inherited_env_is_stripped(key)
+                && !(strips_inherited_npm
+                    && crate::npm_context::is_managed_key_with_case_policy(
+                        std::ffi::OsStr::new(key),
+                        case_insensitive,
+                    ))
                 && !lpm_vault::override_marker::names_the_marker(std::ffi::OsStr::new(key))
         };
         let eligible = |key: &str| !vars.contains_key(key) && inherited_is_checked(key);
@@ -4758,5 +4793,53 @@ mod tests {
             unfiltered.get("UNDECLARED_KEY").map(String::as_str),
             Some("keep-for-platform-sync")
         );
+    }
+
+    #[test]
+    fn inherited_managed_npm_keys_do_not_satisfy_required_schema_vars_during_script_runs() {
+        const KEY: &str = "npm_package_config_lpm_runner_outer_only_test";
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: `KEY` is unique to this test and nothing else reads or writes it.
+                unsafe { std::env::remove_var(self.0) };
+            }
+        }
+        // SAFETY: `KEY` is unique to this test and nothing else reads or writes it.
+        unsafe { std::env::set_var(KEY, "from-outer-package") };
+        let _guard = EnvGuard(KEY);
+
+        let cfg = lpm_json::parse_lpm_json(&format!(
+            r#"{{"envSchema":{{"vars":{{"{KEY}":{{"required":true}}}}}}}}"#
+        ))
+        .unwrap();
+        let mut vars = HashMap::from([("npm_lifecycle_event".to_string(), "build".to_string())]);
+        let err = validate_project_env_with_case_policy(&mut vars, Some(&cfg), false)
+            .expect_err("inherited npm_package_config_* stripped at spawn must not pass schema");
+        assert!(err.to_string().contains(KEY), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn case_insensitive_schema_strips_inherited_npm_keys_for_uppercased_lifecycle_event() {
+        const KEY: &str = "NPM_PACKAGE_CONFIG_LPM_RUNNER_UPPERCASE_LIFECYCLE_TEST";
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: `KEY` is unique to this test and nothing else reads or writes it.
+                unsafe { std::env::remove_var(self.0) };
+            }
+        }
+        // SAFETY: `KEY` is unique to this test and nothing else reads or writes it.
+        unsafe { std::env::set_var(KEY, "from-outer-package") };
+        let _guard = EnvGuard(KEY);
+
+        let cfg = lpm_json::parse_lpm_json(&format!(
+            r#"{{"envSchema":{{"vars":{{"NPM_LIFECYCLE_EVENT":{{"required":true}},"{KEY}":{{"required":true}}}}}}}}"#
+        ))
+        .unwrap();
+        let mut vars = HashMap::from([("NPM_LIFECYCLE_EVENT".to_string(), "build".to_string())]);
+        let err = validate_project_env_with_case_policy(&mut vars, Some(&cfg), true)
+            .expect_err("case-aligned NPM_LIFECYCLE_EVENT must still block inherited managed keys");
+        assert!(err.to_string().contains(KEY), "unexpected error: {err}");
     }
 }

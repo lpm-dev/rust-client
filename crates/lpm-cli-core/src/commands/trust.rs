@@ -739,9 +739,14 @@ fn remove_stale_from_manifest(manifest: &mut serde_json::Value, stale: &[String]
 }
 
 fn write_manifest(path: &Path, manifest: &serde_json::Value) -> Result<(), LpmError> {
-    let body = serde_json::to_string_pretty(manifest)
-        .map_err(|e| LpmError::PackageJson(format!("failed to serialize package.json: {e}")))?;
-    lpm_common::write_file_atomic(path, format!("{body}\n")).map_err(LpmError::Io)
+    let original =
+        lpm_common::read_text_file_capped(path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES).ok();
+    let body = match original.as_deref() {
+        Some(orig) => lpm_common::json_edit::format_json_like_original(orig, manifest),
+        None => serde_json::to_string_pretty(manifest).map(|s| format!("{s}\n")),
+    }
+    .map_err(|e| LpmError::PackageJson(format!("failed to serialize package.json: {e}")))?;
+    lpm_common::write_file_atomic(path, body).map_err(LpmError::Io)
 }
 
 /// Render the stale-entry preview list (human mode only).

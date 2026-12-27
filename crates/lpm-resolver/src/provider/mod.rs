@@ -44,6 +44,7 @@ pub(crate) use policy::{
     release_age_status_for_version_unprofiled, select_override_target,
     select_override_target_for_edge, trust_downgrade_violation,
     trust_downgrade_violation_unprofiled, version_allowed_by_policy,
+    version_allowed_by_policy_non_strict_fallback,
 };
 pub(crate) use pubgrub_impl::unusable_versions_of;
 pub(crate) use types::{LpmDependencyProvider, PubGrubSolution, UnusableVersions};
@@ -123,5 +124,8 @@ mod prelude {
     pub(super) use version_ranges::Ranges;
 }
 
+pub(crate) use cache::activate_workspace_fallback;
+pub use cache::insert_or_merge_cached_package_info;
 pub(crate) use cache::merge_cached_package_info;
-pub(crate) use cache::{activate_workspace_fallback, insert_or_merge_cached_package_info};
+pub(crate) use cache::record_refused_exact_version_in_cache;
+pub(crate) use cache::replace_preserving_local_overrides;

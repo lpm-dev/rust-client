@@ -1093,15 +1093,27 @@ fn store_link_entry_root<'a>(
         }
     }
     // Structural fallback when a virtual store lives under a non-env-configured
-    // root (`.../store/(v2|v3)/links/<key>/...`).
+    // root (`.../store/(v2|v3)/links/<key>/...`) or a project-local virtual store
+    // (`.../node_modules/.lpm/<key>/...`).
     for ancestor in path.ancestors() {
-        let Some(links) = ancestor.parent() else {
+        let Some(parent) = ancestor.parent() else {
             continue;
         };
-        if links.file_name() != Some(OsStr::new("links")) {
+        if parent.file_name() == Some(OsStr::new(".lpm"))
+            && parent.parent().and_then(Path::file_name) == Some(OsStr::new("node_modules"))
+        {
+            let is_virtual_store_entry = ancestor
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| !name.starts_with('.') && name != "node_modules");
+            if is_virtual_store_entry {
+                return Some(ancestor);
+            }
+        }
+        if parent.file_name() != Some(OsStr::new("links")) {
             continue;
         }
-        let Some(version) = links.parent() else {
+        let Some(version) = parent.parent() else {
             continue;
         };
         let is_vstore_version = matches!(
@@ -1244,19 +1256,36 @@ impl<'a> SlotResolver<'a> {
     }
 
     fn try_canonicalize_vstore_target(&mut self, target: &Path) -> Option<PathBuf> {
-        if !target.is_absolute()
-            || target
+        let resolved_target: std::borrow::Cow<'_, Path> = if target.is_absolute() {
+            if target
                 .components()
                 .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
-        {
-            return None;
-        }
+            {
+                return None;
+            }
+            std::borrow::Cow::Borrowed(target)
+        } else {
+            let parent = self.scratch_path.parent()?;
+            let mut normalized = PathBuf::new();
+            for component in parent.join(target).components() {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        if !normalized.pop() {
+                            return None;
+                        }
+                    }
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            std::borrow::Cow::Owned(normalized)
+        };
         let (canonical_root, rel) = self.store_links_roots.iter().find_map(|root| {
             let canonical_root = root.canonical.as_deref()?;
-            if let Ok(rel) = target.strip_prefix(canonical_root) {
+            if let Ok(rel) = resolved_target.strip_prefix(canonical_root) {
                 return Some((canonical_root, rel));
             }
-            let rel = target.strip_prefix(&root.raw).ok()?;
+            let rel = resolved_target.strip_prefix(&root.raw).ok()?;
             Some((canonical_root, rel))
         })?;
         // Verify every intermediate and final component under `canonical_root`

@@ -1215,6 +1215,14 @@ fn resolved_path(file: &std::fs::File) -> std::io::Result<std::path::PathBuf> {
 fn install_ca_macos(cert_path: &str) -> Result<(), LpmError> {
     tracing::debug!("installing CA to macOS login keychain: {cert_path}");
 
+    let cert_fingerprint = cert::fingerprint_sha256(Path::new(cert_path))
+        .ok()
+        .map(|fp| cert::fingerprint_hex(&fp));
+    let was_installed = cert_fingerprint
+        .as_deref()
+        .and_then(|fp| is_ca_installed_macos(fp).ok())
+        .unwrap_or(true);
+
     let mut cmd = Command::new(SECURITY_EXECUTABLE);
     cmd.args(["add-trusted-cert", "-r", "trustRoot", "-k"])
         .arg(login_keychain_path()?)
@@ -1229,6 +1237,12 @@ fn install_ca_macos(cert_path: &str) -> Result<(), LpmError> {
         if stderr.contains("already exists") || stderr.contains("duplicate") {
             tracing::debug!("CA already in keychain");
             return Ok(());
+        }
+        // Cancelling the macOS trust prompt can still leave an untrusted copy of
+        // the certificate in the login keychain; remove it without `-t` so we
+        // don't trigger a second authorization prompt.
+        if !was_installed && let Some(fp) = cert_fingerprint.as_deref() {
+            let _ = uninstall_ca_macos_with_trust_flag(fp, false);
         }
         return Err(LpmError::Cert(format!(
             "failed to install CA to keychain: {stderr}"
@@ -1278,6 +1292,14 @@ fn is_ca_trusted_macos(ca_cert_path: &Path) -> Result<bool, LpmError> {
 
 #[cfg(target_os = "macos")]
 fn uninstall_ca_macos(expected_fingerprint_hex: &str) -> Result<bool, LpmError> {
+    uninstall_ca_macos_with_trust_flag(expected_fingerprint_hex, true)
+}
+
+#[cfg(target_os = "macos")]
+fn uninstall_ca_macos_with_trust_flag(
+    expected_fingerprint_hex: &str,
+    remove_trust_settings: bool,
+) -> Result<bool, LpmError> {
     let output = Command::new(SECURITY_EXECUTABLE)
         .args(["find-certificate", "-Z", "-a", "-c", CA_COMMON_NAME])
         .arg(login_keychain_path()?)
@@ -1294,8 +1316,9 @@ fn uninstall_ca_macos(expected_fingerprint_hex: &str) -> Result<bool, LpmError> 
     for fp in parse_macos_sha256_lines(&stdout) {
         if fp.eq_ignore_ascii_case(expected_fingerprint_hex) {
             matched = true;
+            let delete_args = macos_delete_certificate_args(&fp, remove_trust_settings);
             let del = Command::new(SECURITY_EXECUTABLE)
-                .args(["delete-certificate", "-Z", &fp])
+                .args(&delete_args)
                 .arg(login_keychain_path()?)
                 .output()
                 .map_err(|e| {
@@ -1360,6 +1383,28 @@ fn insert_colons_in_hex(hex: &str) -> String {
         out.push(c.to_ascii_uppercase());
     }
     out
+}
+
+/// Builds `security delete-certificate` arguments for a SHA-256 fingerprint.
+/// macOS's `security delete-certificate -Z` requires plain hex without colons,
+/// and `-t` removes associated user trust settings alongside the certificate.
+#[cfg(any(target_os = "macos", test))]
+fn macos_delete_certificate_args(
+    fingerprint_hex: &str,
+    remove_trust_settings: bool,
+) -> Vec<String> {
+    let raw_hex: String = fingerprint_hex
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    let mut args = vec!["delete-certificate".to_string()];
+    if remove_trust_settings {
+        args.push("-t".to_string());
+    }
+    args.push("-Z".to_string());
+    args.push(raw_hex);
+    args
 }
 
 #[cfg(target_os = "macos")]
@@ -2111,6 +2156,18 @@ SHA-256 hash: 1122334455667788990011223344556677889900112233445566778899001122
     fn parse_macos_sha256_lines_returns_empty_on_no_match() {
         let stdout = "keychain: \"/Users/me/Library/Keychains/login.keychain-db\"\nversion: 256\nclass: 0x80001000\n";
         assert_eq!(parse_macos_sha256_lines(stdout).count(), 0);
+    }
+
+    #[test]
+    fn macos_delete_certificate_args_strips_colons_and_includes_trust_settings_flag() {
+        assert_eq!(
+            macos_delete_certificate_args("47:b5:3e:00:ff", true),
+            vec!["delete-certificate", "-t", "-Z", "47B53E00FF"]
+        );
+        assert_eq!(
+            macos_delete_certificate_args("47:b5:3e:00:ff", false),
+            vec!["delete-certificate", "-Z", "47B53E00FF"]
+        );
     }
 
     #[test]

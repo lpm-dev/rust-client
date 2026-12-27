@@ -334,3 +334,116 @@ async fn unavailable_archive_optional_range_does_not_use_incompatible_root() {
         archive.dependencies
     );
 }
+
+#[test]
+fn install_accepts_direct_cli_local_directory_and_local_tarball_paths() {
+    let outer = tempfile::tempdir().unwrap();
+    let lib_dir = outer.path().join("sibling-lib");
+    std::fs::create_dir_all(&lib_dir).unwrap();
+    std::fs::write(
+        lib_dir.join("package.json"),
+        r#"{"name":"@local/sibling-lib","version":"1.2.3","main":"index.cjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(lib_dir.join("index.cjs"), "module.exports = 'from-dir';\n").unwrap();
+
+    let project = TempProject::empty(r#"{"name":"cli-source-app","version":"1.0.0"}"#);
+    let archive = make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "local-bundle",
+            "version": "2.0.0",
+            "main": "index.cjs",
+        }),
+        &[("index.cjs", b"module.exports = 'from-tgz';\n")],
+    );
+    std::fs::write(project.path().join("bundle.tgz"), archive).unwrap();
+
+    lpm(&project)
+        .args([
+            "install",
+            lib_dir.to_str().unwrap(),
+            "./bundle.tgz",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let pkg_json: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        pkg_json["dependencies"]["@local/sibling-lib"],
+        format!("file:{}", lib_dir.display())
+    );
+    assert_eq!(
+        pkg_json["dependencies"]["local-bundle"],
+        "file:./bundle.tgz"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            project
+                .path()
+                .join("node_modules/@local/sibling-lib/index.cjs")
+        )
+        .unwrap(),
+        "module.exports = 'from-dir';\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.path().join("node_modules/local-bundle/index.cjs"))
+            .unwrap(),
+        "module.exports = 'from-tgz';\n"
+    );
+}
+
+#[test]
+fn cli_install_local_path_from_workspace_member_subdir_resolves_against_invocation_dir() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-subdir-root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    let app = project.path().join("packages/app");
+    let app_src = app.join("src");
+    let inner_lib = app.join("lib");
+    let decoy_lib = project.path().join("packages/lib");
+    std::fs::create_dir_all(&app_src).unwrap();
+    std::fs::create_dir_all(&inner_lib).unwrap();
+    std::fs::create_dir_all(&decoy_lib).unwrap();
+    std::fs::write(
+        app.join("package.json"),
+        r#"{"name":"app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        inner_lib.join("package.json"),
+        r#"{"name":"inner-lib","version":"1.0.0","main":"index.cjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(inner_lib.join("index.cjs"), "module.exports = 'inner';\n").unwrap();
+    std::fs::write(
+        decoy_lib.join("package.json"),
+        r#"{"name":"decoy-lib","version":"1.0.0","main":"index.cjs"}"#,
+    )
+    .unwrap();
+    std::fs::write(decoy_lib.join("index.cjs"), "module.exports = 'decoy';\n").unwrap();
+
+    lpm(&project)
+        .current_dir(&app_src)
+        .args(["install", "../lib", "--no-skills"])
+        .assert()
+        .success();
+
+    let app_pkg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(app.join("package.json")).unwrap()).unwrap();
+    assert_eq!(
+        app_pkg["dependencies"]["inner-lib"], "file:./lib",
+        "relative path from packages/app/src must resolve to packages/app/lib, got: {app_pkg}"
+    );
+    assert!(
+        app_pkg["dependencies"].get("decoy-lib").is_none(),
+        "must not install sibling packages/lib when invoked from packages/app/src"
+    );
+}

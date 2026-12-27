@@ -70,7 +70,7 @@ pub fn personal_root_key(
     let account = root_account(&origin, principal)?;
     crate::storage_transaction::with_vault_transaction(|directory| {
         let filename = format!(".env-personal-root-v2-{account}");
-        if super::force_file_wrapping_key() {
+        if super::force_file_wrapping_key() || crate::use_file_vault_backend_checked()? {
             return if create {
                 super::wrapping_store::get_or_create_file(directory, &filename, &generate_aes_key())
             } else {

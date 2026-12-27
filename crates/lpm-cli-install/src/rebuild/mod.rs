@@ -131,6 +131,7 @@ fn name_matches_specific_request(name: &str, requests: &[String]) -> bool {
 
 fn rebuild_store_version(
     package_path: &Path,
+    project_dir: &Path,
     v3_root: &Path,
     v2_root: &Path,
     graph_key_digest: Option<&str>,
@@ -140,6 +141,19 @@ fn rebuild_store_version(
     }
     if package_path.starts_with(v2_root) {
         return Ok(lpm_store::StoreVersion::V2);
+    }
+    let (project_links, _) = lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
+    let in_project_links = package_path.starts_with(&project_links)
+        || project_links
+            .canonicalize()
+            .ok()
+            .zip(package_path.canonicalize().ok())
+            .is_some_and(|(links, pkg)| pkg.starts_with(links));
+    if in_project_links {
+        return Ok(match lpm_store::StoreVersion::from_env() {
+            lpm_store::StoreVersion::V3 => lpm_store::StoreVersion::V3,
+            _ => lpm_store::StoreVersion::V2,
+        });
     }
     if graph_key_digest.is_some() {
         return Err(LpmError::Store(
@@ -940,18 +954,10 @@ async fn run_under_store_lock(
                 install_ui::warn_untrusted(&format!(
                     "{untrusted_unbuilt_count_local} package(s) are not in trustedDependencies and will be skipped."
                 ));
-                if effective_policy == ScriptPolicy::Triage {
-                    eprintln!(
-                        "  Run {} to review and approve blocked packages.",
-                        "lpm approve-scripts".bold(),
-                    );
-                } else {
-                    eprintln!(
-                        "  Add them to {} or use {}.",
-                        "package.json > lpm > trustedDependencies".dimmed(),
-                        "lpm rebuild --all".bold(),
-                    );
-                }
+                eprintln!(
+                    "  Run {} to review and approve blocked packages.",
+                    "lpm approve-scripts".bold(),
+                );
             } else {
                 install_ui::done_untrusted(&format!(
                     "All {built}/{total} packages with scripts are already built."
@@ -1093,18 +1099,10 @@ async fn run_under_store_lock(
         install_ui::warn_untrusted(&format!(
             "{untrusted_unbuilt_count} package(s) are not in trustedDependencies and will be skipped."
         ));
-        if effective_policy == ScriptPolicy::Triage {
-            eprintln!(
-                "  Run {} to review and approve blocked packages.",
-                "lpm approve-scripts".bold(),
-            );
-        } else {
-            eprintln!(
-                "  Add them to {} or use {}.",
-                "package.json > lpm > trustedDependencies".dimmed(),
-                "lpm rebuild --all".bold(),
-            );
-        }
+        eprintln!(
+            "  Run {} to review and approve blocked packages.",
+            "lpm approve-scripts".bold(),
+        );
     }
 
     if !json_output {
@@ -1191,7 +1189,12 @@ async fn run_under_store_lock(
     // sourced from config / the wizard instead of a CLI flag.
     // `scrub_env=false` covers BOTH paths so the contract is
     // symmetric.
-    let sanitized_env = if scrub_env {
+    let managed_runtime_hint =
+        crate::run_runtime::resolve_managed_runtimes_for_rebuild(project_dir)?;
+    let managed_runtime_bins = managed_runtime_bin_dirs(&managed_runtime_hint);
+    let managed_runtime_read_roots = managed_runtime_sandbox_read_roots(&managed_runtime_bins);
+
+    let mut sanitized_env = if scrub_env {
         sandbox_env::build_env_with_approved_names(&requested_capabilities.pass_env)
             .map_err(LpmError::PackageJson)?
     } else {
@@ -1237,6 +1240,7 @@ async fn run_under_store_lock(
             })
             .collect::<sandbox_env::ChildEnvironment>()
     };
+    prepend_managed_runtime_bins_to_env(&mut sanitized_env, &managed_runtime_bins);
     let unix_socket_connect_allow = sandbox_env::unix_socket_connect_allow(
         requested_capabilities
             .pass_env
@@ -1480,6 +1484,21 @@ async fn run_under_store_lock(
     let v3_store_root = virtual_store_root.join("v3");
     let v2_store_root = virtual_store_root.join("v2");
 
+    let lockfile_patch_entries: Vec<(
+        String,
+        crate::patch_engine::ParsedPatchKey,
+        &lpm_lockfile::LockfilePatch,
+    )> = lockfile
+        .patches
+        .iter()
+        .filter_map(|(selector, patch)| {
+            crate::patch_engine::parse_persisted_patch_key(selector)
+                .ok()
+                .map(|parsed| (selector.clone(), parsed, patch))
+        })
+        .collect();
+    let lockfile_patch_index = crate::patch_engine::PatchIndex::build(&lockfile_patch_entries);
+
     let lifecycle_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(MAX_CONCURRENT_LIFECYCLE_BUILDS)
         .thread_name(|index| format!("lpm-rebuild-{index}"))
@@ -1516,6 +1535,7 @@ async fn run_under_store_lock(
 
         let package_store_version = match rebuild_store_version(
             &pkg.store_path,
+            project_dir,
             &v3_store_root,
             &v2_store_root,
             pkg.graph_key_digest.as_deref(),
@@ -1589,13 +1609,25 @@ async fn run_under_store_lock(
             _ => { result.failures.push(failed.package(pkg, &"no scratch directory for its build")); return result; }
         };
         let script_tmpdir = scratch_path.join("tmp");
+        let (project_links_root, _) =
+            lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
+        let is_project_local_entry = live_pkg_dir
+            .canonicalize()
+            .ok()
+            .zip(project_links_root.canonicalize().ok())
+            .is_some_and(|(live, root)| live.starts_with(root));
         let tools = match std::fs::create_dir(&script_tmpdir).map_err(|e| e.to_string()).and_then(|()| {
             let scope = if pkg.trust_reason == TrustReason::GreenTierUnderTriage {
                 lifecycle_tools::ToolScope::GreenTools { registry_packages: &registry_packages, project_publishers: &project_tool_publishers, scripts: &pkg.scripts }
             } else {
                 lifecycle_tools::ToolScope::Dependencies
             };
-            lifecycle_tools::LifecycleTools::prepare(&live_pkg_dir, pkg.graph_key_digest.as_deref(), &virtual_store.paths().links_root(), scratch_path, scope, Some(&host_tools), &workspace_folders)
+            let active_links_root = if is_project_local_entry {
+                project_links_root.clone()
+            } else {
+                virtual_store.paths().links_root()
+            };
+            lifecycle_tools::LifecycleTools::prepare(&live_pkg_dir, pkg.graph_key_digest.as_deref(), &active_links_root, scratch_path, scope, Some(&host_tools), &workspace_folders)
         }) {
             Ok(tools) => tools,
             Err(error) => { result.failures.push(failed.package(pkg, &error)); return result; }
@@ -1613,7 +1645,14 @@ async fn run_under_store_lock(
             result.build_cache.bypassed += 1;
         }
         let _build_key_lock = if let Some(key) = build_key.as_ref() {
-            match lpm_common::acquire_exclusive_lock(virtual_store.paths().build_lock_path(key)) {
+            let lpm_root = lpm_common::LpmRoot::from_env()
+                .ok()
+                .map(|root| root.root().to_path_buf());
+            match acquire_build_key_lock_for_root(
+                lpm_root.as_deref(),
+                virtual_store.paths(),
+                key.as_str(),
+            ) {
                 Ok(lock) => Some(lock),
                 Err(error) => {
                     tracing::warn!(
@@ -1769,6 +1808,60 @@ async fn run_under_store_lock(
             }
             result.build_cache.rematerialize_ms +=
                 elapsed_millis(rematerialize_start.elapsed());
+        } else if is_project_local_entry
+            && let Some(integrity) = pkg.integrity.as_deref().filter(|s| !s.is_empty())
+            && pkg.pristine_path != live_pkg_dir
+            && pkg.pristine_path.is_dir()
+        {
+            // Non-cached lifecycle scripts running from a project-local virtual
+            // store must execute SRI-verified (or lockfile-patch-verified) bytes
+            // rather than files modified inside `<project>/node_modules/.lpm/`.
+            let link_entry_dir = if pkg.name.contains('/') {
+                live_pkg_dir
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+            } else {
+                live_pkg_dir.parent().and_then(Path::parent)
+            };
+            let matching_patches = lockfile_patch_index.all_matching(&pkg.name, &pkg.version);
+            if !matching_patches.is_empty() {
+                let snapshot_matches = link_entry_dir.is_some_and(|dir| {
+                    virtual_store.has_patched_link_snapshot(dir)
+                        && virtual_store.verify_patched_link_snapshot(dir, &live_pkg_dir, integrity)
+                });
+                if !snapshot_matches
+                    && let Err(reason) = restore_pristine_and_reapply_lockfile_patches(
+                        project_dir,
+                        &live_pkg_dir,
+                        &pkg.pristine_path,
+                        pkg.instance_id,
+                        &pkg.name,
+                        &pkg.version,
+                        integrity,
+                        &matching_patches,
+                    )
+                {
+                    result
+                        .failures
+                        .push(failed.package(pkg, &format_args!("{reason}")));
+                    return result;
+                }
+            } else if !virtual_store
+                .verify_project_link_tree_matches_object(&live_pkg_dir, integrity)
+                && let Err(error) = lpm_linker::v2::restore_pristine_project_package_dir(
+                    &live_pkg_dir,
+                    &pkg.pristine_path,
+                )
+            {
+                result.failures.push(failed.package(
+                    pkg,
+                    &format_args!(
+                        "failed to restore pristine package files before running lifecycle script: {error}"
+                    ),
+                ));
+                return result;
+            }
         }
 
         let mut package_sandbox_options = sandbox_options.clone();
@@ -1822,6 +1915,7 @@ async fn run_under_store_lock(
                         &package_sandbox_options,
                         &extra_write_dirs,
                         &extra_secret_read_allow,
+                        &managed_runtime_read_roots,
                         &store_root,
                         &home_dir,
                         &script_tmpdir,
@@ -1989,11 +2083,7 @@ async fn run_under_store_lock(
                 install_ui::section(&untrusted_unbuilt_count.to_string()),
                 package_word,
             ));
-            let hint = if effective_policy == ScriptPolicy::Triage {
-                "run lpm approve-scripts"
-            } else {
-                "add trustedDependencies or run lpm rebuild --all"
-            };
+            let hint = "run lpm approve-scripts";
             install_ui::detail_line(crate::install_ui::terminal_line!(
                 "  {} {}",
                 install_ui::dim("hint:"),
@@ -2013,7 +2103,7 @@ async fn run_under_store_lock(
     if !failures.is_empty() && json_output && emit_summary {
         Err(LpmError::ExitCode(1))
     } else if !failures.is_empty() {
-        Err(LpmError::Script(format!(
+        Err(LpmError::DependencyBuild(format!(
             "{} package(s) failed to build",
             failures.len()
         )))
@@ -2022,6 +2112,143 @@ async fn run_under_store_lock(
             covered_packages,
             built_packages,
         })
+    }
+}
+
+fn acquire_build_key_lock_for_root(
+    lpm_root: Option<&Path>,
+    paths: &lpm_store::v2::StoreV2Paths,
+    key: &str,
+) -> Result<lpm_common::ExclusiveLockHandle, LpmError> {
+    if let Some(root) = lpm_root {
+        lpm_common::ensure_owner_only_store_dir(root, paths.build_locks_root())?;
+    }
+    lpm_common::acquire_exclusive_lock(paths.build_lock_path_for_key(key))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_pristine_and_reapply_lockfile_patches(
+    project_dir: &Path,
+    live_pkg_dir: &Path,
+    pristine_path: &Path,
+    instance_id: Option<lpm_common::PackageInstanceId>,
+    pkg_name: &str,
+    pkg_version: &str,
+    integrity: &str,
+    matching_patches: &[(
+        &str,
+        &crate::patch_engine::ParsedPatchKey,
+        &&lpm_lockfile::LockfilePatch,
+    )],
+) -> Result<(), String> {
+    // Validate baseline integrity, load every patch artifact, and verify its
+    // checksum BEFORE replacing `live_pkg_dir` with pristine files so a bad or
+    // missing patch never wipes prior build outputs.
+    let mut validated_patches = Vec::with_capacity(matching_patches.len());
+    for &(selector, _parsed, lockfile_patch) in matching_patches {
+        let expected_orig = lockfile_patch.original_integrity.as_deref().or_else(|| {
+            lockfile_patch
+                .applied
+                .get(pkg_version)
+                .map(|a| a.original_integrity.as_str())
+        });
+        if let Some(expected) = expected_orig
+            && expected != integrity
+        {
+            return Err(format!(
+                "patch baseline drift for {selector}: expected {expected}, found {integrity}"
+            ));
+        }
+        let artifact = crate::patch_fs::load_patch_artifact(project_dir, &lockfile_patch.path)
+            .map_err(|error| {
+                format!("failed to load patch {selector} before running lifecycle script: {error}")
+            })?;
+        if artifact.sha256 != lockfile_patch.sha256 {
+            return Err(format!(
+                "patch file {} for {selector} changed since lockfile was written; run `lpm install` first",
+                lockfile_patch.path
+            ));
+        }
+        validated_patches.push((selector, artifact));
+    }
+
+    lpm_linker::v2::restore_pristine_project_package_dir(live_pkg_dir, pristine_path).map_err(
+        |error| {
+            format!("failed to restore pristine package files before re-applying patch: {error}")
+        },
+    )?;
+
+    let mat = lpm_linker::MaterializedPackage {
+        instance_id,
+        name: pkg_name.to_string(),
+        version: pkg_version.to_string(),
+        analysis_source: None,
+        destination: live_pkg_dir.to_path_buf(),
+    };
+    let baseline = lpm_store::InstalledPackageBaseline {
+        pristine_dir: pristine_path.to_path_buf(),
+        package_dir: live_pkg_dir.to_path_buf(),
+        integrity: integrity.to_string(),
+        layout: lpm_store::PackageBaselineLayout::V2,
+    };
+    for (selector, artifact) in validated_patches {
+        let patch_file = project_dir.join(&artifact.relative_path);
+        let locations = [&mat];
+        crate::patch_engine::apply_patch_bytes_from_baseline(
+            &locations,
+            &patch_file,
+            &artifact.bytes,
+            &baseline,
+            pkg_name,
+            pkg_version,
+        )
+        .map_err(|error| {
+            format!("failed to re-apply patch {selector} before running lifecycle script: {error}")
+        })?;
+    }
+    Ok(())
+}
+
+fn managed_runtime_bin_dirs(hint: &lpm_runner::bin_path::ManagedRuntimeHint) -> Vec<PathBuf> {
+    match hint {
+        lpm_runner::bin_path::ManagedRuntimeHint::Resolved(bins) => {
+            bins.iter().map(|bin| bin.bin_dir.clone()).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn managed_runtime_sandbox_read_roots(bin_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    bin_dirs
+        .iter()
+        .map(|bin_dir| {
+            if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
+                bin_dir.parent().unwrap_or(bin_dir).to_path_buf()
+            } else {
+                bin_dir.clone()
+            }
+        })
+        .collect()
+}
+
+fn prepend_managed_runtime_bins_to_env(
+    env: &mut sandbox_env::ChildEnvironment,
+    managed_runtime_bins: &[PathBuf],
+) {
+    if managed_runtime_bins.is_empty() {
+        return;
+    }
+    let mut entries = managed_runtime_bins.to_vec();
+    let existing =
+        script_execution::inherited_path(script_execution::find_env_case_insensitive(env, "PATH"));
+    entries.extend(std::env::split_paths(existing));
+    if let Ok(joined) = std::env::join_paths(entries) {
+        let path_key = env
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case("PATH"))
+            .cloned()
+            .unwrap_or_else(|| std::ffi::OsString::from("PATH"));
+        env.insert(path_key, joined);
     }
 }
 

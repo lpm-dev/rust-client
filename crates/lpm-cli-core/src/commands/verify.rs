@@ -39,6 +39,7 @@ pub struct VerifyOptions {
     pub filters: Vec<String>,
     pub no_cache: bool,
     pub json: bool,
+    pub registry_url: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -254,6 +255,7 @@ fn normalize_display_path(path: &Path) -> String {
 }
 
 pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
+    lpm_runner::shell::set_strict_scrub_env(false);
     let total_start = Instant::now();
     let workspace = lpm_workspace::discover_workspace(cwd)
         .map_err(|error| LpmError::Workspace(error.to_string()))?;
@@ -290,6 +292,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         &root_dir,
         workspace.as_ref(),
         plan.scoped_freshness_dirs.as_deref(),
+        options.registry_url.as_deref(),
     ) {
         Ok(()) => {
             steps.push(VerifyStepReport {
@@ -1124,6 +1127,7 @@ fn check_install_freshness(
     root_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
     scoped_targets: Option<&[PathBuf]>,
+    lpm_registry_url: Option<&str>,
 ) -> Result<(), (String, Vec<String>)> {
     if let Err(err) = lpm_cli_config::project_config::validate_project_toml_dir(root_dir) {
         return Err((
@@ -1185,6 +1189,7 @@ fn check_install_freshness(
             workspace,
             &validated,
             scoped_targets,
+            lpm_registry_url,
         ) {
             return Err((
                 "installed dependencies are missing or out of sync with package.json and lpm.lock."

@@ -669,7 +669,10 @@ pub fn load_install_route_table(
     project_dir: &Path,
     client: &RegistryClient,
 ) -> Result<RouteTable, LpmError> {
-    let mut route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
+    let mut route_table = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+        project_dir,
+        Some(client.base_url()),
+    )?;
     if let Some(overrides) = client.metadata_route_overrides() {
         route_table = route_table.with_package_route_overrides(overrides);
     }
@@ -1369,14 +1372,19 @@ pub(super) fn copies_missing_member_edges(
                     .any(|peer| peer.local_name == local_name)
         };
         let needs_member = |spec: &SourceDep| match spec.kind {
-            DepKind::Workspace => index.get_by_name(&spec.local_name).is_some_and(|member| {
-                lpm_workspace::validate_workspace_protocol_version(
-                    &spec.local_name,
-                    &spec.raw_spec,
-                    &member.version,
-                )
-                .is_ok()
-            }),
+            DepKind::Workspace => {
+                let target_name =
+                    lpm_workspace::parse_workspace_protocol(&spec.local_name, &spec.raw_spec)
+                        .map_or(spec.local_name.as_str(), |(target, _)| target);
+                index.get_by_name(target_name).is_some_and(|member| {
+                    lpm_workspace::validate_workspace_protocol_version(
+                        target_name,
+                        &spec.raw_spec,
+                        &member.version,
+                    )
+                    .is_ok()
+                })
+            }
             DepKind::FileDir | DepKind::Link => spec
                 .raw_spec
                 .strip_prefix("file:")
@@ -2064,11 +2072,19 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                  repository,
                  normalized_ref,
              }| async move {
-                let resolved = github_source::resolve_normalized_github_source(
-                    &repository,
-                    normalized_ref.as_deref(),
-                )
-                .await?;
+                let resolved = if let Some(cached) =
+                    super::cli_sources::lookup_prefetched_github_commit(
+                        &repository.canonical_source,
+                        normalized_ref.as_deref(),
+                    ) {
+                    cached
+                } else {
+                    github_source::resolve_normalized_github_source(
+                        &repository,
+                        normalized_ref.as_deref(),
+                    )
+                    .await?
+                };
                 Ok::<_, LpmError>((commit_key, resolved))
             },
         ))
@@ -2100,9 +2116,13 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     let store_v2 = store_v2.cloned();
                     let store = store.clone();
                     async move {
-                        let mut downloaded =
+                        let downloaded = if let Some(cached) =
+                            super::cli_sources::lookup_prefetched_github_archive(&archive_url)
+                        {
+                            cached
+                        } else {
                             match download_github_archive_to_file(&archive_url, None).await {
-                                Ok(downloaded) => downloaded,
+                                Ok(downloaded) => Arc::new(downloaded),
                                 Err(error) if !has_required_consumer => {
                                     return Ok::<_, LpmError>((
                                         locked_source,
@@ -2110,7 +2130,8 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                     ));
                                 }
                                 Err(error) => return Err(error),
-                            };
+                            }
+                        };
                         let extracted =
                             tokio::task::spawn_blocking(move || -> Result<_, LpmError> {
                                 if let Some(store_v2) = store_v2 {
@@ -2129,13 +2150,21 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                         &downloaded.sri,
                                         downloaded.file.path(),
                                     )?;
-                                    Ok((package_dir, std::mem::take(&mut downloaded.sri)))
+                                    Ok((package_dir, downloaded.sri.clone()))
                                 }
                             })
                             .await
                             .map_err(|error| {
                                 LpmError::Internal(format!("GitHub extract task panicked: {error}"))
-                            })??;
+                            })?
+                            .map_err(|error| {
+                                super::fetch::annotate_tarball_extraction_error(
+                                    error,
+                                    &locked_source,
+                                    &archive_url,
+                                    false,
+                                )
+                            })?;
                         Ok((locked_source, Ok(extracted)))
                     }
                 },
@@ -2343,7 +2372,13 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     let store_v2 = store_v2.cloned();
                     async move {
                         let url = &key.0;
-                        let downloaded = if !has_required_consumer {
+                        let downloaded = if let Some(cached) =
+                            super::cli_sources::lookup_prefetched_remote_tarball(
+                                url,
+                                declared_integrity.as_deref(),
+                            ) {
+                            cached
+                        } else if !has_required_consumer {
                             match client.download_tarball_to_file_with_auth(url, None).await {
                                 Ok(downloaded) => {
                                     if let Some(expected) = declared_integrity.as_deref()
@@ -2357,7 +2392,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                             |error| error.with_integrity_subject(subject.as_str()),
                                         )?;
                                     }
-                                    downloaded
+                                    Arc::new(downloaded)
                                 }
                                 Err(error) => {
                                     return Ok::<_, LpmError>((
@@ -2370,7 +2405,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                 }
                             }
                         } else {
-                            match declared_integrity.as_deref() {
+                            Arc::new(match declared_integrity.as_deref() {
                                 Some(expected) => client
                                     .download_tarball_to_file_with_auth_and_integrity(
                                         url, None, expected,
@@ -2382,7 +2417,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                 None => {
                                     client.download_tarball_to_file_with_auth(url, None).await?
                                 }
-                            }
+                            })
                         };
                         if let Some(locked) = locked_integrities {
                             locked.check_tarball_file(url, downloaded.file.path())?;
@@ -2413,7 +2448,12 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                 LpmError::Internal(format!(
                                     "tarball extract task panicked: {error}"
                                 ))
-                            })?;
+                            })?
+                            .map_err(|error| {
+                                super::fetch::annotate_tarball_extraction_error(
+                                    error, &subject, url, false,
+                                )
+                            });
                         match extract_result {
                             Ok((cas_path, integrity)) => Ok((
                                 key,
@@ -2917,7 +2957,7 @@ impl TarballFirewalls<'_> {
 
     /// Checks `dependencies`, LPM Firewall first, so its block is the one
     /// reported when both block.
-    async fn precheck(
+    pub(super) async fn precheck(
         &self,
         dependencies: &[TarballDependency<'_>],
         json_output: bool,
@@ -3406,7 +3446,7 @@ pub(super) fn source_dep_specs_from_value(
     source_dep_specs_from_value_with_bundled(source_dir, pkg_json, None)
 }
 
-fn source_dep_specs_from_value_with_bundled(
+pub(super) fn source_dep_specs_from_value_with_bundled(
     source_dir: &Path,
     pkg_json: &serde_json::Value,
     bundled_names: Option<&HashSet<&str>>,
@@ -3459,6 +3499,15 @@ fn source_dep_specs_from_value_with_bundled(
         .and_then(|value| value.as_object())
         .map(|deps| deps.keys().map(String::as_str).collect::<HashSet<_>>())
         .unwrap_or_default();
+    // Mirror `CachedPackageInfo`'s peer-shadowing rule: when a package declares
+    // the same slot in `dependencies` or `optionalDependencies` AND in
+    // `peerDependencies`, the direct dependency shadows the peer so lockfile
+    // validation never sees a dual dependency+peer slot.
+    let dependency_slot_names: HashSet<&str> = ["dependencies", "optionalDependencies"]
+        .into_iter()
+        .filter_map(|field| pkg_json.get(field).and_then(|value| value.as_object()))
+        .flat_map(|deps| deps.keys().map(String::as_str))
+        .collect();
     let optional_peer_names = pkg_json
         .get("peerDependenciesMeta")
         .and_then(|value| value.as_object())
@@ -3509,6 +3558,9 @@ fn source_dep_specs_from_value_with_bundled(
         }
         for local_name in deps.keys() {
             if field == "dependencies" && optional_names.contains(local_name.as_str()) {
+                continue;
+            }
+            if field == "peerDependencies" && dependency_slot_names.contains(local_name.as_str()) {
                 continue;
             }
             if field != "peerDependencies"
@@ -4435,13 +4487,16 @@ fn recurse_local_source_deps_with_index(
                 }
             }
             DepKind::Workspace => {
-                let matched_member = workspace_index.get_by_name(&spec.local_name);
+                let target_name =
+                    lpm_workspace::parse_workspace_protocol(&spec.local_name, &spec.raw_spec)
+                        .map_or(spec.local_name.as_str(), |(target, _)| target);
+                let matched_member = workspace_index.get_by_name(target_name);
                 // A peer no member satisfies is an unmet peer, which the
                 // declaring member's own install reports.
                 if matches!(spec.role, SourceDepRole::Peer)
                     && matched_member.is_none_or(|member| {
                         lpm_workspace::validate_workspace_protocol_version(
-                            &spec.local_name,
+                            target_name,
                             &spec.raw_spec,
                             &member.version,
                         )
@@ -4464,19 +4519,18 @@ fn recurse_local_source_deps_with_index(
                     };
                     return Err(LpmError::Workspace(format!(
                         "transitive `workspace:` dep `{}` (\"{}\") declared in {} \
-                         references package `{}` which is not a workspace member. \
+                         references package `{target_name}` which is not a workspace member. \
                          Available members: {}. Workspace transitives only resolve \
                          when the consumer's project is a workspace AND the named \
                          package is a member.",
                         spec.local_name,
                         spec.raw_spec,
                         source_dir.display(),
-                        spec.local_name,
                         available_str,
                     )));
                 };
                 lpm_workspace::validate_workspace_protocol_version(
-                    &spec.local_name,
+                    target_name,
                     &spec.raw_spec,
                     &matched_member.version,
                 )
@@ -4850,10 +4904,16 @@ pub(super) fn local_source_peer_range(
         DepKind::Registry => lpm_resolver::ranges::parse_npm_alias(&spec.raw_spec)
             .map_or_else(|| spec.raw_spec.clone(), |alias| alias.range),
         DepKind::Workspace => {
-            let workspace_range = spec
-                .raw_spec
-                .strip_prefix("workspace:")
-                .unwrap_or(spec.raw_spec.as_str());
+            let workspace_range =
+                lpm_workspace::parse_workspace_protocol(&spec.local_name, &spec.raw_spec)
+                    .map_or_else(
+                        || {
+                            spec.raw_spec
+                                .strip_prefix("workspace:")
+                                .unwrap_or(spec.raw_spec.as_str())
+                        },
+                        |(_, range)| range,
+                    );
             if matches!(workspace_range, "" | "*" | "^" | "~") {
                 "*".to_string()
             } else {
@@ -5528,6 +5588,8 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
             .map(|spec| spec.local_name.clone())
             .collect();
         optional_dependencies.sort_unstable();
+        peers_out.retain(|edge| !dependency_targets_out.contains_key(&edge.local_name));
+        peer_targets_out.retain(|local_name, _| !dependency_targets_out.contains_key(local_name));
         p.dependencies = deps_out;
         p.dependency_targets = dependency_targets_out;
         p.peers = peers_out;
@@ -5839,6 +5901,38 @@ mod routing_tests {
             }
             route => panic!("expected the preloaded custom route, got {route:?}"),
         }
+    }
+
+    #[test]
+    fn load_install_route_table_authorizes_project_lpm_token_for_active_registry_flag() {
+        let project = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"registry-flag-trust","version":"1.0.0"}"#,
+        )
+        .expect("write package manifest");
+        std::fs::write(
+            project.path().join(".npmrc"),
+            "//staging.lpm.example/api/registry/:_authToken=${LPM_TOKEN?}\n",
+        )
+        .expect("write npmrc");
+
+        let matching_client = RegistryClient::new().with_base_url("https://staging.lpm.example");
+        let route_table = load_install_route_table(project.path(), &matching_client)
+            .expect("active --registry base_url must authorize project LPM_TOKEN scope");
+        assert!(
+            route_table.npmrc_warnings().is_empty(),
+            "optional unset LPM_TOKEN? should not emit warnings: {:?}",
+            route_table.npmrc_warnings()
+        );
+
+        let mismatched_client = RegistryClient::new().with_base_url("https://other.lpm.example");
+        let err = load_install_route_table(project.path(), &mismatched_client)
+            .expect_err("unrelated --registry base_url must not authorize staging.lpm.example");
+        assert!(
+            err.to_string().contains("untrusted registry scope"),
+            "unexpected error: {err}"
+        );
     }
 
     #[tokio::test]

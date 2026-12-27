@@ -1115,7 +1115,7 @@ pub fn run_script_with_envs_config_and_package(
         env_vars.insert_runtime(key.clone(), value.clone());
     }
     mark_script_child_env(&mut env_vars);
-    env_vars.apply_npm_context(&context, script_name, &script_cmd);
+    env_vars.apply_npm_context_with_path(&context, script_name, &script_cmd, Some(&path));
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -1146,7 +1146,7 @@ pub fn run_script_with_envs_config_and_package(
     // Run pre-hook if it exists
     if let Some(pre_cmd) = pre_command {
         let pre_name = hooks::pre_hook_name(script_name);
-        env_vars.apply_npm_context(&context, &pre_name, pre_cmd);
+        env_vars.apply_npm_context_with_path(&context, &pre_name, pre_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
@@ -1175,7 +1175,7 @@ pub fn run_script_with_envs_config_and_package(
         }
     }
 
-    env_vars.apply_npm_context(&context, script_name, &script_cmd);
+    env_vars.apply_npm_context_with_path(&context, script_name, &script_cmd, Some(&path));
     dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
@@ -1215,7 +1215,7 @@ pub fn run_script_with_envs_config_and_package(
     // Run post-hook if it exists
     if let Some(post_cmd) = hooks::find_post_hook(&scripts, script_name) {
         let post_name = hooks::post_hook_name(script_name);
-        env_vars.apply_npm_context(&context, &post_name, post_cmd);
+        env_vars.apply_npm_context_with_path(&context, &post_name, post_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
@@ -1249,6 +1249,9 @@ pub fn run_script_with_envs_config_and_package(
 
 pub struct DevScriptEndpointOptions {
     pub requested_port: Option<u16>,
+    /// Low-precedence fallback `PORT` exported only when neither CLI flags,
+    /// `.env`/vault layers, nor the inherited shell environment set `PORT`.
+    pub default_port: Option<u16>,
     pub discovery: shell::EndpointDiscovery,
     pub stop_requested: Arc<AtomicBool>,
     pub on_endpoint: shell::EndpointResultCallback,
@@ -1344,8 +1347,19 @@ pub fn run_dev_script_with_envs_and_config(
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
     }
+    if let Some(default_port) = endpoint_options.default_port
+        && should_apply_dev_default_port(
+            env_vars.vars(),
+            std::env::var_os("PORT").is_some_and(|v| !v.is_empty()),
+            validator.as_ref(),
+            eval_context,
+            cfg!(windows),
+        )
+    {
+        env_vars.insert_runtime("PORT".to_string(), default_port.to_string());
+    }
     mark_script_child_env(&mut env_vars);
-    env_vars.apply_npm_context(&context, "dev", &script_cmd);
+    env_vars.apply_npm_context_with_path(&context, "dev", &script_cmd, Some(&path));
     dotenv::prevalidate_non_brokered_env(
         &env_vars,
         validator.as_ref(),
@@ -1376,7 +1390,7 @@ pub fn run_dev_script_with_envs_and_config(
     // before it starts what it would at once have to end.
     let stopped = || endpoint_options.stop_requested.load(Ordering::Acquire);
     if let Some(pre_cmd) = pre_command {
-        env_vars.apply_npm_context(&context, "predev", pre_cmd);
+        env_vars.apply_npm_context_with_path(&context, "predev", pre_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
@@ -1411,7 +1425,7 @@ pub fn run_dev_script_with_envs_and_config(
         }
     }
 
-    env_vars.apply_npm_context(&context, "dev", &script_cmd);
+    env_vars.apply_npm_context_with_path(&context, "dev", &script_cmd, Some(&path));
     dotenv::validate_child_env_with_trusted(
         &mut env_vars,
         validator.as_ref(),
@@ -1450,7 +1464,7 @@ pub fn run_dev_script_with_envs_and_config(
     }
 
     if let Some(post_cmd) = hooks::find_post_hook(&scripts, "dev") {
-        env_vars.apply_npm_context(&context, "postdev", post_cmd);
+        env_vars.apply_npm_context_with_path(&context, "postdev", post_cmd, Some(&path));
         dotenv::validate_child_env_with_trusted(
             &mut env_vars,
             validator.as_ref(),
@@ -1484,6 +1498,48 @@ pub fn run_dev_script_with_envs_and_config(
     Ok(())
 }
 
+fn env_vars_contains_key(
+    vars: &HashMap<String, String>,
+    key: &str,
+    case_insensitive: bool,
+) -> bool {
+    vars.contains_key(key)
+        || (case_insensitive
+            && vars
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(key)))
+}
+
+fn schema_provides_default_port(
+    validator: Option<&lpm_env::EnvValidator<'_>>,
+    context: lpm_env::EvalContext<'_>,
+    case_insensitive: bool,
+) -> bool {
+    let Some(validator) = validator else {
+        return false;
+    };
+    if validator.has_value_after_defaults("PORT", None, context) {
+        return true;
+    }
+    case_insensitive
+        && validator.schema().vars.keys().any(|key| {
+            key.eq_ignore_ascii_case("PORT")
+                && validator.has_value_after_defaults(key, None, context)
+        })
+}
+
+fn should_apply_dev_default_port(
+    vars: &HashMap<String, String>,
+    inherited_port_present: bool,
+    validator: Option<&lpm_env::EnvValidator<'_>>,
+    context: lpm_env::EvalContext<'_>,
+    case_insensitive: bool,
+) -> bool {
+    !env_vars_contains_key(vars, "PORT", case_insensitive)
+        && !inherited_port_present
+        && !schema_provides_default_port(validator, context, case_insensitive)
+}
+
 fn script_phase_error(
     phase: &str,
     status: &std::process::ExitStatus,
@@ -1506,6 +1562,9 @@ pub struct ScriptOutput {
     pub stdout: String,
     /// Captured stderr (also displayed to terminal in real-time).
     pub stderr: String,
+    /// True when live stdout capture stopped early (such as on `BrokenPipe`),
+    /// leaving `stdout` incomplete and unsuitable for task-cache storage.
+    pub stdout_truncated: bool,
 }
 
 /// Run a script with tee-captured stdout/stderr.
@@ -1642,6 +1701,7 @@ pub fn run_package_script_bounded(
                     status,
                     stdout: String::new(),
                     stderr: String::new(),
+                    stdout_truncated: false,
                 })
             }
         },
@@ -1727,7 +1787,7 @@ fn run_script_with_output_at_path_and_config(
         loaded.env_name.as_deref().unwrap_or("default"),
     );
     mark_script_child_env(&mut environment);
-    environment.apply_npm_context(&context, script_name, &command);
+    environment.apply_npm_context_with_path(&context, script_name, &command, Some(path));
     dotenv::prevalidate_non_brokered_env(
         &environment,
         validator.as_ref(),
@@ -1745,7 +1805,7 @@ fn run_script_with_output_at_path_and_config(
     )?;
     let pre_command = hooks::find_pre_hook(&scripts, script_name);
     if pre_command.is_some() {
-        environment.apply_npm_context(&context, script_name, &command);
+        environment.apply_npm_context_with_path(&context, script_name, &command, Some(path));
         dotenv::validate_child_env_with_trusted(
             &mut environment,
             validator.as_ref(),
@@ -1768,12 +1828,13 @@ fn run_script_with_output_at_path_and_config(
     let mut output = ScriptOutput {
         stdout: String::new(),
         stderr: String::new(),
+        stdout_truncated: false,
     };
     for (phase, declared_command) in phases {
         let Some(declared_command) = declared_command else {
             continue;
         };
-        environment.apply_npm_context(&context, phase, declared_command);
+        environment.apply_npm_context_with_path(&context, phase, declared_command, Some(path));
         dotenv::validate_child_env_with_trusted(
             &mut environment,
             validator.as_ref(),
@@ -1827,6 +1888,7 @@ fn run_script_with_output_at_path_and_config(
             }
             Err(error) => return Err(error),
         };
+        output.stdout_truncated |= captured.stdout_truncated;
         shell::append_capped_output(&mut output.stdout, &captured.stdout);
         shell::append_capped_output(&mut output.stderr, &captured.stderr);
         if !captured.status.success() {
@@ -1963,10 +2025,11 @@ fn run_command_buffered_named_with_config(
         env_vars.insert_runtime(key.clone(), value.clone());
     }
     if !task_name.is_empty() {
-        env_vars.apply_npm_context(
+        env_vars.apply_npm_context_with_path(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
             task_name,
             command,
+            Some(&path),
         );
     }
     mark_script_child_env(&mut env_vars);
@@ -2030,6 +2093,7 @@ fn run_command_buffered_named_with_config(
     Ok(ScriptOutput {
         stdout: captured.stdout,
         stderr: captured.stderr,
+        stdout_truncated: captured.stdout_truncated,
     })
 }
 
@@ -2170,10 +2234,11 @@ fn run_command_prefixed_named_with_config(
     let mut env_vars = loaded.layers.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
-        env_vars.apply_npm_context(
+        env_vars.apply_npm_context_with_path(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
             task_name,
             command,
+            Some(&path),
         );
     }
     mark_script_child_env(&mut env_vars);
@@ -2239,6 +2304,7 @@ fn run_command_prefixed_named_with_config(
     Ok(ScriptOutput {
         stdout: captured.stdout,
         stderr: captured.stderr,
+        stdout_truncated: captured.stdout_truncated,
     })
 }
 
@@ -2369,10 +2435,11 @@ fn run_command_named_with_envs_and_config(
         env_vars.insert_runtime(key.clone(), value.clone());
     }
     if !task_name.is_empty() {
-        env_vars.apply_npm_context(
+        env_vars.apply_npm_context_with_path(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
             task_name,
             command,
+            Some(&path),
         );
     }
     mark_script_child_env(&mut env_vars);
@@ -3087,10 +3154,11 @@ fn run_command_captured_named_with_config(
     let mut env_vars = loaded.layers.take_child_env()?;
     dotenv::announce_personal_overrides(&env_vars, loaded_env_name.as_deref().unwrap_or("default"));
     if !task_name.is_empty() {
-        env_vars.apply_npm_context(
+        env_vars.apply_npm_context_with_path(
             &NpmScriptContext::load(project_dir, &std::env::current_dir()?)?,
             task_name,
             command,
+            Some(&path),
         );
     }
     mark_script_child_env(&mut env_vars);
@@ -3159,6 +3227,7 @@ fn run_command_captured_named_with_config(
     Ok(ScriptOutput {
         stdout: captured.stdout,
         stderr: captured.stderr,
+        stdout_truncated: captured.stdout_truncated,
     })
 }
 
@@ -3241,12 +3310,7 @@ fn resolve_script_command_with_config_and_package(
         }
     };
 
-    let context = NpmScriptContext::new(
-        package.and_then(|pkg| pkg.name.as_deref()),
-        package.and_then(|pkg| pkg.version.as_deref()),
-        project_dir,
-        &std::env::current_dir()?,
-    );
+    let context = NpmScriptContext::from_package(package, project_dir, &std::env::current_dir()?);
 
     let task_command = lpm_config
         .and_then(|config| config.tasks.get(script_name))
@@ -3771,6 +3835,7 @@ mod tests {
         let endpoint_reported = Arc::clone(endpoint_reported);
         DevScriptEndpointOptions {
             requested_port: None,
+            default_port: None,
             discovery: shell::EndpointDiscovery::required(false),
             stop_requested: Arc::new(AtomicBool::new(stop_requested)),
             on_endpoint: Box::new(move |_| endpoint_reported.store(true, Ordering::Release)),
@@ -3954,7 +4019,7 @@ mod tests {
         for required in ["LPM_TOKEN", "NODE_OPTIONS", "BASH_ENV", "GIT_SSH_COMMAND"] {
             assert!(
                 stripped.contains(&required),
-                "local-bin exec must strip {required}"
+                "local-bin exec must strip {required} under default StrictScrub policy"
             );
         }
     }
@@ -4323,6 +4388,7 @@ mod tests {
                         status: std::process::ExitStatus::from_raw(0),
                         stdout: "PRE_LOG\n".into(),
                         stderr: "PRE_ERROR\n".into(),
+                        stdout_truncated: false,
                     })
                 } else {
                     Err(LpmError::ExitCode(143))
@@ -5151,5 +5217,123 @@ mod tests {
             !marker.exists(),
             "shell-injected extra arg created marker — escaping is broken"
         );
+    }
+
+    #[test]
+    fn dev_default_port_defers_to_schema_default_and_windows_case_insensitive_port() {
+        let dev_ctx = lpm_env::EvalContext {
+            environment: "development",
+            stage: lpm_env::EnvStage::Development,
+            service: None,
+        };
+        let prod_ctx = lpm_env::EvalContext {
+            environment: "production",
+            stage: lpm_env::EnvStage::Development,
+            service: None,
+        };
+
+        // Case-insensitive PORT check prevents clobbering lowercase `port` on Windows.
+        let lowercase_vars = HashMap::from([("port".to_string(), "4000".to_string())]);
+        assert!(
+            !should_apply_dev_default_port(&lowercase_vars, false, None, dev_ctx, true),
+            "case-insensitive check must not clobber lowercase port in .env"
+        );
+        assert!(
+            should_apply_dev_default_port(&lowercase_vars, false, None, dev_ctx, false),
+            "case-sensitive check treats lowercase port as distinct from PORT"
+        );
+
+        // Schema default for PORT in the active context suppresses default_port.
+        let schema_with_default: lpm_env::EnvSchema = serde_json::from_str(
+            r#"{
+                "vars": {
+                    "PORT": {
+                        "format": "port",
+                        "defaultsIn": [
+                            { "when": { "environment": ["development"] }, "value": "4500" }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let validator = lpm_env::EnvValidator::new(&schema_with_default);
+        let empty = HashMap::new();
+        assert!(
+            !should_apply_dev_default_port(&empty, false, Some(&validator), dev_ctx, false),
+            "default_port must not mask an envSchema default active in development"
+        );
+        assert!(
+            should_apply_dev_default_port(&empty, false, Some(&validator), prod_ctx, false),
+            "default_port must still apply when envSchema default does not match context"
+        );
+
+        // Required PORT with no schema default still receives default_port before validation.
+        let schema_required_no_default: lpm_env::EnvSchema = serde_json::from_str(
+            r#"{
+                "vars": {
+                    "PORT": { "format": "port", "required": true }
+                }
+            }"#,
+        )
+        .unwrap();
+        let required_validator = lpm_env::EnvValidator::new(&schema_required_no_default);
+        assert!(
+            should_apply_dev_default_port(&empty, false, Some(&required_validator), dev_ctx, false),
+            "default_port must still apply when schema requires PORT without a default"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lpm_json_task_runners_resolve_npm_node_execpath_from_child_path() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("node_modules/.bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_node = bin_dir.join("node");
+        fs::write(&fake_node, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_node, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            r#"{"name":"task-node-path","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let expected = fake_node.to_string_lossy().into_owned();
+        let print_cmd = "printf '%s' \"$npm_node_execpath\"";
+
+        let buffered =
+            run_task_command_buffered(dir.path(), "build", print_cmd, &[], None, &Unknown)
+                .expect("buffered task runner");
+        assert_eq!(buffered.stdout.trim(), expected);
+
+        let prefixed = run_task_command_prefixed(
+            dir.path(),
+            "build",
+            print_cmd,
+            &[],
+            None,
+            "pkg",
+            "",
+            &Unknown,
+        )
+        .expect("prefixed task runner");
+        assert_eq!(prefixed.stdout.trim(), expected);
+
+        let captured =
+            run_task_command_captured(dir.path(), "build", print_cmd, &[], None, &Unknown)
+                .expect("captured task runner");
+        assert_eq!(captured.stdout.trim(), expected);
+
+        let out_file = dir.path().join("direct.out");
+        let direct_cmd = format!(
+            "printf '%s' \"$npm_node_execpath\" > {}",
+            out_file.display()
+        );
+        run_task_command(dir.path(), "build", &direct_cmd, &[], None, &Unknown)
+            .expect("direct task runner");
+        assert_eq!(fs::read_to_string(&out_file).unwrap().trim(), expected);
     }
 }

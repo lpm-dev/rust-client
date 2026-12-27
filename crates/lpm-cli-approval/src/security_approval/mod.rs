@@ -9,6 +9,7 @@
 mod approval;
 pub use approval::check_runtime_sigstore_posture;
 mod audit;
+mod committed_approvals;
 mod firewall_bypass;
 mod helpers;
 mod managed_policy;
@@ -37,7 +38,6 @@ mod windows_hello_bindings;
 #[cfg(any(test, feature = "test-support"))]
 pub use approval::ensure_runtime_npm_firewall_config_authorized;
 pub use approval::ensure_runtime_npm_firewall_config_authorized_with_effective;
-pub use approval::record_project_trust_candidate_authorized_from_managed_flow;
 #[cfg(any(test, feature = "test-support"))]
 pub use approval::{MIN_AUTO_SWITCH_LPM_VERSION, authorize_package_manager_auto_switch};
 pub use approval::{
@@ -68,6 +68,19 @@ pub use approval::{
 pub use approval::{
     ensure_runtime_trust_policy_excludes_authorized, resolve_runtime_block_exotic_subdeps,
     resolve_runtime_trust_policy, resolve_runtime_trust_policy_ignore_after,
+};
+pub use approval::{
+    preflight_strict_committed_project_approvals,
+    record_project_trust_candidate_authorized_from_managed_flow,
+    record_strict_committed_project_approvals,
+};
+pub use committed_approvals::{
+    CommittedApprovalEntry, CommittedApprovalScope, CommittedApprovalsSummary,
+    canonical_committed_approvals_hash, current_committed_approval_scope,
+    inspect_project_committed_approvals, inspect_workspace_committed_approvals,
+    managed_policy_trusts_committed_approvals, normalize_manifest_hash,
+    scope_committed_approval_options, validate_committed_approvals_for_scope,
+    validate_workspace_committed_approvals_for_scope,
 };
 pub use firewall_bypass::{
     FirewallBypassAdded, FirewallBypassApproval, FirewallBypassCommit, FirewallBypassRequests,
@@ -104,6 +117,10 @@ pub use posture::{
 };
 pub use project_state::authorized_capability_user_bound;
 pub use signed_store::repair_security_state;
+pub use signed_store::{
+    has_existing_keyring_signed_security_state, has_existing_signed_security_state,
+    is_workstation_security_initialized,
+};
 pub use types::ManagedProtectionAction;
 #[allow(unused_imports)]
 pub use types::{
@@ -244,7 +261,7 @@ mod prelude {
     };
     pub(super) use super::audit::{
         AuditRecord, append_audit_event, audit_signature_payload, hash_json_value,
-        read_audit_log_tail, record_audit_event,
+        read_audit_log_tail, read_audit_log_tail_with_secret, record_audit_event,
     };
     pub(super) use super::helpers::{
         ProjectRoot, canonical_global_root, canonical_project_root, format_scope_list,
@@ -270,7 +287,8 @@ mod prelude {
         same_global_trust_shape, same_project_policy_shape, unlock_grant_covers_packages,
     };
     pub(super) use super::signed_store::{
-        read_signed_json, sign_payload_value, verify_payload_value, write_signed_json,
+        read_signed_json, sign_payload_value, verify_payload_value,
+        verify_payload_value_with_secret, write_signed_json,
     };
     pub(super) use super::types::{
         ApprovalScope, ApprovalSource, ApprovedGlobalTrustState, ApprovedProjectPolicyState,

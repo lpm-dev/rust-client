@@ -115,6 +115,12 @@ fn generic_set_target(key: &str) -> GenericSetTarget {
         crate::socket_config::FIREWALL_SETTING => GenericSetTarget::SocketFirewall,
         crate::socket_config::SOCKET_TABLE => GenericSetTarget::SocketSection,
         "policy" | "tunnel" => GenericSetTarget::UnsupportedNested,
+        _ if key.starts_with("custom.")
+            && key.len() > "custom.".len()
+            && !key["custom.".len()..].contains('.') =>
+        {
+            GenericSetTarget::Scalar
+        }
         _ if key.contains('.') => GenericSetTarget::UnsupportedNested,
         _ => GenericSetTarget::Scalar,
     }
@@ -303,9 +309,10 @@ pub async fn run(
     key: Option<&str>,
     value: Option<&str>,
     set: Option<&str>,
+    custom: bool,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    validate_action_arguments(action, key, value, set)?;
+    validate_action_arguments(action, key, value, set, custom)?;
     if json_output && set.is_none() && action.is_some_and(|action| SET_ACTIONS.contains(&action)) {
         return Err(LpmError::Config(
             "focused config commands require --set <VALUE> with --json".into(),
@@ -530,6 +537,7 @@ pub async fn run(
                 }
                 GenericSetTarget::Scalar => {}
             }
+            values::validate_known_scalar_key(key, custom)?;
             values::validate_scalar(key, value)?;
             let (json_value, floor_weakened) = update_config(&config_path, |config| {
                 let floor_weakened = key == "force-security-floor"
@@ -628,6 +636,39 @@ pub async fn run(
                             &format!("lpm config set {key} {}", requested.as_str()),
                         )?;
                     }
+                    lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY => {
+                        let requested = lpm_common::key_storage::KeyStorageMode::parse(value)
+                            .map_err(LpmError::Config)?;
+                        if requested == lpm_common::key_storage::KeyStorageMode::File {
+                            let root = lpm_common::LpmRoot::from_env()?;
+                            lpm_common::key_storage::check_file_key_storage_allowed_for_root(&root)
+                                .map_err(LpmError::Config)?;
+                            lpm_common::key_storage::check_file_key_storage_platform_policy()
+                                .map_err(LpmError::Config)?;
+                            if lpm_auth::has_active_keychain_credentials()
+                                .map_err(LpmError::CredentialStorage)?
+                            {
+                                return Err(LpmError::Config(
+                                    "refusing to switch to `key-storage = \"file\"` while OS keychain login credentials remain active; run `lpm logout` first"
+                                        .to_string(),
+                                ));
+                            }
+                            if lpm_vault::has_existing_keyring_vault_state()
+                                .map_err(LpmError::Config)?
+                            {
+                                return Err(LpmError::Config(
+                                    "refusing to switch to `key-storage = \"file\"` while OS keyring vault keys or vaults remain active; keep `key-storage = \"keyring\"` or migrate vaults first"
+                                        .to_string(),
+                                ));
+                            }
+                            if crate::security_approval::has_existing_keyring_signed_security_state()? {
+                                return Err(LpmError::Config(
+                                    "refusing to switch to `key-storage = \"file\"` while existing keyring-signed security state exists; unlock your OS keyring or run `lpm security repair` first"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 {
@@ -645,6 +686,21 @@ pub async fn run(
                             key.to_string(),
                             toml::Value::Integer(i64::try_from(stored_secs).unwrap_or(i64::MAX)),
                         );
+                    } else if let Some(custom_leaf) = key.strip_prefix("custom.") {
+                        let entry = table
+                            .entry("custom".to_string())
+                            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+                        if !entry.is_table() {
+                            return Err(LpmError::Config(
+                                "`custom` in ~/.lpm/config.toml is not a table".into(),
+                            ));
+                        }
+                        if let Some(custom_table) = entry.as_table_mut() {
+                            custom_table.insert(
+                                custom_leaf.to_string(),
+                                toml::Value::String(value.to_string()),
+                            );
+                        }
                     } else {
                         let value = if matches!(
                             key,
@@ -702,6 +758,13 @@ pub async fn run(
                         } else if key == TYPOSQUAT_GUARD_KEY {
                             toml::Value::String(
                                 parse_typosquat_guard_selection(value)?.as_str().to_string(),
+                            )
+                        } else if key == lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY {
+                            toml::Value::String(
+                                lpm_common::key_storage::KeyStorageMode::parse(value)
+                                    .map_err(LpmError::Config)?
+                                    .as_str()
+                                    .to_string(),
                             )
                         } else {
                             toml::Value::String(value.to_string())
@@ -769,6 +832,13 @@ pub async fn run(
                     serde_json::Value::String(
                         parse_typosquat_guard_selection(value)?.as_str().to_string(),
                     )
+                } else if key == lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY {
+                    serde_json::Value::String(
+                        lpm_common::key_storage::KeyStorageMode::parse(value)
+                            .map_err(LpmError::Config)?
+                            .as_str()
+                            .to_string(),
+                    )
                 } else if key == crate::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY {
                     serde_json::json!(
                         crate::trust_policy_config::parse_trust_policy_ignore_after(value)?
@@ -782,6 +852,19 @@ pub async fn run(
             .await?;
             if floor_weakened {
                 crate::security_approval::record_force_floor_removed();
+            }
+            if key == lpm_common::key_storage::KEY_STORAGE_CONFIG_KEY {
+                lpm_common::key_storage::invalidate_key_storage_cache();
+                if lpm_common::key_storage::KeyStorageMode::parse(value)
+                    .is_ok_and(|mode| mode == lpm_common::key_storage::KeyStorageMode::File)
+                    && let Ok(root) = lpm_common::LpmRoot::from_env()
+                {
+                    lpm_common::key_storage::record_sticky_mode(
+                        &root,
+                        lpm_common::key_storage::KeyStorageMode::File,
+                    )
+                    .map_err(LpmError::Config)?;
+                }
             }
             announce_generic_set(key, value, json_value, json_output);
         }
@@ -1011,17 +1094,20 @@ fn validate_action_arguments(
     key: Option<&str>,
     value: Option<&str>,
     set: Option<&str>,
+    custom: bool,
 ) -> Result<(), LpmError> {
     let invalid = match action.map(ConfigAction::parse) {
-        None => key.is_some() || value.is_some() || set.is_some(),
+        None => key.is_some() || value.is_some() || set.is_some() || custom,
         Some(Some(ConfigAction::Get | ConfigAction::Delete)) => {
-            key.is_none() || value.is_some() || set.is_some()
+            key.is_none() || value.is_some() || set.is_some() || custom
         }
         Some(Some(ConfigAction::Set)) => key.is_none() || value.is_none() || set.is_some(),
-        Some(Some(ConfigAction::List)) => key.is_some() || value.is_some() || set.is_some(),
-        Some(Some(ConfigAction::ReleaseAgeExclude | ConfigAction::TrustPolicyExclude)) => false,
+        Some(Some(ConfigAction::List)) => {
+            key.is_some() || value.is_some() || set.is_some() || custom
+        }
+        Some(Some(ConfigAction::ReleaseAgeExclude | ConfigAction::TrustPolicyExclude)) => custom,
         // A focused setting or editor: `--set` at most.
-        Some(Some(_)) => key.is_some() || value.is_some(),
+        Some(Some(_)) => key.is_some() || value.is_some() || custom,
         // An unknown action is refused by name.
         Some(None) => false,
     };

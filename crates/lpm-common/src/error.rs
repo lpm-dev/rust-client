@@ -3,6 +3,52 @@ use serde::Serialize;
 use std::fmt;
 use thiserror::Error;
 
+fn resolution_error_help(context: &ResolutionErrorContext) -> &'static str {
+    if context.kind == ResolutionFailureKind::FetchFailed {
+        let lower = context.reason.to_ascii_lowercase();
+        if lower.contains("not found") || lower.contains("404") || lower.contains("no such package")
+        {
+            return "Check the package name and version.";
+        }
+    }
+    "Update the requested version range, change the package that requires it, or add an override if you intentionally want to force a compatible version."
+}
+
+fn store_error_help(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    let permission_code = if cfg!(windows) {
+        lower.contains("os error 5)") || lower.contains("os error 19)")
+    } else {
+        lower.contains("os error 1)")
+            || lower.contains("os error 13)")
+            || lower.contains("os error 30)")
+    };
+    if lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("access is denied")
+        || lower.contains("read-only file system")
+        || permission_code
+    {
+        return "Check file and directory permissions on the target path (for example, `node_modules` or `~/.lpm/store`) and retry.";
+    }
+    let space_code = if cfg!(windows) {
+        lower.contains("os error 112)")
+    } else if cfg!(target_os = "macos") {
+        lower.contains("os error 28)") || lower.contains("os error 69)")
+    } else {
+        lower.contains("os error 28)") || lower.contains("os error 122)")
+    };
+    if lower.contains("no space left on device")
+        || lower.contains("disk quota exceeded")
+        || lower.contains("disc quota exceeded")
+        || lower.contains("not enough space on the disk")
+        || space_code
+    {
+        return "Free disk space on the target filesystem and retry.";
+    }
+    "The global package store at ~/.lpm/store may be corrupted or missing entries. Run `lpm store verify --deep` to inspect it, `lpm install --force` to repair a project, or `lpm store clean` to wipe and rebuild the store."
+}
+
 /// Machine-readable category for a dependency resolution failure.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -603,9 +649,7 @@ pub enum LpmError {
     #[error("{0}")]
     #[diagnostic(
         code(lpm::resolution_failed),
-        help(
-            "Update the requested version range, change the package that requires it, or add an override if you intentionally want to force a compatible version."
-        )
+        help("{}", resolution_error_help(.0))
     )]
     Resolution(Box<ResolutionErrorContext>),
 
@@ -694,7 +738,7 @@ pub enum LpmError {
     #[diagnostic(
         code(lpm::credential_storage_locked),
         help(
-            "Unlock this computer, then run the command again. LPM can read its saved login only while your session is unlocked; signing in again won't help."
+            "Unlock your graphical login session and retry. On macOS, `security unlock-keychain` only unlocks the legacy login keychain and does not unlock the Data Protection Keychain. Over SSH or in CI, pass `LPM_TOKEN` (or configure headless Linux with `key-storage = \"file\"`)."
         )
     )]
     CredentialStorageLocked(String),
@@ -906,6 +950,16 @@ pub enum LpmError {
     )]
     Script(String),
 
+    /// One or more dependency native/lifecycle rebuilds failed.
+    #[error("dependency build error: {0}")]
+    #[diagnostic(
+        code(lpm::dependency_build),
+        help(
+            "Inspect the failing package's build output above, or run `lpm doctor` to check build toolchains and sandbox settings."
+        )
+    )]
+    DependencyBuild(String),
+
     #[error("certificate error: {0}")]
     #[diagnostic(
         code(lpm::cert),
@@ -970,12 +1024,7 @@ pub enum LpmError {
     },
 
     #[error("store error: {0}")]
-    #[diagnostic(
-        code(lpm::store),
-        help(
-            "The global package store at ~/.lpm/store may be corrupted. Try `lpm cache prune --apply` or `lpm store clean`."
-        )
-    )]
+    #[diagnostic(code(lpm::store), help("{}", store_error_help(.0)))]
     Store(String),
 
     /// LPM CLI refused to touch a project file, such as a secret file git
@@ -1016,6 +1065,10 @@ pub enum LpmError {
     #[error("process exited with code {0}")]
     #[diagnostic(code(lpm::exit_code))]
     ExitCode(i32),
+
+    #[error("stdout pipe closed")]
+    #[diagnostic(code(lpm::stdout_broken_pipe))]
+    StdoutBrokenPipe,
 
     #[error("IO error: {0}")]
     #[diagnostic(code(lpm::io))]
@@ -1458,8 +1511,9 @@ pub enum LpmError {
     #[diagnostic(
         code(lpm::security_approval_store),
         help(
-            "The local signed security state could not be verified. If this is stale local state, \
-             run `lpm security repair` to quarantine unverified approvals, or restore the original keyring secret."
+            "The local signed security state could not be verified or its keyring backend is unavailable. \
+             On headless Linux without a desktop keyring, configure file-backed keys with `lpm config set key-storage file` (or `LPM_KEY_STORAGE=file`). \
+             If this is stale local state, run `lpm security repair` to quarantine unverified approvals, or restore the original keyring secret."
         )
     )]
     SecurityApprovalStore(String),
@@ -1961,6 +2015,7 @@ impl LpmError {
             },
             LpmError::RateLimited { .. } => "rate_limited",
             LpmError::Script(_) => "script",
+            LpmError::DependencyBuild(_) => "dependency_build",
             LpmError::ScriptWithOutput { .. } => "script",
             LpmError::ScriptPhase { .. } => "script",
             LpmError::Cert(_) => "cert",
@@ -1975,6 +2030,7 @@ impl LpmError {
             LpmError::ProjectFile(_) => "project_file",
             LpmError::ProjectLayout(_) => "project_layout",
             LpmError::ExitCode(_) => "exit_code",
+            LpmError::StdoutBrokenPipe => "stdout_broken_pipe",
             LpmError::Io(_) => "io",
             LpmError::Json(_) => "json",
             LpmError::Task(_) => "task",
@@ -2400,6 +2456,7 @@ mod tests {
                 retry_after_secs: 5,
             },
             LpmError::Script("x".into()),
+            LpmError::DependencyBuild("x".into()),
             LpmError::ScriptWithOutput {
                 code: 1,
                 stdout: String::new(),
@@ -2591,6 +2648,45 @@ mod tests {
     }
 
     #[test]
+    fn resolution_fetch_not_found_help_guides_name_check_while_other_fetch_errors_keep_range_help()
+    {
+        let not_found = LpmError::Resolution(Box::new(ResolutionErrorContext {
+            kind: ResolutionFailureKind::FetchFailed,
+            package: "lodahs-zz".into(),
+            requested: "^1.0.0".into(),
+            dependency: "lodahs-zz".into(),
+            required_by: None,
+            reason: "package not found (HTTP 404)".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        }));
+        assert_eq!(
+            not_found.help().unwrap().to_string(),
+            "Check the package name and version."
+        );
+
+        let non_404 = LpmError::Resolution(Box::new(ResolutionErrorContext {
+            kind: ResolutionFailureKind::FetchFailed,
+            package: "pkg-a".into(),
+            requested: "workspace:*".into(),
+            dependency: "pkg-a".into(),
+            required_by: None,
+            reason: "published package declares a workspace: range".into(),
+            available_versions: None,
+            newest_version: None,
+            derivation: None,
+        }));
+        assert!(
+            non_404
+                .help()
+                .unwrap()
+                .to_string()
+                .contains("Update the requested version range")
+        );
+    }
+
+    #[test]
     fn locked_credential_storage_is_a_storage_failure_whose_help_does_not_suggest_signing_in() {
         let locked = LpmError::CredentialStorageLocked("x".into());
 
@@ -2599,8 +2695,75 @@ mod tests {
         assert!(!LpmError::AuthRequired.is_credential_storage_failure());
         assert!(!LpmError::Registry("x".into()).is_credential_storage_failure());
         let help = locked.help().unwrap().to_string();
-        assert!(help.contains("Unlock this computer"), "help: {help}");
+        assert!(
+            help.contains("Unlock your graphical login session"),
+            "help: {help}"
+        );
         assert!(!help.contains("lpm login"), "help: {help}");
+    }
+
+    #[test]
+    fn store_error_help_distinguishes_permissions_and_disk_full_from_corruption() {
+        let perm = LpmError::Store("Permission denied (os error 13)".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(perm.contains("permissions"), "perm help: {perm}");
+        assert!(!perm.contains("store clean"), "perm help: {perm}");
+
+        let ro = LpmError::Store("Read-only file system (os error 30)".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(ro.contains("permissions"), "ro help: {ro}");
+        assert!(!ro.contains("store clean"), "ro help: {ro}");
+
+        let enospc = LpmError::Store("No space left on device (os error 28)".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(enospc.contains("disk space"), "enospc help: {enospc}");
+        assert!(!enospc.contains("store clean"), "enospc help: {enospc}");
+
+        let mac_quota = LpmError::Store("Disc quota exceeded (os error 69)".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(
+            mac_quota.contains("disk space"),
+            "macOS EDQUOT help: {mac_quota}"
+        );
+
+        #[cfg(unix)]
+        {
+            let unix_eio = LpmError::Store("Input/output error (os error 5)".into())
+                .help()
+                .unwrap()
+                .to_string();
+            assert!(
+                unix_eio.contains("lpm store verify --deep"),
+                "Unix EIO must not be misclassified as permissions: {unix_eio}"
+            );
+        }
+
+        let win_corrupt =
+            LpmError::Store("The file or directory is corrupted (os error 1392)".into())
+                .help()
+                .unwrap()
+                .to_string();
+        assert!(
+            win_corrupt.contains("lpm store verify --deep"),
+            "os error 1392 must not match os error 13 prefix: {win_corrupt}"
+        );
+
+        let corrupt = LpmError::Store("checksum mismatch for pkg@1.0.0".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(
+            corrupt.contains("lpm store verify --deep"),
+            "corrupt help: {corrupt}"
+        );
     }
 
     #[test]
@@ -3225,5 +3388,18 @@ mod tests {
                 Some("stopping the tunnel also failed")
             );
         }
+    }
+
+    #[test]
+    fn dependency_build_failure_help_does_not_blame_project_scripts() {
+        use miette::Diagnostic as _;
+
+        let err = LpmError::DependencyBuild("1 package(s) failed to build".into());
+        assert_eq!(err.error_code(), "dependency_build");
+        let help = err.help().unwrap().to_string();
+        assert!(
+            !help.contains("package.json scripts or lpm.json tasks"),
+            "dependency build error should not point users at project scripts: {help}"
+        );
     }
 }

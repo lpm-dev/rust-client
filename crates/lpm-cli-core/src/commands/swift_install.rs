@@ -656,9 +656,10 @@ impl Drop for CancelOnDrop {
                 self.cancel.cancel_and_wait()
             };
             if !finished {
+                use std::io::Write as _;
                 let message = "Timed out waiting for cancelled Swift/Xcode background worker to exit; project may contain partial Swift scaffolding until it finishes";
                 tracing::warn!("{message}");
-                eprintln!("warning: {message}");
+                let _ = writeln!(std::io::stderr().lock(), "warning: {message}");
             }
         }
     }
@@ -1414,12 +1415,28 @@ if [ "$1" = "package-registry" ] && [ "$2" = "login" ]; then
   printf '{{"version":1,"registries":{{}},"authentication":{{"127.0.0.1:44443":{{"type":"token","loginAPIPath":"/api/swift-registry"}}}}}}' > "$config_dir/registries.json"
   exit 0
 fi
-if [ "$1" = "package" ] && [ "$2" = "resolve" ]; then
-  exit 0
-fi
-if [ "$1" = "package" ] && [ "$2" = "show-dependencies" ]; then
-  printf '{{"name":"LPMDependencies","dependencies":[]}}'
-  exit 0
+if [ "$1" = "package" ]; then
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --config-path|--security-path|--scratch-path|--cache-path)
+        shift 2
+        ;;
+      --disable-dependency-cache)
+        shift
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  if [ "$1" = "resolve" ]; then
+    exit 0
+  fi
+  if [ "$1" = "show-dependencies" ]; then
+    printf '{{"name":"LPMDependencies","dependencies":[]}}'
+    exit 0
+  fi
 fi
 exit 0
 "#,

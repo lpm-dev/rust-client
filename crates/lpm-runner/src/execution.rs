@@ -306,6 +306,7 @@ impl ExecutionSignals {
             status,
             stdout: bounded_text(&output.stdout),
             stderr: bounded_text(&output.stderr),
+            stdout_truncated: false,
         })
     }
 
@@ -384,20 +385,11 @@ impl ChildWait<'_> {
         #[cfg(unix)]
         let stopped = {
             let sig = self.signals.signal.load(Ordering::Acquire) as i32;
-            if self.detached
-                && let Ok(pgid) = libc::pid_t::try_from(child.id())
-            {
-                // Signal the detached `setsid` process group directly (and
-                // resume if stopped) so grandchildren in the session also die.
-                // SAFETY: Valid process group id of our direct `setsid` child.
-                unsafe {
-                    libc::kill(-pgid, sig);
-                    if sig != libc::SIGKILL {
-                        libc::kill(-pgid, libc::SIGCONT);
-                    }
-                }
+            if self.detached {
+                crate::ports::stop_detached_child_process_tree(child, sig)
+            } else {
+                crate::ports::stop_child_process_tree(child, sig)
             }
-            crate::ports::stop_child_process_tree(child, sig)
         };
         #[cfg(not(unix))]
         let stopped = crate::ports::terminate_child_process_tree(child).map(drop);

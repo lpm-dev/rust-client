@@ -1149,10 +1149,14 @@ pub(crate) fn validate_project_state_boundary(
         .chain(std::fs::canonicalize(&spec.project_dir).ok())
         .map(|project| lpm_common::project_state_dir(&project))
         .collect();
-    let roots = [".cache", ".node-gyp", ".npm"]
-        .into_iter()
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut roots: Vec<PathBuf> = HOME_WRITABLE_CACHES
+        .iter()
         .map(|name| spec.home_dir.join(name))
-        .chain(spec.extra_write_dirs.iter().cloned());
+        .chain(spec.extra_write_dirs.iter().cloned())
+        .collect();
+    #[cfg(target_os = "macos")]
+    roots.extend(crate::macos_tool_cache_dirs(spec));
     for root in roots {
         let spellings = std::iter::once(root.clone()).chain(std::fs::canonicalize(&root).ok());
         let holds_state = spellings
@@ -1174,6 +1178,8 @@ pub(crate) fn validate_project_state_boundary(
     Ok(())
 }
 
+const HOME_WRITABLE_CACHES: &[&str] = &[".cache", ".node-gyp", ".npm"];
+
 pub(crate) fn validate_builtin_write_dirs(spec: &crate::SandboxSpec) -> Result<(), SandboxError> {
     let [wrappers, hoisted_nested] = lpm_common::project_package_dirs(Path::new(""));
     let project_names = [
@@ -1181,17 +1187,13 @@ pub(crate) fn validate_builtin_write_dirs(spec: &crate::SandboxSpec) -> Result<(
         wrappers.as_path(),
         hoisted_nested.as_path(),
     ];
-    let home_names = [
-        Path::new(".cache"),
-        Path::new(".node-gyp"),
-        Path::new(".npm"),
-    ];
+    let home_names: Vec<&Path> = HOME_WRITABLE_CACHES.iter().map(Path::new).collect();
     validate_real_dirs(&spec.project_dir, &project_names)?;
     validate_real_dirs(&spec.home_dir, &home_names)
 }
 
 /// The home directories every sandboxed script reaches without
-/// configuration: it may write the first three and read the last.
+/// configuration: it may write the caches and read `.nvm/versions`.
 const HOME_SCRIPT_GRANTS: [&str; 4] = [".cache", ".node-gyp", ".npm", ".nvm/versions"];
 
 /// The home directories a script still reads while it builds an artifact
@@ -1221,6 +1223,21 @@ pub(crate) fn validate_lpm_home_outside_script_grants(
         let granted = lpm_common::canonical_identity(&spec.home_dir.join(grant));
         if lpm_home.starts_with(&granted) {
             return Err(SandboxError::LpmHomeReachable { lpm_home, grant });
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if !build_cache_isolation {
+        for dir in crate::macos_tool_cache_dirs(spec) {
+            let granted = lpm_common::canonical_identity(&dir);
+            if lpm_home.starts_with(&granted) {
+                let grant = match dir.file_name().and_then(|name| name.to_str()) {
+                    Some("electron") => "Library/Caches/electron",
+                    Some("Cypress") => "Library/Caches/Cypress",
+                    Some("ms-playwright") => "Library/Caches/ms-playwright",
+                    _ => "Library/Caches",
+                };
+                return Err(SandboxError::LpmHomeReachable { lpm_home, grant });
+            }
         }
     }
     Ok(())

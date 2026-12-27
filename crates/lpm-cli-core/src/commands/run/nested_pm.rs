@@ -80,16 +80,320 @@ fn node_arch(arch: &str) -> &str {
     }
 }
 
+const EPHEMERAL_NPM_LOCK_CONTENT: &[u8] =
+    b"{\"lockfileVersion\":3,\"packages\":{},\"_lpm_ephemeral_compat\":true}\n";
+
+const FOREIGN_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+];
+
+fn tool_command_needs_ephemeral_npm_lock(command_name: &str, extra_args: &[String]) -> bool {
+    let base = Path::new(command_name)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(command_name);
+    if base.starts_with("create-") {
+        return true;
+    }
+    let first_subcommand = extra_args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map(String::as_str);
+    matches!(
+        first_subcommand,
+        Some("add" | "init" | "install" | "upgrade" | "update" | "setup" | "migrate")
+    )
+}
+
+fn read_exact_ephemeral_compat_lock(path: &Path) -> bool {
+    let Ok(mut file) = lpm_common::open_nofollow(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != EPHEMERAL_NPM_LOCK_CONTENT.len() as u64 {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(EPHEMERAL_NPM_LOCK_CONTENT.len());
+    std::io::Read::read_to_end(&mut file, &mut buf).is_ok() && buf == EPHEMERAL_NPM_LOCK_CONTENT
+}
+
+const EPHEMERAL_COMPAT_CLAIMS_DIR: &str = ".ephemeral-compat-claims";
+const EPHEMERAL_COMPAT_LOCK_FILE: &str = ".lock";
+
+struct ClaimDirLock(std::fs::File);
+
+impl Drop for ClaimDirLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
+}
+
+fn ensure_real_subdir(parent: &Path, name: &str) -> Option<PathBuf> {
+    if !is_real_dir(parent) {
+        return None;
+    }
+    let child = parent.join(name);
+    match std::fs::create_dir(&child) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
+    }
+    is_real_dir(&child).then_some(child)
+}
+
+fn open_claim_lock_file(claim_dir: &Path) -> Option<std::fs::File> {
+    let lock_path = claim_dir.join(EPHEMERAL_COMPAT_LOCK_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(&lock_path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || lpm_common::is_symlink_or_junction(&meta) {
+        return None;
+    }
+    Some(file)
+}
+
+fn lock_claim_dir(nm: &Path, create: bool) -> Option<(PathBuf, ClaimDirLock)> {
+    if !is_real_dir(nm) {
+        return None;
+    }
+    let lpm_dir = if create {
+        ensure_real_subdir(nm, ".lpm")?
+    } else {
+        let dir = nm.join(".lpm");
+        is_real_dir(&dir).then_some(dir)?
+    };
+    let claim_dir = if create {
+        ensure_real_subdir(&lpm_dir, EPHEMERAL_COMPAT_CLAIMS_DIR)?
+    } else {
+        let dir = lpm_dir.join(EPHEMERAL_COMPAT_CLAIMS_DIR);
+        is_real_dir(&dir).then_some(dir)?
+    };
+    let lock_file = open_claim_lock_file(&claim_dir)?;
+    lock_file.lock().ok()?;
+    let lock = ClaimDirLock(lock_file);
+    if !is_real_dir(nm) || !is_real_dir(&lpm_dir) || !is_real_dir(&claim_dir) {
+        return None;
+    }
+    Some((claim_dir, lock))
+}
+
+fn create_claim_file(claim_dir: &Path, nonce: &str) -> Option<PathBuf> {
+    let claim_path = claim_dir.join(format!("pid-{}-{nonce}", std::process::id()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = options.open(&claim_path).ok()?;
+    if file.write_all(b"1").is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(&claim_path);
+        return None;
+    }
+    Some(claim_path)
+}
+
+fn parse_claim_pid(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix("pid-")?;
+    let (pid_str, nonce) = rest.split_once('-')?;
+    if pid_str.is_empty()
+        || !pid_str.bytes().all(|b| b.is_ascii_digit())
+        || nonce.len() != 16
+        || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    pid_str.parse::<u32>().ok()
+}
+
+fn prune_stale_claims_and_count_live(
+    claim_dir: &Path,
+    self_claim: &Path,
+) -> std::io::Result<usize> {
+    let entries = std::fs::read_dir(claim_dir)?;
+    let mut live = 0usize;
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path == self_claim {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        let Some(pid) = parse_claim_pid(name) else {
+            continue;
+        };
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        if lpm_runner::ports::process_identity_for_pid(pid).is_some() {
+            live += 1;
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    Ok(live)
+}
+
+struct EphemeralNpmLockCompat {
+    nm: PathBuf,
+    path: PathBuf,
+    claim_path: PathBuf,
+}
+
+impl EphemeralNpmLockCompat {
+    fn create_if_needed(project_dir: &Path) -> Option<Self> {
+        let ws_root = lpm_workspace::find_workspace_root(project_dir)
+            .ok()
+            .flatten();
+        let has_lpm_lock = project_dir.join("lpm.lock").is_file()
+            || ws_root
+                .as_deref()
+                .is_some_and(|root| root.join("lpm.lock").is_file());
+        if !has_lpm_lock {
+            return None;
+        }
+        let has_foreign = |dir: &Path| FOREIGN_LOCKFILES.iter().any(|file| dir.join(file).exists());
+        if has_foreign(project_dir) || ws_root.as_deref().is_some_and(has_foreign) {
+            return None;
+        }
+        let nm = project_dir.join("node_modules");
+        let (claim_dir, _lock) = lock_claim_dir(&nm, true)?;
+        let nonce = hex::encode(rand::random::<[u8; 8]>());
+        let claim_path = create_claim_file(&claim_dir, &nonce)?;
+
+        let lock_path = nm.join(".package-lock.json");
+        if lock_path.symlink_metadata().is_ok() {
+            if read_exact_ephemeral_compat_lock(&lock_path) {
+                return Some(Self {
+                    nm,
+                    path: lock_path,
+                    claim_path,
+                });
+            }
+            let _ = std::fs::remove_file(&claim_path);
+            return None;
+        }
+
+        // Write into a sibling temp file first and hard-link into place so
+        // readers never observe an empty `.package-lock.json` and existing
+        // files or symlinks are never overwritten.
+        let stage_path = nm.join(format!(
+            ".lpm-compat-lock-{}-{nonce}.tmp",
+            std::process::id()
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+        let Ok(mut file) = options.open(&stage_path) else {
+            let _ = std::fs::remove_file(&claim_path);
+            return None;
+        };
+        if file.write_all(EPHEMERAL_NPM_LOCK_CONTENT).is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(&stage_path);
+            let _ = std::fs::remove_file(&claim_path);
+            return None;
+        }
+        drop(file);
+        let link_result = std::fs::hard_link(&stage_path, &lock_path);
+        let _ = std::fs::remove_file(&stage_path);
+        match link_result {
+            Ok(()) => Some(Self {
+                nm,
+                path: lock_path,
+                claim_path,
+            }),
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AlreadyExists
+                    && read_exact_ephemeral_compat_lock(&lock_path) =>
+            {
+                Some(Self {
+                    nm,
+                    path: lock_path,
+                    claim_path,
+                })
+            }
+            Err(_) => {
+                let _ = std::fs::remove_file(&claim_path);
+                None
+            }
+        }
+    }
+}
+
+impl Drop for EphemeralNpmLockCompat {
+    fn drop(&mut self) {
+        let Some((claim_dir, _lock)) = lock_claim_dir(&self.nm, false) else {
+            return;
+        };
+        if self.claim_path.parent() == Some(claim_dir.as_path())
+            && std::fs::symlink_metadata(&self.claim_path)
+                .is_ok_and(|meta| meta.is_file() && !lpm_common::is_symlink_or_junction(&meta))
+        {
+            let _ = std::fs::remove_file(&self.claim_path);
+        }
+        let Ok(other_live) = prune_stale_claims_and_count_live(&claim_dir, &self.claim_path) else {
+            return;
+        };
+        if other_live == 0 && read_exact_ephemeral_compat_lock(&self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Shims and the command log for one tool run.
 pub(crate) struct NestedPmSession {
     shim_dir: PathBuf,
     log: tempfile::NamedTempFile,
+    has_npm_shim: bool,
 }
 
 impl NestedPmSession {
-    /// Shims for the package managers found on `path`. `None` when none
-    /// is installed, so the tool sees the same commands it would without
-    /// LPM.
+    /// Shims for the package managers found on `path`, or `None` when none of
+    /// them are installed.
     pub(crate) fn prepare(path: &OsStr) -> Result<Option<Self>, LpmError> {
         let managers: Vec<&str> = MANAGERS
             .iter()
@@ -99,13 +403,18 @@ impl NestedPmSession {
         if managers.is_empty() {
             return Ok(None);
         }
+        let has_npm_shim = managers.contains(&"npm");
         let lpm = std::env::current_exe()?;
         let shim_dir = ensure_shim_dir(&lpm, &managers)?;
         let log = tempfile::Builder::new()
             .prefix("lpm-nested-pm-")
             .suffix(".jsonl")
             .tempfile()?;
-        Ok(Some(Self { shim_dir, log }))
+        Ok(Some(Self {
+            shim_dir,
+            log,
+            has_npm_shim,
+        }))
     }
 
     /// Put the shims first on `command`'s PATH and point them at the log.
@@ -1145,10 +1454,11 @@ fn path_without_shims(path: &OsStr) -> Result<OsString, LpmError> {
 /// installed, the shims on its PATH.
 pub(crate) struct ToolRun {
     session: Option<NestedPmSession>,
+    _compat_lock: Option<EphemeralNpmLockCompat>,
 }
 
 impl ToolRun {
-    pub(crate) fn attach(command: &mut Command) -> Self {
+    pub(crate) fn attach_in_project(command: &mut Command, project_dir: Option<&Path>) -> Self {
         apply_user_agent(command);
         let path = command
             .get_envs()
@@ -1171,7 +1481,13 @@ impl ToolRun {
                 None
             }
         };
-        Self { session }
+        let compat_lock = project_dir
+            .filter(|_| session.as_ref().is_some_and(|s| s.has_npm_shim))
+            .and_then(EphemeralNpmLockCompat::create_if_needed);
+        Self {
+            session,
+            _compat_lock: compat_lock,
+        }
     }
 
     /// List the package-manager commands the tool ran and the script
@@ -1404,7 +1720,9 @@ pub(crate) fn run_local_tool(
         no_env_check,
         bin_hint,
     )?;
-    let tool = ToolRun::attach(&mut command);
+    let compat_project =
+        tool_command_needs_ephemeral_npm_lock(command_name, extra_args).then_some(project_dir);
+    let tool = ToolRun::attach_in_project(&mut command, compat_project);
     let result = lpm_runner::script::run_built_local_bin_command(command);
     tool.report(command_name, project_dir);
     result
@@ -2130,5 +2448,233 @@ mod tests {
                 .mode();
             assert_ne!(mode & 0o100, 0);
         }
+    }
+
+    #[test]
+    fn ephemeral_npm_lock_compat_creates_and_cleans_up_only_for_lpm_projects() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "# lock\n").unwrap();
+        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+        let lock_path = dir.path().join("node_modules/.package-lock.json");
+
+        {
+            let guard = EphemeralNpmLockCompat::create_if_needed(dir.path())
+                .expect("lpm project with node_modules gets ephemeral compat lock");
+            assert!(lock_path.is_file());
+            let content = std::fs::read_to_string(&lock_path).unwrap();
+            assert!(content.contains("\"_lpm_ephemeral_compat\":true"));
+            assert!(
+                lpm_linker::v2::detect_foreign_package_manager(dir.path()).is_none(),
+                "ephemeral compat lock must not trigger foreign package manager purge"
+            );
+            drop(guard);
+        }
+        assert!(
+            !lock_path.exists(),
+            "ephemeral compat lock must be removed on drop"
+        );
+
+        // Existing foreign lockfile suppresses ephemeral creation.
+        std::fs::write(
+            dir.path().join("pnpm-lock.yaml"),
+            "lockfileVersion: '9.0'\n",
+        )
+        .unwrap();
+        assert!(EphemeralNpmLockCompat::create_if_needed(dir.path()).is_none());
+
+        assert!(tool_command_needs_ephemeral_npm_lock(
+            "astro",
+            &["add".to_string(), "react".to_string()]
+        ));
+        assert!(tool_command_needs_ephemeral_npm_lock("create-astro", &[]));
+        assert!(!tool_command_needs_ephemeral_npm_lock("vite", &[]));
+        assert!(!tool_command_needs_ephemeral_npm_lock(
+            "tsc",
+            &["--noEmit".to_string()]
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_npm_lock_compat_refuses_symlinked_lpm_and_claim_dirs_without_deleting_targets() {
+        let outside = tempfile::tempdir().unwrap();
+        let victim = outside.path().join("important.txt");
+        let stale_like = outside.path().join("pid-999999-0123456789abcdef");
+        std::fs::write(&victim, b"keep-me").unwrap();
+        std::fs::write(&stale_like, b"keep-me-too").unwrap();
+
+        // Symlinked `node_modules/.lpm`.
+        let proj_a = tempfile::tempdir().unwrap();
+        std::fs::write(proj_a.path().join("lpm.lock"), "# lock\n").unwrap();
+        std::fs::create_dir(proj_a.path().join("node_modules")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), proj_a.path().join("node_modules/.lpm"))
+            .unwrap();
+        assert!(EphemeralNpmLockCompat::create_if_needed(proj_a.path()).is_none());
+        assert!(victim.is_file());
+        assert!(stale_like.is_file());
+
+        // Symlinked `node_modules/.lpm/.ephemeral-compat-claims`.
+        let proj_b = tempfile::tempdir().unwrap();
+        std::fs::write(proj_b.path().join("lpm.lock"), "# lock\n").unwrap();
+        std::fs::create_dir_all(proj_b.path().join("node_modules/.lpm")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path(),
+            proj_b
+                .path()
+                .join("node_modules/.lpm/.ephemeral-compat-claims"),
+        )
+        .unwrap();
+        assert!(EphemeralNpmLockCompat::create_if_needed(proj_b.path()).is_none());
+        assert!(victim.is_file());
+        assert!(stale_like.is_file());
+        assert!(
+            !proj_b
+                .path()
+                .join("node_modules/.package-lock.json")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn ephemeral_npm_lock_compat_drop_leaves_non_claim_filenames_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "# lock\n").unwrap();
+        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+
+        let guard = EphemeralNpmLockCompat::create_if_needed(dir.path()).expect("guard");
+        let claim_dir = dir
+            .path()
+            .join("node_modules/.lpm/.ephemeral-compat-claims");
+        let keep_files = [
+            claim_dir.join("README.txt"),
+            claim_dir.join("pid-notanumber-0123456789abcdef"),
+            claim_dir.join("pid-999999-short"),
+            claim_dir.join("pid-999999-zzzzzzzzzzzzzzzz"),
+            claim_dir.join("pid-999999-0123456789abcdef-extra"),
+        ];
+        for path in &keep_files {
+            std::fs::write(path, b"keep").unwrap();
+        }
+        let stale_claim = claim_dir.join("pid-999999999-0123456789abcdef");
+        std::fs::write(&stale_claim, b"1").unwrap();
+
+        drop(guard);
+
+        for path in &keep_files {
+            assert!(
+                path.is_file(),
+                "non-claim file {} must not be deleted on drop",
+                path.display()
+            );
+        }
+        assert!(
+            !stale_claim.exists(),
+            "stale claim matching pid-<u32>-<hex> should be pruned"
+        );
+        assert!(
+            claim_dir.join(EPHEMERAL_COMPAT_LOCK_FILE).is_file(),
+            "advisory lock file must not be deleted on drop"
+        );
+        assert!(!dir.path().join("node_modules/.package-lock.json").exists());
+    }
+
+    #[test]
+    fn ephemeral_npm_lock_compat_serializes_concurrent_create_and_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "# lock\n").unwrap();
+        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+        let lock_path = dir.path().join("node_modules/.package-lock.json");
+
+        // Overlapping guards keep `.package-lock.json` alive until the last one drops.
+        let first = EphemeralNpmLockCompat::create_if_needed(dir.path()).expect("first guard");
+        let second = EphemeralNpmLockCompat::create_if_needed(dir.path()).expect("second guard");
+        drop(first);
+        assert!(
+            lock_path.is_file(),
+            "dropping one guard while another is active must keep .package-lock.json"
+        );
+        drop(second);
+        assert!(
+            !lock_path.exists(),
+            "dropping the final guard must remove .package-lock.json"
+        );
+
+        // Hammer concurrent create/drop across threads and verify every live
+        // guard observes `.package-lock.json` intact throughout its lifetime.
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let project = dir.path().to_path_buf();
+            let lock_file = lock_path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                for _ in 0..25 {
+                    let guard = EphemeralNpmLockCompat::create_if_needed(&project)
+                        .expect("concurrent guard must succeed");
+                    assert!(
+                        read_exact_ephemeral_compat_lock(&lock_file),
+                        ".package-lock.json must stay present while a guard is live"
+                    );
+                    drop(guard);
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(
+            !lock_path.exists(),
+            ".package-lock.json must be removed after all concurrent guards drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_npm_lock_compat_preserves_lock_when_claim_dir_read_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "# lock\n").unwrap();
+        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+        let lock_path = dir.path().join("node_modules/.package-lock.json");
+
+        let guard = EphemeralNpmLockCompat::create_if_needed(dir.path()).expect("guard");
+        let claim_dir = dir
+            .path()
+            .join("node_modules/.lpm/.ephemeral-compat-claims");
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        // Keep write+execute so the advisory lock opens and our own claim unlinks,
+        // while removing read permission so `read_dir` fails with PermissionDenied.
+        std::fs::set_permissions(&claim_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let _restore = RestoreMode(claim_dir);
+
+        drop(guard);
+
+        assert!(
+            lock_path.is_file(),
+            ".package-lock.json must be preserved when claim directory enumeration fails"
+        );
+    }
+
+    #[test]
+    fn prune_stale_claims_and_count_live_returns_error_when_claim_dir_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let self_claim = missing.join("pid-1-0123456789abcdef");
+        assert!(
+            prune_stale_claims_and_count_live(&missing, &self_claim).is_err(),
+            "claim directory read errors must not be collapsed into zero live claims"
+        );
     }
 }

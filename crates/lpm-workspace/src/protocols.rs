@@ -30,12 +30,67 @@ pub fn version_satisfies_range(member_version: &str, range: &str) -> bool {
     parsed.matches(&ver) || (parsed.is_any() && ver.is_prerelease())
 }
 
+/// Parse a non-path `workspace:` specifier into `(target_package_name, version_part)`.
+///
+/// Supports both standard `workspace:*` / `workspace:^` / `workspace:~` /
+/// `workspace:^1.0.0` (where target is `dep_key`) and pnpm workspace aliases
+/// such as `workspace:@scope/name@^` or `workspace:other@*` (where target is
+/// the explicit package name before the last `@`). Returns `None` for
+/// non-`workspace:` specifiers or `workspace:<relative-path>` specifiers.
+pub fn parse_workspace_protocol<'a>(
+    dep_key: &'a str,
+    raw_specifier: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let protocol = raw_specifier.strip_prefix("workspace:")?;
+    if workspace_relative_path(raw_specifier).is_some() {
+        return None;
+    }
+    if let Some(rest) = protocol.strip_prefix('@') {
+        if let Some((scope_and_name, version_part)) = rest.rsplit_once('@')
+            && let Some((scope, pkg)) = scope_and_name.split_once('/')
+            && !scope.is_empty()
+            && !pkg.is_empty()
+            && !pkg.contains('/')
+            && !version_part.is_empty()
+            && is_valid_workspace_alias_segment(scope)
+            && is_valid_workspace_alias_segment(pkg)
+        {
+            let target = &protocol[..1 + scope_and_name.len()];
+            return Some((target, version_part));
+        }
+        return Some((dep_key, protocol));
+    }
+    if let Some((pkg, version_part)) = protocol.rsplit_once('@')
+        && !pkg.is_empty()
+        && !pkg.contains('/')
+        && !version_part.is_empty()
+        && is_valid_workspace_alias_segment(pkg)
+    {
+        return Some((pkg, version_part));
+    }
+    Some((dep_key, protocol))
+}
+
+fn is_valid_workspace_alias_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && !segment.starts_with('.')
+        && !segment.starts_with('_')
+        && !segment.contains("..")
+        && !segment.contains(['\\', ':', '?', '#', '%', '@'])
+        && !segment
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
 pub fn validate_workspace_protocol_version(
     package_name: &str,
     raw_specifier: &str,
     member_version: &str,
 ) -> Result<(), String> {
-    let Some(protocol) = raw_specifier.strip_prefix("workspace:") else {
+    let Some((target_name, protocol)) = parse_workspace_protocol(package_name, raw_specifier)
+    else {
         return Err(format!(
             "dependency {package_name:?} has non-workspace specifier {raw_specifier:?}"
         ));
@@ -45,19 +100,17 @@ pub fn validate_workspace_protocol_version(
     }
     let requirement = lpm_semver::VersionReq::parse(protocol).map_err(|error| {
         format!(
-            "{raw_specifier} for package {package_name:?} has invalid workspace version range {protocol:?}: {error}"
+            "{raw_specifier} for package {target_name:?} has invalid workspace version range {protocol:?}: {error}"
         )
     })?;
     let version = lpm_semver::Version::parse(member_version).map_err(|error| {
-        format!(
-            "workspace package {package_name:?} has invalid version {member_version:?}: {error}"
-        )
+        format!("workspace package {target_name:?} has invalid version {member_version:?}: {error}")
     })?;
     if requirement.matches(&version) {
         return Ok(());
     }
     Err(format!(
-        "{raw_specifier} requires package {package_name:?} to match {protocol:?}, but the workspace member version is {member_version}"
+        "{raw_specifier} requires package {target_name:?} to match {protocol:?}, but the workspace member version is {member_version}"
     ))
 }
 
@@ -85,38 +138,40 @@ pub fn resolve_workspace_protocol(
     }
 
     for (name, range) in deps.iter_mut() {
-        if !range.starts_with("workspace:") {
+        let Some((target_name, protocol)) = parse_workspace_protocol(name, range) else {
             continue;
-        }
-        if workspace_relative_path(range).is_some() {
-            continue;
-        }
+        };
+        let target_name = target_name.to_string();
+        let protocol = protocol.to_string();
 
-        let protocol = &range["workspace:".len()..];
-
-        if duplicate_names.contains(name.as_str()) {
+        if duplicate_names.contains(target_name.as_str()) {
             let mut paths: Vec<String> = workspace
                 .members
                 .iter()
-                .filter(|m| m.package.name.as_deref() == Some(name.as_str()))
+                .filter(|m| m.package.name.as_deref() == Some(target_name.as_str()))
                 .map(|m| m.path.display().to_string())
                 .collect();
             paths.sort_unstable();
             return Err(format!(
-                "workspace:{protocol} references ambiguous package '{name}' declared by multiple workspace members: {}",
+                "{range} references ambiguous package '{target_name}' declared by multiple workspace members: {}",
                 paths.join(", ")
             ));
         }
 
-        if let Some(&member_version) = member_versions.get(name.as_str()) {
+        if let Some(&member_version) = member_versions.get(target_name.as_str()) {
             let original = range.clone();
-            validate_workspace_protocol_version(name, &original, member_version)?;
-            *range = match protocol {
+            validate_workspace_protocol_version(&target_name, &original, member_version)?;
+            let rewritten = match protocol.as_str() {
                 "*" | "" => member_version.to_string(),
                 "^" => format!("^{member_version}"),
                 "~" => format!("~{member_version}"),
                 // workspace:>=1.0.0 → passthrough as-is
                 exact => exact.to_string(),
+            };
+            *range = if target_name != *name {
+                format!("npm:{target_name}@{rewritten}")
+            } else {
+                rewritten
             };
             resolved.push((name.clone(), original, range.clone()));
         } else {
@@ -128,7 +183,7 @@ pub fn resolve_workspace_protocol(
                 available.join(", ")
             };
             return Err(format!(
-                "workspace:{protocol} references package '{name}' which is not a workspace member. \
+                "{range} references package '{target_name}' which is not a workspace member. \
 				 Available members: {available_str}"
             ));
         }
@@ -668,5 +723,45 @@ mod tests {
         resolve_catalog_protocol(&mut deps, &catalogs).unwrap();
         assert_eq!(deps["react"], "^18.2.0");
         assert_eq!(deps["react-dom"], "^18.2.0");
+    }
+
+    #[test]
+    fn workspace_alias_protocol_parses_and_resolves_scoped_and_unscoped_targets() {
+        assert_eq!(
+            parse_workspace_protocol("my-alias", "workspace:@acme/ui@*"),
+            Some(("@acme/ui", "*"))
+        );
+        assert_eq!(
+            parse_workspace_protocol("my-alias", "workspace:utils@^1.0.0"),
+            Some(("utils", "^1.0.0"))
+        );
+        assert_eq!(
+            parse_workspace_protocol("utils", "workspace:*"),
+            Some(("utils", "*"))
+        );
+
+        let ws = make_workspace(vec![("@acme/ui", "2.3.0"), ("utils", "1.4.0")]);
+        let mut deps = HashMap::from([
+            ("ui-alias".to_string(), "workspace:@acme/ui@*".to_string()),
+            ("utils-alias".to_string(), "workspace:utils@^".to_string()),
+            ("@acme/ui".to_string(), "workspace:@acme/ui@~".to_string()),
+        ]);
+        resolve_workspace_protocol(&mut deps, &ws).unwrap();
+        assert_eq!(deps["ui-alias"], "npm:@acme/ui@2.3.0");
+        assert_eq!(deps["utils-alias"], "npm:utils@^1.4.0");
+        assert_eq!(deps["@acme/ui"], "~2.3.0");
+    }
+
+    #[test]
+    fn workspace_alias_protocol_rejects_mismatched_explicit_range() {
+        let ws = make_workspace(vec![("@acme/ui", "2.0.0")]);
+        let mut deps = HashMap::from([(
+            "ui-alias".to_string(),
+            "workspace:@acme/ui@^1.0.0".to_string(),
+        )]);
+        let err = resolve_workspace_protocol(&mut deps, &ws)
+            .expect_err("mismatched alias range must fail");
+        assert!(err.contains("@acme/ui"), "{err}");
+        assert!(err.contains("2.0.0"), "{err}");
     }
 }

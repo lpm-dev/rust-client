@@ -652,6 +652,84 @@ pub fn prepare_node_runtime_for_engine_fallback<'fut>(
     })
 }
 
+/// Resolve already-installed managed runtimes for dependency lifecycle rebuilds
+/// without initiating outbound downloads or emitting UI noise. Safe under
+/// `--offline`, `--frozen-lockfile`, and `--json`, falling back to the host
+/// `PATH` when no pinned runtime is installed locally while propagating config,
+/// lockfile, and checksum-verification errors.
+pub fn resolve_managed_runtimes_for_rebuild(
+    project_dir: &Path,
+) -> Result<ManagedRuntimeHint, LpmError> {
+    let ws_root = find_parent_workspace_root(project_dir);
+    let detected = detect_runtime_selectors_with_root(project_dir, ws_root.as_deref())?;
+    let selectors: Vec<_> = detected
+        .into_iter()
+        .filter(|entry| entry.is_runtime_selector())
+        .collect();
+    if selectors.is_empty() {
+        return Ok(ManagedRuntimeHint::Absent);
+    }
+    let locked_runtimes = load_locked_runtimes(project_dir)?;
+    let options = lpm_runtime::RuntimeEnsureOptions {
+        allow_auto_download: false,
+        locked_runtimes,
+    };
+    let Some(statuses) =
+        lpm_runtime::try_ensure_detected_runtimes_sync_with_options(&selectors, &options)
+    else {
+        return Ok(ManagedRuntimeHint::Absent);
+    };
+    finalize_rebuild_runtime_statuses(statuses)
+}
+
+fn finalize_rebuild_runtime_statuses(
+    statuses: Vec<lpm_runtime::RuntimeStatus>,
+) -> Result<ManagedRuntimeHint, LpmError> {
+    let mut bins = Vec::new();
+    for status in statuses {
+        match status {
+            lpm_runtime::RuntimeStatus::Installed {
+                runtime,
+                version,
+                bin_dir,
+                ..
+            }
+            | lpm_runtime::RuntimeStatus::Ready {
+                runtime,
+                version,
+                bin_dir,
+                ..
+            } => bins.push(ManagedRuntimeBin {
+                runtime,
+                version,
+                bin_dir,
+            }),
+            lpm_runtime::RuntimeStatus::Failed {
+                runtime,
+                spec,
+                source,
+                reason,
+                is_security_error: true,
+            } => {
+                return Err(LpmError::Runtime(format!(
+                    "{source} requires {} {spec}: {reason}",
+                    runtime_display_name(runtime.as_str()),
+                )));
+            }
+            lpm_runtime::RuntimeStatus::NotInstalled { .. }
+            | lpm_runtime::RuntimeStatus::Failed {
+                is_security_error: false,
+                ..
+            } => {}
+        }
+    }
+    if bins.is_empty() {
+        Ok(ManagedRuntimeHint::Absent)
+    } else {
+        Ok(ManagedRuntimeHint::Resolved(bins))
+    }
+}
+
 /// Apply managed runtime selectors, then validate the selected runtimes against
 /// `package.json > engines.node` and `package.json > devEngines.runtime`.
 pub fn prepare_runtime<'fut>(
@@ -1616,6 +1694,9 @@ fn finalize_runtime_statuses_with_warn_fallback_inner(
                 source,
                 bin_dir,
             } => {
+                if runtime == lpm_runtime::detect::RuntimeKind::Node {
+                    lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
+                }
                 install_ui::done_line(crate::install_ui::terminal_line!(
                     "Auto-installed {} {} (from {})",
                     runtime_display_name(runtime.as_str()),
@@ -1845,5 +1926,90 @@ mod tests {
             "<22.1.0 || >=22.16.0",
             Some(&pin_ok)
         ));
+    }
+
+    #[test]
+    fn rebuild_runtime_statuses_propagate_security_errors_and_quietly_fall_back_when_uninstalled() {
+        let not_installed = finalize_rebuild_runtime_statuses(vec![
+            lpm_runtime::RuntimeStatus::NotInstalled {
+                runtime: lpm_runtime::detect::RuntimeKind::Node,
+                spec: "22.12.0".into(),
+                source: ".nvmrc".into(),
+            },
+            lpm_runtime::RuntimeStatus::Failed {
+                runtime: lpm_runtime::detect::RuntimeKind::Bun,
+                spec: "1.2.0".into(),
+                source: "package.json > devEngines.runtime".into(),
+                reason: "runtime-auto-download is disabled in config.toml".into(),
+                is_security_error: false,
+            },
+        ])
+        .expect("uninstalled or non-security unavailable runtimes must fall back quietly");
+        assert!(matches!(not_installed, ManagedRuntimeHint::Absent));
+
+        let err = finalize_rebuild_runtime_statuses(vec![
+            lpm_runtime::RuntimeStatus::Ready {
+                runtime: lpm_runtime::detect::RuntimeKind::Bun,
+                version: "1.2.0".into(),
+                source: "lpm.json".into(),
+                bin_dir: std::path::PathBuf::from("/fake/bun/bin"),
+            },
+            lpm_runtime::RuntimeStatus::Failed {
+                runtime: lpm_runtime::detect::RuntimeKind::Node,
+                spec: "22.12.0".into(),
+                source: ".nvmrc".into(),
+                reason: "checksum mismatch against lpm.lock".into(),
+                is_security_error: true,
+            },
+        ])
+        .expect_err("lockfile runtime checksum mismatch must abort rebuild");
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_managed_runtimes_for_rebuild_propagates_selector_and_lockfile_errors_and_skips_uninstalled()
+     {
+        let missing_rt = tempfile::tempdir().unwrap();
+        std::fs::write(
+            missing_rt.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(missing_rt.path().join(".nvmrc"), "99.99.99\n").unwrap();
+        let hint = resolve_managed_runtimes_for_rebuild(missing_rt.path())
+            .expect("uninstalled runtime must fall back without downloading");
+        assert!(matches!(hint, ManagedRuntimeHint::Absent));
+
+        let bad_lock = tempfile::tempdir().unwrap();
+        std::fs::write(
+            bad_lock.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(bad_lock.path().join(".nvmrc"), "22.12.0\n").unwrap();
+        std::fs::write(
+            bad_lock.path().join("lpm.lock"),
+            "[runtimes.node]\nversion = [not valid toml\n",
+        )
+        .unwrap();
+        assert!(
+            resolve_managed_runtimes_for_rebuild(bad_lock.path()).is_err(),
+            "corrupt lpm.lock must propagate instead of silently falling back to PATH"
+        );
+
+        let bad_selector = tempfile::tempdir().unwrap();
+        std::fs::write(
+            bad_selector.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(bad_selector.path().join("lpm.json"), "{invalid json").unwrap();
+        assert!(
+            resolve_managed_runtimes_for_rebuild(bad_selector.path()).is_err(),
+            "invalid lpm.json runtime config must propagate instead of silently falling back"
+        );
     }
 }

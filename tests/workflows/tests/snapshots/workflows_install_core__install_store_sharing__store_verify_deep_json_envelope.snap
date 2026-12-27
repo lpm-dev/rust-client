@@ -1,12 +1,13 @@
 ---
 source: tests/workflows/tests/harnesses/../install_store_sharing.rs
+assertion_line: 1357
 expression: envelope
 ---
 {
   "success": true,
   "check_kind": "lockfile_marker_consistency",
   "legacy_check_kind": "lockfile_marker_consistency",
-  "bytes_integrity_recomputed": false,
+  "bytes_integrity_recomputed": "[PLATFORM_DEFAULT]",
   "entries_verified": 2,
   "verified": 2,
   "unique_coords": 2,
@@ -28,6 +29,11 @@ expression: envelope
     "orphaned_blobs": 0,
     "orphaned_materialized": 0,
     "blob_integrity_recomputed": false
+  },
+  "v2_objects": {
+    "checked": 2,
+    "content_rehashed": "[PLATFORM_DEFAULT]",
+    "metadata_only": "[PLATFORM_DEFAULT]"
   },
   "lockfile_comparison": {
     "status": "not_found",

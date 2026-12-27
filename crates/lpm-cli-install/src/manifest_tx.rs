@@ -179,6 +179,16 @@ enum SnapshotContent {
     File(std::fs::File),
 }
 
+fn refuse_symlink_transaction_path(path: &Path) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        format!(
+            "{} is a symbolic link or directory junction; LPM refuses to modify symlinked project files for safety. Run the command in the target directory or replace it with a regular file.",
+            path.display()
+        ),
+    )
+}
+
 impl SnapshotContent {
     fn from_bytes(bytes: Vec<u8>, in_memory_bytes: &mut usize) -> std::io::Result<Self> {
         if bytes.len() as u64 <= IN_MEMORY_SNAPSHOT_LIMIT
@@ -194,7 +204,10 @@ impl SnapshotContent {
 
     fn from_path(path: &Path, in_memory_bytes: &mut usize) -> std::io::Result<Self> {
         let metadata = std::fs::symlink_metadata(path)?;
-        if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
+        if lpm_common::is_symlink_or_junction(&metadata) {
+            return Err(refuse_symlink_transaction_path(path));
+        }
+        if !metadata.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 format!(
@@ -293,7 +306,10 @@ impl ManifestTransaction {
                 continue;
             }
             let metadata = std::fs::symlink_metadata(path)?;
-            if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
+            if lpm_common::is_symlink_or_junction(&metadata) {
+                return Err(refuse_symlink_transaction_path(path));
+            }
+            if !metadata.is_file() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
@@ -348,7 +364,10 @@ impl ManifestTransaction {
                 continue;
             }
             let metadata = std::fs::symlink_metadata(path)?;
-            if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
+            if lpm_common::is_symlink_or_junction(&metadata) {
+                return Err(refuse_symlink_transaction_path(path));
+            }
+            if !metadata.is_file() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     format!(
@@ -1050,9 +1069,24 @@ mod tests {
         let linked_lockfile = dir.path().join("package-lock.json");
         std::os::unix::fs::symlink(outside.path(), &linked_lockfile).unwrap();
 
-        let result = ManifestTransaction::snapshot_install_state(&[], &[&linked_lockfile], &[]);
+        let err = ManifestTransaction::snapshot_install_state(&[], &[&linked_lockfile], &[])
+            .err()
+            .expect("optional symlink must be refused");
+        assert!(
+            err.to_string().contains("symbolic link"),
+            "symlink refusal should explain the safety reason: {err}"
+        );
 
-        assert!(result.is_err());
+        let linked_manifest = dir.path().join("package.json");
+        std::os::unix::fs::symlink(outside.path(), &linked_manifest).unwrap();
+        let required_err = ManifestTransaction::snapshot(&[&linked_manifest])
+            .err()
+            .expect("required symlink must be refused");
+        assert!(
+            required_err.to_string().contains("symbolic link")
+                && required_err.to_string().contains("regular file"),
+            "required manifest symlink refusal should guide the user: {required_err}"
+        );
     }
 
     /// Invalidate paths are deleted on rollback regardless of their

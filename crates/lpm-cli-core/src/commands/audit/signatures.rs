@@ -15,7 +15,10 @@ pub async fn run_signatures(
 ) -> Result<(), LpmError> {
     let discovery = discovery::discover_packages_retaining_lpm_lockfile(project_dir)?;
     let inputs = registry_signature_inputs_from_discovery(discovery);
-    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
+        project_dir,
+        Some(client.base_url()),
+    )?;
     let reads = crate::registry_signatures::registries_read(client, &route_table, &inputs);
     let read_context = crate::commands::registry_reads::configure_registry_read_context(
         client,
@@ -34,10 +37,12 @@ pub async fn run_signatures(
             .await;
 
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report.to_json()).unwrap()
-        );
+        let rendered = serde_json::to_string_pretty(&report.to_json()).map_err(LpmError::Json)?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
+            &mut std::io::stdout().lock(),
+            &rendered,
+        )
+        .map_err(LpmError::Io)?;
     } else {
         print_registry_signature_report(&report);
     }
@@ -222,6 +227,7 @@ sig = "MEQCIEvidence"
             }],
             lpm_lockfile: None,
             workspace_root: None,
+            workspace_members: Vec::new(),
             dev_optional_paths: std::collections::HashSet::new(),
             pnpm_snapshot_keys: Vec::new(),
         };

@@ -1,0 +1,21 @@
+---
+source: tests/workflows/tests/harnesses/../approve_scripts.rs
+expression: redacted_sync
+---
+{
+  "success": true,
+  "schema_version": 4,
+  "action": "sync_committed",
+  "dry_run": true,
+  "synced": false,
+  "manifest_hash": "[sha256]",
+  "entries": [
+    {
+      "key": "ci-native-probe@1.0.0",
+      "name": "ci-native-probe",
+      "version": "1.0.0",
+      "integrity": "[sri]",
+      "script_hash": "[script_hash]"
+    }
+  ]
+}

@@ -176,26 +176,28 @@ async fn log_in(
         install_ui::detail_line(login_detail_row("url:", &install_ui::url(&login_url)));
     }
 
+    const LOGIN_CALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
     if !json_output {
         install_ui::detail_line(login_detail_row("browser:", &install_ui::url(&login_url)));
+        install_ui::detail("Waiting up to 10 minutes for browser sign-in (Ctrl-C to cancel)");
     }
 
     let mut server_handle = tokio::spawn(wait_for_valid_callback(listener, state));
-    let code =
-        match tokio::time::timeout(std::time::Duration::from_secs(120), &mut server_handle).await {
-            Ok(Ok(result)) => result?,
-            Ok(Err(error)) => {
-                return Err(LpmError::Internal(format!(
-                    "login callback task failed: {error}"
-                )));
-            }
-            Err(_) => {
-                server_handle.abort();
-                return Err(LpmError::BrowserAuth(
-                    "login timed out after 2 minutes".to_string(),
-                ));
-            }
-        };
+    let code = match tokio::time::timeout(LOGIN_CALLBACK_TIMEOUT, &mut server_handle).await {
+        Ok(Ok(result)) => result?,
+        Ok(Err(error)) => {
+            return Err(LpmError::Internal(format!(
+                "login callback task failed: {error}"
+            )));
+        }
+        Err(_) => {
+            server_handle.abort();
+            return Err(LpmError::BrowserAuth(
+                "login timed out after 10 minutes".to_string(),
+            ));
+        }
+    };
 
     if !json_output {
         install_ui::phase("Exchanging authorization code");
@@ -395,7 +397,7 @@ fn emit_browser_login_success(
             &install_ui::field(label),
         ));
     }
-    if storage_status.degraded {
+    if storage_status.degraded && !lpm_common::key_storage::explicit_file_mode_configured() {
         install_ui::warn(
             "Encrypted file fallback is active; unlock or repair the OS keychain, run `lpm logout`, then run `lpm login` again to use keychain storage.",
         );

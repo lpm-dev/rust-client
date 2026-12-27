@@ -808,12 +808,12 @@ pub async fn run(
     // ── Mutate package.json ─────────────────────────────────────────
 
     apply_upgrades_to_manifest(&mut doc, &deduped)?;
-    let mut updated_content = serde_json::to_string_pretty(&doc).map_err(|e| {
-        LpmError::Json(serde::ser::Error::custom(format!(
-            "failed to serialize package.json: {e}"
-        )))
-    })?;
-    updated_content.push('\n');
+    let updated_content = lpm_common::json_edit::format_json_like_original(&original_content, &doc)
+        .map_err(|e| {
+            LpmError::Json(serde::ser::Error::custom(format!(
+                "failed to serialize package.json: {e}"
+            )))
+        })?;
     let project_dirs = [project_dir.to_path_buf()];
     let firewall_bypass_report =
         std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());

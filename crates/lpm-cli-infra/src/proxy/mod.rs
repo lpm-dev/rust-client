@@ -343,14 +343,25 @@ async fn ensure_detached_started_with_options(
     }
 
     let exe = std::env::current_exe().map_err(LpmError::Io)?;
+    let mut stderr_capture = DetachedStderrCapture::create();
     let mut command = std::process::Command::new(exe);
     command
         .arg("proxy")
         .arg("start")
         .current_dir(project_dir)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::null());
+    match stderr_capture
+        .as_mut()
+        .and_then(DetachedStderrCapture::take_stdio)
+    {
+        Some(stdio) => {
+            command.stderr(stdio);
+        }
+        None => {
+            command.stderr(Stdio::null());
+        }
+    }
     detach_background_command(&mut command);
     append_listener_args(&mut command, options);
     #[cfg(windows)]
@@ -362,7 +373,7 @@ async fn ensure_detached_started_with_options(
     let mut daemon = spawn_detached_daemon(&mut command)
         .map_err(|err| LpmError::Proxy(format!("failed to start detached proxy daemon: {err}")))?;
 
-    let status = wait_for_detached_start(&mut daemon.child).await?;
+    let status = wait_for_detached_start(&mut daemon.child, stderr_capture.as_ref()).await?;
     if daemon.runs_in_job(&status) {
         tracing::warn!(
             "the proxy daemon could not leave the Windows Job lpm runs in, such as an \
@@ -632,7 +643,147 @@ pub(super) fn listener_args(options: lpm_proxy::ProxyDaemonOptions) -> Vec<Strin
     args
 }
 
-async fn wait_for_detached_start(child: &mut std::process::Child) -> Result<ProxyStatus, LpmError> {
+pub(super) struct DetachedStderrCapture {
+    path: std::path::PathBuf,
+    file: Option<std::fs::File>,
+    start_offset: u64,
+}
+
+impl DetachedStderrCapture {
+    fn create() -> Option<Self> {
+        let root = lpm_common::LpmRoot::from_env().ok()?;
+        Self::create_in(root.root())
+    }
+
+    pub(super) fn create_in(dir: &Path) -> Option<Self> {
+        let _ = std::fs::create_dir_all(dir);
+        let path = dir.join("proxy-start.stderr");
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(&path).ok()?;
+        let start_offset = file.metadata().ok()?.len();
+        Some(Self {
+            path,
+            file: Some(file),
+            start_offset,
+        })
+    }
+
+    pub(super) fn take_stdio(&mut self) -> Option<Stdio> {
+        self.file.take().map(Stdio::from)
+    }
+
+    pub(super) fn read_summary(&self) -> Option<String> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        const MAX_TAIL_BYTES: u64 = 4096;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&self.path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len <= self.start_offset {
+            return None;
+        }
+        let available = len - self.start_offset;
+        let read_start = if available > MAX_TAIL_BYTES {
+            len - MAX_TAIL_BYTES
+        } else {
+            self.start_offset
+        };
+        file.seek(SeekFrom::Start(read_start)).ok()?;
+        let cap = available.min(MAX_TAIL_BYTES) as usize;
+        let mut buf = Vec::with_capacity(cap);
+        let mut chunk = [0u8; 1024];
+        while buf.len() < cap {
+            let remaining = (cap - buf.len()).min(chunk.len());
+            let read = file.read(&mut chunk[..remaining]).ok()?;
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
+        let content = String::from_utf8_lossy(&buf);
+        summarize_detached_stderr(&content)
+    }
+}
+
+pub(super) fn summarize_detached_stderr(raw: &str) -> Option<String> {
+    let cleaned = strip_ansi_escapes(raw);
+    let lines: Vec<String> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            lpm_common::sanitize_terminal_inline(line)
+                .trim()
+                .to_string()
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join(" ");
+    const MAX_CHARS: usize = 600;
+    if joined.len() > MAX_CHARS {
+        let mut start = joined.len() - MAX_CHARS;
+        while !joined.is_char_boundary(start) && start < joined.len() {
+            start += 1;
+        }
+        Some(format!("...{}", &joined[start..]))
+    } else {
+        Some(joined)
+    }
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\u{1b}' {
+            match chars.peek() {
+                Some(&'[') => {
+                    let _ = chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(&']') => {
+                    let _ = chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{07}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+async fn wait_for_detached_start(
+    child: &mut std::process::Child,
+    stderr_capture: Option<&DetachedStderrCapture>,
+) -> Result<ProxyStatus, LpmError> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait().map_err(LpmError::Io)? {
@@ -642,6 +793,11 @@ async fn wait_for_detached_start(child: &mut std::process::Child) -> Result<Prox
                 && running.running
             {
                 return Ok(running);
+            }
+            if let Some(detail) = stderr_capture.and_then(DetachedStderrCapture::read_summary) {
+                return Err(LpmError::Proxy(format!(
+                    "detached proxy daemon exited before becoming ready ({status}): {detail}"
+                )));
             }
             return Err(LpmError::Proxy(format!(
                 "detached proxy daemon exited before becoming ready ({status}); run `lpm proxy start` in the foreground for details"
@@ -654,6 +810,11 @@ async fn wait_for_detached_start(child: &mut std::process::Child) -> Result<Prox
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = child.kill();
+    if let Some(detail) = stderr_capture.and_then(DetachedStderrCapture::read_summary) {
+        return Err(LpmError::Proxy(format!(
+            "detached proxy daemon did not become ready within 10s: {detail}"
+        )));
+    }
     Err(LpmError::Proxy(
         "detached proxy daemon did not become ready within 10s".into(),
     ))

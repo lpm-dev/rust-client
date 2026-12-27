@@ -686,6 +686,45 @@ pub(super) fn registered_patch_targets<'a>(
     Ok(targets)
 }
 
+pub(super) fn check_unused_patches_for_lockfile<'a>(
+    patches: &HashMap<String, PatchedDependencyEntry>,
+    packages: impl Iterator<Item = &'a InstallPackage>,
+    allow_unused_patches: bool,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    if patches.is_empty() {
+        return Ok(());
+    }
+    let parsed_entries = parse_sorted_patch_entries(patches)?;
+    let patch_index = patch_engine::PatchIndex::build(&parsed_entries);
+    let mut matched_selectors: HashSet<&str> = HashSet::with_capacity(parsed_entries.len());
+    for package in packages {
+        if !patch_index.contains_name(&package.name) {
+            continue;
+        }
+        if let Some((selector, _, _)) = patch_index.resolve(&package.name, &package.version)? {
+            matched_selectors.insert(selector);
+        }
+    }
+    for (key, _, _) in &parsed_entries {
+        if matched_selectors.contains(key.as_str()) {
+            continue;
+        }
+        if allow_unused_patches {
+            if !json_output {
+                output::warn(&format!(
+                    "unused patch `{key}` declared in lpm.patchedDependencies did not match any installed package (allowed by allowUnusedPatches)"
+                ));
+            }
+        } else {
+            return Err(LpmError::NotFound(format!(
+                "{key} declared in lpm.patchedDependencies but not present in node_modules — remove the stale registration with `lpm patch-remove {key}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn retain_omitted_patch_targets<'a>(
     targets: &mut HashMap<(String, String), Option<String>>,
     selected: impl Iterator<Item = &'a InstallPackage>,
@@ -1224,5 +1263,44 @@ mod tests {
             .unwrap_err();
 
         assert!(format!("{error}").contains("changed after validation"));
+    }
+
+    #[test]
+    fn check_unused_patches_for_lockfile_rejects_stale_patch_and_honors_allow_unused_patches() {
+        let mut updated_pkg = super::super::tests::fake_pkg("foo", "1.1.0", true);
+        updated_pkg.source = lpm_common::NPM_REGISTRY_URL.to_string();
+
+        let exact_patches =
+            HashMap::from([("foo@1.0.0".to_string(), patch_entry("patches/foo.patch"))]);
+        let err = check_unused_patches_for_lockfile(
+            &exact_patches,
+            std::iter::once(&updated_pkg),
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("foo@1.0.0"),
+            "stale exact patch must fail before mutating lockfile: {err}"
+        );
+
+        check_unused_patches_for_lockfile(
+            &exact_patches,
+            std::iter::once(&updated_pkg),
+            true,
+            true,
+        )
+        .expect("allowUnusedPatches must permit stale exact patch");
+
+        let mut range_entry = patch_entry("patches/foo.patch");
+        range_entry.original_integrity = None;
+        let range_patches = HashMap::from([("foo@^1.0.0".to_string(), range_entry)]);
+        check_unused_patches_for_lockfile(
+            &range_patches,
+            std::iter::once(&updated_pkg),
+            false,
+            true,
+        )
+        .expect("matching range patch must pass");
     }
 }

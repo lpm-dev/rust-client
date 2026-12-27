@@ -761,11 +761,13 @@ fn config_without_action_parses_to_guided_editor() {
             key,
             value,
             set,
+            custom,
         }) => {
             assert!(action.is_none());
             assert!(key.is_none());
             assert!(value.is_none());
             assert!(set.is_none());
+            assert!(!custom);
         }
         _ => panic!("expected Config command"),
     }
@@ -911,13 +913,14 @@ fn publish_provenance_file_flag_parses_for_npm_target() {
     ])
     .unwrap();
     match cli.command {
-        Some(Commands::Publish(registry::PublishArgs {
-            npm,
-            provenance,
-            no_provenance,
-            provenance_file,
-            ..
-        })) => {
+        Some(Commands::Publish(args)) => {
+            let registry::PublishArgs {
+                npm,
+                provenance,
+                no_provenance,
+                provenance_file,
+                ..
+            } = *args;
             assert!(npm);
             assert!(!provenance);
             assert!(!no_provenance);
@@ -960,9 +963,10 @@ fn publish_wait_flag_parses_with_bounded_timeout() {
     let cli = Cli::try_parse_from(["lpm", "publish", "--wait", "--wait-timeout", "900"]).unwrap();
 
     match cli.command {
-        Some(Commands::Publish(registry::PublishArgs {
-            wait, wait_timeout, ..
-        })) => {
+        Some(Commands::Publish(args)) => {
+            let registry::PublishArgs {
+                wait, wait_timeout, ..
+            } = *args;
             assert!(wait);
             assert_eq!(wait_timeout, Some(900));
         }
@@ -992,7 +996,8 @@ fn publish_otp_flag_parses_for_non_interactive_lpm_publish() {
     let cli = Cli::try_parse_from(["lpm", "publish", "--lpm", "--otp", "123456"]).unwrap();
 
     match cli.command {
-        Some(Commands::Publish(registry::PublishArgs { otp, .. })) => {
+        Some(Commands::Publish(args)) => {
+            let registry::PublishArgs { otp, .. } = *args;
             assert_eq!(otp.as_deref(), Some("123456"));
         }
         _ => panic!("expected publish command"),
@@ -1047,6 +1052,19 @@ fn release_publish_ignore_scripts_flag_parses() {
 }
 
 #[test]
+fn publish_access_flag_accepts_public_and_restricted_and_rejects_other_values() {
+    for expected in ["public", "restricted"] {
+        let cli = Cli::try_parse_from(["lpm", "publish", "--npm", "--access", expected])
+            .expect("publish --access should accept public and restricted");
+        match cli.command {
+            Some(Commands::Publish(args)) => assert_eq!(args.access.as_deref(), Some(expected)),
+            _ => panic!("expected publish command"),
+        }
+    }
+    assert!(Cli::try_parse_from(["lpm", "publish", "--npm", "--access", "private"]).is_err());
+}
+
+#[test]
 fn stage_publish_provenance_file_flag_parses() {
     let cli = Cli::try_parse_from([
         "lpm",
@@ -1057,15 +1075,19 @@ fn stage_publish_provenance_file_flag_parses() {
     ])
     .unwrap();
     match cli.command {
-        Some(Commands::Stage(registry::StageArgs {
-            command:
-                StageCommands::Publish {
-                    provenance,
-                    no_provenance,
-                    provenance_file,
-                    ..
-                },
-        })) => {
+        Some(Commands::Stage(args)) => {
+            let registry::StageArgs {
+                command:
+                    StageCommands::Publish {
+                        provenance,
+                        no_provenance,
+                        provenance_file,
+                        ..
+                    },
+            } = *args
+            else {
+                panic!("expected stage publish command");
+            };
             assert!(!provenance);
             assert!(!no_provenance);
             assert_eq!(
@@ -1538,6 +1560,21 @@ fn bench_workspace_concurrency_flag_parses() {
 
             assert_eq!(workspace_concurrency.map(NonZeroUsize::get), Some(4));
         }
+        _ => panic!("expected Bench command"),
+    }
+}
+
+#[test]
+fn bench_scrub_env_flag_parses_and_defaults_to_false() {
+    let default_cli = Cli::try_parse_from(["lpm", "bench"]).unwrap();
+    match default_cli.command.expect("bench parse missing subcommand") {
+        Commands::Bench(boxed) => assert!(!boxed.scrub_env),
+        _ => panic!("expected Bench command"),
+    }
+
+    let strict_cli = Cli::try_parse_from(["lpm", "bench", "--scrub-env"]).unwrap();
+    match strict_cli.command.expect("bench parse missing subcommand") {
+        Commands::Bench(boxed) => assert!(boxed.scrub_env),
         _ => panic!("expected Bench command"),
     }
 }
@@ -2409,15 +2446,18 @@ fn deploy_command_filter_can_be_passed_multiple_times() {
 fn approve_scripts_no_args_parses_to_interactive_default() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs {
-            package,
-            yes,
-            list,
-            global,
-            group,
-            dry_run,
-            query,
-        }) => {
+        Commands::ApproveScripts(args) => {
+            let security::ApproveScriptsArgs {
+                package,
+                yes,
+                list,
+                global,
+                group,
+                dry_run,
+                query,
+                sync_committed,
+                trust_manifest_hash,
+            } = *args;
             assert!(package.is_none());
             assert!(!yes);
             assert!(!list);
@@ -2425,6 +2465,8 @@ fn approve_scripts_no_args_parses_to_interactive_default() {
             assert!(!group);
             assert!(!dry_run);
             assert!(query.is_none());
+            assert!(!sync_committed);
+            assert!(trust_manifest_hash.is_none());
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2434,8 +2476,8 @@ fn approve_scripts_no_args_parses_to_interactive_default() {
 fn approve_scripts_with_pkg_argument_parses() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts", "esbuild"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { package, .. }) => {
-            assert_eq!(package, Some("esbuild".to_string()));
+        Commands::ApproveScripts(args) => {
+            assert_eq!(args.package, Some("esbuild".to_string()));
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2445,8 +2487,8 @@ fn approve_scripts_with_pkg_argument_parses() {
 fn approve_scripts_with_versioned_pkg_argument_parses() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts", "esbuild@0.25.1"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { package, .. }) => {
-            assert_eq!(package, Some("esbuild@0.25.1".to_string()));
+        Commands::ApproveScripts(args) => {
+            assert_eq!(args.package, Some("esbuild@0.25.1".to_string()));
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2456,8 +2498,8 @@ fn approve_scripts_with_versioned_pkg_argument_parses() {
 fn approve_scripts_yes_flag_parses() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts", "--yes"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { yes, .. }) => {
-            assert!(yes);
+        Commands::ApproveScripts(args) => {
+            assert!(args.yes);
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2467,8 +2509,8 @@ fn approve_scripts_yes_flag_parses() {
 fn approve_scripts_list_flag_parses() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts", "--list"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { list, .. }) => {
-            assert!(list);
+        Commands::ApproveScripts(args) => {
+            assert!(args.list);
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2512,7 +2554,7 @@ fn approve_scripts_json_with_list_parses() {
     let cli = Cli::try_parse_from(["lpm", "--json", "approve-scripts", "--list"]).unwrap();
     assert!(cli.json);
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { list, .. }) => assert!(list),
+        Commands::ApproveScripts(args) => assert!(args.list),
         _ => panic!("expected ApproveScripts command"),
     }
 }
@@ -2522,15 +2564,10 @@ fn approve_scripts_global_group_list_parses() {
     let cli =
         Cli::try_parse_from(["lpm", "approve-scripts", "--global", "--group", "--list"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs {
-            global,
-            group,
-            list,
-            ..
-        }) => {
-            assert!(global);
-            assert!(group);
-            assert!(list);
+        Commands::ApproveScripts(args) => {
+            assert!(args.global);
+            assert!(args.group);
+            assert!(args.list);
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2542,11 +2579,9 @@ fn rebuild_force_flag_parses() {
     // packages; assert it propagates as the `force` field on Rebuild.
     let cli = Cli::try_parse_from(["lpm", "rebuild", "--force", "esbuild"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::Rebuild(lifecycle::RebuildArgs {
-            force, packages, ..
-        }) => {
-            assert!(force, "--force should set force=true");
-            assert_eq!(packages, vec!["esbuild".to_string()]);
+        Commands::Rebuild(args) => {
+            assert!(args.force, "--force should set force=true");
+            assert_eq!(args.packages, vec!["esbuild".to_string()]);
         }
         _ => panic!("expected Rebuild command"),
     }
@@ -2573,8 +2608,8 @@ fn rebuild_no_sandbox_is_single_flag() {
     let cli = Cli::try_parse_from(["lpm", "rebuild", "--no-sandbox"])
         .expect("`--no-sandbox` should parse standalone");
     match cli.command.expect("test parse missing subcommand") {
-        Commands::Rebuild(lifecycle::RebuildArgs { no_sandbox, .. }) => {
-            assert!(no_sandbox, "--no-sandbox should set no_sandbox=true");
+        Commands::Rebuild(args) => {
+            assert!(args.no_sandbox, "--no-sandbox should set no_sandbox=true");
         }
         _ => panic!("expected Rebuild command"),
     }
@@ -2616,13 +2651,9 @@ fn rebuild_strict_sandbox_alias_paranoid_parses() {
     let cli = Cli::try_parse_from(["lpm", "rebuild", "--strict-sandbox"])
         .expect("--strict-sandbox should parse");
     match cli.command.expect("test parse missing subcommand") {
-        Commands::Rebuild(lifecycle::RebuildArgs {
-            strict_sandbox,
-            paranoid,
-            ..
-        }) => {
-            assert!(strict_sandbox);
-            assert!(!paranoid);
+        Commands::Rebuild(args) => {
+            assert!(args.strict_sandbox);
+            assert!(!args.paranoid);
         }
         _ => panic!("expected Rebuild command"),
     }
@@ -2630,13 +2661,9 @@ fn rebuild_strict_sandbox_alias_paranoid_parses() {
     let cli = Cli::try_parse_from(["lpm", "rebuild", "--paranoid"])
         .expect("--paranoid (alias) should parse");
     match cli.command.expect("test parse missing subcommand") {
-        Commands::Rebuild(lifecycle::RebuildArgs {
-            strict_sandbox,
-            paranoid,
-            ..
-        }) => {
-            assert!(!strict_sandbox);
-            assert!(paranoid);
+        Commands::Rebuild(args) => {
+            assert!(!args.strict_sandbox);
+            assert!(args.paranoid);
         }
         _ => panic!("expected Rebuild command"),
     }

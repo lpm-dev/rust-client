@@ -53,6 +53,7 @@ pub(super) fn cleanup_v1_state(project_dir: &Path) -> Result<(), LpmError> {
     Ok(())
 }
 
+#[allow(dead_code)]
 pub(super) fn reconcile_project_node_modules(
     project_dir: &Path,
     targets: &[Arc<V2Target>],
@@ -152,7 +153,7 @@ pub(super) fn reconcile_scoped_root_dir(
 /// each into place within milliseconds.
 const ABANDONED_TEMPORARY_AGE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
-fn remove_abandoned_temporary(path: &Path) -> Result<bool, LpmError> {
+pub(super) fn remove_abandoned_temporary(path: &Path) -> Result<bool, LpmError> {
     let abandoned = path
         .symlink_metadata()
         .and_then(|metadata| metadata.modified())
@@ -186,63 +187,37 @@ pub(super) fn remove_node_modules_entry(path: &Path, label: &str) -> Result<(), 
     }
 }
 
-/// Create `<project>/node_modules/<root_link_name>` symlinks pointing
-/// directly to the project compatibility island when present for the package's
-/// canonical root name, or otherwise into the v2 store's link package dirs.
+/// Create `<project>/node_modules/<root_link_name>` relative symlinks pointing
+/// into `<project>/node_modules/.lpm/<key>/node_modules/<pkg>`.
 pub(super) fn create_root_symlinks(
     project_dir: &Path,
+    virtual_store_root: &Path,
     targets: &[Arc<V2Target>],
-    store: &Store,
+    _store: &Store,
     key_map: &KeyMap,
-    compatibility_links: &super::compat_island::CompatibilityLinks,
+    _compatibility_links: &super::compat_island::CompatibilityLinks,
     fresh_node_modules: bool,
 ) -> Result<usize, LpmError> {
     let nm = ensure_node_modules_dir(project_dir)?;
+    let items = super::project_store::collect_relative_root_symlinks(
+        project_dir,
+        virtual_store_root,
+        targets,
+        key_map,
+    )?;
 
-    let mut items: Vec<(String, PathBuf)> = Vec::with_capacity(targets.len());
-    let mut seen: HashSet<String> = HashSet::with_capacity(targets.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(items.len());
     let mut has_duplicates = false;
-    for v2t in targets {
-        let names = root_link_names(&v2t.target);
-        if names.is_empty() {
-            continue;
-        }
-        let key = key_map.get_for(v2t).ok_or_else(|| {
-            LpmError::Store(format!(
-                "virtual-store linker: missing graph key for {}@{} during root-symlink pass",
-                v2t.target.name, v2t.target.version
-            ))
-        })?;
-        let compat_target = compatibility_links.package_dir_for_key(key);
-        let mut store_target_path: Option<PathBuf> = None;
-        for root_name in names {
-            let target_path: PathBuf = if root_name == v2t.target.name
-                && let Some(compat_dir) = compat_target
-            {
-                compat_dir.to_path_buf()
-            } else {
-                store_target_path
-                    .get_or_insert_with(|| store.paths().link_package_dir(key))
-                    .clone()
-            };
-            items.push((root_name, target_path));
-        }
-    }
-    for (root_name, _) in &items {
-        // Fold case so case-insensitive filesystems (Windows, APFS) serialize
-        // colliding root names deterministically instead of racing workers.
+    for (root_name, _, _) in &items {
         if !seen.insert(root_name.to_lowercase()) {
             has_duplicates = true;
             break;
         }
     }
 
-    // Pre-create unique `@scope` parent directories once sequentially so
-    // parallel symlink workers never race on scoped parent creation and avoid
-    // repeating parent validation for packages sharing a scope.
     let mut ensured_scopes: HashSet<&str> = HashSet::new();
     let mut link_path = PathBuf::with_capacity(nm.as_os_str().len() + 64);
-    for (root_name, _) in &items {
+    for (root_name, _, _) in &items {
         if let Some((scope, _)) = root_name.split_once('/')
             && ensured_scopes.insert(scope)
         {
@@ -265,11 +240,16 @@ pub(super) fn create_root_symlinks(
 
     let fast_create_only = fresh_node_modules && !has_duplicates;
     if workers <= 1 {
-        for (root_name, target_path) in &items {
+        for (root_name, rel_target, abs_target) in &items {
             link_path.clear();
             link_path.push(&nm);
             link_path.push(root_name);
-            reconcile_one_root_symlink(&link_path, target_path, fast_create_only)?;
+            reconcile_one_relative_root_symlink(
+                &link_path,
+                rel_target,
+                abs_target,
+                fast_create_only,
+            )?;
         }
         return Ok(items.len());
     }
@@ -289,16 +269,19 @@ pub(super) fn create_root_symlinks(
                 break;
             }
             let end = (start + CHUNK).min(items_ref.len());
-            for (root_name, target_path) in &items_ref[start..end] {
+            for (root_name, rel_target, abs_target) in &items_ref[start..end] {
                 if failed.load(Ordering::Relaxed) {
                     break;
                 }
                 local_link.clear();
                 local_link.push(nm_ref);
                 local_link.push(root_name);
-                if let Err(err) =
-                    reconcile_one_root_symlink(&local_link, target_path, fast_create_only)
-                {
+                if let Err(err) = reconcile_one_relative_root_symlink(
+                    &local_link,
+                    rel_target,
+                    abs_target,
+                    fast_create_only,
+                ) {
                     failed.store(true, Ordering::Relaxed);
                     return Err(err);
                 }
@@ -335,53 +318,19 @@ pub(super) fn create_root_symlinks(
     Ok(items.len())
 }
 
-fn reconcile_one_root_symlink(
+fn reconcile_one_relative_root_symlink(
     link_path: &Path,
-    target_path: &Path,
+    rel_target: &Path,
+    abs_target: &Path,
     fast_create_only: bool,
 ) -> Result<(), LpmError> {
-    if fast_create_only {
-        match create_dir_symlink_or_junction(target_path, link_path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => {
-                return Err(LpmError::Store(format!(
-                    "virtual-store linker: failed to create root symlink {} → {}: {e}",
-                    link_path.display(),
-                    target_path.display()
-                )));
-            }
-        }
+    if fast_create_only
+        && super::project_store::create_relative_dir_symlink(rel_target, abs_target, link_path)
+            .is_ok()
+    {
+        return Ok(());
     }
-    let mut exists_on_disk = true;
-    match std::fs::read_link(link_path) {
-        Ok(existing) if lpm_common::link_targets_equivalent(&existing, link_path, target_path) => {
-            return Ok(());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            exists_on_disk = false;
-        }
-        _ => {}
-    }
-    for attempt in 0..2u8 {
-        if (exists_on_disk || attempt > 0) && link_path.symlink_metadata().is_ok() {
-            let _ = remove_path_entry(link_path);
-        }
-        match create_dir_symlink_or_junction(target_path, link_path) {
-            Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt == 0 => {
-                continue;
-            }
-            Err(e) => {
-                return Err(LpmError::Store(format!(
-                    "virtual-store linker: failed to create root symlink {} → {}: {e}",
-                    link_path.display(),
-                    target_path.display()
-                )));
-            }
-        }
-    }
-    Ok(())
+    super::project_store::reconcile_relative_symlink(link_path, rel_target, abs_target)
 }
 
 pub(super) fn symlink_points_to(link_path: &Path, target_path: &Path) -> bool {

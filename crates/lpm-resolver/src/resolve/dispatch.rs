@@ -343,6 +343,7 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
             // accumulate into the same counter set.
             let metrics_for_pass = metrics.clone();
             let include_optional_dependencies_for_pass = include_optional_dependencies;
+            let target_platform_for_pass = lpm_common::platform::TargetPlatform::effective();
 
             let pass_start = std::time::Instant::now();
             // PubGrub blocks on metadata fetches that need blocking-pool threads
@@ -351,41 +352,48 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
                 "lpm-pubgrub",
                 Some(lpm_common::own_thread::RUNTIME_THREAD_STACK_BYTES),
                 move || {
-                    let provider = if split_packages_for_pass.is_empty() {
-                        LpmDependencyProvider::new_with_root_dependencies(
-                            client_for_pass,
-                            rt_for_pass,
-                            root_dependencies_for_pass,
-                        )
-                    } else {
-                        LpmDependencyProvider::new_with_root_dependencies_and_splits(
-                            client_for_pass,
-                            rt_for_pass,
-                            root_dependencies_for_pass,
-                            split_packages_for_pass,
-                        )
-                    }
-                    .with_overrides(overrides_for_pass)
-                    .with_shared_cache(
-                        shared_cache_for_pass,
-                        notify_map_for_pass,
-                        walker_done_for_pass,
-                        fetch_wait_timeout,
-                    )
-                    .with_route_table(route_table_for_pass)
-                    .with_streaming_metrics(metrics_for_pass)
-                    .with_include_optional_dependencies(include_optional_dependencies_for_pass)
-                    .with_unusable_versions(unusable_versions_for_pass)
-                    .with_policy(policy_for_pass);
+                    lpm_common::platform::with_sync_target_platform(
+                        target_platform_for_pass,
+                        move || {
+                            let provider = if split_packages_for_pass.is_empty() {
+                                LpmDependencyProvider::new_with_root_dependencies(
+                                    client_for_pass,
+                                    rt_for_pass,
+                                    root_dependencies_for_pass,
+                                )
+                            } else {
+                                LpmDependencyProvider::new_with_root_dependencies_and_splits(
+                                    client_for_pass,
+                                    rt_for_pass,
+                                    root_dependencies_for_pass,
+                                    split_packages_for_pass,
+                                )
+                            }
+                            .with_overrides(overrides_for_pass)
+                            .with_shared_cache(
+                                shared_cache_for_pass,
+                                notify_map_for_pass,
+                                walker_done_for_pass,
+                                fetch_wait_timeout,
+                            )
+                            .with_route_table(route_table_for_pass)
+                            .with_streaming_metrics(metrics_for_pass)
+                            .with_include_optional_dependencies(
+                                include_optional_dependencies_for_pass,
+                            )
+                            .with_unusable_versions(unusable_versions_for_pass)
+                            .with_policy(policy_for_pass);
 
-                    match pubgrub::resolve(
-                        &provider,
-                        ResolverPackage::Root,
-                        NpmVersion::new(0, 0, 0),
-                    ) {
-                        Ok(solution) => Ok((solution, provider)),
-                        Err(e) => Err(Box::new((e, provider))),
-                    }
+                            match pubgrub::resolve(
+                                &provider,
+                                ResolverPackage::Root,
+                                NpmVersion::new(0, 0, 0),
+                            ) {
+                                Ok(solution) => Ok((solution, provider)),
+                                Err(e) => Err(Box::new((e, provider))),
+                            }
+                        },
+                    )
                 },
             )
             .await
@@ -397,6 +405,8 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
 
             match result {
                 Ok((solution, provider)) => {
+                    let local_override_selections =
+                        provider.selected_local_override_packages(&solution);
                     let (
                         cache,
                         applied_overrides,
@@ -414,6 +424,7 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
                         &root_dependencies,
                         &root_aliases,
                         skipped_dependencies,
+                        &local_override_selections,
                         &policy,
                     ) {
                         Ok(formatted) => formatted,
@@ -469,6 +480,18 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
                         policy_trust_rejected_count: policy_snap.trust_policy.rejected_count,
                         ..StageTiming::default()
                     };
+                    let local_override_nodes = if local_override_selections.is_empty() {
+                        HashSet::new()
+                    } else {
+                        packages
+                            .iter()
+                            .filter(|pkg| {
+                                local_override_selections
+                                    .contains(&(pkg.package.clone(), pkg.version.clone()))
+                            })
+                            .map(|pkg| pkg.resolution_id)
+                            .collect()
+                    };
                     break Ok(ResolveResult {
                         packages,
                         cache: std::sync::Arc::new(cache),
@@ -476,6 +499,7 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
                         platform_skipped,
                         root_aliases,
                         root_resolutions,
+                        local_override_nodes,
                         // The PubGrub/walker arm doesn't implement eager
                         // peer auto-install (legacy correctness opt-out via
                         // `LPM_RESOLVER=pubgrub`). Users who pin to pubgrub

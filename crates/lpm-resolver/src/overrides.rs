@@ -103,7 +103,7 @@ impl OverrideSource {
     /// Priority for conflict resolution: higher = wins. `lpm.overrides`
     /// wins over the legacy locations so users can override their `overrides`
     /// at the project level without editing dependency manifests they don't own.
-    fn priority(self) -> u8 {
+    pub fn priority(self) -> u8 {
         match self {
             OverrideSource::LpmOverrides => 3,
             OverrideSource::Overrides => 2,
@@ -200,7 +200,8 @@ pub enum OverrideTarget {
         raw: String,
         /// Target package name to resolve instead of the selector's package.
         package: String,
-        /// Target version or range for `package` (always `PinnedVersion`, `Range`, or `WorkspaceVersion`).
+        /// Target version or range for `package` (always `PinnedVersion`, `Range`,
+        /// `WorkspaceVersion`, or `LocalVersion`).
         target: Box<OverrideTarget>,
     },
     /// Force the local workspace member at this exact version (`"workspace:<semver>"`).
@@ -210,6 +211,15 @@ pub enum OverrideTarget {
         /// Canonical expanded string (e.g. `"workspace:6.3.5"`).
         raw: String,
         /// Pre-parsed exact version of the local workspace member.
+        version: NpmVersion,
+    },
+    /// Force a local directory (`link:`/`file:`) override target at this exact version
+    /// (`"local-override:<semver>"`), kept distinct from workspace members so a local
+    /// shim never shadows a workspace member at the same version.
+    LocalVersion {
+        /// Canonical expanded string (e.g. `"local-override:6.3.5"`).
+        raw: String,
+        /// Pre-parsed exact version of the local override target.
         version: NpmVersion,
     },
 }
@@ -222,6 +232,7 @@ impl OverrideTarget {
             OverrideTarget::Remove => "-",
             OverrideTarget::Alias { raw, .. } => raw,
             OverrideTarget::WorkspaceVersion { raw, .. } => raw,
+            OverrideTarget::LocalVersion { raw, .. } => raw,
         }
     }
 
@@ -248,14 +259,37 @@ impl OverrideTarget {
         }
     }
 
+    pub fn is_local_version(&self) -> bool {
+        match self {
+            OverrideTarget::LocalVersion { .. } => true,
+            OverrideTarget::Alias { target, .. } => target.is_local_version(),
+            _ => false,
+        }
+    }
+
+    pub fn as_local_version(&self) -> Option<&NpmVersion> {
+        match self {
+            OverrideTarget::LocalVersion { version, .. } => Some(version),
+            _ => None,
+        }
+    }
+
+    pub fn is_workspace_or_local_version(&self) -> bool {
+        self.is_workspace_version() || self.is_local_version()
+    }
+
+    pub fn as_workspace_or_local_version(&self) -> Option<&NpmVersion> {
+        self.as_workspace_version()
+            .or_else(|| self.as_local_version())
+    }
+
     /// Parse this target as a registry [`NpmRange`] when redirecting an alias edge.
-    /// Expanded `WorkspaceVersion` targets map to their exact semver range rather
-    /// than forwarding the `workspace:` prefix into registry range parsing.
+    /// Expanded `WorkspaceVersion` / `LocalVersion` targets map to their exact semver
+    /// range rather than forwarding protocol prefixes into registry range parsing.
     pub fn redirect_range(&self) -> Result<NpmRange, String> {
         match self {
-            OverrideTarget::WorkspaceVersion { version, .. } => {
-                NpmRange::parse(&version.to_string())
-            }
+            OverrideTarget::WorkspaceVersion { version, .. }
+            | OverrideTarget::LocalVersion { version, .. } => NpmRange::parse(&version.to_string()),
             _ => NpmRange::parse_registry_spec(self.raw()),
         }
     }
@@ -278,6 +312,10 @@ impl OverrideTarget {
             | (
                 OverrideTarget::WorkspaceVersion { version: a, .. },
                 OverrideTarget::WorkspaceVersion { version: b, .. },
+            )
+            | (
+                OverrideTarget::LocalVersion { version: a, .. },
+                OverrideTarget::LocalVersion { version: b, .. },
             ) => a == b,
             (OverrideTarget::Range { raw: a, .. }, OverrideTarget::Range { raw: b, .. }) => a == b,
             (OverrideTarget::Remove, OverrideTarget::Remove) => true,
@@ -575,6 +613,11 @@ struct OverrideSetInner {
     /// Precomputed canonical package names targeted by any `WorkspaceVersion` override
     /// (directly or via an alias) for O(1) lookups during workspace cache seeding.
     workspace_target_names: HashSet<String>,
+    /// Precomputed flag: whether any entry targets a local directory override (`"local-override:<semver>"`).
+    has_local_targets: bool,
+    /// Precomputed canonical package names targeted by any `LocalVersion` override
+    /// (directly or via an alias).
+    local_target_names: HashSet<String>,
     /// Pre-computed canonical fingerprint of the parsed set. Used to
     /// invalidate the lockfile fast path when overrides change.
     fingerprint: String,
@@ -605,6 +648,8 @@ impl OverrideSet {
                 has_parent_ranges: false,
                 has_workspace_targets: false,
                 workspace_target_names: HashSet::new(),
+                has_local_targets: false,
+                local_target_names: HashSet::new(),
                 fingerprint: empty_fingerprint(),
             })
         });
@@ -721,6 +766,8 @@ impl OverrideSet {
         let mut has_parent_ranges = false;
         let mut has_workspace_targets = false;
         let mut workspace_target_names = HashSet::new();
+        let mut has_local_targets = false;
+        let mut local_target_names = HashSet::new();
         for (idx, e) in entries.iter().enumerate() {
             let target = e.selector.target_name();
             target_names.insert(target.to_string());
@@ -745,6 +792,10 @@ impl OverrideSet {
                     has_workspace_targets = true;
                     workspace_target_names.insert(target.to_string());
                 }
+                OverrideTarget::LocalVersion { .. } => {
+                    has_local_targets = true;
+                    local_target_names.insert(target.to_string());
+                }
                 OverrideTarget::Alias {
                     package,
                     target: inner,
@@ -752,6 +803,14 @@ impl OverrideSet {
                 } if inner.is_workspace_version() => {
                     has_workspace_targets = true;
                     workspace_target_names.insert(package.clone());
+                }
+                OverrideTarget::Alias {
+                    package,
+                    target: inner,
+                    ..
+                } if inner.is_local_version() => {
+                    has_local_targets = true;
+                    local_target_names.insert(package.clone());
                 }
                 _ => {}
             }
@@ -774,6 +833,8 @@ impl OverrideSet {
                 has_parent_ranges,
                 has_workspace_targets,
                 workspace_target_names,
+                has_local_targets,
+                local_target_names,
                 fingerprint,
             }),
             hits: Mutex::new(Vec::new()),
@@ -842,6 +903,232 @@ impl OverrideSet {
     pub fn has_workspace_override_for(&self, canonical_name: &str) -> bool {
         self.inner.has_workspace_targets
             && self.inner.workspace_target_names.contains(canonical_name)
+    }
+
+    /// True if any entry targets a local directory override (`local-override:<semver>`).
+    #[inline]
+    pub fn has_local_targets(&self) -> bool {
+        self.inner.has_local_targets
+    }
+
+    /// True if any entry targets `canonical_name` with a `LocalVersion` target
+    /// (directly or via an alias targeting `canonical_name`).
+    #[inline]
+    pub fn has_local_override_for(&self, canonical_name: &str) -> bool {
+        self.inner.has_local_targets && self.inner.local_target_names.contains(canonical_name)
+    }
+
+    /// Returns the local override version when every override entry targeting
+    /// `canonical_name` is an unconditional bare-name selector and the winning
+    /// entry is `LocalVersion`.
+    pub fn unconditional_local_override(&self, canonical_name: &str) -> Option<&NpmVersion> {
+        if !self.inner.has_local_targets {
+            return None;
+        }
+        let indices = self.inner.entries_by_target.get(canonical_name)?;
+        let mut best: Option<(u8, &OverrideEntry)> = None;
+        for &idx in indices {
+            let entry = &self.inner.entries[idx];
+            match &entry.selector {
+                OverrideSelector::Name { name } if name == canonical_name => {
+                    let prio = entry.source.priority();
+                    if best.is_none_or(|(best_prio, _)| prio > best_prio) {
+                        best = Some((prio, entry));
+                    }
+                }
+                _ => return None,
+            }
+        }
+        best.and_then(|(_, entry)| entry.target.as_local_version())
+    }
+
+    /// Return the winning [`OverrideEntry`] when an edge unconditionally resolves
+    /// to a direct `LocalVersion` override without needing natural registry metadata.
+    pub fn find_unconditional_local_override(
+        &self,
+        canonical_name: &str,
+        parent_canonical: Option<&str>,
+        parent_version: Option<&NpmVersion>,
+    ) -> Option<&OverrideEntry> {
+        if !self.inner.has_local_targets {
+            return None;
+        }
+        let candidate_indices = self.inner.entries_by_target.get(canonical_name)?;
+
+        let mut best_unranged_path: Option<((u8, u8), &OverrideEntry)> = None;
+        let mut best_ranged_non_local_path: Option<(u8, u8)> = None;
+        let mut best_unranged_name: Option<(u8, &OverrideEntry)> = None;
+        let mut best_ranged_non_local_name_priority: Option<u8> = None;
+
+        for &idx in candidate_indices {
+            let entry = &self.inner.entries[idx];
+            match &entry.selector {
+                OverrideSelector::Path {
+                    parent: p,
+                    parent_range,
+                    name,
+                    range,
+                } if parent_canonical.is_some_and(|parent| p == parent)
+                    && name == canonical_name
+                    && parent_range
+                        .as_ref()
+                        .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv))) =>
+                {
+                    let key = (entry.source.priority(), u8::from(parent_range.is_some()));
+                    if range.is_some() {
+                        if entry.target.as_local_version().is_none()
+                            && best_ranged_non_local_path.is_none_or(|best| key > best)
+                        {
+                            best_ranged_non_local_path = Some(key);
+                        }
+                    } else if best_unranged_path.is_none_or(|(best_key, _)| key > best_key) {
+                        best_unranged_path = Some((key, entry));
+                    }
+                }
+                OverrideSelector::NameRange { name, .. } if name == canonical_name => {
+                    if entry.target.as_local_version().is_none() {
+                        let prio = entry.source.priority();
+                        if best_ranged_non_local_name_priority.is_none_or(|best| prio > best) {
+                            best_ranged_non_local_name_priority = Some(prio);
+                        }
+                    }
+                }
+                OverrideSelector::Name { name } if name == canonical_name => {
+                    let prio = entry.source.priority();
+                    if best_unranged_name.is_none_or(|(best_prio, _)| prio > best_prio) {
+                        best_unranged_name = Some((prio, entry));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((unranged_key, entry)) = best_unranged_path {
+            if best_ranged_non_local_path.is_some_and(|ranged_key| ranged_key >= unranged_key) {
+                return None;
+            }
+            return entry.target.as_local_version().is_some().then_some(entry);
+        }
+        if best_ranged_non_local_path.is_some() {
+            return None;
+        }
+        let (name_prio, entry) = best_unranged_name?;
+        entry.target.as_local_version()?;
+        if best_ranged_non_local_name_priority.is_some_and(|ranged_prio| ranged_prio >= name_prio) {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// True if the local override entry identified by `(entry_source, entry_raw_key)`
+    /// matches `(canonical_name, parent_canonical, parent_version, natural_version)`
+    /// and is not unconditionally shadowed by a higher-precedence competing rule.
+    pub fn local_override_entry_can_win(
+        &self,
+        entry_source: OverrideSource,
+        entry_raw_key: &str,
+        canonical_name: &str,
+        parent_canonical: Option<&str>,
+        parent_version: Option<&NpmVersion>,
+        natural_version: Option<&NpmVersion>,
+    ) -> bool {
+        if !self.inner.has_local_targets {
+            return false;
+        }
+        let Some(candidate_indices) = self.inner.entries_by_target.get(canonical_name) else {
+            return false;
+        };
+        let Some(entry) = candidate_indices
+            .iter()
+            .map(|&idx| &self.inner.entries[idx])
+            .find(|e| e.source == entry_source && e.raw_key == entry_raw_key)
+        else {
+            return false;
+        };
+        if !entry.target.is_local_version() {
+            return false;
+        }
+        let entry_leaf_range = match &entry.selector {
+            OverrideSelector::Path {
+                parent,
+                parent_range,
+                name,
+                range,
+            } => {
+                if name != canonical_name
+                    || parent_canonical != Some(parent.as_str())
+                    || !parent_range
+                        .as_ref()
+                        .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv)))
+                    || !range
+                        .as_ref()
+                        .is_none_or(|r| natural_version.is_none_or(|v| r.satisfies(v)))
+                {
+                    return false;
+                }
+                range.as_ref()
+            }
+            OverrideSelector::NameRange { name, range } => {
+                if name != canonical_name || !natural_version.is_none_or(|v| range.satisfies(v)) {
+                    return false;
+                }
+                Some(range)
+            }
+            OverrideSelector::Name { name } => {
+                if name != canonical_name {
+                    return false;
+                }
+                None
+            }
+        };
+
+        if let Some(nat) = natural_version {
+            return self
+                .find_match_with_parent_version(
+                    canonical_name,
+                    Some(nat),
+                    parent_canonical,
+                    parent_version,
+                )
+                .is_some_and(|winner| {
+                    winner.source == entry_source && winner.raw_key == entry_raw_key
+                });
+        }
+
+        let entry_key = entry.precedence_key();
+        for &idx in candidate_indices {
+            let other = &self.inner.entries[idx];
+            if other.source == entry_source && other.raw_key == entry_raw_key {
+                continue;
+            }
+            if other.precedence_key() <= entry_key {
+                continue;
+            }
+            let other_leaf_range = match &other.selector {
+                OverrideSelector::Path {
+                    parent,
+                    parent_range,
+                    name,
+                    range,
+                } if name == canonical_name
+                    && parent_canonical == Some(parent.as_str())
+                    && parent_range
+                        .as_ref()
+                        .is_none_or(|pr| parent_version.is_some_and(|pv| pr.satisfies(pv))) =>
+                {
+                    range.as_ref()
+                }
+                OverrideSelector::NameRange { name, range } if name == canonical_name => {
+                    Some(range)
+                }
+                OverrideSelector::Name { name } if name == canonical_name => None,
+                _ => continue,
+            };
+            if other_leaf_range.is_none() || other_leaf_range == entry_leaf_range {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns the workspace version when every override entry targeting `canonical_name`
@@ -1284,6 +1571,27 @@ pub fn override_selector_target_name(raw_key: &str) -> Result<String, OverrideEr
         .to_string())
 }
 
+/// Parse an override selector key using the grammar for `source`.
+pub fn parse_override_selector(
+    raw_key: &str,
+    source: OverrideSource,
+) -> Result<OverrideSelector, OverrideError> {
+    if raw_key.trim().is_empty() {
+        return Err(OverrideError::EmptyKey);
+    }
+    parse_selector(raw_key, source)
+}
+
+/// Canonical selector identity for cross-source deduplication and precedence checks.
+pub fn normalized_override_selector_key(
+    raw_key: &str,
+    source: OverrideSource,
+) -> Result<String, OverrideError> {
+    Ok(normalized_selector_key(&parse_override_selector(
+        raw_key, source,
+    )?))
+}
+
 /// Errors emitted during override parsing. Every variant is a hard
 /// error in the install pipeline — parsing has no warnings.
 #[derive(Debug, thiserror::Error)]
@@ -1664,6 +1972,20 @@ fn parse_version_or_range_target(
         })?;
         return Ok(OverrideTarget::WorkspaceVersion {
             raw: format!("workspace:{version}"),
+            version,
+        });
+    }
+
+    if let Some(local_ver) = trimmed.strip_prefix("local-override:") {
+        let local_ver = local_ver.trim();
+        let version = NpmVersion::parse(local_ver).map_err(|_| OverrideError::InvalidTarget {
+            key: raw_key.to_string(),
+            detail: format!(
+                "{trimmed:?} is not an expanded local-override:<semver> version target"
+            ),
+        })?;
+        return Ok(OverrideTarget::LocalVersion {
+            raw: format!("local-override:{version}"),
             version,
         });
     }

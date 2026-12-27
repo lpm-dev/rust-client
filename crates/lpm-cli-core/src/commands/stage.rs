@@ -160,6 +160,7 @@ async fn publish_current_project_locked(
     }
     publish::run_publish_secret_scan(
         final_secret_scans,
+        &prepared.pkg_json,
         options.json_output,
         options.allow_secrets,
     )?;

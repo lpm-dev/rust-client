@@ -22,6 +22,8 @@ pub(super) enum VersionPick {
     },
     /// The selected candidate would reduce publisher/provenance trust.
     BlockedByTrustPolicy { version: NpmVersion, reason: String },
+    /// Every matching candidate was refused by the registry firewall.
+    BlockedByFirewall(Box<crate::RegistryFetchFailure>),
 }
 
 const _: () = assert!(std::mem::size_of::<VersionPick>() <= 64);
@@ -91,6 +93,11 @@ fn find_best_version_with_policy_impl(
     is_direct: bool,
     record_policy_profile: bool,
 ) -> VersionPick {
+    if let Some(exact) = range.exact_version_ref()
+        && let Some(failure) = info.refused_exact_version_failure(exact)
+    {
+        return VersionPick::BlockedByFirewall(Box::new(failure.clone()));
+    }
     let prefer_lowest = is_direct
         && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect
         && range.dist_tag().is_none();
@@ -99,6 +106,7 @@ fn find_best_version_with_policy_impl(
             select_version_from_candidates(
                 canonical,
                 info,
+                range,
                 policy,
                 record_policy_profile,
                 versions_by_lowest_preference(info, range),
@@ -107,6 +115,7 @@ fn find_best_version_with_policy_impl(
             select_version_from_candidates(
                 canonical,
                 info,
+                range,
                 policy,
                 record_policy_profile,
                 versions_by_npm_preference(info, range),
@@ -117,6 +126,7 @@ fn find_best_version_with_policy_impl(
         select_version_from_candidates(
             canonical,
             info,
+            range,
             policy,
             record_policy_profile,
             versions_by_policy_lowest_preference(canonical, info, range, policy),
@@ -125,6 +135,7 @@ fn find_best_version_with_policy_impl(
         select_version_from_candidates(
             canonical,
             info,
+            range,
             policy,
             record_policy_profile,
             versions_by_policy_preference(canonical, info, range, policy),
@@ -136,14 +147,25 @@ fn find_best_version_with_policy_impl(
 fn select_version_from_candidates<'a>(
     canonical: &CanonicalKey,
     info: &CachedPackageInfo,
+    range: &NpmRange,
     policy: &ResolverPolicy,
     record_policy_profile: bool,
     candidates: impl Iterator<Item = &'a NpmVersion>,
 ) -> VersionPick {
     let mut first_policy_block: Option<VersionPick> = None;
+    let mut first_firewall_block: Option<&crate::RegistryFetchFailure> = None;
+    let mut first_immature_fallback: Option<NpmVersion> = None;
     let check_time_cutoff = policy.time_cutoff_applies_to_package(canonical);
     let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
+    let allow_immature_fallback = !policy.release_age_strict();
     for v in candidates {
+        if let Some(failure) = info.refused_exact_version_failure(v) {
+            if first_firewall_block.is_none() {
+                first_firewall_block = Some(failure);
+            }
+            continue;
+        }
+        let mut immature_candidate = false;
         if check_time_cutoff {
             let release_age_status = if record_policy_profile {
                 release_age_status_for_version(canonical, info, v, policy)
@@ -153,21 +175,29 @@ fn select_version_from_candidates<'a>(
             match release_age_status {
                 ReleaseTimeStatus::Allowed => {}
                 ReleaseTimeStatus::Missing => {
-                    return VersionPick::BlockedByReleaseAge {
-                        version: v.clone(),
-                        remaining_secs: policy.minimum_release_age_secs(),
-                        minimum_secs: policy.minimum_release_age_secs(),
-                    };
+                    if allow_immature_fallback {
+                        immature_candidate = true;
+                    } else {
+                        return VersionPick::BlockedByReleaseAge {
+                            version: v.clone(),
+                            remaining_secs: policy.minimum_release_age_secs(),
+                            minimum_secs: policy.minimum_release_age_secs(),
+                        };
+                    }
                 }
                 ReleaseTimeStatus::TooNew { remaining_secs } => {
-                    if first_policy_block.is_none() {
-                        first_policy_block = Some(VersionPick::BlockedByReleaseAge {
-                            version: v.clone(),
-                            remaining_secs,
-                            minimum_secs: policy.minimum_release_age_secs(),
-                        });
+                    if allow_immature_fallback {
+                        immature_candidate = true;
+                    } else {
+                        if first_policy_block.is_none() {
+                            first_policy_block = Some(VersionPick::BlockedByReleaseAge {
+                                version: v.clone(),
+                                remaining_secs,
+                                minimum_secs: policy.minimum_release_age_secs(),
+                            });
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 ReleaseTimeStatus::BeforeMissingTime => {
                     if first_policy_block.is_none() {
@@ -204,9 +234,32 @@ fn select_version_from_candidates<'a>(
             }
             continue;
         }
+        if immature_candidate {
+            if first_immature_fallback.is_none() {
+                first_immature_fallback = Some(v.clone());
+            }
+            continue;
+        }
         return VersionPick::Picked(v.clone());
     }
-    first_policy_block.unwrap_or(VersionPick::NoSatisfying)
+    if let Some(fallback) = first_immature_fallback {
+        return VersionPick::Picked(fallback);
+    }
+    if let Some(policy_block) = first_policy_block {
+        return policy_block;
+    }
+    if let Some(failure) = first_firewall_block {
+        return VersionPick::BlockedByFirewall(Box::new(failure.clone()));
+    }
+    if let Some(refused) = info.refused_exact_versions.as_deref()
+        && let Some((_, failure)) = refused
+            .iter()
+            .rev()
+            .find(|(version, _)| info.range_satisfies(range, version))
+    {
+        return VersionPick::BlockedByFirewall(Box::new(failure.clone()));
+    }
+    VersionPick::NoSatisfying
 }
 
 pub(super) fn versions_by_policy_preference<'a>(
@@ -277,11 +330,27 @@ pub(super) fn versions_by_npm_preference<'a>(
         let start = tail.partition_point(|version| version > latest);
         tail = &tail[start..];
     }
-    preferred_version
+    let prefer_non_deprecated = info.has_deprecated_versions()
+        && range.exact_version_ref().is_none()
+        && range.dist_tag().is_none();
+    let base_first = preferred_version
         .into_iter()
         .chain(tail.iter().filter(move |version| {
             preferred_version != Some(*version) && info.range_satisfies(range, version)
         }))
+        .filter(move |version| !prefer_non_deprecated || !info.is_version_deprecated(version));
+    let deprecated_fallback = prefer_non_deprecated
+        .then(move || {
+            preferred_version
+                .into_iter()
+                .chain(tail.iter().filter(move |version| {
+                    preferred_version != Some(*version) && info.range_satisfies(range, version)
+                }))
+                .filter(move |version| info.is_version_deprecated(version))
+        })
+        .into_iter()
+        .flatten();
+    base_first.chain(deprecated_fallback)
 }
 
 #[inline]
@@ -289,8 +358,20 @@ pub(super) fn versions_by_lowest_preference<'a>(
     info: &'a CachedPackageInfo,
     range: &'a NpmRange,
 ) -> impl Iterator<Item = &'a NpmVersion> {
-    info.versions
-        .iter()
-        .rev()
-        .filter(move |version| info.range_satisfies(range, version))
+    let prefer_non_deprecated = info.has_deprecated_versions()
+        && range.exact_version_ref().is_none()
+        && range.dist_tag().is_none();
+    let non_deprecated = info.versions.iter().rev().filter(move |version| {
+        info.range_satisfies(range, version)
+            && (!prefer_non_deprecated || !info.is_version_deprecated(version))
+    });
+    let deprecated_fallback = prefer_non_deprecated
+        .then(move || {
+            info.versions.iter().rev().filter(move |version| {
+                info.range_satisfies(range, version) && info.is_version_deprecated(version)
+            })
+        })
+        .into_iter()
+        .flatten();
+    non_deprecated.chain(deprecated_fallback)
 }

@@ -343,15 +343,32 @@ pub async fn run(
     if json_output {
         use std::io::Write;
         let mut writer = std::io::BufWriter::new(std::io::stdout().lock());
-        json::write(
+        let write_result = json::write(
             &mut writer,
             &results,
             &lookup_failures,
             &skipped_private,
             &skipped_non_registry,
-        )?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
+        )
+        .map_err(|error| {
+            crate::output::stdout_json_error(error, "failed to serialize outdated JSON")
+        })
+        .and_then(|()| {
+            writer
+                .write_all(b"\n")
+                .and_then(|()| writer.flush())
+                .map_err(crate::output::stdout_io_error)
+        });
+        match write_result {
+            Ok(()) => {}
+            Err(LpmError::StdoutBrokenPipe) => {
+                if !lookup_failures.is_empty() {
+                    return Err(LpmError::ExitCode(1));
+                }
+                return Err(LpmError::StdoutBrokenPipe);
+            }
+            Err(error) => return Err(error),
+        }
         if !lookup_failures.is_empty() {
             return Err(LpmError::ExitCode(1));
         }
@@ -377,8 +394,11 @@ pub async fn run(
                     style_latest_version(&result.latest, &result.wanted),
                 ]);
             }
-            table.print_stdout();
-            println!();
+            table
+                .try_print_stdout_ignoring_broken_pipe()
+                .map_err(LpmError::Io)?;
+            crate::output::write_stdout_ignoring_broken_pipe(&mut std::io::stdout().lock(), b"\n")
+                .map_err(LpmError::Io)?;
             install_ui::done_untrusted(&format!(
                 "Found {} outdated {}",
                 outdated.len(),

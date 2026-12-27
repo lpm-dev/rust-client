@@ -419,6 +419,13 @@ impl<'a> LayoutPaths<'a> {
             (false, false) => {}
         }
 
+        // Recognize the project-local virtual store (`node_modules/.lpm/.manifest.json`).
+        if nm.join(".lpm").join(".manifest.json").is_file() {
+            return InstallHealth::Healthy {
+                layout: LinkerLayout::Virtual,
+            };
+        }
+
         // Neither v1 marker is populated. Probe for v2 shape if the
         // caller supplied the virtual-store links root.
         if links_roots
@@ -537,14 +544,28 @@ fn dir_is_nonempty(path: &Path) -> bool {
 /// (`node_modules/.lpm/`) contains at least one entry that is plausibly
 /// a wrapper segment (`<safe>@<version>` or `<safe>+<wid>`).
 fn legacy_isolated_has_wrapper_segments(path: &Path) -> bool {
+    // A project-local virtual store also resides at `node_modules/.lpm/` and
+    // records `.manifest.json` (and `.lpm-link-meta.json` inside each key dir
+    // even mid-install before finalize writes `.manifest.json`). Never mistake
+    // it for a pre-v2 legacy wrapper tree.
+    if path.join(".manifest.json").is_file() {
+        return false;
+    }
     let Ok(entries) = std::fs::read_dir(path) else {
         return false;
     };
-    entries.flatten().any(|entry| {
+    let mut has_legacy_segment = false;
+    for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        legacy_isolated_entry_name_is_wrapper_segment(&name)
-    })
+        if name.starts_with(".tmp-stage-") || entry.path().join(".lpm-link-meta.json").is_file() {
+            return false;
+        }
+        if legacy_isolated_entry_name_is_wrapper_segment(&name) {
+            has_legacy_segment = true;
+        }
+    }
+    has_legacy_segment
 }
 
 fn legacy_isolated_entry_name_is_wrapper_segment(name: &str) -> bool {

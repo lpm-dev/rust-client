@@ -23,6 +23,7 @@ dirs = { workspace = true }
 fd-lock = { workspace = true }
 tokio = { workspace = true }
 time = { workspace = true }
+toml = { workspace = true }
 tracing = { workspace = true }
 urlencoding = { workspace = true }
 getrandom = "0.4"

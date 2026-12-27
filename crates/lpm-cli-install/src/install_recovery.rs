@@ -56,6 +56,24 @@ struct Recovery {
 
 tokio::task_local! {
     static ACTIVE: Arc<Mutex<Recovery>>;
+    static DISCARD_MANIFEST_CONFLICTS: bool;
+}
+
+pub async fn with_discard_manifest_conflicts<F, T>(discard: bool, future: F) -> T
+where
+    F: Future<Output = T>,
+{
+    if discard {
+        DISCARD_MANIFEST_CONFLICTS.scope(true, future).await
+    } else {
+        future.await
+    }
+}
+
+fn discard_manifest_conflicts_active() -> bool {
+    DISCARD_MANIFEST_CONFLICTS
+        .try_with(|discard| *discard)
+        .unwrap_or(false)
 }
 
 #[derive(Clone)]
@@ -103,9 +121,8 @@ fn open_parent(root: &Dir, relative: &Path) -> io::Result<Dir> {
     if relative.file_name() != Some(OsStr::new("package.json")) {
         return Err(invalid("install recovery only accepts package.json files"));
     }
-    let mut parent = root.try_clone()?;
     let components: Vec<_> = relative.components().collect();
-    for (index, component) in components.iter().enumerate() {
+    for component in &components {
         let Component::Normal(name) = component else {
             return Err(invalid(
                 "install recovery contains an invalid relative path",
@@ -114,7 +131,10 @@ fn open_parent(root: &Dir, relative: &Path) -> io::Result<Dir> {
         if *name == OsStr::new("node_modules") || *name == OsStr::new(".lpm") {
             return Err(invalid("install recovery contains a non-project manifest"));
         }
-        if index + 1 < components.len() {
+    }
+    let mut parent = root.try_clone()?;
+    for component in &components[..components.len() - 1] {
+        if let Component::Normal(name) = component {
             parent = parent.open_dir_nofollow(name)?;
         }
     }
@@ -191,15 +211,20 @@ impl Recovery {
         }
     }
 
-    fn conflict(&self, path: &Path) -> io::Error {
+    fn conflict(&self, path: &Path, can_force_discard: bool) -> io::Error {
+        let advice = if can_force_discard {
+            "Reconcile the manifest with that backup, or run `lpm install --force` to keep your current edits and clear recovery."
+        } else {
+            "Reconcile the manifest with that backup before running `lpm install` again."
+        };
         invalid(format!(
-            "Interrupted install recovery found later edits in {}. Your edits were preserved. Original manifests are saved in {}. Reconcile the manifest with that backup, then retry the install.",
+            "Interrupted install recovery found later edits in {}. Your edits were preserved. Original manifests are saved in {}. {advice}",
             self.root.join(path).display(),
             self.root.join(".lpm").join(DIRECTORY).display(),
         ))
     }
 
-    fn recover(&mut self) -> io::Result<()> {
+    fn recover(&mut self, discard_manifest_conflicts: bool) -> io::Result<()> {
         let Some(state) = self.state_directory(false)? else {
             return Ok(());
         };
@@ -273,21 +298,39 @@ impl Recovery {
             {
                 return Err(invalid("invalid install recovery record"));
             }
-            let parent = open_parent(&self.directory, &record.path)?;
-            if !committed {
-                let current = read_regular(
-                    &parent,
-                    OsStr::new("package.json"),
-                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-                )?;
-                if !record.accepts(&current) {
-                    return Err(self.conflict(&record.path));
-                }
-            }
+            let parent = match open_parent(&self.directory, &record.path) {
+                Ok(parent) => Some(parent),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
             names.push(name);
             records.push((record, parent));
         }
         if !committed {
+            let manifest_only =
+                source_directory.is_none() && checkpoints.is_empty() && move_journal.is_none();
+            let allow_manifest_discard = discard_manifest_conflicts && manifest_only;
+            if !allow_manifest_discard {
+                for (record, parent) in &records {
+                    let Some(parent) = parent else {
+                        return Err(self.conflict(&record.path, manifest_only));
+                    };
+                    let current = match read_regular(
+                        parent,
+                        OsStr::new("package.json"),
+                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                    ) {
+                        Ok(bytes) => bytes,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            return Err(self.conflict(&record.path, manifest_only));
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    if !record.accepts(&current) {
+                        return Err(self.conflict(&record.path, manifest_only));
+                    }
+                }
+            }
             if let Some(directory) = &source_directory {
                 source::recover(
                     &self.directory,
@@ -319,13 +362,33 @@ impl Recovery {
                 journal.undo(&self.directory, directory)?;
             }
             for (record, parent) in &records {
-                let current = read_regular(
+                let Some(parent) = parent else {
+                    if allow_manifest_discard {
+                        continue;
+                    }
+                    return Err(self.conflict(&record.path, manifest_only));
+                };
+                let current = match read_regular(
                     parent,
                     OsStr::new("package.json"),
                     lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-                )?;
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        if allow_manifest_discard {
+                            invalidate_hash(parent)?;
+                            continue;
+                        }
+                        return Err(self.conflict(&record.path, manifest_only));
+                    }
+                    Err(error) => return Err(error),
+                };
                 if !record.accepts(&current) {
-                    return Err(self.conflict(&record.path));
+                    if allow_manifest_discard {
+                        invalidate_hash(parent)?;
+                        continue;
+                    }
+                    return Err(self.conflict(&record.path, manifest_only));
                 }
                 if current != record.original.as_bytes() {
                     lpm_common::write_file_atomic_in_dir_with(
@@ -401,7 +464,7 @@ impl Recovery {
                     .is_some_and(|expected| *expected != digest(&current))
             })
         {
-            return Err(self.conflict(&relative));
+            return Err(self.conflict(&relative, false));
         }
         if !self.records.contains_key(&relative) {
             self.total_bytes = self.total_bytes.saturating_add(current.len());
@@ -453,7 +516,7 @@ impl Recovery {
             write_record(&state, OsStr::new(COMMITTED), b"1\n")?;
             test_pause("after-source-commit");
         }
-        self.recover()
+        self.recover(false)
     }
 }
 
@@ -812,8 +875,24 @@ where
         moves: None,
         finished: false,
     };
-    recovery.recover()?;
+    recovery.recover(discard_manifest_conflicts_active())?;
+    #[cfg(unix)]
+    let trap_hangup = !cancellation::hangup_is_ignored();
     // Declared first so that it outlives the handlers below.
+    #[cfg(unix)]
+    let _handled = if trap_hangup {
+        lpm_common::termination::HandledSignals::enter(&[
+            lpm_common::termination::Signal::Interrupt,
+            lpm_common::termination::Signal::Terminate,
+            lpm_common::termination::Signal::HangUp,
+        ])
+    } else {
+        lpm_common::termination::HandledSignals::enter(&[
+            lpm_common::termination::Signal::Interrupt,
+            lpm_common::termination::Signal::Terminate,
+        ])
+    };
+    #[cfg(not(unix))]
     let _handled = lpm_common::termination::HandledSignals::enter(&[
         lpm_common::termination::Signal::Interrupt,
         lpm_common::termination::Signal::Terminate,
@@ -823,11 +902,33 @@ where
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut hangup = if trap_hangup {
+        Some(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::hangup(),
+        )?)
+    } else {
+        None
+    };
     cancellation.scope(ACTIVE.scope(Arc::new(Mutex::new(recovery)), async {
         let result = {
             tokio::pin!(future);
             #[cfg(unix)]
-            let cancelled = async { tokio::select! { _ = interrupt.recv() => {}, _ = terminate.recv() => {} } };
+            let cancelled = async {
+                let hangup_fut = async {
+                    match hangup.as_mut() {
+                        Some(sig) => {
+                            let _ = sig.recv().await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    _ = interrupt.recv() => {},
+                    _ = terminate.recv() => {},
+                    _ = hangup_fut => {},
+                }
+            };
             #[cfg(not(unix))]
             let cancelled = tokio::signal::ctrl_c();
             tokio::select! {
@@ -910,5 +1011,148 @@ mod tests {
         let err = late_write.expect_err("writes after recovery finish must be rejected");
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn force_recovery_discards_manifest_conflict_and_preserves_user_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm").join(DIRECTORY)).unwrap();
+        let manifest_path = root.join("package.json");
+        let original = r#"{"name":"demo","version":"1.0.0"}"#;
+        let staged = r#"{"name":"demo","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#;
+        let later_user_edit = r#"{"name":"demo","version":"1.0.0","dependencies":{"b":"^2.0.0"}}"#;
+        std::fs::write(&manifest_path, later_user_edit).unwrap();
+
+        let record = Record {
+            schema_version: 1,
+            path: PathBuf::from("package.json"),
+            original: original.to_string(),
+            written: vec![digest(staged.as_bytes())],
+        };
+        std::fs::write(
+            root.join(".lpm").join(DIRECTORY).join(record.name()),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let normal_err = scope(&root, root_dir, async { Ok::<(), LpmError>(()) })
+            .await
+            .expect_err("without --force, later manifest edits must report a recovery conflict");
+        assert!(
+            normal_err.to_string().contains("lpm install --force"),
+            "conflict message should explain --force recovery: {normal_err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            later_user_edit
+        );
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        with_discard_manifest_conflicts(
+            true,
+            scope(&root, root_dir, async { Ok::<(), LpmError>(()) }),
+        )
+        .await
+        .expect("with --force, manifest-only recovery conflict should clear while keeping edits");
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            later_user_edit,
+            "user's later edits must be preserved"
+        );
+        assert!(
+            !pending(&root),
+            "stale recovery directory must be removed after forced recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_workspace_member_directory_reports_conflict_without_force_and_clears_with_force()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm").join(DIRECTORY)).unwrap();
+
+        let original = r#"{"name":"@ws/deleted","version":"1.0.0"}"#;
+        let staged = r#"{"name":"@ws/deleted","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#;
+        // `packages/deleted` directory does not exist (simulates deleted workspace member).
+        let record = Record {
+            schema_version: 1,
+            path: PathBuf::from("packages/deleted/package.json"),
+            original: original.to_string(),
+            written: vec![digest(staged.as_bytes())],
+        };
+        std::fs::write(
+            root.join(".lpm").join(DIRECTORY).join(record.name()),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let normal_err = scope(&root, root_dir, async { Ok::<(), LpmError>(()) })
+            .await
+            .expect_err("without --force, deleted workspace member must report a conflict");
+        assert!(
+            normal_err.to_string().contains("lpm install --force"),
+            "expected actionable conflict recommending --force, got: {normal_err}"
+        );
+        assert!(
+            pending(&root),
+            "recovery directory must remain intact until conflict is resolved"
+        );
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        with_discard_manifest_conflicts(
+            true,
+            scope(&root, root_dir, async { Ok::<(), LpmError>(()) }),
+        )
+        .await
+        .expect("with --force, orphaned manifest-only recovery entry should clear cleanly");
+        assert!(
+            !pending(&root),
+            "recovery directory must be removed after forced discard"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleted_manifest_file_reports_conflict_without_force_and_clears_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm").join(DIRECTORY)).unwrap();
+        std::fs::create_dir_all(root.join("packages/kept-dir")).unwrap();
+
+        let original = r#"{"name":"@ws/kept-dir","version":"1.0.0"}"#;
+        let staged = r#"{"name":"@ws/kept-dir","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#;
+        // Directory exists, but `package.json` inside it was deleted.
+        let record = Record {
+            schema_version: 1,
+            path: PathBuf::from("packages/kept-dir/package.json"),
+            original: original.to_string(),
+            written: vec![digest(staged.as_bytes())],
+        };
+        std::fs::write(
+            root.join(".lpm").join(DIRECTORY).join(record.name()),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let normal_err = scope(&root, root_dir, async { Ok::<(), LpmError>(()) })
+            .await
+            .expect_err("without --force, deleted package.json must report a conflict");
+        assert!(
+            normal_err.to_string().contains("lpm install --force"),
+            "expected actionable conflict recommending --force, got: {normal_err}"
+        );
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        with_discard_manifest_conflicts(
+            true,
+            scope(&root, root_dir, async { Ok::<(), LpmError>(()) }),
+        )
+        .await
+        .expect("with --force, missing package.json recovery entry should clear cleanly");
+        assert!(!pending(&root));
     }
 }

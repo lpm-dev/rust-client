@@ -90,6 +90,7 @@ pub async fn run(
                 crate::commands::query::QueryEvalOptions {
                     keep_omitted_rows: true,
                     populate_lpm_dependencies: false,
+                    include_workspace_members: false,
                 },
             )
             .await?;
@@ -259,7 +260,7 @@ pub async fn run(
                 patch_state.as_ref(),
             )
             .map_err(|e| {
-                crate::output::json_output_error(e, "failed to serialize graph why JSON")
+                crate::output::stdout_json_error(e, "failed to serialize graph why JSON")
             })?;
         } else {
             graph_render::write_why(
@@ -320,7 +321,7 @@ pub async fn run(
             let stdout = std::io::stdout();
             let mut output = BufWriter::with_capacity(64 * 1024, stdout.lock());
             graph_render::write_json(&mut output, &graph).map_err(|e| {
-                crate::output::json_output_error(e, "failed to serialize graph JSON")
+                crate::output::stdout_json_error(e, "failed to serialize graph JSON")
             })?;
             output
                 .flush()
@@ -370,8 +371,11 @@ pub async fn run(
     Ok(())
 }
 
-/// A failure writing the graph: `action` names what was being written.
+/// A failure writing the graph to stdout: `action` names what was being written.
 fn io_output_error(action: &str, error: &std::io::Error) -> LpmError {
+    if error.kind() == std::io::ErrorKind::BrokenPipe {
+        return LpmError::StdoutBrokenPipe;
+    }
     LpmError::Io(std::io::Error::new(
         error.kind(),
         format!("{action}: {error}"),

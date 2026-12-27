@@ -105,7 +105,8 @@ fn update_local_firewall_bypass_rules_if<T, E: From<LpmError>>(
     still_allowed: impl FnOnce() -> Result<(), E>,
     change: impl FnOnce(&mut Vec<FirewallBypassRule>, Timestamp) -> T,
 ) -> Result<(T, usize), E> {
-    std::fs::create_dir_all(security_dir()?).map_err(LpmError::from)?;
+    let dir = security_dir()?;
+    lpm_common::ensure_owner_only_state_dir_from_env(&dir).map_err(LpmError::from)?;
     lpm_common::with_exclusive_lock(firewall_bypass_lock_path()?, || {
         if let Err(refusal) = still_allowed() {
             return Ok(Err(refusal));

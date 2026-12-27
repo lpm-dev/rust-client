@@ -17,12 +17,243 @@ use std::path::Path;
 
 #[derive(Deserialize)]
 struct PnpmLockfile {
-    #[serde(rename = "lockfileVersion")]
-    lockfile_version: PnpmLockfileVersion,
+    #[serde(default, rename = "lockfileVersion")]
+    lockfile_version: Option<PnpmLockfileVersion>,
+    #[serde(default, rename = "packageManagerDependencies")]
+    package_manager_dependencies: Option<NonEmptyYamlMap>,
+    #[serde(default, rename = "configDependencies")]
+    config_dependencies: Option<NonEmptyYamlMap>,
+    #[serde(default)]
+    importers: Option<PnpmImportersSummary>,
     #[serde(default)]
     packages: BoundedMap<HashMap<String, PnpmPackage>, MAX_PACKAGES>,
     #[serde(default)]
     snapshots: BoundedMap<HashMap<String, PnpmSnapshot>, MAX_PACKAGES>,
+}
+
+struct NonEmptyYamlMap(bool);
+
+impl<'de> Deserialize<'de> for NonEmptyYamlMap {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MapVisitor;
+
+        impl<'de> Visitor<'de> for MapVisitor {
+            type Value = NonEmptyYamlMap;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a YAML mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut non_empty = false;
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                    non_empty = true;
+                }
+                Ok(NonEmptyYamlMap(non_empty))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(NonEmptyYamlMap(false))
+            }
+        }
+
+        deserializer.deserialize_any(MapVisitor)
+    }
+}
+
+#[derive(Default)]
+struct PnpmImportersSummary {
+    importer_count: usize,
+    has_bootstrap_deps: bool,
+    has_project_deps: bool,
+}
+
+impl<'de> Deserialize<'de> for PnpmImportersSummary {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ImportersVisitor;
+
+        impl<'de> Visitor<'de> for ImportersVisitor {
+            type Value = PnpmImportersSummary;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a pnpm lockfile importers mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut summary = PnpmImportersSummary::default();
+                while let Some((_, entry)) = map.next_entry::<IgnoredAny, PnpmImporterEntry>()? {
+                    summary.importer_count = summary.importer_count.saturating_add(1);
+                    summary.has_bootstrap_deps |= entry.has_bootstrap_deps;
+                    summary.has_project_deps |= entry.has_project_deps;
+                }
+                Ok(summary)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PnpmImportersSummary::default())
+            }
+        }
+
+        deserializer.deserialize_any(ImportersVisitor)
+    }
+}
+
+#[derive(Default)]
+struct PnpmImporterEntry {
+    has_bootstrap_deps: bool,
+    has_project_deps: bool,
+}
+
+impl<'de> Deserialize<'de> for PnpmImporterEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ImporterEntryVisitor;
+
+        impl<'de> Visitor<'de> for ImporterEntryVisitor {
+            type Value = PnpmImporterEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a pnpm lockfile importer mapping")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut entry = PnpmImporterEntry::default();
+                while let Some(key) = map.next_key::<PnpmScalarString>()? {
+                    match key.0.as_deref() {
+                        Some("packageManagerDependencies" | "configDependencies") => {
+                            entry.has_bootstrap_deps |= map.next_value::<NonEmptyYamlMap>()?.0;
+                        }
+                        Some("dependencies" | "devDependencies" | "optionalDependencies") => {
+                            entry.has_project_deps |= map.next_value::<NonEmptyYamlMap>()?.0;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(entry)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(PnpmImporterEntry::default())
+            }
+        }
+
+        deserializer.deserialize_any(ImporterEntryVisitor)
+    }
 }
 
 struct PnpmLockfileVersion(Option<String>);
@@ -281,11 +512,73 @@ pub fn parse(path: &Path, _version: u32) -> Result<Vec<MigratedPackage>, LpmErro
 }
 
 /// Parse pnpm lockfile contents from a string (for testing).
+///
+/// pnpm 12 writes a two-document YAML stream separated by `---` when
+/// `packageManager` is set: document 1 holds package-manager boot dependencies
+/// and the last non-empty document holds the project lockfile.
 pub fn parse_str(content: &str) -> Result<Vec<MigratedPackage>, LpmError> {
-    let lockfile: PnpmLockfile = serde_yaml::from_str(content)
-        .map_err(|e| LpmError::Migrate(format!("failed to parse pnpm-lock.yaml: {e}")))?;
+    const MAX_YAML_DOCUMENTS: usize = 4;
+    let mut selected: Option<PnpmLockfile> = None;
+    let mut doc_count = 0usize;
+    let mut cumulative_packages = 0usize;
+    let mut cumulative_snapshots = 0usize;
+    for document in serde_yaml::Deserializer::from_str(content) {
+        doc_count += 1;
+        if doc_count > MAX_YAML_DOCUMENTS {
+            return Err(LpmError::Migrate(
+                "failed to parse pnpm-lock.yaml: too many YAML documents".to_string(),
+            ));
+        }
+        let parsed = Option::<PnpmLockfile>::deserialize(document)
+            .map_err(|e| LpmError::Migrate(format!("failed to parse pnpm-lock.yaml: {e}")))?;
+        let Some(lockfile) = parsed else {
+            continue;
+        };
+        // v9 lockfiles mirror entries across `packages` and `snapshots`, so cap
+        // each map independently rather than summing them together.
+        cumulative_packages = cumulative_packages.saturating_add(lockfile.packages.len());
+        cumulative_snapshots = cumulative_snapshots.saturating_add(lockfile.snapshots.len());
+        enforce_package_limit(cumulative_packages)?;
+        enforce_package_limit(cumulative_snapshots)?;
+        // pnpm 12 prefixes a bootstrap document before the project lockfile whose
+        // importers declare only `packageManagerDependencies` / `configDependencies`
+        // (or top-level bootstrap sections without importers).
+        let has_top_level_bootstrap = lockfile
+            .package_manager_dependencies
+            .as_ref()
+            .is_some_and(|map| map.0)
+            || lockfile
+                .config_dependencies
+                .as_ref()
+                .is_some_and(|map| map.0);
+        let is_bootstrap_doc = match &lockfile.importers {
+            None => has_top_level_bootstrap,
+            Some(importers) => {
+                !importers.has_project_deps
+                    && (importers.has_bootstrap_deps
+                        || (importers.importer_count == 0 && has_top_level_bootstrap))
+            }
+        };
+        if is_bootstrap_doc {
+            continue;
+        }
+        if selected.is_some() {
+            return Err(LpmError::Migrate(
+                "failed to parse pnpm-lock.yaml: multiple project lockfile documents".to_string(),
+            ));
+        }
+        selected = Some(lockfile);
+    }
+    let lockfile = selected.ok_or_else(|| {
+        LpmError::Migrate("failed to parse pnpm-lock.yaml: empty lockfile".to_string())
+    })?;
+    let lockfile_version = lockfile.lockfile_version.ok_or_else(|| {
+        LpmError::Migrate(
+            "failed to parse pnpm-lock.yaml: missing field `lockfileVersion`".to_string(),
+        )
+    })?;
 
-    let format = detect_format(&lockfile.lockfile_version)?;
+    let format = detect_format(&lockfile_version)?;
     enforce_package_limit(lockfile.packages.len())?;
     enforce_package_limit(lockfile.snapshots.len())?;
 
@@ -340,8 +633,8 @@ fn parse_package_rows(
         let resolved = pkg.resolution.as_ref().and_then(|r| r.tarball.clone());
         let integrity = pkg.resolution.as_ref().and_then(|r| r.integrity.clone());
 
-        let mut dependencies = extract_deps(&pkg.dependencies);
-        let optional_deps = extract_deps(&pkg.optional_dependencies);
+        let mut dependencies = extract_deps(&pkg.dependencies, format);
+        let optional_deps = extract_deps(&pkg.optional_dependencies, format);
 
         // Mark optional deps separately but include them in the dependency list
         // since pnpm resolves them into the lockfile when they apply
@@ -387,8 +680,11 @@ fn parse_v9_snapshots(
         if metadata.is_some_and(package_uses_local_resolution) {
             continue;
         }
-        let mut dependencies = extract_deps(&snapshot.dependencies);
-        dependencies.extend(extract_deps(&snapshot.optional_dependencies));
+        let mut dependencies = extract_deps(&snapshot.dependencies, PnpmFormat::V9);
+        dependencies.extend(extract_deps(
+            &snapshot.optional_dependencies,
+            PnpmFormat::V9,
+        ));
         dependencies.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         dependencies.dedup();
 
@@ -473,16 +769,36 @@ fn detect_format(version_value: &PnpmLockfileVersion) -> Result<PnpmFormat, LpmE
 
 /// Parse v9 key: `name@version` or `@scope/name@version`.
 ///
-/// Split at the last `@` that is not at position 0.
+/// Split at the `@` separating the package name from the version/URL so
+/// scoped tarball URLs (e.g. `https://.../@scope/pkg.tgz`) stay intact.
 fn parse_v9_key(key: &str) -> (String, String) {
-    split_at_last_at(clean_pnpm_key(key))
+    split_at_name_version_at(clean_pnpm_key(key))
+}
+
+/// Split a pnpm `<name>@<version>` (or `@scope/name@<version>`) key at the
+/// `@` separating package name from version. Uses the first `@` at index > 0
+/// so `@` inside tarball URLs or v6 `_peer@1.0.0` suffixes does not hijack the split.
+fn split_at_name_version_at(s: &str) -> (String, String) {
+    let at_pos = s
+        .char_indices()
+        .find(|&(i, c)| c == '@' && i > 0)
+        .map(|(i, _)| i);
+    match at_pos {
+        Some(pos) => (s[..pos].to_string(), s[pos + 1..].to_string()),
+        None => (s.to_string(), String::new()),
+    }
 }
 
 /// Parse v6 key: `/name@version` or `/@scope/name@version`.
 fn parse_v6_key(key: &str) -> (String, String) {
     let stripped = key.strip_prefix('/').unwrap_or(key);
-    let base = stripped.split(['_', '(']).next().unwrap_or(stripped);
-    split_at_last_at(base)
+    let without_parens = clean_pnpm_key(stripped);
+    let (name, raw_ver) = split_at_name_version_at(without_parens);
+    if raw_ver.is_empty() {
+        return (name, raw_ver);
+    }
+    let version = raw_ver.split('_').next().unwrap_or(&raw_ver);
+    (name, version.to_owned())
 }
 
 /// Parse v5/v6 key: `/name/version` or `/@scope/name/version`.
@@ -552,36 +868,171 @@ pub fn virtual_store_directory_name(key: &str) -> Result<String, LpmError> {
     Ok(directory)
 }
 
-/// Split `"name@version"` at the last `@` that is not at position 0.
-fn split_at_last_at(s: &str) -> (String, String) {
-    // rfind '@' but skip position 0 (scoped package prefix)
-    let at_pos = s
-        .char_indices()
-        .rev()
-        .find(|&(i, c)| c == '@' && i > 0)
-        .map(|(i, _)| i);
+fn is_non_registry_spec_or_url(value: &str) -> bool {
+    value.contains("://")
+        || value.starts_with("link:")
+        || value.starts_with("file:")
+        || value.starts_with("workspace:")
+        || value.starts_with("git+")
+        || value.starts_with("github:")
+        || value.starts_with("git:")
+}
 
-    match at_pos {
-        Some(pos) => (s[..pos].to_string(), s[pos + 1..].to_string()),
-        None => (s.to_string(), String::new()),
+/// Strip peer-dependency and patch-hash suffixes from a pnpm dependency value,
+/// preserving local alias slot names via `"npm:<real>@<ver>"` when aliased.
+fn clean_pnpm_dep_entry(dep_name: &str, raw_version: &str, format: PnpmFormat) -> (String, String) {
+    let trimmed_raw = raw_version.trim();
+    if trimmed_raw.starts_with("link:")
+        || trimmed_raw.starts_with("file:")
+        || trimmed_raw.starts_with("workspace:")
+    {
+        return (dep_name.to_owned(), trimmed_raw.to_owned());
+    }
+    // Strip trailing pnpm parenthesized peer suffix even on tarball URLs
+    // (e.g. `https://example.com/pkg.tgz(react@19.0.0)`).
+    let without_parens = clean_pnpm_key(trimmed_raw).trim();
+    if without_parens.is_empty() {
+        return (dep_name.to_owned(), String::new());
+    }
+    if is_non_registry_spec_or_url(without_parens) {
+        // Handle aliased URL specs like `pkg@https://...` without splitting on URL `@`.
+        if let Some(proto_idx) = without_parens.find("://") {
+            let prefix = &without_parens[..proto_idx];
+            if let Some(at_pos) = prefix
+                .char_indices()
+                .rev()
+                .find(|&(i, c)| c == '@' && i > 0)
+                .map(|(i, _)| i)
+            {
+                let real_name = &without_parens[..at_pos];
+                let url_ver = &without_parens[at_pos + 1..];
+                if !real_name.is_empty() && !url_ver.is_empty() && real_name != dep_name {
+                    return (dep_name.to_owned(), format!("npm:{real_name}@{url_ver}"));
+                }
+                return (dep_name.to_owned(), url_ver.to_owned());
+            }
+        }
+        return (dep_name.to_owned(), without_parens.to_owned());
+    }
+
+    // pnpm encodes aliased dependencies as `<real-name>@<version>(...)` or `/<real-name>@<version>`.
+    if without_parens.starts_with('/') {
+        let (real_name, real_ver) = match format {
+            PnpmFormat::V5 => parse_v5_key(without_parens),
+            PnpmFormat::V6 => parse_v6_key(without_parens),
+            PnpmFormat::V9 => {
+                parse_v9_key(without_parens.strip_prefix('/').unwrap_or(without_parens))
+            }
+        };
+        if !real_name.is_empty() && !real_ver.is_empty() {
+            if real_name != dep_name {
+                return (dep_name.to_owned(), format!("npm:{real_name}@{real_ver}"));
+            }
+            return (dep_name.to_owned(), real_ver);
+        }
+    }
+
+    // Check for `<real-name>@<version>` alias (split at first `@` > 0 BEFORE
+    // stripping v5/v6 `_` suffixes so package names with `_` like `string_decoder`
+    // or `lodash_es` are preserved AND v6 `_peer@1.0.0` suffixes stay in the version).
+    // pnpm v5 never writes bare `<name>@<version>` aliases (it uses `/<name>/<ver>`),
+    // and non-package paths like `github.com/owner/repo/abc123_react@17.0.2` must not
+    // be mistaken for an npm alias.
+    let (maybe_real_name, raw_ver_part) = if format != PnpmFormat::V5
+        && let Some(at_pos) = without_parens
+            .char_indices()
+            .find(|&(i, c)| c == '@' && i > 0)
+            .map(|(i, _)| i)
+    {
+        let candidate_name = &without_parens[..at_pos];
+        let candidate_ver = &without_parens[at_pos + 1..];
+        let looks_like_v6_version_prefix = candidate_name
+            .split('_')
+            .next()
+            .is_some_and(|prefix| lpm_semver::Version::parse(prefix).is_ok());
+        if is_valid_npm_package_name(candidate_name)
+            && !candidate_ver.is_empty()
+            && !looks_like_v6_version_prefix
+        {
+            (Some(candidate_name), candidate_ver)
+        } else {
+            (None, without_parens)
+        }
+    } else {
+        (None, without_parens)
+    };
+
+    let cleaned_ver = match format {
+        PnpmFormat::V5 | PnpmFormat::V6 => strip_v5_v6_peer_suffix(raw_ver_part),
+        PnpmFormat::V9 => raw_ver_part,
+    }
+    .trim();
+
+    if let Some(real_name) = maybe_real_name
+        && real_name != dep_name
+    {
+        return (
+            dep_name.to_owned(),
+            format!("npm:{real_name}@{cleaned_ver}"),
+        );
+    }
+    (dep_name.to_owned(), cleaned_ver.to_owned())
+}
+
+fn is_valid_npm_package_name(name: &str) -> bool {
+    if name.is_empty() || name.chars().any(char::is_whitespace) {
+        return false;
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return false;
+        };
+        !scope.is_empty()
+            && !pkg.is_empty()
+            && !pkg.contains('/')
+            && scope != "."
+            && scope != ".."
+            && pkg != "."
+            && pkg != ".."
+    } else {
+        !name.contains('/') && name != "." && name != ".."
+    }
+}
+
+fn strip_v5_v6_peer_suffix(raw: &str) -> &str {
+    if let Some(first_under) = raw.find('_')
+        && lpm_semver::Version::parse(&raw[..first_under]).is_ok()
+    {
+        return &raw[..first_under];
+    }
+    let segment_start = raw.rfind('/').map_or(0, |idx| idx + 1);
+    match raw[segment_start..].find('_') {
+        Some(offset) => &raw[..segment_start + offset],
+        None => raw,
     }
 }
 
 /// Extract dependency pairs from a pnpm dependency map.
 ///
-/// Values can be bare version strings (`"1.3.8"`) or objects
-/// (`{version: "1.3.8", ...}`). Numbers are also coerced to strings
-/// since YAML may parse `1.0` as a float.
-fn extract_deps(deps: &HashMap<String, PnpmDepVersion>) -> Vec<(String, String)> {
+/// Values can be bare version strings (`"1.3.8"`), peer-suffixed strings
+/// (`"1.3.8(react@19.0.0)"`), or objects (`{version: "1.3.8", ...}`). Numbers
+/// are also coerced to strings since YAML may parse `1.0` as a float.
+fn extract_deps(
+    deps: &HashMap<String, PnpmDepVersion>,
+    format: PnpmFormat,
+) -> Vec<(String, String)> {
     let mut out = Vec::with_capacity(deps.len());
     for (name, val) in deps {
         if let Some(version) = val.0.as_deref()
             && !version.is_empty()
         {
-            out.push((name.clone(), version.to_owned()));
+            let (dep_name, cleaned_version) = clean_pnpm_dep_entry(name, version, format);
+            if !cleaned_version.is_empty() {
+                out.push((dep_name, cleaned_version));
+            }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     out
 }
 
@@ -957,17 +1408,75 @@ packages:
     }
 
     #[test]
-    fn split_at_last_at_regular() {
-        let (name, ver) = split_at_last_at("express@4.22.1");
+    fn split_at_name_version_at_regular() {
+        let (name, ver) = split_at_name_version_at("express@4.22.1");
         assert_eq!(name, "express");
         assert_eq!(ver, "4.22.1");
     }
 
     #[test]
-    fn split_at_last_at_scoped() {
-        let (name, ver) = split_at_last_at("@babel/core@7.24.0");
+    fn split_at_name_version_at_scoped() {
+        let (name, ver) = split_at_name_version_at("@babel/core@7.24.0");
         assert_eq!(name, "@babel/core");
         assert_eq!(ver, "7.24.0");
+    }
+
+    #[test]
+    fn parse_v9_scoped_tarball_url_keys_match_normalized_dependency_edges() {
+        let (name, ver) = parse_v9_key(
+            "@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz(react@19.0.0)",
+        );
+        assert_eq!(name, "@scope/pkg");
+        assert_eq!(ver, "https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz");
+
+        let yaml = r#"
+lockfileVersion: '9.0'
+packages:
+  '@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz':
+    resolution: {integrity: sha512-scoped, tarball: https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz}
+  app@1.0.0:
+    resolution: {integrity: sha512-app}
+snapshots:
+  '@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz(react@19.0.0)': {}
+  app@1.0.0:
+    dependencies:
+      '@scope/pkg': https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz(react@19.0.0)
+      my-alias: '@scope/pkg@https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz(react@19.0.0)'
+"#;
+        let packages = parse_str(yaml).unwrap();
+        let scoped = packages.iter().find(|p| p.name == "@scope/pkg").unwrap();
+        assert_eq!(
+            scoped.version,
+            "https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz"
+        );
+        assert_eq!(
+            scoped.resolved.as_deref(),
+            Some("https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz")
+        );
+        assert_eq!(scoped.fetched_from, FetchedFrom::DependencySpec);
+
+        let (lockfile, skipped) = crate::normalize::to_lockfile(packages).unwrap();
+        assert!(skipped.is_empty());
+        let locked_scoped = lockfile
+            .packages
+            .iter()
+            .find(|p| p.name == "@scope/pkg")
+            .unwrap();
+        let locked_app = lockfile.packages.iter().find(|p| p.name == "app").unwrap();
+        assert!(
+            locked_app
+                .dependencies
+                .contains(&format!("{}@{}", locked_scoped.name, locked_scoped.version))
+        );
+        assert!(
+            locked_app
+                .dependencies
+                .contains(&format!("my-alias@{}", locked_scoped.version))
+        );
+        assert_eq!(
+            locked_app.alias_dependencies,
+            vec![["my-alias".to_string(), "@scope/pkg".to_string()]]
+        );
     }
 
     #[test]
@@ -988,7 +1497,7 @@ packages:
     fn extract_deps_number_coercion() {
         // YAML parses bare `1` as a number
         let map: HashMap<String, PnpmDepVersion> = serde_yaml::from_str("some-dep: 1\n").unwrap();
-        let deps = extract_deps(&map);
+        let deps = extract_deps(&map, PnpmFormat::V9);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].0, "some-dep");
         assert_eq!(deps[0].1, "1");
@@ -1031,7 +1540,7 @@ some-dep:
   optional: true
 "#;
         let map: HashMap<String, PnpmDepVersion> = serde_yaml::from_str(yaml_str).unwrap();
-        let deps = extract_deps(&map);
+        let deps = extract_deps(&map, PnpmFormat::V9);
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0], ("some-dep".to_string(), "2.1.0".to_string()));
     }
@@ -1069,5 +1578,292 @@ packages:
         let error = parse_str(&lockfile).unwrap_err();
 
         assert!(error.to_string().contains("package map exceeds"));
+    }
+
+    #[test]
+    fn parse_v9_strips_peer_and_patch_suffixes_from_snapshot_dependency_versions() {
+        let yaml = r#"
+lockfileVersion: '9.0'
+
+packages:
+  app-lib@1.0.0:
+    resolution: {integrity: sha512-app}
+  styled@1.1.7:
+    resolution: {integrity: sha512-styled}
+  patched@2.1.1:
+    resolution: {integrity: sha512-patched}
+  real-wrap@7.0.0:
+    resolution: {integrity: sha512-wrap}
+
+snapshots:
+  app-lib@1.0.0(react@19.3.1):
+    dependencies:
+      styled: 1.1.7(react@19.3.1)
+      patched: 2.1.1(patch_hash=abc123def)
+      wrap-alias: real-wrap@7.0.0(react@19.3.1)
+  styled@1.1.7(react@19.3.1): {}
+  patched@2.1.1(patch_hash=abc123def): {}
+  real-wrap@7.0.0(react@19.3.1): {}
+"#;
+        let packages = parse_str(yaml).unwrap();
+        let app = packages.iter().find(|p| p.name == "app-lib").unwrap();
+        assert_eq!(
+            app.dependencies,
+            vec![
+                ("patched".to_string(), "2.1.1".to_string()),
+                ("styled".to_string(), "1.1.7".to_string()),
+                ("wrap-alias".to_string(), "npm:real-wrap@7.0.0".to_string()),
+            ]
+        );
+        let (lockfile, _) = crate::normalize::to_lockfile(packages).unwrap();
+        let locked_app = lockfile
+            .packages
+            .iter()
+            .find(|p| p.name == "app-lib")
+            .unwrap();
+        assert!(
+            locked_app
+                .dependencies
+                .contains(&"wrap-alias@7.0.0".to_string())
+        );
+        assert_eq!(
+            locked_app.alias_dependencies,
+            vec![["wrap-alias".to_string(), "real-wrap".to_string()]]
+        );
+    }
+
+    #[test]
+    fn parse_v6_preserves_underscores_in_package_names_and_strips_tarball_peer_suffixes() {
+        let yaml = r#"
+lockfileVersion: '6.0'
+packages:
+  /app@1.0.0:
+    resolution: {integrity: sha512-app}
+    dependencies:
+      string_decoder: 1.3.0_peer@1.0.0
+      cjs-width: string_width@4.2.3_peer@1.0.0
+      remote-dep: https://example.com/pkg.tgz(react@19.0.0)
+  /string_decoder@1.3.0_peer@1.0.0:
+    resolution: {integrity: sha512-sd}
+  /string_width@4.2.3_peer@1.0.0:
+    resolution: {integrity: sha512-sw}
+"#;
+        let packages = parse_str(yaml).unwrap();
+        assert!(
+            packages
+                .iter()
+                .any(|p| p.name == "string_decoder" && p.version == "1.3.0")
+        );
+        assert!(
+            packages
+                .iter()
+                .any(|p| p.name == "string_width" && p.version == "4.2.3")
+        );
+        let app = packages.iter().find(|p| p.name == "app").unwrap();
+        assert!(
+            app.dependencies
+                .contains(&("string_decoder".into(), "1.3.0".into()))
+        );
+        assert!(
+            app.dependencies
+                .contains(&("cjs-width".into(), "npm:string_width@4.2.3".into()))
+        );
+        assert!(
+            app.dependencies
+                .contains(&("remote-dep".into(), "https://example.com/pkg.tgz".into()))
+        );
+    }
+
+    #[test]
+    fn parse_two_document_pnpm_12_lockfile_selects_project_document() {
+        let yaml = r#"
+lockfileVersion: '9.0'
+packageManagerDependencies:
+  pnpm:
+    specifier: 12.0.0
+    version: 12.0.0
+packages:
+  '@pnpm/exe@12.0.0':
+    resolution: {integrity: sha512-pnpm-exe}
+---
+lockfileVersion: '9.0'
+packages:
+  ms@2.1.3:
+    resolution: {integrity: sha512-ms}
+snapshots:
+  ms@2.1.3: {}
+"#;
+        let packages = parse_str(yaml).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "ms");
+        assert_eq!(packages[0].version, "2.1.3");
+    }
+
+    #[test]
+    fn parse_rejects_bootstrap_only_or_multiple_project_lockfile_documents() {
+        let bootstrap_only = r#"
+lockfileVersion: '9.0'
+packageManagerDependencies:
+  pnpm:
+    specifier: 12.0.0
+    version: 12.0.0
+packages:
+  '@pnpm/exe@12.0.0':
+    resolution: {integrity: sha512-pnpm-exe}
+"#;
+        assert!(parse_str(bootstrap_only).is_err());
+
+        let two_projects = r#"
+lockfileVersion: '9.0'
+packages:
+  a@1.0.0:
+    resolution: {integrity: sha512-a}
+---
+lockfileVersion: '9.0'
+packages:
+  b@1.0.0:
+    resolution: {integrity: sha512-b}
+"#;
+        assert!(parse_str(two_projects).is_err());
+    }
+
+    #[test]
+    fn parse_real_pnpm_12_multi_document_lockfile_with_importers_bootstrap_selects_project() {
+        let yaml = r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.0.0
+        version: 12.0.0
+    configDependencies:
+      my-config:
+        specifier: 1.0.0
+        version: 1.0.0
+packages:
+  '@pnpm/exe@12.0.0':
+    resolution: {integrity: sha512-pnpm-exe}
+snapshots:
+  '@pnpm/exe@12.0.0': {}
+---
+lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      ms:
+        specifier: ^2.1.3
+        version: 2.1.3
+packages:
+  ms@2.1.3:
+    resolution: {integrity: sha512-ms}
+snapshots:
+  ms@2.1.3: {}
+"#;
+        let packages = parse_str(yaml).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "ms");
+        assert_eq!(packages[0].version, "2.1.3");
+
+        let bootstrap_only = r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    packageManagerDependencies:
+      pnpm:
+        specifier: 12.0.0
+        version: 12.0.0
+packages:
+  '@pnpm/exe@12.0.0':
+    resolution: {integrity: sha512-pnpm-exe}
+"#;
+        assert!(parse_str(bootstrap_only).is_err());
+
+        let single_doc_with_both = r#"
+lockfileVersion: '9.0'
+importers:
+  .:
+    configDependencies:
+      my-config:
+        specifier: 1.0.0
+        version: 1.0.0
+    dependencies:
+      ms:
+        specifier: ^2.1.3
+        version: 2.1.3
+packages:
+  ms@2.1.3:
+    resolution: {integrity: sha512-ms}
+snapshots:
+  ms@2.1.3: {}
+"#;
+        let packages = parse_str(single_doc_with_both).unwrap();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].name, "ms");
+    }
+
+    #[test]
+    fn parse_v9_does_not_double_count_packages_and_snapshots_against_package_limit() {
+        use std::fmt::Write as _;
+
+        let half_plus_one = crate::MAX_PACKAGES / 2 + 1;
+        let mut lockfile = String::with_capacity(half_plus_one * 32);
+        lockfile.push_str("lockfileVersion: '9.0'\npackages:\n");
+        for index in 0..half_plus_one {
+            writeln!(lockfile, "  p{index}@1.0.0: {{}}").unwrap();
+        }
+        lockfile.push_str("snapshots:\n");
+        for index in 0..half_plus_one {
+            writeln!(lockfile, "  p{index}@1.0.0: {{}}").unwrap();
+        }
+
+        let packages = parse_str(&lockfile).unwrap();
+        assert_eq!(packages.len(), half_plus_one);
+    }
+
+    #[test]
+    fn parse_v5_non_semver_dependency_with_peer_suffix_does_not_become_npm_alias() {
+        let yaml = r#"
+lockfileVersion: 5.4
+
+packages:
+  /app/1.0.0:
+    resolution: {integrity: sha512-app}
+    dependencies:
+      git-dep: github.com/owner/repo/abc123_react@17.0.2
+      org-git-dep: github.com/my_org/my_repo/deadbeef_react@17.0.2
+      aliased-pkg: /real-pkg/2.0.0_react@17.0.2
+"#;
+        let packages = parse_str(yaml).unwrap();
+        let app = packages.iter().find(|p| p.name == "app").unwrap();
+        assert!(
+            app.dependencies.contains(&(
+                "git-dep".to_string(),
+                "github.com/owner/repo/abc123".to_string()
+            )),
+            "unexpected deps: {:?}",
+            app.dependencies
+        );
+        assert!(
+            app.dependencies.contains(&(
+                "org-git-dep".to_string(),
+                "github.com/my_org/my_repo/deadbeef".to_string()
+            )),
+            "unexpected deps: {:?}",
+            app.dependencies
+        );
+        assert!(
+            app.dependencies
+                .contains(&("aliased-pkg".to_string(), "npm:real-pkg@2.0.0".to_string())),
+            "unexpected deps: {:?}",
+            app.dependencies
+        );
+        assert!(
+            !app.dependencies
+                .iter()
+                .any(|(name, ver)| name == "git-dep" && ver.starts_with("npm:")),
+            "v5 git dep must not become an npm alias: {:?}",
+            app.dependencies
+        );
     }
 }

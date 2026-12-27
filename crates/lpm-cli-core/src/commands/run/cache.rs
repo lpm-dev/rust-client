@@ -534,6 +534,11 @@ fn compute_non_fs_contract_digest(
         hasher.update(bytes);
     };
     hash_field(&mut hasher, b"non-fs-contract-v1");
+    if lpm_runner::shell::active_child_env_policy()
+        == lpm_common::child_env::ChildEnvPolicy::ProjectCommand
+    {
+        hash_field(&mut hasher, b"project-command-env");
+    }
     hash_field(&mut hasher, command.as_bytes());
     hasher.update((extra_args.len() as u64).to_le_bytes());
     for arg in extra_args {
@@ -758,9 +763,8 @@ fn evaluate_non_fs_cache_contract(
     .cloned()
     .unwrap_or_default();
 
-    let script_context = lpm_runner::npm_context::NpmScriptContext::new(
-        package.as_ref().and_then(|pkg| pkg.name.as_deref()),
-        package.as_ref().and_then(|pkg| pkg.version.as_deref()),
+    let script_context = lpm_runner::npm_context::NpmScriptContext::from_package(
+        package.as_ref(),
         project_dir,
         &std::env::current_dir()?,
     );
@@ -870,6 +874,7 @@ fn evaluate_non_fs_cache_contract(
     child_env.extend(
         inherited_env
             .iter()
+            .filter(|(key, _)| !lpm_runner::npm_context::is_managed_key(key.as_os_str()))
             .filter(|(key, _)| {
                 cache_env
                     .as_ref()
@@ -1053,6 +1058,11 @@ fn evaluate_non_fs_cache_contract(
         "lpm-effective-task-config:v1".into(),
         task_config.canonical_cache_identity_json(),
     ));
+    if lpm_runner::shell::active_child_env_policy()
+        == lpm_common::child_env::ChildEnvPolicy::ProjectCommand
+    {
+        dependency_pairs.push(("lpm-child-env-policy:v1".into(), "project-command".into()));
+    }
 
     let non_fs_contract_digest = compute_non_fs_contract_digest(
         &command,
@@ -1329,6 +1339,9 @@ fn is_portable_worktree_path_env(key: &std::ffi::OsStr) -> bool {
         "LPM_TS_RUNTIME_PROJECT_DIR",
         "LPM_TS_RUNTIME_WORKSPACE_ROOT",
         "LPM_TS_RUNTIME_CACHE_DIR",
+        "npm_execpath",
+        "npm_node_execpath",
+        "npm_config_user_agent",
     ]
     .iter()
     .any(|name| {
@@ -2423,6 +2436,151 @@ mod tests {
         assert_eq!(
             ctx_a.cache_key, ctx_b.cache_key,
             "per-run LPM_DEPS_VERIFIED / LPM_PM_POLICY_WARNED markers must not split task cache keys"
+        );
+    }
+
+    #[test]
+    fn task_cache_key_attaches_policy_marker_to_project_command_and_omits_it_under_strict_scrub() {
+        struct PolicyGuard(bool);
+        impl Drop for PolicyGuard {
+            fn drop(&mut self) {
+                lpm_runner::shell::set_strict_scrub_env(self.0);
+            }
+        }
+
+        let _env_lock = crate::test_env::ScopedEnv::set(std::iter::empty::<(
+            &'static str,
+            std::ffi::OsString,
+        )>());
+        let _policy_guard = PolicyGuard(
+            lpm_runner::shell::active_child_env_policy()
+                == lpm_common::child_env::ChildEnvPolicy::StrictScrub,
+        );
+
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"cache-policy-test","version":"1.0.0","scripts":{"build":"echo ok"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("lpm.json"),
+            r#"{"tasks":{"build":{"cache":true,"cacheEnv":[],"outputs":["dist/**"],"inputs":["package.json"]}}}"#,
+        )
+        .unwrap();
+        let hint = lpm_runner::bin_path::ManagedRuntimeHint::default();
+
+        lpm_runner::shell::set_strict_scrub_env(true);
+        let strict_contract = evaluate_non_fs_cache_contract(
+            project.path(),
+            None,
+            &[],
+            "build",
+            None,
+            &[],
+            &hint,
+            None,
+            CommandPreference::PackageScript,
+            false,
+        )
+        .unwrap()
+        .expect("strict contract");
+        assert!(
+            !strict_contract
+                .dependency_pairs
+                .iter()
+                .any(|(k, _)| k == "lpm-child-env-policy:v1"),
+            "StrictScrub must omit policy marker so legacy strict cache entries remain reusable"
+        );
+
+        lpm_runner::shell::set_strict_scrub_env(false);
+        let relaxed_contract = evaluate_non_fs_cache_contract(
+            project.path(),
+            None,
+            &[],
+            "build",
+            None,
+            &[],
+            &hint,
+            None,
+            CommandPreference::PackageScript,
+            false,
+        )
+        .unwrap()
+        .expect("relaxed contract");
+        assert!(
+            relaxed_contract
+                .dependency_pairs
+                .iter()
+                .any(|(k, v)| { k == "lpm-child-env-policy:v1" && v == "project-command" }),
+            "ProjectCommand must attach policy marker so relaxed runs never collide with legacy strict entries"
+        );
+        assert_ne!(
+            strict_contract.non_fs_contract_digest, relaxed_contract.non_fs_contract_digest,
+            "StrictScrub and ProjectCommand non-fs contract digests must differ"
+        );
+    }
+
+    #[test]
+    fn task_cache_key_ignores_inherited_managed_npm_config_and_bin_keys() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"cache-npm-managed","version":"1.0.0","scripts":{"build":"echo ok"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join("lpm.json"),
+            r#"{"tasks":{"build":{"cache":true,"outputs":["dist/**"],"inputs":["package.json"]}}}"#,
+        )
+        .unwrap();
+        let hint = lpm_runner::bin_path::ManagedRuntimeHint::default();
+
+        let key_without_outer = {
+            let _env = crate::test_env::ScopedEnv::update([
+                ("npm_package_config_outer_only", None),
+                ("npm_package_bin_outer_only", None),
+            ]);
+            prepare_cache_context_with_config(
+                project.path(),
+                None,
+                &[],
+                "build",
+                None,
+                &[],
+                &hint,
+                None,
+                None,
+            )
+            .unwrap()
+            .expect("cache context without outer npm keys")
+            .cache_key
+        };
+
+        let key_with_outer = {
+            let _env = crate::test_env::ScopedEnv::set([
+                ("npm_package_config_outer_only", "from-outer".into()),
+                ("npm_package_bin_outer_only", "./outer-bin.js".into()),
+            ]);
+            prepare_cache_context_with_config(
+                project.path(),
+                None,
+                &[],
+                "build",
+                None,
+                &[],
+                &hint,
+                None,
+                None,
+            )
+            .unwrap()
+            .expect("cache context with outer npm keys")
+            .cache_key
+        };
+
+        assert_eq!(
+            key_without_outer, key_with_outer,
+            "inherited npm_package_config_* / npm_package_bin_* keys stripped at spawn must not cause cache misses"
         );
     }
 }

@@ -17,6 +17,7 @@ use crate::LinkDependency;
 /// consulted by every [`link_v2_one`] / [`link_v2_finalize`] call.
 /// Public so callers can hold a reference across spawn boundaries
 /// without reaching into linker private API.
+#[derive(Default)]
 pub struct KeyMap {
     by_instance: HashMap<PackageInstanceId, Arc<GraphKey>>,
 }

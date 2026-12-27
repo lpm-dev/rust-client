@@ -22,7 +22,8 @@ pub(super) fn enqueue_child_deps(
             detail: conflict.to_owned(),
         });
     }
-    let selected_from_workspace = info.workspace_versions.contains(version);
+    let selected_from_workspace = info.workspace_versions.contains(version)
+        || state.local_override_nodes.contains(&parent_id);
 
     if let Some(dependencies) = effective_dependencies(info, version) {
         for dependency in dependencies {
@@ -104,8 +105,15 @@ pub(super) fn enqueue_child_deps(
                     .with_parent_version(Some(version));
                     state.overrides.record_hit(hit);
                     canonical = CanonicalKey::from_dep_name(alias_pkg);
-                    range_str_owned = match alias_target.as_workspace_version() {
-                        Some(ver) => ver.to_string(),
+                    range_str_owned = match alias_target.as_workspace_or_local_version() {
+                        Some(ver) => {
+                            if alias_target.is_local_version() {
+                                state
+                                    .local_override_alias_edges
+                                    .insert((parent_id, local_name.to_owned()));
+                            }
+                            ver.to_string()
+                        }
                         None => alias_target.raw().to_string(),
                     };
                     range_str_owned.as_str()
@@ -298,6 +306,7 @@ pub(super) fn enqueue_child_deps(
                 behavior: DepBehavior {
                     peer: false,
                     optional: dependency.optional,
+                    from_local_override: false,
                 },
             });
             state.work_stats.child_edge_enqueued_count =
@@ -355,6 +364,8 @@ pub(super) fn enqueue_child_deps(
             }
 
             let peer_range_owned: String;
+            let mut peer_range_overridden = false;
+            let mut peer_from_local_override = false;
             let peer_range_str = if state.overrides.has_aliases() {
                 let peer_name_key = canonical.as_canonical_cow();
                 if state.overrides.may_match_package(&peer_name_key)
@@ -375,7 +386,9 @@ pub(super) fn enqueue_child_deps(
                     .with_parent_version(Some(version));
                     state.overrides.record_hit(hit);
                     canonical = CanonicalKey::from_dep_name(alias_pkg);
-                    peer_range_owned = match alias_target.as_workspace_version() {
+                    peer_range_overridden = true;
+                    peer_from_local_override = alias_target.is_local_version();
+                    peer_range_owned = match alias_target.as_workspace_or_local_version() {
                         Some(ver) => ver.to_string(),
                         None => alias_target.raw().to_string(),
                     };
@@ -464,7 +477,8 @@ pub(super) fn enqueue_child_deps(
                 canonical,
                 range,
                 optional: peer.optional,
-                range_overridden: false,
+                range_overridden: peer_range_overridden,
+                from_local_override: peer_from_local_override,
             });
             state.work_stats.peer_requirement_count =
                 state.work_stats.peer_requirement_count.saturating_add(1);

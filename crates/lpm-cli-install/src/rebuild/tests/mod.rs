@@ -76,6 +76,7 @@ fn rebuild_store_version_recognizes_v3_package_paths() {
     let root = Path::new("/lpm/store");
     let version = rebuild_store_version(
         Path::new("/lpm/store/v3/links/pkg/node_modules/pkg"),
+        Path::new("/project"),
         &root.join("v3"),
         &root.join("v2"),
         Some("graph"),
@@ -90,6 +91,7 @@ fn rebuild_store_version_recognizes_default_v2_package_paths() {
     let root = Path::new("/lpm/store");
     let version = rebuild_store_version(
         Path::new("/lpm/store/v2/links/pkg/node_modules/pkg"),
+        Path::new("/project"),
         &root.join("v3"),
         &root.join("v2"),
         Some("graph"),
@@ -104,6 +106,7 @@ fn rebuild_store_version_rejects_graph_identity_outside_virtual_stores() {
     let root = Path::new("/lpm/store");
     let error = rebuild_store_version(
         Path::new("/unexpected/links/pkg/node_modules/pkg"),
+        Path::new("/project"),
         &root.join("v3"),
         &root.join("v2"),
         Some("graph"),
@@ -118,6 +121,7 @@ fn rebuild_store_version_keeps_legacy_packages_on_default_cache_namespace() {
     let root = Path::new("/lpm/store");
     let version = rebuild_store_version(
         Path::new("/lpm/store/v1/pkg"),
+        Path::new("/project"),
         &root.join("v3"),
         &root.join("v2"),
         None,
@@ -1699,45 +1703,19 @@ fn build_strict_gate_or_scope_trusted_runs_script_via_scope() {
 // against an already-trust-filtered set.
 
 #[test]
-fn triage_pointer_routes_to_approve_scripts() {
+fn blocked_rebuild_hints_route_to_approve_scripts_without_manual_trusted_deps_edit() {
     let src = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/rebuild/mod.rs"));
-    const TRIAGE_HEAD: &str = "if effective_policy == ScriptPolicy::Triage {";
-    const APPROVE_POINTER: &str = "lpm approve-scripts";
-    const LEGACY_POINTER: &str = "package.json > lpm > trustedDependencies";
-
-    let triage_pos = src.find(TRIAGE_HEAD).unwrap_or_else(|| {
-        panic!(
-            "triage-branch marker `{TRIAGE_HEAD}` disappeared from rebuild::run — \
-                 required this branch so triage users are pointed at \
-                 `lpm approve-scripts` instead of editing trustedDependencies by hand. \
-                 If the control flow was legitimately refactored, update this test \
-                 with the new marker; if the triage branch was removed, that's a \
-                 contract regression and needs a deliberate test update."
-        )
-    });
-    let approve_pos = src[triage_pos..].find(APPROVE_POINTER).unwrap_or_else(|| {
-        panic!(
-            "`{APPROVE_POINTER}` pointer not found inside the triage branch — \
-                 wires this specific next-step message for triage \
-                 blocked-packages UX."
-        )
-    });
-    // The legacy pointer must still exist (the `else` branch for
-    // deny/allow); just not inside the triage branch we just found.
-    let legacy_pos = src.find(LEGACY_POINTER).unwrap_or_else(|| {
-        panic!(
-            "legacy `{LEGACY_POINTER}` pointer was removed — deny-mode messaging \
-                 must stay unchanged by contract (the existing pointer is still the \
-                 honest next step under deny)."
-        )
-    });
     assert!(
-        approve_pos < src.len() - triage_pos,
-        "`{APPROVE_POINTER}` must appear AFTER the triage branch header, not before",
+        src.contains("lpm approve-scripts"),
+        "rebuild blocked hints must route users to `lpm approve-scripts`"
     );
-    assert_ne!(
-        legacy_pos, triage_pos,
-        "legacy pointer must live in the else branch, not inside the triage arm",
+    assert!(
+        !src.contains("\"package.json > lpm > trustedDependencies\""),
+        "rebuild must never tell users to hand-edit `package.json > lpm > trustedDependencies`"
+    );
+    assert!(
+        !src.contains("add trustedDependencies or run lpm rebuild --all"),
+        "rebuild summary hint must route users to `lpm approve-scripts`"
     );
 }
 
@@ -5786,4 +5764,200 @@ fn build_denied_package_is_excluded_even_under_allow_script_policy_and_all() {
     let all_selected = widen_to_build_by_policy(&scriptable, true, ScriptPolicy::Deny);
     assert_eq!(all_selected.len(), 1);
     assert_eq!(all_selected[0].name, "other-pkg");
+}
+
+#[test]
+fn managed_runtime_bins_prepend_before_host_path_and_expand_bin_read_roots() {
+    let mut env = sandbox_env::ChildEnvironment::new();
+    let host_bin = PathBuf::from("/usr/local/bin");
+    env.insert(
+        std::ffi::OsString::from("PATH"),
+        host_bin.as_os_str().to_os_string(),
+    );
+    let managed_unix_bin = PathBuf::from("/home/u/.lpm/runtimes/node/v20.18.0/bin");
+    let managed_flat_bin = PathBuf::from("/home/u/.lpm/runtimes/node/v20.18.0-win");
+
+    prepend_managed_runtime_bins_to_env(
+        &mut env,
+        &[managed_unix_bin.clone(), managed_flat_bin.clone()],
+    );
+    let paths: Vec<PathBuf> =
+        std::env::split_paths(env.get(std::ffi::OsStr::new("PATH")).unwrap()).collect();
+    assert_eq!(
+        paths,
+        vec![managed_unix_bin.clone(), managed_flat_bin.clone(), host_bin]
+    );
+
+    let read_roots =
+        managed_runtime_sandbox_read_roots(&[managed_unix_bin.clone(), managed_flat_bin.clone()]);
+    assert_eq!(
+        read_roots,
+        vec![
+            PathBuf::from("/home/u/.lpm/runtimes/node/v20.18.0"),
+            managed_flat_bin,
+        ]
+    );
+
+    let mut no_path_env = sandbox_env::ChildEnvironment::new();
+    prepend_managed_runtime_bins_to_env(&mut no_path_env, std::slice::from_ref(&managed_unix_bin));
+    let fallback_paths: Vec<PathBuf> =
+        std::env::split_paths(no_path_env.get(std::ffi::OsStr::new("PATH")).unwrap()).collect();
+    assert_eq!(fallback_paths[0], managed_unix_bin);
+    assert!(
+        fallback_paths.len() > 1,
+        "absent PATH must retain system fallback dirs after managed runtime bins: {fallback_paths:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn build_key_lock_acquires_through_symlinked_store_and_rejects_world_writable_target() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let ext_store = parent.path().join("ext-store");
+    std::fs::create_dir_all(&lpm_root).unwrap();
+    std::fs::create_dir_all(&ext_store).unwrap();
+    std::fs::set_permissions(&ext_store, std::fs::Permissions::from_mode(0o775)).unwrap();
+    std::os::unix::fs::symlink(&ext_store, lpm_root.join("store")).unwrap();
+
+    let paths = lpm_store::v2::StoreV2Paths::at(lpm_root.join("store/v2"));
+    let _lock = acquire_build_key_lock_for_root(Some(&lpm_root), &paths, "0123456789abcdef")
+        .expect("build key lock must succeed through a user-owned symlinked store");
+    assert!(
+        ext_store
+            .join("v2/build-locks/0123456789abcdef.lock")
+            .is_file()
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&ext_store)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(ext_store.join("v2/build-locks"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // A world-writable store symlink target is refused even if `build-locks` already exists.
+    let lpm_root_ww = parent.path().join("lpm-home-ww");
+    let ext_ww = parent.path().join("ext-ww");
+    std::fs::create_dir_all(&lpm_root_ww).unwrap();
+    std::fs::create_dir_all(ext_ww.join("v2/build-locks")).unwrap();
+    std::fs::set_permissions(&ext_ww, std::fs::Permissions::from_mode(0o777)).unwrap();
+    std::os::unix::fs::symlink(&ext_ww, lpm_root_ww.join("store")).unwrap();
+
+    let ww_paths = lpm_store::v2::StoreV2Paths::at(lpm_root_ww.join("store/v2"));
+    assert!(
+        acquire_build_key_lock_for_root(Some(&lpm_root_ww), &ww_paths, "0123456789abcdef").is_err(),
+        "world-writable symlinked store must be refused for build key locks"
+    );
+}
+
+#[test]
+fn patch_prevalidation_preserves_prior_build_outputs_when_patch_is_missing_corrupt_or_drifted() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("project");
+    let pristine = dir.path().join("pristine");
+    let live_pkg =
+        project.join("node_modules/.lpm/native@1.0.0+0123456789abcdef/node_modules/native");
+    std::fs::create_dir_all(project.join("patches")).unwrap();
+    std::fs::create_dir_all(&pristine).unwrap();
+    std::fs::create_dir_all(live_pkg.join("build")).unwrap();
+    std::fs::write(pristine.join("index.js"), b"pristine\n").unwrap();
+    std::fs::write(live_pkg.join("index.js"), b"patched\n").unwrap();
+    std::fs::write(live_pkg.join("build/addon.node"), b"compiled-binary").unwrap();
+
+    let parsed = crate::patch_engine::parse_persisted_patch_key("native@1.0.0").unwrap();
+
+    // 1. Baseline integrity drift must fail before touching live_pkg.
+    let drifted_patch = lpm_lockfile::LockfilePatch {
+        path: "patches/native.patch".to_string(),
+        sha256: "0000".to_string(),
+        original_integrity: Some("sha512-different".to_string()),
+        applied: std::collections::BTreeMap::new(),
+    };
+    let drifted_ref = &drifted_patch;
+    let err = restore_pristine_and_reapply_lockfile_patches(
+        &project,
+        &live_pkg,
+        &pristine,
+        None,
+        "native",
+        "1.0.0",
+        "sha512-actual",
+        &[("native@1.0.0", &parsed, &drifted_ref)],
+    )
+    .unwrap_err();
+    assert!(err.contains("patch baseline drift"));
+    assert_eq!(
+        std::fs::read(live_pkg.join("build/addon.node")).unwrap(),
+        b"compiled-binary",
+        "baseline drift must not wipe prior build outputs"
+    );
+
+    // 2. Missing patch file must fail before touching live_pkg.
+    let missing_patch = lpm_lockfile::LockfilePatch {
+        path: "patches/missing.patch".to_string(),
+        sha256: "0000".to_string(),
+        original_integrity: Some("sha512-actual".to_string()),
+        applied: std::collections::BTreeMap::new(),
+    };
+    let missing_ref = &missing_patch;
+    let err = restore_pristine_and_reapply_lockfile_patches(
+        &project,
+        &live_pkg,
+        &pristine,
+        None,
+        "native",
+        "1.0.0",
+        "sha512-actual",
+        &[("native@1.0.0", &parsed, &missing_ref)],
+    )
+    .unwrap_err();
+    assert!(err.contains("failed to load patch"));
+    assert_eq!(
+        std::fs::read(live_pkg.join("build/addon.node")).unwrap(),
+        b"compiled-binary",
+        "missing patch must not wipe prior build outputs"
+    );
+
+    // 3. Patch file with mismatched sha256 must fail before touching live_pkg.
+    std::fs::write(
+        project.join("patches/native.patch"),
+        b"--- a/index.js\n+++ b/index.js\n",
+    )
+    .unwrap();
+    let bad_checksum_patch = lpm_lockfile::LockfilePatch {
+        path: "patches/native.patch".to_string(),
+        sha256: "deadbeef".to_string(),
+        original_integrity: Some("sha512-actual".to_string()),
+        applied: std::collections::BTreeMap::new(),
+    };
+    let bad_checksum_ref = &bad_checksum_patch;
+    let err = restore_pristine_and_reapply_lockfile_patches(
+        &project,
+        &live_pkg,
+        &pristine,
+        None,
+        "native",
+        "1.0.0",
+        "sha512-actual",
+        &[("native@1.0.0", &parsed, &bad_checksum_ref)],
+    )
+    .unwrap_err();
+    assert!(err.contains("changed since lockfile was written"));
+    assert_eq!(
+        std::fs::read(live_pkg.join("build/addon.node")).unwrap(),
+        b"compiled-binary",
+        "mismatched patch checksum must not wipe prior build outputs"
+    );
 }

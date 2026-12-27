@@ -812,7 +812,10 @@ async fn run_locked(
     // - the `strict-ssl=false` security warning escapes `--json` (stderr);
     // - TLS overrides (`cafile=`, `strict-ssl=false`) take effect on the
     //   metadata + tarball fetches via `with_tls_overrides`.
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
+    let route_table = RouteTable::from_env_and_filesystem_with_lpm_registry(
+        project_dir,
+        Some(client.base_url()),
+    )?;
     if !json_output {
         for w in route_table.npmrc_warnings() {
             output::warn(&lpm_common::sanitize_terminal_inline(w));
@@ -2294,13 +2297,14 @@ async fn run_locked(
         })?;
         crate::commands::install::attach_lockfile_libc_report(&mut output);
         crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
-        let stdout = std::io::stdout();
-        let mut stdout = stdout.lock();
-        serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
+        let rendered = serde_json::to_string_pretty(&output).map_err(|error| {
             crate::output::json_output_error(error, "failed to serialize add output")
         })?;
-        use std::io::Write as _;
-        stdout.write_all(b"\n").map_err(LpmError::Io)?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
+            &mut std::io::stdout().lock(),
+            &rendered,
+        )
+        .map_err(LpmError::Io)?;
     } else if !json_output {
         if let Some(reconciled) = &dependency_skills {
             crate::dependency_skills::print_report(reconciled);

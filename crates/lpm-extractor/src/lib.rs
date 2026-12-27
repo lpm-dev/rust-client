@@ -188,6 +188,101 @@ where
     visit_tar_entries(archive, limits, visitor)
 }
 
+/// Safely read the root `package.json` (`<prefix>/package.json`, matching
+/// `strip-components=1` extraction semantics and last-duplicate-wins) from a
+/// gzip-compressed `.tgz` / `.tar.gz` file without unpacking any archive
+/// entries to disk.
+pub fn read_root_package_json_from_tarball_file(
+    path: &Path,
+    max_manifest_bytes: u64,
+) -> Result<String, LpmError> {
+    let label = path.display().to_string();
+    read_root_package_json_from_tarball_file_with_label(path, &label, max_manifest_bytes)
+}
+
+/// Like [`read_root_package_json_from_tarball_file`], using `label` (such as a
+/// sanitized URL) in error messages instead of the local file path.
+pub fn read_root_package_json_from_tarball_file_with_label(
+    path: &Path,
+    label: &str,
+    max_manifest_bytes: u64,
+) -> Result<String, LpmError> {
+    read_root_package_json_from_tarball_file_with_limits(
+        path,
+        label,
+        max_manifest_bytes,
+        DEFAULT_EXTRACTION_LIMITS,
+    )
+}
+
+fn read_root_package_json_from_tarball_file_with_limits(
+    path: &Path,
+    label: &str,
+    max_manifest_bytes: u64,
+    extraction_limits: ExtractionLimits,
+) -> Result<String, LpmError> {
+    let file = std::fs::File::open(path).map_err(|error| {
+        LpmError::DependencySource(format!("failed to open tarball {label}: {error}"))
+    })?;
+    let decoder = BufReadGzDecoder::new(std::io::BufReader::with_capacity(
+        STREAM_INPUT_BUFFER_SIZE,
+        file,
+    ));
+    let limited =
+        DecompressedLimitReader::new(decoder, extraction_limits.max_decompressed_stream_size());
+    // Tar headers and small files otherwise re-enter inflate for each short read.
+    let buffered = std::io::BufReader::with_capacity(128 * 1024, limited);
+    let limits = TarArchiveLimits {
+        max_entry_bytes: extraction_limits.max_file_size,
+        max_total_entry_bytes: extraction_limits.max_extraction_size,
+        ..TarArchiveLimits::new(extraction_limits.max_file_count)
+    };
+    let mut found: Option<String> = None;
+    let (_, _) = visit_tar_archive::<_, (), _>(buffered, limits, |entry| {
+        if !entry.header().entry_type().is_file() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let Some(relative_path) = package_relative_entry_path(entry.path())? else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        if relative_path != Path::new("package.json") {
+            return Ok(ControlFlow::Continue(()));
+        }
+        if entry.size() > max_manifest_bytes {
+            return Err(LpmError::PackageJson(format!(
+                "package.json inside tarball {label} exceeds {max_manifest_bytes} bytes",
+            )));
+        }
+        let mut bytes = Vec::new();
+        entry
+            .take(max_manifest_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| {
+                LpmError::DependencySource(format!(
+                    "failed to read package.json from tarball {label}: {error}",
+                ))
+            })?;
+        if bytes.len() as u64 > max_manifest_bytes {
+            return Err(LpmError::PackageJson(format!(
+                "package.json inside tarball {label} exceeds {max_manifest_bytes} bytes",
+            )));
+        }
+        let text = String::from_utf8(bytes).map_err(|error| {
+            LpmError::PackageJson(format!(
+                "package.json inside tarball {label} is not valid UTF-8: {error}",
+            ))
+        })?;
+        found = Some(text);
+        Ok(ControlFlow::Continue(()))
+    })?;
+
+    found.ok_or_else(|| {
+        LpmError::PackageJson(format!(
+            "tarball {label} does not contain a root package.json",
+        ))
+    })
+}
+
 fn visit_tar_entries<R, T, F>(
     mut archive: tar::Archive<R>,
     limits: TarArchiveLimits,
@@ -2626,6 +2721,33 @@ enum ArchiveEnd {
     EndOfInput,
 }
 
+thread_local! {
+    static READ_ONLY_EXTRACTED_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with regular files extracted as `0o444 | exec_bits` on Unix
+/// (instead of `0o644 | exec_bits`) so immutable content-addressed store
+/// objects can be hardlinked without exposing writable shared inodes.
+pub fn with_read_only_file_mode<R>(read_only: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            READ_ONLY_EXTRACTED_FILES.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = READ_ONLY_EXTRACTED_FILES.with(|cell| cell.replace(read_only));
+    let _guard = Guard(previous);
+    f()
+}
+
+fn current_extracted_file_base_mode() -> u32 {
+    if READ_ONLY_EXTRACTED_FILES.with(std::cell::Cell::get) {
+        0o444
+    } else {
+        0o644
+    }
+}
+
 #[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
@@ -2723,6 +2845,7 @@ where
         compute_blake3 || !inspection_mode.is_private_staging(),
     )?;
     let mut seen_archive_paths = CaseFoldPathIndex::new();
+    let file_base_mode = current_extracted_file_base_mode();
 
     let tar_limits = TarArchiveLimits {
         max_entry_bytes: limits.max_file_size,
@@ -2804,6 +2927,7 @@ where
                                 buffer: &mut copy_buffer,
                             },
                         },
+                        file_base_mode,
                         exec_bits,
                         compute_blake3,
                     )?;
@@ -2864,6 +2988,7 @@ where
                         sequence: pending.next_sequence(),
                         target: output.new_file(&relative_path)?,
                         bytes,
+                        base_mode: file_base_mode,
                         exec_bits,
                         compute_blake3,
                     })?;
@@ -2895,6 +3020,7 @@ where
                         buffer: &mut copy_buffer,
                     },
                 },
+                file_base_mode,
                 exec_bits,
                 compute_blake3,
             )?;
@@ -2995,16 +3121,22 @@ enum EntryBytes<'a> {
 }
 
 /// Create, write and set the mode of an entry on the calling thread.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Inline extraction forwards output handle, mode bits, and hashing flags."
+)]
 fn write_entry_here(
     output: &OutputTree,
     relative_path: &Path,
     duplicate_path: bool,
     entry: &mut BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>,
     bytes: EntryBytes<'_>,
+    base_mode: u32,
     exec_bits: u32,
     compute_blake3: bool,
 ) -> Result<(output::PendingFile, Option<[u8; 32]>), LpmError> {
-    let mut pending = output.create_file(relative_path, duplicate_path, 0o644 | exec_bits)?;
+    let desired = base_mode | exec_bits;
+    let mut pending = output.create_file(relative_path, duplicate_path, desired)?;
     let digest = match bytes {
         EntryBytes::Buffered(bytes) => {
             use std::io::Write;
@@ -3016,9 +3148,8 @@ fn write_entry_here(
         }
     };
     #[cfg(unix)]
-    if exec_bits != 0 {
+    if exec_bits != 0 || base_mode != 0o644 {
         use std::os::unix::fs::PermissionsExt;
-        let desired = 0o644 | exec_bits;
         let current_mode = pending
             .file
             .metadata()
@@ -3031,7 +3162,7 @@ fn write_entry_here(
         }
     }
     #[cfg(not(unix))]
-    let _ = exec_bits;
+    let _ = (base_mode, exec_bits);
     Ok((pending, digest))
 }
 
@@ -6014,5 +6145,61 @@ mod tests {
             result.is_err(),
             "NFC/NFD aliasing directories on APFS must fail extraction"
         );
+    }
+
+    #[test]
+    fn read_root_package_json_from_tarball_rejects_decompressed_metadata_bomb() {
+        let temp = tempfile::tempdir().unwrap();
+        let bomb_path = temp.path().join("pax-bomb.tgz");
+        {
+            let file = std::fs::File::create(&bomb_path).unwrap();
+            let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+            let mut builder = tar::Builder::new(encoder);
+            // Global PAX records do not count against `max_total_entry_bytes`, so
+            // repeated records inflate the stream well past the small test cap.
+            let pax_payload = b"11 x=12345\n".repeat(400);
+            for _ in 0..8 {
+                let mut header = tar::Header::new_ustar();
+                header.set_entry_type(tar::EntryType::XGlobalHeader);
+                header.set_size(pax_payload.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "pax_global_header", &pax_payload[..])
+                    .unwrap();
+            }
+            let manifest = br#"{"name":"after-bomb","version":"1.0.0"}"#;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "package/package.json", &manifest[..])
+                .unwrap();
+            builder.into_inner().unwrap().finish().unwrap();
+        }
+
+        let tight_limits = ExtractionLimits {
+            max_extraction_size: 8 * 1024,
+            max_file_size: 4 * 1024,
+            max_file_count: 10,
+            ..DEFAULT_EXTRACTION_LIMITS
+        };
+        let err = read_root_package_json_from_tarball_file_with_limits(
+            &bomb_path,
+            "pax-bomb.tgz",
+            1024,
+            tight_limits,
+        )
+        .expect_err("decompressed metadata bomb must exceed DecompressedLimitReader");
+        assert!(
+            err.to_string().contains("gzip decompression exceeded"),
+            "expected decompression limit error, got: {err}"
+        );
+
+        let ok =
+            read_root_package_json_from_tarball_file_with_label(&bomb_path, "pax-bomb.tgz", 1024)
+                .expect("default limits should read valid manifest through buffered limit reader");
+        assert!(ok.contains("\"after-bomb\""));
     }
 }

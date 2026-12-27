@@ -795,9 +795,18 @@ impl ImportUsage {
         let mut last_file_ptr: usize = 0;
         let mut last_file_id: u32 = 0;
         let mut seen: HashSet<(u32, u32, usize)> = HashSet::new();
+        let mut used_packages: BTreeSet<String> = BTreeSet::new();
         let mut uses_node_builtin = false;
 
         for import in imports {
+            if import.plugin_hint {
+                if let Some(raw_pkg) = import.package_name.as_deref()
+                    && declared_names.contains(raw_pkg)
+                {
+                    used_packages.insert(raw_pkg.to_owned());
+                }
+                continue;
+            }
             // A type reference names a types package, not a module to load.
             if !import.type_reference
                 && lpm_common::node_builtins::is_node_builtin(&import.specifier)
@@ -848,7 +857,7 @@ impl ImportUsage {
             }
         }
 
-        let used_packages: BTreeSet<String> = pkg_ids.into_keys().collect();
+        used_packages.extend(pkg_ids.into_keys());
         let imports_by_package: BTreeMap<String, PackageImportSummary> =
             summaries.into_iter().collect();
 
@@ -1731,9 +1740,10 @@ async fn apply_fix(
             })?;
 
         let removed = remove_unused_from_manifest(manifest, &fixable);
-        let updated = serde_json::to_string_pretty(manifest)
+        let original_text = String::from_utf8_lossy(original_manifest);
+        let updated = lpm_common::json_edit::format_json_like_original(&original_text, manifest)
             .map_err(|error| LpmError::PackageJson(error.to_string()))?;
-        write_file_atomic(manifest_path, format!("{updated}\n")).map_err(LpmError::Io)?;
+        write_file_atomic(manifest_path, updated).map_err(LpmError::Io)?;
 
         let (firewall_bypassed, completion) =
             reconcile_install(client, project_dir, json_output).await?;
@@ -1787,7 +1797,7 @@ fn remove_unused_from_manifest(
 
         for name in names {
             if let Some(spec) = entries
-                .remove(*name)
+                .shift_remove(*name)
                 .and_then(|value| value.as_str().map(str::to_owned))
             {
                 removed.push(RemovedDependency {
@@ -1814,7 +1824,7 @@ fn remove_empty_dependency_sections(manifest: &mut Value) {
             .and_then(Value::as_object)
             .is_some_and(Map::is_empty)
         {
-            object.remove(section.key);
+            object.shift_remove(section.key);
         }
     }
 }
@@ -2185,6 +2195,7 @@ mod tests {
             line,
             package_name: crate::intelligence::extract_package_name(specifier),
             type_reference,
+            plugin_hint: false,
         }
     }
 
@@ -2218,6 +2229,7 @@ mod tests {
                     line: 3,
                     package_name: Some("lodash".to_string()),
                     type_reference: false,
+                    plugin_hint: false,
                 },
                 SourceImport {
                     specifier: "lodash/filter".to_string(),
@@ -2225,6 +2237,7 @@ mod tests {
                     line: 3,
                     package_name: Some("lodash".to_string()),
                     type_reference: false,
+                    plugin_hint: false,
                 },
                 SourceImport {
                     specifier: "lodash/reduce".to_string(),
@@ -2232,6 +2245,7 @@ mod tests {
                     line: 8,
                     package_name: Some("lodash".to_string()),
                     type_reference: false,
+                    plugin_hint: false,
                 },
                 SourceImport {
                     specifier: "lodash".to_string(),
@@ -2239,6 +2253,7 @@ mod tests {
                     line: 1,
                     package_name: Some("lodash".to_string()),
                     type_reference: false,
+                    plugin_hint: false,
                 },
             ],
             &[],
@@ -2449,6 +2464,50 @@ mod tests {
         assert!(
             !specifiers.contains("only-in-gen"),
             "root packages/app/gen/** MUST ignore packages/app/gen/g.ts; got {specifiers:?}"
+        );
+    }
+
+    #[test]
+    fn plugin_hints_mark_declared_deps_used_without_reporting_phantoms_or_node_builtins() {
+        let declared = [DeclaredDependency {
+            name: "pino-pretty".to_string(),
+            section: DEPENDENCY_SECTIONS[0],
+            spec: "^11.0.0".to_string(),
+        }];
+        let hint = |specifier: &str, line: usize| SourceImport {
+            specifier: specifier.to_string(),
+            file: Arc::from(Path::new("src/server.ts")),
+            line,
+            package_name: crate::intelligence::extract_package_name(specifier),
+            type_reference: false,
+            plugin_hint: true,
+        };
+
+        let usage = ImportUsage::from_imports(
+            vec![
+                hint("pino-pretty", 1),
+                hint("undeclared-engine", 2),
+                hint("fs", 3),
+            ],
+            &declared,
+        );
+
+        assert!(
+            usage.used_packages.contains("pino-pretty"),
+            "declared plugin hint should be marked used"
+        );
+        assert!(
+            !usage.used_packages.contains("undeclared-engine"),
+            "undeclared plugin hint must not be added to used_packages"
+        );
+        assert!(
+            usage.imports_by_package.is_empty(),
+            "plugin hints must never populate imports_by_package (phantom deps): {:?}",
+            usage.imports_by_package.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            !usage.uses_node_builtin,
+            "plugin hint matching a Node builtin name must not trigger @types/node usage"
         );
     }
 }

@@ -326,6 +326,8 @@ fn native_unavailable_without_file_key(error: String) -> String {
     format!(
         "vault native storage backend is unavailable and no encrypted-file fallback key exists. \
          Unlock Secret Service/Credential Manager or restore {key_file}. \
+         On headless Linux without a desktop keyring, configure file-backed keys with \
+         `lpm config set key-storage file` or `LPM_KEY_STORAGE=file` (and optional `LPM_VAULT_KEY_FILE`). \
          Native backend error: {error}"
     )
 }
@@ -373,14 +375,329 @@ fn read_file_data_key_readonly(
     Ok(Some(decode_fallback_key(&material)?))
 }
 
+const VAULT_KEY_FINGERPRINT_FILE: &str = ".vault-key-fingerprint";
+
+fn read_vault_key_fingerprint(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+) -> Result<Option<String>, String> {
+    let Some(data) = directory.read_regular_file_readonly_capped(
+        VAULT_KEY_FINGERPRINT_FILE,
+        "vault key fingerprint",
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(data)
+        .map_err(|_| "vault key fingerprint is not valid UTF-8".to_owned())?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn write_vault_key_fingerprint(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    key: &[u8; 32],
+) -> Result<(), String> {
+    let fp = lpm_common::key_storage::vault_key_fingerprint(key);
+    directory.write_owner_only_file_durable(
+        VAULT_KEY_FINGERPRINT_FILE,
+        format!("{fp}\n").as_bytes(),
+        "vault key fingerprint",
+    )
+}
+
+fn verify_vault_key_fingerprint(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    key: &[u8; 32],
+    source_label: &str,
+) -> Result<(), String> {
+    if let Some(expected_fp) = read_vault_key_fingerprint(directory)? {
+        let actual_fp = lpm_common::key_storage::vault_key_fingerprint(key);
+        if actual_fp != expected_fp {
+            return Err(format!(
+                "wrong vault key: {source_label} does not match the key previously used for this LPM home's vaults; \
+                 restore the original key instead of running `lpm env repair`"
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn has_existing_keyring_vault_files_or_key() -> Result<bool, String> {
+    let directory =
+        match crate::storage_transaction::VaultStorageDirectory::open_existing_lpm_readonly() {
+            Ok(Some(dir)) => dir,
+            Ok(None) => return Ok(false),
+            Err(err) => return Err(err),
+        };
+    let has_file_key = read_file_data_key_readonly(&directory)?.is_some()
+        || read_vault_key_fingerprint(&directory)?.is_some();
+    if vault_files_exist(&directory) && !has_file_key {
+        let external_key_decrypts = match lpm_common::key_storage::read_optional_vault_key_file()? {
+            Some(key) => verify_key_decrypts_existing_vault(&directory, &key, None)?,
+            None => false,
+        };
+        if !external_key_decrypts {
+            return Ok(true);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    if matches!(
+        read_native_data_key(&KeyringNativeDataKeyStore),
+        Ok(Some(_))
+    ) {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn try_decrypt_vault_file_with_key(
+    vaults: &crate::storage_transaction::VaultStorageDirectory,
+    file_name: &str,
+    vault_id: &str,
+    key: &[u8; 32],
+) -> Result<Option<bool>, String> {
+    let Some(content) = vaults.read_regular_file_readonly_capped(
+        file_name,
+        "encrypted vault",
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Ok(encoded) = std::str::from_utf8(&content) else {
+        return Ok(Some(false));
+    };
+    Ok(Some(
+        decrypt_encoded_with_key(vault_id, encoded.trim(), key).is_ok(),
+    ))
+}
+
+fn try_decrypt_companion_marker_with_key(
+    vaults: &crate::storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+    key: &[u8; 32],
+) -> Result<Option<bool>, String> {
+    let Some(folder) =
+        vaults.open_existing_directory_readonly(&companion::companion_folder_name(vault_id))?
+    else {
+        return Ok(None);
+    };
+    let Some(sealed) = folder.read_regular_file_readonly_capped(
+        "features",
+        "companion marker",
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(companion::verify_sealed_marker_with_key(
+        key, vault_id, sealed,
+    )))
+}
+
+fn recover_vault_id_for_digest(
+    vaults: &crate::storage_transaction::VaultStorageDirectory,
+    digest: &str,
+) -> Option<String> {
+    let link_info = crate::links::read_link_info_for_digest_readonly(vaults, digest)
+        .ok()
+        .flatten()?;
+    if let Some(candidate) = link_info.vault_id
+        && vault_file_name(&candidate).strip_suffix(".vault") == Some(digest)
+    {
+        return Some(candidate);
+    }
+    for linked_folder in link_info.folders {
+        if let Some(candidate) =
+            crate::vault_id::read_vault_id(std::path::Path::new(&linked_folder))
+            && vault_file_name(&candidate).strip_suffix(".vault") == Some(digest)
+        {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn verify_key_decrypts_existing_vault(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    key: &[u8; 32],
+    hint_vault_id: Option<&str>,
+) -> Result<bool, String> {
+    let Some(vaults) = directory.open_existing_directory_readonly("vaults")? else {
+        return Ok(false);
+    };
+    if let Some(vault_id) = hint_vault_id {
+        if let Some(true) =
+            try_decrypt_vault_file_with_key(&vaults, &vault_file_name(vault_id), vault_id, key)?
+        {
+            return Ok(true);
+        }
+        if let Some(legacy) = existing_legacy_vault_file_name(&vaults, vault_id)?
+            && let Some(true) = try_decrypt_vault_file_with_key(&vaults, &legacy, vault_id, key)?
+        {
+            return Ok(true);
+        }
+        if let Some(true) = try_decrypt_companion_marker_with_key(&vaults, vault_id, key)? {
+            return Ok(true);
+        }
+    }
+    let mut entries = vaults.entry_names()?;
+    entries.sort_unstable();
+    for name in &entries {
+        if let Some(stem) = name.strip_suffix(".enc")
+            && crate::vault_id::is_safe_vault_id(stem)
+            && let Some(true) = try_decrypt_vault_file_with_key(&vaults, name, stem, key)?
+        {
+            return Ok(true);
+        }
+        if let Some(digest) = name.strip_suffix(".vault")
+            && let Some(vault_id) = recover_vault_id_for_digest(&vaults, digest)
+            && let Some(true) = try_decrypt_vault_file_with_key(&vaults, name, &vault_id, key)?
+        {
+            return Ok(true);
+        }
+        if let Some(digest) = name.strip_suffix(".companion")
+            && let Some(vault_id) = recover_vault_id_for_digest(&vaults, digest)
+            && let Some(true) = try_decrypt_companion_marker_with_key(&vaults, &vault_id, key)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn load_explicit_file_data_key(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    create: bool,
+    hint_vault_id: Option<&str>,
+) -> Result<Option<DataKey>, String> {
+    if let Some(bytes) = lpm_common::key_storage::read_optional_vault_key_file()? {
+        if let Some(existing_file_key) = read_file_data_key(directory)?
+            && existing_file_key.bytes != bytes
+        {
+            return Err(
+                "wrong vault key: LPM_VAULT_KEY_FILE conflicts with existing .vault-fallback-key; \
+                 unset LPM_VAULT_KEY_FILE or supply the matching key instead of running `lpm env repair`"
+                    .to_owned(),
+            );
+        }
+        verify_vault_key_fingerprint(directory, &bytes, "LPM_VAULT_KEY_FILE")?;
+        let has_fp = read_vault_key_fingerprint(directory)?.is_some();
+        let has_fallback = read_file_data_key(directory)?.is_some();
+        if !has_fp
+            && !has_fallback
+            && vault_files_exist(directory)
+            && !verify_key_decrypts_existing_vault(directory, &bytes, hint_vault_id)?
+        {
+            return Err(
+                "wrong vault key: LPM_VAULT_KEY_FILE cannot decrypt existing vaults in this LPM home; \
+                 restore the original key instead of running `lpm env repair`"
+                    .to_owned(),
+            );
+        }
+        if create && !has_fp {
+            write_vault_key_fingerprint(directory, &bytes)?;
+        }
+        if create && let Ok(root) = lpm_common::LpmRoot::from_env() {
+            lpm_common::key_storage::record_sticky_mode(
+                &root,
+                lpm_common::key_storage::KeyStorageMode::File,
+            )?;
+        }
+        return Ok(Some(DataKey {
+            bytes,
+            source: DataKeySource::FileFallback,
+        }));
+    }
+    if let Some(existing) = read_file_data_key(directory)? {
+        verify_vault_key_fingerprint(directory, &existing.bytes, ".vault-fallback-key")?;
+        if create && read_vault_key_fingerprint(directory)?.is_none() {
+            write_vault_key_fingerprint(directory, &existing.bytes)?;
+        }
+        if create && let Ok(root) = lpm_common::LpmRoot::from_env() {
+            lpm_common::key_storage::record_sticky_mode(
+                &root,
+                lpm_common::key_storage::KeyStorageMode::File,
+            )?;
+        }
+        return Ok(Some(existing));
+    }
+    if read_vault_key_fingerprint(directory)?.is_some() {
+        return Err(
+            "wrong vault key: this LPM home's vaults were initialized with LPM_VAULT_KEY_FILE, which is currently unset; \
+             set LPM_VAULT_KEY_FILE to the original key file"
+                .to_owned(),
+        );
+    }
+    if !create {
+        return Ok(None);
+    }
+    if vault_files_exist(directory) {
+        return Err(
+            "refusing to initialize a new file vault key while encrypted vault files already exist without a fallback key file; \
+             unlock the OS keyring or restore the original vault key before switching to `key-storage = \"file\"`"
+                .to_owned(),
+        );
+    }
+    let key = get_or_create_file_data_key(directory)?;
+    write_vault_key_fingerprint(directory, &key.bytes)?;
+    if let Ok(root) = lpm_common::LpmRoot::from_env() {
+        lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::File,
+        )?;
+    }
+    Ok(Some(key))
+}
+
 /// Loads the vault data key strictly read-only: never creates a key file,
 /// never writes/promotes to or deletes from the native keyring, and never
 /// populates the thread-local `SCOPED_DATA_KEY` cache.
 pub(crate) fn load_data_key_readonly_no_cache(
     directory: &crate::storage_transaction::VaultStorageDirectory,
+    hint_vault_id: Option<&str>,
 ) -> Result<Option<zeroize::Zeroizing<[u8; 32]>>, String> {
     let file_key = read_file_data_key_readonly(directory)?.map(zeroize::Zeroizing::new);
     if force_file_data_key() {
+        return Ok(file_key);
+    }
+    if crate::use_file_vault_backend_checked()? {
+        if let Some(bytes) = lpm_common::key_storage::read_optional_vault_key_file()? {
+            if let Some(ref existing_bytes) = file_key
+                && **existing_bytes != bytes
+            {
+                return Err(
+                    "wrong vault key: LPM_VAULT_KEY_FILE conflicts with existing .vault-fallback-key"
+                        .to_owned(),
+                );
+            }
+            verify_vault_key_fingerprint(directory, &bytes, "LPM_VAULT_KEY_FILE")?;
+            let has_fp = read_vault_key_fingerprint(directory)?.is_some();
+            if !has_fp
+                && file_key.is_none()
+                && vault_files_exist(directory)
+                && !verify_key_decrypts_existing_vault(directory, &bytes, hint_vault_id)?
+            {
+                return Err(
+                    "wrong vault key: LPM_VAULT_KEY_FILE cannot decrypt existing vaults in this LPM home; \
+                     restore the original key instead of running `lpm env repair`"
+                        .to_owned(),
+                );
+            }
+            return Ok(Some(zeroize::Zeroizing::new(bytes)));
+        }
+        if let Some(ref existing_bytes) = file_key {
+            verify_vault_key_fingerprint(directory, existing_bytes, ".vault-fallback-key")?;
+        } else if read_vault_key_fingerprint(directory)?.is_some() {
+            return Err(
+                "wrong vault key: this LPM home's vaults require LPM_VAULT_KEY_FILE to be set"
+                    .to_owned(),
+            );
+        }
         return Ok(file_key);
     }
     match read_native_data_key(&KeyringNativeDataKeyStore) {
@@ -410,12 +727,34 @@ fn load_data_key_with_store_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     store: &dyn NativeDataKeyStore,
 ) -> Result<DataKey, String> {
+    load_data_key_with_store_unlocked_for_vault(directory, store, None, true)
+}
+
+fn load_data_key_with_store_unlocked_for_vault(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    store: &dyn NativeDataKeyStore,
+    hint_vault_id: Option<&str>,
+    create_file_key: bool,
+) -> Result<DataKey, String> {
     if let Some(key) = SCOPED_DATA_KEY.with(std::cell::Cell::get) {
+        if create_file_key
+            && !force_file_data_key()
+            && crate::use_file_vault_backend_checked().unwrap_or(false)
+            && read_vault_key_fingerprint(directory)?.is_none()
+        {
+            write_vault_key_fingerprint(directory, &key.bytes)?;
+            if let Ok(root) = lpm_common::LpmRoot::from_env() {
+                lpm_common::key_storage::record_sticky_mode(
+                    &root,
+                    lpm_common::key_storage::KeyStorageMode::File,
+                )?;
+            }
+        }
         return Ok(key);
     }
     #[cfg(test)]
     DATA_KEY_LOADS.with(|loads| loads.set(loads.get() + 1));
-    let key = load_data_key_from_store_unlocked(directory, store)?;
+    let key = load_data_key_from_store_unlocked(directory, store, hint_vault_id, create_file_key)?;
     SCOPED_DATA_KEY.with(|scoped| scoped.set(Some(key)));
     Ok(key)
 }
@@ -423,9 +762,20 @@ fn load_data_key_with_store_unlocked(
 fn load_data_key_from_store_unlocked(
     directory: &crate::storage_transaction::VaultStorageDirectory,
     store: &dyn NativeDataKeyStore,
+    hint_vault_id: Option<&str>,
+    create_file_key: bool,
 ) -> Result<DataKey, String> {
     if force_file_data_key() {
         return get_or_create_file_data_key(directory);
+    }
+    if crate::use_file_vault_backend_checked()? {
+        return load_explicit_file_data_key(directory, create_file_key, hint_vault_id)?.ok_or_else(
+            || {
+                "encrypted vault files exist without a readable file vault key; \
+                 set LPM_VAULT_KEY_FILE or restore .vault-fallback-key"
+                    .to_owned()
+            },
+        );
     }
 
     match read_native_data_key(store) {
@@ -438,6 +788,12 @@ fn load_data_key_from_store_unlocked(
                     );
                 }
                 remove_fallback_key(directory)?;
+            }
+            if let Ok(root) = lpm_common::LpmRoot::from_env() {
+                let _ = lpm_common::key_storage::record_sticky_mode(
+                    &root,
+                    lpm_common::key_storage::KeyStorageMode::Keyring,
+                );
             }
             return Ok(key);
         }
@@ -463,6 +819,12 @@ fn load_data_key_from_store_unlocked(
                     );
                 }
                 remove_fallback_key(directory)?;
+                if let Ok(root) = lpm_common::LpmRoot::from_env() {
+                    let _ = lpm_common::key_storage::record_sticky_mode(
+                        &root,
+                        lpm_common::key_storage::KeyStorageMode::Keyring,
+                    );
+                }
                 Ok(DataKey {
                     bytes: file_key.bytes,
                     source: DataKeySource::Native,
@@ -478,9 +840,16 @@ fn load_data_key_from_store_unlocked(
     let mut native_key = [0u8; 32];
     rand::rng().fill_bytes(&mut native_key);
     if write_native_data_key(store, &native_key).is_ok() {
-        return read_native_data_key(store)?.ok_or_else(|| {
+        let key = read_native_data_key(store)?.ok_or_else(|| {
             "native vault data-key write succeeded but no key was readable".to_owned()
-        });
+        })?;
+        if let Ok(root) = lpm_common::LpmRoot::from_env() {
+            let _ = lpm_common::key_storage::record_sticky_mode(
+                &root,
+                lpm_common::key_storage::KeyStorageMode::Keyring,
+            );
+        }
+        return Ok(key);
     }
 
     get_or_create_file_data_key(directory)
@@ -505,6 +874,11 @@ fn storage_backend_status_unlocked(
 ) -> crate::VaultStorageBackend {
     if force_file_data_key() {
         return crate::VaultStorageBackend::FileFallback;
+    }
+    match crate::use_file_vault_backend_checked() {
+        Ok(true) => return crate::VaultStorageBackend::FileFallback,
+        Ok(false) => {}
+        Err(message) => return crate::VaultStorageBackend::Unavailable { message },
     }
 
     let store = KeyringNativeDataKeyStore;
@@ -543,7 +917,7 @@ fn storage_backend_status_unlocked(
 }
 
 fn vault_files_exist(directory: &crate::storage_transaction::VaultStorageDirectory) -> bool {
-    let Ok(vaults) = directory.open_or_create_directory("vaults") else {
+    let Ok(Some(vaults)) = directory.open_existing_directory_readonly("vaults") else {
         return false;
     };
     ["vault", "enc", "companion"].iter().any(|extension| {
@@ -570,7 +944,8 @@ fn encrypt_with_store_unlocked(
     plaintext: &str,
     store: &dyn NativeDataKeyStore,
 ) -> Result<String, String> {
-    let data_key = load_data_key_with_store_unlocked(directory, store)?;
+    let data_key =
+        load_data_key_with_store_unlocked_for_vault(directory, store, Some(vault_id), true)?;
     let cipher = Aes256Gcm::new_from_slice(&data_key.bytes)
         .map_err(|e| format!("cipher init error: {e}"))?;
 
@@ -620,13 +995,10 @@ fn decrypt_with_store(
     })
 }
 
-/// The decrypted payload, wiped when dropped. AES-GCM decrypts in place
-/// before it checks the tag, so the buffer wipes from the start.
-fn decrypt_with_store_unlocked(
-    directory: &crate::storage_transaction::VaultStorageDirectory,
+fn decrypt_encoded_with_key(
     vault_id: &str,
     encoded: &str,
-    store: &dyn NativeDataKeyStore,
+    key: &[u8; 32],
 ) -> Result<zeroize::Zeroizing<String>, String> {
     let (iv_encoded, remainder) = encoded
         .split_once(':')
@@ -657,9 +1029,7 @@ fn decrypt_with_store_unlocked(
         )
     })?;
 
-    let data_key = load_data_key_with_store_unlocked(directory, store)?;
-    let cipher = Aes256Gcm::new_from_slice(&data_key.bytes)
-        .map_err(|e| format!("cipher init error: {e}"))?;
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| format!("cipher init error: {e}"))?;
 
     let associated_data = local_vault_associated_data(vault_id)?;
     cipher
@@ -673,6 +1043,19 @@ fn decrypt_with_store_unlocked(
 
     crate::zeroizing_text(std::mem::take(&mut *encrypted))
         .map_err(|error| format!("utf8 error: {error}"))
+}
+
+/// The decrypted payload, wiped when dropped. AES-GCM decrypts in place
+/// before it checks the tag, so the buffer wipes from the start.
+fn decrypt_with_store_unlocked(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    vault_id: &str,
+    encoded: &str,
+    store: &dyn NativeDataKeyStore,
+) -> Result<zeroize::Zeroizing<String>, String> {
+    let data_key =
+        load_data_key_with_store_unlocked_for_vault(directory, store, Some(vault_id), false)?;
+    decrypt_encoded_with_key(vault_id, encoded, &data_key.bytes)
 }
 
 /// Read vault secrets for a specific environment.
@@ -2024,6 +2407,266 @@ pub(crate) mod tests {
                 .unwrap(),
                 r#"{"default":{"TOKEN":"kat-file"}}"#
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restored_vault_without_fingerprint_sidecar_accepts_matching_key_and_rejects_wrong_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_vault_home(|home| {
+            let lpm_home = home.join(".lpm");
+            let right_key_path = home.join("right.key");
+            let wrong_key_path = home.join("wrong.key");
+            std::fs::write(&right_key_path, "restored-backup-passphrase-12345\n").unwrap();
+            std::fs::write(&wrong_key_path, "completely-different-passphrase!\n").unwrap();
+            std::fs::set_permissions(&right_key_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            std::fs::set_permissions(&wrong_key_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+
+            let prev_mode = std::env::var_os("LPM_KEY_STORAGE");
+            let prev_key_file = std::env::var_os("LPM_VAULT_KEY_FILE");
+            let prev_force = std::env::var_os("LPM_FORCE_FILE_VAULT");
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let prev_policy = std::env::var_os("LPM_SECURITY_POLICY_PATH");
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let policy_path = {
+                let path = home.join("allow-file-policy.toml");
+                std::fs::write(&path, "allow-file-key-storage = true\n").unwrap();
+                path
+            };
+            unsafe {
+                std::env::set_var("LPM_KEY_STORAGE", "file");
+                std::env::set_var("LPM_VAULT_KEY_FILE", &right_key_path);
+                std::env::remove_var("LPM_FORCE_FILE_VAULT");
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                std::env::set_var("LPM_SECURITY_POLICY_PATH", &policy_path);
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
+
+            let vault_id = "restored-vault";
+            let mut secrets = SecretMap::new();
+            secrets.insert("API_KEY".to_owned(), "secret-value".to_owned());
+            write_vault_file(vault_id, &secrets).expect("initial encrypted write succeeds");
+
+            // Simulate backup restore: remove `.vault-key-fingerprint` and `.key-storage-mode`.
+            std::fs::remove_file(lpm_home.join(VAULT_KEY_FINGERPRINT_FILE)).unwrap();
+            std::fs::remove_file(lpm_home.join(".key-storage-mode")).unwrap();
+            lpm_common::key_storage::invalidate_key_storage_cache();
+
+            // Wrong key must report wrong-key on both read-only and read paths (not generic AEAD damage).
+            unsafe {
+                std::env::set_var("LPM_VAULT_KEY_FILE", &wrong_key_path);
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
+
+            let ro_dir =
+                crate::storage_transaction::VaultStorageDirectory::open_existing_lpm_readonly()
+                    .unwrap()
+                    .unwrap();
+            let ro_err = load_data_key_readonly_no_cache(&ro_dir, Some(vault_id)).unwrap_err();
+            assert!(
+                ro_err.contains("wrong vault key"),
+                "readonly check with wrong key must report wrong vault key, got: {ro_err}"
+            );
+            let read_err = read_vault_file_env(vault_id, "default").unwrap_err();
+            assert!(
+                read_err.contains("wrong vault key"),
+                "read with wrong key must report wrong vault key, got: {read_err}"
+            );
+            assert!(
+                !lpm_home.join(VAULT_KEY_FINGERPRINT_FILE).exists(),
+                "wrong key must not write a fingerprint sidecar"
+            );
+
+            // Restoring the matching key allows readonly check + read, and persists fingerprint on write.
+            unsafe {
+                std::env::set_var("LPM_VAULT_KEY_FILE", &right_key_path);
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
+
+            assert!(
+                load_data_key_readonly_no_cache(&ro_dir, Some(vault_id))
+                    .unwrap()
+                    .is_some()
+            );
+            let read_back = read_vault_file_env(vault_id, "default").unwrap().unwrap();
+            assert_eq!(
+                read_back.get("API_KEY").map(String::as_str),
+                Some("secret-value")
+            );
+            assert!(
+                !lpm_home.join(VAULT_KEY_FINGERPRINT_FILE).exists(),
+                "read alone should not write the fingerprint sidecar"
+            );
+
+            secrets.insert("SECOND_KEY".to_owned(), "second-value".to_owned());
+            write_vault_file(vault_id, &secrets).expect("write after restore persists fingerprint");
+            assert!(
+                lpm_home.join(VAULT_KEY_FINGERPRINT_FILE).exists(),
+                "write after restore must persist the fingerprint sidecar"
+            );
+
+            unsafe {
+                match prev_mode {
+                    Some(v) => std::env::set_var("LPM_KEY_STORAGE", v),
+                    None => std::env::remove_var("LPM_KEY_STORAGE"),
+                }
+                match prev_key_file {
+                    Some(v) => std::env::set_var("LPM_VAULT_KEY_FILE", v),
+                    None => std::env::remove_var("LPM_VAULT_KEY_FILE"),
+                }
+                match prev_force {
+                    Some(v) => std::env::set_var("LPM_FORCE_FILE_VAULT", v),
+                    None => std::env::remove_var("LPM_FORCE_FILE_VAULT"),
+                }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                match prev_policy {
+                    Some(v) => std::env::set_var("LPM_SECURITY_POLICY_PATH", v),
+                    None => std::env::remove_var("LPM_SECURITY_POLICY_PATH"),
+                }
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_key_decrypts_existing_vault_skips_damaged_vault_and_allows_restored_external_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        with_temp_vault_home(|home| {
+            let lpm_home = home.join(".lpm");
+            let right_key_path = home.join("right.key");
+            let wrong_key_path = home.join("wrong.key");
+            std::fs::write(&right_key_path, "restored-backup-passphrase-67890\n").unwrap();
+            std::fs::write(&wrong_key_path, "other-backup-passphrase-12345678\n").unwrap();
+            std::fs::set_permissions(&right_key_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            std::fs::set_permissions(&wrong_key_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+
+            let prev_mode = std::env::var_os("LPM_KEY_STORAGE");
+            let prev_key_file = std::env::var_os("LPM_VAULT_KEY_FILE");
+            let prev_force = std::env::var_os("LPM_FORCE_FILE_VAULT");
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let prev_policy = std::env::var_os("LPM_SECURITY_POLICY_PATH");
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let policy_path = {
+                let path = home.join("allow-file-policy.toml");
+                std::fs::write(&path, "allow-file-key-storage = true\n").unwrap();
+                path
+            };
+
+            unsafe {
+                std::env::set_var("LPM_KEY_STORAGE", "file");
+                std::env::set_var("LPM_VAULT_KEY_FILE", &right_key_path);
+                std::env::remove_var("LPM_FORCE_FILE_VAULT");
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                std::env::set_var("LPM_SECURITY_POLICY_PATH", &policy_path);
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
+
+            let right_key = lpm_common::key_storage::read_optional_vault_key_file()
+                .unwrap()
+                .unwrap();
+            let wrong_key = {
+                unsafe {
+                    std::env::set_var("LPM_VAULT_KEY_FILE", &wrong_key_path);
+                }
+                lpm_common::key_storage::invalidate_key_storage_cache();
+                let key = lpm_common::key_storage::read_optional_vault_key_file()
+                    .unwrap()
+                    .unwrap();
+                unsafe {
+                    std::env::set_var("LPM_VAULT_KEY_FILE", &right_key_path);
+                }
+                lpm_common::key_storage::invalidate_key_storage_cache();
+                key
+            };
+
+            let vaults_dir = lpm_home.join("vaults");
+            std::fs::create_dir_all(&vaults_dir).unwrap();
+            let encoded = encrypt_with_store(
+                "zzz-intact",
+                r#"{"default":{"TOKEN":"restored"}}"#,
+                &FakeNativeDataKeyStore::default(),
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(lpm_home.join(VAULT_KEY_FINGERPRINT_FILE));
+            let _ = std::fs::remove_file(lpm_home.join(".key-storage-mode"));
+            lpm_common::key_storage::invalidate_key_storage_cache();
+
+            // Place a damaged vault that sorts alphabetically before the intact vault.
+            let damaged_path = vaults_dir.join("aaa-damaged.enc");
+            let intact_path = vaults_dir.join("zzz-intact.enc");
+            std::fs::write(&damaged_path, "corrupt-ciphertext").unwrap();
+            std::fs::write(&intact_path, encoded).unwrap();
+            std::fs::set_permissions(&damaged_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+            std::fs::set_permissions(&intact_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+            let ro_dir =
+                crate::storage_transaction::VaultStorageDirectory::open_existing_lpm_readonly()
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                verify_key_decrypts_existing_vault(&ro_dir, &right_key, Some("aaa-damaged"))
+                    .unwrap(),
+                "a damaged hinted or earlier vault must not prevent an intact vault from verifying the key"
+            );
+            assert!(
+                !verify_key_decrypts_existing_vault(&ro_dir, &wrong_key, Some("aaa-damaged"))
+                    .unwrap()
+            );
+
+            // Restored vaults without fingerprint/fallback key are allowed by `config set key-storage file`
+            // only when LPM_VAULT_KEY_FILE decrypts an existing vault.
+            assert!(
+                !has_existing_keyring_vault_files_or_key().unwrap(),
+                "matching LPM_VAULT_KEY_FILE must allow restored vaults without a fingerprint sidecar"
+            );
+
+            unsafe {
+                std::env::set_var("LPM_VAULT_KEY_FILE", &wrong_key_path);
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
+            assert!(
+                has_existing_keyring_vault_files_or_key().unwrap(),
+                "wrong LPM_VAULT_KEY_FILE must still refuse switching restored vaults"
+            );
+
+            unsafe {
+                std::env::remove_var("LPM_VAULT_KEY_FILE");
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
+            assert!(
+                has_existing_keyring_vault_files_or_key().unwrap(),
+                "missing LPM_VAULT_KEY_FILE must still refuse switching vaults without a file key"
+            );
+
+            unsafe {
+                match prev_mode {
+                    Some(v) => std::env::set_var("LPM_KEY_STORAGE", v),
+                    None => std::env::remove_var("LPM_KEY_STORAGE"),
+                }
+                match prev_key_file {
+                    Some(v) => std::env::set_var("LPM_VAULT_KEY_FILE", v),
+                    None => std::env::remove_var("LPM_VAULT_KEY_FILE"),
+                }
+                match prev_force {
+                    Some(v) => std::env::set_var("LPM_FORCE_FILE_VAULT", v),
+                    None => std::env::remove_var("LPM_FORCE_FILE_VAULT"),
+                }
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                match prev_policy {
+                    Some(v) => std::env::set_var("LPM_SECURITY_POLICY_PATH", v),
+                    None => std::env::remove_var("LPM_SECURITY_POLICY_PATH"),
+                }
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
         });
     }
 }

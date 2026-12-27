@@ -140,13 +140,17 @@ pub async fn run(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let started = Instant::now();
-    let target_platform = platform.unwrap_or_else(FetchPlatform::current);
+    let target_platform =
+        platform.unwrap_or_else(|| FetchPlatform::current_for_project(project_dir));
     let lockfile = lpm_lockfile::Lockfile::read_full_for_project(project_dir).map_err(|e| {
         LpmError::NotFound(format!(
             "no usable lpm.lock found. Run `lpm install` before `lpm fetch`: {e}"
         ))
     })?;
-    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
+    let route_table = RouteTable::from_env_and_filesystem_with_lpm_registry(
+        project_dir,
+        Some(client.base_url()),
+    )?;
     emit_route_warnings(&route_table, json_output);
     // A lockfile an older release wrote may have lost the libc restriction of
     // Linux native rows. Ask while online, so the offline install that usually
@@ -347,7 +351,8 @@ fn configured_v2_store_for_fetch(
             lpm_root,
             store_version,
             object_integrity_policy,
-        ),
+        )
+        .with_readonly_hardlink_objects(true),
     ))
 }
 
@@ -1095,33 +1100,24 @@ fn render_platform(platform: &FetchPlatform) -> String {
 }
 
 impl FetchPlatform {
+    #[cfg(test)]
     fn current() -> Self {
+        let target = lpm_common::platform::TargetPlatform::effective();
         Self {
-            os: if cfg!(target_os = "macos") {
-                "darwin"
-            } else if cfg!(target_os = "linux") {
-                "linux"
-            } else if cfg!(target_os = "windows") {
-                "win32"
-            } else if cfg!(target_os = "freebsd") {
-                "freebsd"
-            } else {
-                "unknown"
-            }
-            .to_string(),
-            cpu: if cfg!(target_arch = "x86_64") {
-                "x64"
-            } else if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else if cfg!(target_arch = "x86") {
-                "ia32"
-            } else if cfg!(target_arch = "arm") {
-                "arm"
-            } else {
-                "unknown"
-            }
-            .to_string(),
-            libc: lpm_common::platform::detect_libc().map(str::to_string),
+            os: target.os.to_string(),
+            cpu: target.cpu.to_string(),
+            libc: target.libc.map(str::to_string),
+        }
+    }
+
+    fn current_for_project(project_dir: &Path) -> Self {
+        let target =
+            lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
+                .target;
+        Self {
+            os: target.os.to_string(),
+            cpu: target.cpu.to_string(),
+            libc: target.libc.map(str::to_string),
         }
     }
 

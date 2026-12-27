@@ -5488,3 +5488,169 @@ async fn release_times_listing_version_answers_other_pins_of_the_package_from_on
     }
     assert_eq!(ranges_requested(&server, "/two-pins").await.len(), 1);
 }
+
+#[tokio::test]
+async fn force_revalidate_metadata_revalidates_selected_version_and_blocked_set_disk_caches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let selected_phase = Arc::new(AtomicUsize::new(0));
+    let selected_phase_mock = Arc::clone(&selected_phase);
+    Mock::given(method("GET"))
+        .and(path("/reval-ver/1.0.0"))
+        .respond_with(move |req: &wiremock::Request| {
+            let inm = req
+                .headers
+                .get("if-none-match")
+                .and_then(|v| v.to_str().ok());
+            match selected_phase_mock.load(Ordering::SeqCst) {
+                0 => ResponseTemplate::new(200)
+                    .insert_header("etag", "\"ver-v1\"")
+                    .insert_header("cache-control", "public, max-age=300")
+                    .set_body_json(serde_json::json!({
+                        "name": "reval-ver",
+                        "version": "1.0.0",
+                        "dependencies": {},
+                        "dist": {
+                            "tarball": "https://example.invalid/reval-ver-1.0.0.tgz",
+                            "integrity": "sha512-v1"
+                        }
+                    })),
+                _ => {
+                    assert_eq!(inm, Some("\"ver-v1\""));
+                    ResponseTemplate::new(304)
+                        .insert_header("etag", "\"ver-v1\"")
+                        .insert_header("cache-control", "public, max-age=300")
+                }
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let blocked_phase = Arc::new(AtomicUsize::new(0));
+    let blocked_phase_mock = Arc::clone(&blocked_phase);
+    Mock::given(method("GET"))
+        .and(path("/reval-blocked"))
+        .respond_with(move |req: &wiremock::Request| {
+            let inm = req
+                .headers
+                .get("if-none-match")
+                .and_then(|v| v.to_str().ok());
+            match blocked_phase_mock.load(Ordering::SeqCst) {
+                0 => ResponseTemplate::new(200)
+                    .insert_header("etag", "\"blk-v1\"")
+                    .insert_header("cache-control", "public, max-age=300")
+                    .set_body_json(serde_json::json!({
+                        "name": "reval-blocked",
+                        "time": { "1.0.0": "2026-01-01T00:00:00Z" },
+                        "versions": {
+                            "1.0.0": {
+                                "name": "reval-blocked",
+                                "version": "1.0.0",
+                                "dist": { "integrity": "sha512-blk1" },
+                                "_behavioralTags": { "hasNetworkAccess": true }
+                            }
+                        }
+                    })),
+                _ => {
+                    assert_eq!(inm, Some("\"blk-v1\""));
+                    ResponseTemplate::new(304)
+                        .insert_header("etag", "\"blk-v1\"")
+                        .insert_header("cache-control", "public, max-age=300")
+                }
+            }
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let normal = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()))
+        .with_synchronous_cache_writes(true);
+
+    // 1. Selected version: prime disk cache, confirm warm hit uses disk, then
+    //    confirm force_revalidate_metadata sends conditional ETag and accepts 304.
+    let initial_ver = normal
+        .get_npm_version_metadata_direct_with_timings("reval-ver", "1.0.0")
+        .await
+        .expect("initial selected version fetch");
+    assert!(!initial_ver.timings.cache_hit);
+
+    let warm_ver_client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()));
+    let warm_ver = warm_ver_client
+        .get_npm_version_metadata_direct_with_timings("reval-ver", "1.0.0")
+        .await
+        .expect("warm selected version hit");
+    assert!(warm_ver.timings.cache_hit);
+
+    selected_phase.store(1, Ordering::SeqCst);
+    let reval_ver_client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()))
+        .with_force_revalidate_metadata(true);
+    let reval_ver = reval_ver_client
+        .get_npm_version_metadata_direct_with_timings("reval-ver", "1.0.0")
+        .await
+        .expect("revalidated selected version");
+    assert!(reval_ver.timings.not_modified);
+
+    // 2. Blocked-set metadata: prime disk cache + sidecar, confirm warm hit
+    //    avoids HTTP, then confirm force_revalidate_metadata sends conditional ETag.
+    let initial_blocked = normal
+        .get_npm_blocked_set_meta_for_versions(
+            "reval-blocked",
+            &["1.0.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("initial blocked-set meta");
+    assert_eq!(
+        initial_blocked.versions["1.0.0"]
+            .dist
+            .as_ref()
+            .and_then(|d| d.integrity.as_deref()),
+        Some("sha512-blk1")
+    );
+
+    let warm_blocked_client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()));
+    let _warm_blocked = warm_blocked_client
+        .get_npm_blocked_set_meta_for_versions(
+            "reval-blocked",
+            &["1.0.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("warm blocked-set meta");
+
+    blocked_phase.store(1, Ordering::SeqCst);
+    let reval_blocked_client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(tmp.path().to_path_buf()))
+        .with_force_revalidate_metadata(true);
+    let reval_blocked = reval_blocked_client
+        .get_npm_blocked_set_meta_for_versions(
+            "reval-blocked",
+            &["1.0.0"],
+            crate::UpstreamRoute::NpmDirect,
+        )
+        .await
+        .expect("revalidated blocked-set meta");
+    assert_eq!(
+        reval_blocked.versions["1.0.0"]
+            .dist
+            .as_ref()
+            .and_then(|d| d.integrity.as_deref()),
+        Some("sha512-blk1")
+    );
+
+    server.verify().await;
+}

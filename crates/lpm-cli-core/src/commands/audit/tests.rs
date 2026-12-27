@@ -844,3 +844,54 @@ fn osv_override_rejects_embedded_credentials() {
         "https://osv-user:osv-password@example.com/v1/querybatch"
     ));
 }
+
+#[test]
+fn unused_ignore_skip_warning_reports_exact_skip_reasons() {
+    assert_eq!(unused_ignore_skip_warning(false, false, false), None);
+    let query_only = unused_ignore_skip_warning(false, true, false).unwrap();
+    assert!(query_only.contains("--query"));
+    assert!(!query_only.contains("workspace"));
+
+    let uncovered_only = unused_ignore_skip_warning(false, false, true).unwrap();
+    assert!(uncovered_only.contains("workspace members"));
+    assert!(!uncovered_only.contains("--query"));
+
+    let osv_only = unused_ignore_skip_warning(true, false, false).unwrap();
+    assert!(osv_only.contains("OSV"));
+    assert!(!osv_only.contains("--query"));
+}
+
+#[test]
+fn workspace_root_audit_config_records_member_roots_for_uncovered_member_exemption() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_root = dir.path();
+    let member_a = ws_root.join("packages/a");
+    let member_b = ws_root.join("packages/b");
+    std::fs::create_dir_all(&member_a).unwrap();
+    std::fs::create_dir_all(&member_b).unwrap();
+    std::fs::write(
+        ws_root.join("package.json"),
+        r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member_a.join("package.json"),
+        r#"{"name":"a","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member_b.join("package.json"),
+        r#"{"name":"b","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let root_cfg = super::ignore::load_project_audit_config(ws_root, Some(ws_root), true).unwrap();
+    assert_eq!(root_cfg.workspace_member_roots.len(), 2);
+
+    let member_cfg =
+        super::ignore::load_project_audit_config(&member_a, Some(ws_root), true).unwrap();
+    assert!(
+        member_cfg.workspace_member_roots.is_empty(),
+        "auditing inside a workspace member must not treat siblings as uncovered root members"
+    );
+}

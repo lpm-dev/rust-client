@@ -1,6 +1,6 @@
 use base64::Engine as _;
 use secrecy::{ExposeSecret, SecretString};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -420,9 +420,115 @@ impl AuthScope {
         })
     }
 
+    pub(super) fn from_request_url(url: &str) -> Option<Self> {
+        let parsed = reqwest::Url::parse(url).ok()?;
+        let origin = OriginKey::from_parsed_url(&parsed)?;
+        let path = parsed.path();
+        let path_prefix = if path.is_empty() || path == "/" {
+            Arc::from("/")
+        } else {
+            let mut normalized = String::with_capacity(path.len() + 2);
+            normalized.push('/');
+            normalized.push_str(path.trim_matches('/'));
+            normalized.push('/');
+            Arc::from(normalized)
+        };
+        Some(Self {
+            origin,
+            path_prefix,
+        })
+    }
+
     pub(super) fn matches(&self, origin: &OriginKey, path: &str) -> bool {
         self.origin == *origin
             && lpm_common::path_matches_base_scope(path, self.path_prefix.as_ref())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ScopeSet {
+    by_origin: HashMap<OriginKey, HashSet<Arc<str>>>,
+}
+
+impl ScopeSet {
+    pub(super) fn insert(&mut self, scope: AuthScope) {
+        self.by_origin
+            .entry(scope.origin)
+            .or_default()
+            .insert(scope.path_prefix);
+    }
+
+    pub(super) fn matches(&self, scope: &AuthScope) -> bool {
+        self.by_origin.get(&scope.origin).is_some_and(|prefixes| {
+            prefixes.iter().any(|trusted_prefix| {
+                lpm_common::path_matches_base_scope(
+                    scope.path_prefix.as_ref(),
+                    trusted_prefix.as_ref(),
+                )
+            })
+        })
+    }
+
+    pub(super) fn has_origin(&self, origin: &OriginKey) -> bool {
+        self.by_origin.contains_key(origin)
+    }
+}
+
+/// Trusted registry endpoints that a project-local `.npmrc` may bind
+/// allowlisted `${VAR}` credential references to.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct TrustedProjectAuthScopes {
+    /// Registry endpoints explicitly listed in `LPM_TRUSTED_REGISTRIES`.
+    /// Authorizes allowlisted custom-suffix token variables on canonical hosts
+    /// as well as custom registries.
+    pub(super) explicit: ScopeSet,
+    /// Registry endpoints authorized implicitly by registry env overrides
+    /// (`LPM_REGISTRY`, `NPM_CONFIG_REGISTRY`, `npm_config_registry`) or
+    /// lower-precedence global/user `.npmrc` layers.
+    pub(super) general: ScopeSet,
+    /// Active effective LPM registry scope (`--registry`, or `LPM_REGISTRY_URL`
+    /// when `--registry` is not passed), trusted only for `LPM_TOKEN` and
+    /// `LPM_REGISTRY_TOKEN`.
+    pub(super) lpm_only: ScopeSet,
+}
+
+impl TrustedProjectAuthScopes {
+    pub(super) fn push_explicit(&mut self, scope: AuthScope) {
+        self.explicit.insert(scope);
+    }
+
+    pub(super) fn push_general(&mut self, scope: AuthScope) {
+        self.general.insert(scope);
+    }
+
+    pub(super) fn push_lpm_only(&mut self, scope: AuthScope) {
+        self.lpm_only.insert(scope);
+    }
+
+    pub(super) fn allows_explicit(&self, scope: &AuthScope) -> bool {
+        self.explicit.matches(scope)
+    }
+
+    pub(super) fn allows_general(&self, scope: &AuthScope) -> bool {
+        self.explicit.matches(scope) || self.general.matches(scope)
+    }
+
+    pub(super) fn allows_lpm_only(&self, scope: &AuthScope) -> bool {
+        self.lpm_only.matches(scope)
+    }
+
+    pub(super) fn has_trusted_origin(&self, origin: &OriginKey, var_name: &str) -> bool {
+        self.explicit.has_origin(origin)
+            || self.general.has_origin(origin)
+            || (matches!(var_name, "LPM_TOKEN" | "LPM_REGISTRY_TOKEN")
+                && self.lpm_only.has_origin(origin))
+    }
+
+    pub(super) fn allows(&self, scope: &AuthScope, var_name: &str) -> bool {
+        if self.allows_general(scope) {
+            return true;
+        }
+        matches!(var_name, "LPM_TOKEN" | "LPM_REGISTRY_TOKEN") && self.allows_lpm_only(scope)
     }
 }
 

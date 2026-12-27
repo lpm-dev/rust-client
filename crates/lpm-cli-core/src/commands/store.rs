@@ -130,6 +130,31 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
     remove(&owners, maintenance::entry_exists(&owners)?)?;
 
     let bytes_before = v1_bytes + v2_bytes + v3_bytes;
+    let affected_global_tools = if !json_output && (v2_existed || v3_existed) {
+        let global_root = root.global_root();
+        lpm_global::read_for(root).ok().map_or(0, |manifest| {
+            manifest
+                .packages
+                .values()
+                .filter(|entry| {
+                    entry.source != lpm_global::PackageSource::LocalLink
+                        && lpm_global::validated_install_root_relative(&global_root, &entry.root)
+                            .ok()
+                            .is_none_or(|install_root| {
+                                !matches!(
+                                    lpm_global::validate_install_root(
+                                        &install_root,
+                                        Some(&entry.commands),
+                                    ),
+                                    Ok(lpm_global::InstallRootStatus::Ready { .. })
+                                )
+                            })
+                })
+                .count()
+        })
+    } else {
+        0
+    };
 
     if json_output {
         println!(
@@ -148,6 +173,18 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
             "  {}",
             install_ui::dim("Use `lpm install` to repopulate from lockfiles.")
         );
+        if affected_global_tools > 0 {
+            let noun = if affected_global_tools == 1 {
+                "global tool"
+            } else {
+                "global tools"
+            };
+            crate::output::warn_line(install_ui::terminal_line!(
+                "{} installed {} may have links pointing into the cleared store — run `lpm global update` to repair them.",
+                affected_global_tools,
+                noun
+            ));
+        }
     }
 
     Ok(())
@@ -193,6 +230,9 @@ struct StoreVerifyEntry {
     tree_digest: Option<String>,
     /// See [`lpm_store::v2::LinkMeta::unshared`].
     unshared: bool,
+    /// Owning `<project>/node_modules/.lpm` root when this entry lives in a
+    /// project-local virtual store rather than under `~/.lpm/store`.
+    local_virtual_store_root: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -454,9 +494,10 @@ impl<'de> serde::Deserialize<'de> for PackageIdentityParseResult {
 /// hash.
 ///
 /// Deep mode also re-hashes every v3 CAS blob and validates its content-plus-
-/// mode key, and compares the files v2 link entries were given with their
-/// store objects. v1 directories and v2 objects retain marker-consistency
-/// verification because they do not have file-level CAS identities.
+/// mode key, compares the files v2 link entries were given with their store
+/// objects, and verifies v2 store objects (re-hashing tree content digests
+/// when recorded, or comparing metadata baselines under Source policy). v1
+/// directories retain marker-consistency verification.
 ///
 /// Fix mode (`--fix`): auto-repair stale `.lpm-security.json`
 /// behavioral caches. Without `--fix`, verify is read-only.
@@ -474,11 +515,22 @@ fn run_verify(
     let mut packages: Vec<StoreVerifyEntry> = list_v1_verify_entries(store)?;
     let v2_listing = list_v2_verify_entries(lpm_root)?;
     let v3_listing = list_virtual_verify_entries(lpm_root, lpm_store::StoreVersion::V3)?;
-    let virtual_link_count = v2_listing.links() + v3_listing.links();
+    let local_listing = if deep {
+        list_project_local_verify_entries(lpm_root)
+    } else {
+        VirtualVerifyListing {
+            packages: Vec::new(),
+            issues: Vec::new(),
+            linked_directories: 0,
+        }
+    };
+    let virtual_link_count = v2_listing.links() + v3_listing.links() + local_listing.links();
     let mut sidecar_issues = v2_listing.issues;
     sidecar_issues.extend(v3_listing.issues);
+    sidecar_issues.extend(local_listing.issues);
     packages.extend(v2_listing.packages);
     packages.extend(v3_listing.packages);
+    packages.extend(local_listing.packages);
     let mut virtual_object_paths =
         list_virtual_object_paths(lpm_root, lpm_store::StoreVersion::V2)?;
     virtual_object_paths.extend(list_virtual_object_paths(
@@ -496,9 +548,22 @@ fn run_verify(
             .iter()
             .map(|issue| format!("v3 CAS — {}", sanitize_for_terminal(issue))),
     );
+    let v2_object_entries = if deep {
+        v2_store.iter_all_object_entries_for_verify()?
+    } else {
+        Vec::new()
+    };
+    let v2_adopted_segments = if deep {
+        v2_store.all_adopted_object_record_segments_for_verify()?
+    } else {
+        Vec::new()
+    };
+    let has_v2_deep_targets = !v2_object_entries.is_empty() || !v2_adopted_segments.is_empty();
     let verify_counts = StoreVerifyCounts {
         links: virtual_link_count,
-        objects: virtual_object_paths.len(),
+        objects: virtual_object_paths
+            .len()
+            .max(v2_object_entries.len() + v2_adopted_segments.len()),
         sources: cas_verification.sources,
         trees: cas_verification.trees,
         blobs: cas_verification.blobs,
@@ -514,7 +579,11 @@ fn run_verify(
     let mut lockfile_verification = lockfile_verification::load(deep, &store_root, &packages);
     let mut corrupted = std::mem::take(&mut lockfile_verification.issues);
     corrupted.append(&mut sidecar_issues);
-    if packages.is_empty() && corrupted.is_empty() && verify_counts.is_empty() {
+    if packages.is_empty()
+        && corrupted.is_empty()
+        && verify_counts.is_empty()
+        && !has_v2_deep_targets
+    {
         if json_output {
             let mut result = build_verify_envelope(true, deep, 0, 0, 0, &[], 0, 0);
             if deep {
@@ -532,6 +601,9 @@ fn run_verify(
 
     let mut verified = 0u32;
     let mut compared_links = 0u32;
+    let mut v2_objects_checked = 0usize;
+    let mut v2_objects_content_rehashed = 0usize;
+    let mut v2_objects_metadata_only = 0usize;
     let mut security_mismatches = 0u32;
     let mut security_reanalyzed = 0u32;
     let mut security_fix_failures = 0u32;
@@ -561,6 +633,7 @@ fn run_verify(
             store_version,
             tree_digest,
             unshared: _,
+            local_virtual_store_root,
         } = entry;
         let safe_name = sanitize_for_terminal(name);
         let safe_version = sanitize_for_terminal(version);
@@ -653,7 +726,8 @@ fn run_verify(
             outcome.security_cache_source_sri = Some(source_sri.to_owned());
         }
 
-        if let Err(error) = maintenance::verify_directory_chain(&store_root, dir) {
+        let verify_root = local_virtual_store_root.as_deref().unwrap_or(&store_root);
+        if let Err(error) = maintenance::verify_directory_chain(verify_root, dir) {
             outcome.corrupted.push(format!(
                 "{}@{} — {error}",
                 outcome.safe_name, outcome.safe_version
@@ -852,6 +926,7 @@ fn run_verify(
             .as_deref()
             .unwrap_or(&entry.dir);
         if outcome.security_cache_object_dir.is_some()
+            && entry.local_virtual_store_root.is_none()
             && !security_checked_objects.insert(security_cache_dir.to_path_buf())
         {
             continue;
@@ -945,7 +1020,11 @@ fn run_verify(
             let link_differs = if entry.unshared || job.security_cache_dir == *link_path {
                 false
             } else {
-                match maintenance::open_verified_directory_chain(&store_root, link_path) {
+                let link_verify_root = entry
+                    .local_virtual_store_root
+                    .as_deref()
+                    .unwrap_or(&store_root);
+                match maintenance::open_verified_directory_chain(link_verify_root, link_path) {
                     Ok(link_dir) => !security_analysis_matches(
                         &fresh,
                         &lpm_security::behavioral::analyze_package_from_open_dir(
@@ -1141,6 +1220,69 @@ fn run_verify(
         }
     }
 
+    if deep {
+        enum V2ObjectVerifyTarget {
+            Dir(std::path::PathBuf, String),
+            Adopted(String),
+        }
+        let mut object_targets: Vec<V2ObjectVerifyTarget> = v2_object_entries
+            .into_iter()
+            .map(|(dir, segment)| V2ObjectVerifyTarget::Dir(dir, segment))
+            .collect();
+        // Always deep-verify adopted objects: link comparison only checks
+        // metadata and cannot catch same-size/same-mtime tampering or a
+        // redirected link sidecar.
+        object_targets.extend(
+            v2_adopted_segments
+                .into_iter()
+                .map(V2ObjectVerifyTarget::Adopted),
+        );
+        let verify_one = |target: &V2ObjectVerifyTarget| match target {
+            V2ObjectVerifyTarget::Dir(dir, segment) => {
+                v2_store.verify_object_dir_deep(dir, segment)
+            }
+            V2ObjectVerifyTarget::Adopted(segment) => v2_store.verify_adopted_object_deep(segment),
+        };
+        let outcomes: Vec<Result<lpm_store::v2::V2ObjectVerifyOutcome, LpmError>> =
+            if object_targets.len() >= 2 {
+                run_bounded_verify_pool(
+                    compare_files_threads(object_targets.len()),
+                    "lpm-store-verify-v2-objects",
+                    object_targets.as_slice(),
+                    |targets| {
+                        use rayon::prelude::*;
+                        targets.par_iter().map(verify_one).collect()
+                    },
+                    |targets| targets.iter().map(verify_one).collect(),
+                )
+            } else {
+                object_targets.iter().map(verify_one).collect()
+            };
+        for outcome in outcomes {
+            v2_objects_checked += 1;
+            match outcome {
+                Ok(checked) => {
+                    if checked.content_rehashed {
+                        v2_objects_content_rehashed += 1;
+                    } else if checked.metadata_compared {
+                        v2_objects_metadata_only += 1;
+                    }
+                    if let Some(issue) = checked.issue {
+                        referenced_objects_ok = false;
+                        corrupted.push(sanitize_for_terminal(&issue));
+                    }
+                }
+                Err(error) => {
+                    referenced_objects_ok = false;
+                    corrupted.push(format!(
+                        "v2 object verification failed: {}",
+                        sanitize_for_terminal(&error.to_string())
+                    ));
+                }
+            }
+        }
+    }
+
     if !json_output {
         lockfile_verification.print_scope();
     }
@@ -1190,22 +1332,56 @@ fn run_verify(
             result["linked_packages_compared"] = serde_json::json!(compared_links);
         }
         attach_cas_verification(&mut result, &cas_verification, deep);
+        if deep && v2_objects_checked > 0 {
+            result["v2_objects"] = serde_json::json!({
+                "checked": v2_objects_checked,
+                "content_rehashed": v2_objects_content_rehashed,
+                "metadata_only": v2_objects_metadata_only,
+            });
+            if v2_objects_content_rehashed > 0 && v2_objects_metadata_only == 0 {
+                result["bytes_integrity_recomputed"] = serde_json::json!(true);
+            }
+        }
         lockfile_verification.attach(&mut result, deep);
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
     } else if corrupted.is_empty() {
         if referenced_objects_ok {
-            install_ui::done("Checked every referenced object hash");
+            if deep {
+                if v2_objects_metadata_only == 0 {
+                    install_ui::done("Checked every referenced object hash");
+                } else if v2_objects_content_rehashed == 0 {
+                    install_ui::done_untrusted(&format!(
+                        "Checked every referenced object metadata baseline ({v2_objects_metadata_only} v2 metadata-only)"
+                    ));
+                } else {
+                    install_ui::done_untrusted(&format!(
+                        "Checked every referenced object ({v2_objects_content_rehashed} content-rehashed, {v2_objects_metadata_only} metadata-only)"
+                    ));
+                }
+            } else {
+                install_ui::done("Checked every referenced object path is present");
+            }
         }
         // F4: noun is "store entries" (truthful for v1+v2 merged
         // walks); secondary `(N unique packages)` parenthetical when
         // the two counts differ — almost always during a store-version
         // migration or after a multi-source-same-coords install.
-        let mut msg = if duplicated_count > 0 {
+        let mut msg = if deep {
+            if duplicated_count > 0 {
+                format!(
+                    "{verified} store entries verified ({unique_coords} unique packages, {duplicated_count} duplicated across store versions / graph keys), all OK"
+                )
+            } else {
+                format!("{verified} store entries verified, all OK")
+            }
+        } else if duplicated_count > 0 {
             format!(
-                "{verified} store entries verified ({unique_coords} unique packages, {duplicated_count} duplicated across store versions / graph keys), all OK"
+                "{verified} store entries present ({unique_coords} unique packages, {duplicated_count} duplicated across store versions / graph keys; markers only — run `lpm store verify --deep` to verify file contents)"
             )
         } else {
-            format!("{verified} store entries verified, all OK")
+            format!(
+                "{verified} store entries present (markers only — run `lpm store verify --deep` to verify file contents)"
+            )
         };
         if deep && security_reanalyzed > 0 {
             msg.push_str(&format!(
@@ -1223,15 +1399,17 @@ fn run_verify(
                 "{verified} store entries verified, {security_mismatches} security analysis mismatch{} (fixed)",
                 if security_mismatches == 1 { "" } else { "es" }
             ));
-        } else {
+        } else if deep {
             install_ui::done_untrusted(&format!("Store verified · {msg}"));
+        } else {
+            install_ui::done_untrusted(&format!("Store presence checked · {msg}"));
         }
         if deep {
             // A clean exit doesn't attest to every byte on disk.
             eprintln!(
                 "  {}",
                 install_ui::dim(
-                    "Note: --deep compares linked v2 files with their store objects and re-hashes v3 CAS blobs; v1 directories and v2 objects themselves are checked by their markers only."
+                    "Note: --deep verifies v2 object snapshots, compares linked v2 files with their store objects, and re-hashes v3 CAS blobs; v1 directories are checked by their markers only."
                 )
             );
         }
@@ -1434,6 +1612,7 @@ fn list_v1_verify_entries(store: &PackageStore) -> Result<Vec<StoreVerifyEntry>,
             store_version: None,
             tree_digest: None,
             unshared: false,
+            local_virtual_store_root: None,
         });
     }
 
@@ -1510,6 +1689,7 @@ fn list_virtual_verify_entries(
                     store_version: Some(store_version),
                     tree_digest: meta.tree_digest,
                     unshared: meta.unshared,
+                    local_virtual_store_root: None,
                 });
             }
             Err(e) => {
@@ -1534,6 +1714,118 @@ fn list_virtual_verify_entries(
         issues,
         linked_directories,
     })
+}
+
+fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing {
+    let mut candidate_projects: Vec<std::path::PathBuf> =
+        lpm_common::known_projects::load(&lpm_root.known_projects())
+            .projects
+            .into_iter()
+            .map(|entry| entry.path)
+            .collect();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidate_projects.push(cwd);
+    }
+
+    let v2_paths = lpm_store::v2::StoreV2Paths::from_lpm_root(lpm_root);
+    let v3_paths = lpm_store::v2::StoreV2Paths::from_lpm_root_v3(lpm_root);
+    let mut visited_stores: HashSet<std::path::PathBuf> = HashSet::new();
+    let mut packages = Vec::new();
+    let mut issues = Vec::new();
+    let mut linked_directories = 0usize;
+
+    for project in candidate_projects {
+        let (store_root, _) = lpm_linker::v2::resolve_installed_virtual_store_root(&project);
+        let Ok(meta) = store_root.symlink_metadata() else {
+            continue;
+        };
+        if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+            continue;
+        }
+        let Ok(canonical_store) = store_root.canonicalize() else {
+            continue;
+        };
+        if !visited_stores.insert(canonical_store.clone()) {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&canonical_store) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let link_dir = entry.path();
+            let Ok(entry_meta) = link_dir.symlink_metadata() else {
+                continue;
+            };
+            if !entry_meta.is_dir() || lpm_common::is_symlink_or_junction(&entry_meta) {
+                continue;
+            }
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') || name_str == "node_modules" {
+                continue;
+            }
+            match lpm_store::v2::LinkMeta::read_from(&link_dir) {
+                Ok(meta) => {
+                    let pkg_dir = link_dir.join("node_modules").join(&meta.name);
+                    if meta.linked_directory {
+                        match std::fs::symlink_metadata(&pkg_dir) {
+                            Ok(md) if lpm_common::is_symlink_or_junction(&md) => {
+                                linked_directories += 1;
+                            }
+                            _ => issues.push(format!(
+                                "project-local link {} — linked entry is not a link to its folder",
+                                sanitize_for_terminal(&name_str),
+                            )),
+                        }
+                        continue;
+                    }
+                    let store_version = if meta.tree_digest.is_some()
+                        || (v3_paths
+                            .resolved_object_dir(&meta.source_sri)
+                            .is_ok_and(|p| p.is_dir())
+                            && !v2_paths
+                                .resolved_object_dir(&meta.source_sri)
+                                .is_ok_and(|p| p.is_dir()))
+                    {
+                        lpm_store::StoreVersion::V3
+                    } else {
+                        lpm_store::StoreVersion::V2
+                    };
+                    packages.push(StoreVerifyEntry {
+                        name: meta.name,
+                        version: meta.version,
+                        dir: pkg_dir,
+                        inline_integrity: Some(meta.source_sri),
+                        object_path: Some(meta.object_path),
+                        store_version: Some(store_version),
+                        tree_digest: meta.tree_digest,
+                        unshared: meta.unshared,
+                        local_virtual_store_root: Some(canonical_store.clone()),
+                    });
+                }
+                Err(e) => {
+                    issues.push(format!(
+                        "project-local link {} — sidecar unreadable: {}",
+                        sanitize_for_terminal(&name_str),
+                        sanitize_for_terminal(&e.to_string())
+                    ));
+                }
+            }
+        }
+    }
+    packages.sort_by(|a, b| {
+        (a.name.as_str(), a.version.as_str(), a.dir.as_path()).cmp(&(
+            &b.name,
+            &b.version,
+            b.dir.as_path(),
+        ))
+    });
+    issues.sort();
+    VirtualVerifyListing {
+        packages,
+        issues,
+        linked_directories,
+    }
 }
 
 fn list_virtual_object_paths(
@@ -2202,6 +2494,7 @@ mod tests {
             store_version: None,
             tree_digest: None,
             unshared: false,
+            local_virtual_store_root: None,
         }
     }
 
@@ -2424,5 +2717,187 @@ mod tests {
         assert!(
             serde_json::from_str::<PackageIdentityParseResult>(r#"{"name":"a", bad}"#).is_err()
         );
+    }
+
+    fn test_tarball_with_index(name: &str, version: &str) -> Vec<u8> {
+        use std::io::Write;
+
+        let mut tar_data = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_data);
+            let pkg_json = format!(r#"{{"name":"{name}","version":"{version}"}}"#);
+            for (entry_path, content) in [
+                ("package/package.json", pkg_json.as_bytes()),
+                ("package/index.js", b"module.exports = 'original';\n"),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(content.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, entry_path, content)
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(&tar_data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn seed_self_adopted_v2_entry(
+        lpm_root: &LpmRoot,
+        name: &str,
+        version: &str,
+        link_key: &str,
+        digest_hex: &str,
+    ) -> (String, String, std::path::PathBuf, std::path::PathBuf) {
+        use lpm_store::v2::link_meta::LinkMeta;
+
+        let store_v2 = lpm_store::v2::Store::from_lpm_root_with_object_integrity_policy(
+            lpm_root,
+            lpm_store::v2::ObjectIntegrityPolicy::Tree,
+        );
+        let tarball = test_tarball_with_index(name, version);
+        let sri = lpm_store::compute_sri_hash(&tarball);
+        let object_path = store_v2.paths().relative_object_path(&sri).unwrap();
+        let segment = object_path.strip_prefix("objects/").unwrap().to_string();
+        let object_dir = store_v2.paths().objects_root().join(&segment);
+        store_v2.extract_object(&sri, &tarball).unwrap();
+
+        let link_dir = store_v2.paths().links_root().join(link_key);
+        let pkg_dir = link_dir.join("node_modules").join(name);
+        std::fs::create_dir_all(pkg_dir.parent().unwrap()).unwrap();
+        std::fs::rename(&object_dir, &pkg_dir).unwrap();
+
+        let rel_pkg_dir = format!("links/{link_key}/node_modules/{name}");
+        let record_path = store_v2
+            .paths()
+            .objects_root()
+            .join(".lpm-object-meta")
+            .join(format!("{segment}.json"));
+        let mut record_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&record_path).unwrap()).unwrap();
+        record_json["adopted_link_pkg_dir"] = serde_json::json!(rel_pkg_dir);
+        record_json["adopted_link_graph_key_digest"] = serde_json::json!(digest_hex);
+        std::fs::write(&record_path, serde_json::to_vec(&record_json).unwrap()).unwrap();
+
+        let now = lpm_common::Timestamp::now();
+        let meta: LinkMeta = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "graph_key": link_key,
+            "graph_key_digest_hex": digest_hex,
+            "name": name,
+            "version": version,
+            "source_sri": sri,
+            "object_path": object_path,
+            "deps": [],
+            "platform": { "os": "darwin", "cpu": "arm64", "libc": null },
+            "created_at": now,
+            "last_referenced_at": now,
+        }))
+        .unwrap();
+        meta.write_to(&link_dir).unwrap();
+
+        (sri, segment, link_dir, pkg_dir)
+    }
+
+    #[test]
+    fn store_verify_deep_detects_same_size_same_mtime_tampering_in_self_adopted_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_root = LpmRoot::from_dir(tmp.path());
+        let store = PackageStore::from_root(&lpm_root);
+        let digest_hex = "a".repeat(64);
+        let link_key = "adopted-pkg@1.0.0+aaaaaaaaaaaaaaaa";
+        let (sri, segment, link_dir, pkg_dir) =
+            seed_self_adopted_v2_entry(&lpm_root, "adopted-pkg", "1.0.0", link_key, &digest_hex);
+
+        // Untampered self-adopted object passes both link check and content-rehashed deep verify.
+        let store_v2 = lpm_store::v2::Store::from_lpm_root(&lpm_root);
+        assert_eq!(
+            store_v2
+                .link_entry_files(&link_dir, "adopted-pkg", &sri)
+                .unwrap(),
+            Some(lpm_store::v2::LinkEntryFiles::Kept)
+        );
+        let clean = store_v2.verify_adopted_object_deep(&segment).unwrap();
+        assert!(clean.content_rehashed);
+        assert!(clean.issue.is_none());
+        run_verify(&lpm_root, &store, true, false, true)
+            .expect("untampered self-adopted object must pass deep verify");
+
+        let index_path = pkg_dir.join("index.js");
+        let original = std::fs::read(&index_path).unwrap();
+        let orig_mtime = std::fs::metadata(&index_path).unwrap().modified().unwrap();
+        let mut tampered = vec![b'X'; original.len()];
+        if tampered == original {
+            tampered[0] = b'Y';
+        }
+        std::fs::write(&index_path, &tampered).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&index_path)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+
+        let tampered_outcome = store_v2.verify_adopted_object_deep(&segment).unwrap();
+        assert!(tampered_outcome.content_rehashed);
+        assert!(
+            tampered_outcome
+                .issue
+                .as_deref()
+                .is_some_and(|issue| issue.contains("differ from recorded tree digest")),
+            "verify_adopted_object_deep must re-hash file bytes and catch tampering: {tampered_outcome:?}"
+        );
+
+        let err = run_verify(&lpm_root, &store, true, false, true).expect_err(
+            "store verify --deep must catch same-size/same-mtime tampering in self-adopted objects",
+        );
+        assert!(matches!(err, LpmError::ExitCode(1)));
+    }
+
+    #[test]
+    fn store_verify_deep_detects_redirected_link_sidecar_for_self_adopted_object() {
+        use lpm_store::v2::link_meta::LinkMeta;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_root = LpmRoot::from_dir(tmp.path());
+        let store = PackageStore::from_root(&lpm_root);
+        let store_v2 = lpm_store::v2::Store::from_lpm_root(&lpm_root);
+
+        let digest_hex = "b".repeat(64);
+        let link_key = "redir-pkg@1.0.0+bbbbbbbbbbbbbbbb";
+        let (_sri_a, _seg_a, link_dir, _pkg_dir) =
+            seed_self_adopted_v2_entry(&lpm_root, "redir-pkg", "1.0.0", link_key, &digest_hex);
+
+        // Extract a second valid object whose tree bytes match `redir-pkg@1.0.0`
+        // under a different `source_sri`, then redirect the link sidecar to it.
+        let alt_sri = lpm_store::compute_sri_hash(b"alternate-valid-object-sri");
+        let alt_object_path = store_v2.paths().relative_object_path(&alt_sri).unwrap();
+        store_v2
+            .extract_object(&alt_sri, &test_tarball_with_index("redir-pkg", "1.0.0"))
+            .unwrap();
+
+        let now = lpm_common::Timestamp::now();
+        let redirected_meta: LinkMeta = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "graph_key": link_key,
+            "graph_key_digest_hex": digest_hex,
+            "name": "redir-pkg",
+            "version": "1.0.0",
+            "source_sri": alt_sri,
+            "object_path": alt_object_path,
+            "deps": [],
+            "platform": { "os": "darwin", "cpu": "arm64", "libc": null },
+            "created_at": now,
+            "last_referenced_at": now,
+        }))
+        .unwrap();
+        redirected_meta.write_to(&link_dir).unwrap();
+
+        let err = run_verify(&lpm_root, &store, true, false, true)
+            .expect_err("store verify --deep must fail when an adopted link sidecar is redirected to another source_sri");
+        assert!(matches!(err, LpmError::ExitCode(1)));
     }
 }

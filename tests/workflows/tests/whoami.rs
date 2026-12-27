@@ -19,8 +19,8 @@ async fn whoami_human_output_uses_slim_logged_out_guidance() {
         .expect("failed to run lpm whoami");
 
     assert!(
-        output.status.success(),
-        "logged-out whoami must exit 0, stdout:\n{}\nstderr:\n{}",
+        !output.status.success(),
+        "logged-out whoami must exit non-zero consistently with --json, stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );

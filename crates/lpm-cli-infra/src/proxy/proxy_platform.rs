@@ -42,8 +42,16 @@ pub(super) fn install_proxy_service_platform(spec: &ProxyServiceSpec) -> Result<
             .arg(&plist_path),
     )?;
     run_checked(Command::new("launchctl").args(["enable", &target]))?;
-    run_checked(Command::new("launchctl").args(["kickstart", "-k", &target]))?;
+    run_checked(Command::new("launchctl").args(macos_launchctl_kickstart_args(&target)))?;
     Ok(())
+}
+
+/// Starts a bootstrapped launchd service without killing a freshly `RunAtLoad`-started
+/// instance (passing `-k` immediately after `bootstrap` triggers launchd's 10s
+/// `ThrottleInterval` delay).
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn macos_launchctl_kickstart_args(target: &str) -> [&str; 2] {
+    ["kickstart", target]
 }
 
 /// Removes the user service, and says whether there was one.
@@ -646,7 +654,11 @@ pub(super) fn install_privileged_forwarder_platform(
             .arg(&spec.service_path),
     )?;
     run_checked_inherited(privileged_command(sudo).args(["launchctl", "enable", &target]))?;
-    run_checked_inherited(privileged_command(sudo).args(["launchctl", "kickstart", "-k", &target]))
+    run_checked_inherited(
+        privileged_command(sudo)
+            .arg("launchctl")
+            .args(macos_launchctl_kickstart_args(&target)),
+    )
 }
 
 #[cfg(target_os = "macos")]

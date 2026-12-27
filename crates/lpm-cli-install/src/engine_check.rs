@@ -928,7 +928,14 @@ fn enforce_root_with_policy(
     // nothing to do with the engines block. Silenced under `--json`
     // so the stdout JSON contract stays clean; automation pulls the
     // same signals from `lpm doctor --json`.
-    emit_manifest_compat_warnings(root_pkg, policy.json_output);
+    emit_manifest_compat_warnings(&policy.script_cwd, root_pkg, policy.json_output);
+
+    if let Some(unhonored) = unhonored_workspace_yaml_patches(&policy.script_cwd, root_pkg) {
+        return Err(LpmError::Config(format!(
+            "pnpm-workspace.yaml declares `patchedDependencies` ({}) that LPM cannot apply without integrity-pinned `lpm.patchedDependencies`; run `lpm migrate` to translate them or re-author them with `lpm patch`",
+            unhonored.join(", ")
+        )));
+    }
 
     if root_pkg.engines.is_empty() {
         return Ok(());
@@ -1113,7 +1120,124 @@ fn compatible_node_selector_hint(required: &str) -> String {
 /// where each issue lands as a `Check::warn` with its stable code.
 ///
 /// Renders each issue as a slim warning plus a dimmed `fix:` detail row.
-fn emit_manifest_compat_warnings(pkg: &PackageJson, json_output: bool) {
+fn normalize_patch_rel_path(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./");
+    if trimmed.len() == normalized.len() {
+        normalized
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn pnpm_patch_entry_is_mirrored(project_dir: &Path, pkg: &PackageJson, key: &str) -> bool {
+    let Some(pnpm_path) = pkg
+        .pnpm
+        .as_ref()
+        .and_then(|p| p.patched_dependencies.as_object())
+        .and_then(|m| m.get(key))
+        .and_then(|v| v.as_str())
+    else {
+        return false;
+    };
+    let lpm_patches = pkg.lpm.as_ref().map(|l| &l.patched_dependencies);
+    let cleaned_key = key.split('(').next().unwrap_or(key);
+    let Some(entry) = lpm_patches.and_then(|m| {
+        m.get(key)
+            .or_else(|| (cleaned_key != key).then(|| m.get(cleaned_key)).flatten())
+    }) else {
+        return false;
+    };
+    let norm_lpm = normalize_patch_rel_path(&entry.path);
+    let norm_pnpm = normalize_patch_rel_path(pnpm_path);
+    if norm_lpm == norm_pnpm {
+        return true;
+    }
+    // `lpm migrate` copies custom-named YAML patches into `patches/<safe_key>.patch`
+    // while recording integrity; compare via the capability-confined, regular-file,
+    // size-capped helper so unsafe paths, symlinks, and device/FIFO nodes fail closed.
+    let lpm_hash = crate::patch_fs::patch_artifact_sha256(project_dir, &norm_lpm).ok();
+    let pnpm_hash = crate::patch_fs::patch_artifact_sha256(project_dir, &norm_pnpm).ok();
+    matches!((lpm_hash, pnpm_hash), (Some(a), Some(b)) if a == b)
+}
+
+fn unhonored_workspace_yaml_patches(project_dir: &Path, pkg: &PackageJson) -> Option<Vec<String>> {
+    if pkg.workspace_yaml_patched_dependency_keys.is_empty() {
+        return None;
+    }
+    let mut entries: Vec<String> = pkg
+        .workspace_yaml_patched_dependency_keys
+        .iter()
+        .filter(|key| !pnpm_patch_entry_is_mirrored(project_dir, pkg, key))
+        .cloned()
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort();
+    Some(entries)
+}
+
+pub fn filter_manifest_compat_issues(
+    project_dir: &Path,
+    pkg: &PackageJson,
+) -> Vec<lpm_workspace::ManifestCompatIssue> {
+    pkg.manifest_compat_issues()
+        .into_iter()
+        .filter_map(|mut issue| {
+            if issue.code != "pnpm_patches_drift" {
+                return Some(issue);
+            }
+            let remaining: Vec<String> = issue
+                .entries
+                .iter()
+                .filter(|key| !pnpm_patch_entry_is_mirrored(project_dir, pkg, key))
+                .cloned()
+                .collect();
+            if remaining.is_empty() {
+                return None;
+            }
+            if remaining.len() != issue.entries.len() {
+                let all_from_yaml = remaining
+                    .iter()
+                    .all(|k| pkg.workspace_yaml_patched_dependency_keys.contains(k));
+                let any_from_yaml = remaining
+                    .iter()
+                    .any(|k| pkg.workspace_yaml_patched_dependency_keys.contains(k));
+                let preview = if remaining.len() <= 3 {
+                    remaining.join(", ")
+                } else {
+                    format!(
+                        "{}, and {} more",
+                        remaining[..3].join(", "),
+                        remaining.len() - 3
+                    )
+                };
+                let plural = if remaining.len() == 1 { "y" } else { "ies" };
+                issue.detail = if all_from_yaml {
+                    format!(
+                        "pnpm-workspace.yaml has {} `patchedDependencies` entr{plural} that LPM doesn't honor: {preview}",
+                        remaining.len()
+                    )
+                } else if any_from_yaml {
+                    format!(
+                        "package.json and pnpm-workspace.yaml have {} `patchedDependencies` entr{plural} that LPM doesn't honor: {preview}",
+                        remaining.len()
+                    )
+                } else {
+                    format!(
+                        "package.json has {} `pnpm.patchedDependencies` entr{plural} that LPM doesn't honor: {preview}",
+                        remaining.len()
+                    )
+                };
+                issue.entries = remaining;
+            }
+            Some(issue)
+        })
+        .collect()
+}
+
+fn emit_manifest_compat_warnings(project_dir: &Path, pkg: &PackageJson, json_output: bool) {
     if json_output {
         return;
     }
@@ -1122,7 +1246,7 @@ fn emit_manifest_compat_warnings(pkg: &PackageJson, json_output: bool) {
     // is reported once per process instead of once per target.
     static EMITTED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> =
         std::sync::OnceLock::new();
-    for issue in pkg.manifest_compat_issues() {
+    for issue in filter_manifest_compat_issues(project_dir, pkg) {
         let first_emission = EMITTED
             .get_or_init(Default::default)
             .lock()
@@ -1648,6 +1772,168 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(reusing.constrained_freshness_key(), "1:20.11.0");
+    }
+
+    #[test]
+    fn workspace_yaml_patch_guard_accepts_migrated_canonical_patch_copy_and_rejects_unmigrated() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("vendor-patches")).unwrap();
+        fs::create_dir_all(dir.path().join("patches")).unwrap();
+        let patch_bytes = b"--- a/index.js\n+++ b/index.js\n";
+        fs::write(
+            dir.path().join("vendor-patches/ms-custom.patch"),
+            patch_bytes,
+        )
+        .unwrap();
+        fs::write(dir.path().join("patches/ms@2.1.3.patch"), patch_bytes).unwrap();
+        fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "patchedDependencies:\n  ms@2.1.3: ./vendor-patches/ms-custom.patch\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("package.json"),
+            serde_json::json!({
+                "name": "app",
+                "version": "1.0.0",
+                "lpm": {
+                    "patchedDependencies": {
+                        "ms@2.1.3": {
+                            "path": "patches/ms@2.1.3.patch",
+                            "integrity": "sha256-0000000000000000000000000000000000000000000000000000000000000000"
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut pkg = lpm_workspace::read_package_json(&dir.path().join("package.json")).unwrap();
+        lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(dir.path(), &mut pkg)
+            .unwrap();
+        assert!(
+            unhonored_workspace_yaml_patches(dir.path(), &pkg).is_none(),
+            "byte-identical migrated patch copy must satisfy the pnpm-workspace.yaml patch guard"
+        );
+        assert!(
+            !filter_manifest_compat_issues(dir.path(), &pkg)
+                .iter()
+                .any(|issue| issue.code == "pnpm_patches_drift"),
+            "byte-identical migrated patch copy must suppress misleading pnpm_patches_drift warning"
+        );
+
+        // Drift in the YAML patch must fail closed and keep the drift warning.
+        fs::write(
+            dir.path().join("vendor-patches/ms-custom.patch"),
+            b"--- a/index.js\n+++ b/index.js\n+drift\n",
+        )
+        .unwrap();
+        assert_eq!(
+            unhonored_workspace_yaml_patches(dir.path(), &pkg),
+            Some(vec!["ms@2.1.3".to_string()])
+        );
+        assert!(
+            filter_manifest_compat_issues(dir.path(), &pkg)
+                .iter()
+                .any(|issue| issue.code == "pnpm_patches_drift"),
+            "drifted patch content must still emit pnpm_patches_drift"
+        );
+    }
+
+    #[test]
+    fn workspace_yaml_patch_comparison_rejects_traversal_absolute_and_symlink_paths() {
+        let outside = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let patch_bytes = b"--- a/index.js\n+++ b/index.js\n";
+        let outside_patch = outside.path().join("outside.patch");
+        fs::write(&outside_patch, patch_bytes).unwrap();
+        fs::create_dir_all(project.path().join("patches")).unwrap();
+        fs::write(project.path().join("patches/ms@2.1.3.patch"), patch_bytes).unwrap();
+
+        let make_pkg = |yaml_path: &str| {
+            fs::write(
+                project.path().join("pnpm-workspace.yaml"),
+                format!("patchedDependencies:\n  ms@2.1.3: {yaml_path:?}\n"),
+            )
+            .unwrap();
+            fs::write(
+                project.path().join("package.json"),
+                serde_json::json!({
+                    "name": "app",
+                    "version": "1.0.0",
+                    "lpm": {
+                        "patchedDependencies": {
+                            "ms@2.1.3": {
+                                "path": "patches/ms@2.1.3.patch",
+                                "integrity": "sha256-0000000000000000000000000000000000000000000000000000000000000000"
+                            }
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let mut pkg =
+                lpm_workspace::read_package_json(&project.path().join("package.json")).unwrap();
+            lpm_workspace::merge_standalone_pnpm_workspace_package_extensions(
+                project.path(),
+                &mut pkg,
+            )
+            .unwrap();
+            pkg
+        };
+
+        // 1. Absolute path to byte-identical outside file must be rejected.
+        let abs_pkg = make_pkg(&outside_patch.to_string_lossy());
+        assert_eq!(
+            unhonored_workspace_yaml_patches(project.path(), &abs_pkg),
+            Some(vec!["ms@2.1.3".to_string()])
+        );
+
+        // 2. Parent traversal to byte-identical file must be rejected.
+        let traversal_pkg = make_pkg("../outside.patch");
+        assert_eq!(
+            unhonored_workspace_yaml_patches(project.path(), &traversal_pkg),
+            Some(vec!["ms@2.1.3".to_string()])
+        );
+
+        // 3. Symlink inside the project to a byte-identical file must be rejected.
+        #[cfg(unix)]
+        {
+            let link_path = project.path().join("patches/linked.patch");
+            std::os::unix::fs::symlink(project.path().join("patches/ms@2.1.3.patch"), &link_path)
+                .unwrap();
+            let symlink_pkg = make_pkg("patches/linked.patch");
+            assert_eq!(
+                unhonored_workspace_yaml_patches(project.path(), &symlink_pkg),
+                Some(vec!["ms@2.1.3".to_string()])
+            );
+        }
+
+        // 4. Device file (`/dev/zero`) and in-project FIFO must fail immediately
+        //    without hanging or OOMing.
+        #[cfg(unix)]
+        {
+            let dev_zero_pkg = make_pkg("/dev/zero");
+            assert_eq!(
+                unhonored_workspace_yaml_patches(project.path(), &dev_zero_pkg),
+                Some(vec!["ms@2.1.3".to_string()])
+            );
+
+            let fifo_path = project.path().join("patches/pipe.patch");
+            if std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .is_ok_and(|status| status.success())
+            {
+                let fifo_pkg = make_pkg("patches/pipe.patch");
+                assert_eq!(
+                    unhonored_workspace_yaml_patches(project.path(), &fifo_pkg),
+                    Some(vec!["ms@2.1.3".to_string()])
+                );
+            }
+        }
     }
 
     #[test]

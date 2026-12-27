@@ -26,7 +26,6 @@ lpm-runtime = { workspace = true }
 lpm-sandbox = { workspace = true }
 lpm-semver = { workspace = true }
 lpm-sessions = { workspace = true }
-lpm-sigstore = { workspace = true }
 lpm-task = { workspace = true }
 lpm-tunnel = { workspace = true }
 base64 = { workspace = true }
@@ -76,7 +75,6 @@ test-support = []
 [dev-dependencies]
 lpm-cli-test-support = { workspace = true }
 lpm-common = { workspace = true, features = ["test-support"] }
-lpm-sigstore = { workspace = true, features = ["test-support"] }
 lpm-workspace = { workspace = true }
 insta = { version = "1", features = ["json"] }
 rcgen = { version = "0.14", default-features = false, features = ["pem", "aws_lc_rs", "x509-parser"] }

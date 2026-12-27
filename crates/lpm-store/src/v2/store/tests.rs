@@ -8284,6 +8284,168 @@ fn ensure_store_tier_dir_locked_once_detects_symlink_replacement_after_caching()
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn ensure_store_tier_dir_locked_validates_ancestors_before_creating_missing_directories() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let victim = parent.path().join("victim");
+    std::fs::create_dir_all(lpm_root.join("store/v2")).unwrap();
+    std::fs::create_dir_all(&victim).unwrap();
+    std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&victim, lpm_root.join("store/v2/poison")).unwrap();
+
+    let escaped_leaf = lpm_root.join("store/v2/poison/nested");
+    let err =
+        crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &escaped_leaf)
+            .expect_err("symlinked intermediate store directory must be refused before creation");
+    assert!(
+        matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR)),
+        "expected ELOOP/ENOTDIR, got: {err:?}"
+    );
+    assert!(
+        !victim.join("nested").exists(),
+        "DirBuilder must never traverse an intermediate symlink before ancestor validation"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&victim)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn invalidate_hardened_store_tier_clears_ancestor_cache_for_recovery_retries() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let tier = lpm_root.join("store/v2/locks");
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &tier).unwrap();
+
+    let v2 = lpm_root.join("store/v2");
+    std::fs::set_permissions(&v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Without invalidation, the ancestor cache skips re-walking `store/v2`.
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &tier).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&v2).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // After invalidation, recovery retries must re-validate and re-tighten ancestors.
+    crate::v2::fs_util::invalidate_hardened_store_tier(&tier);
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &tier).unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&v2).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cached_store_tier_identity_mismatch_evicts_ancestor_cache_and_retightens_ancestors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let v2 = lpm_root.join("store/v2");
+    let ensure_tier = v2.join("objects");
+    let harden_tier = v2.join("links");
+
+    // Populate both tier caches and the ancestor cache.
+    crate::v2::fs_util::ensure_store_tier_dir_locked_once_for_root(Some(&lpm_root), &ensure_tier)
+        .unwrap();
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &harden_tier)
+        .unwrap();
+    assert!(
+        crate::v2::fs_util::harden_store_tier_once_if_present_for_root(
+            Some(&lpm_root),
+            &harden_tier
+        )
+        .unwrap()
+    );
+
+    // Widening `ensure_tier` triggers an identity mismatch in `ensure_store_tier_dir_locked_once`,
+    // which must evict the ancestor cache and re-tighten `store/v2`.
+    std::fs::set_permissions(&v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&ensure_tier, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::v2::fs_util::ensure_store_tier_dir_locked_once_for_root(Some(&lpm_root), &ensure_tier)
+        .unwrap();
+    assert_eq!(
+        std::fs::symlink_metadata(&v2).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&ensure_tier)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+
+    // Replacing `harden_tier` with a new inode (even already 0o700) triggers an identity mismatch
+    // in `harden_store_tier_once_if_present`, which must also evict the ancestor cache.
+    std::fs::set_permissions(&v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let replacement = v2.join("links-new");
+    std::fs::create_dir(&replacement).unwrap();
+    std::fs::set_permissions(&replacement, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir(&harden_tier).unwrap();
+    std::fs::rename(&replacement, &harden_tier).unwrap();
+    assert!(
+        crate::v2::fs_util::harden_store_tier_once_if_present_for_root(
+            Some(&lpm_root),
+            &harden_tier
+        )
+        .unwrap()
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&v2).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_store_tier_dir_locked_allows_user_owned_symlinked_store_root() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let parent = tempfile::tempdir().unwrap();
+    let lpm_root = parent.path().join("lpm-home");
+    let external_store = parent.path().join("external-store");
+    std::fs::create_dir_all(&lpm_root).unwrap();
+    std::fs::create_dir_all(&external_store).unwrap();
+    std::fs::set_permissions(&external_store, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&external_store, lpm_root.join("store")).unwrap();
+
+    let objects = lpm_root.join("store/v2/objects");
+    crate::v2::fs_util::ensure_store_tier_dir_locked_for_root(Some(&lpm_root), &objects).unwrap();
+
+    assert_eq!(
+        std::fs::symlink_metadata(&external_store)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(external_store.join("v2/objects"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+}
+
 #[test]
 fn shallow_guard_refresh_skips_rewriting_snapshot_while_mtimes_are_racily_clean() {
     let dir = tempfile::tempdir().unwrap();
@@ -13675,4 +13837,1054 @@ fn record_warm_link_entry_prefers_embedded_snapshot_over_stale_standalone() {
         reopened2.try_warm_link_hit(&key, &sri, &[]).is_some(),
         "guarded standalone snapshot should certify when no embedded snapshot is present"
     );
+}
+
+#[test]
+fn iter_all_object_entries_for_verify_skips_staging_directories() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tar = build_test_tarball(&[
+        ("package.json", br#"{"name":"stage-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tar);
+    store.extract_object(&sri, &tar).unwrap();
+
+    let objects_root = store.paths().objects_root();
+    let expected_segment = store
+        .paths()
+        .relative_object_path(&sri)
+        .unwrap()
+        .strip_prefix("objects/")
+        .unwrap()
+        .to_string();
+    let staging_name = format!("{expected_segment}.tmp.0123456789abcdef");
+    std::fs::create_dir_all(objects_root.join(&staging_name)).unwrap();
+    std::fs::create_dir_all(objects_root.join("corrupt-entry")).unwrap();
+
+    let segments: Vec<String> = store
+        .iter_all_object_entries_for_verify()
+        .unwrap()
+        .into_iter()
+        .map(|(_, segment)| segment)
+        .collect();
+    assert!(
+        !segments.contains(&staging_name),
+        "active/leftover staging dir must not be flagged as a corrupt object entry: {segments:?}"
+    );
+    assert!(segments.contains(&expected_segment));
+    assert!(segments.contains(&"corrupt-entry".to_string()));
+}
+
+#[test]
+fn all_adopted_object_record_segments_for_verify_ignores_unpublished_orphan_but_flags_corrupt_and_adopted_records()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let objects_root = store.paths().objects_root();
+    let metadata_root = objects_root.join(super::super::integrity::OBJECT_METADATA_DIR);
+    std::fs::create_dir_all(&metadata_root).unwrap();
+
+    let snapshot = super::super::integrity::TreeSnapshot::for_object_tree(
+        super::super::tree_hash::TreeContentSchema::SequentialV1,
+        &format!("sha256-{}", "1".repeat(64)),
+        &format!("sha256-{}", "2".repeat(64)),
+        &format!("sha256-{}", "3".repeat(64)),
+    );
+
+    // 1. Valid unpublished non-adopted orphan record written before publish.
+    let orphan_sri = crate::compute_sri_hash(b"orphan-unpublished");
+    let orphan_dir = store.paths().object_dir(&orphan_sri).unwrap();
+    let orphan_segment = orphan_dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let orphan_record = ObjectRecord::new(
+        &orphan_sri,
+        source_object_integrity(&orphan_sri),
+        snapshot.clone(),
+    );
+    write_object_record_before_publish(&orphan_dir, &orphan_record).unwrap();
+
+    // 2. Corrupt/malformed record file.
+    std::fs::write(metadata_root.join("corrupt-seg.json"), b"{not valid json").unwrap();
+
+    // 3. Adopted record pointing to a missing link entry.
+    let adopted_sri = crate::compute_sri_hash(b"adopted-missing-link");
+    let adopted_dir = store.paths().object_dir(&adopted_sri).unwrap();
+    let adopted_segment = adopted_dir
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let mut adopted_record = ObjectRecord::new(
+        &adopted_sri,
+        source_object_integrity(&adopted_sri),
+        snapshot.clone(),
+    );
+    adopted_record.adopted_link_pkg_dir =
+        Some("links/missing-key/node_modules/missing-pkg".to_string());
+    write_object_record_before_publish(&adopted_dir, &adopted_record).unwrap();
+
+    // 4. Non-adopted record whose source_sri does not match its filename segment.
+    let mismatch_record =
+        ObjectRecord::new(&orphan_sri, source_object_integrity(&orphan_sri), snapshot);
+    let mismatch_dir = objects_root.join("wrong-segment-name");
+    write_object_record_before_publish(&mismatch_dir, &mismatch_record).unwrap();
+
+    let segments = store
+        .all_adopted_object_record_segments_for_verify()
+        .unwrap();
+    assert!(
+        !segments.contains(&orphan_segment),
+        "unpublished non-adopted orphan record is GC garbage and must not be flagged: {segments:?}"
+    );
+    assert!(segments.contains(&"corrupt-seg".to_string()));
+    assert!(segments.contains(&adopted_segment));
+    assert!(segments.contains(&"wrong-segment-name".to_string()));
+
+    assert!(
+        store
+            .verify_adopted_object_deep("corrupt-seg")
+            .unwrap()
+            .issue
+            .is_some()
+    );
+    assert!(
+        store
+            .verify_adopted_object_deep(&adopted_segment)
+            .unwrap()
+            .issue
+            .is_some()
+    );
+    assert!(
+        store
+            .verify_adopted_object_deep("wrong-segment-name")
+            .unwrap()
+            .issue
+            .is_some()
+    );
+}
+
+#[test]
+fn force_reverify_atomically_replaces_tampered_object_and_rejects_corrupt_offline_restage() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let authentic = b"authentic-store-bytes-v1";
+    let tampered = b"corrupted-store-bytes-v1";
+    assert_eq!(authentic.len(), tampered.len());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-heal","version":"1.0.0"}"#,
+        ),
+        ("index.js", authentic),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    let key = arc_key("force-heal", "1.0.0");
+    let first = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: obj_path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    let pkg_dir = link_entry_package_dir(&first.link_dir, &key);
+    assert_eq!(std::fs::read(pkg_dir.join("index.js")).unwrap(), authentic);
+
+    // Same-length in-place tamper of the pristine store object (or adopted tree).
+    if obj_path.join("index.js").is_file() {
+        std::fs::write(obj_path.join("index.js"), tampered).unwrap();
+    }
+    std::fs::write(pkg_dir.join("index.js"), tampered).unwrap();
+
+    // 1. Offline force_reverify without fresh extract must fail closed.
+    let force_store = store
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let offline_err = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri.clone(),
+            object_dir: obj_path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .expect_err("offline force_reverify must reject tampered store object");
+    assert!(
+        offline_err.to_string().contains("lpm install --force"),
+        "expected remediation hint, got: {offline_err}"
+    );
+
+    // 2. Online force_reverify re-extracts and atomically replaces the tampered object,
+    // then restages the link entry back to authentic bytes.
+    let (healed_obj, _, _) = force_store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    assert_eq!(
+        std::fs::read(healed_obj.join("index.js")).unwrap(),
+        authentic,
+        "force_reverify extract must atomically replace tampered object directory"
+    );
+    let healed_entry = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key),
+            source_sri: sri,
+            object_dir: healed_obj,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(healed_entry.freshly_populated);
+    assert_eq!(
+        std::fs::read(link_entry_package_dir(&healed_entry.link_dir, &key).join("index.js"))
+            .unwrap(),
+        authentic
+    );
+}
+
+#[test]
+fn with_force_reverify_preserves_verified_sris_across_true_clones_and_resets_on_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"force-set","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let force_store = store.with_force_reverify(true);
+    force_store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    assert!(
+        force_store.is_force_verified_sri(&sri),
+        "extract under force_reverify must record verified SRI"
+    );
+
+    let cloned_force = force_store.clone().with_force_reverify(true);
+    assert!(
+        cloned_force.is_force_verified_sri(&sri),
+        "re-applying with_force_reverify(true) must preserve verified_force_sris Arc"
+    );
+    cloned_force.note_force_verified_sri("sha512-shared-arc-check");
+    assert!(
+        force_store.is_force_verified_sri("sha512-shared-arc-check"),
+        "cloned force store must share the same verified_force_sris Arc"
+    );
+
+    let cleared = cloned_force.with_force_reverify(false);
+    assert!(
+        !cleared.is_force_verified_sri(&sri),
+        "disabling force_reverify must reset verified_force_sris"
+    );
+}
+
+#[test]
+fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces_without_deadlock()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-swap","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'original';\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    let record_path = object_record_path(&obj_path).unwrap();
+    let original_record_bytes = std::fs::read(&record_path).unwrap();
+
+    // Force-publish with a missing staged tmp_dir fails the rename swap; the
+    // existing object directory and its `<sri>.json` record must remain intact.
+    let force_store = store.with_force_reverify(true);
+    let missing_tmp = dir.path().join("nonexistent-staged-tmp");
+    let fake_staged = StagedTreeDigests {
+        integrities: TreeIntegrities {
+            content: "sha512-fake-failed-swap".to_string(),
+            metadata: "sha512-fake-failed-meta".to_string(),
+            metadata_no_ctime: "sha512-fake-failed-meta-no-ctime".to_string(),
+            stats: ObjectTreeStats::default(),
+            content_schema: TreeContentSchema::EntryDigestV2,
+        },
+        clone_preserved: None,
+    };
+    let err = force_store
+        .publish_staged_object(
+            &missing_tmp,
+            obj_path.clone(),
+            &sri,
+            ObjectIntegrityPolicy::Source,
+            fake_staged,
+            None,
+            StageTimings::default(),
+        )
+        .expect_err("failed force swap must return an error");
+    assert!(err.to_string().contains("--force"), "unexpected err: {err}");
+    assert_eq!(
+        std::fs::read(obj_path.join("index.js")).unwrap(),
+        b"module.exports = 'original';\n"
+    );
+    assert_eq!(
+        std::fs::read(&record_path).unwrap(),
+        original_record_bytes,
+        "failed force swap must not rewrite <sri>.json before rename succeeds"
+    );
+
+    // Removing the existing record before a real force re-extract must settle
+    // atomically while holding the exclusive adopt lock without self-deadlock.
+    std::fs::remove_file(&record_path).unwrap();
+    let (replaced_path, _, _) = force_store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    assert_eq!(replaced_path, obj_path);
+    assert!(record_path.is_file());
+    assert_eq!(
+        std::fs::read(replaced_path.join("index.js")).unwrap(),
+        b"module.exports = 'original';\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_project_link_tree_accepts_owner_writable_copy_and_rejects_other_mode_or_sidecar_changes()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        temp.path().join("store"),
+        ObjectIntegrityPolicy::Tree,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"demo","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 42;\n"),
+        ("bin/cli.js", b"#!/usr/bin/env node\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_dir, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    // Simulate a read-only global store object (`0o444` / `0o555`) with matching tree record.
+    std::fs::set_permissions(
+        obj_dir.join("package.json"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        obj_dir.join("index.js"),
+        std::fs::Permissions::from_mode(0o444),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        obj_dir.join("bin/cli.js"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    let updated_tree = crate::v2::tree_hash::compute_object_tree_integrities(&obj_dir).unwrap();
+    let mut record = read_object_record(&obj_dir).unwrap();
+    record.object_integrity = updated_tree.content.clone();
+    record.tree_snapshot = TreeSnapshot::of_object_tree(&updated_tree);
+    replace_object_record(&obj_dir, &record).unwrap();
+
+    let live_pkg = temp
+        .path()
+        .join("project/node_modules/.lpm/demo@1.0.0+0123456789abcdef/node_modules/demo");
+    std::fs::create_dir_all(live_pkg.join("bin")).unwrap();
+    std::fs::write(
+        live_pkg.join("package.json"),
+        br#"{"name":"demo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(live_pkg.join("index.js"), b"module.exports = 42;\n").unwrap();
+    std::fs::write(live_pkg.join("bin/cli.js"), b"#!/usr/bin/env node\n").unwrap();
+    std::fs::set_permissions(
+        live_pkg.join("package.json"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        live_pkg.join("index.js"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        live_pkg.join("bin/cli.js"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    assert!(
+        store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "detached owner-writable copy (0o644/0o755) must match read-only store object (0o444/0o555)"
+    );
+
+    // Non-owner-write mode change (+x on a non-executable file) must fail verification.
+    std::fs::set_permissions(
+        live_pkg.join("index.js"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "unexpected execute bit on copied file must fail pristine verification"
+    );
+    std::fs::set_permissions(
+        live_pkg.join("index.js"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+
+    // Arbitrary `.lpm-*` root file must NOT be silently ignored.
+    std::fs::write(live_pkg.join(".lpm-injected"), b"evil").unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "unknown .lpm-* root file must fail pristine verification"
+    );
+    std::fs::remove_file(live_pkg.join(".lpm-injected")).unwrap();
+
+    // Content tamper must fail verification.
+    std::fs::write(live_pkg.join("index.js"), b"module.exports = 99;\n").unwrap();
+    assert!(!store.verify_project_link_tree_matches_object(&live_pkg, &sri));
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_force_reverify_rejects_tampered_symlink_at_object_dir_without_record() {
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-symlink","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'real';\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    // Replace the object directory with a symlink and remove its ObjectRecord.
+    let decoy = dir.path().join("decoy");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::write(
+        decoy.join("package.json"),
+        br#"{"name":"force-symlink","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(&obj_path).unwrap();
+    let _ = std::fs::remove_file(object_record_path(&obj_path).unwrap());
+    symlink(&decoy, &obj_path).unwrap();
+
+    let force_store = store
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let key = arc_key("force-symlink", "1.0.0");
+    let err = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: key,
+            source_sri: sri.clone(),
+            object_dir: obj_path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .expect_err("offline force_reverify must reject a symlink at object_dir");
+    assert!(
+        err.to_string().contains("expected a real directory"),
+        "expected symlink rejection, got: {err}"
+    );
+    assert!(
+        !force_store.is_force_verified_sri(&sri),
+        "rejected symlink object_dir must not be marked force-verified"
+    );
+}
+
+#[test]
+fn offline_force_reverify_deep_verifies_v3_object_and_rejects_tampering() {
+    let _trust = override_trust_restored_store_for_test(Some(false));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_v3(dir.path());
+    let authentic = b"v3-authentic-bytes-01";
+    let tampered = b"v3-corrupted-bytes-01";
+    assert_eq!(authentic.len(), tampered.len());
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"force-v3","version":"1.0.0"}"#),
+        ("index.js", authentic),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    std::fs::write(obj_path.join("index.js"), tampered).unwrap();
+
+    let force_store = store
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let key = arc_key("force-v3", "1.0.0");
+    let err = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: key,
+            source_sri: sri.clone(),
+            object_dir: obj_path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .expect_err("offline force_reverify must deep-verify and reject tampered v3 objects");
+    assert!(
+        err.to_string().contains("lpm install --force"),
+        "expected remediation hint for tampered v3 object, got: {err}"
+    );
+    assert!(!force_store.is_force_verified_sri(&sri));
+}
+
+#[test]
+fn offline_force_reverify_verifies_adopted_object_after_acquiring_source_read_lock() {
+    let _trust = override_trust_restored_store_for_test(Some(false));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let authentic = b"adopted-authentic-01";
+    let tampered = b"adopted-corrupted-01";
+    assert_eq!(authentic.len(), tampered.len());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-adopted","version":"1.0.0"}"#,
+        ),
+        ("index.js", authentic),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+    let key1 = arc_key("force-adopted", "1.0.0");
+    let entry1 = store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: obj_path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+
+    // Synthesize an adopted object record even on reflink filesystems where
+    // direct rename did not move `objects/<sri>` automatically.
+    let adopted_pkg_dir = link_entry_package_dir(&entry1.link_dir, &key1);
+    let mut record = read_object_record(&obj_path).unwrap();
+    let adopted_tree = compute_object_tree_integrities(&adopted_pkg_dir).unwrap();
+    record.tree_snapshot = TreeSnapshot::of_object_tree(&adopted_tree);
+    if obj_path.exists() {
+        let rel = adopted_pkg_dir
+            .strip_prefix(store.paths().root())
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        record.adopted_link_pkg_dir = Some(rel);
+        record.adopted_link_graph_key_digest = Some(key1.digest_hex());
+        std::fs::remove_dir_all(&obj_path).unwrap();
+    }
+    replace_object_record(&obj_path, &record).unwrap();
+    assert!(!obj_path.exists());
+
+    // Untampered adopted object passes offline force_reverify under another key.
+    let key2 = arc_key("force-adopted", "1.0.1");
+    let force_ok = store
+        .clone()
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let entry2 = force_ok
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key2),
+            source_sri: sri.clone(),
+            object_dir: obj_path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(force_ok.is_force_verified_sri(&sri));
+    assert_eq!(
+        std::fs::read(link_entry_package_dir(&entry2.link_dir, &key2).join("index.js")).unwrap(),
+        authentic
+    );
+
+    // Tampered adopted object fails closed on a fresh force_reverify store.
+    std::fs::write(adopted_pkg_dir.join("index.js"), tampered).unwrap();
+    let force_bad = store
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+    let err = force_bad
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: key2,
+            source_sri: sri.clone(),
+            object_dir: obj_path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .expect_err("tampered adopted object must fail closed under offline force_reverify");
+    assert!(
+        err.to_string().contains("lpm install --force"),
+        "expected remediation hint, got: {err}"
+    );
+    assert!(!force_bad.is_force_verified_sri(&sri));
+}
+
+#[test]
+fn offline_force_reverify_v3_materializes_from_verified_object_dir_ignoring_tampered_cas_materialized()
+ {
+    let _trust = override_trust_restored_store_for_test(Some(false));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_v3(dir.path());
+    let authentic = b"v3-authentic-materialized-01";
+    let tampered = b"v3-corrupted-materialized-01";
+    assert_eq!(authentic.len(), tampered.len());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-v3-mat","version":"1.0.0"}"#,
+        ),
+        ("index.js", authentic),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    // Populate the v3 CAS materialized hardlink farm, then unlink and replace
+    // `index.js` inside `cas/materialized/<tree_digest>/package` while keeping
+    // the deep-verifiable `object_dir` authentic.
+    let materialized_pkg = store
+        .file_cas
+        .as_ref()
+        .unwrap()
+        .materialized_source(&obj_path, &sri)
+        .unwrap();
+    let materialized_index = materialized_pkg.join("index.js");
+    std::fs::remove_file(&materialized_index).unwrap();
+    std::fs::write(&materialized_index, tampered).unwrap();
+    assert_eq!(std::fs::read(obj_path.join("index.js")).unwrap(), authentic);
+
+    let force_store = store
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+
+    // First link entry deep-verifies `object_dir` and must materialize from it.
+    let key1 = arc_key("force-v3-mat", "1.0.0");
+    let entry1 = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: obj_path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(force_store.is_force_verified_sri(&sri));
+    assert_eq!(
+        std::fs::read(link_entry_package_dir(&entry1.link_dir, &key1).join("index.js")).unwrap(),
+        authentic,
+        "offline --force must clone from deep-verified object_dir, not tampered cas/materialized"
+    );
+
+    // Second link entry for the same SRI already verified in this run must also
+    // clone from the verified `object_dir` rather than `cas/materialized`.
+    let key2 = arc_key("force-v3-mat", "1.0.1");
+    let entry2 = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key2),
+            source_sri: sri,
+            object_dir: obj_path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read(link_entry_package_dir(&entry2.link_dir, &key2).join("index.js")).unwrap(),
+        authentic,
+        "subsequent offline --force link entries must also bypass tampered cas/materialized"
+    );
+}
+
+#[test]
+fn force_reverify_publish_restores_backup_object_when_record_replacement_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let original_bytes = b"module.exports = 'original';\n";
+    let replacement_bytes = b"module.exports = 'replacement';\n";
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-rollback","version":"1.0.0"}"#,
+        ),
+        ("index.js", original_bytes),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    // Stage a real replacement directory beside `obj_path` so the rename swap
+    // succeeds, then replace `<sri>.json` with a non-empty directory so
+    // `replace_object_record_with_identity` fails post-swap.
+    let staged_tmp = obj_path.parent().unwrap().join(".staged-replacement-test");
+    std::fs::create_dir_all(&staged_tmp).unwrap();
+    std::fs::write(
+        staged_tmp.join("package.json"),
+        br#"{"name":"force-rollback","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(staged_tmp.join("index.js"), replacement_bytes).unwrap();
+    let staged_integrities = compute_object_tree_integrities(&staged_tmp).unwrap();
+    let staged = StagedTreeDigests {
+        integrities: staged_integrities,
+        clone_preserved: None,
+    };
+
+    let record_path = object_record_path(&obj_path).unwrap();
+    std::fs::remove_file(&record_path).unwrap();
+    std::fs::create_dir(&record_path).unwrap();
+    std::fs::write(record_path.join("blocker"), b"prevent-file-replace").unwrap();
+
+    let force_store = store.with_force_reverify(true);
+    let err = force_store
+        .publish_staged_object(
+            &staged_tmp,
+            obj_path.clone(),
+            &sri,
+            ObjectIntegrityPolicy::Source,
+            staged,
+            None,
+            StageTimings::default(),
+        )
+        .expect_err("record replacement failure after swap must return an error");
+    assert!(
+        err.to_string().contains("object record"),
+        "expected object record replacement failure, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read(obj_path.join("index.js")).unwrap(),
+        original_bytes,
+        "failed post-swap record replacement must restore the original backup object directory"
+    );
+    assert!(
+        !force_store.is_force_verified_sri(&sri),
+        "failed force publish must not record the SRI as force-verified"
+    );
+    let leftover_tmps: Vec<_> = std::fs::read_dir(obj_path.parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.contains(".tmp."))
+        })
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "rollback must clean up temporary staging/backup directories, found: {leftover_tmps:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn verify_project_link_tree_strictly_validates_nested_self_dep_node_modules() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::at(temp.path().join("store"));
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"selfpkg","version":"2.0.0"}"#),
+        ("index.js", b"module.exports = 2;\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (_obj_dir, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    let vstore = temp.path().join("project/node_modules/.lpm");
+    let dep_key = GraphKey::linked("selfpkg", "1.0.0", &[0x11; 32], &[0x11; 32]);
+    let self_key = GraphKey::linked("selfpkg", "2.0.0", &[0x22; 32], &[0x22; 32]);
+    let other_key = GraphKey::linked("other", "1.0.0", &[0x33; 32], &[0x33; 32]);
+
+    let dep_entry = vstore.join(dep_key.dir_name());
+    let self_entry = vstore.join(self_key.dir_name());
+    let other_entry = vstore.join(other_key.dir_name());
+    std::fs::create_dir_all(dep_entry.join("node_modules/selfpkg")).unwrap();
+    std::fs::create_dir_all(other_entry.join("node_modules/other")).unwrap();
+    let live_pkg = self_entry.join("node_modules/selfpkg");
+    std::fs::create_dir_all(&live_pkg).unwrap();
+    std::fs::write(
+        live_pkg.join("package.json"),
+        br#"{"name":"selfpkg","version":"2.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(live_pkg.join("index.js"), b"module.exports = 2;\n").unwrap();
+
+    let platform = Arc::new(sample_meta_platform());
+    LinkMeta::new(
+        &self_key,
+        &sri,
+        "objects/selfpkg".to_string(),
+        vec![super::LinkMetaDep {
+            local: "selfpkg".to_string(),
+            target_graph_key: dep_key.digest_hex(),
+            target_name: "selfpkg".to_string(),
+            target_version: "1.0.0".to_string(),
+        }],
+        platform,
+    )
+    .write_to(&self_entry)
+    .unwrap();
+
+    let nested_nm = live_pkg.join("node_modules");
+    std::fs::create_dir_all(&nested_nm).unwrap();
+    let valid_target = format!("../../../../{}/node_modules/selfpkg", dep_key.dir_name());
+    std::os::unix::fs::symlink(&valid_target, nested_nm.join("selfpkg")).unwrap();
+
+    assert!(
+        store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "single valid nested self-dep symlink must pass verification"
+    );
+
+    // Extra file inside nested node_modules must fail verification.
+    std::fs::write(nested_nm.join("payload.js"), b"evil").unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "extra file inside nested node_modules must fail verification"
+    );
+    std::fs::remove_file(nested_nm.join("payload.js")).unwrap();
+
+    // Extra arbitrary symlink inside nested node_modules must fail verification.
+    std::os::unix::fs::symlink(
+        format!("../../../../{}/node_modules/other", other_key.dir_name()),
+        nested_nm.join("other"),
+    )
+    .unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "extra symlink inside nested node_modules must fail verification"
+    );
+    std::fs::remove_file(nested_nm.join("other")).unwrap();
+
+    // Repointing self-named symlink outside the virtual store must fail verification.
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::remove_file(nested_nm.join("selfpkg")).unwrap();
+    std::os::unix::fs::symlink(&outside, nested_nm.join("selfpkg")).unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "nested self-dep symlink escaping virtual store must fail verification"
+    );
+
+    // Restore the valid symlink, then remove `.lpm-link-meta.json`: verification must fail closed.
+    std::fs::remove_file(nested_nm.join("selfpkg")).unwrap();
+    std::os::unix::fs::symlink(&valid_target, nested_nm.join("selfpkg")).unwrap();
+    assert!(store.verify_project_link_tree_matches_object(&live_pkg, &sri));
+    std::fs::remove_file(self_entry.join(super::LINK_META_FILENAME)).unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "missing .lpm-link-meta.json must fail closed for nested self-dep symlinks"
+    );
+    assert!(super::valid_nested_self_dep_symlink(&live_pkg).is_none());
+    assert!(super::declared_nested_self_dep_symlink(&live_pkg).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_self_dep_validation_rejects_corrupt_meta_fields_and_symlinked_ancestors() {
+    let temp = tempfile::tempdir().unwrap();
+    let vstore = temp.path().join("project/node_modules/.lpm");
+    let dep_key = GraphKey::linked("selfpkg", "1.0.0", &[0x11; 32], &[0x11; 32]);
+    let self_key = GraphKey::linked("selfpkg", "2.0.0", &[0x22; 32], &[0x22; 32]);
+
+    let dep_entry = vstore.join(dep_key.dir_name());
+    let self_entry = vstore.join(self_key.dir_name());
+    std::fs::create_dir_all(dep_entry.join("node_modules/selfpkg")).unwrap();
+    let live_pkg = self_entry.join("node_modules/selfpkg");
+    std::fs::create_dir_all(live_pkg.join("node_modules")).unwrap();
+    let valid_target = format!("../../../../{}/node_modules/selfpkg", dep_key.dir_name());
+    std::os::unix::fs::symlink(&valid_target, live_pkg.join("node_modules/selfpkg")).unwrap();
+
+    let platform = Arc::new(sample_meta_platform());
+    let write_dep_meta = |target_name: &str, target_graph_key: &str| {
+        LinkMeta::new(
+            &self_key,
+            "sha512-self",
+            "objects/selfpkg".to_string(),
+            vec![super::LinkMetaDep {
+                local: "selfpkg".to_string(),
+                target_graph_key: target_graph_key.to_string(),
+                target_name: target_name.to_string(),
+                target_version: "1.0.0".to_string(),
+            }],
+            Arc::clone(&platform),
+        )
+        .write_to(&self_entry)
+        .unwrap();
+    };
+
+    // Multi-byte UTF-8 graph key must not panic and must be rejected.
+    write_dep_meta("selfpkg", &"é".repeat(16));
+    assert!(super::declared_nested_self_dep_symlink(&live_pkg).is_none());
+    assert!(super::valid_nested_self_dep_symlink(&live_pkg).is_none());
+
+    // Uppercase or non-hex graph keys must be rejected.
+    write_dep_meta("selfpkg", &"A".repeat(64));
+    assert!(super::declared_nested_self_dep_symlink(&live_pkg).is_none());
+    write_dep_meta("selfpkg", &"z".repeat(64));
+    assert!(super::declared_nested_self_dep_symlink(&live_pkg).is_none());
+
+    // Multi-segment or malformed target package names must be rejected.
+    for bad_name in ["a/b/c", "@scope/a/b", "a/b", "@/pkg", "@scope", ".hidden"] {
+        write_dep_meta(bad_name, &dep_key.digest_hex());
+        assert!(
+            super::declared_nested_self_dep_symlink(&live_pkg).is_none(),
+            "bad target_name {bad_name:?} must be rejected"
+        );
+    }
+
+    // Symlinked intermediate `entry_dir/node_modules` must be rejected.
+    let real_nm_target = temp.path().join("real-nm");
+    std::fs::create_dir_all(real_nm_target.join("sympkg/node_modules")).unwrap();
+    let sym_dep_key = GraphKey::linked("sympkg", "1.0.0", &[0x44; 32], &[0x44; 32]);
+    let sym_self_key = GraphKey::linked("sympkg", "2.0.0", &[0x55; 32], &[0x55; 32]);
+    let sym_self_entry = vstore.join(sym_self_key.dir_name());
+    std::fs::create_dir_all(
+        vstore
+            .join(sym_dep_key.dir_name())
+            .join("node_modules/sympkg"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&sym_self_entry).unwrap();
+    std::os::unix::fs::symlink(&real_nm_target, sym_self_entry.join("node_modules")).unwrap();
+    LinkMeta::new(
+        &sym_self_key,
+        "sha512-sym",
+        "objects/sym".to_string(),
+        vec![super::LinkMetaDep {
+            local: "sympkg".to_string(),
+            target_graph_key: sym_dep_key.digest_hex(),
+            target_name: "sympkg".to_string(),
+            target_version: "1.0.0".to_string(),
+        }],
+        Arc::clone(&platform),
+    )
+    .write_to(&sym_self_entry)
+    .unwrap();
+    let sym_pkg_dir = sym_self_entry.join("node_modules/sympkg");
+    std::os::unix::fs::symlink(
+        format!("../../../../{}/node_modules/sympkg", sym_dep_key.dir_name()),
+        sym_pkg_dir.join("node_modules/sympkg"),
+    )
+    .unwrap();
+    assert!(
+        super::declared_nested_self_dep_symlink(&sym_pkg_dir).is_none(),
+        "symlinked entry_dir/node_modules must be rejected"
+    );
+    assert!(super::valid_nested_self_dep_symlink(&sym_pkg_dir).is_none());
+
+    // Scoped package: real intermediate dirs succeed; symlinked `@scope` fails.
+    let scoped_dep_key = GraphKey::linked("@scope/pkg", "1.0.0", &[0x66; 32], &[0x66; 32]);
+    let scoped_self_key = GraphKey::linked("@scope/pkg", "2.0.0", &[0x77; 32], &[0x77; 32]);
+    let scoped_dep_entry = vstore.join(scoped_dep_key.dir_name());
+    let scoped_self_entry = vstore.join(scoped_self_key.dir_name());
+    std::fs::create_dir_all(scoped_dep_entry.join("node_modules/@scope/pkg")).unwrap();
+    let scoped_pkg = scoped_self_entry.join("node_modules/@scope/pkg");
+    std::fs::create_dir_all(scoped_pkg.join("node_modules/@scope")).unwrap();
+    let scoped_target = PathBuf::from(format!(
+        "../../../../../../{}/node_modules/@scope/pkg",
+        scoped_dep_key.dir_name()
+    ));
+    std::os::unix::fs::symlink(&scoped_target, scoped_pkg.join("node_modules/@scope/pkg")).unwrap();
+    LinkMeta::new(
+        &scoped_self_key,
+        "sha512-scoped",
+        "objects/scoped".to_string(),
+        vec![super::LinkMetaDep {
+            local: "@scope/pkg".to_string(),
+            target_graph_key: scoped_dep_key.digest_hex(),
+            target_name: "@scope/pkg".to_string(),
+            target_version: "1.0.0".to_string(),
+        }],
+        Arc::clone(&platform),
+    )
+    .write_to(&scoped_self_entry)
+    .unwrap();
+    assert_eq!(
+        super::valid_nested_self_dep_symlink(&scoped_pkg),
+        Some((PathBuf::from("@scope/pkg"), scoped_target.clone()))
+    );
+    assert_eq!(
+        super::declared_nested_self_dep_symlink(&scoped_pkg),
+        Some((
+            PathBuf::from("@scope/pkg"),
+            scoped_target,
+            scoped_dep_entry.join("node_modules/@scope/pkg"),
+        ))
+    );
+
+    // Replace `entry_dir/node_modules/@scope` with a symlink to a real directory.
+    let outside_scope = temp.path().join("outside-scope");
+    std::fs::rename(
+        scoped_self_entry.join("node_modules/@scope"),
+        &outside_scope,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &outside_scope,
+        scoped_self_entry.join("node_modules/@scope"),
+    )
+    .unwrap();
+    assert!(
+        super::declared_nested_self_dep_symlink(&scoped_pkg).is_none(),
+        "symlinked entry_dir/node_modules/@scope must be rejected"
+    );
+    assert!(super::valid_nested_self_dep_symlink(&scoped_pkg).is_none());
 }

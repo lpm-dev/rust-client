@@ -45,10 +45,9 @@ pub fn format_no_match_hint(raw_filters: &[String]) -> Option<String> {
     }
 
     Some(format!(
-        "removed the legacy substring matcher (design decision D2).\n\
-         Bare names are now strict exact matches. To recover the old behavior:\n\n\
+        "Filter patterns match package names exactly. For partial matches, use globs:\n\n\
          {}\n\n\
-         See `lpm filter --help` for the full grammar reference.",
+         See `lpm filter --help` for the full filter grammar.",
         suggestions.join("\n")
     ))
 }

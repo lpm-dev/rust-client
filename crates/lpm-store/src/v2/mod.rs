@@ -58,17 +58,18 @@ pub use build_cache::{
     BuildCacheKey, BuildKeyInputs, BuildPlatformFingerprint, BuildRuntimeFingerprint,
     BuildSandboxFingerprint, BuildScriptFingerprint,
 };
-pub use fs_util::is_staging_dir_name;
 #[cfg(target_os = "linux")]
 pub use fs_util::linux_copy::{
-    copy_file as linux_copy_file, copy_file_plain_io as linux_copy_file_io,
-    copy_file_warm_plain_io as linux_copy_file_warm_io,
+    copy_file as linux_copy_file, copy_file_at_writable_io as linux_copy_file_at_writable_io,
+    copy_file_plain_io as linux_copy_file_io, copy_file_warm_plain_io as linux_copy_file_warm_io,
+    dir_supports_reflink as linux_dir_supports_reflink,
 };
 #[cfg(windows)]
 pub use fs_util::windows_copy::{
     copy_file_plain_io_with_refs as windows_copy_file_io_with_refs,
     pair_supports_refs as windows_pair_supports_refs,
 };
+pub use fs_util::{ensure_tree_regular_files_owner_writable, is_staging_dir_name};
 pub use graph_key::{DepEdge, GraphKey, GraphKeyInputs, LinkerModeTag, PeerEntry};
 pub use integrity::source_object_integrity;
 pub use link_meta::{
@@ -82,9 +83,10 @@ pub use store::{
     FusedLinkSpec, LinkEntry, LinkEntryFiles, LinkEntryRequest, LinkEntryTimings,
     LinkPrecloneSessionGuard, LinkedDirectoryEntryRequest, LocalSourcePopulation,
     ObjectIntegrityPolicy, ReusableObject, ReusableObjectCheckTimings,
-    ReusableObjectValidationBatch, Store, StoreV2Paths, VerifiedObjectIntegrity,
-    clone_guards_distrusted, compat_island_key, distrust_clone_guards,
-    trust_restored_store_enabled, trust_restored_store_from_env,
+    ReusableObjectValidationBatch, Store, StoreV2Paths, V2ObjectVerifyOutcome,
+    VerifiedObjectIntegrity, clone_guards_distrusted, compat_island_key,
+    declared_nested_self_dep_symlink, distrust_clone_guards, trust_restored_store_enabled,
+    trust_restored_store_from_env, valid_nested_self_dep_symlink,
 };
 #[cfg(any(debug_assertions, test))]
 pub use store::{TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test};
