@@ -246,8 +246,7 @@ impl WorkspaceOptionalPeerIndex {
                 snapshot.locked_packages.iter().any(|id| {
                     lockfile.workspace_packages.get(id).is_some_and(|lp| {
                         lp.peer_edges.iter().any(|edge| {
-                            edge.optional
-                                && is_type_only_optional_peer_provider(&edge.target_name)
+                            edge.optional && is_type_only_optional_peer_provider(&edge.target_name)
                         })
                     })
                 })

@@ -1801,34 +1801,35 @@ fn collect_project_local_store_manifest(
                             && !rel_path
                                 .components()
                                 .any(|c| matches!(c, std::path::Component::Prefix(_)));
-                        let resolved = valid_rel.then(|| local_lpm.join(rel_path)).and_then(
-                            |candidate| {
-                                let canonical_project = project.canonicalize().ok()?;
-                                let canonical_candidate = candidate.canonicalize().ok()?;
-                                if canonical_candidate.file_name().and_then(|n| n.to_str())
-                                    != Some(".lpm")
-                                {
-                                    return None;
-                                }
-                                let candidate_nm = canonical_candidate.parent()?;
-                                if candidate_nm.file_name().and_then(|n| n.to_str())
-                                    != Some("node_modules")
-                                {
-                                    return None;
-                                }
-                                let ancestor = candidate_nm.parent()?;
-                                if !canonical_project.starts_with(ancestor) {
-                                    return None;
-                                }
-                                let nm_meta = candidate_nm.symlink_metadata().ok()?;
-                                let lpm_meta = canonical_candidate.symlink_metadata().ok()?;
-                                (nm_meta.is_dir()
-                                    && !lpm_common::is_symlink_or_junction(&nm_meta)
-                                    && lpm_meta.is_dir()
-                                    && !lpm_common::is_symlink_or_junction(&lpm_meta))
-                                .then_some(canonical_candidate)
-                            },
-                        );
+                        let resolved =
+                            valid_rel
+                                .then(|| local_lpm.join(rel_path))
+                                .and_then(|candidate| {
+                                    let canonical_project = project.canonicalize().ok()?;
+                                    let canonical_candidate = candidate.canonicalize().ok()?;
+                                    if canonical_candidate.file_name().and_then(|n| n.to_str())
+                                        != Some(".lpm")
+                                    {
+                                        return None;
+                                    }
+                                    let candidate_nm = canonical_candidate.parent()?;
+                                    if candidate_nm.file_name().and_then(|n| n.to_str())
+                                        != Some("node_modules")
+                                    {
+                                        return None;
+                                    }
+                                    let ancestor = candidate_nm.parent()?;
+                                    if !canonical_project.starts_with(ancestor) {
+                                        return None;
+                                    }
+                                    let nm_meta = candidate_nm.symlink_metadata().ok()?;
+                                    let lpm_meta = canonical_candidate.symlink_metadata().ok()?;
+                                    (nm_meta.is_dir()
+                                        && !lpm_common::is_symlink_or_junction(&nm_meta)
+                                        && lpm_meta.is_dir()
+                                        && !lpm_common::is_symlink_or_junction(&lpm_meta))
+                                    .then_some(canonical_candidate)
+                                });
                         match resolved {
                             Some(path) => path,
                             None if !manifest_store_keys.is_empty() => {

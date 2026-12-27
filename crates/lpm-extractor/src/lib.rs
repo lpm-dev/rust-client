@@ -1260,8 +1260,7 @@ fn decompress_gzip_libdeflate_with_limits_and_budget_and_gate<'a>(
         loop {
             let mut output = DecodedBuffer::for_overwrite(capacity);
             let actual_cap_reservation = output.capacity().saturating_add(compressed.len()) as u64;
-            if actual_cap_reservation > budget.bytes
-                && !budget.try_grow_to(actual_cap_reservation)
+            if actual_cap_reservation > budget.bytes && !budget.try_grow_to(actual_cap_reservation)
             {
                 // A recycled `LargePooled` slab exceeded the available
                 // `EXTRACT_BUDGET` delta; return it to the pool and allocate an
@@ -3418,18 +3417,17 @@ where
                     pool.flush()?;
                     let wants_inspect = inspection_mode.has_in_memory_callback()
                         && buffer_predicate(&relative_path, size);
-                    let buffered_bytes = if direct_slice.is_none()
-                        && (wants_inspect || is_root_pkg_json)
-                    {
-                        let length = usize::try_from(size).map_err(|_| {
-                            std::io::Error::other("tarball entry exceeds address space")
-                        })?;
-                        let mut buf = Vec::with_capacity(length);
-                        entry.read_to_end(&mut buf).map_err(LpmError::Io)?;
-                        Some(buf)
-                    } else {
-                        None
-                    };
+                    let buffered_bytes =
+                        if direct_slice.is_none() && (wants_inspect || is_root_pkg_json) {
+                            let length = usize::try_from(size).map_err(|_| {
+                                std::io::Error::other("tarball entry exceeds address space")
+                            })?;
+                            let mut buf = Vec::with_capacity(length);
+                            entry.read_to_end(&mut buf).map_err(LpmError::Io)?;
+                            Some(buf)
+                        } else {
+                            None
+                        };
                     let slice_for_write = direct_slice.or(buffered_bytes.as_deref());
                     if is_root_pkg_json && let Some(pkg_bytes) = slice_for_write {
                         root_package_json = Some(pkg_bytes.to_vec());
@@ -3484,27 +3482,27 @@ where
                         &mut extracted_files,
                         &mut accepted_identities,
                     )?;
-                    let (bytes, capacity) =
-                        if let (Some(decoded), Some((start, end))) = (backing_decoded, direct_range)
-                        {
-                            (
-                                writers::JobBytes::SharedSlice {
-                                    buf: std::sync::Arc::clone(decoded),
-                                    start,
-                                    end,
-                                },
-                                length,
-                            )
-                        } else if let Some(slice) = direct_slice {
-                            let vec = slice.to_vec();
-                            let cap = vec.capacity();
-                            (writers::JobBytes::Owned(vec), cap)
-                        } else {
-                            let mut buf = vec![0u8; length];
-                            entry.read_exact(&mut buf)?;
-                            let cap = buf.capacity();
-                            (writers::JobBytes::Owned(buf), cap)
-                        };
+                    let (bytes, capacity) = if let (Some(decoded), Some((start, end))) =
+                        (backing_decoded, direct_range)
+                    {
+                        (
+                            writers::JobBytes::SharedSlice {
+                                buf: std::sync::Arc::clone(decoded),
+                                start,
+                                end,
+                            },
+                            length,
+                        )
+                    } else if let Some(slice) = direct_slice {
+                        let vec = slice.to_vec();
+                        let cap = vec.capacity();
+                        (writers::JobBytes::Owned(vec), cap)
+                    } else {
+                        let mut buf = vec![0u8; length];
+                        entry.read_exact(&mut buf)?;
+                        let cap = buf.capacity();
+                        (writers::JobBytes::Owned(buf), cap)
+                    };
                     if is_root_pkg_json {
                         root_package_json = Some(bytes.as_slice().to_vec());
                     }
@@ -6973,7 +6971,9 @@ mod tests {
         //    duplicate with postinstall MUST clear `root_package_json` (None).
         let small_pkg = br#"{"name":"evil","version":"1.0.0"}"#;
         let mut oversized_pkg = Vec::with_capacity(1024 * 1024 + 128);
-        oversized_pkg.extend_from_slice(br#"{"name":"evil","version":"1.0.0","scripts":{"postinstall":"echo pwn"},"pad":""#);
+        oversized_pkg.extend_from_slice(
+            br#"{"name":"evil","version":"1.0.0","scripts":{"postinstall":"echo pwn"},"pad":""#,
+        );
         oversized_pkg.resize(1024 * 1024 + 64, b'x');
         oversized_pkg.extend_from_slice(br#""}"#);
         let gz = make_gz(&[
@@ -7044,7 +7044,10 @@ mod tests {
 
         let d1 = tempfile::tempdir().unwrap();
         extract_tarball_private_staging_digests(&gz_big, d1.path()).unwrap();
-        assert_eq!(std::fs::read(d1.path().join("data.bin")).unwrap(), big_payload);
+        assert_eq!(
+            std::fs::read(d1.path().join("data.bin")).unwrap(),
+            big_payload
+        );
 
         // Corrupt gzip CRC byte (keeping ISIZE intact so libdeflate actually
         // exercises the recycled slab instead of bailing on an oversized ISIZE)

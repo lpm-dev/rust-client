@@ -54,8 +54,8 @@ static ALLOC: macos_allocator::SystemWithMappedLargeBlocks =
 #[cfg(all(target_os = "linux", target_env = "gnu", not(feature = "dhat-heap")))]
 fn configure_process_allocator() {
     const ONE_GIB: u64 = 1024 * 1024 * 1024;
-    let low_memory = lpm_common::resources::effective_memory_limit_bytes()
-        .is_some_and(|bytes| bytes <= ONE_GIB);
+    let low_memory =
+        lpm_common::resources::effective_memory_limit_bytes().is_some_and(|bytes| bytes <= ONE_GIB);
     let fixed_mmap_threshold_bytes: libc::c_int = if low_memory {
         256 * 1024
     } else {

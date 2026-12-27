@@ -417,7 +417,10 @@ impl WorkspaceLinkHandle {
             })
             .map_err(LpmError::from)?;
         if self.detach_if_reused {
-            if self.links_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            if self
+                .links_cancelled
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
                 return Err(LpmError::Internal("workspace link cancelled".to_string()));
             }
             // Run detach inline via `block_in_place` (on multi-thread runtimes)

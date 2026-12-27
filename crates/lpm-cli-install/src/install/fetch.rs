@@ -109,8 +109,9 @@ impl FetchExtractCapacity {
                     Arc::clone(&contention),
                 ))
             });
-        let ready_in_memory_extract_slots =
-            Arc::new(tokio::sync::Semaphore::new(permits.saturating_mul(2).max(2)));
+        let ready_in_memory_extract_slots = Arc::new(tokio::sync::Semaphore::new(
+            permits.saturating_mul(2).max(2),
+        ));
         let inline_link_slots = Arc::new(tokio::sync::Semaphore::new(permits.clamp(2, 4)));
         let critical_stream_pinned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
@@ -7359,11 +7360,12 @@ async fn store_downloaded_registry_tarball(
     // queue (it is already bounded by `large_in_memory_tarball_slot` and must
     // preserve priority overtaking in `ReadyFileAdmission`).
     let queue_slot_wait_start = std::time::Instant::now();
-    let is_large_ready =
-        ReadyClass::for_unpacked_size(p.unpacked_size) == ReadyClass::Large;
+    let is_large_ready = ReadyClass::for_unpacked_size(p.unpacked_size) == ReadyClass::Large;
     let in_memory_queue_slot = if !is_large_ready
-        && matches!(downloaded, lpm_registry::AdaptiveDownloadedTarball::InMemory(_))
-    {
+        && matches!(
+            downloaded,
+            lpm_registry::AdaptiveDownloadedTarball::InMemory(_)
+        ) {
         if let Some(limiter) = fetch_extract_limiter.as_ref() {
             Some(
                 limiter

@@ -4774,15 +4774,11 @@ fn non_cow_linux_writes_beside_prisma_hardlinks_under_deny_and_detaches_on_opt_o
     //    detach the hardlinks into independent writable copies.
     let mut prisma_opt_out = prisma_deny.clone();
     prisma_opt_out.project_scope_writes_beside_only = false;
-    let plan_opt_out = link_v2_prepare(
-        &project,
-        vec![prisma_opt_out],
-        &store,
-        LinkerMode::Isolated,
-    )
-    .unwrap()
-    .with_trust_existing_local_store(true)
-    .with_defer_script_detach(true);
+    let plan_opt_out =
+        link_v2_prepare(&project, vec![prisma_opt_out], &store, LinkerMode::Isolated)
+            .unwrap()
+            .with_trust_existing_local_store(true)
+            .with_defer_script_detach(true);
     let (mat_opt_out, _) =
         link_v2_try_warm_hit(&plan_opt_out, &plan_opt_out.augmented_targets[0], &store)
             .unwrap()
@@ -4820,7 +4816,8 @@ fn non_cow_linux_writes_beside_prisma_hardlinks_under_deny_and_detaches_on_opt_o
     .with_defer_script_detach(true);
     let seed_res =
         link_packages_v2_with_plan(&project_allow_warm, plan_seed, &store, None).unwrap();
-    let seed_meta = std::fs::metadata(seed_res.materialized[0].destination.join("index.js")).unwrap();
+    let seed_meta =
+        std::fs::metadata(seed_res.materialized[0].destination.join("index.js")).unwrap();
     assert_eq!(
         (store_meta.dev(), store_meta.ino()),
         (seed_meta.dev(), seed_meta.ino()),

@@ -451,7 +451,8 @@ impl LinkMeta {
             Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
             Err(error) => return Err(map_link_meta_read_error(&path, error)),
         };
-        Self::parse_and_validate(&path, &bytes, metadata.modified().ok()).map(|(meta, _)| Some(meta))
+        Self::parse_and_validate(&path, &bytes, metadata.modified().ok())
+            .map(|(meta, _)| Some(meta))
     }
 
     /// Read a sidecar and return the file's mtime from the same descriptor.
@@ -950,7 +951,10 @@ impl serde::Serialize for CompactEntriesSerializer<'_> {
             {
                 continue;
             }
-            map.serialize_entry(key_dir, &CompactLinkMetaEntryRef::from_meta(meta, self.shared_platform))?;
+            map.serialize_entry(
+                key_dir,
+                &CompactLinkMetaEntryRef::from_meta(meta, self.shared_platform),
+            )?;
         }
         for (key_dir, meta) in self.upserts {
             if let Some(active) = self.retain_keys
@@ -958,7 +962,10 @@ impl serde::Serialize for CompactEntriesSerializer<'_> {
             {
                 continue;
             }
-            map.serialize_entry(key_dir, &CompactLinkMetaEntryRef::from_meta(meta, self.shared_platform))?;
+            map.serialize_entry(
+                key_dir,
+                &CompactLinkMetaEntryRef::from_meta(meta, self.shared_platform),
+            )?;
         }
         map.end()
     }
@@ -1105,12 +1112,14 @@ impl CompactLinkMetaEntry {
         let deps = self
             .d
             .into_iter()
-            .map(|(local, target_graph_key, target_name, target_version)| LinkMetaDep {
-                local,
-                target_graph_key,
-                target_name,
-                target_version,
-            })
+            .map(
+                |(local, target_graph_key, target_name, target_version)| LinkMetaDep {
+                    local,
+                    target_graph_key,
+                    target_name,
+                    target_version,
+                },
+            )
             .collect();
         let last_referenced_at = self.r.unwrap_or(self.c);
         Ok(LinkMeta {
@@ -1338,77 +1347,79 @@ impl ProjectStoreIndex {
         // the happy path; only fall back to probing `StoreIndexSchemaHeader`
         // when the file is schema-1 legacy, an unsupported future schema, or
         // malformed.
-        let (schema, raw_entries): (u32, HashMap<String, LinkMeta>) =
-            match serde_json::from_str::<CompactStoreIndex>(&bytes) {
-                Ok(compact) if compact.schema == PROJECT_STORE_INDEX_SCHEMA_VERSION => {
-                    let shared_platform = compact.platform.map(Arc::new);
-                    let mut decoded = HashMap::with_capacity(compact.entries.len());
-                    for (key_dir, entry) in compact.entries {
-                        let meta =
-                            entry.into_link_meta(key_dir.clone(), shared_platform.as_ref(), &path)?;
-                        decoded.insert(key_dir, meta);
-                    }
-                    (compact.schema, decoded)
+        let (schema, raw_entries): (u32, HashMap<String, LinkMeta>) = match serde_json::from_str::<
+            CompactStoreIndex,
+        >(&bytes)
+        {
+            Ok(compact) if compact.schema == PROJECT_STORE_INDEX_SCHEMA_VERSION => {
+                let shared_platform = compact.platform.map(Arc::new);
+                let mut decoded = HashMap::with_capacity(compact.entries.len());
+                for (key_dir, entry) in compact.entries {
+                    let meta =
+                        entry.into_link_meta(key_dir.clone(), shared_platform.as_ref(), &path)?;
+                    decoded.insert(key_dir, meta);
                 }
-                Ok(compact) if compact.schema == PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION => {
-                    let parsed: LegacyStoreIndex = serde_json::from_str(&bytes).map_err(|e| {
+                (compact.schema, decoded)
+            }
+            Ok(compact) if compact.schema == PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION => {
+                let parsed: LegacyStoreIndex = serde_json::from_str(&bytes).map_err(|e| {
+                    StoreIndexReadError::Malformed(LpmError::Store(format!(
+                        "malformed project virtual-store index at {}: {e}",
+                        path.display()
+                    )))
+                })?;
+                (PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION, parsed.entries)
+            }
+            Ok(compact) => {
+                return Err(StoreIndexReadError::UnsupportedSchema(LpmError::Store(
+                    format!(
+                        "project virtual-store index at {} has unsupported schema {} (expected {} or {}); remove node_modules/.lpm to rebuild",
+                        path.display(),
+                        compact.schema,
+                        PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION,
+                        PROJECT_STORE_INDEX_SCHEMA_VERSION
+                    ),
+                )));
+            }
+            Err(compact_err) => {
+                let header =
+                    serde_json::from_str::<StoreIndexSchemaHeader>(&bytes).map_err(|_| {
                         StoreIndexReadError::Malformed(LpmError::Store(format!(
-                            "malformed project virtual-store index at {}: {e}",
+                            "malformed project virtual-store index at {}: {compact_err}",
                             path.display()
                         )))
                     })?;
-                    (PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION, parsed.entries)
-                }
-                Ok(compact) => {
-                    return Err(StoreIndexReadError::UnsupportedSchema(LpmError::Store(
-                        format!(
-                            "project virtual-store index at {} has unsupported schema {} (expected {} or {}); remove node_modules/.lpm to rebuild",
-                            path.display(),
-                            compact.schema,
-                            PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION,
-                            PROJECT_STORE_INDEX_SCHEMA_VERSION
-                        ),
-                    )));
-                }
-                Err(compact_err) => {
-                    let header =
-                        serde_json::from_str::<StoreIndexSchemaHeader>(&bytes).map_err(|_| {
-                            StoreIndexReadError::Malformed(LpmError::Store(format!(
-                                "malformed project virtual-store index at {}: {compact_err}",
-                                path.display()
-                            )))
-                        })?;
-                    match header.schema {
-                        PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION => {
-                            let parsed: LegacyStoreIndex =
-                                serde_json::from_str(&bytes).map_err(|e| {
-                                    StoreIndexReadError::Malformed(LpmError::Store(format!(
-                                        "malformed project virtual-store index at {}: {e}",
-                                        path.display()
-                                    )))
-                                })?;
-                            (PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION, parsed.entries)
-                        }
-                        PROJECT_STORE_INDEX_SCHEMA_VERSION => {
-                            return Err(StoreIndexReadError::Malformed(LpmError::Store(format!(
-                                "malformed project virtual-store index at {}: {compact_err}",
-                                path.display()
-                            ))));
-                        }
-                        other => {
-                            return Err(StoreIndexReadError::UnsupportedSchema(LpmError::Store(
-                                format!(
-                                    "project virtual-store index at {} has unsupported schema {} (expected {} or {}); remove node_modules/.lpm to rebuild",
-                                    path.display(),
-                                    other,
-                                    PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION,
-                                    PROJECT_STORE_INDEX_SCHEMA_VERSION
-                                ),
-                            )));
-                        }
+                match header.schema {
+                    PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION => {
+                        let parsed: LegacyStoreIndex =
+                            serde_json::from_str(&bytes).map_err(|e| {
+                                StoreIndexReadError::Malformed(LpmError::Store(format!(
+                                    "malformed project virtual-store index at {}: {e}",
+                                    path.display()
+                                )))
+                            })?;
+                        (PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION, parsed.entries)
+                    }
+                    PROJECT_STORE_INDEX_SCHEMA_VERSION => {
+                        return Err(StoreIndexReadError::Malformed(LpmError::Store(format!(
+                            "malformed project virtual-store index at {}: {compact_err}",
+                            path.display()
+                        ))));
+                    }
+                    other => {
+                        return Err(StoreIndexReadError::UnsupportedSchema(LpmError::Store(
+                            format!(
+                                "project virtual-store index at {} has unsupported schema {} (expected {} or {}); remove node_modules/.lpm to rebuild",
+                                path.display(),
+                                other,
+                                PROJECT_STORE_INDEX_LEGACY_SCHEMA_VERSION,
+                                PROJECT_STORE_INDEX_SCHEMA_VERSION
+                            ),
+                        )));
                     }
                 }
-            };
+            }
+        };
         let mut valid_entries = HashMap::with_capacity(raw_entries.len());
         for (key_dir, mut meta) in raw_entries {
             if meta.graph_key != key_dir {
@@ -2343,10 +2354,16 @@ mod tests {
 
         // `read_sidecar_if_present` returns Ok(None) when absent, Ok(Some) when valid,
         // and Err when corrupt.
-        assert!(LinkMeta::read_sidecar_if_present(&entry_a).unwrap().is_none());
+        assert!(
+            LinkMeta::read_sidecar_if_present(&entry_a)
+                .unwrap()
+                .is_none()
+        );
         meta_a.write_to(&entry_a).unwrap();
         assert_eq!(
-            LinkMeta::read_sidecar_if_present(&entry_a).unwrap().as_ref(),
+            LinkMeta::read_sidecar_if_present(&entry_a)
+                .unwrap()
+                .as_ref(),
             Some(&meta_a)
         );
         std::fs::write(entry_a.join(LINK_META_FILENAME), b"{corrupt").unwrap();

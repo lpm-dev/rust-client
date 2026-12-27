@@ -1060,23 +1060,22 @@ pub(super) fn populate_project_link_entry(
             (false, false)
         };
         #[cfg(windows)]
-        let (source_known_readonly, restored_cache_writable) =
-            if record_readonly {
-                if trusted_this_process_readonly {
-                    (true, false)
-                } else if allow_o1_warm_immutability_probe {
-                    let pkg_json = source_dir.join("package.json");
-                    let pkg_immutable = pkg_json
-                        .symlink_metadata()
-                        .is_ok_and(|m| m.file_type().is_file() && !m.permissions().readonly())
-                        && !lpm_common::windows_file_is_writable_nofollow(&pkg_json);
-                    (false, !pkg_immutable)
-                } else {
-                    (false, false)
-                }
+        let (source_known_readonly, restored_cache_writable) = if record_readonly {
+            if trusted_this_process_readonly {
+                (true, false)
+            } else if allow_o1_warm_immutability_probe {
+                let pkg_json = source_dir.join("package.json");
+                let pkg_immutable = pkg_json
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_file() && !m.permissions().readonly())
+                    && !lpm_common::windows_file_is_writable_nofollow(&pkg_json);
+                (false, !pkg_immutable)
             } else {
                 (false, false)
-            };
+            }
+        } else {
+            (false, false)
+        };
         #[cfg(not(any(target_os = "linux", windows)))]
         let (source_known_readonly, restored_cache_writable) = {
             let _ = (
@@ -1899,8 +1898,7 @@ pub(super) fn collect_hidden_fallback_entries(
         let skip_optional_peer_scan = v2t.target.patch_fingerprint.is_none()
             && v2t.target.materialization == Materialization::CasBacked
             && (v2t.warm_object_hints.is_some_and(|h| h.no_optional_peers)
-                || observed_no_optional_peers
-                    .is_some_and(|set| set.contains(key.dir_name()))
+                || observed_no_optional_peers.is_some_and(|set| set.contains(key.dir_name()))
                 || v2t
                     .fresh_object
                     .as_ref()

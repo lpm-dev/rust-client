@@ -846,10 +846,10 @@ mod tests {
             }));
             let unshared = UnsharedPackages::for_project(plain.path());
             assert!(unshared.writes_beside_only("@prisma/client", ["@prisma/client"].into_iter()));
-            assert!(unshared.writes_beside_only(
-                "@prisma/client",
-                ["@prisma/client", "my-db"].into_iter()
-            ));
+            assert!(
+                unshared
+                    .writes_beside_only("@prisma/client", ["@prisma/client", "my-db"].into_iter())
+            );
             // A fork aliased as `@prisma/client` must NOT be treated as writes-beside.
             assert!(!unshared.writes_beside_only(
                 "@fork/client",
@@ -869,10 +869,10 @@ mod tests {
                 "lpm": { "unsharedPackages": ["@prisma/*"] }
             }));
             let unshared_explicit = UnsharedPackages::for_project(explicit.path());
-            assert!(!unshared_explicit.writes_beside_only(
-                "@prisma/client",
-                ["@prisma/client"].into_iter()
-            ));
+            assert!(
+                !unshared_explicit
+                    .writes_beside_only("@prisma/client", ["@prisma/client"].into_iter())
+            );
         }
 
         // `patch-package` targeting `@prisma/client` must disable writes-beside hardlinking.
@@ -887,10 +887,10 @@ mod tests {
                 "diff --git a/index.js b/index.js\n",
             );
             let unshared_patched = UnsharedPackages::for_project(patched.path());
-            assert!(!unshared_patched.writes_beside_only(
-                "@prisma/client",
-                ["@prisma/client"].into_iter()
-            ));
+            assert!(
+                !unshared_patched
+                    .writes_beside_only("@prisma/client", ["@prisma/client"].into_iter())
+            );
         }
 
         // `REWRITERS` (`ts-patch` -> `typescript`) must stay false.
@@ -899,7 +899,9 @@ mod tests {
                 "devDependencies": { "ts-patch": "^3.0.0", "typescript": "^5.0.0" }
             }));
             let unshared_rewriter = UnsharedPackages::for_project(rewriter.path());
-            assert!(!unshared_rewriter.writes_beside_only("typescript", ["typescript"].into_iter()));
+            assert!(
+                !unshared_rewriter.writes_beside_only("typescript", ["typescript"].into_iter())
+            );
         }
     }
 }

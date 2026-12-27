@@ -626,39 +626,41 @@ mod linux_helper_pool {
                 let res = std::thread::Builder::new()
                     .name(format!("lpm-mat-helper-{idx}"))
                     .stack_size(512 * 1024)
-                    .spawn(move || loop {
-                        let job = {
-                            let mut q = state
-                                .queue
+                    .spawn(move || {
+                        loop {
+                            let job = {
+                                let mut q = state
+                                    .queue
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                loop {
+                                    if let Some(job) = q.pop_front() {
+                                        break job;
+                                    }
+                                    q = state
+                                        .cv
+                                        .wait(q)
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                }
+                            };
+                            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                                (job.func)(job.data);
+                            }))
+                            .is_err();
+                            let mut comp = job
+                                .completion
+                                .state
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            loop {
-                                if let Some(job) = q.pop_front() {
-                                    break job;
-                                }
-                                q = state
-                                    .cv
-                                    .wait(q)
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if panicked {
+                                comp.panicked = true;
                             }
-                        };
-                        let panicked = catch_unwind(AssertUnwindSafe(|| {
-                            (job.func)(job.data);
-                        }))
-                        .is_err();
-                        let mut comp = job
-                            .completion
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if panicked {
-                            comp.panicked = true;
+                            comp.remaining -= 1;
+                            if comp.remaining == 0 {
+                                job.completion.cv.notify_one();
+                            }
+                            // `job.completion` (Arc) stays alive until after `comp` drops.
                         }
-                        comp.remaining -= 1;
-                        if comp.remaining == 0 {
-                            job.completion.cv.notify_one();
-                        }
-                        // `job.completion` (Arc) stays alive until after `comp` drops.
                     });
                 if res.is_ok() {
                     spawned += 1;
@@ -867,9 +869,8 @@ fn materialize_project_package_dir_linux(
                     ));
                 }
                 // SAFETY: `buf_words` is initialized (`u64`) for `buf_bytes_len` bytes.
-                let buf = unsafe {
-                    std::slice::from_raw_parts(buf_words.as_ptr().cast::<u8>(), nread)
-                };
+                let buf =
+                    unsafe { std::slice::from_raw_parts(buf_words.as_ptr().cast::<u8>(), nread) };
                 let mut pos = 0usize;
                 // `struct linux_dirent64`:
                 //   0..8:  d_ino (u64)

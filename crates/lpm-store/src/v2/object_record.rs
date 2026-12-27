@@ -973,7 +973,9 @@ fn unix_dir_dev_ino(dir: &Path) -> std::io::Result<(u64, u64)> {
 }
 
 #[cfg(unix)]
-fn cached_record_dir(dir: &Path) -> std::io::Result<((u64, u64), std::sync::Arc<cap_std::fs::Dir>)> {
+fn cached_record_dir(
+    dir: &Path,
+) -> std::io::Result<((u64, u64), std::sync::Arc<cap_std::fs::Dir>)> {
     use std::sync::Arc;
     let current_id = unix_dir_dev_ino(dir)?;
     let cache = record_dir_cache();

@@ -6944,8 +6944,10 @@ impl Store {
             let (no_optional_peers, no_lifecycle_scripts) = {
                 let pkg_json_bytes = match root_package_json {
                     Some(bytes) => Ok(bytes),
-                    None => lpm_common::read_file_capped(&tmp_dir.join("package.json"), 1024 * 1024)
-                        .map_err(|_| ()),
+                    None => {
+                        lpm_common::read_file_capped(&tmp_dir.join("package.json"), 1024 * 1024)
+                            .map_err(|_| ())
+                    }
                 };
                 match pkg_json_bytes {
                     Ok(bytes) => {
@@ -6995,11 +6997,7 @@ impl Store {
                 super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
                     .with_clone_preserved(clone_preserved.clone()),
             )
-            .with_materialization_flags(
-                readonly_files,
-                clean_package_root,
-                no_optional_peers,
-            )
+            .with_materialization_flags(readonly_files, clean_package_root, no_optional_peers)
             .with_no_lifecycle_scripts(no_lifecycle_scripts);
             let prepared_record = if self.force_reverify {
                 None

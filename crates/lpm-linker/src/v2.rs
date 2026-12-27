@@ -1037,7 +1037,9 @@ fn link_v2_one_inner(
         && target.target.patch_fingerprint.is_none()
         && target.target.materialization == Materialization::CasBacked
     {
-        if target.warm_object_hints.is_some_and(|h| h.no_optional_peers)
+        if target
+            .warm_object_hints
+            .is_some_and(|h| h.no_optional_peers)
             || target
                 .fresh_object
                 .as_ref()
@@ -1352,7 +1354,8 @@ fn link_v2_finalize_inner(
         .observed_no_optional_peers
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let observed_ref = (!observed_no_optional_peers.is_empty()).then_some(&*observed_no_optional_peers);
+    let observed_ref =
+        (!observed_no_optional_peers.is_empty()).then_some(&*observed_no_optional_peers);
     let _hidden_fallback_count = if !plan.is_shared_workspace_store {
         if plan.strict_hoist && plan.defer_store_pruning {
             0

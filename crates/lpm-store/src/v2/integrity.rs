@@ -1062,15 +1062,17 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                 if object_identity_is_in_tree(dir) {
                     (false, false, false, false)
                 } else {
-                    read_object_record_with_parent_check(dir, !hints.meta_parent_verified)
-                        .map_or((false, false, false, false), |r| {
+                    read_object_record_with_parent_check(dir, !hints.meta_parent_verified).map_or(
+                        (false, false, false, false),
+                        |r| {
                             (
                                 r.readonly_files,
                                 r.clean_package_root,
                                 r.no_optional_peers,
                                 r.no_lifecycle_scripts,
                             )
-                        })
+                        },
+                    )
                 };
             Ok(Some(VerifiedObjectDetails {
                 integrity: VerifiedObjectIntegrity::new_tree(digest.digest),

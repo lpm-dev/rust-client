@@ -1363,7 +1363,11 @@ pub(super) async fn run_online_link_phase(
                 Ok(result)
             };
             let finalize_permit = match super::workspace_materialization::current() {
-                Some(coordinator) => coordinator.link_finalize_semaphore().acquire_owned().await.ok(),
+                Some(coordinator) => coordinator
+                    .link_finalize_semaphore()
+                    .acquire_owned()
+                    .await
+                    .ok(),
                 None => None,
             };
             let finalize = match tokio::runtime::Handle::try_current() {
