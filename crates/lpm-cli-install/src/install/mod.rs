@@ -3350,6 +3350,7 @@ async fn run_with_options_under_store_lock(
         && !override_set.has_removals()
         && !override_set.has_parent_ranges()
         && !override_set.has_workspace_targets()
+        && !override_set.has_local_targets()
         && !workspace_resolution::active()
         && !root_versions::active(project_dir)
         && experimental_resolver::should_run(

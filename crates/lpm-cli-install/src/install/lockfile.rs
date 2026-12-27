@@ -567,13 +567,13 @@ pub(super) fn enforce_block_exotic_subdeps_after_prescan(
     }
 
     let traversal = PackageTraversalIndex::new(packages);
-    let mut candidate_parents: Vec<Vec<(usize, &str)>> = vec![Vec::new(); candidates.len()];
+    let mut candidate_parents: Vec<Vec<(usize, &str, bool)>> = vec![Vec::new(); candidates.len()];
     for (parent_idx, parent) in packages.iter().enumerate() {
         for (local_name, target_id) in &parent.dependency_targets {
             if let Some(&child_idx) = traversal.by_instance.get(target_id)
                 && let Some(slot) = candidate_slot[child_idx]
             {
-                candidate_parents[slot].push((parent_idx, local_name.as_str()));
+                candidate_parents[slot].push((parent_idx, local_name.as_str(), false));
             }
         }
         for (local_name, version) in &parent.dependencies {
@@ -583,14 +583,14 @@ pub(super) fn enforce_block_exotic_subdeps_after_prescan(
             if let Some(child_idx) = traversal.dependency(parent, local_name, version)
                 && let Some(slot) = candidate_slot[child_idx]
             {
-                candidate_parents[slot].push((parent_idx, local_name.as_str()));
+                candidate_parents[slot].push((parent_idx, local_name.as_str(), false));
             }
         }
         for (local_name, target_id) in &parent.peer_targets {
             if let Some(&child_idx) = traversal.by_instance.get(target_id)
                 && let Some(slot) = candidate_slot[child_idx]
             {
-                candidate_parents[slot].push((parent_idx, local_name.as_str()));
+                candidate_parents[slot].push((parent_idx, local_name.as_str(), true));
             }
         }
         for peer in &parent.peers {
@@ -600,7 +600,7 @@ pub(super) fn enforce_block_exotic_subdeps_after_prescan(
             if let Some(child_idx) = traversal.peer(parent, peer)
                 && let Some(slot) = candidate_slot[child_idx]
             {
-                candidate_parents[slot].push((parent_idx, peer.local_name.as_str()));
+                candidate_parents[slot].push((parent_idx, peer.local_name.as_str(), true));
             }
         }
     }
@@ -654,7 +654,7 @@ pub(super) fn enforce_block_exotic_subdeps_after_prescan(
     }
 
     let mut member_specs_cache: HashMap<&Path, Option<Vec<(String, String)>>> = HashMap::new();
-    let mut authorized_local_overrides: Option<Vec<LocalOverrideTarget>> = None;
+    let mut authorized_local_overrides: Option<AuthorizedLocalOverrides> = None;
 
     for (slot, &(idx, kind)) in candidates.iter().enumerate() {
         let pkg = &packages[idx];
@@ -666,7 +666,7 @@ pub(super) fn enforce_block_exotic_subdeps_after_prescan(
                 {
                     let mut has_declaring_member = false;
                     let mut all_parents_local_or_member = true;
-                    for &(parent_idx, local_name) in parent_list {
+                    for &(parent_idx, local_name, _) in parent_list {
                         if let Some(member) =
                             workspace_member_by_source.get(&packages[parent_idx].source)
                             && member_manifest_declares_matching_exotic_source(
@@ -689,19 +689,55 @@ pub(super) fn enforce_block_exotic_subdeps_after_prescan(
                 }
             }
             "file:" | "link:" => {
-                !parent_list.is_empty()
-                    && parent_list.iter().all(|&(parent_idx, local_name)| {
-                        reachable_local[parent_idx]
-                            || is_authorized_local_override_edge(
+                if parent_list.is_empty() {
+                    false
+                } else {
+                    let authorized = authorized_local_overrides.get_or_insert_with(|| {
+                        collect_authorized_local_overrides(project_dir, None)
+                    });
+                    let mut has_dep_edge = false;
+                    let mut all_deps_authorized = true;
+                    for &(parent_idx, local_name, is_peer) in parent_list {
+                        if is_peer {
+                            continue;
+                        }
+                        has_dep_edge = true;
+                        if !reachable_local[parent_idx]
+                            && !is_authorized_local_override_edge(
                                 pkg,
                                 &packages[parent_idx],
                                 local_name,
+                                false,
                                 project_dir,
-                                authorized_local_overrides.get_or_insert_with(|| {
-                                    collect_authorized_local_overrides(project_dir, None)
-                                }),
+                                authorized,
                             )
-                    })
+                        {
+                            all_deps_authorized = false;
+                            break;
+                        }
+                    }
+                    if !all_deps_authorized {
+                        false
+                    } else if has_dep_edge {
+                        // A matching dependency edge already authorizes this exact
+                        // package instance, so peer edges bound to it are authorized too.
+                        true
+                    } else {
+                        parent_list
+                            .iter()
+                            .all(|&(parent_idx, local_name, is_peer)| {
+                                reachable_local[parent_idx]
+                                    || is_authorized_local_override_edge(
+                                        pkg,
+                                        &packages[parent_idx],
+                                        local_name,
+                                        is_peer,
+                                        project_dir,
+                                        authorized,
+                                    )
+                            })
+                    }
+                }
             }
             _ => false,
         };
@@ -709,9 +745,9 @@ pub(super) fn enforce_block_exotic_subdeps_after_prescan(
             let offending_parent = parent_list
                 .iter()
                 .copied()
-                .find(|&(parent_idx, _)| !reachable_local[parent_idx])
+                .find(|&(parent_idx, _, _)| !reachable_local[parent_idx])
                 .or_else(|| parent_list.first().copied())
-                .map(|(p, _)| format!("{}@{}", packages[p].name, packages[p].version));
+                .map(|(p, _, _)| format!("{}@{}", packages[p].name, packages[p].version));
             let shown = lpm_resolver::source_without_url_secrets(&pkg.source);
             return Err(LpmError::Resolution(Box::new(
                 lpm_common::ResolutionErrorContext {
@@ -2895,6 +2931,7 @@ pub(super) fn catalog_protocol_error_to_lpm(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct LocalOverrideTarget {
+    pub(super) source: lpm_resolver::OverrideSource,
     pub(super) selector_key: String,
     pub(super) selector: Option<lpm_resolver::OverrideSelector>,
     pub(super) name: String,
@@ -3007,6 +3044,11 @@ pub(super) fn current_catalog_resolutions(
     })
 }
 
+fn strip_expanded_workspace_or_local_proto(spec: &str) -> Option<&str> {
+    spec.strip_prefix("workspace:")
+        .or_else(|| spec.strip_prefix("local-override:"))
+}
+
 fn is_unsupported_pnpm_override_protocol_for_context(
     value: &str,
     allow_expanded_workspace: bool,
@@ -3016,16 +3058,12 @@ fn is_unsupported_pnpm_override_protocol_for_context(
         || t.starts_with("file:")
         || t.starts_with("portal:")
         || t.starts_with("patch:")
-        || t.strip_prefix("workspace:").is_some_and(|rest| {
+        || strip_expanded_workspace_or_local_proto(t).is_some_and(|rest| {
             !allow_expanded_workspace || lpm_resolver::NpmVersion::parse(rest.trim()).is_err()
         })
         || lpm_resolver::ranges::parse_npm_alias(t)
             .and_then(|alias| {
-                alias
-                    .range
-                    .trim()
-                    .strip_prefix("workspace:")
-                    .map(str::to_owned)
+                strip_expanded_workspace_or_local_proto(alias.range.trim()).map(str::to_owned)
             })
             .is_some_and(|rest| {
                 !allow_expanded_workspace || lpm_resolver::NpmVersion::parse(rest.trim()).is_err()
@@ -3103,9 +3141,16 @@ fn is_unsupported_yarn_resolution_protocol_for_context(
         || t.starts_with("link:")
         || t.starts_with("file:")
         || t.starts_with("portal:")
-        || t.strip_prefix("workspace:").is_some_and(|rest| {
+        || strip_expanded_workspace_or_local_proto(t).is_some_and(|rest| {
             !allow_expanded_workspace || lpm_resolver::NpmVersion::parse(rest.trim()).is_err()
         })
+        || lpm_resolver::ranges::parse_npm_alias(t)
+            .and_then(|alias| {
+                strip_expanded_workspace_or_local_proto(alias.range.trim()).map(str::to_owned)
+            })
+            .is_some_and(|rest| {
+                !allow_expanded_workspace || lpm_resolver::NpmVersion::parse(rest.trim()).is_err()
+            })
 }
 
 /// Filter Yarn-only resolution protocols (`patch:`, `link:`, `portal:`,
@@ -3572,6 +3617,7 @@ fn prepare_override_resolution_state_uncached<'a>(
         else {
             continue;
         };
+        target.source = entry.source;
         target.selector = Some(entry.selector.clone());
         if let Some(existing) = local_override_targets
             .iter()
@@ -4096,9 +4142,15 @@ pub fn compute_importer_override_snapshots(
 
 fn is_raw_npm_workspace_alias(spec: &str) -> bool {
     spec.starts_with("npm:")
-        && spec.contains("workspace:")
-        && lpm_resolver::ranges::parse_npm_alias(spec)
-            .is_some_and(|alias| alias.range.trim().starts_with("workspace:"))
+        && (spec.contains("workspace:") || spec.contains("local-override:"))
+        && lpm_resolver::ranges::parse_npm_alias(spec).is_some_and(|alias| {
+            let range = alias.range.trim();
+            range.starts_with("workspace:") || range.starts_with("local-override:")
+        })
+}
+
+fn is_raw_local_override_token(spec: &str) -> bool {
+    spec.starts_with("local-override:")
 }
 
 fn lexical_contained_path(root: &Path, rel_path: &str) -> Option<PathBuf> {
@@ -4415,11 +4467,12 @@ fn expand_local_override_target(
         }
     }
     let expanded = if pkg_name == target_name {
-        format!("workspace:{parsed_version}")
+        format!("local-override:{parsed_version}")
     } else {
-        format!("npm:{pkg_name}@workspace:{parsed_version}")
+        format!("npm:{pkg_name}@local-override:{parsed_version}")
     };
     let target = LocalOverrideTarget {
+        source: lpm_resolver::OverrideSource::Overrides,
         selector_key: raw_key.to_string(),
         selector: None,
         name: pkg_name,
@@ -4450,6 +4503,7 @@ fn resolve_override_targets_in_map<'a>(
         trimmed.starts_with("catalog:")
             || trimmed.starts_with('$')
             || trimmed.starts_with("workspace:")
+            || trimmed.starts_with("local-override:")
             || trimmed.starts_with("link:")
             || trimmed.starts_with("file:")
             || is_raw_npm_workspace_alias(trimmed)
@@ -4464,11 +4518,11 @@ fn resolve_override_targets_in_map<'a>(
     for (raw_key, raw_target) in overrides {
         let from_yaml = yaml_override_keys.is_some_and(|keys| keys.contains(raw_key));
         let trimmed = raw_target.trim();
-        if is_raw_npm_workspace_alias(trimmed) {
+        if is_raw_npm_workspace_alias(trimmed) || is_raw_local_override_token(trimmed) {
             return Err(override_target_error(
                 from_yaml,
                 format!(
-                    "invalid override `{raw_key}`: `{raw_target}` cannot combine `npm:` alias syntax with `workspace:`; use `workspace:./<path>` instead"
+                    "invalid override `{raw_key}`: `{raw_target}` cannot use internal `local-override:` or combine `npm:` alias syntax with `workspace:`; use `link:`/`file:` or `workspace:./<path>` instead"
                 ),
             ));
         }
@@ -5194,15 +5248,12 @@ fn override_workspace_root_matches(
                     == Some(local_name);
                 (key_targets_local
                     && package_name == local_name
-                    && val
-                        .strip_prefix("workspace:")
+                    && strip_expanded_workspace_or_local_proto(val)
                         .is_some_and(|v| v == package_version))
                     || (key_targets_local
                         && lpm_resolver::ranges::parse_npm_alias(val).is_some_and(|alias| {
                             alias.target == package_name
-                                && alias
-                                    .range
-                                    .strip_prefix("workspace:")
+                                && strip_expanded_workspace_or_local_proto(&alias.range)
                                     .is_some_and(|v| v == package_version)
                         }))
             })
@@ -5230,6 +5281,7 @@ fn override_direct_range_satisfies_root_selection(
                     && trimmed != "-"
                     && lpm_resolver::ranges::parse_npm_alias(trimmed).is_none()
                     && !trimmed.starts_with("workspace:")
+                    && !trimmed.starts_with("local-override:")
                     && lpm_resolver::override_selector_target_name(key)
                         .ok()
                         .as_deref()
@@ -7203,10 +7255,24 @@ struct LocalSourceReplayIndex<'a> {
     local_row_sources: Vec<String>,
 }
 
+struct AuthorizedLocalOverrides {
+    override_set: OverrideSet,
+    targets: Vec<LocalOverrideTarget>,
+}
+
+impl Default for AuthorizedLocalOverrides {
+    fn default() -> Self {
+        Self {
+            override_set: OverrideSet::empty(),
+            targets: Vec::new(),
+        }
+    }
+}
+
 fn collect_authorized_local_overrides(
     project_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
-) -> Vec<LocalOverrideTarget> {
+) -> AuthorizedLocalOverrides {
     let owned_ws = if workspace.is_none() {
         lpm_workspace::discover_workspace(project_dir)
             .ok()
@@ -7268,7 +7334,7 @@ fn collect_authorized_local_overrides(
     };
 
     let Some(pkg) = borrowed_member_pkg.or(owned_pkg.as_ref()) else {
-        return Vec::new();
+        return AuthorizedLocalOverrides::default();
     };
     let workspace_root = ws.map(|ws| &ws.root_package);
     let mut catalog_resolutions = Vec::new();
@@ -7283,7 +7349,10 @@ fn collect_authorized_local_overrides(
         false,
         false,
     )
-    .map(|state| state.local_override_targets)
+    .map(|state| AuthorizedLocalOverrides {
+        override_set: state.override_set,
+        targets: state.local_override_targets,
+    })
     .unwrap_or_default()
 }
 
@@ -7291,10 +7360,11 @@ fn is_authorized_local_override_edge(
     pkg: &InstallPackage,
     parent: &InstallPackage,
     local_name: &str,
+    is_peer: bool,
     project_dir: &Path,
-    authorized: &[LocalOverrideTarget],
+    authorized: &AuthorizedLocalOverrides,
 ) -> bool {
-    if authorized.is_empty() {
+    if authorized.targets.is_empty() {
         return false;
     }
     let Ok(parsed) = lpm_lockfile::Source::parse(&pkg.source) else {
@@ -7314,34 +7384,46 @@ fn is_authorized_local_override_edge(
         return false;
     };
     let parent_version = lpm_resolver::NpmVersion::parse(&parent.version).ok();
-    authorized.iter().any(|target| {
-        if target.is_link != is_link || target.dir != canonical || target.name != pkg.name {
+    let declared_name = if is_peer {
+        parent
+            .peers
+            .iter()
+            .find(|p| p.local_name == local_name)
+            .map_or(local_name, |p| p.target_name.as_str())
+    } else {
+        parent
+            .aliases
+            .get(local_name)
+            .map_or(local_name, String::as_str)
+    };
+    authorized.targets.iter().any(|target| {
+        if target.is_link != is_link
+            || target.dir != canonical
+            || target.name != pkg.name
+            || target.version != pkg.version
+        {
             return false;
         }
         let Some(selector) = target.selector.as_ref() else {
             return false;
         };
         let selector_target = selector.target_name();
-        let target_matches = selector_target == target.name || selector_target == local_name;
+        let target_matches = if selector_target == target.name {
+            declared_name == selector_target
+        } else {
+            local_name == selector_target && declared_name == target.name
+        };
         if !target_matches {
             return false;
         }
-        match selector {
-            lpm_resolver::OverrideSelector::Name { .. }
-            | lpm_resolver::OverrideSelector::NameRange { .. } => true,
-            lpm_resolver::OverrideSelector::Path {
-                parent: expected_parent,
-                parent_range,
-                ..
-            } => {
-                parent.name == *expected_parent
-                    && parent_range.as_ref().is_none_or(|range| {
-                        parent_version
-                            .as_ref()
-                            .is_some_and(|pv| range.satisfies(pv))
-                    })
-            }
-        }
+        authorized.override_set.local_override_entry_can_win(
+            target.source,
+            &target.selector_key,
+            selector_target,
+            Some(parent.name.as_str()),
+            parent_version.as_ref(),
+            None,
+        )
     })
 }
 
@@ -7548,7 +7630,9 @@ impl<'a> LocalSourceReplayIndex<'a> {
                     direct.links.insert(target.into_path());
                 }
             }
-            for target in collect_authorized_local_overrides(self.lockfile_dir, self.workspace) {
+            for target in
+                collect_authorized_local_overrides(self.lockfile_dir, self.workspace).targets
+            {
                 if target.is_link {
                     direct.links.insert(target.dir);
                 } else {

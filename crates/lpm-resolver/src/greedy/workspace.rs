@@ -566,8 +566,11 @@ impl UnionIndexes {
         let declared_by_canonical =
             declared_package_indices_by_canonical(union, slots, &package_index);
         Self {
-            artifact_index: package_ids_by_artifact(&union.packages),
-            packages_by_canonical: package_indices_by_canonical(&union.packages),
+            artifact_index: package_ids_by_artifact(&union.packages, &union.local_override_nodes),
+            packages_by_canonical: package_indices_by_canonical(
+                &union.packages,
+                &union.local_override_nodes,
+            ),
             package_index,
             declared_by_canonical,
         }
@@ -860,25 +863,33 @@ fn parsed_peers_for_package<'a>(
         let package = &union.packages[index];
         let canonical = CanonicalKey::from(&package.package);
         let mut parsed = Vec::new();
-        if let Some(info) = union.cache.get(&canonical)
-            && let Some(peer_dependencies) =
-                crate::effective_deps::effective_peer_dependencies(info, &package.version)
-        {
-            for peer in peer_dependencies {
-                let target = peer.alias.unwrap_or(peer.name);
-                let range = NpmRange::parse_registry_spec(peer.range).map_err(|error| {
-                    ResolveError::Internal(format!(
-                        "failed to parse peer range {:?} for {target}: {error}",
-                        peer.range
-                    ))
-                })?;
-                parsed.push(ParsedUnionPeer {
-                    peer_name: peer.name.to_owned(),
-                    target: target.to_owned(),
-                    target_canonical: crate::effective_deps::effective_peer_canonical_key(&peer),
-                    range,
-                    optional: peer.optional,
-                });
+        if let Some(info) = union.cache.get(&canonical) {
+            let effective_info = if union.local_override_nodes.contains(&package.resolution_id) {
+                info.local_override_info().unwrap_or(info.as_ref())
+            } else {
+                info.as_ref()
+            };
+            if let Some(peer_dependencies) =
+                crate::effective_deps::effective_peer_dependencies(effective_info, &package.version)
+            {
+                for peer in peer_dependencies {
+                    let target = peer.alias.unwrap_or(peer.name);
+                    let range = NpmRange::parse_registry_spec(peer.range).map_err(|error| {
+                        ResolveError::Internal(format!(
+                            "failed to parse peer range {:?} for {target}: {error}",
+                            peer.range
+                        ))
+                    })?;
+                    parsed.push(ParsedUnionPeer {
+                        peer_name: peer.name.to_owned(),
+                        target: target.to_owned(),
+                        target_canonical: crate::effective_deps::effective_peer_canonical_key(
+                            &peer,
+                        ),
+                        range,
+                        optional: peer.optional,
+                    });
+                }
             }
         }
         cache[index] = Some(parsed);
@@ -1032,6 +1043,9 @@ fn projection_satisfies_release_age_policy(
     policy: &ResolverPolicy,
 ) -> bool {
     result.packages.iter().all(|package| {
+        if result.local_override_nodes.contains(&package.resolution_id) {
+            return true;
+        }
         let canonical = CanonicalKey::from(&package.package);
         if !policy.time_cutoff_applies_to_package(&canonical) {
             return true;
@@ -1066,9 +1080,13 @@ fn package_indices_by_id(packages: &[ResolvedPackage]) -> HashMap<ResolutionNode
 
 fn package_ids_by_artifact(
     packages: &[ResolvedPackage],
+    local_override_nodes: &HashSet<ResolutionNodeId>,
 ) -> HashMap<(String, String), Vec<ResolutionNodeId>> {
     let mut index = HashMap::with_capacity(packages.len());
     for package in packages {
+        if local_override_nodes.contains(&package.resolution_id) {
+            continue;
+        }
         index
             .entry((
                 package.package.canonical_name(),
@@ -1099,6 +1117,12 @@ fn declared_package_indices_by_canonical(
         else {
             continue;
         };
+        if union
+            .local_override_nodes
+            .contains(&union.packages[index].resolution_id)
+        {
+            continue;
+        }
         let indices = declared
             .entry(union.packages[index].package.canonical_name())
             .or_default();
@@ -1109,9 +1133,15 @@ fn declared_package_indices_by_canonical(
     declared
 }
 
-fn package_indices_by_canonical(packages: &[ResolvedPackage]) -> HashMap<String, Vec<usize>> {
+fn package_indices_by_canonical(
+    packages: &[ResolvedPackage],
+    local_override_nodes: &HashSet<ResolutionNodeId>,
+) -> HashMap<String, Vec<usize>> {
     let mut index: HashMap<String, Vec<usize>> = HashMap::with_capacity(packages.len());
     for (position, package) in packages.iter().enumerate() {
+        if local_override_nodes.contains(&package.resolution_id) {
+            continue;
+        }
         index
             .entry(package.package.canonical_name())
             .or_default()
@@ -1179,17 +1209,20 @@ fn project_importer(
         .filter_map(|slot| {
             let resolution = root_resolutions.get(&slot.local)?;
             let &index = package_index.get(&resolution.target)?;
-            union.packages[index]
-                .platform
-                .as_ref()
-                .is_none_or(crate::provider::is_platform_compatible)
-                .then_some((
-                    slot.local.as_str(),
-                    ImporterRoot {
-                        index,
-                        package: resolution.package.as_str(),
-                    },
-                ))
+            (!union
+                .local_override_nodes
+                .contains(&union.packages[index].resolution_id)
+                && union.packages[index]
+                    .platform
+                    .as_ref()
+                    .is_none_or(crate::provider::is_platform_compatible))
+            .then_some((
+                slot.local.as_str(),
+                ImporterRoot {
+                    index,
+                    package: resolution.package.as_str(),
+                },
+            ))
         })
         .collect();
     let peer_projection = project_peer_context(
@@ -1837,6 +1870,15 @@ fn apply_projected_peer_override(
     else {
         return Ok(Some((range, false)));
     };
+    if entry.target.is_local_version() {
+        tracing::debug!(
+            importer_index,
+            peer = target,
+            reason = "local-override-peer",
+            "workspace union importer requires isolated resolution"
+        );
+        return Ok(None);
+    }
     let forced = match select_override_target(&canonical, info, &entry.target, policy) {
         Ok(forced) => forced,
         Err(rejection) => {
@@ -4870,5 +4912,209 @@ mod tests {
             None,
         );
         assert!(matches!(strict_v2, UnionPeerCandidate::Unavailable));
+    }
+
+    #[test]
+    fn workspace_union_projection_excludes_scoped_local_override_nodes_from_unrelated_peer_importers()
+     {
+        use crate::{NpmVersion, ResolverPackage};
+
+        // Union contains:
+        // - debug@4.0.0 -> ms@2.1.98 (scoped local override node)
+        // - peer-consumer@1.0.0 (peers on ms@^2.0.0)
+        // - ms@2.1.3 (registry node)
+        let debug_id = ResolutionNodeId::new(1);
+        let local_ms_id = ResolutionNodeId::new(2);
+        let peer_consumer_id = ResolutionNodeId::new(3);
+        let reg_ms_id = ResolutionNodeId::new(4);
+
+        let packages = vec![
+            ResolvedPackage {
+                resolution_id: debug_id,
+                package: ResolverPackage::npm("debug"),
+                version: NpmVersion::parse("4.0.0").unwrap(),
+                dependencies: vec![("ms".to_string(), "2.1.98".to_string())],
+                dependency_targets: HashMap::from([("ms".to_string(), local_ms_id)]),
+                optional_dependencies: HashSet::new(),
+                aliases: HashMap::new(),
+                peers: Vec::new(),
+                peer_targets: HashMap::new(),
+                tarball_url: None,
+                integrity: None,
+                platform: None,
+                node_engine: None,
+                optional: false,
+            },
+            ResolvedPackage {
+                resolution_id: local_ms_id,
+                package: ResolverPackage::npm("ms"),
+                version: NpmVersion::parse("2.1.98").unwrap(),
+                dependencies: Vec::new(),
+                dependency_targets: HashMap::new(),
+                optional_dependencies: HashSet::new(),
+                aliases: HashMap::new(),
+                peers: Vec::new(),
+                peer_targets: HashMap::new(),
+                tarball_url: None,
+                integrity: None,
+                platform: None,
+                node_engine: None,
+                optional: false,
+            },
+            ResolvedPackage {
+                resolution_id: peer_consumer_id,
+                package: ResolverPackage::npm("peer-consumer"),
+                version: NpmVersion::parse("1.0.0").unwrap(),
+                dependencies: Vec::new(),
+                dependency_targets: HashMap::new(),
+                optional_dependencies: HashSet::new(),
+                aliases: HashMap::new(),
+                peers: Vec::new(),
+                peer_targets: HashMap::new(),
+                tarball_url: None,
+                integrity: None,
+                platform: None,
+                node_engine: None,
+                optional: false,
+            },
+            ResolvedPackage {
+                resolution_id: reg_ms_id,
+                package: ResolverPackage::npm("ms"),
+                version: NpmVersion::parse("2.1.3").unwrap(),
+                dependencies: Vec::new(),
+                dependency_targets: HashMap::new(),
+                optional_dependencies: HashSet::new(),
+                aliases: HashMap::new(),
+                peers: Vec::new(),
+                peer_targets: HashMap::new(),
+                tarball_url: None,
+                integrity: None,
+                platform: None,
+                node_engine: None,
+                optional: false,
+            },
+        ];
+
+        let cache = Arc::new(HashMap::from([
+            (
+                CanonicalKey::npm("debug"),
+                cached_package(&[("4.0.0", &[("ms", "^2.0.0")], &[])]),
+            ),
+            (
+                CanonicalKey::npm("peer-consumer"),
+                cached_package(&[("1.0.0", &[], &[("ms", "^2.0.0")])]),
+            ),
+            (
+                CanonicalKey::npm("ms"),
+                cached_package(&[("2.1.3", &[], &[])]),
+            ),
+        ]));
+
+        let union = ResolveResult {
+            packages,
+            cache,
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::from([
+                ("slot-0-debug".to_string(), "debug".to_string()),
+                (
+                    "slot-1-peer-consumer".to_string(),
+                    "peer-consumer".to_string(),
+                ),
+            ]),
+            root_resolutions: HashMap::from([
+                (
+                    "slot-0-debug".to_string(),
+                    RootResolution {
+                        target: debug_id,
+                        package: "debug".to_string(),
+                        version: "4.0.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-1-peer-consumer".to_string(),
+                    RootResolution {
+                        target: peer_consumer_id,
+                        package: "peer-consumer".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+            ]),
+            local_override_nodes: HashSet::from([local_ms_id]),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        };
+
+        let slots = vec![
+            Some(vec![RootSlot {
+                synthetic: "slot-0-debug".to_string(),
+                local: "debug".to_string(),
+                target: "debug".to_string(),
+                optional: false,
+                alias: false,
+                declared: true,
+            }]),
+            Some(vec![RootSlot {
+                synthetic: "slot-1-peer-consumer".to_string(),
+                local: "peer-consumer".to_string(),
+                target: "peer-consumer".to_string(),
+                optional: false,
+                alias: false,
+                declared: true,
+            }]),
+        ];
+        let indexes = UnionIndexes::new(&union, &slots);
+        assert!(
+            !indexes
+                .artifact_index
+                .contains_key(&("ms".to_string(), "2.1.98".to_string())),
+            "scoped local_override_node must not appear in union artifact_index"
+        );
+        let mut parsed_peers_cache: Vec<Option<Vec<ParsedUnionPeer>>> =
+            std::iter::repeat_with(|| None)
+                .take(union.packages.len())
+                .collect();
+        let histories = PeerHistories::default();
+        let policy = ResolverPolicy::default();
+        let overrides = OverrideSet::empty();
+        let context = ImporterProjectionContext {
+            union: &union,
+            package_index: &indexes.package_index,
+            artifact_index: &indexes.artifact_index,
+            packages_by_canonical: &indexes.packages_by_canonical,
+            declared_by_canonical: &indexes.declared_by_canonical,
+            overrides: &overrides,
+            auto_install_peers: true,
+            policy: &policy,
+            workspace_specs: None,
+            histories: &histories,
+            importer_index: 1,
+            root_package: None,
+        };
+        let projected = project_importer(
+            slots[1].as_deref().unwrap(),
+            &context,
+            &mut parsed_peers_cache,
+        )
+        .expect("projection succeeds");
+        let ImporterProjection::Projected(result) = projected else {
+            panic!("expected projected importer result");
+        };
+        let consumer = result
+            .packages
+            .iter()
+            .find(|p| p.package.canonical_name() == "peer-consumer")
+            .unwrap();
+        assert_eq!(
+            consumer.peer_targets.get("ms").copied(),
+            Some(reg_ms_id),
+            "unrelated workspace importer must bind peer ms to registry 2.1.3, not scoped local override 2.1.98"
+        );
+        assert!(
+            result.local_override_nodes.is_empty(),
+            "unrelated importer projection must not contain scoped local_override_nodes"
+        );
     }
 }

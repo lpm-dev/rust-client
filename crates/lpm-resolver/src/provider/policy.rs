@@ -406,19 +406,28 @@ pub(crate) fn select_override_target_for_edge(
             Err(first_rejection.unwrap_or(unmatched))
         }
         OverrideTarget::WorkspaceVersion { version, .. } => {
-            let local_info = info.local_override_manifests.as_deref().filter(|lo| {
+            if !info.contains_version(version) || !info.workspace_versions.contains(version) {
+                return Err(unmatched);
+            }
+            if !policy.skip_incompatible_platform()
+                && info.has_platform_metadata()
+                && info
+                    .platform_is_compatible_for(version)
+                    .is_some_and(|compatible| !compatible)
+            {
+                return Err(OverrideTargetRejection::PlatformIncompatible);
+            }
+            Ok(version.clone())
+        }
+        OverrideTarget::LocalVersion { version, .. } => {
+            let Some(local_info) = info.local_override_manifests.as_deref().filter(|lo| {
                 lo.contains_version(version) && lo.workspace_versions.contains(version)
-            });
-            let target_info = local_info.or_else(|| {
-                (info.contains_version(version) && info.workspace_versions.contains(version))
-                    .then_some(info)
-            });
-            let Some(target_info) = target_info else {
+            }) else {
                 return Err(unmatched);
             };
             if !policy.skip_incompatible_platform()
-                && target_info.has_platform_metadata()
-                && target_info
+                && local_info.has_platform_metadata()
+                && local_info
                     .platform_is_compatible_for(version)
                     .is_some_and(|compatible| !compatible)
             {

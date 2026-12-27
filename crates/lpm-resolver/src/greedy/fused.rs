@@ -3367,7 +3367,7 @@ async fn hydrate_partial_worker_peer_cache(
             trace_metadata_fetches,
         )
         .await?;
-        shared_cache.insert(canonical, fetched.info);
+        crate::provider::insert_or_merge_cached_package_info(shared_cache, canonical, fetched.info);
         fetched_count += 1;
     }
     Ok(fetched_count)
@@ -4248,14 +4248,16 @@ pub(super) async fn resolve_fused_pass(
                         &policy,
                     )
                     && info_arc.preferred_latest_satisfies(&edge.range);
-                let local_override_alias_satisfied = state
-                    .local_override_alias_edges
-                    .contains(&(edge.parent, edge.local_name.clone()))
+                let local_override_satisfied = (edge.behavior.from_local_override
+                    || (!state.local_override_alias_edges.is_empty()
+                        && state
+                            .local_override_alias_edges
+                            .contains(&(edge.parent, edge.local_name.clone()))))
                     && edge
                         .range
                         .exact_version_ref()
                         .is_some_and(|version| info_arc.has_local_override_version(version));
-                if !local_override_alias_satisfied
+                if !local_override_satisfied
                     && ((info_arc.needs_metadata_for_range(&edge.range)
                         && !preferred_covers_range
                         && !preferred_locked_settles)
@@ -4473,6 +4475,7 @@ pub(super) async fn resolve_fused_pass(
                 let info_arc = match super::manifest::refresh_missing_range(
                     &edge,
                     info_arc,
+                    &state,
                     &client,
                     &route_table,
                     &shared_cache,

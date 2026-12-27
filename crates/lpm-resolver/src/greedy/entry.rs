@@ -257,6 +257,7 @@ pub fn resolve_greedy_with_root_dependencies_options_and_policy(
                 let info = match super::manifest::refresh_missing_range(
                     &edge,
                     info,
+                    &state,
                     &client,
                     &route_table,
                     &shared_cache,

@@ -909,11 +909,11 @@ fn prepare_override_resolution_state_expands_link_and_file_local_overrides_and_e
 
     assert_eq!(
         state.lpm_overrides.get("ms").map(String::as_str),
-        Some("workspace:2.1.98")
+        Some("local-override:2.1.98")
     );
     assert_eq!(
         state.lpm_overrides.get("copy-lib").map(String::as_str),
-        Some("workspace:1.2.3")
+        Some("local-override:1.2.3")
     );
     let link_target = state
         .local_override_targets
@@ -1130,11 +1130,126 @@ fn prepare_override_resolution_state_expands_link_and_file_local_overrides_and_e
         r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4"},"lpm":{"overrides":{"ms":"2.1.3"}},"overrides":{"ms":"link:./shims/ms"}}"#,
     )
     .unwrap();
-    let shadowed_err = enforce_block_exotic_subdeps_after_prescan(&[debug_pkg, ms_pkg], &root, &[])
-        .expect_err("shadowed overrides.ms link: must NOT authorize link+shims/ms");
+    let shadowed_err = enforce_block_exotic_subdeps_after_prescan(
+        &[debug_pkg.clone(), ms_pkg.clone()],
+        &root,
+        &[],
+    )
+    .expect_err("shadowed overrides.ms link: must NOT authorize link+shims/ms");
     assert!(
         shadowed_err.to_string().contains("block-exotic-subdeps"),
         "{shadowed_err}"
+    );
+
+    // Peer edge pointing to an instance already authorized by a dependency edge is allowed.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4","plugin":"^1.0.0"},"overrides":{"debug>ms":"link:./shims/ms"}}"#,
+    )
+    .unwrap();
+    let plugin_id = lpm_common::PackageInstanceId::derive(
+        "plugin",
+        "1.0.0",
+        DEFAULT_REGISTRY_SOURCE,
+        "root/plugin",
+    );
+    let mut plugin_pkg = mk_pkg("plugin", "1.0.0", DEFAULT_REGISTRY_SOURCE, true);
+    plugin_pkg.instance_id = Some(plugin_id);
+    plugin_pkg
+        .peers
+        .push(lpm_common::PeerEdge::registry("ms", "ms", "2.1.98"));
+    plugin_pkg.peer_targets.insert("ms".to_string(), ms_id);
+    enforce_block_exotic_subdeps_after_prescan(
+        &[debug_pkg.clone(), plugin_pkg.clone(), ms_pkg.clone()],
+        &root,
+        &[],
+    )
+    .expect("peer edge bound to a dependency-authorized local override instance must be allowed");
+
+    // Alias on declared package name (`my-ms -> npm:ms`) is authorized by `"ms": "link:./shims/ms"`,
+    // while an unrelated non-aliased slot (`sneaky -> ms`) must be blocked.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4"},"overrides":{"ms":"link:./shims/ms"}}"#,
+    )
+    .unwrap();
+    let mut aliased_parent = mk_pkg("debug", "4.3.4", DEFAULT_REGISTRY_SOURCE, true);
+    aliased_parent.instance_id = Some(debug_id);
+    aliased_parent
+        .dependencies
+        .push(("my-ms".to_string(), "2.1.98".to_string()));
+    aliased_parent
+        .dependency_targets
+        .insert("my-ms".to_string(), ms_id);
+    aliased_parent
+        .aliases
+        .insert("my-ms".to_string(), "ms".to_string());
+    enforce_block_exotic_subdeps_after_prescan(&[aliased_parent, ms_pkg.clone()], &root, &[])
+        .expect("aliased dependency edge declaring target ms must be authorized by ms override");
+
+    let mut tampered_slot_parent = mk_pkg("debug", "4.3.4", DEFAULT_REGISTRY_SOURCE, true);
+    tampered_slot_parent.instance_id = Some(debug_id);
+    tampered_slot_parent
+        .dependencies
+        .push(("sneaky".to_string(), "2.1.98".to_string()));
+    tampered_slot_parent
+        .dependency_targets
+        .insert("sneaky".to_string(), ms_id);
+    let tampered_err = enforce_block_exotic_subdeps_after_prescan(
+        &[tampered_slot_parent, ms_pkg.clone()],
+        &root,
+        &[],
+    )
+    .expect_err("unrelated dependency slot without alias must NOT be authorized by ms override");
+    assert!(
+        tampered_err.to_string().contains("block-exotic-subdeps"),
+        "{tampered_err}"
+    );
+
+    // Competing more-specific registry override (`debug>ms: 2.1.3`) prevents a broad
+    // `"ms": "link:./shims/ms"` override from authorizing `debug -> link+shims/ms`, while
+    // `other -> link+shims/ms` remains authorized.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4","other":"^1.0.0"},"overrides":{"ms":"link:./shims/ms","debug>ms":"2.1.3"}}"#,
+    )
+    .unwrap();
+    let competing_err = enforce_block_exotic_subdeps_after_prescan(
+        &[debug_pkg.clone(), ms_pkg.clone()],
+        &root,
+        &[],
+    )
+    .expect_err("broad ms link: override must NOT authorize debug when debug>ms wins");
+    assert!(
+        competing_err.to_string().contains("block-exotic-subdeps"),
+        "{competing_err}"
+    );
+    let mut other_allowed = mk_pkg("other", "1.0.0", DEFAULT_REGISTRY_SOURCE, true);
+    other_allowed.instance_id = Some(other_id);
+    other_allowed
+        .dependencies
+        .push(("ms".to_string(), "2.1.98".to_string()));
+    other_allowed
+        .dependency_targets
+        .insert("ms".to_string(), ms_id);
+    enforce_block_exotic_subdeps_after_prescan(&[other_allowed, ms_pkg.clone()], &root, &[])
+        .expect("broad ms link: override still authorizes non-competing parent");
+
+    // Competing higher-specificity parent-range override (`debug@4>ms: 2.1.3`) beats
+    // leaf-ranged `debug>ms@<2.0.0: link:./shims/ms` for debug@4.3.4.
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"root","version":"1.0.0","dependencies":{"debug":"^4.3.4"},"overrides":{"debug>ms@<2.0.0":"link:./shims/ms","debug@4>ms":"2.1.3"}}"#,
+    )
+    .unwrap();
+    let ranged_competing_err =
+        enforce_block_exotic_subdeps_after_prescan(&[debug_pkg, ms_pkg], &root, &[])
+            .expect_err("debug@4>ms registry override must preempt debug>ms@<2.0.0 link: override");
+    assert!(
+        ranged_competing_err
+            .to_string()
+            .contains("block-exotic-subdeps"),
+        "{ranged_competing_err}"
     );
 }
 
@@ -1340,7 +1455,7 @@ fn member_ref_and_catalog_local_overrides_resolve_relative_to_workspace_root_and
         .expect("root snapshot must resolve against root_dir even when member shares name");
     assert_eq!(
         root_snap.overrides.get("root-shim").map(String::as_str),
-        Some("workspace:1.0.0")
+        Some("local-override:1.0.0")
     );
 
     let member_snap =
@@ -1348,15 +1463,15 @@ fn member_ref_and_catalog_local_overrides_resolve_relative_to_workspace_root_and
             .expect("member $ref and catalog: local overrides must resolve against root_dir");
     assert_eq!(
         member_snap.overrides.get("root-shim").map(String::as_str),
-        Some("workspace:1.0.0")
+        Some("local-override:1.0.0")
     );
     assert_eq!(
         member_snap.overrides.get("cat-shim").map(String::as_str),
-        Some("npm:root-shim@workspace:1.0.0")
+        Some("npm:root-shim@local-override:1.0.0")
     );
     assert_eq!(
         member_snap.overrides.get("member-shim").map(String::as_str),
-        Some("workspace:2.0.0")
+        Some("local-override:2.0.0")
     );
 }
 

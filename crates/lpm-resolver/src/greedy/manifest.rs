@@ -1620,12 +1620,18 @@ impl MissingRangeRefreshes {
 pub(super) async fn refresh_missing_range(
     edge: &Edge,
     info: Arc<CachedPackageInfo>,
+    state: &ResolveState,
     client: &RegistryClient,
     route_table: &RouteTable,
     shared_cache: &SharedCache,
     policy: &ResolverPolicy,
     refreshes: &mut MissingRangeRefreshes,
 ) -> Result<Arc<CachedPackageInfo>, ResolveError> {
+    if info.local_override_manifests.is_some()
+        && super::edge::edge_resolves_to_local_override(edge, &info, state)
+    {
+        return Ok(info);
+    }
     // A range the earlier document already answers keeps resolving against
     // it, so another edge's refresh never changes this edge's version, in
     // whichever order the edges arrive.
@@ -1704,12 +1710,11 @@ async fn revalidate_manifest(
     let metadata = crate::provider::revalidate_metadata(client, route_table, canonical)
         .await
         .map_err(|error| metadata_fetch_error(canonical, error))?;
-    let mut fresh = parse_owned_metadata_to_cache_info(metadata);
-    if let Some(existing) = shared_cache.get(canonical) {
-        fresh.merge_refused_exact_versions_from(existing.value());
-    }
-    let fresh = Arc::new(fresh);
-    shared_cache.insert(canonical.clone(), fresh.clone());
+    let fresh = crate::provider::replace_preserving_local_overrides(
+        shared_cache,
+        canonical.clone(),
+        Arc::new(parse_owned_metadata_to_cache_info(metadata)),
+    );
     ensure_policy_metadata_for_cached_manifest_inner(
         canonical,
         fresh,
@@ -1989,6 +1994,17 @@ async fn hydrate_cached_manifest_for_edge_inner(
     )
     .await?;
     share_manifest_core_with_base(&mut fetched, &info);
+    if let Some(local_overrides) = info.local_override_manifests.as_ref()
+        && fetched.info.local_override_manifests.is_none()
+    {
+        let mut merged_info = (*fetched.info).clone();
+        merged_info.local_override_manifests = Some(Arc::clone(local_overrides));
+        let merged_info = Arc::new(merged_info);
+        fetched.info = Arc::clone(&merged_info);
+        if let Some(speculation) = &mut fetched.speculation {
+            speculation.info = merged_info;
+        }
+    }
     if let Some(start) = policy_start {
         let elapsed = start.elapsed().as_millis();
         lpm_registry::timing::record_metadata_fetch_detail(
@@ -2068,8 +2084,11 @@ async fn ensure_policy_metadata_for_cached_manifest_inner(
         revalidate_full_metadata,
     )
     .await?;
-    let merged = fetched.info;
-    shared_cache.insert(canonical.clone(), merged.clone());
+    let merged = crate::provider::replace_preserving_local_overrides(
+        shared_cache,
+        canonical.clone(),
+        fetched.info,
+    );
     Ok(merged)
 }
 
@@ -3019,6 +3038,7 @@ mod tests {
             behavior: super::super::types::DepBehavior {
                 peer: false,
                 optional: false,
+                from_local_override: false,
             },
         };
         let unauthorized =

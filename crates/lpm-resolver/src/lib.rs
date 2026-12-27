@@ -49,7 +49,8 @@ pub use greedy::{
 pub use npm_version::NpmVersion;
 pub use overrides::{
     NpmRangeMatcher, OverrideEntry, OverrideError, OverrideHit, OverrideSelector, OverrideSet,
-    OverrideSource, OverrideTarget, override_selector_target_name,
+    OverrideSource, OverrideTarget, normalized_override_selector_key,
+    override_selector_target_name, parse_override_selector,
 };
 pub use package::{CanonicalKey, ResolverPackage};
 pub use package_extensions::{PackageExtensionError, PackageExtensionInput, PackageExtensionSet};

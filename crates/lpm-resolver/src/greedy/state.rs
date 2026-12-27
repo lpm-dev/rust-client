@@ -384,7 +384,7 @@ pub(super) struct ResolveState {
     /// matching local (`link:`/`file:`) override.
     pub(super) local_override_nodes: AHashSet<NodeId>,
     /// Redirected alias edges (`(parent, local_name)`) targeting a
-    /// `WorkspaceVersion` that should resolve from `local_override_manifests`
+    /// `LocalVersion` that should resolve from `local_override_manifests`
     /// when present.
     pub(super) local_override_alias_edges: AHashSet<(NodeId, String)>,
     /// Count of optional deps skipped because no platform-compatible version
@@ -424,7 +424,8 @@ pub(super) struct ResolveState {
     pub(super) peer_requirements: Vec<PeerRequirement>,
     pub(super) removed_peers: HashSet<(lpm_common::ResolutionNodeId, String)>,
     pub(super) peer_bindings: AHashMap<NodeId, AHashMap<String, NodeId>>,
-    pub(super) pending_peer_bindings: AHashMap<(CanonicalKey, NpmVersion), Vec<(NodeId, String)>>,
+    pub(super) pending_peer_bindings:
+        AHashMap<(CanonicalKey, NpmVersion, bool), Vec<(NodeId, String)>>,
     /// Canonical names of packages the peer-drain pass synthesized as
     /// ambient root-scoped installs. Drained into
     /// `ResolveResult.ambient_peer_installs` at each arm's tail. The install
@@ -635,9 +636,10 @@ impl ResolveState {
         local_name: String,
         canonical: CanonicalKey,
         version: NpmVersion,
+        from_local_override: bool,
     ) {
         self.pending_peer_bindings
-            .entry((canonical, version))
+            .entry((canonical, version, from_local_override))
             .or_default()
             .push((consumer, local_name));
     }
@@ -646,12 +648,14 @@ impl ResolveState {
         &mut self,
         canonical: &CanonicalKey,
         version: &NpmVersion,
+        from_local_override: bool,
         target: NodeId,
     ) {
-        let Some(bindings) = self
-            .pending_peer_bindings
-            .remove(&(canonical.clone(), version.clone()))
-        else {
+        let Some(bindings) = self.pending_peer_bindings.remove(&(
+            canonical.clone(),
+            version.clone(),
+            from_local_override,
+        )) else {
             return;
         };
         for (consumer, local_name) in bindings {
@@ -789,9 +793,11 @@ impl ResolveState {
                     self.root_aliases.remove(name);
                 }
                 canonical_name = alias_pkg.to_string();
-                effective_range = match alias_target.as_workspace_version() {
+                effective_range = match alias_target.as_workspace_or_local_version() {
                     Some(version) => {
-                        self.local_override_alias_edges.insert((0, name.clone()));
+                        if alias_target.is_local_version() {
+                            self.local_override_alias_edges.insert((0, name.clone()));
+                        }
                         version.to_string()
                     }
                     None => alias_target.raw().to_string(),
@@ -895,6 +901,7 @@ impl ResolveState {
                 behavior: DepBehavior {
                     peer: false,
                     optional,
+                    from_local_override: false,
                 },
             });
         }
@@ -1301,6 +1308,7 @@ mod tests {
             behavior: DepBehavior {
                 peer: false,
                 optional: false,
+                from_local_override: false,
             },
         }
     }

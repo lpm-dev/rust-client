@@ -94,6 +94,7 @@ pub(super) fn format_solution(
     root_dependencies: &RootDependencies,
     root_aliases: &HashMap<String, String>,
     skipped_dependencies: Vec<SkippedDependency>,
+    local_override_selections: &HashSet<(ResolverPackage, NpmVersion)>,
     policy: &ResolverPolicy,
 ) -> Result<FormattedSolution, RejectedSolution> {
     let resolution_ids = resolution_ids_from_solution(&solution);
@@ -145,7 +146,17 @@ pub(super) fn format_solution(
                 .get(&package)
                 .map_or_else(|| version.to_string(), String::clone);
             let key = CanonicalKey::from(&package);
-            let version_view = cache.get(&key).and_then(|info| info.version_view(&ver_str));
+            let is_local_override = !local_override_selections.is_empty()
+                && local_override_selections.contains(&(package.clone(), version.clone()));
+            let version_view = cache.get(&key).and_then(|info| {
+                if is_local_override {
+                    info.local_override_info()
+                        .unwrap_or(info.as_ref())
+                        .version_view(&ver_str)
+                } else {
+                    info.version_view(&ver_str)
+                }
+            });
 
             let mut dependencies = Vec::new();
             let mut dependency_targets = HashMap::new();
@@ -208,8 +219,14 @@ pub(super) fn format_solution(
                 None => (None, None, None, None),
             };
 
-            let peer_bindings =
-                compute_resolved_peers(&package, &version, cache, &resolved_peer_versions, policy)?;
+            let peer_bindings = compute_resolved_peers(
+                &package,
+                &version,
+                is_local_override,
+                cache,
+                &resolved_peer_versions,
+                policy,
+            )?;
             let peer_targets = peer_bindings
                 .iter()
                 .filter_map(|(peer, provider)| {
@@ -646,6 +663,7 @@ mod root_resolution_tests {
             &root_deps,
             &HashMap::new(),
             Vec::new(),
+            &HashSet::new(),
             &ResolverPolicy::default(),
         )
         .expect("format solution");

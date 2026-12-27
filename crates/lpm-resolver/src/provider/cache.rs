@@ -70,6 +70,53 @@ pub(crate) fn record_refused_exact_version_in_cache(
     insert_or_merge_cached_package_info(shared_cache, canonical.clone(), Arc::new(stub));
 }
 
+pub(crate) fn replace_preserving_local_overrides(
+    shared_cache: &SharedCache,
+    canonical: CanonicalKey,
+    incoming: Arc<CachedPackageInfo>,
+) -> Arc<CachedPackageInfo> {
+    match shared_cache.entry(canonical) {
+        dashmap::mapref::entry::Entry::Vacant(entry) => {
+            entry.insert(Arc::clone(&incoming));
+            incoming
+        }
+        dashmap::mapref::entry::Entry::Occupied(mut entry) => {
+            let existing = entry.get();
+            let needs_refused = existing.has_refused_exact_versions();
+            let preserved = match (
+                existing.local_override_manifests.as_ref(),
+                incoming.local_override_manifests.as_ref(),
+            ) {
+                (Some(ex), None) => {
+                    let mut cloned = (*incoming).clone();
+                    cloned.local_override_manifests = Some(Arc::clone(ex));
+                    if needs_refused {
+                        cloned.merge_refused_exact_versions_from(existing);
+                    }
+                    Arc::new(cloned)
+                }
+                (Some(ex), Some(inc)) if !Arc::ptr_eq(ex, inc) => {
+                    let mut cloned = (*incoming).clone();
+                    cloned.local_override_manifests =
+                        Some(Arc::new(merge_cached_package_info(ex, inc)));
+                    if needs_refused {
+                        cloned.merge_refused_exact_versions_from(existing);
+                    }
+                    Arc::new(cloned)
+                }
+                _ if needs_refused => {
+                    let mut cloned = (*incoming).clone();
+                    cloned.merge_refused_exact_versions_from(existing);
+                    Arc::new(cloned)
+                }
+                _ => incoming,
+            };
+            entry.insert(Arc::clone(&preserved));
+            preserved
+        }
+    }
+}
+
 pub(crate) fn activate_workspace_fallback(
     shared_cache: &SharedCache,
     canonical: &CanonicalKey,
@@ -83,6 +130,11 @@ pub(crate) fn activate_workspace_fallback(
 
     let mut fallback = (*existing).clone();
     fallback.versions_complete = true;
+    if fallback.versions.is_empty() {
+        fallback.trust_metadata_complete = true;
+        fallback.release_metadata_complete = true;
+        fallback.platform_metadata_complete = true;
+    }
     let fallback = Arc::new(fallback);
     shared_cache.insert(canonical.clone(), fallback.clone());
     Some(fallback)
@@ -525,7 +577,14 @@ impl LpmDependencyProvider {
             self.ensure_cached(package)?;
         }
         let missing = self.cache.get(&key).is_some_and(|info| {
-            info.workspace_versions.is_empty()
+            let local_override_only = info.local_override_manifests.is_some()
+                && ((info.versions.is_empty() && info.versions_complete)
+                    || self
+                        .overrides
+                        .unconditional_local_override(&package.canonical_name())
+                        .is_some_and(|version| info.has_local_override_version(version)));
+            !local_override_only
+                && info.workspace_versions.is_empty()
                 && !info
                     .versions
                     .iter()
@@ -540,7 +599,8 @@ impl LpmDependencyProvider {
                     &key,
                 ))
                 .map_err(|error| classify_registry_error(&key.to_string(), error))?;
-            self.cache.insert(
+            replace_preserving_local_overrides(
+                &self.cache,
                 key.clone(),
                 Arc::new(parse_owned_metadata_to_cache_info(metadata)),
             );
@@ -693,6 +753,20 @@ impl LpmDependencyProvider {
             },
         );
         versions
+    }
+
+    pub(super) fn range_has_selectable_version(
+        &self,
+        package: &ResolverPackage,
+        range: &Ranges<NpmVersion>,
+        available: &[NpmVersion],
+    ) -> bool {
+        if available.iter().any(|version| range.contains(version)) {
+            return true;
+        }
+        range
+            .as_singleton()
+            .is_some_and(|singleton| self.has_local_override_selection(package, singleton))
     }
 
     /// Reuse a conversion only while its available versions and tag are unchanged.
@@ -1227,6 +1301,45 @@ mod preferred_provenance_tests {
         assert_eq!(
             borrowed.signatures("1.2.3").len(),
             owned.signatures("1.2.3").len()
+        );
+    }
+
+    #[test]
+    fn replace_preserving_local_overrides_keeps_seeded_local_manifests_across_revalidation() {
+        let cache: SharedCache = Arc::new(DashMap::new());
+        let key = CanonicalKey::npm("ms");
+        let local_ver = NpmVersion::parse("2.1.98").unwrap();
+        let local_info = CachedPackageInfo::from_manifest_versions(
+            Some("1970-01-01T00:00:00.000Z".to_string()),
+            true,
+            false,
+            HashSet::new(),
+            HashSet::from([local_ver.clone()]),
+            true,
+            None,
+            vec![crate::provider::ManifestVersion {
+                version: local_ver.clone(),
+                dependencies: Vec::new(),
+                peer_dependencies: Vec::new(),
+                node_engine: None,
+                platform: None,
+                dist: CachedDistInfo::default(),
+            }],
+        );
+        let mut seeded = CachedPackageInfo::empty();
+        seeded.local_override_manifests = Some(Arc::new(local_info));
+        cache.insert(key.clone(), Arc::new(seeded));
+
+        let fresh = Arc::new(complete_history(&["2.0.0", "2.1.3"]));
+        let replaced = replace_preserving_local_overrides(&cache, key.clone(), fresh);
+
+        assert!(replaced.has_local_override_version(&local_ver));
+        assert!(replaced.contains_version(&NpmVersion::parse("2.1.3").unwrap()));
+        assert!(
+            cache
+                .get(&key)
+                .expect("entry present")
+                .has_local_override_version(&local_ver)
         );
     }
 }

@@ -5239,7 +5239,8 @@ impl LpmOverrideLookup<'_> {
                 lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
                     parsed_version.as_ref() == Some(version)
                 }
-                lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
+                lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. }
+                | lpm_resolver::OverrideTarget::LocalVersion { version, .. } => {
                     is_workspace_source && parsed_version.as_ref() == Some(version)
                 }
                 lpm_resolver::OverrideTarget::Range { range, .. } => {
@@ -5254,7 +5255,8 @@ impl LpmOverrideLookup<'_> {
                             lpm_resolver::OverrideTarget::PinnedVersion { version, .. } => {
                                 parsed_version.as_ref() == Some(version)
                             }
-                            lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. } => {
+                            lpm_resolver::OverrideTarget::WorkspaceVersion { version, .. }
+                            | lpm_resolver::OverrideTarget::LocalVersion { version, .. } => {
                                 is_workspace_source && parsed_version.as_ref() == Some(version)
                             }
                             lpm_resolver::OverrideTarget::Range { range, .. } => {

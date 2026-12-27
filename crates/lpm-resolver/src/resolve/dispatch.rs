@@ -405,7 +405,8 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
 
             match result {
                 Ok((solution, provider)) => {
-                    let local_override_selections = provider.take_local_override_selections();
+                    let local_override_selections =
+                        provider.selected_local_override_packages(&solution);
                     let (
                         cache,
                         applied_overrides,
@@ -423,6 +424,7 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
                         &root_dependencies,
                         &root_aliases,
                         skipped_dependencies,
+                        &local_override_selections,
                         &policy,
                     ) {
                         Ok(formatted) => formatted,

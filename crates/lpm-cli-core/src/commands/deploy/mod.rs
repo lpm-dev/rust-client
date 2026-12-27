@@ -151,6 +151,8 @@ pub async fn run(
     let expanded_root_overrides = lockfile_prune::preflight_workspace_lockfile_and_overrides(
         &plan.member_dir,
         &member_name,
+        dependency_mode,
+        no_optional,
         secrets.as_mut(),
     )?;
     let member = select_member_source(&plan.member_dir, None, secrets.as_mut())?;

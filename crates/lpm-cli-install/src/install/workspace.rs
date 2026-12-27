@@ -1205,7 +1205,7 @@ impl WorkspaceMemberIndex {
             } else {
                 Arc::clone(base_info)
             };
-            shared_cache.insert(key.clone(), entry);
+            lpm_resolver::insert_or_merge_cached_package_info(shared_cache, key.clone(), entry);
         }
     }
 
@@ -2018,10 +2018,13 @@ pub(super) fn seed_local_override_targets_into_cache(
             manifests,
         );
         let unconditional = override_set
-            .unconditional_workspace_override(name)
+            .unconditional_local_override(name)
             .is_some_and(|version| local_info.workspace_versions.contains(version));
         let mut wrapper = lpm_resolver::CachedPackageInfo::empty();
         wrapper.versions_complete = unconditional;
+        wrapper.trust_metadata_complete = unconditional;
+        wrapper.release_metadata_complete = unconditional;
+        wrapper.platform_metadata_complete = unconditional;
         wrapper.local_override_manifests = Some(Arc::new(local_info));
         let key = lpm_resolver::CanonicalKey::from_dep_name(name);
         lpm_resolver::insert_or_merge_cached_package_info(shared_cache, key, Arc::new(wrapper));
@@ -2054,7 +2057,7 @@ pub(super) fn seed_workspace_resolver_cache(
             info.preserve_workspace_versions = true;
         }
         let key = lpm_resolver::CanonicalKey::from_dep_name(&member.name);
-        shared_cache.insert(key, Arc::new(info));
+        lpm_resolver::insert_or_merge_cached_package_info(shared_cache, key, Arc::new(info));
     }
 }
 

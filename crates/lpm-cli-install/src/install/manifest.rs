@@ -3547,7 +3547,8 @@ fn override_target_satisfies(
 ) -> bool {
     match target {
         lpm_resolver::OverrideTarget::PinnedVersion { version: pin, .. } => version == pin,
-        lpm_resolver::OverrideTarget::WorkspaceVersion { version: pin, .. } => {
+        lpm_resolver::OverrideTarget::WorkspaceVersion { version: pin, .. }
+        | lpm_resolver::OverrideTarget::LocalVersion { version: pin, .. } => {
             is_workspace_source && version == pin
         }
         lpm_resolver::OverrideTarget::Range { range, .. } => range.satisfies(version),
@@ -3799,7 +3800,7 @@ async fn validate_installed_packages_against_finalized_overrides(
                     .map_or(pkg.name.as_str(), |(alias_pkg, _)| alias_pkg);
                 if installed_ver == natural_ver
                     && !winning.target.is_remove()
-                    && !winning.target.is_workspace_version()
+                    && !winning.target.is_workspace_or_local_version()
                     && is_registry_pkg
                     && !lpm_common::package_name::is_lpm_package(query_pkg_name)
                 {

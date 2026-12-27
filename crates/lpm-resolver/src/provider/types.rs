@@ -246,6 +246,9 @@ pub(super) struct PendingOverride {
     pub hit: OverrideHit,
 }
 
+pub(super) type LocalOverrideSelectionMap =
+    HashMap<(ResolverPackage, NpmVersion, String), (ResolverPackage, NpmVersion)>;
+
 /// The version a PubGrub resolution selected for each package.
 pub(crate) type PubGrubSolution = pubgrub::SelectedDependencies<ResolverPackage, NpmVersion>;
 
@@ -295,7 +298,7 @@ pub struct LpmDependencyProvider {
     pub(super) overrides: OverrideSet,
     pub(super) override_edges:
         Mutex<HashMap<(ResolverPackage, NpmVersion, String), PendingOverride>>,
-    pub(super) local_override_selections: Mutex<HashSet<(ResolverPackage, NpmVersion)>>,
+    pub(super) local_override_selections: Mutex<LocalOverrideSelectionMap>,
     /// Set after the first batch_metadata call fails (e.g., 401).
     /// Prevents repeated guaranteed-failing batch requests during resolution.
     /// Individual ensure_cached calls still work as fallback.
