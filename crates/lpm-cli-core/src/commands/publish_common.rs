@@ -3228,16 +3228,8 @@ fn collect_bundled_dependencies(
     if let Ok(canonical_virtual_root) = project_virtual_root.canonicalize() {
         links_roots.push(canonical_virtual_root);
     }
-    let mut collector = BundledDependencyCollector {
-        home: LpmHome::active()?,
-        project_dir: canonical_project_root,
-        project_source_dir,
-        canonical_project_root,
-        links_roots: &links_roots,
-        packed: std::collections::HashMap::with_capacity(names.len()),
-        active_roots: std::collections::HashMap::with_capacity(names.len()),
-        result,
-    };
+    let mut direct_bundled = Vec::with_capacity(names.len());
+    let mut direct_names = std::collections::HashSet::with_capacity(names.len());
     for name in names {
         let source = resolve_installed_dependency(
             canonical_project_root,
@@ -3252,11 +3244,47 @@ fn collect_bundled_dependencies(
                 "bundled dependency `{name}` is not installed in a verified project or LPM store layout; run `lpm install` before publishing"
             ))
         })?;
+        direct_names.insert(name.clone());
+        direct_bundled.push((name, source));
+    }
+
+    let mut root_unbundled_deps = std::collections::HashSet::new();
+    for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
+        if let Some(entries) = pkg_json.get(field).and_then(serde_json::Value::as_object) {
+            for dep_name in entries.keys() {
+                if !direct_names.contains(dep_name) {
+                    root_unbundled_deps.insert(dep_name.clone());
+                }
+            }
+        }
+    }
+
+    let mut reserved = std::collections::HashMap::with_capacity(direct_bundled.len());
+    for (name, source) in &direct_bundled {
+        reserved.insert(format!("node_modules/{name}"), source.package_root.clone());
+    }
+
+    let mut collector = BundledDependencyCollector {
+        home: LpmHome::active()?,
+        project_dir: canonical_project_root,
+        project_source_dir,
+        canonical_project_root,
+        links_roots: &links_roots,
+        packed: std::collections::HashMap::with_capacity(direct_bundled.len()),
+        reserved,
+        root_unbundled_deps,
+        root_installed_cache: std::collections::HashMap::new(),
+        active_roots: std::collections::HashMap::with_capacity(direct_bundled.len()),
+        result,
+    };
+    let top_level_ancestors = vec!["node_modules".to_string()];
+    for (name, source) in direct_bundled {
         collector.pack(
             &source.package_root,
             &source.source_dir,
             &name,
             &format!("node_modules/{name}"),
+            &top_level_ancestors,
         )?;
     }
     Ok(())
@@ -3726,17 +3754,93 @@ struct BundledDependencyCollector<'a> {
     canonical_project_root: &'a Path,
     links_roots: &'a [PathBuf],
     packed: std::collections::HashMap<String, PathBuf>,
+    reserved: std::collections::HashMap<String, PathBuf>,
+    root_unbundled_deps: std::collections::HashSet<String>,
+    root_installed_cache: std::collections::HashMap<String, Option<PathBuf>>,
     active_roots: std::collections::HashMap<PathBuf, String>,
     result: &'a mut Vec<TarballCandidate>,
 }
 
 impl BundledDependencyCollector<'_> {
+    fn archive_owner(&self, archive_path: &str) -> Option<&PathBuf> {
+        self.packed
+            .get(archive_path)
+            .or_else(|| self.reserved.get(archive_path))
+    }
+
+    fn root_installed_dep(&mut self, name: &str) -> Option<&Path> {
+        if !self.root_installed_cache.contains_key(name) {
+            let resolved = resolve_installed_dependency(
+                self.project_dir,
+                self.project_source_dir,
+                None,
+                name,
+                self.canonical_project_root,
+                self.links_roots,
+            )
+            .ok()
+            .flatten()
+            .map(|dep| dep.package_root);
+            self.root_installed_cache.insert(name.to_string(), resolved);
+        }
+        self.root_installed_cache
+            .get(name)
+            .and_then(|entry| entry.as_deref())
+    }
+
+    fn choose_child_archive(
+        &mut self,
+        archive_root: &str,
+        enclosing_nm_dirs: &[String],
+        child: &str,
+        source: &ResolvedDependency,
+    ) -> (String, Vec<String>) {
+        let nested_nm_dir = format!("{archive_root}/node_modules");
+        let nested = || {
+            let mut ancestors = enclosing_nm_dirs.to_vec();
+            ancestors.push(nested_nm_dir.clone());
+            (format!("{nested_nm_dir}/{child}"), ancestors)
+        };
+        if source.package_local {
+            return nested();
+        }
+
+        // Walk intermediate ancestor node_modules nearest-first so Node's upward
+        // lookup never resolves a different version that shadows top-level.
+        for (idx, nm_dir) in enclosing_nm_dirs.iter().enumerate().skip(1).rev() {
+            let candidate = format!("{nm_dir}/{child}");
+            if let Some(existing) = self.archive_owner(&candidate) {
+                if existing == &source.package_root {
+                    return (candidate, enclosing_nm_dirs[..=idx].to_vec());
+                }
+                return nested();
+            }
+        }
+
+        if self.root_unbundled_deps.contains(child)
+            && self.root_installed_dep(child) != Some(source.package_root.as_path())
+        {
+            return nested();
+        }
+
+        let flat_archive = format!("node_modules/{child}");
+        if self
+            .archive_owner(&flat_archive)
+            .is_some_and(|existing| existing != &source.package_root)
+        {
+            return nested();
+        }
+
+        (flat_archive, vec!["node_modules".to_string()])
+    }
+
     fn pack(
         &mut self,
         package_root: &Path,
         source_dir: &Dir,
         expected_name: &str,
         archive_root: &str,
+        enclosing_nm_dirs: &[String],
     ) -> Result<(), LpmError> {
         if let Some(existing) = self.packed.get(archive_root) {
             if existing != package_root {
@@ -3758,7 +3862,13 @@ impl BundledDependencyCollector<'_> {
             .insert(archive_root.to_string(), package_root.to_path_buf());
         self.active_roots
             .insert(package_root.to_path_buf(), expected_name.to_string());
-        let result = self.pack_active(package_root, source_dir, expected_name, archive_root);
+        let result = self.pack_active(
+            package_root,
+            source_dir,
+            expected_name,
+            archive_root,
+            enclosing_nm_dirs,
+        );
         self.active_roots.remove(package_root);
         result
     }
@@ -3769,6 +3879,7 @@ impl BundledDependencyCollector<'_> {
         source_dir: &Dir,
         expected_name: &str,
         archive_root: &str,
+        enclosing_nm_dirs: &[String],
     ) -> Result<(), LpmError> {
         if self.home.is(&source_dir.dir_metadata()?, source_dir)? {
             return Err(LpmError::LpmHome(format!(
@@ -3846,6 +3957,9 @@ impl BundledDependencyCollector<'_> {
             self.result,
         )?;
 
+        // Reserve direct child placements before recursing so sibling order
+        // cannot hide a nested child that shadows top-level for another sibling.
+        let mut planned_children = Vec::with_capacity(children.len());
         for (child, required) in children {
             validate_bundle_name(&child)?;
             let source = resolve_installed_dependency(
@@ -3864,22 +3978,23 @@ impl BundledDependencyCollector<'_> {
                 }
                 continue;
             };
-            let flat_archive = format!("node_modules/{child}");
-            let nested_archive = if source.package_local
-                || self
-                    .packed
-                    .get(&flat_archive)
-                    .is_some_and(|existing| existing != &source.package_root)
-            {
-                format!("{archive_root}/node_modules/{child}")
-            } else {
-                flat_archive
-            };
+            let (target_archive, child_ancestors) =
+                self.choose_child_archive(archive_root, enclosing_nm_dirs, &child, &source);
+            if !self.active_roots.contains_key(&source.package_root) {
+                self.reserved
+                    .entry(target_archive.clone())
+                    .or_insert_with(|| source.package_root.clone());
+            }
+            planned_children.push((child, source, target_archive, child_ancestors));
+        }
+
+        for (child, source, target_archive, child_ancestors) in planned_children {
             self.pack(
                 &source.package_root,
                 &source.source_dir,
                 &child,
-                &nested_archive,
+                &target_archive,
+                &child_ancestors,
             )?;
         }
         Ok(())
@@ -9694,6 +9809,268 @@ mod tests {
         assert!(
             archive_paths.contains(&"node_modules/child/index.js"),
             "expected transitive sibling dep from virtual store to be hoisted into bundled node_modules: {archive_paths:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_bundled_dependency_reserves_top_level_slot_before_transitive_hoisting() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let a_entry = vstore.join("a@1.0.0/node_modules");
+        let z1_entry = vstore.join("z@1.0.0/node_modules");
+        let z2_entry = vstore.join("z@2.0.0/node_modules");
+        std::fs::create_dir_all(a_entry.join("a")).unwrap();
+        std::fs::create_dir_all(z1_entry.join("z")).unwrap();
+        std::fs::create_dir_all(z2_entry.join("z")).unwrap();
+
+        std::fs::write(
+            a_entry.join("a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"z":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(a_entry.join("a/index.js"), "require('z');\n").unwrap();
+        std::fs::write(
+            z1_entry.join("z/package.json"),
+            r#"{"name":"z","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(z1_entry.join("z/index.js"), "module.exports = 'z1';\n").unwrap();
+        std::fs::write(
+            z2_entry.join("z/package.json"),
+            r#"{"name":"z","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(z2_entry.join("z/index.js"), "module.exports = 'z2';\n").unwrap();
+
+        symlink("../../z@1.0.0/node_modules/z", a_entry.join("z")).unwrap();
+        symlink(".lpm/a@1.0.0/node_modules/a", nm.join("a")).unwrap();
+        symlink(".lpm/z@2.0.0/node_modules/z", nm.join("z")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "a": "^1.0.0", "z": "^2.0.0" },
+            "bundledDependencies": ["a", "z"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert_eq!(
+            archive["package/node_modules/z/index.js"],
+            b"module.exports = 'z2';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/a/node_modules/z/index.js"],
+            b"module.exports = 'z1';\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_transitive_dependency_does_not_shadow_root_unbundled_dependency() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let parent_entry = vstore.join("parent@1.0.0/node_modules");
+        let child1_entry = vstore.join("child@1.0.0/node_modules");
+        let child2_entry = vstore.join("child@2.0.0/node_modules");
+        let peer1_entry = vstore.join("peer-pkg@1.0.0/node_modules");
+        std::fs::create_dir_all(parent_entry.join("parent")).unwrap();
+        std::fs::create_dir_all(child1_entry.join("child")).unwrap();
+        std::fs::create_dir_all(child2_entry.join("child")).unwrap();
+        std::fs::create_dir_all(peer1_entry.join("peer-pkg")).unwrap();
+
+        std::fs::write(
+            parent_entry.join("parent/package.json"),
+            r#"{"name":"parent","version":"1.0.0","dependencies":{"child":"^1.0.0","peer-pkg":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            parent_entry.join("parent/index.js"),
+            "module.exports = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            child1_entry.join("child/package.json"),
+            r#"{"name":"child","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            child1_entry.join("child/index.js"),
+            "module.exports = 'child1';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            child2_entry.join("child/package.json"),
+            r#"{"name":"child","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            child2_entry.join("child/index.js"),
+            "module.exports = 'child2';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            peer1_entry.join("peer-pkg/package.json"),
+            r#"{"name":"peer-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            peer1_entry.join("peer-pkg/index.js"),
+            "module.exports = 'peer1';\n",
+        )
+        .unwrap();
+
+        symlink(
+            "../../child@1.0.0/node_modules/child",
+            parent_entry.join("child"),
+        )
+        .unwrap();
+        symlink(
+            "../../peer-pkg@1.0.0/node_modules/peer-pkg",
+            parent_entry.join("peer-pkg"),
+        )
+        .unwrap();
+        symlink(".lpm/parent@1.0.0/node_modules/parent", nm.join("parent")).unwrap();
+        symlink(".lpm/child@2.0.0/node_modules/child", nm.join("child")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "parent": "^1.0.0", "child": "^2.0.0" },
+            "peerDependencies": { "peer-pkg": "^2.0.0" },
+            "bundledDependencies": ["parent"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert!(
+            !archive.contains_key("package/node_modules/child/index.js"),
+            "transitive child@1 must not hoist to top-level and shadow root's unbundled child@2"
+        );
+        assert!(
+            !archive.contains_key("package/node_modules/peer-pkg/index.js"),
+            "transitive peer-pkg@1 must not hoist to top-level and shadow root's peerDependency"
+        );
+        assert_eq!(
+            archive["package/node_modules/parent/node_modules/child/index.js"],
+            b"module.exports = 'child1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/parent/node_modules/peer-pkg/index.js"],
+            b"module.exports = 'peer1';\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nested_bundled_dependency_does_not_reuse_top_level_when_intermediate_ancestor_shadows_it() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let p_entry = vstore.join("p@1.0.0/node_modules");
+        let a1_entry = vstore.join("a@1.0.0/node_modules");
+        let a2_entry = vstore.join("a@2.0.0/node_modules");
+        let child1_entry = vstore.join("child@1.0.0/node_modules");
+        let child2_entry = vstore.join("child@2.0.0/node_modules");
+        for dir in [
+            p_entry.join("p"),
+            a1_entry.join("a"),
+            a2_entry.join("a"),
+            child1_entry.join("child"),
+            child2_entry.join("child"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        std::fs::write(
+            p_entry.join("p/package.json"),
+            r#"{"name":"p","version":"1.0.0","dependencies":{"a":"^1.0.0","child":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(p_entry.join("p/index.js"), "module.exports = 'p';\n").unwrap();
+        std::fs::write(
+            a1_entry.join("a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"child":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(a1_entry.join("a/index.js"), "module.exports = 'a1';\n").unwrap();
+        std::fs::write(
+            a2_entry.join("a/package.json"),
+            r#"{"name":"a","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(a2_entry.join("a/index.js"), "module.exports = 'a2';\n").unwrap();
+        std::fs::write(
+            child1_entry.join("child/package.json"),
+            r#"{"name":"child","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            child1_entry.join("child/index.js"),
+            "module.exports = 'child1';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            child2_entry.join("child/package.json"),
+            r#"{"name":"child","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            child2_entry.join("child/index.js"),
+            "module.exports = 'child2';\n",
+        )
+        .unwrap();
+
+        symlink("../../a@1.0.0/node_modules/a", p_entry.join("a")).unwrap();
+        symlink(
+            "../../child@2.0.0/node_modules/child",
+            p_entry.join("child"),
+        )
+        .unwrap();
+        symlink(
+            "../../child@1.0.0/node_modules/child",
+            a1_entry.join("child"),
+        )
+        .unwrap();
+        symlink(".lpm/a@2.0.0/node_modules/a", nm.join("a")).unwrap();
+        symlink(".lpm/child@1.0.0/node_modules/child", nm.join("child")).unwrap();
+        symlink(".lpm/p@1.0.0/node_modules/p", nm.join("p")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "a": "^2.0.0", "child": "^1.0.0", "p": "^1.0.0" },
+            "bundledDependencies": ["a", "child", "p"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert_eq!(
+            archive["package/node_modules/child/index.js"],
+            b"module.exports = 'child1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/p/node_modules/child/index.js"],
+            b"module.exports = 'child2';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/p/node_modules/a/node_modules/child/index.js"],
+            b"module.exports = 'child1';\n"
         );
     }
 }

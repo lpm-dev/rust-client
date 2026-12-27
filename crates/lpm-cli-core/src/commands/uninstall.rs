@@ -1157,7 +1157,24 @@ fn prune_stale_patched_dependencies(
         let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
             .map_err(|e| LpmError::PackageJson(e.to_string()))?;
         lpm_common::write_file_atomic(&pkg_json_path, updated)?;
-        let _ = lpm_cli_install::patch_state::delete_state(project_dir);
+        let remaining_patches_empty = doc
+            .get("lpm")
+            .and_then(|lpm| lpm.get("patchedDependencies"))
+            .and_then(Value::as_object)
+            .is_none_or(serde_json::Map::is_empty);
+        if remaining_patches_empty {
+            let _ = lpm_cli_install::patch_state::delete_state(project_dir);
+        } else if let Some(mut state) = lpm_cli_install::patch_state::read_state(project_dir) {
+            let removed_keys: HashSet<&str> = keys_to_remove.iter().map(String::as_str).collect();
+            state
+                .applied
+                .retain(|hit| !removed_keys.contains(hit.raw_key.as_str()));
+            if state.applied.is_empty() {
+                let _ = lpm_cli_install::patch_state::delete_state(project_dir);
+            } else {
+                let _ = lpm_cli_install::patch_state::write_state(project_dir, &state);
+            }
+        }
         let list = keys_to_remove
             .iter()
             .map(|k| lpm_common::sanitize_terminal_inline(k))
@@ -3040,6 +3057,131 @@ mod tests {
                 .get(".")
                 .and_then(|imp| imp.patches_fingerprint.as_deref()),
             None
+        );
+    }
+
+    #[test]
+    fn uninstall_preserves_surviving_patch_state_entries_when_pruning_one_patch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let pkg_json = serde_json::json!({
+            "name": "demo",
+            "version": "1.0.0",
+            "dependencies": {
+                "ms": "^2.1.3",
+                "keep": "^1.0.0"
+            },
+            "lpm": {
+                "patchedDependencies": {
+                    "ms@2.1.3": {
+                        "path": "patches/ms@2.1.3.patch",
+                        "originalIntegrity": "sha512-ms"
+                    },
+                    "keep@1.0.0": {
+                        "path": "patches/keep@1.0.0.patch",
+                        "originalIntegrity": "sha512-keep"
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            project_dir.join("package.json"),
+            serde_json::to_string_pretty(&pkg_json).unwrap(),
+        )
+        .unwrap();
+        std::fs::create_dir_all(project_dir.join("patches")).unwrap();
+        std::fs::write(project_dir.join("patches/ms@2.1.3.patch"), "diff\n").unwrap();
+        std::fs::write(project_dir.join("patches/keep@1.0.0.patch"), "diff\n").unwrap();
+
+        let initial_state = lpm_cli_install::patch_state::PatchState::capture(vec![
+            lpm_cli_install::patch_state::AppliedPatchHit {
+                raw_key: "ms@2.1.3".into(),
+                name: "ms".into(),
+                version: "2.1.3".into(),
+                patch_path: "patches/ms@2.1.3.patch".into(),
+                original_integrity: Some("sha512-ms".into()),
+                locations: vec!["node_modules/ms".into()],
+                files_modified: 1,
+                files_added: 0,
+                files_deleted: 0,
+            },
+            lpm_cli_install::patch_state::AppliedPatchHit {
+                raw_key: "keep@1.0.0".into(),
+                name: "keep".into(),
+                version: "1.0.0".into(),
+                patch_path: "patches/keep@1.0.0.patch".into(),
+                original_integrity: Some("sha512-keep".into()),
+                locations: vec!["node_modules/keep".into()],
+                files_modified: 1,
+                files_added: 0,
+                files_deleted: 0,
+            },
+        ]);
+        lpm_cli_install::patch_state::write_state(project_dir, &initial_state).unwrap();
+
+        let ms_id =
+            lpm_common::PackageInstanceId::derive("ms", "2.1.3", "registry", "node_modules/ms");
+        let keep_id =
+            lpm_common::PackageInstanceId::derive("keep", "1.0.0", "registry", "node_modules/keep");
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![
+            lpm_lockfile::LockedPackage {
+                name: "keep".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(keep_id),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                name: "ms".into(),
+                version: "2.1.3".into(),
+                instance_id: Some(ms_id),
+                ..Default::default()
+            },
+        ];
+        lockfile.root_resolutions.insert(
+            "ms".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "ms".into(),
+                version: "2.1.3".into(),
+                instance_id: Some(ms_id),
+                source: None,
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "keep".into(),
+            lpm_lockfile::LockedRootResolution {
+                package: "keep".into(),
+                version: "1.0.0".into(),
+                instance_id: Some(keep_id),
+                source: None,
+            },
+        );
+        lockfile.importers.insert(
+            ".".into(),
+            lpm_lockfile::ImporterSnapshot {
+                dependencies: BTreeMap::from([
+                    ("keep".into(), "^1.0.0".into()),
+                    ("ms".into(), "^2.1.3".into()),
+                ]),
+                ..Default::default()
+            },
+        );
+        workspace_lockfile::write(project_dir, lockfile).unwrap();
+
+        let result = uninstall_from_project(project_dir, &["ms".to_string()], false).unwrap();
+        assert_eq!(result.removed, vec!["ms"]);
+
+        let remaining_state = lpm_cli_install::patch_state::read_state(project_dir)
+            .expect("patch-state.json should survive with remaining patched packages");
+        assert_eq!(remaining_state.applied.len(), 1);
+        assert_eq!(remaining_state.applied[0].raw_key, "keep@1.0.0");
+
+        let result2 = uninstall_from_project(project_dir, &["keep".to_string()], false).unwrap();
+        assert_eq!(result2.removed, vec!["keep"]);
+        assert!(
+            !lpm_cli_install::patch_state::state_path(project_dir).exists(),
+            "patch-state.json should be deleted once no patched packages remain"
         );
     }
 }

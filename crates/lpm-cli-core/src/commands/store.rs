@@ -138,20 +138,17 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
                 .values()
                 .filter(|entry| {
                     entry.source != lpm_global::PackageSource::LocalLink
-                        && lpm_global::validated_install_root_absolute(
-                            &global_root,
-                            &global_root.join(&entry.root),
-                        )
-                        .ok()
-                        .is_none_or(|install_root| {
-                            !matches!(
-                                lpm_global::validate_install_root(
-                                    &install_root,
-                                    Some(&entry.commands),
-                                ),
-                                Ok(lpm_global::InstallRootStatus::Ready { .. })
-                            )
-                        })
+                        && lpm_global::validated_install_root_relative(&global_root, &entry.root)
+                            .ok()
+                            .is_none_or(|install_root| {
+                                !matches!(
+                                    lpm_global::validate_install_root(
+                                        &install_root,
+                                        Some(&entry.commands),
+                                    ),
+                                    Ok(lpm_global::InstallRootStatus::Ready { .. })
+                                )
+                            })
                 })
                 .count()
         })

@@ -265,13 +265,13 @@ fn set_project_exclusions(
             let lpm = lpm.as_object_mut().ok_or_else(|| {
                 LpmError::PackageJson("package.json > lpm must be an object".into())
             })?;
-            lpm.remove(PROJECT_KEY);
+            lpm.shift_remove(PROJECT_KEY);
             lpm.is_empty()
         } else {
             false
         };
         if remove_lpm {
-            root.remove("lpm");
+            root.shift_remove("lpm");
         }
         return Ok(());
     }

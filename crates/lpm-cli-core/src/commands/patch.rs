@@ -1111,13 +1111,13 @@ fn remove_patch_entries_from_value(
         LpmError::PackageJson("package.json `lpm.patchedDependencies` is not an object".into())
     })?;
     for key in removed_keys {
-        patches_obj.remove(key);
+        patches_obj.shift_remove(key);
     }
     if patches_obj.is_empty() {
-        lpm_obj.remove("patchedDependencies");
+        lpm_obj.shift_remove("patchedDependencies");
     }
     if lpm_obj.is_empty() {
-        root.remove("lpm");
+        root.shift_remove("lpm");
     }
     Ok(())
 }

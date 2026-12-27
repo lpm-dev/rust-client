@@ -158,12 +158,12 @@ fn prune_json_catalog_map(
         let package_names: Vec<String> = default_entries.keys().cloned().collect();
         for package_name in package_names {
             if !catalog_reference_exists(references, "default", &package_name) {
-                default_entries.remove(&package_name);
+                default_entries.shift_remove(&package_name);
                 changed = true;
             }
         }
         if default_entries.is_empty() {
-            container.remove("catalog");
+            container.shift_remove("catalog");
             changed = true;
         }
     }
@@ -183,18 +183,18 @@ fn prune_json_catalog_map(
             let package_names: Vec<String> = entries.keys().cloned().collect();
             for package_name in package_names {
                 if !catalog_reference_exists(references, &catalog_name, &package_name) {
-                    entries.remove(&package_name);
+                    entries.shift_remove(&package_name);
                     changed = true;
                 }
             }
             if entries.is_empty() {
-                catalogs.remove(&catalog_name);
+                catalogs.shift_remove(&catalog_name);
                 changed = true;
             }
         }
 
         if catalogs.is_empty() {
-            container.remove("catalogs");
+            container.shift_remove("catalogs");
             changed = true;
         }
     }
@@ -529,5 +529,43 @@ catalogs:
         assert!(!default.contains("=1"));
         let ui = references.get("ui").expect("ui catalog refs");
         assert!(ui.contains("@scope/pkg"));
+    }
+
+    #[test]
+    fn prune_unused_package_json_catalogs_preserves_surviving_key_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg_path = dir.path().join("package.json");
+        fs::write(
+            &pkg_path,
+            r#"{
+  "name": "ws",
+  "catalog": {
+    "first": "^1.0.0",
+    "second": "^2.0.0",
+    "third": "^3.0.0",
+    "fourth": "^4.0.0"
+  },
+  "private": true
+}
+"#,
+        )
+        .unwrap();
+        let mut references = CatalogReferences::new();
+        let default = references.entry("default".to_string()).or_default();
+        default.insert("second".to_string());
+        default.insert("third".to_string());
+        default.insert("fourth".to_string());
+
+        let changed = prune_unused_package_json_catalogs(&pkg_path, &references).unwrap();
+        assert!(changed);
+        let updated = fs::read_to_string(&pkg_path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&updated).unwrap();
+        let keys: Vec<&str> = doc["catalog"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["second", "third", "fourth"]);
     }
 }

@@ -22,17 +22,21 @@ use dashmap::DashMap;
 use oxc_allocator::Allocator;
 use oxc_ast::AstKind;
 use oxc_ast::ast::{
-    AssignmentExpression, AssignmentTarget, BlockStatement, CallExpression, Expression, Function,
-    ImportDeclaration, ImportDeclarationSpecifier, ImportExpression, ObjectExpression,
-    ObjectPropertyKind, PropertyKey, TSImportEqualsDeclaration, TSImportType, TSModuleReference,
-    VariableDeclarator,
+    ArrowFunctionExpression, AssignmentExpression, AssignmentOperator, AssignmentTarget,
+    BindingPattern, BlockStatement, CallExpression, CatchClause, Expression, ForInStatement,
+    ForOfStatement, ForStatement, FormalParameters, Function, ImportDeclaration,
+    ImportDeclarationSpecifier, ImportExpression, ObjectExpression, ObjectPropertyKind,
+    PropertyKey, TSImportEqualsDeclaration, TSImportType, TSModuleReference, VariableDeclaration,
+    VariableDeclarationKind,
 };
 use oxc_ast_visit::Visit;
 use oxc_ast_visit::walk::{
-    walk_assignment_expression, walk_block_statement, walk_call_expression, walk_expression,
-    walk_function, walk_import_declaration, walk_import_expression, walk_jsx_member_expression,
-    walk_object_expression, walk_statement, walk_ts_import_equals_declaration, walk_ts_import_type,
-    walk_ts_type, walk_ts_type_name, walk_variable_declarator,
+    walk_arrow_function_expression, walk_assignment_expression, walk_block_statement,
+    walk_call_expression, walk_catch_clause, walk_expression, walk_for_in_statement,
+    walk_for_of_statement, walk_for_statement, walk_function, walk_import_declaration,
+    walk_import_expression, walk_jsx_member_expression, walk_object_expression, walk_statement,
+    walk_ts_import_equals_declaration, walk_ts_import_type, walk_ts_type, walk_ts_type_name,
+    walk_variable_declarator,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
@@ -55,6 +59,9 @@ pub struct SourceImport {
     pub package_name: Option<String>,
     /// Whether this is a TypeScript reference to a type provider.
     pub type_reference: bool,
+    /// Whether this entry is a runtime plugin hint (e.g. Pino transport or Express view engine)
+    /// that marks declared dependencies as used without claiming phantom imports.
+    pub plugin_hint: bool,
 }
 
 /// Scan all source files in a project for import/require statements.
@@ -106,7 +113,7 @@ pub(crate) const SOURCE_SCAN_BATCH_MAX_FILES: usize = 256;
 pub(crate) const SOURCE_SCAN_BATCH_MAX_DIRS: usize = 32;
 pub(crate) const SOURCE_SCAN_BATCH_MAX_BYTES: u64 = 8 * 1024 * 1024;
 const SOURCE_SCAN_MAX_WORKERS: usize = 8;
-const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC04";
+const SOURCE_IMPORT_CACHE_MAGIC: &[u8; 8] = b"LPMSIC05";
 pub(crate) const SOURCE_IMPORT_SCANNER_VERSION: &str = match option_env!("LPM_BUILD_VERSION") {
     Some(version) if !version.is_empty() => version,
     _ => env!("CARGO_PKG_VERSION"),
@@ -1251,19 +1258,25 @@ fn materialize_cached_imports(
     let shared_file: Arc<Path> = Arc::from(display_path);
     let mut out = Vec::with_capacity(raw.len());
     for item in raw {
-        let type_reference = match item.kind {
-            CachedImportKind::Runtime => false,
-            CachedImportKind::TypeOnly | CachedImportKind::RuntimePluginHint => {
+        let (type_reference, plugin_hint) = match item.kind {
+            CachedImportKind::Runtime => (false, false),
+            CachedImportKind::TypeOnly => {
                 if !include_declarations {
                     continue;
                 }
-                false
+                (false, false)
+            }
+            CachedImportKind::RuntimePluginHint => {
+                if !include_declarations {
+                    continue;
+                }
+                (false, true)
             }
             CachedImportKind::TypeReference => {
                 if !include_declarations {
                     continue;
                 }
-                true
+                (true, false)
             }
         };
         let Some(pkg) = filter_external_specifier(
@@ -1286,6 +1299,7 @@ fn materialize_cached_imports(
             line: item.line as usize,
             package_name: pkg.map(str::to_owned),
             type_reference,
+            plugin_hint,
         });
     }
     Ok(out)
@@ -1720,7 +1734,7 @@ fn parse_imports_from_source_inner(
             imports: &mut found,
             include_types: include_declarations,
             create_require_callees: vec!["createRequire".to_owned()],
-            create_require_scopes: vec![Vec::new()],
+            scopes: vec![RuntimeScopeFrame::new(RuntimeScopeKind::FunctionOrModule)],
             stack_floor,
             stopped: false,
         };
@@ -1823,6 +1837,7 @@ fn parse_imports_from_source_inner(
             }
         }
         let type_reference = kind == CachedImportKind::TypeReference;
+        let plugin_hint = kind == CachedImportKind::RuntimePluginHint;
         if let Some(pkg) =
             filter_external_specifier(spec_str, include_declarations || type_reference, aliases)
         {
@@ -1842,6 +1857,7 @@ fn parse_imports_from_source_inner(
                 line,
                 package_name,
                 type_reference,
+                plugin_hint,
             });
         }
     }
@@ -1875,8 +1891,7 @@ fn filter_external_specifier<'a>(
 /// comment, or when a `\u` identifier escape appears in source.
 pub(crate) fn needs_runtime_import_ast_walk(bytes: &[u8]) -> bool {
     contains_require_call_candidate(bytes, false)
-        || contains_keyword_before_any(bytes, b"import", b"(<-")
-        || memchr::memmem::find(bytes, b"import.meta").is_some()
+        || contains_keyword_before_any(bytes, b"import", b"(<-.")
         || memchr::memmem::find(bytes, b"createRequire").is_some()
         || memchr::memmem::find(bytes, b"\\u").is_some()
 }
@@ -1999,11 +2014,33 @@ fn contains_keyword_before_any(bytes: &[u8], keyword: &[u8], targets: &[u8]) -> 
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuntimeScopeKind {
+    FunctionOrModule,
+    Block,
+}
+
+struct RuntimeScopeFrame {
+    kind: RuntimeScopeKind,
+    create_require_bindings: HashMap<String, bool>,
+    transport_bindings: HashMap<String, Option<Vec<String>>>,
+}
+
+impl RuntimeScopeFrame {
+    fn new(kind: RuntimeScopeKind) -> Self {
+        Self {
+            kind,
+            create_require_bindings: HashMap::new(),
+            transport_bindings: HashMap::new(),
+        }
+    }
+}
+
 struct RuntimeImportCollector<'a, 'b> {
     imports: &'b mut Vec<(u32, Cow<'a, str>, CachedImportKind)>,
     include_types: bool,
     create_require_callees: Vec<String>,
-    create_require_scopes: Vec<Vec<String>>,
+    scopes: Vec<RuntimeScopeFrame>,
     stack_floor: usize,
     stopped: bool,
 }
@@ -2025,19 +2062,184 @@ impl RuntimeImportCollector<'_, '_> {
         }
     }
 
-    fn add_create_require_binding(&mut self, name: &str) {
-        if let Some(scope) = self.create_require_scopes.last_mut()
-            && !scope.iter().any(|b| b == name)
+    fn nearest_function_scope_index(&self) -> usize {
+        self.scopes
+            .iter()
+            .rposition(|scope| scope.kind == RuntimeScopeKind::FunctionOrModule)
+            .unwrap_or(0)
+    }
+
+    fn declare_binding(
+        &mut self,
+        scope_idx: usize,
+        name: &str,
+        is_create_require: bool,
+        transport_targets: Option<Vec<String>>,
+    ) {
+        if let Some(scope) = self.scopes.get_mut(scope_idx) {
+            scope
+                .create_require_bindings
+                .insert(name.to_owned(), is_create_require);
+            if self.include_types {
+                scope
+                    .transport_bindings
+                    .insert(name.to_owned(), transport_targets);
+            }
+        }
+    }
+
+    fn assign_binding(
+        &mut self,
+        name: &str,
+        operator: AssignmentOperator,
+        is_create_require: bool,
+        transport_targets: Option<Vec<String>>,
+    ) {
+        let cr_target = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.create_require_bindings.contains_key(name));
+        if is_create_require {
+            let idx = cr_target.unwrap_or(0);
+            if let Some(scope) = self.scopes.get_mut(idx) {
+                scope.create_require_bindings.insert(name.to_owned(), true);
+            }
+        } else if operator == AssignmentOperator::Assign
+            && let Some(idx) = cr_target
+            && let Some(scope) = self.scopes.get_mut(idx)
         {
-            scope.push(name.to_owned());
+            scope.create_require_bindings.insert(name.to_owned(), false);
+        }
+
+        if self.include_types {
+            let transport_target = self
+                .scopes
+                .iter()
+                .rposition(|scope| scope.transport_bindings.contains_key(name));
+            if transport_targets.is_some() {
+                let idx = transport_target.unwrap_or(0);
+                if let Some(scope) = self.scopes.get_mut(idx) {
+                    scope
+                        .transport_bindings
+                        .insert(name.to_owned(), transport_targets);
+                }
+            } else if operator == AssignmentOperator::Assign
+                && let Some(idx) = transport_target
+                && let Some(scope) = self.scopes.get_mut(idx)
+            {
+                scope.transport_bindings.insert(name.to_owned(), None);
+            }
         }
     }
 
     fn has_create_require_binding(&self, name: &str) -> bool {
-        self.create_require_scopes
-            .iter()
-            .rev()
-            .any(|scope| scope.iter().any(|b| b == name))
+        for scope in self.scopes.iter().rev() {
+            if let Some(&is_cr) = scope.create_require_bindings.get(name) {
+                return is_cr;
+            }
+        }
+        false
+    }
+
+    fn lookup_transport_targets(&self, name: &str) -> Option<&[String]> {
+        for scope in self.scopes.iter().rev() {
+            if let Some(targets) = scope.transport_bindings.get(name) {
+                return targets.as_deref();
+            }
+        }
+        None
+    }
+
+    fn collect_pino_transport_targets_into(
+        &self,
+        expr: &Expression<'_>,
+        out: &mut Vec<(u32, String)>,
+    ) {
+        match expr.get_inner_expression() {
+            Expression::ObjectExpression(obj) => {
+                for prop in &obj.properties {
+                    let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                        continue;
+                    };
+                    match property_key_name(&prop.key) {
+                        Some("target") => {
+                            collect_string_literals(&prop.value, &mut |span_start, target| {
+                                out.push((span_start, target.to_owned()));
+                            });
+                        }
+                        Some("targets") => {
+                            self.collect_pino_transport_targets_array(&prop.value, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Expression::ConditionalExpression(cond) => {
+                self.collect_pino_transport_targets_into(&cond.consequent, out);
+                self.collect_pino_transport_targets_into(&cond.alternate, out);
+            }
+            Expression::LogicalExpression(logic) => {
+                self.collect_pino_transport_targets_into(&logic.left, out);
+                self.collect_pino_transport_targets_into(&logic.right, out);
+            }
+            Expression::Identifier(ident) => {
+                if let Some(targets) = self.lookup_transport_targets(ident.name.as_str()) {
+                    for target in targets {
+                        out.push((ident.span.start, target.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_pino_transport_targets_array(
+        &self,
+        expr: &Expression<'_>,
+        out: &mut Vec<(u32, String)>,
+    ) {
+        match expr.get_inner_expression() {
+            Expression::ArrayExpression(arr) => {
+                for elem in &arr.elements {
+                    if let Some(elem_expr) = elem.as_expression() {
+                        self.collect_pino_transport_targets_into(elem_expr, out);
+                    }
+                }
+            }
+            Expression::ConditionalExpression(cond) => {
+                self.collect_pino_transport_targets_array(&cond.consequent, out);
+                self.collect_pino_transport_targets_array(&cond.alternate, out);
+            }
+            Expression::LogicalExpression(logic) => {
+                self.collect_pino_transport_targets_array(&logic.left, out);
+                self.collect_pino_transport_targets_array(&logic.right, out);
+            }
+            Expression::Identifier(ident) => {
+                if let Some(targets) = self.lookup_transport_targets(ident.name.as_str()) {
+                    for target in targets {
+                        out.push((ident.span.start, target.clone()));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn extract_transport_targets_owned(&self, expr: &Expression<'_>) -> Option<Vec<String>> {
+        let mut raw = Vec::new();
+        match expr.get_inner_expression() {
+            Expression::ArrayExpression(_) => {
+                self.collect_pino_transport_targets_array(expr, &mut raw);
+            }
+            _ => {
+                self.collect_pino_transport_targets_into(expr, &mut raw);
+            }
+        }
+        if raw.is_empty() {
+            None
+        } else {
+            Some(raw.into_iter().map(|(_, target)| target).collect())
+        }
     }
 }
 
@@ -2124,32 +2326,128 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
     }
 
     fn visit_block_statement(&mut self, block: &BlockStatement<'a>) {
-        self.create_require_scopes.push(Vec::new());
+        self.scopes
+            .push(RuntimeScopeFrame::new(RuntimeScopeKind::Block));
         walk_block_statement(self, block);
-        self.create_require_scopes.pop();
+        self.scopes.pop();
+    }
+
+    fn visit_for_statement(&mut self, stmt: &ForStatement<'a>) {
+        self.scopes
+            .push(RuntimeScopeFrame::new(RuntimeScopeKind::Block));
+        walk_for_statement(self, stmt);
+        self.scopes.pop();
+    }
+
+    fn visit_for_in_statement(&mut self, stmt: &ForInStatement<'a>) {
+        self.scopes
+            .push(RuntimeScopeFrame::new(RuntimeScopeKind::Block));
+        walk_for_in_statement(self, stmt);
+        self.scopes.pop();
+    }
+
+    fn visit_for_of_statement(&mut self, stmt: &ForOfStatement<'a>) {
+        self.scopes
+            .push(RuntimeScopeFrame::new(RuntimeScopeKind::Block));
+        walk_for_of_statement(self, stmt);
+        self.scopes.pop();
+    }
+
+    fn visit_catch_clause(&mut self, clause: &CatchClause<'a>) {
+        self.scopes
+            .push(RuntimeScopeFrame::new(RuntimeScopeKind::Block));
+        if let Some(param) = &clause.param {
+            let mut names = Vec::new();
+            collect_binding_pattern_names(&param.pattern, &mut names);
+            let scope_idx = self.scopes.len().saturating_sub(1);
+            for name in names {
+                self.declare_binding(scope_idx, name, false, None);
+            }
+        }
+        walk_catch_clause(self, clause);
+        self.scopes.pop();
     }
 
     fn visit_function(&mut self, func: &Function<'a>, flags: oxc_syntax::scope::ScopeFlags) {
-        self.create_require_scopes.push(Vec::new());
+        if func.is_declaration()
+            && let Some(id) = &func.id
+        {
+            let outer_idx = self.scopes.len().saturating_sub(1);
+            self.declare_binding(outer_idx, id.name.as_str(), false, None);
+        }
+        self.scopes
+            .push(RuntimeScopeFrame::new(RuntimeScopeKind::FunctionOrModule));
+        let scope_idx = self.scopes.len().saturating_sub(1);
+        if let Some(id) = &func.id {
+            self.declare_binding(scope_idx, id.name.as_str(), false, None);
+        }
+        let mut param_names = Vec::new();
+        collect_formal_param_names(&func.params, &mut param_names);
+        for name in param_names {
+            self.declare_binding(scope_idx, name, false, None);
+        }
         walk_function(self, func, flags);
-        self.create_require_scopes.pop();
+        self.scopes.pop();
     }
 
-    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
-        if let Some(init) = &declarator.init
-            && is_create_require_call(init, &self.create_require_callees)
-            && let oxc_ast::ast::BindingPattern::BindingIdentifier(ident) = &declarator.id
-        {
-            self.add_create_require_binding(ident.name.as_str());
+    fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        self.scopes
+            .push(RuntimeScopeFrame::new(RuntimeScopeKind::FunctionOrModule));
+        let scope_idx = self.scopes.len().saturating_sub(1);
+        let mut param_names = Vec::new();
+        collect_formal_param_names(&arrow.params, &mut param_names);
+        for name in param_names {
+            self.declare_binding(scope_idx, name, false, None);
         }
-        walk_variable_declarator(self, declarator);
+        walk_arrow_function_expression(self, arrow);
+        self.scopes.pop();
+    }
+
+    fn visit_variable_declaration(&mut self, decl: &VariableDeclaration<'a>) {
+        if self.reached_floor() {
+            return;
+        }
+        let target_idx = if decl.kind == VariableDeclarationKind::Var {
+            self.nearest_function_scope_index()
+        } else {
+            self.scopes.len().saturating_sub(1)
+        };
+        for declarator in &decl.declarations {
+            if let BindingPattern::BindingIdentifier(ident) = &declarator.id {
+                let name = ident.name.as_str();
+                let is_cr = declarator
+                    .init
+                    .as_ref()
+                    .is_some_and(|init| is_create_require_call(init, &self.create_require_callees));
+                let transport_targets = if self.include_types {
+                    declarator
+                        .init
+                        .as_ref()
+                        .and_then(|init| self.extract_transport_targets_owned(init))
+                } else {
+                    None
+                };
+                self.declare_binding(target_idx, name, is_cr, transport_targets);
+            } else {
+                let mut names = Vec::new();
+                collect_binding_pattern_names(&declarator.id, &mut names);
+                for name in names {
+                    self.declare_binding(target_idx, name, false, None);
+                }
+            }
+            walk_variable_declarator(self, declarator);
+        }
     }
 
     fn visit_assignment_expression(&mut self, expr: &AssignmentExpression<'a>) {
-        if is_create_require_call(&expr.right, &self.create_require_callees)
-            && let AssignmentTarget::AssignmentTargetIdentifier(ident) = &expr.left
-        {
-            self.add_create_require_binding(ident.name.as_str());
+        if let AssignmentTarget::AssignmentTargetIdentifier(ident) = &expr.left {
+            let is_cr = is_create_require_call(&expr.right, &self.create_require_callees);
+            let transport_targets = if self.include_types {
+                self.extract_transport_targets_owned(&expr.right)
+            } else {
+                None
+            };
+            self.assign_binding(ident.name.as_str(), expr.operator, is_cr, transport_targets);
         }
         walk_assignment_expression(self, expr);
     }
@@ -2165,20 +2463,29 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
             |name| self.has_create_require_binding(name),
         ) {
             self.record(expression.span.start, source, CachedImportKind::Runtime);
-        } else if self.include_types
-            && let Some(engine) = extract_express_view_engine(expression)
-        {
-            self.record(
-                expression.span.start,
-                engine,
-                CachedImportKind::RuntimePluginHint,
-            );
+        } else if self.include_types {
+            let mut hint_targets: Vec<(u32, String)> = Vec::new();
+            collect_express_view_engines(expression, &mut |span_start, engine| {
+                hint_targets.push((span_start, engine.to_owned()));
+            });
+            if is_pino_transport_call(expression)
+                && let Some(arg) = expression
+                    .arguments
+                    .first()
+                    .and_then(|arg| arg.as_expression())
+            {
+                self.collect_pino_transport_targets_into(arg, &mut hint_targets);
+            }
+            for (span_start, target) in hint_targets {
+                self.record(span_start, &target, CachedImportKind::RuntimePluginHint);
+            }
         }
         walk_call_expression(self, expression);
     }
 
     fn visit_object_expression(&mut self, obj: &ObjectExpression<'a>) {
         if self.include_types {
+            let mut hint_targets: Vec<(u32, String)> = Vec::new();
             for prop in &obj.properties {
                 let ObjectPropertyKind::ObjectProperty(prop) = prop else {
                     continue;
@@ -2186,9 +2493,10 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
                 if property_key_name(&prop.key) != Some("transport") {
                     continue;
                 }
-                collect_pino_transport_targets(&prop.value, &mut |span_start, target| {
-                    self.record(span_start, target, CachedImportKind::RuntimePluginHint);
-                });
+                self.collect_pino_transport_targets_into(&prop.value, &mut hint_targets);
+            }
+            for (span_start, target) in hint_targets {
+                self.record(span_start, &target, CachedImportKind::RuntimePluginHint);
             }
         }
         walk_object_expression(self, obj);
@@ -2201,6 +2509,70 @@ impl<'a> Visit<'a> for RuntimeImportCollector<'_, '_> {
             self.record(expression.span.start, source, CachedImportKind::Runtime);
         }
         walk_import_expression(self, expression);
+    }
+}
+
+fn collect_binding_pattern_names<'a>(pattern: &BindingPattern<'a>, names: &mut Vec<&'a str>) {
+    match pattern {
+        BindingPattern::BindingIdentifier(ident) => names.push(ident.name.as_str()),
+        BindingPattern::ObjectPattern(obj) => {
+            for prop in &obj.properties {
+                collect_binding_pattern_names(&prop.value, names);
+            }
+            if let Some(rest) = &obj.rest {
+                collect_binding_pattern_names(&rest.argument, names);
+            }
+        }
+        BindingPattern::ArrayPattern(arr) => {
+            for elem in arr.elements.iter().flatten() {
+                collect_binding_pattern_names(elem, names);
+            }
+            if let Some(rest) = &arr.rest {
+                collect_binding_pattern_names(&rest.argument, names);
+            }
+        }
+        BindingPattern::AssignmentPattern(assign) => {
+            collect_binding_pattern_names(&assign.left, names);
+        }
+    }
+}
+
+fn collect_formal_param_names<'a>(params: &FormalParameters<'a>, names: &mut Vec<&'a str>) {
+    for param in &params.items {
+        collect_binding_pattern_names(&param.pattern, names);
+    }
+    if let Some(rest) = &params.rest {
+        collect_binding_pattern_names(&rest.rest.argument, names);
+    }
+}
+
+fn collect_string_literals<'a>(expr: &'a Expression<'a>, record: &mut impl FnMut(u32, &'a str)) {
+    match expr.get_inner_expression() {
+        Expression::StringLiteral(lit) => {
+            if let Some(value) = lit.value.as_str() {
+                record(lit.span.start, value);
+            }
+        }
+        Expression::ConditionalExpression(cond) => {
+            collect_string_literals(&cond.consequent, record);
+            collect_string_literals(&cond.alternate, record);
+        }
+        Expression::LogicalExpression(logic) => {
+            collect_string_literals(&logic.left, record);
+            collect_string_literals(&logic.right, record);
+        }
+        _ => {}
+    }
+}
+
+fn is_pino_transport_call(call: &CallExpression<'_>) -> bool {
+    match call.callee.get_inner_expression() {
+        Expression::StaticMemberExpression(member) => member.property.name.as_str() == "transport",
+        Expression::ComputedMemberExpression(member) => matches!(
+            member.expression.get_inner_expression(),
+            Expression::StringLiteral(lit) if lit.value.as_str() == Some("transport")
+        ),
+        _ => false,
     }
 }
 
@@ -2275,33 +2647,34 @@ fn extract_resolve_or_create_require_specifier<'a>(
     }
 }
 
-fn extract_express_view_engine<'a>(call: &'a CallExpression<'a>) -> Option<&'a str> {
+fn collect_express_view_engines<'a>(
+    call: &'a CallExpression<'a>,
+    record: &mut impl FnMut(u32, &'a str),
+) {
     let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression() else {
-        return None;
+        return;
     };
     if member.property.name.as_str() != "set" || call.arguments.len() < 2 {
-        return None;
+        return;
     }
-    let key = call
+    let Some(key) = call
         .arguments
-        .first()?
-        .as_expression()?
-        .get_inner_expression();
+        .first()
+        .and_then(|arg| arg.as_expression())
+        .map(|arg| arg.get_inner_expression())
+    else {
+        return;
+    };
     let Expression::StringLiteral(key_lit) = key else {
-        return None;
+        return;
     };
     if key_lit.value.as_str() != Some("view engine") {
-        return None;
+        return;
     }
-    let val = call
-        .arguments
-        .get(1)?
-        .as_expression()?
-        .get_inner_expression();
-    let Expression::StringLiteral(val_lit) = val else {
-        return None;
+    let Some(val) = call.arguments.get(1).and_then(|arg| arg.as_expression()) else {
+        return;
     };
-    val_lit.value.as_str()
+    collect_string_literals(val, record);
 }
 
 fn property_key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
@@ -2309,39 +2682,6 @@ fn property_key_name<'a>(key: &'a PropertyKey<'a>) -> Option<&'a str> {
         PropertyKey::StaticIdentifier(ident) => Some(ident.name.as_str()),
         PropertyKey::StringLiteral(lit) => lit.value.as_str(),
         _ => None,
-    }
-}
-
-fn collect_pino_transport_targets<'a>(
-    expr: &'a Expression<'a>,
-    record: &mut impl FnMut(u32, &'a str),
-) {
-    let Expression::ObjectExpression(obj) = expr.get_inner_expression() else {
-        return;
-    };
-    for prop in &obj.properties {
-        let ObjectPropertyKind::ObjectProperty(prop) = prop else {
-            continue;
-        };
-        match property_key_name(&prop.key) {
-            Some("target") => {
-                if let Expression::StringLiteral(lit) = prop.value.get_inner_expression()
-                    && let Some(target) = lit.value.as_str()
-                {
-                    record(lit.span.start, target);
-                }
-            }
-            Some("targets") => {
-                if let Expression::ArrayExpression(arr) = prop.value.get_inner_expression() {
-                    for elem in &arr.elements {
-                        if let Some(elem_expr) = elem.as_expression() {
-                            collect_pino_transport_targets(elem_expr, record);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -4183,7 +4523,7 @@ mod tests {
                 imports: &mut always_walk,
                 include_types: true,
                 create_require_callees: vec!["createRequire".to_owned()],
-                create_require_scopes: vec![Vec::new()],
+                scopes: vec![RuntimeScopeFrame::new(RuntimeScopeKind::FunctionOrModule)],
                 stack_floor: 0,
                 stopped: false,
             };
@@ -4694,5 +5034,191 @@ export { a, b, c, d };
                 "expected `{expected}` to be detected in scanned imports: {pkgs:?}"
             );
         }
+    }
+
+    #[test]
+    fn scanner_detects_pino_transport_forms_and_conditional_view_engine_as_plugin_hints() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("proj");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        std::fs::write(
+            project.join("src/server.js"),
+            r#"
+const link = { target: 'unrelated-target' };
+const transport = { target: 'pino-shorthand' };
+pino({ transport });
+pino.transport({ target: 'pino-direct' });
+pino.transport({ targets: [{ target: 'pino-targets-a' }, { target: 'pino-targets-b' }] });
+pino({ transport: dev ? { target: 'pino-ternary' } : undefined });
+pino({ transport: dev && { target: 'pino-logical' } });
+app.set('view engine', x || 'ejs');
+app.set('view engine', dev ? 'pug' : 'hbs');
+export { link };
+"#,
+        )
+        .unwrap();
+
+        let cache_path = dir.path().join("cache.bin");
+        let future_now = now_unix_nanos() + 10_000_000_000;
+        let (imports, _, parsed1) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions {
+                include_declarations: true,
+                ..SourceScanOptions::default()
+            },
+            Some(SourceImportCache::load_at(cache_path.clone())),
+            future_now,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(parsed1, 1);
+
+        let check_imports = |imports: &[SourceImport]| {
+            let hints: HashSet<&str> = imports
+                .iter()
+                .filter(|imp| imp.plugin_hint)
+                .filter_map(|imp| imp.package_name.as_deref())
+                .collect();
+            for expected in [
+                "pino-shorthand",
+                "pino-direct",
+                "pino-targets-a",
+                "pino-targets-b",
+                "pino-ternary",
+                "pino-logical",
+                "ejs",
+                "pug",
+                "hbs",
+            ] {
+                assert!(
+                    hints.contains(expected),
+                    "expected `{expected}` as plugin hint: {hints:?}"
+                );
+            }
+            assert!(
+                !imports
+                    .iter()
+                    .any(|imp| imp.package_name.as_deref() == Some("unrelated-target")),
+                "unrelated object with `target` key must not be emitted as a hint"
+            );
+            assert!(
+                imports.iter().all(|imp| imp.plugin_hint),
+                "all detected entries in this fixture must be marked plugin_hint=true: {imports:?}"
+            );
+        };
+
+        check_imports(&imports);
+
+        // Verify cached reload preserves `plugin_hint = true`.
+        let (cached_imports, _, parsed2) = scan_source_imports_with_cache(
+            &project,
+            SourceScanLimits::default(),
+            SourceScanOptions {
+                include_declarations: true,
+                ..SourceScanOptions::default()
+            },
+            Some(SourceImportCache::load_at(cache_path)),
+            future_now + 10_000_000_000,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(parsed2, 0);
+        check_imports(&cached_imports);
+    }
+
+    #[test]
+    fn scanner_tracks_create_require_scopes_var_hoisting_assignments_and_shadowing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("scopes.js"),
+            r#"
+import { createRequire } from 'node:module';
+
+if (cond) {
+    var hoistedReq = createRequire(import.meta.url);
+}
+hoistedReq('var-hoisted-pkg');
+
+let assignedReq;
+if (cond) {
+    assignedReq = createRequire(import.meta.url);
+}
+assignedReq('assigned-outer-pkg');
+
+function initGlobal() {
+    undeclaredReq = createRequire(import.meta.url);
+}
+undeclaredReq('undeclared-root-pkg');
+
+const shadowed = createRequire(import.meta.url);
+const arrowFn = (shadowed) => shadowed('arrow-param-shadowed');
+function regularFn(shadowed) {
+    return shadowed('fn-param-shadowed');
+}
+{
+    const shadowed = otherFn;
+    shadowed('block-shadowed');
+}
+shadowed('outer-still-active');
+
+export { initGlobal, arrowFn, regularFn };
+"#,
+        )
+        .unwrap();
+
+        let imports = scan_source_imports(dir.path());
+        let pkgs: HashSet<&str> = imports
+            .iter()
+            .filter_map(|imp| imp.package_name.as_deref())
+            .collect();
+
+        for expected in [
+            "var-hoisted-pkg",
+            "assigned-outer-pkg",
+            "undeclared-root-pkg",
+            "outer-still-active",
+        ] {
+            assert!(
+                pkgs.contains(expected),
+                "expected `{expected}` to be detected: {pkgs:?}"
+            );
+        }
+        for shadowed in [
+            "arrow-param-shadowed",
+            "fn-param-shadowed",
+            "block-shadowed",
+        ] {
+            assert!(
+                !pkgs.contains(shadowed),
+                "shadowed call `{shadowed}` must not be detected: {pkgs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scanner_prescan_handles_whitespace_between_import_and_meta_resolve() {
+        let space_src = "export const a = import .meta.resolve('space-meta-pkg');\n";
+        let newline_src = "export const b = import\n  .meta.resolve('newline-meta-pkg');\n";
+        assert!(needs_runtime_import_ast_walk(space_src.as_bytes()));
+        assert!(needs_runtime_import_ast_walk(newline_src.as_bytes()));
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("space.mjs"), space_src).unwrap();
+        std::fs::write(dir.path().join("newline.mjs"), newline_src).unwrap();
+
+        let imports = scan_source_imports(dir.path());
+        let pkgs: HashSet<&str> = imports
+            .iter()
+            .filter_map(|imp| imp.package_name.as_deref())
+            .collect();
+        assert!(
+            pkgs.contains("space-meta-pkg"),
+            "missing space-meta-pkg: {pkgs:?}"
+        );
+        assert!(
+            pkgs.contains("newline-meta-pkg"),
+            "missing newline-meta-pkg: {pkgs:?}"
+        );
     }
 }

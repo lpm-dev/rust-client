@@ -560,30 +560,45 @@ async fn plan_upgrade(
             active.resolved, target.name
         ))
     })?;
-    let root_healthy =
-        lpm_global::validated_install_root_absolute(global_root, &global_root.join(&active.root))
-            .ok()
-            .is_some_and(|install_root| {
-                matches!(
-                    lpm_global::validate_install_root(&install_root, Some(&active.commands)),
-                    Ok(lpm_global::InstallRootStatus::Ready { .. })
-                )
-            });
+    let root_healthy = lpm_global::validated_install_root_relative(global_root, &active.root)
+        .ok()
+        .is_some_and(|install_root| {
+            matches!(
+                lpm_global::validate_install_root(&install_root, Some(&active.commands)),
+                Ok(lpm_global::InstallRootStatus::Ready { .. })
+            )
+        });
     // Preserve implicit downgrade protection even when repairing a broken root:
     // if the registry rolled back below the installed version, never downgrade
-    // implicitly; repair at the installed version when still available.
-    let (new_version, new_version_str) =
-        if target.new_intent.is_none() && new_version < current_version {
-            if root_healthy || !metadata.versions.contains_key(&active.resolved) {
-                return Ok(UpgradePlan::AlreadyCurrent {
-                    package: target.name.clone(),
-                    version: active.resolved.clone(),
-                });
-            }
-            (current_version.clone(), active.resolved.clone())
-        } else {
-            (new_version, new_version_str)
-        };
+    // implicitly; repair at the installed version when still available, or fail
+    // explicitly if that version was withdrawn.
+    let (new_version, new_version_str) = if target.new_intent.is_none()
+        && new_version < current_version
+    {
+        if root_healthy {
+            return Ok(UpgradePlan::AlreadyCurrent {
+                package: target.name.clone(),
+                version: active.resolved.clone(),
+            });
+        }
+        if !metadata.versions.contains_key(&active.resolved) {
+            return Ok(UpgradePlan::PlanError {
+                package: target.name.clone(),
+                failure: UpdateFailure::planning(&LpmError::Global(format!(
+                    "install root for '{}@{}' is broken and version '{}' is no longer available in the registry (latest matching is '{}'); run `lpm global update {}@{}` to reinstall explicitly",
+                    target.name,
+                    active.resolved,
+                    active.resolved,
+                    new_version_str,
+                    target.name,
+                    new_version_str,
+                ))),
+            });
+        }
+        (current_version.clone(), active.resolved.clone())
+    } else {
+        (new_version, new_version_str)
+    };
     if root_healthy && target.new_intent.is_none() && new_version <= current_version {
         return Ok(UpgradePlan::AlreadyCurrent {
             package: target.name.clone(),
@@ -1953,5 +1968,99 @@ mod tests {
             "json-mode failure must surface as ExitCode(1) to preserve \
              single-JSON-document contract, got: {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn broken_root_with_withdrawn_installed_version_returns_plan_error_without_downgrading() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        let body = serde_json::json!({
+            "name": "tool",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "tool",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{base_url}/tool/-/tool-1.0.0.tgz"),
+                        "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let global_root = tmp.path().join("global");
+        std::fs::create_dir_all(&global_root).unwrap();
+        // Install root `installs/tool@2.0.0` is intentionally missing (broken).
+        let mut manifest = lpm_global::GlobalManifest::default();
+        manifest.packages.insert(
+            "tool".into(),
+            lpm_global::PackageEntry {
+                saved_spec: "latest".into(),
+                resolved: "2.0.0".into(),
+                integrity: "sha512-old".into(),
+                source: lpm_global::PackageSource::UpstreamNpm,
+                installed_at: lpm_common::Timestamp::now(),
+                root: "installs/tool@2.0.0".into(),
+                commands: vec!["tool".into()],
+            },
+        );
+
+        let registry = RegistryClient::new().with_npm_registry_url(&base_url);
+        let target = parse_target("tool").unwrap();
+        let routes = lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
+        let plan = plan_upgrade(
+            &global_root,
+            &manifest,
+            &registry,
+            &target,
+            &lpm_resolver::ResolverPolicy::default(),
+            &HashMap::new(),
+            &routes,
+        )
+        .await
+        .unwrap();
+
+        server.await.unwrap();
+
+        match plan {
+            UpgradePlan::PlanError { package, failure } => {
+                assert_eq!(package, "tool");
+                assert!(
+                    failure.reason.contains("broken"),
+                    "expected broken-root explanation, got: {}",
+                    failure.reason
+                );
+                assert!(
+                    failure.reason.contains("2.0.0"),
+                    "expected withdrawn installed version in message, got: {}",
+                    failure.reason
+                );
+                assert!(
+                    failure.reason.contains("lpm global update tool@1.0.0"),
+                    "expected explicit reinstall command suggestion, got: {}",
+                    failure.reason
+                );
+            }
+            other => panic!("expected UpgradePlan::PlanError, got: {other:?}"),
+        }
     }
 }

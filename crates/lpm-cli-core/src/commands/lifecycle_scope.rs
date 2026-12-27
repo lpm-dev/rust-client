@@ -297,20 +297,20 @@ fn set_project_scopes(manifest: &mut serde_json::Value, scopes: &[String]) -> Re
                 let scripts = scripts.as_object_mut().ok_or_else(|| {
                     LpmError::PackageJson("package.json > lpm > scripts must be an object".into())
                 })?;
-                scripts.remove(TRUSTED_SCOPES_KEY);
+                scripts.shift_remove(TRUSTED_SCOPES_KEY);
                 scripts.is_empty()
             } else {
                 false
             };
             if remove_scripts {
-                lpm.remove("scripts");
+                lpm.shift_remove("scripts");
             }
             lpm.is_empty()
         } else {
             false
         };
         if remove_lpm {
-            root.remove("lpm");
+            root.shift_remove("lpm");
         }
         return Ok(());
     }

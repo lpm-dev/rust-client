@@ -529,7 +529,11 @@ fn listed_types(tsconfig: &str) -> Vec<String> {
 
 fn strip_shell_comment_lines(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
-    for line in bytes.split_inclusive(|&b| b == b'\n') {
+    for (line_index, line) in bytes.split_inclusive(|&b| b == b'\n').enumerate() {
+        if line_index == 0 && line.starts_with(b"#!") {
+            out.extend_from_slice(line);
+            continue;
+        }
         let trimmed = line.iter().copied().find(|b| !matches!(b, b' ' | b'\t'));
         if trimmed == Some(b'#') {
             out.push(b'\n');
@@ -983,5 +987,51 @@ mod tests {
             "expected lodash in {ast_pkgs:?}"
         );
         assert!(ast_pkgs.contains("chalk"), "expected chalk in {ast_pkgs:?}");
+    }
+
+    #[test]
+    fn shell_evidence_preserves_shebang_executables_while_stripping_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("scripts")).unwrap();
+        std::fs::write(
+            dir.path().join("scripts/run.sh"),
+            "#!/usr/bin/env -S dotenv -e .env -- bash\n# debug comment\n#!tsx-on-line-3\necho ok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("scripts/exec.sh"),
+            "#!/usr/bin/env tsx\n# comment mentioning prettier\n",
+        )
+        .unwrap();
+
+        let candidates = vec![
+            Candidate {
+                name: "dotenv-cli",
+                commands: vec!["dotenv"],
+            },
+            Candidate {
+                name: "tsx",
+                commands: vec!["tsx"],
+            },
+            Candidate {
+                name: "debug",
+                commands: vec![],
+            },
+            Candidate {
+                name: "prettier",
+                commands: vec!["prettier"],
+            },
+        ];
+        let unparsed = HashSet::new();
+        let evidence = used_in_files(
+            dir.path(),
+            candidates,
+            Scope::Unscanned {
+                unparsed: &unparsed,
+            },
+            &|_| false,
+        )
+        .unwrap();
+        assert_eq!(evidence.used, vec![true, true, false, false]);
     }
 }
