@@ -648,7 +648,138 @@ fn cache_entry_exists(path: &Path) -> Result<bool, LpmError> {
     }
 }
 
+#[cfg(any(windows, test))]
+fn normalize_windows_prefix_str(path: &Path) -> Option<String> {
+    let raw = path.to_str()?;
+    let normalized = raw.replace('/', "\\");
+    let stripped = if let Some(rest) = normalized
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| normalized.strip_prefix(r"\??\UNC\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = normalized
+        .strip_prefix(r"\\?\")
+        .or_else(|| normalized.strip_prefix(r"\??\"))
+    {
+        rest.to_string()
+    } else {
+        normalized
+    };
+    Some(stripped.trim_end_matches('\\').to_string())
+}
+
+#[cfg(any(windows, test))]
+fn rewrite_moved_windows_target(
+    raw_target: &Path,
+    staged_prefixes: &[String],
+    active_root: &str,
+) -> Option<std::path::PathBuf> {
+    let target = normalize_windows_prefix_str(raw_target)?;
+    let target_lower = target.to_lowercase();
+    for prefix in staged_prefixes {
+        if prefix.is_empty() {
+            continue;
+        }
+        let prefix_lower = prefix.to_lowercase();
+        if target_lower == prefix_lower {
+            return Some(std::path::PathBuf::from(active_root));
+        }
+        if target_lower.len() > prefix_lower.len()
+            && target_lower.starts_with(&prefix_lower)
+            && target_lower.as_bytes()[prefix_lower.len()] == b'\\'
+        {
+            let suffix = target
+                .get(prefix.len() + 1..)
+                .filter(|_| {
+                    target
+                        .get(..prefix.len())
+                        .is_some_and(|head| head.to_lowercase() == prefix_lower)
+                        && target.as_bytes().get(prefix.len()) == Some(&b'\\')
+                })
+                .unwrap_or(&target_lower[prefix_lower.len() + 1..]);
+            return Some(std::path::PathBuf::from(format!("{active_root}\\{suffix}")));
+        }
+    }
+    None
+}
+
+// On Windows, project-local virtual store links inside `staged/node_modules`
+// are absolute symlinks or NTFS junctions. Retarget any link pointing inside
+// `staged` to `active` before renaming so the promoted entry stays valid.
+#[cfg(windows)]
+fn retarget_staged_windows_links(staged: &Path, active: &Path) -> Result<(), LpmError> {
+    let node_modules = staged.join("node_modules");
+    match std::fs::symlink_metadata(&node_modules) {
+        Ok(meta) if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(LpmError::Io(error)),
+    }
+
+    let mut staged_prefixes = Vec::new();
+    for candidate in [
+        Some(staged.to_path_buf()),
+        std::path::absolute(staged).ok(),
+        std::fs::canonicalize(staged).ok(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(norm) = normalize_windows_prefix_str(&candidate)
+            && !staged_prefixes
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&norm))
+        {
+            staged_prefixes.push(norm);
+        }
+    }
+
+    let active_candidate = active
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok())
+        .and_then(|parent| active.file_name().map(|name| parent.join(name)))
+        .or_else(|| std::path::absolute(active).ok())
+        .unwrap_or_else(|| active.to_path_buf());
+    let Some(active_root) = normalize_windows_prefix_str(&active_candidate) else {
+        return Ok(());
+    };
+
+    let mut stack = vec![node_modules];
+    while let Some(dir) = stack.pop() {
+        let dir_ext = lpm_common::as_extended_path(&dir);
+        for entry in std::fs::read_dir(&dir_ext).map_err(LpmError::Io)? {
+            let entry = entry.map_err(LpmError::Io)?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(LpmError::Io)?;
+            if lpm_common::is_symlink_or_junction(&meta) {
+                let raw_target = std::fs::read_link(&path).map_err(LpmError::Io)?;
+                if let Some(new_target) =
+                    rewrite_moved_windows_target(&raw_target, &staged_prefixes, &active_root)
+                {
+                    let is_dir_target = match std::fs::metadata(&path) {
+                        Ok(target_meta) => target_meta.is_dir(),
+                        Err(_) => true,
+                    };
+                    lpm_common::remove_path_entry(&path).map_err(LpmError::Io)?;
+                    if is_dir_target {
+                        lpm_common::create_dir_symlink_or_junction(&new_target, &path)
+                            .map_err(LpmError::Io)?;
+                    } else {
+                        std::os::windows::fs::symlink_file(&new_target, &path)
+                            .map_err(LpmError::Io)?;
+                    }
+                }
+            } else if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn replace_runtime_entry(active: &Path, previous: &Path, staged: &Path) -> Result<(), LpmError> {
+    #[cfg(windows)]
+    retarget_staged_windows_links(staged, active)?;
     remove_cache_entry(previous)?;
     let had_active = cache_entry_exists(active)?;
     if had_active {
@@ -688,6 +819,93 @@ mod entry_tests {
             "{}"
         );
         assert!(!previous.exists());
+    }
+
+    #[test]
+    fn rewrite_moved_windows_target_handles_verbatim_short_and_boundary_paths() {
+        let staged_prefixes = vec![
+            normalize_windows_prefix_str(Path::new(r"C:\Users\RUNNER~1\Temp\dlx\.staging-abc"))
+                .unwrap(),
+            normalize_windows_prefix_str(Path::new(
+                r"\\?\C:\Users\runneradmin\Temp\dlx\.staging-abc",
+            ))
+            .unwrap(),
+        ];
+        let active_root = r"C:\Users\runneradmin\Temp\dlx\fba0728e880cf7d5";
+
+        assert_eq!(
+            rewrite_moved_windows_target(
+                Path::new(
+                    r"\??\C:\Users\RUNNER~1\Temp\dlx\.staging-abc\node_modules\.lpm\k\node_modules\pkg"
+                ),
+                &staged_prefixes,
+                active_root,
+            ),
+            Some(std::path::PathBuf::from(
+                r"C:\Users\runneradmin\Temp\dlx\fba0728e880cf7d5\node_modules\.lpm\k\node_modules\pkg"
+            ))
+        );
+        assert_eq!(
+            rewrite_moved_windows_target(
+                Path::new(
+                    r"\\?\c:\users\runneradmin\temp\dlx\.staging-abc\node_modules\.lpm\k\node_modules\Pkg"
+                ),
+                &staged_prefixes,
+                active_root,
+            ),
+            Some(std::path::PathBuf::from(
+                r"C:\Users\runneradmin\Temp\dlx\fba0728e880cf7d5\node_modules\.lpm\k\node_modules\Pkg"
+            ))
+        );
+        assert_eq!(
+            rewrite_moved_windows_target(
+                Path::new(r"C:\Users\RUNNER~1\Temp\dlx\.staging-abcdef\node_modules\pkg"),
+                &staged_prefixes,
+                active_root,
+            ),
+            None
+        );
+        assert_eq!(
+            rewrite_moved_windows_target(
+                Path::new(r".lpm\k\node_modules\pkg"),
+                &staged_prefixes,
+                active_root,
+            ),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replace_runtime_entry_retargets_windows_project_store_links_after_promotion() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = temp.path().join(".staging-test");
+        let active = temp.path().join("entry-hash");
+        let previous = temp.path().join("entry-hash.previous");
+
+        let store_pkg = staged
+            .join("node_modules")
+            .join(".lpm")
+            .join("pkg-key")
+            .join("node_modules")
+            .join("tool");
+        std::fs::create_dir_all(&store_pkg).unwrap();
+        std::fs::write(store_pkg.join("package.json"), r#"{"name":"tool"}"#).unwrap();
+
+        let root_link = staged.join("node_modules").join("tool");
+        lpm_common::create_dir_symlink_or_junction(&store_pkg, &root_link).unwrap();
+
+        replace_runtime_entry(&active, &previous, &staged).unwrap();
+
+        assert!(!staged.exists());
+        let promoted_pkg_json = active
+            .join("node_modules")
+            .join("tool")
+            .join("package.json");
+        assert_eq!(
+            std::fs::read_to_string(&promoted_pkg_json).unwrap(),
+            r#"{"name":"tool"}"#
+        );
     }
 }
 

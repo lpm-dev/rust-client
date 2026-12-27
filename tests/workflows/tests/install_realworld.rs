@@ -380,24 +380,32 @@ async fn install_realworld_nextjs_fixture_succeeds_through_verdaccio() {
     );
 
     // Secondary sanity: the v2 linker must materialize the resolved
-    // closure as complete graph entries. The floor stays below the
-    // expected installed count because platform-incompatible optional
-    // packages remain in the lockfile but are not linked on this host.
-    let store = lpm_store::v2::Store::at(project.store_dir().join("v2"));
-    let linked_pkg_count = store
-        .iter_link_entries()
-        .expect("v2 links root must be readable after install")
-        .filter(|(link_dir, meta)| {
+    // closure as complete graph entries in the project-local virtual store.
+    // The floor stays below the expected installed count because
+    // platform-incompatible optional packages remain in the lockfile but are
+    // not linked on this host.
+    let virtual_store_root = project.path().join("node_modules/.lpm");
+    let linked_pkg_count = std::fs::read_dir(&virtual_store_root)
+        .expect("project-local virtual store root must be readable after install")
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let link_dir = entry.path();
+            let file_type = entry.file_type().ok()?;
+            if file_type.is_symlink() || !file_type.is_dir() {
+                return None;
+            }
+            let meta = lpm_store::v2::LinkMeta::read_from(&link_dir).ok()?;
             link_dir
                 .join("node_modules")
                 .join(&meta.name)
                 .join("package.json")
                 .is_file()
+                .then_some(())
         })
         .count();
     assert!(
         linked_pkg_count >= 25,
-        "v2 store has only {linked_pkg_count} complete link entries after \
+        "project-local virtual store has only {linked_pkg_count} complete link entries after \
          realworld install — expected about 28 materialized packages for this \
          fixture. The lockfile size was {lockfile_pkg_count} packages, so the \
          resolver succeeded but the linker dropped part of the install set."
