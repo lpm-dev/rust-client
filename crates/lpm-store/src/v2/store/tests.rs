@@ -14367,3 +14367,164 @@ fn offline_force_reverify_verifies_adopted_object_after_acquiring_source_read_lo
     );
     assert!(!force_bad.is_force_verified_sri(&sri));
 }
+
+#[test]
+fn offline_force_reverify_v3_materializes_from_verified_object_dir_ignoring_tampered_cas_materialized()
+ {
+    let _trust = override_trust_restored_store_for_test(Some(false));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_v3(dir.path());
+    let authentic = b"v3-authentic-materialized-01";
+    let tampered = b"v3-corrupted-materialized-01";
+    assert_eq!(authentic.len(), tampered.len());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-v3-mat","version":"1.0.0"}"#,
+        ),
+        ("index.js", authentic),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    // Populate the v3 CAS materialized hardlink farm, then unlink and replace
+    // `index.js` inside `cas/materialized/<tree_digest>/package` while keeping
+    // the deep-verifiable `object_dir` authentic.
+    let materialized_pkg = store
+        .file_cas
+        .as_ref()
+        .unwrap()
+        .materialized_source(&obj_path, &sri)
+        .unwrap();
+    let materialized_index = materialized_pkg.join("index.js");
+    std::fs::remove_file(&materialized_index).unwrap();
+    std::fs::write(&materialized_index, tampered).unwrap();
+    assert_eq!(std::fs::read(obj_path.join("index.js")).unwrap(), authentic);
+
+    let force_store = store
+        .with_warm_link_index_bypassed(true)
+        .with_force_reverify(true);
+
+    // First link entry deep-verifies `object_dir` and must materialize from it.
+    let key1 = arc_key("force-v3-mat", "1.0.0");
+    let entry1 = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key1),
+            source_sri: sri.clone(),
+            object_dir: obj_path.clone(),
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert!(force_store.is_force_verified_sri(&sri));
+    assert_eq!(
+        std::fs::read(link_entry_package_dir(&entry1.link_dir, &key1).join("index.js")).unwrap(),
+        authentic,
+        "offline --force must clone from deep-verified object_dir, not tampered cas/materialized"
+    );
+
+    // Second link entry for the same SRI already verified in this run must also
+    // clone from the verified `object_dir` rather than `cas/materialized`.
+    let key2 = arc_key("force-v3-mat", "1.0.1");
+    let entry2 = force_store
+        .populate_link_entry(LinkEntryRequest {
+            graph_key: Arc::clone(&key2),
+            source_sri: sri,
+            object_dir: obj_path,
+            deps: vec![],
+            platform: Arc::new(sample_meta_platform()),
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read(link_entry_package_dir(&entry2.link_dir, &key2).join("index.js")).unwrap(),
+        authentic,
+        "subsequent offline --force link entries must also bypass tampered cas/materialized"
+    );
+}
+
+#[test]
+fn force_reverify_publish_restores_backup_object_when_record_replacement_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    let original_bytes = b"module.exports = 'original';\n";
+    let replacement_bytes = b"module.exports = 'replacement';\n";
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"force-rollback","version":"1.0.0"}"#,
+        ),
+        ("index.js", original_bytes),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let (obj_path, _, _) = store
+        .extract_object_from_bytes(&tarball, Some(&sri))
+        .unwrap();
+
+    // Stage a real replacement directory beside `obj_path` so the rename swap
+    // succeeds, then replace `<sri>.json` with a non-empty directory so
+    // `replace_object_record_with_identity` fails post-swap.
+    let staged_tmp = obj_path.parent().unwrap().join(".staged-replacement-test");
+    std::fs::create_dir_all(&staged_tmp).unwrap();
+    std::fs::write(
+        staged_tmp.join("package.json"),
+        br#"{"name":"force-rollback","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(staged_tmp.join("index.js"), replacement_bytes).unwrap();
+    let staged_integrities = compute_object_tree_integrities(&staged_tmp).unwrap();
+    let staged = StagedTreeDigests {
+        integrities: staged_integrities,
+        clone_preserved: None,
+    };
+
+    let record_path = object_record_path(&obj_path).unwrap();
+    std::fs::remove_file(&record_path).unwrap();
+    std::fs::create_dir(&record_path).unwrap();
+    std::fs::write(record_path.join("blocker"), b"prevent-file-replace").unwrap();
+
+    let force_store = store.with_force_reverify(true);
+    let err = force_store
+        .publish_staged_object(
+            &staged_tmp,
+            obj_path.clone(),
+            &sri,
+            ObjectIntegrityPolicy::Source,
+            staged,
+            None,
+            StageTimings::default(),
+        )
+        .expect_err("record replacement failure after swap must return an error");
+    assert!(
+        err.to_string().contains("object record"),
+        "expected object record replacement failure, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read(obj_path.join("index.js")).unwrap(),
+        original_bytes,
+        "failed post-swap record replacement must restore the original backup object directory"
+    );
+    assert!(
+        !force_store.is_force_verified_sri(&sri),
+        "failed force publish must not record the SRI as force-verified"
+    );
+    let leftover_tmps: Vec<_> = std::fs::read_dir(obj_path.parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.contains(".tmp."))
+        })
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "rollback must clean up temporary staging/backup directories, found: {leftover_tmps:?}"
+    );
+}

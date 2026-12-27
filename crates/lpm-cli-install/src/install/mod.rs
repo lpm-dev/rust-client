@@ -1813,6 +1813,7 @@ async fn run_install_pipeline(
             project_dir,
         ))
     };
+    let mut refreshed_target_platform = None;
     let dependency_engine_policy = Arc::new(
         match crate::engine_check::prepare_dependency_policy_in_context(
             project_dir,
@@ -1848,6 +1849,12 @@ async fn run_install_pipeline(
                         if !bins.is_empty() =>
                     {
                         lpm_runtime::effective_runtime::invalidate_effective_runtime_cache();
+                        refreshed_target_platform = Some(
+                            lpm_runtime::effective_runtime::detect_effective_runtime_for_project_fresh(
+                                project_dir,
+                            )
+                            .target,
+                        );
                         crate::engine_check::prepare_dependency_policy_in_context(
                             project_dir,
                             policy_project_dir,
@@ -1961,7 +1968,19 @@ async fn run_install_pipeline(
             ),
         ),
     ));
-    replay::with_install_options(recorded_options, verified).await
+    let remainder = replay::with_install_options(recorded_options, verified);
+    maybe_scope_target_platform(refreshed_target_platform, remainder).await
+}
+
+async fn maybe_scope_target_platform<F: std::future::Future>(
+    target: Option<lpm_common::platform::TargetPlatform>,
+    fut: F,
+) -> F::Output {
+    if let Some(target) = target {
+        lpm_common::platform::scope_target_platform(target, fut).await
+    } else {
+        fut.await
+    }
 }
 
 /// The lockfile `lpm migrate` wrote that `project_dir`, a folder the
@@ -5084,5 +5103,35 @@ mod lowest_direct_range_warning_tests {
                 "expected `{bounded}` not to be flagged as lower-unbounded"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn maybe_scope_target_platform_overrides_enclosing_install_scope() {
+        let outer = lpm_common::platform::TargetPlatform::new("darwin", "arm64", None);
+        let refreshed = lpm_common::platform::TargetPlatform::new("darwin", "x64", None);
+
+        lpm_common::platform::scope_target_platform(outer, async {
+            assert_eq!(
+                lpm_common::platform::current_scoped_target_platform(),
+                Some(outer)
+            );
+            let kept = super::maybe_scope_target_platform(None, async {
+                lpm_common::platform::current_scoped_target_platform()
+            })
+            .await;
+            assert_eq!(kept, Some(outer));
+
+            let overridden = super::maybe_scope_target_platform(Some(refreshed), async {
+                lpm_common::platform::current_scoped_target_platform()
+            })
+            .await;
+            assert_eq!(overridden, Some(refreshed));
+
+            assert_eq!(
+                lpm_common::platform::current_scoped_target_platform(),
+                Some(outer)
+            );
+        })
+        .await;
     }
 }

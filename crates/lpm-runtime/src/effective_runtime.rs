@@ -13,6 +13,7 @@ use lpm_common::platform::{TargetPlatform, host_npm_os, rust_arch_to_npm_cpu};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 /// Effective runtime platform derived from the active Node binary.
@@ -49,6 +50,7 @@ struct ProjectDetectionCacheKey {
 static PROJECT_DETECTION_CACHE: OnceLock<
     Mutex<HashMap<ProjectDetectionCacheKey, EffectiveRuntime>>,
 > = OnceLock::new();
+static PROJECT_DETECTION_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn project_detection_cache() -> &'static Mutex<HashMap<ProjectDetectionCacheKey, EffectiveRuntime>>
 {
@@ -96,51 +98,70 @@ pub fn detect_effective_runtime_for_path(project_dir: &Path, path: &OsStr) -> Ef
 /// Results are memoized per `(project_dir, PATH, LpmRoot)` within the process
 /// so repeated calls on fast paths and across workspace members are O(1).
 pub fn detect_effective_runtime_for_project(project_dir: &Path) -> EffectiveRuntime {
+    detect_effective_runtime_for_project_with_probe(
+        project_dir,
+        detect_effective_runtime_for_project_uncached,
+    )
+}
+
+fn detect_effective_runtime_for_project_with_probe(
+    project_dir: &Path,
+    probe: impl FnOnce(&Path, Option<&OsStr>) -> EffectiveRuntime,
+) -> EffectiveRuntime {
     let path_env = std::env::var_os("PATH");
     let key = project_detection_cache_key(project_dir, path_env.as_deref());
     let cache = project_detection_cache();
-    if let Some(hit) = cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-        .cloned()
-    {
-        return hit;
-    }
+    let start_gen = {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = guard.get(&key).cloned() {
+            return hit;
+        }
+        PROJECT_DETECTION_GENERATION.load(Ordering::Acquire)
+    };
 
-    let detected =
-        detect_effective_runtime_for_project_uncached(&key.project_dir, path_env.as_deref());
+    let detected = probe(&key.project_dir, path_env.as_deref());
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.len() >= 64 {
-        guard.clear();
+    if PROJECT_DETECTION_GENERATION.load(Ordering::Acquire) == start_gen {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, detected.clone());
     }
-    guard.insert(key, detected.clone());
     detected
 }
 
 /// Invalidate any memoized project runtime detection (e.g. after provisioning a
 /// newly installed managed Node runtime mid-install).
 pub fn invalidate_effective_runtime_cache() {
-    if let Some(cache) = PROJECT_DETECTION_CACHE.get() {
-        cache.lock().unwrap_or_else(PoisonError::into_inner).clear();
-    }
+    crate::binary_target::clear_binary_target_cache();
+    let mut guard = project_detection_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    PROJECT_DETECTION_GENERATION.fetch_add(1, Ordering::AcqRel);
+    guard.clear();
 }
 
 /// Uncached counterpart to [`detect_effective_runtime_for_project`], used when
 /// a command just installed a managed Node runtime and must re-evaluate.
 /// Also refreshes the memoized entry for `(project_dir, PATH, LpmRoot)`.
 pub fn detect_effective_runtime_for_project_fresh(project_dir: &Path) -> EffectiveRuntime {
+    crate::binary_target::clear_binary_target_cache();
     let path_env = std::env::var_os("PATH");
     let key = project_detection_cache_key(project_dir, path_env.as_deref());
+    let cache = project_detection_cache();
+    let start_gen = {
+        let _guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        PROJECT_DETECTION_GENERATION.load(Ordering::Acquire)
+    };
     let detected =
         detect_effective_runtime_for_project_uncached(&key.project_dir, path_env.as_deref());
-    let mut guard = project_detection_cache()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    if guard.len() >= 64 {
-        guard.clear();
+    let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if PROJECT_DETECTION_GENERATION.load(Ordering::Acquire) == start_gen {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, detected.clone());
     }
-    guard.insert(key, detected.clone());
     detected
 }
 
@@ -468,6 +489,48 @@ mod tests {
     }
 
     #[test]
+    fn in_flight_project_detection_does_not_cache_stale_result_after_invalidation() {
+        let (other_cpu, other_mach_o) = cross_arch_mach_o();
+        let (host_cpu, _) = host_arch_mach_o();
+        let lpm_home = tempfile::tempdir().unwrap();
+        let empty_path = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join(".nvmrc"), "22.5.0\n").unwrap();
+
+        let _env = ScopedTestEnv::set(&[
+            ("LPM_HOME", Some(lpm_home.path().as_os_str())),
+            ("PATH", Some(empty_path.path().as_os_str())),
+        ]);
+
+        // Simulate an in-flight detection that started before managed Node
+        // provisioning and finishes after `invalidate_effective_runtime_cache`.
+        let stale_result =
+            detect_effective_runtime_for_project_with_probe(project.path(), |_, _| {
+                let managed_bin = crate::node::node_bin_dir("22.5.0").unwrap();
+                write_mach_o_node(&managed_bin, other_mach_o);
+                invalidate_effective_runtime_cache();
+                EffectiveRuntime {
+                    target: TargetPlatform::host(),
+                    executable: None,
+                }
+            });
+        assert_eq!(stale_result.target.cpu, host_cpu);
+        assert_eq!(stale_result.executable, None);
+
+        // Because the invalidation generation advanced while the probe was in
+        // flight, the stale result must NOT have been written into the cache.
+        let fresh_after = detect_effective_runtime_for_project(project.path());
+        assert_eq!(
+            fresh_after.target.cpu, other_cpu,
+            "stale in-flight detection must not overwrite cache after invalidation"
+        );
+        assert!(fresh_after.executable.is_some());
+    }
+
+    // On Windows, `dirs::home_dir()` queries `SHGetKnownFolderPath(FOLDERID_Profile)`
+    // and ignores `USERPROFILE`, so swapping home via env vars is Unix-only.
+    #[cfg(unix)]
+    #[test]
     fn project_detection_cache_key_distinguishes_home_changes_when_lpm_home_unset() {
         let (other_cpu, other_mach_o) = cross_arch_mach_o();
         let (host_cpu, host_mach_o) = host_arch_mach_o();
@@ -477,29 +540,24 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         std::fs::write(project.path().join(".nvmrc"), "22.5.0\n").unwrap();
 
-        let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let bin_sub = if cfg!(windows) {
-            Path::new(".lpm/runtimes/node/22.5.0")
-        } else {
-            Path::new(".lpm/runtimes/node/22.5.0/bin")
-        };
+        let bin_sub = Path::new(".lpm/runtimes/node/22.5.0/bin");
         write_mach_o_node(&home_a.path().join(bin_sub), other_mach_o);
         write_mach_o_node(&home_b.path().join(bin_sub), host_mach_o);
 
         let _env = ScopedTestEnv::set(&[
             ("LPM_HOME", None),
-            (home_var, Some(home_a.path().as_os_str())),
+            ("HOME", Some(home_a.path().as_os_str())),
             ("PATH", Some(empty_path.path().as_os_str())),
         ]);
 
         let det_a = detect_effective_runtime_for_project(project.path());
         assert_eq!(det_a.target.cpu, other_cpu);
 
-        unsafe { std::env::set_var(home_var, home_b.path()) };
+        unsafe { std::env::set_var("HOME", home_b.path()) };
         let det_b = detect_effective_runtime_for_project(project.path());
         assert_eq!(
             det_b.target.cpu, host_cpu,
-            "switching HOME/USERPROFILE must not return stale entry cached under previous HOME"
+            "switching HOME must not return stale entry cached under previous HOME"
         );
     }
 

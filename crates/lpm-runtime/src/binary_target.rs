@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::UNIX_EPOCH;
 
@@ -101,29 +102,44 @@ impl BinaryHeaderCacheKey {
     }
 }
 
+static BINARY_TARGET_CACHE: OnceLock<Mutex<HashMap<BinaryHeaderCacheKey, Option<BinaryTarget>>>> =
+    OnceLock::new();
+static BINARY_TARGET_CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn binary_target_cache() -> &'static Mutex<HashMap<BinaryHeaderCacheKey, Option<BinaryTarget>>> {
+    BINARY_TARGET_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn clear_binary_target_cache() {
+    let mut guard = binary_target_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    BINARY_TARGET_CACHE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    guard.clear();
+}
+
 /// Cached variant of [`binary_target`] keyed by canonical path and file identity
 /// metadata so repeated checks avoid re-opening and re-parsing the binary header.
 pub(crate) fn binary_target_cached(canonical: &Path) -> Option<BinaryTarget> {
-    static CACHE: OnceLock<Mutex<HashMap<BinaryHeaderCacheKey, Option<BinaryTarget>>>> =
-        OnceLock::new();
     let Some(key) = BinaryHeaderCacheKey::for_path(canonical) else {
         return binary_target(canonical);
     };
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(hit) = cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
-        .copied()
-    {
-        return hit;
-    }
+    let cache = binary_target_cache();
+    let start_gen = {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(hit) = guard.get(&key).copied() {
+            return hit;
+        }
+        BINARY_TARGET_CACHE_GENERATION.load(Ordering::Acquire)
+    };
     let parsed = binary_target(canonical);
     let mut guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.len() >= 128 {
-        guard.clear();
+    if BINARY_TARGET_CACHE_GENERATION.load(Ordering::Acquire) == start_gen {
+        if guard.len() >= 128 {
+            guard.clear();
+        }
+        guard.insert(key, parsed);
     }
-    guard.insert(key, parsed);
     parsed
 }
 
@@ -526,5 +542,34 @@ mod tests {
                 Some(std::env::consts::ARCH)
             );
         }
+    }
+
+    #[test]
+    fn clear_binary_target_cache_evicts_entries_even_when_file_identity_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bytes = vec![0_u8; 64];
+        bytes[..4].copy_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]);
+        bytes[4..8].copy_from_slice(&0x0100_000c_u32.to_le_bytes());
+        let path = write(dir.path(), "node", &bytes).canonicalize().unwrap();
+        let key = BinaryHeaderCacheKey::for_path(&path).unwrap();
+
+        let fake = Some(BinaryTarget {
+            arch: "x86_64",
+            libc: None,
+        });
+        binary_target_cache()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key, fake);
+        assert_eq!(binary_target_cached(&path), fake);
+
+        clear_binary_target_cache();
+        assert_eq!(
+            binary_target_cached(&path),
+            Some(BinaryTarget {
+                arch: "aarch64",
+                libc: None,
+            })
+        );
     }
 }

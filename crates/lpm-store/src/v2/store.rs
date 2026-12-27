@@ -5997,6 +5997,7 @@ impl Store {
         struct ForceObjectBackupGuard {
             object_dir: PathBuf,
             backup: Option<PathBuf>,
+            swapped_new_in_place: bool,
         }
         impl ForceObjectBackupGuard {
             fn commit(mut self) {
@@ -6007,12 +6008,32 @@ impl Store {
         }
         impl Drop for ForceObjectBackupGuard {
             fn drop(&mut self) {
-                if let Some(backup) = self.backup.take() {
-                    if self.object_dir.symlink_metadata().is_err() {
-                        let _ =
-                            rename_entry_with_retry(&backup, &self.object_dir, &[5, 15, 50, 150]);
+                let Some(backup) = self.backup.take() else {
+                    return;
+                };
+                if self.object_dir.symlink_metadata().is_err() {
+                    let _ = rename_entry_with_retry(&backup, &self.object_dir, &[5, 15, 50, 150]);
+                    return;
+                }
+                if !self.swapped_new_in_place {
+                    let _ = lpm_common::remove_path_entry(&backup);
+                    return;
+                }
+                // Post-swap record settlement or CAS registration failed after
+                // `tmp_dir` replaced `object_dir`; move the incomplete replacement
+                // aside and restore the original usable backup before returning Err.
+                let failed_new = tmp_sibling(&self.object_dir);
+                if rename_entry_with_retry(&self.object_dir, &failed_new, &[5, 15, 50, 150]).is_ok()
+                {
+                    if rename_entry_with_retry(&backup, &self.object_dir, &[5, 15, 50, 150]).is_ok()
+                    {
+                        let _ = lpm_common::remove_path_entry(&failed_new);
                     } else {
-                        let _ = lpm_common::remove_path_entry(&backup);
+                        let _ = rename_entry_with_retry(
+                            &failed_new,
+                            &self.object_dir,
+                            &[5, 15, 50, 150],
+                        );
                     }
                 }
             }
@@ -6020,6 +6041,7 @@ impl Store {
         let mut force_backup_guard = ForceObjectBackupGuard {
             object_dir: object_dir.clone(),
             backup: None,
+            swapped_new_in_place: false,
         };
         if self.force_reverify && object_dir.symlink_metadata().is_ok() {
             let backup = tmp_sibling(&object_dir);
@@ -6050,6 +6072,7 @@ impl Store {
         tracing::event!(name: "rename_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = rename_result.is_ok());
         let result = match rename_result {
             Ok(()) => {
+                force_backup_guard.swapped_new_in_place = true;
                 let mut published_record_identity = None;
                 if let Some((record, prepared_record)) = &record {
                     match prepared_record {
@@ -6096,21 +6119,6 @@ impl Store {
                         }
                     }
                 }
-                #[cfg(unix)]
-                {
-                    if let Some(preclones) = self.link_preclones() {
-                        preclones.schedule(&object_dir);
-                    }
-                    if !self
-                        .link_staging_swept
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        && !self
-                            .link_staging_swept
-                            .swap(true, std::sync::atomic::Ordering::AcqRel)
-                    {
-                        super::link_preclone::sweep_abandoned_in_background(self.paths.root());
-                    }
-                }
                 if matches!(
                     self.finish_file_cas_source(
                         &object_dir,
@@ -6128,6 +6136,21 @@ impl Store {
                 }
                 force_backup_guard.commit();
                 self.note_force_verified_sri(sri);
+                #[cfg(unix)]
+                {
+                    if let Some(preclones) = self.link_preclones() {
+                        preclones.schedule(&object_dir);
+                    }
+                    if !self
+                        .link_staging_swept
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        && !self
+                            .link_staging_swept
+                            .swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        super::link_preclone::sweep_abandoned_in_background(self.paths.root());
+                    }
+                }
                 Ok(ExtractedObject {
                     path: object_dir,
                     source_sri: sri.to_string(),
@@ -7333,16 +7356,13 @@ impl Store {
             }
             _ => None,
         };
+        let freshly_validated = fresh_object_digest.is_some()
+            || verified_object_digest.is_some()
+            || (self.force_reverify && self.is_force_verified_sri(&source_sri));
         let materialize_dir = self
             .file_cas
             .as_ref()
-            .map(|cas| {
-                cas.link_materialization_source(
-                    &object_dir,
-                    &source_sri,
-                    fresh_object_digest.is_some() || verified_object_digest.is_some(),
-                )
-            })
+            .map(|cas| cas.link_materialization_source(&object_dir, &source_sri, freshly_validated))
             .transpose()?;
         let materialize_dir = materialize_dir
             .as_deref()
