@@ -1004,22 +1004,37 @@ pub(super) fn populate_project_link_entry(
         } else {
             let source_dir = resolve_package_source_dir(store, v2t)?;
             let warm_source = v2t.fresh_object.is_none();
-            let (record_readonly, clean_package_root) =
-                if v2t.target.materialization == Materialization::CasBacked {
-                    store.object_materialization_flags(&v2t.source_sri)
-                } else {
-                    (false, false)
-                };
-            // On Linux and Windows, only skip per-file immutability checks when
-            // the object was freshly extracted by THIS process; warm-disk
-            // objects always verify each file (`mode & 0o222 == 0` on Linux,
-            // `!readonly && !windows_file_is_writable_nofollow` on Windows) so
-            // restored or partially modified caches never leak writable shared inodes.
-            #[cfg(any(target_os = "linux", windows))]
-            let source_known_readonly = record_readonly && v2t.fresh_object.is_some();
+            let fresh_flags = if v2t.target.materialization == Materialization::CasBacked {
+                v2t.fresh_object
+                    .as_ref()
+                    .filter(|obj| obj.path() == source_dir)
+                    .and_then(|obj| obj.materialization_flags())
+            } else {
+                None
+            };
+            let (record_readonly, clean_package_root) = if v2t.target.materialization
+                == Materialization::CasBacked
+            {
+                fresh_flags.unwrap_or_else(|| store.object_materialization_flags(&v2t.source_sri))
+            } else {
+                (false, false)
+            };
+            // On Linux, only skip per-file `fstatat` mode verification when
+            // `source_dir` is THIS process's freshly published object AND its
+            // sidecar record identity still matches (`fresh_flags.is_some()`).
+            // On Windows (where `RecordFileIdentity` is unavailable), require
+            // `source_dir == obj.path() && obj.was_published_by_this_process()`;
+            // warm-disk or collided objects verify immutability per file.
+            #[cfg(target_os = "linux")]
+            let source_known_readonly = record_readonly && fresh_flags.is_some();
+            #[cfg(windows)]
+            let source_known_readonly = record_readonly
+                && v2t.fresh_object.as_ref().is_some_and(|obj| {
+                    obj.path() == source_dir && obj.was_published_by_this_process()
+                });
             #[cfg(not(any(target_os = "linux", windows)))]
             let source_known_readonly = {
-                let _ = record_readonly;
+                let _ = (record_readonly, fresh_flags);
                 false
             };
             #[cfg(target_os = "linux")]

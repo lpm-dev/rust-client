@@ -1258,9 +1258,10 @@ async fn fetch_selected_package(
             ),
             None,
             fused_spec.clone(),
+            None,
         )
         .await;
-        let (computed_sri, timings, final_url, extracted_object, fused_link_entry) =
+        let (computed_sri, timings, final_url, extracted_object, fused_link_entry, _) =
             fetched.map_err(|error| package_fetch_error(error, &package))?;
         let fused_pkg_dir = if let (Some(store_v2), Some(spec), Some(entry)) = (
             store_v2_handle.as_deref(),

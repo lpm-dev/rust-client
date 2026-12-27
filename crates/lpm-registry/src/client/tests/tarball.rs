@@ -1186,7 +1186,7 @@ async fn adaptive_download_keeps_small_tarballs_in_memory_and_spills_oversized_t
     let routes = crate::route::RouteTable::from_mode_only(crate::route::RouteMode::Direct);
 
     let small_body = b"small-tarball-payload".to_vec();
-    let large_body = vec![0xAB; (MAX_IN_MEMORY_TARBALL_BYTES as usize) + 1024];
+    let large_body = vec![0xAB; (effective_max_in_memory_tarball_bytes() as usize) + 1024];
 
     Mock::given(method("GET"))
         .and(path("/small.tgz"))
@@ -1969,4 +1969,41 @@ async fn third_party_tarball_not_found_does_not_refresh_lpm_session() {
     ));
     let requests = third_party.received_requests().await.unwrap();
     assert!(!requests[0].headers.contains_key("authorization"));
+}
+
+#[test]
+fn adaptive_in_memory_tarball_tiers_follow_host_memory_limit() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    assert_eq!(
+        crate::client::tarball::effective_max_in_memory_tarball_bytes_for_memory_limit(Some(
+            2 * GIB
+        )),
+        MAX_IN_MEMORY_TARBALL_BYTES
+    );
+    assert_eq!(
+        crate::client::tarball::effective_max_in_memory_tarball_bytes_for_memory_limit(Some(
+            4 * GIB
+        )),
+        12 * 1024 * 1024
+    );
+    assert_eq!(
+        crate::client::tarball::effective_max_in_memory_tarball_bytes_for_memory_limit(None),
+        12 * 1024 * 1024
+    );
+    assert_eq!(
+        crate::client::tarball::effective_in_memory_tarball_budget_bytes_for_memory_limit(Some(
+            2 * GIB
+        )),
+        16 * 1024 * 1024
+    );
+    assert_eq!(
+        crate::client::tarball::effective_in_memory_tarball_budget_bytes_for_memory_limit(Some(
+            4 * GIB
+        )),
+        48 * 1024 * 1024
+    );
+    assert_eq!(
+        crate::client::tarball::effective_in_memory_tarball_budget_bytes_for_memory_limit(None),
+        48 * 1024 * 1024
+    );
 }

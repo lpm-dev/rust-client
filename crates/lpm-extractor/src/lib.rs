@@ -657,27 +657,65 @@ const MAX_BUFFERED_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
 /// hosts (< 4 GiB).
 const MAX_ROUTED_BUFFERED_DECODE_SIZE: usize = 8 * 1024 * 1024;
 /// Largest decoded size [`file_fits_buffered_extraction`] admits on hosts with
-/// at least 4 GiB of effective memory (gated by [`LARGE_DECODE_GATE`] above
-/// [`LARGE_DECODE_GATE_THRESHOLD_BYTES`] so at most one 16–48 MiB buffered
-/// decode is resident at once across all workers).
+/// 4–8 GiB of effective memory (gated by [`LARGE_DECODE_GATE`] above
+/// [`LARGE_DECODE_GATE_THRESHOLD_BYTES`] so at most one large buffered decode
+/// is resident at once across all workers).
 const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 48 * 1024 * 1024;
+/// Largest decoded size [`file_fits_buffered_extraction`] admits on hosts with
+/// at least 8 GiB of effective memory (still gated by the single-slot
+/// [`LARGE_DECODE_GATE`] and backed by `SystemBuffer` OS mmap/munmap so memory
+/// returns to the OS immediately on drop).
+const XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 128 * 1024 * 1024;
 const LARGE_DECODE_GATE_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Effective compressed-input ceiling for file-backed buffered extraction.
-pub fn effective_hybrid_buffered_compressed_size() -> u64 {
+fn effective_hybrid_buffered_compressed_size_for_memory_limit(
+    memory_limit_bytes: Option<u64>,
+) -> u64 {
     const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-    match lpm_common::resources::effective_memory_limit_bytes() {
+    match memory_limit_bytes {
         Some(bytes) if bytes < FOUR_GIB => SMALL_HOST_HYBRID_BUFFERED_COMPRESSED_SIZE,
         _ => MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
     }
 }
 
+/// Effective compressed-input ceiling for file-backed buffered extraction.
+pub fn effective_hybrid_buffered_compressed_size() -> u64 {
+    effective_hybrid_buffered_compressed_size_for_memory_limit(
+        lpm_common::resources::effective_memory_limit_bytes(),
+    )
+}
+
+fn effective_routed_buffered_decode_size_for_memory_limit(
+    memory_limit_bytes: Option<u64>,
+) -> usize {
+    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+    const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
+    match memory_limit_bytes {
+        Some(bytes) if bytes < FOUR_GIB => MAX_ROUTED_BUFFERED_DECODE_SIZE,
+        Some(bytes) if bytes < EIGHT_GIB => LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE,
+        _ => XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE,
+    }
+}
+
 /// Effective decoded-size ceiling routed to buffered `libdeflate` extraction.
 pub fn effective_routed_buffered_decode_size() -> usize {
-    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-    match lpm_common::resources::effective_memory_limit_bytes() {
-        Some(bytes) if bytes < FOUR_GIB => MAX_ROUTED_BUFFERED_DECODE_SIZE,
-        _ => LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE,
+    effective_routed_buffered_decode_size_for_memory_limit(
+        lpm_common::resources::effective_memory_limit_bytes(),
+    )
+}
+
+fn private_staging_buffered_limits() -> ExtractionLimits {
+    ExtractionLimits {
+        max_buffered_decompressed_size: effective_routed_buffered_decode_size(),
+        ..DEFAULT_EXTRACTION_LIMITS
+    }
+}
+
+fn hybrid_buffered_limits() -> ExtractionLimits {
+    ExtractionLimits {
+        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
+        max_buffered_decompressed_size: effective_routed_buffered_decode_size(),
+        ..DEFAULT_EXTRACTION_LIMITS
     }
 }
 
@@ -897,7 +935,7 @@ fn decompress_gzip_libdeflate_with_limits_and_budget_and_gate<'a>(
     };
 
     // Keep at most one >16 MiB buffered decode resident across all workers so
-    // raising the libdeflate ceiling to 48 MiB never stacks peak RSS. Lock
+    // raising the libdeflate ceiling to 48–128 MiB never stacks peak RSS. Lock
     // ordering is strictly LARGE_DECODE_GATE (non-blocking) -> extract_budget.
     let mut large_gate = if capacity > LARGE_DECODE_GATE_THRESHOLD_BYTES {
         let Some(gate) = large_decode_gate.try_acquire_immediate(1) else {
@@ -1003,10 +1041,10 @@ static EXTRACT_BUDGET: std::sync::LazyLock<AllocBudget> = std::sync::LazyLock::n
 });
 
 /// Single-slot gate limiting concurrent `>16 MiB` buffered `libdeflate`
-/// allocations to one at a time so raising the routed decode ceiling to 48 MiB
-/// keeps peak RSS bounded. Concurrent private-staging callers fall back to the
-/// pipelined decoder; legacy callback-mode (v1) callers fall back to serial
-/// streaming gzip.
+/// allocations to one at a time so raising the routed decode ceiling
+/// (48 MiB on 4–8 GiB hosts, 128 MiB on >=8 GiB hosts) keeps peak RSS bounded.
+/// Concurrent private-staging callers fall back to the pipelined decoder;
+/// legacy callback-mode (v1) callers fall back to serial streaming gzip.
 static LARGE_DECODE_GATE: std::sync::LazyLock<AllocBudget> =
     std::sync::LazyLock::new(|| AllocBudget::new(1));
 
@@ -1455,10 +1493,7 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     extract_tarball_from_reader_with_inspector_with_limits(
         reader,
         target_dir,
@@ -1533,10 +1568,7 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     extract_tarball_from_reader_with_inspector_with_limits(
         reader,
         target_dir,
@@ -1664,10 +1696,7 @@ pub fn extract_tarball_from_reader_hybrid_digests(
     reader: impl std::io::Read,
     target_dir: &Path,
 ) -> Result<ExtractedTree, LpmError> {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     extract_tarball_from_reader_with_inspector_with_limits(
         reader,
         target_dir,
@@ -1699,11 +1728,12 @@ pub fn extract_tarball_private_staging_with_digest_mode(
     target_dir: &Path,
     compute_blake3: bool,
 ) -> Result<ExtractedTree, LpmError> {
+    let limits = private_staging_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             true,
             |_, _| false,
             |_| {},
@@ -1714,7 +1744,7 @@ pub fn extract_tarball_private_staging_with_digest_mode(
         extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             false,
             |_, _| false,
             |_| {},
@@ -1732,11 +1762,12 @@ pub fn extract_tarball_owned_private_staging_with_digest_mode(
     target_dir: &Path,
     compute_blake3: bool,
 ) -> Result<ExtractedTree, LpmError> {
+    let limits = private_staging_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             true,
             |_, _| false,
             |_| {},
@@ -1747,7 +1778,7 @@ pub fn extract_tarball_owned_private_staging_with_digest_mode(
         extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             false,
             |_, _| false,
             |_| {},
@@ -1796,11 +1827,12 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
+    let limits = private_staging_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             true,
             buffer_predicate,
             inspector,
@@ -1811,7 +1843,7 @@ where
         extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             false,
             buffer_predicate,
             inspector,
@@ -1835,11 +1867,12 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
+    let limits = private_staging_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             true,
             buffer_predicate,
             inspector,
@@ -1850,7 +1883,7 @@ where
         extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             false,
             buffer_predicate,
             inspector,
@@ -1979,10 +2012,7 @@ pub fn extract_tarball_from_reader_hybrid_private_staging_with_digest_mode(
     target_dir: &Path,
     compute_blake3: bool,
 ) -> Result<ExtractedTree, LpmError> {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileDigest>(
             reader,
@@ -2043,10 +2073,7 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileDigest>(
             reader,
@@ -6191,5 +6218,39 @@ mod tests {
             read_root_package_json_from_tarball_file_with_label(&bomb_path, "pax-bomb.tgz", 1024)
                 .expect("default limits should read valid manifest through buffered limit reader");
         assert!(ok.contains("\"after-bomb\""));
+    }
+
+    #[test]
+    fn routed_buffered_limits_follow_host_memory_tiers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            effective_hybrid_buffered_compressed_size_for_memory_limit(Some(2 * GIB)),
+            SMALL_HOST_HYBRID_BUFFERED_COMPRESSED_SIZE
+        );
+        assert_eq!(
+            effective_hybrid_buffered_compressed_size_for_memory_limit(Some(4 * GIB)),
+            MAX_HYBRID_BUFFERED_COMPRESSED_SIZE
+        );
+        assert_eq!(
+            effective_hybrid_buffered_compressed_size_for_memory_limit(None),
+            MAX_HYBRID_BUFFERED_COMPRESSED_SIZE
+        );
+
+        assert_eq!(
+            effective_routed_buffered_decode_size_for_memory_limit(Some(2 * GIB)),
+            MAX_ROUTED_BUFFERED_DECODE_SIZE
+        );
+        assert_eq!(
+            effective_routed_buffered_decode_size_for_memory_limit(Some(4 * GIB)),
+            LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE
+        );
+        assert_eq!(
+            effective_routed_buffered_decode_size_for_memory_limit(Some(8 * GIB)),
+            XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE
+        );
+        assert_eq!(
+            effective_routed_buffered_decode_size_for_memory_limit(None),
+            XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE
+        );
     }
 }

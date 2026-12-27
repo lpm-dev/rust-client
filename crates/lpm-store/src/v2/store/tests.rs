@@ -7774,7 +7774,8 @@ fn small_files_that_decode_past_the_buffer_take_the_pipelined_decoder() {
         encoder.write_all(payload).unwrap();
         encoder.finish().unwrap()
     };
-    for (decoded, pipelined) in [(4 * 1024 * 1024, false), (64 * 1024 * 1024, true)] {
+    let over_cap = lpm_extractor::effective_routed_buffered_decode_size() + 1024 * 1024;
+    for (decoded, pipelined) in [(4 * 1024 * 1024, false), (over_cap, true)] {
         let file = tempfile::tempfile().unwrap();
         let compressed = gzip(&vec![0x5a; decoded]);
         assert!(compressed.len() < 1024 * 1024);

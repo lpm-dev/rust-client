@@ -942,6 +942,27 @@ impl ExtractedObject {
         &self.path
     }
 
+    /// Return `(readonly_files, clean_package_root)` directly from the in-memory
+    /// freshly published `ObjectRecord` after verifying the on-disk sidecar
+    /// record identity still matches (protecting against concurrent security
+    /// backfill clearing `clean_package_root`). Returns `None` when the record
+    /// identity is unavailable or has changed so callers re-read `<sri>.json`.
+    pub fn materialization_flags(&self) -> Option<(bool, bool)> {
+        let record = self.published_record.as_ref()?;
+        let identity = self.published_record_identity?;
+        if !identity.matches_object_dir(&self.path) {
+            return None;
+        }
+        Some((record.readonly_files, record.clean_package_root))
+    }
+
+    /// Returns `true` when this process won the object publish rename and
+    /// extracted the files currently on disk at `self.path` (as opposed to
+    /// colliding with a pre-existing object directory).
+    pub fn was_published_by_this_process(&self) -> bool {
+        self.published_record.is_some()
+    }
+
     /// Convert a freshly extracted object into its `(source_sri, ReusableObject)`
     /// pair so callers in the same install can skip redundant disk re-validation.
     pub fn into_reusable(self) -> (String, ReusableObject) {
@@ -6897,6 +6918,7 @@ impl Store {
             Ok(()) => {
                 force_backup_guard.swapped_new_in_place = true;
                 let mut published_record_identity = None;
+                let mut adopted_during_settlement = false;
                 if let Some((record, prepared_record)) = &record {
                     match prepared_record {
                         None => {
@@ -6930,6 +6952,8 @@ impl Store {
                                         "virtual-store object directory disappeared during publish settlement at {}",
                                         object_dir.display()
                                     )));
+                                } else {
+                                    adopted_during_settlement = true;
                                 }
                             }
                         }
@@ -6978,7 +7002,9 @@ impl Store {
                     path: object_dir,
                     source_sri: sri.to_string(),
                     object_integrity,
-                    published_record: record.map(|(record, _)| Arc::new(record)),
+                    published_record: (!adopted_during_settlement)
+                        .then(|| record.map(|(record, _)| Arc::new(record)))
+                        .flatten(),
                     published_record_identity,
                 })
             }

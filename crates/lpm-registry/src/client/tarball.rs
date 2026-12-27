@@ -7,26 +7,68 @@ pub const MAX_COMPRESSED_TARBALL_SIZE: u64 = 500 * 1024 * 1024;
 /// Maximum aggregate compressed bytes retained in install temp files.
 pub const MAX_COMPRESSED_TARBALL_SPOOL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub(super) const COMPRESSED_TARBALL_SPOOL_PERMIT_BYTES: u64 = 64 * 1024;
-/// Maximum compressed tarball size eligible for in-memory buffering before
-/// falling back to a temporary file spool.
+/// Maximum compressed tarball size eligible for in-memory buffering on
+/// memory-constrained hosts (< 4 GiB) before falling back to a temporary file spool.
 pub const MAX_IN_MEMORY_TARBALL_BYTES: u64 = 2 * 1024 * 1024;
+const LARGE_HOST_MAX_IN_MEMORY_TARBALL_BYTES: u64 = 12 * 1024 * 1024;
 const IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+const LARGE_HOST_IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
 const IN_MEMORY_TARBALL_PERMIT_BYTES: u64 = 16 * 1024;
 
+pub(super) fn effective_max_in_memory_tarball_bytes_for_memory_limit(
+    memory_limit_bytes: Option<u64>,
+) -> u64 {
+    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+    match memory_limit_bytes {
+        Some(bytes) if bytes < FOUR_GIB => MAX_IN_MEMORY_TARBALL_BYTES,
+        _ => LARGE_HOST_MAX_IN_MEMORY_TARBALL_BYTES,
+    }
+}
+
+/// Effective compressed tarball ceiling eligible for in-memory buffering.
+///
+/// Hosts with at least 4 GiB of effective memory buffer tarballs up to 12 MiB
+/// directly in RAM (keeping packages like `typescript`, `next`, and `@swc/*`
+/// off the temporary spool file), while constrained hosts stay at 2 MiB.
+pub fn effective_max_in_memory_tarball_bytes() -> u64 {
+    effective_max_in_memory_tarball_bytes_for_memory_limit(
+        lpm_common::resources::effective_memory_limit_bytes(),
+    )
+}
+
+pub(super) fn effective_in_memory_tarball_budget_bytes_for_memory_limit(
+    memory_limit_bytes: Option<u64>,
+) -> u64 {
+    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+    match memory_limit_bytes {
+        Some(bytes) if bytes < FOUR_GIB => IN_MEMORY_TARBALL_BUDGET_BYTES,
+        _ => LARGE_HOST_IN_MEMORY_TARBALL_BUDGET_BYTES,
+    }
+}
+
+fn effective_in_memory_tarball_budget_bytes() -> u64 {
+    effective_in_memory_tarball_budget_bytes_for_memory_limit(
+        lpm_common::resources::effective_memory_limit_bytes(),
+    )
+}
+
 pub(super) fn in_memory_tarball_permits(bytes: u64) -> usize {
-    usize::try_from(bytes.div_ceil(IN_MEMORY_TARBALL_PERMIT_BYTES).clamp(
-        1,
-        IN_MEMORY_TARBALL_BUDGET_BYTES / IN_MEMORY_TARBALL_PERMIT_BYTES,
-    ))
+    let budget = effective_in_memory_tarball_budget_bytes();
+    usize::try_from(
+        bytes
+            .div_ceil(IN_MEMORY_TARBALL_PERMIT_BYTES)
+            .clamp(1, budget / IN_MEMORY_TARBALL_PERMIT_BYTES),
+    )
     .unwrap_or(1)
 }
 
 fn in_memory_tarball_budget() -> &'static Arc<tokio::sync::Semaphore> {
     static BUDGET: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
     BUDGET.get_or_init(|| {
-        let total_permits =
-            usize::try_from(IN_MEMORY_TARBALL_BUDGET_BYTES / IN_MEMORY_TARBALL_PERMIT_BYTES)
-                .unwrap_or(1024);
+        let total_permits = usize::try_from(
+            effective_in_memory_tarball_budget_bytes() / IN_MEMORY_TARBALL_PERMIT_BYTES,
+        )
+        .unwrap_or(1024);
         Arc::new(tokio::sync::Semaphore::new(total_permits))
     })
 }
@@ -421,8 +463,10 @@ impl RegistryClient {
     }
 
     /// Drain an already-authenticated tarball response into bounded memory for
-    /// small archives (`<= MAX_IN_MEMORY_TARBALL_BYTES`), falling back cleanly
-    /// to a temporary file spool for larger archives or when memory budget is full.
+    /// small archives (`<= effective_max_in_memory_tarball_bytes()` when
+    /// `Content-Length` is known, or `<= MAX_IN_MEMORY_TARBALL_BYTES` for
+    /// chunked responses), falling back cleanly to a temporary file spool for
+    /// larger archives or when the memory budget is full.
     #[tracing::instrument(
         target = "lpm_install_timeline",
         level = "debug",
@@ -453,7 +497,13 @@ impl RegistryClient {
             ))
             .into());
         }
-        let memory_cap = MAX_IN_MEMORY_TARBALL_BYTES.min(max_compressed_size);
+        let memory_cap = match content_length {
+            Some(_) => effective_max_in_memory_tarball_bytes().min(max_compressed_size),
+            // Chunked responses have no declared Content-Length; cap their
+            // upfront in-memory reservation at 2 MiB so concurrent chunked
+            // downloads don't exhaust the shared 48 MiB memory budget.
+            None => MAX_IN_MEMORY_TARBALL_BYTES.min(max_compressed_size),
+        };
         let memory_reservation = match content_length {
             Some(len) if len <= memory_cap => try_reserve_in_memory_tarball(len),
             Some(_) => None,
@@ -496,6 +546,15 @@ impl RegistryClient {
                 spool_reservation.ensure_size(compressed_size)?;
                 spool.write(&chunk)?;
             } else if compressed_size <= memory_cap {
+                let next_len = buffer.len() + chunk.len();
+                if next_len > buffer.capacity() {
+                    let target_cap = buffer
+                        .capacity()
+                        .saturating_mul(2)
+                        .max(next_len)
+                        .min(memory_cap as usize);
+                    buffer.reserve_exact(target_cap.saturating_sub(buffer.len()));
+                }
                 buffer.extend_from_slice(&chunk);
             } else {
                 let spool_reservation =

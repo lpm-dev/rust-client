@@ -3539,6 +3539,18 @@ pub(super) async fn run_online_fetch_phase(
                 } else {
                     None
                 };
+                let inline_project_link = if !is_tarball_source
+                    && !force_flag
+                    && workspace_coordinator_c.is_none()
+                    && fused_spec.is_none()
+                    && let (Some(plan), Some(target)) =
+                        (v2_plan_arc.as_ref(), v2_target_for_pkg.as_ref())
+                    && target.target.patch_fingerprint.is_none()
+                {
+                    Some((Arc::clone(plan), Arc::clone(target)))
+                } else {
+                    None
+                };
                 let fetched = if is_tarball_source {
                     Box::pin(fetch_and_store_tarball_url(
                         &client,
@@ -3550,7 +3562,7 @@ pub(super) async fn run_online_fetch_phase(
                         &fetch_extract_limiter_c,
                     ))
                     .await
-                    .map(|(sri, timings, url, obj)| (sri, timings, url, obj, None))
+                    .map(|(sri, timings, url, obj)| (sri, timings, url, obj, None, None))
                 } else {
                     fetch_and_store_registry_with_fused_spec(
                         streaming_fetch,
@@ -3572,11 +3584,18 @@ pub(super) async fn run_online_fetch_phase(
                         },
                         key_guard.take(),
                         fused_spec.clone(),
+                        inline_project_link,
                     )
                     .await
                 };
-                let (computed_sri, task_timings, final_url, fresh_object, fused_link_entry) =
-                    fetched.map_err(|error| package_fetch_error(error, &p))?;
+                let (
+                    computed_sri,
+                    task_timings,
+                    final_url,
+                    fresh_object,
+                    fused_link_entry,
+                    inline_link_result,
+                ) = fetched.map_err(|error| package_fetch_error(error, &p))?;
                 let fused_pkg_dir = if let (Some(store_v2), Some(spec), Some(entry)) = (
                     store_v2_ref.as_deref(),
                     fused_spec.as_ref(),
@@ -3656,7 +3675,9 @@ pub(super) async fn run_online_fetch_phase(
                         v2_target_for_pkg.as_ref(),
                         store_v2_ref.as_ref(),
                     ) {
-                        if let Some(ref spec) = fused_spec
+                        if let Some(ready) = inline_link_result {
+                            Some(V2LinkHandle::Ready(Box::new(ready)))
+                        } else if let Some(ref spec) = fused_spec
                             && fused_link_entry.is_some()
                             && let Some(ready) =
                                 coord.get_fused_v2_link(store_v2, &spec.graph_key, target)
@@ -6910,6 +6931,15 @@ pub(super) fn artifact_unavailable_error(
     }))
 }
 
+type RegistryFetchOutcome = (
+    String,
+    TaskTimings,
+    String,
+    Option<lpm_store::v2::ExtractedObject>,
+    Option<lpm_store::v2::LinkEntry>,
+    Option<V2LinkTaskResult>,
+);
+
 #[allow(clippy::too_many_arguments)]
 async fn store_downloaded_registry_tarball(
     downloaded: lpm_registry::AdaptiveDownloadedTarball,
@@ -6924,16 +6954,11 @@ async fn store_downloaded_registry_tarball(
     fetch_extract_limiter: &FetchExtractLimiter,
     final_url: String,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
+    inline_project_link: Option<(
+        Arc<lpm_linker::v2::LinkPlanV2>,
+        Arc<lpm_linker::v2::V2Target>,
+    )>,
+) -> Result<RegistryFetchOutcome, LpmError> {
     let (extract_permit, extract_permit_wait_ms) = handoff_file_download_to_extract(
         permit,
         fetch_extract_limiter,
@@ -6946,7 +6971,7 @@ async fn store_downloaded_registry_tarball(
     let version = p.version.clone();
     let store = store.clone();
     let store_v2 = store_v2.cloned();
-    let ((stage, fresh_object, fused_link, result_sri), integrity_ms) =
+    let ((stage, fresh_object, fused_link, inline_link_result, result_sri), integrity_ms) =
         run_blocking_extract(extract_permit, move || {
             if let Some(store_v2) = store_v2 {
                 if let Some(spec) = fused_spec {
@@ -6973,6 +6998,7 @@ async fn store_downloaded_registry_tarball(
                             res.stage_timings,
                             Some(res.object),
                             res.link_entry,
+                            None,
                             res.source_sri,
                         ),
                         res.integrity_ms,
@@ -6994,7 +7020,41 @@ async fn store_downloaded_registry_tarball(
                             integrity.as_deref(),
                         )?,
                 };
-                return Ok(((timings, Some(object), None, sri), integrity_ms));
+                // Fuse project-local link materialization onto the same
+                // blocking thread immediately after object publish so the
+                // freshly written tree stays hot in dcache/icache and skips
+                // a second `spawn_blocking` dispatch and Tokio channel hop.
+                // Return the link `Result` separately so link-stage errors are
+                // never misclassified by `annotate_tarball_extraction_error`.
+                let inline_link_result = if let Some((plan, target)) = inline_project_link {
+                    let mut target_with_fresh = (*target).clone();
+                    target_with_fresh.source_sri = sri.clone();
+                    target_with_fresh.fresh_object = Some(object.clone());
+                    let link_start = std::time::Instant::now();
+                    Some(
+                        lpm_linker::v2::link_v2_one_with_timings(
+                            &plan,
+                            &target_with_fresh,
+                            &store_v2,
+                        )
+                        .map(
+                            |(materialized, freshly_populated, link_timings)| V2LinkTaskResult {
+                                materialized,
+                                freshly_populated,
+                                ms: link_start.elapsed().as_millis(),
+                                timings: link_timings,
+                                waits: super::timing::LinkTaskWaits::default(),
+                                joined: false,
+                            },
+                        ),
+                    )
+                } else {
+                    None
+                };
+                return Ok((
+                    (timings, Some(object), None, inline_link_result, sri),
+                    integrity_ms,
+                ));
             }
 
             let lpm_registry::AdaptiveDownloadedTarball::File(downloaded) = downloaded else {
@@ -7024,7 +7084,7 @@ async fn store_downloaded_registry_tarball(
                 &downloaded.sha512_sri,
                 integrity.as_deref(),
             )?;
-            Ok::<_, LpmError>(((stage, None, None, computed_sri), integrity_ms))
+            Ok::<_, LpmError>(((stage, None, None, None, computed_sri), integrity_ms))
         })
         .await
         .map_err(|error| {
@@ -7035,6 +7095,7 @@ async fn store_downloaded_registry_tarball(
                 false,
             )
         })?;
+    let inline_link = inline_link_result.transpose()?;
 
     let mut timings = TaskTimings::from_stage(
         queue_wait_ms,
@@ -7045,7 +7106,14 @@ async fn store_downloaded_registry_tarball(
         stage,
     );
     timings.download_headers_ms = download_headers_ms;
-    Ok((result_sri, timings, final_url, fresh_object, fused_link))
+    Ok((
+        result_sri,
+        timings,
+        final_url,
+        fresh_object,
+        fused_link,
+        inline_link,
+    ))
 }
 
 /// A registry tarball request that can be sent again after its response body
@@ -7134,16 +7202,11 @@ async fn spool_open_registry_response_and_store(
     permit: impl Send,
     fetch_extract_limiter: &FetchExtractLimiter,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
+    inline_project_link: Option<(
+        Arc<lpm_linker::v2::LinkPlanV2>,
+        Arc<lpm_linker::v2::V2Target>,
+    )>,
+) -> Result<RegistryFetchOutcome, LpmError> {
     let download_start = std::time::Instant::now();
     let downloaded = request
         .spool_body(response, body_retry, store_v2.is_some())
@@ -7162,6 +7225,7 @@ async fn spool_open_registry_response_and_store(
         fetch_extract_limiter,
         request.url.to_string(),
         fused_spec,
+        inline_project_link,
     )
     .await
 }
@@ -7213,9 +7277,10 @@ pub(super) async fn fetch_and_store_legacy(
         fetch_extract_limiter,
         install_accounting,
         None,
+        None,
     )
     .await
-    .map(|(sri, timings, url, obj, _)| (sri, timings, url, obj))
+    .map(|(sri, timings, url, obj, _, _)| (sri, timings, url, obj))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7234,16 +7299,11 @@ async fn fetch_and_store_legacy_inner(
     fetch_extract_limiter: &FetchExtractLimiter,
     install_accounting: ManagedInstallAccounting,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
+    inline_project_link: Option<(
+        Arc<lpm_linker::v2::LinkPlanV2>,
+        Arc<lpm_linker::v2::V2Target>,
+    )>,
+) -> Result<RegistryFetchOutcome, LpmError> {
     use std::sync::atomic::Ordering;
 
     // — explicit URL resolution + download so we can
@@ -7407,6 +7467,7 @@ async fn fetch_and_store_legacy_inner(
         fetch_extract_limiter,
         final_url,
         fused_spec,
+        inline_project_link,
     )
     .await
 }
@@ -7870,12 +7931,13 @@ pub(super) async fn fetch_and_store_registry(
         v2_streaming_eligibility,
         key_guard,
         None,
+        None,
     )
     .await
-    .map(|(sri, timings, url, obj, _)| (sri, timings, url, obj))
+    .map(|(sri, timings, url, obj, _, _)| (sri, timings, url, obj))
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     target = "lpm_install_timeline",
     level = "debug",
@@ -7898,16 +7960,11 @@ pub(super) async fn fetch_and_store_registry_with_fused_spec(
     v2_streaming_eligibility: V2StreamingEligibility<'_>,
     key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
+    inline_project_link: Option<(
+        Arc<lpm_linker::v2::LinkPlanV2>,
+        Arc<lpm_linker::v2::V2Target>,
+    )>,
+) -> Result<RegistryFetchOutcome, LpmError> {
     if streaming_fetch && let Some(target) = stream_target(store_v2, v2_streaming_eligibility) {
         return Box::pin(fetch_and_store_streaming_inner(
             client,
@@ -7923,6 +7980,7 @@ pub(super) async fn fetch_and_store_registry_with_fused_spec(
             install_accounting,
             key_guard,
             fused_spec,
+            inline_project_link,
         ))
         .await;
     }
@@ -7939,6 +7997,7 @@ pub(super) async fn fetch_and_store_registry_with_fused_spec(
         fetch_extract_limiter,
         install_accounting,
         fused_spec,
+        inline_project_link,
     ))
     .await;
     drop(key_guard);
@@ -7990,9 +8049,10 @@ pub(super) async fn fetch_and_store_streaming(
         install_accounting,
         key_guard,
         None,
+        None,
     )
     .await
-    .map(|(sri, timings, url, obj, _)| (sri, timings, url, obj))
+    .map(|(sri, timings, url, obj, _, _)| (sri, timings, url, obj))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8010,16 +8070,11 @@ async fn fetch_and_store_streaming_inner(
     install_accounting: ManagedInstallAccounting,
     key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
+    inline_project_link: Option<(
+        Arc<lpm_linker::v2::LinkPlanV2>,
+        Arc<lpm_linker::v2::V2Target>,
+    )>,
+) -> Result<RegistryFetchOutcome, LpmError> {
     use std::sync::atomic::Ordering;
 
     // URL resolution — times this into `url_lookup_ms` and
@@ -8172,6 +8227,7 @@ async fn fetch_and_store_streaming_inner(
                 permit,
                 fetch_extract_limiter,
                 fused_spec,
+                inline_project_link,
             )
             .await;
         };
@@ -8193,7 +8249,7 @@ async fn fetch_and_store_streaming_inner(
         drop(streaming_slot);
         let failure = match outcome {
             Ok((computed_sri, timings, object)) => {
-                return Ok((computed_sri, timings, final_url, Some(object), None));
+                return Ok((computed_sri, timings, final_url, Some(object), None, None));
             }
             Err(failure) => failure,
         };
@@ -8219,6 +8275,7 @@ async fn fetch_and_store_streaming_inner(
             (),
             fetch_extract_limiter,
             fused_spec,
+            inline_project_link,
         )
         .await;
     }
@@ -8292,7 +8349,7 @@ async fn fetch_and_store_streaming_inner(
         stage,
     );
     timings.download_headers_ms = download_headers_ms;
-    Ok((computed_sri, timings, final_url, None, None))
+    Ok((computed_sri, timings, final_url, None, None, None))
 }
 
 /// A package the provenance-drift gate blocked: its name and version, the

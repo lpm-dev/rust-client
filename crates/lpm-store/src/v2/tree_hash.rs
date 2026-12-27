@@ -518,6 +518,19 @@ pub(crate) fn extracted_tree_integrities(
     extracted_tree_integrities_with_source_content(tree, with_clone_preserved, None)
 }
 
+#[cfg(unix)]
+fn cmp_unix_relative_path_bytes(a: &Path, b: &Path) -> std::cmp::Ordering {
+    use std::os::unix::ffi::OsStrExt as _;
+    let ab = a.as_os_str().as_bytes();
+    let bb = b.as_os_str().as_bytes();
+    ab.split(|&byte| byte == b'/')
+        .filter(|seg| !seg.is_empty() && *seg != b".")
+        .cmp(
+            bb.split(|&byte| byte == b'/')
+                .filter(|seg| !seg.is_empty() && *seg != b"."),
+        )
+}
+
 /// Like [`extracted_tree_integrities`], but when `source_content_override` is
 /// `Some(source_object_integrity)` (under `ObjectIntegrityPolicy::Source`),
 /// skips the `EntryDigestV2` `content_root` SHA-256 and records the
@@ -561,6 +574,9 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
     }
     // The walk visits each directory's entries in name order, depth first:
     // the order of their relative paths compared component by component.
+    #[cfg(unix)]
+    entries.sort_unstable_by(|(a, _), (b, _)| cmp_unix_relative_path_bytes(a, b));
+    #[cfg(not(unix))]
     entries.sort_unstable_by_key(|(path, _)| *path);
     if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return None;
@@ -579,25 +595,58 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
     let mut stats = ObjectTreeStats::default();
     let mut relative = Vec::with_capacity(128);
     for (path, entry) in entries {
-        relative.clear();
-        for component in path.components() {
-            let std::path::Component::Normal(name) = component else {
-                return None;
-            };
-            if !relative.is_empty() {
-                relative.push(b'/');
+        let rel_bytes: &[u8] = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                let raw = path.as_os_str().as_bytes();
+                let already_canonical = !raw.is_empty()
+                    && raw[0] != b'/'
+                    && raw[raw.len() - 1] != b'/'
+                    && !raw.windows(2).any(|w| w == b"//")
+                    && !raw
+                        .split(|&b| b == b'/')
+                        .any(|seg| seg == b"." || seg == b"..");
+                if already_canonical {
+                    raw
+                } else {
+                    relative.clear();
+                    for component in path.components() {
+                        let std::path::Component::Normal(name) = component else {
+                            return None;
+                        };
+                        if !relative.is_empty() {
+                            relative.push(b'/');
+                        }
+                        push_os_str_bytes(&mut relative, name);
+                    }
+                    &relative
+                }
             }
-            push_os_str_bytes(&mut relative, name);
-        }
+            #[cfg(not(unix))]
+            {
+                relative.clear();
+                for component in path.components() {
+                    let std::path::Component::Normal(name) = component else {
+                        return None;
+                    };
+                    if !relative.is_empty() {
+                        relative.push(b'/');
+                    }
+                    push_os_str_bytes(&mut relative, name);
+                }
+                &relative
+            }
+        };
         match entry {
             Entry::Directory(directory) => {
                 stats.dir_count = stats.dir_count.saturating_add(1);
                 if let Some(root) = content_root.as_mut() {
-                    hash_entry_digest_record(root, b"dir", &relative, directory.mode, 0, None);
+                    hash_entry_digest_record(root, b"dir", rel_bytes, directory.mode, 0, None);
                 }
                 metadata_hasher.update_fields(
                     b"dir",
-                    &relative,
+                    rel_bytes,
                     directory.mode,
                     directory.size,
                     i128::from(directory.mtime_ns),
@@ -612,7 +661,7 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
                     hash_entry_digest_record(
                         root,
                         b"file",
-                        &relative,
+                        rel_bytes,
                         stamp.mode,
                         stamp.size,
                         Some(&file.blake3_digest),
@@ -620,7 +669,7 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
                 }
                 metadata_hasher.update_fields(
                     b"file",
-                    &relative,
+                    rel_bytes,
                     stamp.mode,
                     stamp.size,
                     i128::from(stamp.mtime_ns),
@@ -2933,6 +2982,34 @@ mod tests {
         assert!(
             result.is_err(),
             "confined tree reader must reject symlinked intermediate directories"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_byte_slice_component_sort_matches_path_cmp() {
+        let mut paths: Vec<PathBuf> = [
+            "a-b/c.js",
+            "a/b.js",
+            "a/./c.js",
+            "a.b/c.js",
+            "a_b/c.js",
+            "a/b/c.js",
+            "a/b-c/d.js",
+            "package.json",
+            "dist/index.mjs",
+            "dist-esm/index.js",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let mut by_path = paths.clone();
+        by_path.sort_unstable();
+        paths.sort_unstable_by(|a, b| cmp_unix_relative_path_bytes(a, b));
+        assert_eq!(paths, by_path);
+        assert_eq!(
+            cmp_unix_relative_path_bytes(Path::new("a/./b.js"), Path::new("a/b.js")),
+            std::cmp::Ordering::Equal
         );
     }
 }
