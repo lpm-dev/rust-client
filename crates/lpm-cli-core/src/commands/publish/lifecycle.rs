@@ -453,7 +453,9 @@ fn project_reads(
         let linked = linked_members(&project, &root, workspace);
         source_dirs.extend(linked.folders);
         projects.extend(linked.members);
-        if dependency_dirs.contains(&root.join("node_modules")) {
+        if dependency_dirs.contains(&root.join("node_modules"))
+            || dependency_dirs.contains(&root.join("node_modules").join(".bin"))
+        {
             workspace_root = Some(workspace.root.clone());
         }
         projects.push(root);

@@ -2014,11 +2014,29 @@ async fn failed_second_project_finalize_preserves_shared_v2_patch_across_integri
             "project A must retain patched bytes after project B failed finalize ({policy_a} -> {policy_b}, delete_sibling={delete_sibling})"
         );
         if delete_sibling {
+            let _ = std::fs::remove_file(project_a.path().join(".lpm/install-hash"));
+            let heal_a = lpm_with_registry(&project_a, &mock.url())
+                .env("LPM_HOME", shared_lpm_home.path())
+                .env("LPM_V2_OBJECT_INTEGRITY", policy_b)
+                .args(["install", "--frozen-lockfile"])
+                .output()
+                .expect("reinstall project A to heal deleted sibling");
+            assert!(
+                heal_a.status.success(),
+                "project A reinstall must heal deleted sibling: {}",
+                String::from_utf8_lossy(&heal_a.stderr)
+            );
+            assert_eq!(
+                std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/lib.js"))
+                    .unwrap(),
+                "module.exports = 'demo-patched';\n",
+                "project A must keep patched bytes after healing deleted sibling"
+            );
             assert_eq!(
                 std::fs::read_to_string(project_a.path().join("node_modules/demo-lib/sibling.js"))
                     .unwrap(),
                 "module.exports = 'sibling-original';\n",
-                "healed unpatched sibling must also be restored when shared entry was re-sealed"
+                "healed unpatched sibling must also be restored when local entry was re-sealed"
             );
         }
     }
@@ -2081,20 +2099,13 @@ async fn failed_reverted_v2_patch_repair_does_not_partially_mutate_shared_entry(
     std::fs::write(&shared_a, "module.exports = 'a-original';\n").unwrap();
     std::fs::write(&shared_b, "module.exports = 'b-original';\n").unwrap();
 
-    // Run a warm frozen install from a second project sharing the store under a
-    // 64 KiB RLIMIT_FSIZE cap so writing the second file (200 KiB) fails with
-    // SIGXFSZ or EFBIG. Because repair runs in private staging before atomic
-    // swap, the first file MUST remain pristine rather than leaving the shared
-    // entry half-patched.
+    // Run a warm frozen install on the same project under a 64 KiB RLIMIT_FSIZE
+    // cap so writing the second file (200 KiB) fails with SIGXFSZ or EFBIG.
+    // Because repair runs in private staging before atomic swap, the first file
+    // MUST remain pristine rather than leaving the entry half-patched.
     use std::os::unix::process::{CommandExt, ExitStatusExt};
-    let project_b = TempProject::empty(&project.read_file("package.json"));
-    project_b.write_file("patches/two-file.patch", &patch_text);
-    std::fs::copy(
-        project.path().join("lpm.lock"),
-        project_b.path().join("lpm.lock"),
-    )
-    .unwrap();
-    let mut cmd = support::lpm_spawnable_with_registry(&project_b, &mock.url());
+    let _ = std::fs::remove_file(project.path().join(".lpm/install-hash"));
+    let mut cmd = support::lpm_spawnable_with_registry(&project, &mock.url());
     cmd.env("LPM_HOME", shared_lpm_home.path())
         .args(["install", "--frozen-lockfile"]);
     // SAFETY: `setrlimit` is async-signal-safe and mutates only the child
@@ -2134,7 +2145,8 @@ async fn failed_reverted_v2_patch_repair_does_not_partially_mutate_shared_entry(
     );
 
     // Without the file-size cap, the next install atomically heals both files.
-    let healed = lpm_with_registry(&project_b, &mock.url())
+    let _ = std::fs::remove_file(project.path().join(".lpm/install-hash"));
+    let healed = lpm_with_registry(&project, &mock.url())
         .env("LPM_HOME", shared_lpm_home.path())
         .args(["install", "--frozen-lockfile"])
         .output()

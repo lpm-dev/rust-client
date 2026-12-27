@@ -1395,6 +1395,40 @@ impl Store {
             .clone()
     }
 
+    /// Adopt a precloned copy of `object_dir` (if a background preclone worker
+    /// produced one during resolution) into `destination` via rename.
+    /// Returns `(adopted, preclone_wait_ns)`.
+    pub fn try_adopt_precloned_package_dir(
+        &self,
+        object_dir: &Path,
+        destination: &Path,
+    ) -> (bool, u64) {
+        #[cfg(unix)]
+        {
+            if has_local_source_sentinel(object_dir) {
+                return (false, 0);
+            }
+            let Some(preclones) = self.link_preclones() else {
+                return (false, 0);
+            };
+            let (Some(taken), wait_ns) = preclones.take(object_dir) else {
+                return (false, 0);
+            };
+            if taken.place(object_dir, destination).is_some() {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ =
+                    std::fs::set_permissions(destination, std::fs::Permissions::from_mode(0o755));
+                return (true, wait_ns);
+            }
+            (false, wait_ns)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (object_dir, destination);
+            (false, 0)
+        }
+    }
+
     pub fn from_lpm_root_for_version(lpm_root: &LpmRoot, version: StoreVersion) -> Self {
         Self::from_lpm_root_for_version_with_policies(
             lpm_root,
@@ -1928,6 +1962,30 @@ fn is_safe_pkg_segment(seg: &str) -> bool {
         && seg != "node_modules"
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    path.symlink_metadata()
+        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
+}
+
+fn is_valid_pkg_name(name: &str) -> bool {
+    match name.split_once('/') {
+        None => is_safe_pkg_segment(name) && !name.starts_with('@'),
+        Some((scope, pkg)) => {
+            scope.starts_with('@')
+                && scope.len() > 1
+                && is_safe_pkg_segment(scope)
+                && is_safe_pkg_segment(pkg)
+                && !pkg.starts_with('@')
+        }
+    }
+}
+
+fn is_valid_graph_key_hex(s: &str) -> bool {
+    s.len() >= super::GraphKey::SHORT_HEX_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn key_dir_matches_pkg_name(key_dir: &str, pkg_name: &str) -> bool {
     let safe = pkg_name.replace(['/', '\\'], "+");
     key_dir
@@ -1942,14 +2000,27 @@ fn parse_virtual_store_pkg_dir(pkg_dir: &Path) -> Option<(PathBuf, PathBuf, Stri
     }
     let parent = pkg_dir.parent()?;
     let parent_name = parent.file_name()?.to_str()?;
-    let (entry_dir, pkg_name) = if parent_name == "node_modules" {
-        (parent.parent()?.to_path_buf(), leaf.to_string())
-    } else if parent_name.starts_with('@') && is_safe_pkg_segment(parent_name) {
+    let (entry_dir, nm_dir, scope_dir, pkg_name) = if parent_name == "node_modules" {
+        (
+            parent.parent()?.to_path_buf(),
+            parent.to_path_buf(),
+            None,
+            leaf.to_string(),
+        )
+    } else if parent_name.starts_with('@')
+        && parent_name.len() > 1
+        && is_safe_pkg_segment(parent_name)
+    {
         let nm = parent.parent()?;
         if nm.file_name()?.to_str()? != "node_modules" {
             return None;
         }
-        (nm.parent()?.to_path_buf(), format!("{parent_name}/{leaf}"))
+        (
+            nm.parent()?.to_path_buf(),
+            nm.to_path_buf(),
+            Some(parent.to_path_buf()),
+            format!("{parent_name}/{leaf}"),
+        )
     } else {
         return None;
     };
@@ -1958,13 +2029,11 @@ fn parse_virtual_store_pkg_dir(pkg_dir: &Path) -> Option<(PathBuf, PathBuf, Stri
         return None;
     }
     let virtual_store_root = entry_dir.parent()?.to_path_buf();
-    let root_ok = virtual_store_root
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
-    let entry_ok = entry_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
-    (root_ok && entry_ok).then_some((virtual_store_root, entry_dir, pkg_name))
+    let dirs_ok = is_real_dir(&virtual_store_root)
+        && is_real_dir(&entry_dir)
+        && is_real_dir(&nm_dir)
+        && scope_dir.as_deref().is_none_or(is_real_dir);
+    dirs_ok.then_some((virtual_store_root, entry_dir, pkg_name))
 }
 
 fn validate_nested_self_dep_target(
@@ -2040,7 +2109,7 @@ fn validate_nested_self_dep_target(
                 return None;
             }
         }
-        return target_key.to_str().map(str::to_string);
+        target_key.to_str().map(str::to_string)
     }
 
     #[cfg(not(windows))]
@@ -2050,47 +2119,119 @@ fn validate_nested_self_dep_target(
     }
 }
 
+struct DeclaredNestedSelfDep {
+    virtual_store_root: PathBuf,
+    pkg_name: String,
+    expected_target_pkg: String,
+    expected_target_key: String,
+    rel_link: PathBuf,
+    rel_target: PathBuf,
+    abs_target: PathBuf,
+}
+
+fn resolve_declared_nested_self_dep(pkg_dir: &Path) -> Option<DeclaredNestedSelfDep> {
+    let (virtual_store_root, entry_dir, pkg_name) = parse_virtual_store_pkg_dir(pkg_dir)?;
+    let entry_key = entry_dir.file_name()?.to_str()?;
+    let meta = super::LinkMeta::read_from(&entry_dir).ok()?;
+    if meta.name != pkg_name
+        || meta.graph_key != entry_key
+        || !key_dir_matches_pkg_name(entry_key, &pkg_name)
+    {
+        return None;
+    }
+
+    let dep = meta.deps.iter().find(|d| d.local == pkg_name)?;
+    if !is_valid_pkg_name(&dep.target_name) || !is_valid_graph_key_hex(&dep.target_graph_key) {
+        return None;
+    }
+    let safe_target = dep.target_name.replace(['/', '\\'], "+");
+    let expected_target_key = format!(
+        "{safe_target}@{}+{}",
+        dep.target_version,
+        &dep.target_graph_key[..super::GraphKey::SHORT_HEX_LEN]
+    );
+    if !is_safe_virtual_store_key_dir(&expected_target_key)
+        || !key_dir_matches_pkg_name(&expected_target_key, &dep.target_name)
+    {
+        return None;
+    }
+
+    let target_entry_dir = virtual_store_root.join(&expected_target_key);
+    if !is_real_dir(&target_entry_dir) {
+        return None;
+    }
+    let target_nm = target_entry_dir.join("node_modules");
+    if !is_real_dir(&target_nm) {
+        return None;
+    }
+    if let Some((scope, _)) = dep.target_name.split_once('/')
+        && !is_real_dir(&target_nm.join(scope))
+    {
+        return None;
+    }
+    let mut target_pkg_dir = target_nm;
+    for part in dep.target_name.split('/') {
+        target_pkg_dir.push(part);
+    }
+    let target_pkg_meta = target_pkg_dir.symlink_metadata().ok()?;
+    let target_is_linked_dir =
+        super::LinkMeta::read_from(&target_entry_dir).is_ok_and(|m| m.linked_directory);
+    let target_pkg_ok = if target_is_linked_dir {
+        lpm_common::is_symlink_or_junction(&target_pkg_meta)
+    } else {
+        target_pkg_meta.is_dir() && !lpm_common::is_symlink_or_junction(&target_pkg_meta)
+    };
+    if !target_pkg_ok {
+        return None;
+    }
+
+    let rel_link = if let Some((scope, name)) = pkg_name.split_once('/') {
+        PathBuf::from(scope).join(name)
+    } else {
+        PathBuf::from(&pkg_name)
+    };
+    let expected_depth = 4 + 2 * usize::from(pkg_name.contains('/'));
+    let mut rel_target = PathBuf::new();
+    for _ in 0..expected_depth {
+        rel_target.push("..");
+    }
+    rel_target.push(&expected_target_key);
+    rel_target.push("node_modules");
+    for part in dep.target_name.split('/') {
+        rel_target.push(part);
+    }
+
+    Some(DeclaredNestedSelfDep {
+        virtual_store_root,
+        pkg_name,
+        expected_target_pkg: dep.target_name.clone(),
+        expected_target_key,
+        rel_link,
+        rel_target,
+        abs_target: target_pkg_dir,
+    })
+}
+
+/// Resolve and validate the declared self-named dependency for `pkg_dir` from
+/// its sibling `entry_dir/.lpm-link-meta.json` and the virtual store on disk.
+///
+/// Returns `Some((rel_link_under_node_modules, rel_target, abs_target))` when
+/// valid, without inspecting `<pkg_dir>/node_modules`.
+pub fn declared_nested_self_dep_symlink(pkg_dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)> {
+    let declared = resolve_declared_nested_self_dep(pkg_dir)?;
+    Some((declared.rel_link, declared.rel_target, declared.abs_target))
+}
+
 /// Validate that `<pkg_dir>/node_modules` contains ONLY the single expected
-/// self-named dependency symlink pointing to a valid virtual-store entry under
-/// the same virtual store root.
+/// self-named dependency symlink pointing to the validated virtual-store entry
+/// declared in `entry_dir/.lpm-link-meta.json`.
 ///
 /// Returns `Some((rel_link_under_node_modules, raw_symlink_target))` when valid.
 pub fn valid_nested_self_dep_symlink(pkg_dir: &Path) -> Option<(PathBuf, PathBuf)> {
-    let (virtual_store_root, entry_dir, pkg_name) = parse_virtual_store_pkg_dir(pkg_dir)?;
-
-    let (expected_target_pkg, expected_target_key) = if entry_dir
-        .join(super::LINK_META_FILENAME)
-        .symlink_metadata()
-        .is_ok()
-    {
-        let meta = super::LinkMeta::read_from(&entry_dir).ok()?;
-        if meta.name != pkg_name {
-            return None;
-        }
-        let dep = meta.deps.iter().find(|d| d.local == pkg_name)?;
-        if dep.target_graph_key.len() < super::GraphKey::SHORT_HEX_LEN {
-            return None;
-        }
-        let safe_target = dep.target_name.replace(['/', '\\'], "+");
-        let expected_key = format!(
-            "{safe_target}@{}+{}",
-            dep.target_version,
-            &dep.target_graph_key[..super::GraphKey::SHORT_HEX_LEN]
-        );
-        (dep.target_name.clone(), Some(expected_key))
-    } else {
-        let entry_key = entry_dir.file_name()?.to_str()?;
-        if !key_dir_matches_pkg_name(entry_key, &pkg_name) {
-            return None;
-        }
-        (pkg_name.clone(), None)
-    };
+    let declared = resolve_declared_nested_self_dep(pkg_dir)?;
 
     let nested_nm = pkg_dir.join("node_modules");
-    if !nested_nm
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
-    {
+    if !is_real_dir(&nested_nm) {
         return None;
     }
 
@@ -2100,15 +2241,12 @@ pub fn valid_nested_self_dep_symlink(pkg_dir: &Path) -> Option<(PathBuf, PathBuf
         return None;
     }
 
-    let (rel_link, link_path) = if let Some((scope, name)) = pkg_name.split_once('/') {
+    let link_path = if let Some((scope, name)) = declared.pkg_name.split_once('/') {
         if first.file_name().to_str() != Some(scope) {
             return None;
         }
         let scope_dir = first.path();
-        if !scope_dir
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
-        {
+        if !is_real_dir(&scope_dir) {
             return None;
         }
         let mut scoped_entries = std::fs::read_dir(&scope_dir).ok()?;
@@ -2124,9 +2262,9 @@ pub fn valid_nested_self_dep_symlink(pkg_dir: &Path) -> Option<(PathBuf, PathBuf
         if !lpm_common::is_symlink_or_junction(&meta) {
             return None;
         }
-        (PathBuf::from(scope).join(name), link)
+        link
     } else {
-        if first.file_name().to_str() != Some(pkg_name.as_str()) {
+        if first.file_name().to_str() != Some(declared.pkg_name.as_str()) {
             return None;
         }
         let link = first.path();
@@ -2134,58 +2272,20 @@ pub fn valid_nested_self_dep_symlink(pkg_dir: &Path) -> Option<(PathBuf, PathBuf
         if !lpm_common::is_symlink_or_junction(&meta) {
             return None;
         }
-        (PathBuf::from(&pkg_name), link)
+        link
     };
 
     let raw_target = std::fs::read_link(&link_path).ok()?;
     let target_key = validate_nested_self_dep_target(
-        &virtual_store_root,
-        &pkg_name,
-        &expected_target_pkg,
+        &declared.virtual_store_root,
+        &declared.pkg_name,
+        &declared.expected_target_pkg,
         &raw_target,
     )?;
-    if let Some(expected_key) = expected_target_key
-        && target_key != expected_key
-    {
+    if target_key != declared.expected_target_key {
         return None;
     }
-    if !is_safe_virtual_store_key_dir(&target_key)
-        || !key_dir_matches_pkg_name(&target_key, &expected_target_pkg)
-    {
-        return None;
-    }
-    let target_entry_dir = virtual_store_root.join(&target_key);
-    if !target_entry_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
-    {
-        return None;
-    }
-    let target_nm = target_entry_dir.join("node_modules");
-    if !target_nm
-        .symlink_metadata()
-        .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
-    {
-        return None;
-    }
-    if let Some((scope, _)) = expected_target_pkg.split_once('/')
-        && !target_nm
-            .join(scope)
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m))
-    {
-        return None;
-    }
-    let target_pkg_dir = target_nm.join(&expected_target_pkg);
-    let target_pkg_meta = target_pkg_dir.symlink_metadata().ok()?;
-    let target_is_linked_dir =
-        super::LinkMeta::read_from(&target_entry_dir).is_ok_and(|m| m.linked_directory);
-    let target_pkg_ok = if target_is_linked_dir {
-        lpm_common::is_symlink_or_junction(&target_pkg_meta)
-    } else {
-        target_pkg_meta.is_dir() && !lpm_common::is_symlink_or_junction(&target_pkg_meta)
-    };
-    target_pkg_ok.then_some((rel_link, raw_target))
+    Some((declared.rel_link, raw_target))
 }
 
 fn files_have_identical_bytes(left: &Path, right: &Path) -> bool {

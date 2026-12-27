@@ -14722,4 +14722,169 @@ fn verify_project_link_tree_strictly_validates_nested_self_dep_node_modules() {
         !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
         "nested self-dep symlink escaping virtual store must fail verification"
     );
+
+    // Restore the valid symlink, then remove `.lpm-link-meta.json`: verification must fail closed.
+    std::fs::remove_file(nested_nm.join("selfpkg")).unwrap();
+    std::os::unix::fs::symlink(&valid_target, nested_nm.join("selfpkg")).unwrap();
+    assert!(store.verify_project_link_tree_matches_object(&live_pkg, &sri));
+    std::fs::remove_file(self_entry.join(super::LINK_META_FILENAME)).unwrap();
+    assert!(
+        !store.verify_project_link_tree_matches_object(&live_pkg, &sri),
+        "missing .lpm-link-meta.json must fail closed for nested self-dep symlinks"
+    );
+    assert!(super::valid_nested_self_dep_symlink(&live_pkg).is_none());
+    assert!(super::declared_nested_self_dep_symlink(&live_pkg).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn nested_self_dep_validation_rejects_corrupt_meta_fields_and_symlinked_ancestors() {
+    let temp = tempfile::tempdir().unwrap();
+    let vstore = temp.path().join("project/node_modules/.lpm");
+    let dep_key = GraphKey::linked("selfpkg", "1.0.0", &[0x11; 32], &[0x11; 32]);
+    let self_key = GraphKey::linked("selfpkg", "2.0.0", &[0x22; 32], &[0x22; 32]);
+
+    let dep_entry = vstore.join(dep_key.dir_name());
+    let self_entry = vstore.join(self_key.dir_name());
+    std::fs::create_dir_all(dep_entry.join("node_modules/selfpkg")).unwrap();
+    let live_pkg = self_entry.join("node_modules/selfpkg");
+    std::fs::create_dir_all(live_pkg.join("node_modules")).unwrap();
+    let valid_target = format!("../../../../{}/node_modules/selfpkg", dep_key.dir_name());
+    std::os::unix::fs::symlink(&valid_target, live_pkg.join("node_modules/selfpkg")).unwrap();
+
+    let platform = Arc::new(sample_meta_platform());
+    let write_dep_meta = |target_name: &str, target_graph_key: &str| {
+        LinkMeta::new(
+            &self_key,
+            "sha512-self",
+            "objects/selfpkg".to_string(),
+            vec![super::LinkMetaDep {
+                local: "selfpkg".to_string(),
+                target_graph_key: target_graph_key.to_string(),
+                target_name: target_name.to_string(),
+                target_version: "1.0.0".to_string(),
+            }],
+            Arc::clone(&platform),
+        )
+        .write_to(&self_entry)
+        .unwrap();
+    };
+
+    // Multi-byte UTF-8 graph key must not panic and must be rejected.
+    write_dep_meta("selfpkg", &"é".repeat(16));
+    assert!(super::declared_nested_self_dep_symlink(&live_pkg).is_none());
+    assert!(super::valid_nested_self_dep_symlink(&live_pkg).is_none());
+
+    // Uppercase or non-hex graph keys must be rejected.
+    write_dep_meta("selfpkg", &"A".repeat(64));
+    assert!(super::declared_nested_self_dep_symlink(&live_pkg).is_none());
+    write_dep_meta("selfpkg", &"z".repeat(64));
+    assert!(super::declared_nested_self_dep_symlink(&live_pkg).is_none());
+
+    // Multi-segment or malformed target package names must be rejected.
+    for bad_name in ["a/b/c", "@scope/a/b", "a/b", "@/pkg", "@scope", ".hidden"] {
+        write_dep_meta(bad_name, &dep_key.digest_hex());
+        assert!(
+            super::declared_nested_self_dep_symlink(&live_pkg).is_none(),
+            "bad target_name {bad_name:?} must be rejected"
+        );
+    }
+
+    // Symlinked intermediate `entry_dir/node_modules` must be rejected.
+    let real_nm_target = temp.path().join("real-nm");
+    std::fs::create_dir_all(real_nm_target.join("sympkg/node_modules")).unwrap();
+    let sym_dep_key = GraphKey::linked("sympkg", "1.0.0", &[0x44; 32], &[0x44; 32]);
+    let sym_self_key = GraphKey::linked("sympkg", "2.0.0", &[0x55; 32], &[0x55; 32]);
+    let sym_self_entry = vstore.join(sym_self_key.dir_name());
+    std::fs::create_dir_all(
+        vstore
+            .join(sym_dep_key.dir_name())
+            .join("node_modules/sympkg"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(&sym_self_entry).unwrap();
+    std::os::unix::fs::symlink(&real_nm_target, sym_self_entry.join("node_modules")).unwrap();
+    LinkMeta::new(
+        &sym_self_key,
+        "sha512-sym",
+        "objects/sym".to_string(),
+        vec![super::LinkMetaDep {
+            local: "sympkg".to_string(),
+            target_graph_key: sym_dep_key.digest_hex(),
+            target_name: "sympkg".to_string(),
+            target_version: "1.0.0".to_string(),
+        }],
+        Arc::clone(&platform),
+    )
+    .write_to(&sym_self_entry)
+    .unwrap();
+    let sym_pkg_dir = sym_self_entry.join("node_modules/sympkg");
+    std::os::unix::fs::symlink(
+        format!("../../../../{}/node_modules/sympkg", sym_dep_key.dir_name()),
+        sym_pkg_dir.join("node_modules/sympkg"),
+    )
+    .unwrap();
+    assert!(
+        super::declared_nested_self_dep_symlink(&sym_pkg_dir).is_none(),
+        "symlinked entry_dir/node_modules must be rejected"
+    );
+    assert!(super::valid_nested_self_dep_symlink(&sym_pkg_dir).is_none());
+
+    // Scoped package: real intermediate dirs succeed; symlinked `@scope` fails.
+    let scoped_dep_key = GraphKey::linked("@scope/pkg", "1.0.0", &[0x66; 32], &[0x66; 32]);
+    let scoped_self_key = GraphKey::linked("@scope/pkg", "2.0.0", &[0x77; 32], &[0x77; 32]);
+    let scoped_dep_entry = vstore.join(scoped_dep_key.dir_name());
+    let scoped_self_entry = vstore.join(scoped_self_key.dir_name());
+    std::fs::create_dir_all(scoped_dep_entry.join("node_modules/@scope/pkg")).unwrap();
+    let scoped_pkg = scoped_self_entry.join("node_modules/@scope/pkg");
+    std::fs::create_dir_all(scoped_pkg.join("node_modules/@scope")).unwrap();
+    let scoped_target = PathBuf::from(format!(
+        "../../../../../../{}/node_modules/@scope/pkg",
+        scoped_dep_key.dir_name()
+    ));
+    std::os::unix::fs::symlink(&scoped_target, scoped_pkg.join("node_modules/@scope/pkg")).unwrap();
+    LinkMeta::new(
+        &scoped_self_key,
+        "sha512-scoped",
+        "objects/scoped".to_string(),
+        vec![super::LinkMetaDep {
+            local: "@scope/pkg".to_string(),
+            target_graph_key: scoped_dep_key.digest_hex(),
+            target_name: "@scope/pkg".to_string(),
+            target_version: "1.0.0".to_string(),
+        }],
+        Arc::clone(&platform),
+    )
+    .write_to(&scoped_self_entry)
+    .unwrap();
+    assert_eq!(
+        super::valid_nested_self_dep_symlink(&scoped_pkg),
+        Some((PathBuf::from("@scope/pkg"), scoped_target.clone()))
+    );
+    assert_eq!(
+        super::declared_nested_self_dep_symlink(&scoped_pkg),
+        Some((
+            PathBuf::from("@scope/pkg"),
+            scoped_target,
+            scoped_dep_entry.join("node_modules/@scope/pkg"),
+        ))
+    );
+
+    // Replace `entry_dir/node_modules/@scope` with a symlink to a real directory.
+    let outside_scope = temp.path().join("outside-scope");
+    std::fs::rename(
+        scoped_self_entry.join("node_modules/@scope"),
+        &outside_scope,
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(
+        &outside_scope,
+        scoped_self_entry.join("node_modules/@scope"),
+    )
+    .unwrap();
+    assert!(
+        super::declared_nested_self_dep_symlink(&scoped_pkg).is_none(),
+        "symlinked entry_dir/node_modules/@scope must be rejected"
+    );
+    assert!(super::valid_nested_self_dep_symlink(&scoped_pkg).is_none());
 }

@@ -172,6 +172,12 @@ pub(crate) fn copy_dir_recursive_excluding(
 ///   and `src`/`dst` share a filesystem; falls back to detached owner-writable
 ///   copies for scripted, patched, project-scoped, writable, or cross-device files.
 /// - Windows: ReFS block clone when supported, else detached file copy.
+#[tracing::instrument(
+    target = "lpm_install_timeline",
+    level = "debug",
+    name = "link_materialize",
+    skip_all
+)]
 pub(crate) fn materialize_project_package_dir(
     src: &Path,
     dst: &Path,
@@ -561,11 +567,19 @@ pub(crate) fn try_clonefile(src: &Path, dst: &Path) -> bool {
         Err(_) => return false,
     };
 
+    let _span = tracing::debug_span!(target: "lpm_install_timeline", "clonefile").entered();
+
     // SAFETY: clonefile takes two NUL-terminated C strings and a flags word.
     // Both pointers outlive the call; CLONE_NOFOLLOW (0x0001) refuses to
     // follow a symlink at `src`. Returns 0 on success, -1 on failure.
     const CLONE_NOFOLLOW: u32 = 0x0001;
     let result = unsafe { libc::clonefile(src_c.as_ptr(), dst_c.as_ptr(), CLONE_NOFOLLOW) };
+    tracing::event!(
+        name: "clone_result",
+        target: "lpm_install_timeline",
+        tracing::Level::DEBUG,
+        success = result == 0
+    );
 
     if result == 0 {
         tracing::debug!("clonefile: {} → {}", src.display(), dst.display());

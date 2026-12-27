@@ -1128,6 +1128,8 @@ async fn run_selected_workspace_install(
             },
         );
         let has_workspace_replay_prefetch = workspace_replay_prefetch.is_some();
+        let pre_install_root_strict_hoist =
+            capture_pre_install_workspace_root_strict_hoist(&workspace_root);
         let root_selected = targets.iter().any(|target| target.kind == "root");
         let shared_virtual_store_created = if root_selected && !dedupe_skip_workspace_mutation {
             let root_nm = workspace_root.join("node_modules");
@@ -1180,10 +1182,10 @@ async fn run_selected_workspace_install(
                 && !dedupe_skip_workspace_mutation
                 && targets_changed
             {
-                let _ = reconcile_workspace_hidden_fallback_before_commit(
+                let _ = restore_workspace_hidden_fallback_on_rollback(
                     &workspace_root,
                     &workspace.members,
-                    true,
+                    pre_install_root_strict_hoist,
                 );
             }
         };
@@ -1554,7 +1556,7 @@ async fn run_selected_workspace_install(
                         &workspace_project_state_coordinator,
                         error,
                     );
-                    restore_shared_store_on_rollback(targets_changed_state);
+                    restore_shared_store_on_rollback(true);
                     return Err(rolled_back);
                 }
             }
@@ -2584,14 +2586,22 @@ fn package_allows_resolution_ahead(
     })
 }
 
+fn capture_pre_install_workspace_root_strict_hoist(workspace_root: &Path) -> bool {
+    if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(workspace_root) {
+        return manifest.strict_hoist;
+    }
+    lpm_linker::v2::project_hidden_node_modules_dir(workspace_root)
+        .symlink_metadata()
+        .is_err()
+}
+
 #[inline(never)]
-fn reconcile_workspace_hidden_fallback_before_commit(
+fn reconcile_workspace_hidden_fallback_with_strict_hoist(
     workspace_root: &Path,
     members: &[lpm_workspace::WorkspaceMember],
     targets_changed_state: bool,
+    root_strict_hoist: bool,
 ) -> Result<bool, LpmError> {
-    let root_strict_hoist =
-        crate::linker_config::resolve_effective_strict_hoist_for_project(workspace_root);
     let should_reconcile = targets_changed_state
         || (root_strict_hoist
             && lpm_linker::v2::project_hidden_node_modules_dir(workspace_root).exists());
@@ -2605,6 +2615,36 @@ fn reconcile_workspace_hidden_fallback_before_commit(
         root_strict_hoist,
     )?;
     Ok(true)
+}
+
+#[inline(never)]
+fn reconcile_workspace_hidden_fallback_before_commit(
+    workspace_root: &Path,
+    members: &[lpm_workspace::WorkspaceMember],
+    targets_changed_state: bool,
+) -> Result<bool, LpmError> {
+    let root_strict_hoist =
+        crate::linker_config::resolve_effective_strict_hoist_for_project(workspace_root);
+    reconcile_workspace_hidden_fallback_with_strict_hoist(
+        workspace_root,
+        members,
+        targets_changed_state,
+        root_strict_hoist,
+    )
+}
+
+#[inline(never)]
+fn restore_workspace_hidden_fallback_on_rollback(
+    workspace_root: &Path,
+    members: &[lpm_workspace::WorkspaceMember],
+    pre_install_root_strict_hoist: bool,
+) -> Result<bool, LpmError> {
+    reconcile_workspace_hidden_fallback_with_strict_hoist(
+        workspace_root,
+        members,
+        true,
+        pre_install_root_strict_hoist,
+    )
 }
 
 #[inline(never)]
@@ -5703,5 +5743,100 @@ mod tests {
         assert_eq!(report["timing"]["setup"]["validation_ms"], 25);
         assert_eq!(report["timing"]["setup"]["lockfile_coordinator_ms"], 50);
         assert_eq!(report["timing"]["setup"]["replay_check_ms"], 30);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shared_workspace_rollback_uses_pre_install_strict_hoist_instead_of_failing_cli_override()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("ws");
+        let shared_root = ws.join("node_modules/.lpm");
+        let hidden_nm = lpm_linker::v2::project_hidden_node_modules_dir(&ws);
+        let dep_key = lpm_store::v2::GraphKey::linked("dep", "1.0.0", &[0x11; 32], &[0x11; 32]);
+        let dep_dir = shared_root.join(dep_key.dir_name());
+        std::fs::create_dir_all(dep_dir.join("node_modules/dep")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            br#"{"name":"ws","private":true,"workspaces":[]}"#,
+        )
+        .unwrap();
+
+        let platform = Arc::new(lpm_store::v2::LinkMetaPlatform {
+            os: "linux".to_string(),
+            cpu: "x64".to_string(),
+            libc: Some("glibc".to_string()),
+        });
+        lpm_store::v2::LinkMeta::new(
+            &dep_key,
+            "sha512-dep",
+            "objects/dep".to_string(),
+            Vec::new(),
+            platform,
+        )
+        .write_to(&dep_dir)
+        .unwrap();
+
+        let write_root_manifest = |strict_hoist: bool| {
+            lpm_linker::v2::ProjectOwnershipManifest {
+                schema_version: 1,
+                layout: "project-local-v2".to_string(),
+                linker_mode: "isolated".to_string(),
+                strict_hoist,
+                virtual_store_rel: Some(".".to_string()),
+                root_entries: std::collections::BTreeSet::new(),
+                store_keys: std::collections::BTreeSet::from([dep_key.dir_name().to_string()]),
+            }
+            .write_atomic(&ws)
+            .unwrap();
+            assert!(lpm_linker::v2::ProjectOwnershipManifest::read_from(&ws).is_some());
+        };
+
+        // Case 1: Pre-install `strict_hoist = false` with hidden fallback present.
+        // A failing `--strict-hoist` run removes `hidden_nm` before commit; rollback
+        // must restore `hidden_nm` instead of obeying the failing CLI override.
+        write_root_manifest(false);
+        std::fs::create_dir_all(&hidden_nm).unwrap();
+        let expected_target = PathBuf::from(format!("../{}/node_modules/dep", dep_key.dir_name()));
+        std::os::unix::fs::symlink(&expected_target, hidden_nm.join("dep")).unwrap();
+
+        let pre_install_strict = capture_pre_install_workspace_root_strict_hoist(&ws);
+        assert!(!pre_install_strict);
+
+        crate::linker_config::scope_strict_hoist_override(Some(true), async {
+            assert!(
+                reconcile_workspace_hidden_fallback_before_commit(&ws, &[], false).unwrap(),
+                "failing --strict-hoist run removes pre-existing hidden fallback"
+            );
+            assert!(hidden_nm.symlink_metadata().is_err());
+
+            restore_workspace_hidden_fallback_on_rollback(&ws, &[], pre_install_strict).unwrap();
+            assert_eq!(
+                std::fs::read_link(hidden_nm.join("dep")).unwrap(),
+                expected_target,
+                "rollback must rebuild hidden fallback from pre-install strict_hoist=false"
+            );
+        })
+        .await;
+
+        // Case 2: Pre-install `strict_hoist = true` with no hidden fallback.
+        // A failing `--no-strict-hoist` run populates `hidden_nm`; rollback must
+        // remove it instead of obeying the failing CLI override.
+        std::fs::remove_dir_all(&hidden_nm).unwrap();
+        write_root_manifest(true);
+        let pre_install_strict = capture_pre_install_workspace_root_strict_hoist(&ws);
+        assert!(pre_install_strict);
+
+        crate::linker_config::scope_strict_hoist_override(Some(false), async {
+            assert!(reconcile_workspace_hidden_fallback_before_commit(&ws, &[], true).unwrap());
+            assert!(hidden_nm.join("dep").symlink_metadata().is_ok());
+
+            restore_workspace_hidden_fallback_on_rollback(&ws, &[], pre_install_strict).unwrap();
+            assert!(
+                hidden_nm.symlink_metadata().is_err(),
+                "rollback must remove hidden fallback populated by failing --no-strict-hoist run"
+            );
+        })
+        .await;
     }
 }

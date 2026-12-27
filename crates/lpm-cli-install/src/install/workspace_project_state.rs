@@ -207,7 +207,15 @@ impl WorkspaceProjectStateTransaction {
             && nm_dot_lpm_meta
                 .as_ref()
                 .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(meta));
-        let manifest_snapshot = if nm_dot_lpm_is_real_dir {
+        let layout = lpm_linker::LayoutPaths::for_project(project_dir);
+        let legacy_nm_dot_lpm = nm_dot_lpm_is_real_dir
+            && (layout.legacy_isolated_root_has_wrapper_segments()
+                || (!nm_dot_lpm
+                    .join(lpm_linker::v2::PROJECT_MANIFEST_FILENAME)
+                    .is_file()
+                    && layout.hoisted_legacy_metadata_path().exists()
+                    && nm_dot_lpm.join("nested").exists()));
+        let manifest_snapshot = if nm_dot_lpm_is_real_dir && !legacy_nm_dot_lpm {
             let manifest_path = nm_dot_lpm.join(lpm_linker::v2::PROJECT_MANIFEST_FILENAME);
             let original = match lpm_common::read_file_capped_nofollow(
                 &manifest_path,
@@ -228,7 +236,7 @@ impl WorkspaceProjectStateTransaction {
             moved_nm_entries: Vec::new(),
             preserved_nm_entries: std::collections::HashSet::new(),
             nm_existed_before,
-            dot_lpm_nm_existed_before,
+            dot_lpm_nm_existed_before: dot_lpm_nm_existed_before && !legacy_nm_dot_lpm,
             backup_completed: false,
             file_snapshots,
             manifest_snapshot,
@@ -237,10 +245,11 @@ impl WorkspaceProjectStateTransaction {
         };
         match nm_meta {
             Ok(meta) if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) => {
-                // Always preserve `<project>/node_modules/.lpm/` and unknown
-                // user-owned directories in place, backing up only LPM-owned
-                // or foreign package-manager entries.
-                transaction.backup_owned_node_modules_entries()?;
+                // Always preserve a live project-local `<project>/node_modules/.lpm/`
+                // virtual store and unknown user-owned directories in place, backing
+                // up LPM-owned, legacy `.lpm` wrapper/hoisted trees, and foreign
+                // package-manager entries.
+                transaction.backup_owned_node_modules_entries(legacy_nm_dot_lpm)?;
             }
             Ok(_) => {
                 let lpm_root = lpm_common::LpmRoot::from_env().map_err(std::io::Error::other)?;
@@ -267,7 +276,10 @@ impl WorkspaceProjectStateTransaction {
         Ok(transaction)
     }
 
-    fn backup_owned_node_modules_entries(&mut self) -> std::io::Result<()> {
+    fn backup_owned_node_modules_entries(
+        &mut self,
+        backup_legacy_dot_lpm: bool,
+    ) -> std::io::Result<()> {
         let nm = self.project_dir.join("node_modules");
         let entries = match std::fs::read_dir(&nm) {
             Ok(entries) => entries,
@@ -286,7 +298,7 @@ impl WorkspaceProjectStateTransaction {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            if name_str == lpm_linker::v2::PROJECT_VIRTUAL_STORE_DIR {
+            if name_str == lpm_linker::v2::PROJECT_VIRTUAL_STORE_DIR && !backup_legacy_dot_lpm {
                 continue;
             }
             let src = entry.path();
@@ -342,7 +354,9 @@ impl WorkspaceProjectStateTransaction {
                 continue;
             }
             let is_dot_entry = name_str.starts_with('.');
-            let should_backup = name_str == ".bin"
+            let should_backup = (backup_legacy_dot_lpm
+                && name_str == lpm_linker::v2::PROJECT_VIRTUAL_STORE_DIR)
+                || name_str == ".bin"
                 || name_str == ".lpm-metadata.json"
                 || (foreign_manager.is_some() && !is_dot_entry)
                 || matches!(
