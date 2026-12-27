@@ -1096,6 +1096,11 @@ async fn run_selected_workspace_install(
             .then(|| client.clone_with_metadata_memory_cache());
         let client = workspace_client.as_ref().unwrap_or(client);
         let workspace_root = workspace.root.clone();
+        // Start build-state signing secret creation once before prefetch or
+        // member extraction writes dirty pages into ext4, avoiding a mid-extract
+        // `fsync` flushing the entire `jbd2` transaction.
+        let _workspace_signing_secret = (!dedupe_skip_workspace_mutation)
+            .then(crate::build_state::SigningSecretPreparation::start);
         materialization_coordinator.set_workspace_root(workspace_root.clone());
         let shared_root_route_table =
             super::source_resolution::load_install_route_table(&workspace_root, client).ok();

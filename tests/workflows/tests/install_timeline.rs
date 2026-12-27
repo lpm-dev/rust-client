@@ -15,16 +15,35 @@ fn artifacts(directory: &std::path::Path) -> Vec<serde_json::Value> {
 }
 
 fn assert_link_materialization_timeline(records: &[serde_json::Value]) -> &serde_json::Value {
-    let Some(task) = records
-        .iter()
-        .find(|record| record["name"] == "v2_link_task")
-    else {
-        // Scriptless Source-policy packages on direct-rename volumes can fuse
-        // extraction and link publication directly inside `file_extract`,
-        // skipping a separate blocking `v2_link_task`.
+    let task_with_link = records.iter().find(|record| {
+        record["kind"] == "span_open"
+            && record["name"] == "v2_link_task"
+            && records
+                .iter()
+                .any(|child| child["name"] == "link_one" && child["parent"] == record["id"])
+    });
+    let Some(task) = task_with_link else {
+        // Scriptless Source-policy packages on direct-rename volumes or inline
+        // cold project-local linking materialize directly inside `file_extract`
+        // (either directly or nested under `link_one`), skipping a separate
+        // blocking `v2_link_task`.
         let file_extract_ids: std::collections::HashSet<u64> = records
             .iter()
-            .filter(|record| record["kind"] == "span_open" && record["name"] == "file_extract")
+            .filter(|record| {
+                record["kind"] == "span_open"
+                    && (record["name"] == "file_extract" || record["name"] == "stream_extract")
+            })
+            .filter_map(|record| record["id"].as_u64())
+            .collect();
+        let inline_link_one_ids: std::collections::HashSet<u64> = records
+            .iter()
+            .filter(|record| {
+                record["kind"] == "span_open"
+                    && record["name"] == "link_one"
+                    && record["parent"]
+                        .as_u64()
+                        .is_some_and(|parent| file_extract_ids.contains(&parent))
+            })
             .filter_map(|record| record["id"].as_u64())
             .collect();
         let fused = records
@@ -32,12 +51,12 @@ fn assert_link_materialization_timeline(records: &[serde_json::Value]) -> &serde
             .find(|record| {
                 record["kind"] == "span_open"
                     && record["name"] == "link_materialize"
-                    && record["parent"]
-                        .as_u64()
-                        .is_some_and(|parent| file_extract_ids.contains(&parent))
+                    && record["parent"].as_u64().is_some_and(|parent| {
+                        file_extract_ids.contains(&parent) || inline_link_one_ids.contains(&parent)
+                    })
             })
             .expect(
-                "link materialization must expose either v2_link_task or fused link_materialize under file_extract",
+                "link materialization must expose either v2_link_task or fused/inline link_materialize under file_extract",
             );
         assert!(
             records

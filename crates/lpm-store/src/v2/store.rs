@@ -6647,10 +6647,13 @@ impl Store {
         let tree_integrity_start = std::time::Instant::now();
         // v3 hardlinks the files into its CAS above, which changes their
         // change times after extraction recorded them, so it walks the tree.
-        // Only a macOS link under Source policy takes an object's
-        // clone-preserved digests in place of walking its clone.
-        let with_clone_preserved =
-            cfg!(target_os = "macos") && policy == ObjectIntegrityPolicy::Source;
+        // Only legacy global-`links/` macOS installs under Source policy consume
+        // clone-preserved digests; project-local virtual-store installs
+        // (`readonly_hardlink_objects == true`) never populate global `links/`
+        // and skip those two extra SHA-256 passes.
+        let with_clone_preserved = cfg!(target_os = "macos")
+            && policy == ObjectIntegrityPolicy::Source
+            && !self.readonly_hardlink_objects;
         let effective_source_sri = registry_identity
             .map(|(_, sri)| sri)
             .or(computed_sri.as_deref());

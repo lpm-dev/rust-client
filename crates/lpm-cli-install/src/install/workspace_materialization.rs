@@ -352,6 +352,38 @@ impl Default for UnionObjectValidationOperation {
     }
 }
 
+pub(super) struct InlineLinkClaim {
+    operation: Option<Arc<RetainedOperation<LinkMaterialization>>>,
+}
+
+impl InlineLinkClaim {
+    pub(super) fn complete(mut self, result: Result<LinkMaterialization, LpmError>) {
+        if let Some(op) = self.operation.take() {
+            op.complete(result.map_err(SharedMaterializationError::from));
+        }
+    }
+
+    /// Complete the shared operation with `err` while returning an equivalent
+    /// [`LpmError`] whose variant is preserved for the owning caller.
+    pub(super) fn complete_err(mut self, err: LpmError) -> LpmError {
+        let shared = SharedMaterializationError::from(err);
+        if let Some(op) = self.operation.take() {
+            op.complete(Err(shared.clone()));
+        }
+        LpmError::from(shared)
+    }
+}
+
+impl Drop for InlineLinkClaim {
+    fn drop(&mut self) {
+        if let Some(op) = self.operation.take() {
+            op.complete(Err(SharedMaterializationError::from(LpmError::Internal(
+                "inline workspace link cancelled before completion".to_string(),
+            ))));
+        }
+    }
+}
+
 pub(super) struct WorkspaceLinkHandle {
     operation: Arc<RetainedOperation<LinkMaterialization>>,
     performed: bool,
@@ -1403,6 +1435,43 @@ impl WorkspaceMaterializationCoordinator {
         for op in ops {
             let _ = op.wait().await;
         }
+    }
+
+    /// Atomically claim single-flight ownership of `(virtual_store_root, store_policy, graph_key)`
+    /// so a cold extraction task can run `link_v2_one_with_timings` inline on
+    /// the hot blocking thread and publish the result to any sibling workspace
+    /// members that later request the same graph key.
+    pub(super) fn try_claim_inline_link(
+        &self,
+        plan: &lpm_linker::v2::LinkPlanV2,
+        target: &lpm_linker::v2::V2Target,
+        store: &lpm_store::v2::Store,
+    ) -> Option<InlineLinkClaim> {
+        let graph_key = plan.graph_key_for(target).ok()?;
+        let key = LinkMaterializationKey {
+            virtual_store_root: plan.virtual_store_root.clone(),
+            store_policy: StorePolicyKey::from_store(store),
+            graph_key: Arc::clone(&graph_key),
+        };
+        let mut materializations = self
+            .link_materializations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Check cancellation *after* acquiring `link_materializations` so
+        // `cancel_and_drain_links` (which sets `links_cancelled = true` before
+        // locking `link_materializations`) either awaits any claimed inline
+        // link or prevents new claims from starting concurrently with rollback.
+        if self.links_cancelled.load(Ordering::Acquire) || materializations.contains_key(&key) {
+            return None;
+        }
+        if plan.is_shared_workspace_store {
+            self.record_shared_fallback_entry(graph_key.dir_name(), target);
+        }
+        let operation = Arc::new(RetainedOperation::default());
+        materializations.insert(key, Arc::clone(&operation));
+        Some(InlineLinkClaim {
+            operation: Some(operation),
+        })
     }
 
     pub(super) fn dispatch_link(

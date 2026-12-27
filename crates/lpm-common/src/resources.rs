@@ -105,7 +105,7 @@ pub fn default_max_concurrent_downloads_for_os(memory_limit: Option<u64>, is_mac
     match memory_limit {
         Some(bytes) if bytes <= 512 * MIB => 8,
         Some(bytes) if bytes <= GIB => 12,
-        _ if is_macos => 24,
+        _ if is_macos => 36,
         _ => 48,
     }
 }
@@ -846,7 +846,7 @@ mod tests {
         );
         assert_eq!(
             default_max_concurrent_downloads_for_os(Some(32 * GIB), true),
-            24
+            36
         );
         assert_eq!(
             default_max_concurrent_downloads_for_os(Some(32 * GIB), false),

@@ -11,9 +11,43 @@ pub(super) const COMPRESSED_TARBALL_SPOOL_PERMIT_BYTES: u64 = 64 * 1024;
 /// memory-constrained hosts (< 4 GiB) before falling back to a temporary file spool.
 pub const MAX_IN_MEMORY_TARBALL_BYTES: u64 = 2 * 1024 * 1024;
 const LARGE_HOST_MAX_IN_MEMORY_TARBALL_BYTES: u64 = 12 * 1024 * 1024;
+/// Single-slot in-memory ceiling on >=8 GiB hosts so 12–36 MiB native/framework
+/// tarballs (`@next/swc`, `@turbo`, `react-native`) stay off temporary disk
+/// spools and decode with `libdeflate` while keeping at most one resident.
+const LARGE_HOST_SINGLE_SLOT_IN_MEMORY_TARBALL_BYTES: u64 = 36 * 1024 * 1024;
 const IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 const LARGE_HOST_IN_MEMORY_TARBALL_BUDGET_BYTES: u64 = 48 * 1024 * 1024;
 const IN_MEMORY_TARBALL_PERMIT_BYTES: u64 = 16 * 1024;
+
+pub(super) fn effective_large_slot_in_memory_tarball_bytes_for_memory_limit(
+    memory_limit_bytes: Option<u64>,
+) -> u64 {
+    const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
+    match memory_limit_bytes {
+        Some(bytes) if bytes < EIGHT_GIB => {
+            effective_max_in_memory_tarball_bytes_for_memory_limit(memory_limit_bytes)
+        }
+        _ => LARGE_HOST_SINGLE_SLOT_IN_MEMORY_TARBALL_BYTES,
+    }
+}
+
+pub(super) fn effective_large_slot_in_memory_tarball_bytes() -> u64 {
+    effective_large_slot_in_memory_tarball_bytes_for_memory_limit(
+        lpm_common::resources::effective_memory_limit_bytes(),
+    )
+}
+
+fn large_in_memory_tarball_slot() -> &'static Arc<tokio::sync::Semaphore> {
+    static LARGE_SLOT: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    LARGE_SLOT.get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+}
+
+fn try_reserve_large_in_memory_tarball() -> Option<tokio::sync::OwnedSemaphorePermit> {
+    Arc::clone(large_in_memory_tarball_slot())
+        .try_acquire_owned()
+        .ok()
+}
 
 pub(super) fn effective_max_in_memory_tarball_bytes_for_memory_limit(
     memory_limit_bytes: Option<u64>,
@@ -464,9 +498,11 @@ impl RegistryClient {
 
     /// Drain an already-authenticated tarball response into bounded memory for
     /// small archives (`<= effective_max_in_memory_tarball_bytes()` when
-    /// `Content-Length` is known, or `<= MAX_IN_MEMORY_TARBALL_BYTES` for
-    /// chunked responses), falling back cleanly to a temporary file spool for
-    /// larger archives or when the memory budget is full.
+    /// `Content-Length` is known, up to `effective_large_slot_in_memory_tarball_bytes()`
+    /// for one concurrent large archive on >=8 GiB hosts, or
+    /// `<= MAX_IN_MEMORY_TARBALL_BYTES` for chunked responses), falling back
+    /// cleanly to a temporary file spool for larger archives or when the memory
+    /// budget/large slot is full.
     #[tracing::instrument(
         target = "lpm_install_timeline",
         level = "debug",
@@ -497,15 +533,24 @@ impl RegistryClient {
             ))
             .into());
         }
-        let memory_cap = match content_length {
+        let mut memory_cap = match content_length {
             Some(_) => effective_max_in_memory_tarball_bytes().min(max_compressed_size),
             // Chunked responses have no declared Content-Length; cap their
             // upfront in-memory reservation at 2 MiB so concurrent chunked
             // downloads don't exhaust the shared 48 MiB memory budget.
             None => MAX_IN_MEMORY_TARBALL_BYTES.min(max_compressed_size),
         };
+        let large_slot_cap =
+            effective_large_slot_in_memory_tarball_bytes().min(max_compressed_size);
         let memory_reservation = match content_length {
             Some(len) if len <= memory_cap => try_reserve_in_memory_tarball(len),
+            Some(len) if len <= large_slot_cap => {
+                let permit = try_reserve_large_in_memory_tarball();
+                if permit.is_some() {
+                    memory_cap = len;
+                }
+                permit
+            }
             Some(_) => None,
             None => try_reserve_in_memory_tarball(memory_cap),
         };
@@ -1224,6 +1269,147 @@ pub(super) fn flush_tarball_file(writer: &mut impl std::io::Write) -> Result<(),
             format!("failed to flush tarball temp file: {e}"),
         ))
     })
+}
+
+#[cfg(test)]
+mod large_in_memory_slot_tests {
+    use super::*;
+
+    static LARGE_SLOT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[test]
+    fn large_slot_in_memory_tarball_ceiling_follows_host_memory_tiers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            effective_large_slot_in_memory_tarball_bytes_for_memory_limit(Some(2 * GIB)),
+            MAX_IN_MEMORY_TARBALL_BYTES
+        );
+        assert_eq!(
+            effective_large_slot_in_memory_tarball_bytes_for_memory_limit(Some(4 * GIB)),
+            LARGE_HOST_MAX_IN_MEMORY_TARBALL_BYTES
+        );
+        assert_eq!(
+            effective_large_slot_in_memory_tarball_bytes_for_memory_limit(Some(8 * GIB)),
+            LARGE_HOST_SINGLE_SLOT_IN_MEMORY_TARBALL_BYTES
+        );
+        assert_eq!(
+            effective_large_slot_in_memory_tarball_bytes_for_memory_limit(None),
+            LARGE_HOST_SINGLE_SLOT_IN_MEMORY_TARBALL_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn large_in_memory_tarball_slot_allows_only_one_concurrent_holder() {
+        let _guard = LARGE_SLOT_TEST_LOCK.lock().await;
+        let first = try_reserve_large_in_memory_tarball().expect("slot should start free");
+        assert!(
+            try_reserve_large_in_memory_tarball().is_none(),
+            "second concurrent >12 MiB download must spill to disk while slot is held"
+        );
+        drop(first);
+        assert!(
+            try_reserve_large_in_memory_tarball().is_some(),
+            "slot must be released when holder drops"
+        );
+    }
+
+    #[tokio::test]
+    async fn adaptive_download_uses_single_large_in_memory_slot_and_releases_on_drop_or_error() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let _guard = LARGE_SLOT_TEST_LOCK.lock().await;
+
+        if effective_large_slot_in_memory_tarball_bytes() <= effective_max_in_memory_tarball_bytes()
+        {
+            // Constrained host (<8 GiB): single-slot 36 MiB lane is intentionally off.
+            return;
+        }
+
+        let server = MockServer::start().await;
+        let payload_len = (effective_max_in_memory_tarball_bytes() as usize) + 64 * 1024;
+        let payload = vec![0x5Au8; payload_len];
+        Mock::given(method("GET"))
+            .and(path("/large.tgz"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload.clone()))
+            .mount(&server)
+            .await;
+
+        let client = RegistryClient::new().with_cache_dir(None);
+        let url = format!("{}/large.tgz", server.uri());
+
+        // 1. First >12 MiB download acquires the single large slot and stays in memory.
+        let resp1 = reqwest::get(&url).await.unwrap();
+        let first = client
+            .spool_tarball_response_adaptive(resp1)
+            .await
+            .expect("first large download should succeed");
+        assert!(
+            matches!(first, AdaptiveDownloadedTarball::InMemory(_)),
+            "first >12 MiB download should stay in memory via the large slot"
+        );
+
+        // 2. While `first` holds the large slot permit, a second concurrent >12 MiB
+        //    download must spill cleanly to a temp file spool.
+        let resp2 = reqwest::get(&url).await.unwrap();
+        let second = client
+            .spool_tarball_response_adaptive(resp2)
+            .await
+            .expect("second concurrent large download should spill cleanly");
+        assert!(
+            matches!(second, AdaptiveDownloadedTarball::File(_)),
+            "second concurrent >12 MiB download must fall back to File while slot is held"
+        );
+        drop(second);
+
+        // 3. Dropping `first` releases the large slot so a subsequent download
+        //    takes the in-memory lane again.
+        drop(first);
+        let resp3 = reqwest::get(&url).await.unwrap();
+        let third = client
+            .spool_tarball_response_adaptive(resp3)
+            .await
+            .expect("third download after drop should succeed");
+        assert!(
+            matches!(third, AdaptiveDownloadedTarball::InMemory(_)),
+            "large slot must be reusable after previous InMemory payload drops"
+        );
+        drop(third);
+
+        // 4. An errored download (exceeding a smaller `max_compressed_size` or
+        //    aborted mid-stream) must release the large slot immediately.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let truncated_server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 512];
+            let _ = socket.read(&mut req_buf).await;
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(&[0xAB; 4096]).await;
+            // Close early so the client hits a body-read transport error.
+            let _ = socket.shutdown().await;
+        });
+        let resp_err = reqwest::get(format!("http://{addr}/truncated.tgz"))
+            .await
+            .unwrap();
+        let err = client.spool_tarball_response_adaptive(resp_err).await;
+        assert!(err.is_err(), "truncated large body must error");
+        let _ = truncated_server.await;
+
+        let resp4 = reqwest::get(&url).await.unwrap();
+        let fourth = client
+            .spool_tarball_response_adaptive(resp4)
+            .await
+            .expect("fourth download after error should succeed");
+        assert!(
+            matches!(fourth, AdaptiveDownloadedTarball::InMemory(_)),
+            "large slot must be released when a download errors mid-stream"
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

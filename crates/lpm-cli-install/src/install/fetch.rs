@@ -3701,13 +3701,16 @@ pub(super) async fn run_online_fetch_phase(
                 };
                 let inline_project_link = if !is_tarball_source
                     && !force_flag
-                    && workspace_coordinator_c.is_none()
                     && fused_spec.is_none()
                     && let (Some(plan), Some(target)) =
                         (v2_plan_arc.as_ref(), v2_target_for_pkg.as_ref())
                     && target.target.patch_fingerprint.is_none()
                 {
-                    Some((Arc::clone(plan), Arc::clone(target)))
+                    Some(InlineProjectLink {
+                        plan: Arc::clone(plan),
+                        target: Arc::clone(target),
+                        coordinator: workspace_coordinator_c.clone(),
+                    })
                 } else {
                     None
                 };
@@ -5332,6 +5335,7 @@ mod tests {
             queue_wait_ms: 0,
             url_lookup_ms: 0,
             download_headers_ms: 0,
+            inline_project_link: None,
         });
         tokio::pin!(extraction);
         let completed =
@@ -6269,7 +6273,7 @@ pub(super) async fn speculative_download_and_store(
                 .await?;
             if let Some(_streaming_slot) = lane.try_claim() {
                 tracing::debug!(package = name, version, "streaming speculative tarball");
-                let (_, timings, _) = extract_v2_registry_response(V2StreamInput {
+                let (_, timings, _, _) = extract_v2_registry_response(V2StreamInput {
                     response,
                     package_label: format!("{name}@{version}"),
                     url,
@@ -6282,6 +6286,7 @@ pub(super) async fn speculative_download_and_store(
                     queue_wait_ms,
                     url_lookup_ms: 0,
                     download_headers_ms: download_start.elapsed().as_millis(),
+                    inline_project_link: None,
                 })
                 .await?;
                 return Ok((SpeculativeFetchOutcome::Stored, timings));
@@ -7148,6 +7153,69 @@ type RegistryFetchOutcome = (
     Option<V2LinkTaskResult>,
 );
 
+pub(super) struct InlineProjectLink {
+    plan: Arc<lpm_linker::v2::LinkPlanV2>,
+    target: Arc<lpm_linker::v2::V2Target>,
+    coordinator: Option<Arc<workspace_materialization::WorkspaceMaterializationCoordinator>>,
+}
+
+fn run_inline_project_link(
+    link: InlineProjectLink,
+    sri: &str,
+    object: &lpm_store::v2::ExtractedObject,
+    store_v2: &lpm_store::v2::Store,
+) -> Result<Option<V2LinkTaskResult>, LpmError> {
+    let mut target_with_fresh = (*link.target).clone();
+    target_with_fresh.source_sri = sri.to_owned();
+    target_with_fresh.fresh_object = Some(object.clone());
+    // Claim single-flight ownership *after* extraction succeeds (with
+    // `fresh_object` populated so `no_optional_peers` is accurate), so fetch
+    // failures never poison sibling workspace members and cancelled workspace
+    // rollbacks never race with inline link materialization.
+    let workspace_claim = match link.coordinator.as_deref() {
+        Some(coordinator) => {
+            let Some(claim) =
+                coordinator.try_claim_inline_link(&link.plan, &target_with_fresh, store_v2)
+            else {
+                return Ok(None);
+            };
+            Some(claim)
+        }
+        None => None,
+    };
+    let link_start = std::time::Instant::now();
+    let result = lpm_linker::v2::link_v2_one_with_timings(&link.plan, &target_with_fresh, store_v2);
+    match result {
+        Ok((materialized, freshly_populated, link_timings)) => {
+            let ms = link_start.elapsed().as_millis();
+            if let Some(claim) = workspace_claim {
+                claim.complete(Ok(workspace_materialization::LinkMaterialization {
+                    materialized: materialized.clone(),
+                    freshly_populated,
+                    ms,
+                    timings: link_timings,
+                    waits: super::timing::LinkTaskWaits::default(),
+                }));
+            }
+            Ok(Some(V2LinkTaskResult {
+                materialized,
+                freshly_populated,
+                ms,
+                timings: link_timings,
+                waits: super::timing::LinkTaskWaits::default(),
+                joined: false,
+            }))
+        }
+        Err(err) => {
+            let err = match workspace_claim {
+                Some(claim) => claim.complete_err(err),
+                None => err,
+            };
+            Err(err)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn store_downloaded_registry_tarball(
     downloaded: lpm_registry::AdaptiveDownloadedTarball,
@@ -7162,10 +7230,7 @@ async fn store_downloaded_registry_tarball(
     fetch_extract_limiter: &FetchExtractLimiter,
     final_url: String,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-    inline_project_link: Option<(
-        Arc<lpm_linker::v2::LinkPlanV2>,
-        Arc<lpm_linker::v2::V2Target>,
-    )>,
+    inline_project_link: Option<InlineProjectLink>,
 ) -> Result<RegistryFetchOutcome, LpmError> {
     let (extract_permit, extract_permit_wait_ms) = handoff_file_download_to_extract(
         permit,
@@ -7234,31 +7299,8 @@ async fn store_downloaded_registry_tarball(
                 // a second `spawn_blocking` dispatch and Tokio channel hop.
                 // Return the link `Result` separately so link-stage errors are
                 // never misclassified by `annotate_tarball_extraction_error`.
-                let inline_link_result = if let Some((plan, target)) = inline_project_link {
-                    let mut target_with_fresh = (*target).clone();
-                    target_with_fresh.source_sri = sri.clone();
-                    target_with_fresh.fresh_object = Some(object.clone());
-                    let link_start = std::time::Instant::now();
-                    Some(
-                        lpm_linker::v2::link_v2_one_with_timings(
-                            &plan,
-                            &target_with_fresh,
-                            &store_v2,
-                        )
-                        .map(
-                            |(materialized, freshly_populated, link_timings)| V2LinkTaskResult {
-                                materialized,
-                                freshly_populated,
-                                ms: link_start.elapsed().as_millis(),
-                                timings: link_timings,
-                                waits: super::timing::LinkTaskWaits::default(),
-                                joined: false,
-                            },
-                        ),
-                    )
-                } else {
-                    None
-                };
+                let inline_link_result = inline_project_link
+                    .map(|link| run_inline_project_link(link, &sri, &object, &store_v2));
                 return Ok((
                     (timings, Some(object), None, inline_link_result, sri),
                     integrity_ms,
@@ -7303,7 +7345,7 @@ async fn store_downloaded_registry_tarball(
                 false,
             )
         })?;
-    let inline_link = inline_link_result.transpose()?;
+    let inline_link = inline_link_result.transpose()?.flatten();
 
     let mut timings = TaskTimings::from_stage(
         queue_wait_ms,
@@ -7410,10 +7452,7 @@ async fn spool_open_registry_response_and_store(
     permit: impl Send,
     fetch_extract_limiter: &FetchExtractLimiter,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-    inline_project_link: Option<(
-        Arc<lpm_linker::v2::LinkPlanV2>,
-        Arc<lpm_linker::v2::V2Target>,
-    )>,
+    inline_project_link: Option<InlineProjectLink>,
 ) -> Result<RegistryFetchOutcome, LpmError> {
     let download_start = std::time::Instant::now();
     let downloaded = request
@@ -7507,10 +7546,7 @@ async fn fetch_and_store_legacy_inner(
     fetch_extract_limiter: &FetchExtractLimiter,
     install_accounting: ManagedInstallAccounting,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-    inline_project_link: Option<(
-        Arc<lpm_linker::v2::LinkPlanV2>,
-        Arc<lpm_linker::v2::V2Target>,
-    )>,
+    inline_project_link: Option<InlineProjectLink>,
 ) -> Result<RegistryFetchOutcome, LpmError> {
     use std::sync::atomic::Ordering;
 
@@ -7831,6 +7867,7 @@ struct V2StreamInput<'a> {
     queue_wait_ms: u128,
     url_lookup_ms: u128,
     download_headers_ms: u128,
+    inline_project_link: Option<InlineProjectLink>,
 }
 
 /// Adapts a response body for a blocking reader. The returned flag is set
@@ -7888,13 +7925,21 @@ where
 struct V2StreamFailure {
     error: TarballBodyError,
     key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    inline_project_link: Option<InlineProjectLink>,
 }
 
-impl From<V2StreamFailure> for LpmError {
-    fn from(failure: V2StreamFailure) -> Self {
+impl From<Box<V2StreamFailure>> for LpmError {
+    fn from(failure: Box<V2StreamFailure>) -> Self {
         failure.error.into()
     }
 }
+
+type V2StreamSuccess = (
+    String,
+    TaskTimings,
+    lpm_store::v2::ExtractedObject,
+    Option<V2LinkTaskResult>,
+);
 
 #[tracing::instrument(
     target = "lpm_install_timeline",
@@ -7904,7 +7949,7 @@ impl From<V2StreamFailure> for LpmError {
 )]
 async fn extract_v2_registry_response(
     input: V2StreamInput<'_>,
-) -> Result<(String, TaskTimings, lpm_store::v2::ExtractedObject), V2StreamFailure> {
+) -> Result<V2StreamSuccess, Box<V2StreamFailure>> {
     use tokio_util::io::{StreamReader, SyncIoBridge};
 
     let V2StreamInput {
@@ -7920,19 +7965,22 @@ async fn extract_v2_registry_response(
         queue_wait_ms,
         url_lookup_ms,
         download_headers_ms,
+        inline_project_link,
     } = input;
     let html_content_type = response_is_html(&response);
     tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
-    let fatal = |error: LpmError| V2StreamFailure {
-        error: TarballBodyError::Fatal(error),
-        key_guard: None,
-    };
     let admission = acquire_v2_streaming_extract_admission(
         fetch_extract_limiter,
         v2_streaming_extract_weight(unpacked_size),
     )
     .await
-    .map_err(fatal)?;
+    .map_err(|error| {
+        Box::new(V2StreamFailure {
+            error: TarballBodyError::Fatal(error),
+            key_guard: None,
+            inline_project_link: None,
+        })
+    })?;
     let V2StreamingExtractAdmission {
         base_permit,
         mut supplemental_permit,
@@ -7978,8 +8026,19 @@ async fn extract_v2_registry_response(
                 || cancel_decoder_input.cancel(),
             );
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
-            let retained_key_guard = if result.is_err() { key_guard } else { None };
-            (result, retained_key_guard)
+            match result {
+                Ok((object, computed_sri, stage)) => {
+                    let inline_link_result = inline_project_link.map(|link| {
+                        run_inline_project_link(link, &computed_sri, &object, &store_v2)
+                    });
+                    (
+                        Ok((object, computed_sri, stage, inline_link_result)),
+                        None,
+                        None,
+                    )
+                }
+                Err(error) => (Err(error), key_guard, inline_project_link),
+            }
         },
     );
     // On <=4-vCPU hosts (`permits == 4` and 1 streaming lane), keep the
@@ -8050,27 +8109,43 @@ async fn extract_v2_registry_response(
     let final_acquired_weight = acquired_weight.saturating_add(supplemental.upgraded);
     tracing::event!(name: "await_resume", target: "lpm_install_timeline", tracing::Level::DEBUG, success = joined.is_ok());
     let joined = joined.map_err(|error| {
-        fatal(LpmError::Internal(format!(
-            "streaming object extract task: {error}"
-        )))
+        Box::new(V2StreamFailure {
+            error: TarballBodyError::Fatal(LpmError::Internal(format!(
+                "streaming object extract task: {error}"
+            ))),
+            key_guard: None,
+            inline_project_link: None,
+        })
     });
     let _ = cancellation_guard.disarm();
-    let (result, key_guard) = joined?;
-    let (object, computed_sri, stage) = result.map_err(|error| {
+    let (result, key_guard, returned_inline_link) = joined?;
+    let (object, computed_sri, stage, inline_link_result) = result.map_err(|error| {
         if body_interrupted.load(std::sync::atomic::Ordering::Acquire) {
-            V2StreamFailure {
+            Box::new(V2StreamFailure {
                 error: TarballBodyError::Transport(error),
                 key_guard,
-            }
+                inline_project_link: returned_inline_link,
+            })
         } else {
             let annotated =
                 annotate_tarball_extraction_error(error, &package_label, url, html_content_type);
-            V2StreamFailure {
+            Box::new(V2StreamFailure {
                 error: TarballBodyError::Fatal(annotated),
                 key_guard,
-            }
+                inline_project_link: None,
+            })
         }
     })?;
+    let inline_link = inline_link_result
+        .transpose()
+        .map_err(|error| {
+            Box::new(V2StreamFailure {
+                error: TarballBodyError::Fatal(error),
+                key_guard: None,
+                inline_project_link: None,
+            })
+        })?
+        .flatten();
     let pipeline_wall_ms = pipeline_start.elapsed().as_millis();
     let stream_body_wall_ms =
         u128::from(download_elapsed_ms.load(std::sync::atomic::Ordering::Relaxed));
@@ -8091,7 +8166,7 @@ async fn extract_v2_registry_response(
         supplemental.expired,
         supplemental.yields,
     );
-    Ok((computed_sri, timings, object))
+    Ok((computed_sri, timings, object, inline_link))
 }
 
 /// Fetches a registry package along the path that suits it: streamed when
@@ -8168,10 +8243,7 @@ pub(super) async fn fetch_and_store_registry_with_fused_spec(
     v2_streaming_eligibility: V2StreamingEligibility<'_>,
     key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-    inline_project_link: Option<(
-        Arc<lpm_linker::v2::LinkPlanV2>,
-        Arc<lpm_linker::v2::V2Target>,
-    )>,
+    inline_project_link: Option<InlineProjectLink>,
 ) -> Result<RegistryFetchOutcome, LpmError> {
     if streaming_fetch && let Some(target) = stream_target(store_v2, v2_streaming_eligibility) {
         return Box::pin(fetch_and_store_streaming_inner(
@@ -8278,10 +8350,7 @@ async fn fetch_and_store_streaming_inner(
     install_accounting: ManagedInstallAccounting,
     key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-    inline_project_link: Option<(
-        Arc<lpm_linker::v2::LinkPlanV2>,
-        Arc<lpm_linker::v2::V2Target>,
-    )>,
+    inline_project_link: Option<InlineProjectLink>,
 ) -> Result<RegistryFetchOutcome, LpmError> {
     use std::sync::atomic::Ordering;
 
@@ -8452,19 +8521,31 @@ async fn fetch_and_store_streaming_inner(
             queue_wait_ms,
             url_lookup_ms,
             download_headers_ms,
+            inline_project_link,
         })
         .await;
         drop(streaming_slot);
         let failure = match outcome {
-            Ok((computed_sri, timings, object)) => {
-                return Ok((computed_sri, timings, final_url, Some(object), None, None));
+            Ok((computed_sri, timings, object, inline_link)) => {
+                return Ok((
+                    computed_sri,
+                    timings,
+                    final_url,
+                    Some(object),
+                    None,
+                    inline_link,
+                ));
             }
             Err(failure) => failure,
         };
         // The stream consumed the download permit, so the retry goes through
         // the file spool outside the download pool; the single streaming lane
         // bounds that to one extra connection.
-        let V2StreamFailure { error, key_guard } = failure;
+        let V2StreamFailure {
+            error,
+            key_guard,
+            inline_project_link,
+        } = *failure;
         let _key_guard = key_guard;
         let mut body_retry = TarballBodyRetry::default();
         body_retry.before_retry(error).await?;

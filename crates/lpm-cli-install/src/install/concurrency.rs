@@ -71,6 +71,7 @@ impl V2ReusablePrevalidation {
     }
 }
 
+#[derive(Debug)]
 pub(super) struct V2LinkTaskResult {
     pub(super) materialized: MaterializedPackage,
     pub(super) freshly_populated: bool,

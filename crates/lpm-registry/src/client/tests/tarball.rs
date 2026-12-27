@@ -1186,7 +1186,12 @@ async fn adaptive_download_keeps_small_tarballs_in_memory_and_spills_oversized_t
     let routes = crate::route::RouteTable::from_mode_only(crate::route::RouteMode::Direct);
 
     let small_body = b"small-tarball-payload".to_vec();
-    let large_body = vec![0xAB; (effective_max_in_memory_tarball_bytes() as usize) + 1024];
+    let large_body = vec![
+        0xAB;
+        (crate::client::tarball::effective_large_slot_in_memory_tarball_bytes()
+            as usize)
+            + 1024
+    ];
 
     Mock::given(method("GET"))
         .and(path("/small.tgz"))
