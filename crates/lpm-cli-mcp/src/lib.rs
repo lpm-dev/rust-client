@@ -788,6 +788,40 @@ fn existing_writable_config(path: &Path) -> Result<bool, LpmError> {
     Ok(true)
 }
 
+fn existing_readable_config(path: &Path) -> Result<bool, LpmError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    if lpm_common::is_symlink_or_junction(&metadata) {
+        let target_metadata = match std::fs::metadata(path) {
+            Ok(target_metadata) => target_metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(LpmError::Mcp(format!(
+                    "MCP config at {} is a dangling symlink and must resolve to a regular file",
+                    path.display()
+                )));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if !target_metadata.is_file() {
+            return Err(LpmError::Mcp(format!(
+                "MCP config at {} must resolve to a regular file",
+                path.display()
+            )));
+        }
+        return Ok(true);
+    }
+    if !metadata.is_file() {
+        return Err(LpmError::Mcp(format!(
+            "MCP config at {} must be a regular file",
+            path.display()
+        )));
+    }
+    Ok(true)
+}
+
 fn write_config(path: &Path, config: &Value) -> Result<(), LpmError> {
     existing_writable_config(path)?;
     if let Some(parent) = path.parent() {
@@ -1008,7 +1042,7 @@ fn status_for_editors(editors: &[EditorConfig]) -> Vec<Value> {
             None => continue,
         };
 
-        match existing_writable_config(path) {
+        match existing_readable_config(path) {
             Ok(true) => {}
             Ok(false) => {
                 results.push(serde_json::json!({
@@ -2077,6 +2111,49 @@ mod tests {
                 .is_some_and(|msg| msg.contains("regular file")),
             "dangling symlink must report an error: {:?}",
             status[0]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_for_editors_reads_live_symlinked_config_and_rejects_symlink_to_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_file = dir.path().join("dotfiles-claude.json");
+        std::fs::write(
+            &target_file,
+            r#"{"mcpServers":{"lpm-registry":{"command":"/usr/local/bin/lpm","args":["mcp","serve"]}}}"#,
+        )
+        .unwrap();
+        let live_link = dir.path().join("claude.json");
+        std::os::unix::fs::symlink(&target_file, &live_link).unwrap();
+
+        let target_dir = dir.path().join("dotfiles-dir");
+        std::fs::create_dir(&target_dir).unwrap();
+        let dir_link = dir.path().join("cursor.json");
+        std::os::unix::fs::symlink(&target_dir, &dir_link).unwrap();
+
+        let editors = vec![
+            test_editor("Claude", live_link, "mcpServers"),
+            test_editor("Cursor", dir_link, "mcpServers"),
+        ];
+
+        let status = status_for_editors(&editors);
+        assert_eq!(status.len(), 2);
+        assert_eq!(status[0]["config_exists"], true);
+        assert_eq!(status[0]["servers"], serde_json::json!(["lpm-registry"]));
+        assert!(
+            status[0].get("error").is_none(),
+            "live symlink to regular config must not report error: {:?}",
+            status[0]
+        );
+
+        assert_eq!(status[1]["config_exists"], false);
+        assert!(
+            status[1]["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("regular file")),
+            "symlink to directory must report an error: {:?}",
+            status[1]
         );
     }
 }

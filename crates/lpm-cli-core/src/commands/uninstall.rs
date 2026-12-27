@@ -359,11 +359,28 @@ fn parse_posix_single_quoted_token(input: &str) -> Option<(String, &str)> {
     }
 }
 
-/// Extract the target script path only when `content` matches one of LPM's
-/// exact generated Unix `#!/bin/sh` bin wrapper templates, so custom user-owned
-/// shell scripts in `node_modules/.bin` are never deleted.
 #[cfg(unix)]
-fn generated_unix_bin_wrapper_target(content: &str, bin_dir: &Path) -> Option<PathBuf> {
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedUnixWrapperInvocation {
+    Direct,
+    Shebang {
+        interpreter: String,
+        arg: Option<String>,
+    },
+}
+
+#[cfg(unix)]
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedUnixBinWrapper {
+    target: PathBuf,
+    invocation: ParsedUnixWrapperInvocation,
+}
+
+/// Parse the target script path and invocation only when `content` matches one
+/// of LPM's exact generated Unix `#!/bin/sh` bin wrapper templates, so custom
+/// user-owned shell scripts in `node_modules/.bin` are never deleted.
+#[cfg(unix)]
+fn parse_generated_unix_bin_wrapper(content: &str, bin_dir: &Path) -> Option<ParsedUnixBinWrapper> {
     const SYMLINK_BASEDIR_LINES: &[&str] = &[
         "p=\"$0\"",
         "while [ -L \"$p\" ]; do",
@@ -452,37 +469,95 @@ fn generated_unix_bin_wrapper_target(content: &str, bin_dir: &Path) -> Option<Pa
         rest = after.strip_prefix(' ')?;
     };
 
-    match prefix_tokens.as_slice() {
-        [] => {
+    let mut tokens = prefix_tokens.into_iter();
+    let invocation = match (tokens.next(), tokens.next()) {
+        (None, None) => {
             if !allows_direct {
                 return None;
             }
+            ParsedUnixWrapperInvocation::Direct
         }
-        [interpreter] => {
-            if !is_valid_unix_shebang_interpreter(interpreter) {
+        (Some(interpreter), None) => {
+            if interpreter.is_empty() || interpreter.chars().any(char::is_whitespace) {
                 return None;
             }
+            ParsedUnixWrapperInvocation::Shebang {
+                interpreter,
+                arg: None,
+            }
         }
-        [interpreter, arg] => {
-            if !is_valid_unix_shebang_interpreter(interpreter)
+        (Some(interpreter), Some(arg)) => {
+            if interpreter.is_empty()
+                || interpreter.chars().any(char::is_whitespace)
                 || arg.is_empty()
                 || arg.trim() != arg
                 || arg.contains(['\r', '\n'])
             {
                 return None;
             }
+            ParsedUnixWrapperInvocation::Shebang {
+                interpreter,
+                arg: Some(arg),
+            }
         }
-        _ => return None,
-    }
+        (None, Some(_)) => return None,
+    };
 
-    Some(target)
+    Some(ParsedUnixBinWrapper { target, invocation })
 }
 
 #[cfg(unix)]
-fn is_valid_unix_shebang_interpreter(interpreter: &str) -> bool {
-    interpreter.starts_with('/')
-        && interpreter.len() > 1
-        && !interpreter.chars().any(char::is_whitespace)
+fn read_target_unix_shebang(target: &Path) -> std::io::Result<Option<(String, Option<String>)>> {
+    use std::io::Read as _;
+
+    let mut file = std::fs::File::open(target)?;
+    let mut buf = [0_u8; 512];
+    let read = file.read(&mut buf)?;
+    let bytes = &buf[..read];
+    if !bytes.starts_with(b"#!") {
+        return Ok(None);
+    }
+    let line_end = bytes.iter().position(|byte| *byte == b'\n').unwrap_or(read);
+    let Ok(raw_shebang) = std::str::from_utf8(&bytes[2..line_end]) else {
+        return Ok(None);
+    };
+    let shebang = raw_shebang.trim_end_matches('\r').trim();
+    let mut parts = shebang.splitn(2, char::is_whitespace);
+    let Some(interpreter) = parts.next().filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let arg = parts
+        .next()
+        .map(str::trim)
+        .filter(|arg| !arg.is_empty())
+        .map(str::to_string);
+    Ok(Some((interpreter.to_string(), arg)))
+}
+
+#[cfg(unix)]
+fn wrapper_invocation_matches_target(
+    invocation: &ParsedUnixWrapperInvocation,
+    target: &Path,
+) -> bool {
+    let ParsedUnixWrapperInvocation::Shebang { interpreter, arg } = invocation else {
+        return true;
+    };
+    let metadata = match std::fs::metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return interpreter.starts_with('/') && interpreter.len() > 1;
+        }
+        Err(_) => return false,
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    match read_target_unix_shebang(target) {
+        Ok(Some((target_interpreter, target_arg))) => {
+            interpreter == &target_interpreter && arg == &target_arg
+        }
+        Ok(None) | Err(_) => false,
+    }
 }
 
 fn remove_owned_bin_shim(
@@ -533,14 +608,18 @@ fn remove_owned_bin_shim(
             return Ok(0);
         };
         let bin_dir = shim_path.parent().unwrap_or_else(|| Path::new(""));
-        let Some(actual_abs) = generated_unix_bin_wrapper_target(&content, bin_dir) else {
+        let Some(wrapper) = parse_generated_unix_bin_wrapper(&content, bin_dir) else {
             return Ok(0);
         };
-        let Some(actual_canonical) = crate::project_fs::canonicalize_with_missing_tail(&actual_abs)
+        let Some(actual_canonical) =
+            crate::project_fs::canonicalize_with_missing_tail(&wrapper.target)
         else {
             return Ok(0);
         };
         if actual_canonical != expected_canonical {
+            return Ok(0);
+        }
+        if !wrapper_invocation_matches_target(&wrapper.invocation, &actual_canonical) {
             return Ok(0);
         }
         let freed_bytes = if track_freed_bytes { metadata.len() } else { 0 };
@@ -3411,20 +3490,19 @@ mod tests {
             "custom user wrapper with extra commands must not be treated as LPM-generated"
         );
 
-        let quoted_abs = generated_unix_bin_wrapper_target(
+        let quoted_abs = parse_generated_unix_bin_wrapper(
             "#!/bin/sh\nexec '/usr/bin/env' 'node' '/tmp/dir with '\\''quote'\\''/cli.js' \"$@\"\n",
             &bin_dir,
         );
         assert_eq!(
-            quoted_abs,
+            quoted_abs.map(|wrapper| wrapper.target),
             Some(PathBuf::from("/tmp/dir with 'quote'/cli.js"))
         );
     }
 
     #[cfg(unix)]
     #[test]
-    fn generated_unix_bin_wrapper_target_rejects_non_template_scripts_and_accepts_exact_bin_shims()
-    {
+    fn parse_generated_unix_bin_wrapper_rejects_non_template_scripts_and_accepts_exact_bin_shims() {
         let dir = tempfile::tempdir().unwrap();
         let nm = dir.path().join("node_modules");
         let bin_dir = nm.join(".bin");
@@ -3433,6 +3511,9 @@ mod tests {
         std::fs::create_dir_all(&target_dir).unwrap();
         let target_script = target_dir.join("cli.js");
         std::fs::write(&target_script, "#!/usr/bin/env node\n").unwrap();
+
+        let cap_bin =
+            cap_std::fs::Dir::open_ambient_dir(&bin_dir, cap_std::ambient_authority()).unwrap();
 
         let user_node_flags = bin_dir.join("user-node-flags");
         std::fs::write(
@@ -3443,18 +3524,98 @@ mod tests {
             ),
         )
         .unwrap();
-        let cap_bin =
-            cap_std::fs::Dir::open_ambient_dir(&bin_dir, cap_std::ambient_authority()).unwrap();
         let freed =
             remove_owned_bin_shim(&cap_bin, &user_node_flags, &target_script, true).unwrap();
         assert_eq!(freed, 0);
         assert!(
             user_node_flags.exists(),
-            "user-owned 3-token script with non-path interpreter must not be deleted"
+            "user-owned script whose interpreter/args do not match target shebang must not be deleted"
+        );
+
+        let user_abs_node_flags = bin_dir.join("user-abs-node-flags");
+        std::fs::write(
+            &user_abs_node_flags,
+            format!(
+                "#!/bin/sh\nexec '/usr/bin/node' '--trace-warnings' '{}' \"$@\"\n",
+                target_script.display()
+            ),
+        )
+        .unwrap();
+        let abs_freed =
+            remove_owned_bin_shim(&cap_bin, &user_abs_node_flags, &target_script, true).unwrap();
+        assert_eq!(abs_freed, 0);
+        assert!(
+            user_abs_node_flags.exists(),
+            "user-owned wrapper with absolute interpreter and custom flags must not be deleted when target shebang differs"
+        );
+
+        let bare_shebang_target = target_dir.join("bare-node.js");
+        std::fs::write(&bare_shebang_target, "#!node\nconsole.log('ok');\n").unwrap();
+        let bare_node_wrapper = bin_dir.join("bare-node");
+        std::fs::write(
+            &bare_node_wrapper,
+            format!(
+                "#!/bin/sh\nexec 'node' '{}' \"$@\"\n",
+                bare_shebang_target.display()
+            ),
+        )
+        .unwrap();
+        let bare_freed =
+            remove_owned_bin_shim(&cap_bin, &bare_node_wrapper, &bare_shebang_target, true)
+                .unwrap();
+        assert!(
+            bare_freed > 0,
+            "LPM-generated wrapper for non-absolute #!node shebang must be removed"
+        );
+        assert!(
+            !bare_node_wrapper.exists(),
+            "LPM-generated wrapper matching target's #!node shebang must be deleted"
+        );
+
+        let bare_node_custom_flags = bin_dir.join("bare-node-custom");
+        std::fs::write(
+            &bare_node_custom_flags,
+            format!(
+                "#!/bin/sh\nexec 'node' '--trace-warnings' '{}' \"$@\"\n",
+                bare_shebang_target.display()
+            ),
+        )
+        .unwrap();
+        let bare_custom_freed = remove_owned_bin_shim(
+            &cap_bin,
+            &bare_node_custom_flags,
+            &bare_shebang_target,
+            true,
+        )
+        .unwrap();
+        assert_eq!(bare_custom_freed, 0);
+        assert!(
+            bare_node_custom_flags.exists(),
+            "wrapper adding custom flags to a #!node target must not be deleted"
+        );
+
+        let no_shebang_target = target_dir.join("plain.js");
+        std::fs::write(&no_shebang_target, "console.log('no shebang');\n").unwrap();
+        let no_shebang_wrapper = bin_dir.join("plain-tool");
+        std::fs::write(
+            &no_shebang_wrapper,
+            format!(
+                "#!/bin/sh\nexec '/usr/bin/env' 'node' '{}' \"$@\"\n",
+                no_shebang_target.display()
+            ),
+        )
+        .unwrap();
+        let no_shebang_freed =
+            remove_owned_bin_shim(&cap_bin, &no_shebang_wrapper, &no_shebang_target, true).unwrap();
+        assert_eq!(no_shebang_freed, 0);
+        assert!(
+            no_shebang_wrapper.exists(),
+            "shebang wrapper targeting a file without a shebang must not be deleted"
         );
 
         for invalid in [
-            "#!/bin/sh\nexec 'node' '--trace-warnings' '/abs/cli.js' \"$@\"\n",
+            "#!/bin/sh\nexec '' '/abs/cli.js' \"$@\"\n",
+            "#!/bin/sh\nexec '/usr/bin/env' 'node' '--extra' '/abs/cli.js' \"$@\"\n",
             "#!/bin/sh\nexec '/abs/cli.js' \"$@\"\n",
             "#!/bin/sh\nbasedir=$(dirname \"$0\")\nNODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"\nexport NODE_PATH\nexec '/usr/bin/env' 'node' \"$basedir\"/'../my-tool/bin/cli.js' \"$@\"\n",
             "#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec '/usr/bin/env' 'node' '/abs/cli.js' \"$@\"\n",
@@ -3463,7 +3624,7 @@ mod tests {
             "#!/bin/sh\nexec \"$basedir\"/'../my-tool/bin/cli.js' '/abs/cli.js' \"$@\"\n",
         ] {
             assert_eq!(
-                generated_unix_bin_wrapper_target(invalid, &bin_dir),
+                parse_generated_unix_bin_wrapper(invalid, &bin_dir),
                 None,
                 "non-template wrapper must be rejected: {invalid:?}"
             );
@@ -3474,22 +3635,34 @@ mod tests {
             "#!/bin/sh\n{symlink_basedir}NODE_PATH=\"$basedir/..${{NODE_PATH:+:$NODE_PATH}}\"\nexport NODE_PATH\nexec \"$basedir\"/'../my-tool/bin/cli.js' \"$@\"\n"
         );
         assert_eq!(
-            generated_unix_bin_wrapper_target(&store_rel_direct, &bin_dir),
-            Some(bin_dir.join("../my-tool/bin/cli.js"))
+            parse_generated_unix_bin_wrapper(&store_rel_direct, &bin_dir),
+            Some(ParsedUnixBinWrapper {
+                target: bin_dir.join("../my-tool/bin/cli.js"),
+                invocation: ParsedUnixWrapperInvocation::Direct,
+            })
         );
 
         let store_abs_direct = "#!/bin/sh\nNODE_PATH='/proj/node_modules'${NODE_PATH:+:$NODE_PATH}\nexport NODE_PATH\nexec '/store/pkg/cli.js' \"$@\"\n";
         assert_eq!(
-            generated_unix_bin_wrapper_target(store_abs_direct, &bin_dir),
-            Some(PathBuf::from("/store/pkg/cli.js"))
+            parse_generated_unix_bin_wrapper(store_abs_direct, &bin_dir),
+            Some(ParsedUnixBinWrapper {
+                target: PathBuf::from("/store/pkg/cli.js"),
+                invocation: ParsedUnixWrapperInvocation::Direct,
+            })
         );
 
         let store_rel_shebang = format!(
             "#!/bin/sh\n{symlink_basedir}exec '/bin/sh' \"$basedir\"/'../my-tool/bin/cli.sh' \"$@\"\n"
         );
         assert_eq!(
-            generated_unix_bin_wrapper_target(&store_rel_shebang, &bin_dir),
-            Some(bin_dir.join("../my-tool/bin/cli.sh"))
+            parse_generated_unix_bin_wrapper(&store_rel_shebang, &bin_dir),
+            Some(ParsedUnixBinWrapper {
+                target: bin_dir.join("../my-tool/bin/cli.sh"),
+                invocation: ParsedUnixWrapperInvocation::Shebang {
+                    interpreter: "/bin/sh".to_string(),
+                    arg: None,
+                },
+            })
         );
     }
 }
