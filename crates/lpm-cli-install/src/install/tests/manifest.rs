@@ -1379,7 +1379,7 @@ fn save_dev_bare_reinstall_removes_shadowing_dependencies_entry_when_already_in_
         updated.get("dependencies").is_none(),
         "shadowing dependencies entry must be removed when moving to devDependencies"
     );
-    assert_eq!(updated["devDependencies"]["ms"], "^1.0.0");
+    assert_eq!(updated["devDependencies"]["ms"], "^2.0.0");
 }
 
 #[test]
@@ -1410,7 +1410,7 @@ fn save_dev_bare_reinstall_removes_shadowing_optional_entry_when_already_in_dev_
         updated.get("optionalDependencies").is_none(),
         "shadowing optionalDependencies entry must be removed when moving to devDependencies"
     );
-    assert_eq!(updated["devDependencies"]["ms"], "^2.0.0");
+    assert_eq!(updated["devDependencies"]["ms"], "^2.1.3");
 }
 
 #[test]
@@ -1504,5 +1504,32 @@ fn omit_optional_bare_reinstall_keeps_optional_only_package_out_of_dependencies(
         std::fs::read_to_string(&pkg_path).unwrap(),
         initial,
         "optional-only package must not be promoted into required dependencies on bare --omit=optional"
+    );
+}
+
+#[test]
+fn prod_and_omit_optional_bare_reinstall_keeps_optional_only_package_out_of_dependencies() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    let initial = "{\n  \"name\": \"demo\",\n  \"optionalDependencies\": {\n    \"fsevents\": \"^2.3.3\"\n  }\n}\n";
+    std::fs::write(&pkg_path, initial).unwrap();
+
+    let staged = super::super::manifest::stage_packages_to_manifest_with_omit(
+        &pkg_path,
+        &["fsevents".to_string()],
+        false,
+        crate::save_spec::SaveFlags::default(),
+        InstallOmitPolicy {
+            dev: true,
+            optional: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(staged.entries[0].dep_key, "optionalDependencies");
+    assert!(matches!(staged.entries[0].kind, StagedKind::Skipped));
+    assert_eq!(
+        std::fs::read_to_string(&pkg_path).unwrap(),
+        initial,
+        "optional-only package must not be promoted into required dependencies on bare --prod --omit=optional"
     );
 }

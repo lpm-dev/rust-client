@@ -2307,7 +2307,6 @@ pub fn try_workspace_up_to_date(
                 && (!target_dir.join("node_modules").is_dir()
                     || (store_version.uses_virtual_store()
                         && crate::install_state::owned_package_symlinks_broken(
-                            &target_dir,
                             &target_dir.join("node_modules"),
                         ))))
             || (target.rel_path != "."

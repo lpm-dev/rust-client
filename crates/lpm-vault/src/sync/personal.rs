@@ -1015,11 +1015,17 @@ pub async fn delete_personal_vault_bound_to_principal(
                 validate_expected_principal(&response, expected_principal_id)?;
             }
             SyncHttpResponse::Error { status, response }
-                if status == reqwest::StatusCode::NOT_FOUND && response.outcome == "missing" =>
+                if (status == reqwest::StatusCode::NOT_FOUND && response.outcome == "missing")
+                    || (response.outcome == "rejected"
+                        && is_delete_preflight_get_only_rejection(
+                            status,
+                            response.code.as_deref(),
+                        )) =>
             {
                 validate_expected_principal(&response, expected_principal_id)?;
             }
             SyncHttpResponse::Error { status, response } => {
+                validate_expected_principal(&response, expected_principal_id)?;
                 let message = response
                     .error
                     .unwrap_or_else(|| format!("server error: {status}"));
@@ -1070,6 +1076,18 @@ pub async fn delete_personal_vault_bound_to_principal(
             })
         }
     }
+}
+
+// DELETE allows lapsed Pro plans and legacy crypto vaults even when GET ?versionOnly=true rejects them.
+fn is_delete_preflight_get_only_rejection(status: reqwest::StatusCode, code: Option<&str>) -> bool {
+    matches!(
+        (status, code),
+        (reqwest::StatusCode::FORBIDDEN, Some("vault_plan_required"))
+            | (
+                reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+                Some("vault_stored_crypto_version_invalid")
+            )
+    )
 }
 
 fn validate_expected_principal(
@@ -3067,5 +3085,268 @@ mod tests {
         .await
         .expect_err("post-DELETE principal mismatch must still fail closed");
         assert!(err.to_string().contains("bound to a different account"));
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn delete_personal_vault_allows_lapsed_pro_and_legacy_crypto_only_when_principal_matches()
+    {
+        let _guard = env_lock_guard();
+        let _isolated = IsolatedVaultKeyEnv::new();
+        let server = MockServer::start().await;
+
+        // 1. Signed 403 vault_plan_required with matching principal proceeds to DELETE.
+        let matching_lapsed_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "expected-principal",
+            "callerUserId": "expected-principal",
+            "vaultId": "vault-delete-lapsed-pro-ok",
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-lapsed-pro-ok/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(signed_envelope_response(
+                403,
+                "vault.inspect",
+                "rejected",
+                matching_lapsed_binding.clone(),
+                serde_json::json!({
+                    "code": "vault_plan_required",
+                    "message": "Env sync requires a Pro plan",
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-lapsed-pro-ok/sync"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.delete",
+                "committed",
+                matching_lapsed_binding,
+                serde_json::json!({ "retainedRevision": 4 }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let deleted = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-lapsed-pro-ok",
+            Some("expected-principal"),
+        )
+        .await
+        .expect("signed 403 vault_plan_required with matching principal must proceed to DELETE");
+        assert!(deleted);
+
+        // 2. Signed 403 vault_plan_required with mismatched principal aborts with 0 DELETEs.
+        let mismatched_lapsed_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "other-principal",
+            "callerUserId": "other-principal",
+            "vaultId": "vault-delete-lapsed-pro-mismatch",
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-lapsed-pro-mismatch/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(signed_envelope_response(
+                403,
+                "vault.inspect",
+                "rejected",
+                mismatched_lapsed_binding.clone(),
+                serde_json::json!({
+                    "code": "vault_plan_required",
+                    "message": "Env sync requires a Pro plan",
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-lapsed-pro-mismatch/sync"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.delete",
+                "committed",
+                mismatched_lapsed_binding,
+                serde_json::json!({ "retainedRevision": 4 }),
+            ))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-lapsed-pro-mismatch",
+            Some("expected-principal"),
+        )
+        .await
+        .expect_err("signed 403 vault_plan_required with mismatched principal must abort");
+        assert!(err.to_string().contains("bound to a different account"));
+
+        // 3. Signed 500 vault_stored_crypto_version_invalid with matching principal proceeds to DELETE.
+        let matching_legacy_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "expected-principal",
+            "callerUserId": "expected-principal",
+            "vaultId": "vault-delete-legacy-crypto-ok",
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-legacy-crypto-ok/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(signed_envelope_response(
+                500,
+                "vault.inspect",
+                "rejected",
+                matching_legacy_binding.clone(),
+                serde_json::json!({
+                    "code": "vault_stored_crypto_version_invalid",
+                    "message": "Stored env payload has an unsupported crypto version",
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-legacy-crypto-ok/sync"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.delete",
+                "committed",
+                matching_legacy_binding,
+                serde_json::json!({ "retainedRevision": 2 }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let deleted = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-legacy-crypto-ok",
+            Some("expected-principal"),
+        )
+        .await
+        .expect(
+            "signed 500 vault_stored_crypto_version_invalid with matching principal must proceed to DELETE",
+        );
+        assert!(deleted);
+
+        // 4. Signed 500 vault_stored_crypto_version_invalid with mismatched principal aborts with 0 DELETEs.
+        let mismatched_legacy_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "other-principal",
+            "callerUserId": "other-principal",
+            "vaultId": "vault-delete-legacy-crypto-mismatch",
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-legacy-crypto-mismatch/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(signed_envelope_response(
+                500,
+                "vault.inspect",
+                "rejected",
+                mismatched_legacy_binding.clone(),
+                serde_json::json!({
+                    "code": "vault_stored_crypto_version_invalid",
+                    "message": "Stored env payload has an unsupported crypto version",
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-legacy-crypto-mismatch/sync"))
+            .respond_with(signed_envelope_response(
+                200,
+                "vault.delete",
+                "committed",
+                mismatched_legacy_binding,
+                serde_json::json!({ "retainedRevision": 2 }),
+            ))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-legacy-crypto-mismatch",
+            Some("expected-principal"),
+        )
+        .await
+        .expect_err(
+            "signed 500 vault_stored_crypto_version_invalid with mismatched principal must abort",
+        );
+        assert!(err.to_string().contains("bound to a different account"));
+
+        // 5. Unsigned 401 and unrelated signed 500 vault_internal_error abort with 0 DELETEs.
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-unauth/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(ResponseTemplate::new(401).set_body_json(serde_json::json!({
+                "error": "Unauthorized"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-unauth/sync"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-unauth",
+            Some("expected-principal"),
+        )
+        .await
+        .expect_err("unsigned 401 on preflight must abort before DELETE");
+        assert!(err.is_unauthorized());
+
+        let internal_err_binding = serde_json::json!({
+            "scope": "personal",
+            "principalId": "expected-principal",
+            "callerUserId": "expected-principal",
+            "vaultId": "vault-delete-internal-err",
+        });
+        Mock::given(method("GET"))
+            .and(path("/api/vaults/vault-delete-internal-err/sync"))
+            .and(query_param("versionOnly", "true"))
+            .respond_with(signed_envelope_response(
+                500,
+                "vault.inspect",
+                "rejected",
+                internal_err_binding,
+                serde_json::json!({
+                    "code": "vault_internal_error",
+                    "message": "Unable to read the env project",
+                }),
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/vaults/vault-delete-internal-err/sync"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let err = delete_personal_vault_bound_to_principal(
+            &server.uri(),
+            "auth-token",
+            "vault-delete-internal-err",
+            Some("expected-principal"),
+        )
+        .await
+        .expect_err("non-GET-only signed 500 rejection must abort before DELETE");
+        assert!(err.has_http_code(500, "vault_internal_error"));
     }
 }

@@ -408,7 +408,7 @@ fn stage_packages_with_catalog_policy(
             "devDependencies"
         } else if in_optional
             && (!omit_policy.optional
-                || (!in_deps && !in_dev && !omit_policy.dev && is_bare_reinstall && !force_rewrite))
+                || (!in_deps && !in_dev && is_bare_reinstall && !force_rewrite))
         {
             "optionalDependencies"
         } else if in_deps {
@@ -508,9 +508,18 @@ fn stage_packages_with_catalog_policy(
         }
 
         // Tier 2: bare reinstall moving sections or preserving source specs.
-        let effective_existing = existing_spec_in_target
-            .as_deref()
-            .or(moved_existing_spec.as_deref());
+        // Moving into devDependencies removes higher-precedence siblings
+        // (optionalDependencies > dependencies), so their range wins over a
+        // previously shadowed devDependencies entry.
+        let effective_existing = if save_dev && moved_existing_spec.is_some() {
+            moved_existing_spec
+                .as_deref()
+                .or(existing_spec_in_target.as_deref())
+        } else {
+            existing_spec_in_target
+                .as_deref()
+                .or(moved_existing_spec.as_deref())
+        };
         let preserve_source = if is_bare_reinstall && force_rewrite {
             effective_existing
                 .map(|spec| {
@@ -527,7 +536,7 @@ fn stage_packages_with_catalog_policy(
             && let Some(kept_spec) = effective_existing
             && (!force_rewrite || preserve_source)
         {
-            if existing_spec_in_target.is_none() {
+            if existing_spec_in_target.as_deref() != Some(kept_spec) {
                 ensure_dep_section_object(&mut doc, dep_key)?;
                 doc[dep_key][&name] = serde_json::Value::String(kept_spec.to_string());
                 doc_mutated = true;
