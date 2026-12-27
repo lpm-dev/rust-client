@@ -2422,16 +2422,7 @@ fn load_subdir_ignore_tolerant(
     let Some(name) = preferred_ignore_file(directory)? else {
         return Ok(None);
     };
-    match load_cap_ignore(directory, relative_dir, name) {
-        Ok(ignore) => Ok(ignore),
-        Err(error) => {
-            tracing::warn!(
-                "ignoring malformed publish ignore file {}: {error}",
-                relative_dir.join(name).display()
-            );
-            Ok(None)
-        }
-    }
+    load_cap_ignore_inner(directory, relative_dir, name, true)
 }
 
 fn collect_explicit_matches(
@@ -2920,6 +2911,7 @@ fn collect_implicit_directory(
         let display_name = name.to_string_lossy();
         if is_directory {
             if listed_in(&display_name, IGNORE_DIRS)
+                || is_npm_default_excluded_entry(&display_name, true)
                 || depth == 0 && is_authored_skill_namespace_path(&relative)
                 || is_npm_strict_exclusion(&portable_relative(&relative))
             {
@@ -2978,6 +2970,15 @@ fn load_cap_ignore(
     relative_dir: &Path,
     name: &str,
 ) -> Result<Option<ignore::gitignore::Gitignore>, LpmError> {
+    load_cap_ignore_inner(directory, relative_dir, name, false)
+}
+
+fn load_cap_ignore_inner(
+    directory: &Dir,
+    relative_dir: &Path,
+    name: &str,
+    skip_invalid_globs: bool,
+) -> Result<Option<ignore::gitignore::Gitignore>, LpmError> {
     let Some(metadata) = safe_cap_metadata(directory, Path::new(name))? else {
         return Ok(None);
     };
@@ -2999,14 +3000,20 @@ fn load_cap_ignore(
         } else {
             line
         };
-        builder
-            .add_line(Some(display_path.clone()), line)
-            .map_err(|error| {
-                LpmError::Publish(format!(
-                    "invalid publish ignore rule in {}: {error}",
-                    display_path.display()
-                ))
-            })?;
+        if let Err(error) = builder.add_line(Some(display_path.clone()), line) {
+            if skip_invalid_globs {
+                tracing::warn!(
+                    "skipping invalid publish ignore rule in {} line {}: {error}",
+                    display_path.display(),
+                    index + 1
+                );
+                continue;
+            }
+            return Err(LpmError::Publish(format!(
+                "invalid publish ignore rule in {}: {error}",
+                display_path.display()
+            )));
+        }
     }
     builder.build().map(Some).map_err(|error| {
         LpmError::Publish(format!(
@@ -10704,5 +10711,112 @@ mod tests {
             fields["versions"]["1.0.0"].get("readme"),
             Some(&serde_json::json!("# Readme\n"))
         );
+    }
+
+    #[test]
+    fn nested_npmignore_read_and_utf8_errors_fail_closed_under_explicit_files() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "pack-fail-closed",
+            "version": "1.0.0",
+            "files": ["dist/"]
+        });
+        std::fs::create_dir_all(root.path().join("dist/sub")).unwrap();
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(root.path().join("dist/sub/secret.txt"), "top-secret").unwrap();
+        std::fs::write(root.path().join("dist/sub/.npmignore"), [0xff, 0xfe, 0xfd]).unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        assert!(
+            collect_package_files_with_root(&pkg, &source, Some(&root_canon)).is_err(),
+            "invalid UTF-8 nested .npmignore must fail closed rather than publishing ignored files"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let ignore_path = root.path().join("dist/sub/.npmignore");
+            std::fs::write(&ignore_path, "secret.txt\n").unwrap();
+            std::fs::set_permissions(&ignore_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let unreadable = std::fs::read(&ignore_path).is_err();
+            let result = collect_package_files_with_root(&pkg, &source, Some(&root_canon));
+            std::fs::set_permissions(&ignore_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            if unreadable {
+                assert!(
+                    result.is_err(),
+                    "unreadable nested .npmignore must fail closed: {result:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_npmignore_skips_malformed_glob_line_while_retaining_valid_exclusions() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "pack-malformed-glob",
+            "version": "1.0.0",
+            "files": ["dist/"]
+        });
+        std::fs::create_dir_all(root.path().join("dist/sub")).unwrap();
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(
+            root.path().join("dist/sub/.npmignore"),
+            "{a,b\nsecret.txt\n",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("dist/sub/secret.txt"), "top-secret").unwrap();
+        std::fs::write(
+            root.path().join("dist/sub/public.js"),
+            "export const ok = 1;\n",
+        )
+        .unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let files = collect_package_files_with_root(&pkg, &source, Some(&root_canon)).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            !paths.contains(&"dist/sub/secret.txt"),
+            "valid exclusion rule must still apply when another line has invalid glob syntax: {paths:?}"
+        );
+        assert!(paths.contains(&"dist/sub/public.js"), "{paths:?}");
+    }
+
+    #[test]
+    fn implicit_publish_excludes_npm_default_junk_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let pkg = serde_json::json!({
+            "name": "pack-implicit-junk",
+            "version": "1.0.0"
+        });
+        for dir in ["src", "._junk", "old.orig", ".DS_Store", ".cache.swp"] {
+            std::fs::create_dir_all(root.path().join(dir)).unwrap();
+        }
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+        std::fs::write(root.path().join("src/index.js"), "export const a = 1;\n").unwrap();
+        std::fs::write(root.path().join("._junk/hidden.js"), "junk").unwrap();
+        std::fs::write(root.path().join("old.orig/backup.js"), "junk").unwrap();
+        std::fs::write(root.path().join(".DS_Store/meta.js"), "junk").unwrap();
+        std::fs::write(root.path().join(".cache.swp/tmp.js"), "junk").unwrap();
+
+        let root_canon = root.path().canonicalize().unwrap();
+        let source = open_tarball_source_root(&root_canon).unwrap();
+        let files = collect_package_files_with_root(&pkg, &source, Some(&root_canon)).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"src/index.js"), "{paths:?}");
+        for excluded in [
+            "._junk/hidden.js",
+            "old.orig/backup.js",
+            ".DS_Store/meta.js",
+            ".cache.swp/tmp.js",
+        ] {
+            assert!(
+                !paths.contains(&excluded),
+                "implicit publish must exclude default junk directory file {excluded}: {paths:?}"
+            );
+        }
     }
 }

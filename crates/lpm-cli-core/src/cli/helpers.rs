@@ -284,6 +284,7 @@ fn hoist_bundle_flags_before_positionals(args: &mut Vec<std::ffi::OsString>) {
             }
             if let Some(width) = bundle_flag_width(token)
                 && cursor + width <= args.len()
+                && (width == 1 || args[cursor + 1].as_os_str() != std::ffi::OsStr::new("--"))
             {
                 let end = cursor + width;
                 hoisted.extend_from_slice(&args[cursor..end]);
@@ -2482,6 +2483,19 @@ mod tests {
                     "trailing --out-dir without a value must not swallow src/a.js"
                 );
                 assert_eq!(args.args, vec!["src/a.js", "--out-dir"]);
+            }
+            _ => panic!("expected Bundle command"),
+        }
+
+        let boundary = parse(&["lpm", "bundle", "src/a.js", "--out-dir", "--", "--json"]);
+        assert!(
+            !boundary.json,
+            "--out-dir before -- must not swallow -- and hoist --json past --"
+        );
+        match boundary.command {
+            Some(Commands::Bundle(args)) => {
+                assert!(args.out_dir.is_none());
+                assert_eq!(args.args, vec!["src/a.js", "--out-dir", "--", "--json"]);
             }
             _ => panic!("expected Bundle command"),
         }

@@ -549,7 +549,7 @@ fn upsert_managed_hosts_block(
     let newline = preferred_newline(content);
     let without_existing = remove_managed_hosts_block(content, block_id)?;
     let block = render_managed_hosts_block(block_id, hosts, newline);
-    if without_existing.trim_matches(['\r', '\n']).is_empty() {
+    if without_existing.is_empty() {
         return Ok(block);
     }
     let mut out = without_existing;
@@ -1401,6 +1401,24 @@ mod tests {
         let updated_again = upsert_managed_hosts_block(&restored, "proj-1", &hosts).unwrap();
         let restored_again = remove_managed_hosts_block(&updated_again, "proj-1").unwrap();
         assert_eq!(restored_again, original);
+    }
+
+    #[test]
+    fn hosts_upsert_and_remove_preserve_pure_newline_hosts_files() {
+        let hosts = vec!["app.test".to_string()];
+
+        for original in ["", "\n", "\n\n", "\r\n", "\r\n\r\n"] {
+            let updated = upsert_managed_hosts_block(original, "proj-1", &hosts).unwrap();
+            let restored = remove_managed_hosts_block(&updated, "proj-1").unwrap();
+            assert_eq!(
+                restored, original,
+                "pure-newline hosts file {original:?} must round-trip cleanly (updated: {updated:?})"
+            );
+
+            let updated_again = upsert_managed_hosts_block(&restored, "proj-1", &hosts).unwrap();
+            let restored_again = remove_managed_hosts_block(&updated_again, "proj-1").unwrap();
+            assert_eq!(restored_again, original);
+        }
     }
 
     #[cfg(windows)]

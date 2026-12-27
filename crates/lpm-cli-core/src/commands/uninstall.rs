@@ -374,62 +374,115 @@ fn generated_unix_bin_wrapper_target(content: &str, bin_dir: &Path) -> Option<Pa
         "basedir=$(CDPATH= cd -- \"$(dirname -- \"$p\")\" && pwd)",
     ];
 
-    let lines: Vec<&str> = content.lines().collect();
+    let body = content.strip_suffix('\n')?;
+    let lines: Vec<&str> = body.split('\n').collect();
     if lines.first().copied() != Some("#!/bin/sh") {
         return None;
     }
-    let mut idx = 1usize;
-    if lines.get(idx).copied() == Some("basedir=$(dirname \"$0\")") {
-        idx += 1;
-    } else if lines.get(idx..idx + SYMLINK_BASEDIR_LINES.len()) == Some(SYMLINK_BASEDIR_LINES) {
-        idx += SYMLINK_BASEDIR_LINES.len();
-    }
-    if let Some(node_path_line) = lines.get(idx).copied()
-        && node_path_line.starts_with("NODE_PATH=")
-    {
-        let valid_node_path =
-            if node_path_line == "NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"" {
+
+    let (expects_relative_target, allows_direct, exec_idx) =
+        if lines.get(1).copied() == Some("basedir=$(dirname \"$0\")") {
+            (true, false, 2usize)
+        } else if lines.get(1..1 + SYMLINK_BASEDIR_LINES.len()) == Some(SYMLINK_BASEDIR_LINES) {
+            let mut idx = 1 + SYMLINK_BASEDIR_LINES.len();
+            let has_node_path = if lines.get(idx).copied()
+                == Some("NODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"")
+            {
+                if lines.get(idx + 1).copied() != Some("export NODE_PATH") {
+                    return None;
+                }
+                idx += 2;
                 true
-            } else if let Some(after_prefix) = node_path_line.strip_prefix("NODE_PATH=") {
-                parse_posix_single_quoted_token(after_prefix)
-                    .is_some_and(|(_, tail)| tail == "${NODE_PATH:+:$NODE_PATH}")
             } else {
                 false
             };
-        if !valid_node_path || lines.get(idx + 1).copied() != Some("export NODE_PATH") {
-            return None;
-        }
-        idx += 2;
-    }
-    if idx + 1 != lines.len() {
+            (true, has_node_path, idx)
+        } else {
+            let mut idx = 1usize;
+            let has_node_path = if let Some(after_prefix) = lines
+                .get(idx)
+                .copied()
+                .and_then(|line| line.strip_prefix("NODE_PATH="))
+            {
+                let (node_path, tail) = parse_posix_single_quoted_token(after_prefix)?;
+                if !node_path.starts_with('/')
+                    || tail != "${NODE_PATH:+:$NODE_PATH}"
+                    || lines.get(idx + 1).copied() != Some("export NODE_PATH")
+                {
+                    return None;
+                }
+                idx += 2;
+                true
+            } else {
+                false
+            };
+            (false, has_node_path, idx)
+        };
+
+    if exec_idx + 1 != lines.len() {
         return None;
     }
-    let exec_line = lines[idx];
-    let mut rest = exec_line
+
+    let mut rest = lines[exec_idx]
         .strip_prefix("exec ")?
-        .strip_suffix(" \"$@\"")?
-        .trim();
-    let mut token_count = 0usize;
-    let mut last_target: Option<PathBuf> = None;
-    while !rest.is_empty() {
-        token_count += 1;
-        if token_count > 3 {
+        .strip_suffix(" \"$@\"")?;
+    let mut prefix_tokens: Vec<String> = Vec::with_capacity(2);
+    let target = loop {
+        if let Some(after_basedir) = rest.strip_prefix("\"$basedir\"/") {
+            if !expects_relative_target {
+                return None;
+            }
+            let (rel, after) = parse_posix_single_quoted_token(after_basedir)?;
+            if !after.is_empty() || rel.is_empty() || rel.starts_with('/') {
+                return None;
+            }
+            break bin_dir.join(rel);
+        }
+        let (token, after) = parse_posix_single_quoted_token(rest)?;
+        if after.is_empty() {
+            if expects_relative_target || !token.starts_with('/') {
+                return None;
+            }
+            break PathBuf::from(token);
+        }
+        if prefix_tokens.len() == 2 {
             return None;
         }
-        let (target, after) = if let Some(after_prefix) = rest.strip_prefix("\"$basedir\"/") {
-            let (rel, after) = parse_posix_single_quoted_token(after_prefix)?;
-            (bin_dir.join(rel), after)
-        } else {
-            let (token, after) = parse_posix_single_quoted_token(rest)?;
-            (PathBuf::from(token), after)
-        };
-        last_target = Some(target);
-        if after.is_empty() {
-            break;
+        prefix_tokens.push(token);
+        rest = after.strip_prefix(' ')?;
+    };
+
+    match prefix_tokens.as_slice() {
+        [] => {
+            if !allows_direct {
+                return None;
+            }
         }
-        rest = after.strip_prefix(' ')?.trim_start_matches(' ');
+        [interpreter] => {
+            if !is_valid_unix_shebang_interpreter(interpreter) {
+                return None;
+            }
+        }
+        [interpreter, arg] => {
+            if !is_valid_unix_shebang_interpreter(interpreter)
+                || arg.is_empty()
+                || arg.trim() != arg
+                || arg.contains(['\r', '\n'])
+            {
+                return None;
+            }
+        }
+        _ => return None,
     }
-    last_target
+
+    Some(target)
+}
+
+#[cfg(unix)]
+fn is_valid_unix_shebang_interpreter(interpreter: &str) -> bool {
+    interpreter.starts_with('/')
+        && interpreter.len() > 1
+        && !interpreter.chars().any(char::is_whitespace)
 }
 
 fn remove_owned_bin_shim(
@@ -3365,6 +3418,78 @@ mod tests {
         assert_eq!(
             quoted_abs,
             Some(PathBuf::from("/tmp/dir with 'quote'/cli.js"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generated_unix_bin_wrapper_target_rejects_non_template_scripts_and_accepts_exact_bin_shims()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let nm = dir.path().join("node_modules");
+        let bin_dir = nm.join(".bin");
+        let target_dir = nm.join("my-tool").join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let target_script = target_dir.join("cli.js");
+        std::fs::write(&target_script, "#!/usr/bin/env node\n").unwrap();
+
+        let user_node_flags = bin_dir.join("user-node-flags");
+        std::fs::write(
+            &user_node_flags,
+            format!(
+                "#!/bin/sh\nexec 'node' '--trace-warnings' '{}' \"$@\"\n",
+                target_script.display()
+            ),
+        )
+        .unwrap();
+        let cap_bin =
+            cap_std::fs::Dir::open_ambient_dir(&bin_dir, cap_std::ambient_authority()).unwrap();
+        let freed =
+            remove_owned_bin_shim(&cap_bin, &user_node_flags, &target_script, true).unwrap();
+        assert_eq!(freed, 0);
+        assert!(
+            user_node_flags.exists(),
+            "user-owned 3-token script with non-path interpreter must not be deleted"
+        );
+
+        for invalid in [
+            "#!/bin/sh\nexec 'node' '--trace-warnings' '/abs/cli.js' \"$@\"\n",
+            "#!/bin/sh\nexec '/abs/cli.js' \"$@\"\n",
+            "#!/bin/sh\nbasedir=$(dirname \"$0\")\nNODE_PATH=\"$basedir/..${NODE_PATH:+:$NODE_PATH}\"\nexport NODE_PATH\nexec '/usr/bin/env' 'node' \"$basedir\"/'../my-tool/bin/cli.js' \"$@\"\n",
+            "#!/bin/sh\nbasedir=$(dirname \"$0\")\nexec '/usr/bin/env' 'node' '/abs/cli.js' \"$@\"\n",
+            "#!/bin/sh\nexec '/usr/bin/env' 'node' \"$basedir\"/'../my-tool/bin/cli.js' \"$@\"\n",
+            "#!/bin/sh\nexec '/usr/bin/env'  'node' '/abs/cli.js' \"$@\"\n",
+            "#!/bin/sh\nexec \"$basedir\"/'../my-tool/bin/cli.js' '/abs/cli.js' \"$@\"\n",
+        ] {
+            assert_eq!(
+                generated_unix_bin_wrapper_target(invalid, &bin_dir),
+                None,
+                "non-template wrapper must be rejected: {invalid:?}"
+            );
+        }
+
+        let symlink_basedir = "p=\"$0\"\nwhile [ -L \"$p\" ]; do\n  d=$(CDPATH= cd -- \"$(dirname -- \"$p\")\" && pwd)\n  t=$(readlink -- \"$p\") || break\n  case \"$t\" in /*) p=\"$t\" ;; *) p=\"$d/$t\" ;; esac\ndone\nbasedir=$(CDPATH= cd -- \"$(dirname -- \"$p\")\" && pwd)\n";
+        let store_rel_direct = format!(
+            "#!/bin/sh\n{symlink_basedir}NODE_PATH=\"$basedir/..${{NODE_PATH:+:$NODE_PATH}}\"\nexport NODE_PATH\nexec \"$basedir\"/'../my-tool/bin/cli.js' \"$@\"\n"
+        );
+        assert_eq!(
+            generated_unix_bin_wrapper_target(&store_rel_direct, &bin_dir),
+            Some(bin_dir.join("../my-tool/bin/cli.js"))
+        );
+
+        let store_abs_direct = "#!/bin/sh\nNODE_PATH='/proj/node_modules'${NODE_PATH:+:$NODE_PATH}\nexport NODE_PATH\nexec '/store/pkg/cli.js' \"$@\"\n";
+        assert_eq!(
+            generated_unix_bin_wrapper_target(store_abs_direct, &bin_dir),
+            Some(PathBuf::from("/store/pkg/cli.js"))
+        );
+
+        let store_rel_shebang = format!(
+            "#!/bin/sh\n{symlink_basedir}exec '/bin/sh' \"$basedir\"/'../my-tool/bin/cli.sh' \"$@\"\n"
+        );
+        assert_eq!(
+            generated_unix_bin_wrapper_target(&store_rel_shebang, &bin_dir),
+            Some(bin_dir.join("../my-tool/bin/cli.sh"))
         );
     }
 }

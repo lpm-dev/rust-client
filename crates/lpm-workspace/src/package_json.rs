@@ -470,13 +470,9 @@ impl<'de> Deserialize<'de> for PackageJson {
                         Ok(HashMap::new())
                     }
                     fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                        self.invalid
-                            .push(format!("`{}` must be a JSON object", self.section));
                         Ok(HashMap::new())
                     }
                     fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                        self.invalid
-                            .push(format!("`{}` must be a JSON object", self.section));
                         Ok(HashMap::new())
                     }
                     fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -4352,8 +4348,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_dependency_specs_rejects_non_string_null_and_non_empty_array_but_accepts_empty_array_and_last_wins()
-     {
+    fn validate_dependency_specs_accepts_null_and_empty_array_while_rejecting_other_invalid_types()
+    {
         let bad: PackageJson =
             serde_json::from_str(r#"{"name":"x","dependencies":{"ms":123,"ok":"^1.0.0"}}"#)
                 .unwrap();
@@ -4363,13 +4359,32 @@ mod tests {
         assert!(err.contains("packages/app/package.json"), "{err}");
         assert!(err.contains("dependencies.ms"), "{err}");
 
-        let null_sec: PackageJson =
-            serde_json::from_str(r#"{"name":"x","dependencies":null}"#).unwrap();
-        assert!(null_sec.validate_dependency_specs().is_err());
+        for section in [
+            "dependencies",
+            "devDependencies",
+            "peerDependencies",
+            "optionalDependencies",
+        ] {
+            let raw = format!(r#"{{"name":"x","{section}":null}}"#);
+            let null_sec: PackageJson = serde_json::from_str(&raw).unwrap();
+            assert!(
+                null_sec.validate_dependency_specs().is_ok(),
+                "{section}: null must be accepted as an empty dependency map"
+            );
+        }
 
-        let non_empty_arr: PackageJson =
-            serde_json::from_str(r#"{"name":"x","dependencies":["ms"]}"#).unwrap();
-        assert!(non_empty_arr.validate_dependency_specs().is_err());
+        for invalid in [
+            r#"{"name":"x","dependencies":123}"#,
+            r#"{"name":"x","dependencies":"^1.0.0"}"#,
+            r#"{"name":"x","dependencies":true}"#,
+            r#"{"name":"x","dependencies":["ms"]}"#,
+        ] {
+            let pkg: PackageJson = serde_json::from_str(invalid).unwrap();
+            assert!(
+                pkg.validate_dependency_specs().is_err(),
+                "invalid non-null section type must be rejected: {invalid}"
+            );
+        }
 
         let empty_arr: PackageJson =
             serde_json::from_str(r#"{"name":"x","dependencies":[]}"#).unwrap();

@@ -473,6 +473,7 @@ fn mcp_setup_json_reports_the_launcher_it_wrote_and_the_registry_server() {
         ".command" => "[LPM_PATH]",
     }, @r###"
     {
+      "schema_version": 2,
       "success": true,
       "server": "lpm-registry",
       "configured": [
