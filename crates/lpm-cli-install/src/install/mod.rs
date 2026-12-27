@@ -1019,6 +1019,32 @@ impl FirewallBypassNotices {
         state.shown.extend(verdicts.iter().map(notice_key));
     }
 
+    /// Writes the notice for verdicts in `verdicts` that have not already been
+    /// shown, unless the command is exiting, and notes them shown once written.
+    fn show_unshown(
+        &self,
+        verdicts: &[firewall::BypassedVerdict],
+        write: impl FnOnce(&[firewall::BypassedVerdict]),
+    ) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.exiting {
+            return;
+        }
+        let unshown: Vec<_> = verdicts
+            .iter()
+            .filter(|verdict| !state.shown.contains(&notice_key(verdict)))
+            .cloned()
+            .collect();
+        if unshown.is_empty() {
+            return;
+        }
+        write(&unshown);
+        state.shown.extend(unshown.iter().map(notice_key));
+    }
+
     /// Notes `listed` as shown: a command printed them itself, as a block's
     /// `allowed` lines.
     fn note_listed(&self, listed: impl IntoIterator<Item = (String, String)>) {
@@ -1232,6 +1258,11 @@ impl FirewallBypassRecord {
         firewall::print_bypassed_verdicts(&self.bypassed, self.monitor());
     }
 
+    /// Prints only the versions that have not already been shown in this process.
+    fn print_unshown(&self) {
+        firewall::print_unshown_bypassed_verdicts(&self.bypassed, self.monitor());
+    }
+
     /// Writes the notice without noting it shown, for the exit's own report.
     fn write(&self) {
         firewall::write_bypassed_verdicts(&self.bypassed, self.monitor());
@@ -1281,6 +1312,83 @@ pub fn run_with_options_with_lpm_root<'fut>(
     reserve_stdout: bool,
     caller_context: Option<InstallCallerContext<'fut>>,
     lpm_root: lpm_common::LpmRoot,
+) -> lpm_common::BoxFuture<'fut, Result<InstallCompletion, LpmError>> {
+    run_with_options_with_discovery_bypasses(
+        client,
+        project_dir,
+        json_output,
+        offline,
+        frozen_lockfile,
+        force,
+        allow_new,
+        strict_integrity,
+        cli_no_engine_strict,
+        strict_peer_dependencies_override,
+        linker_override,
+        lpm_skills_preference,
+        no_security_summary,
+        auto_build,
+        target_set,
+        direct_versions_out,
+        requested_add_count,
+        script_policy_override,
+        advisor_override,
+        min_release_age_override,
+        min_release_age_exclude,
+        drift_ignore_policy,
+        verify_policy,
+        omit_policy,
+        strict_sandbox,
+        no_sandbox,
+        verbose,
+        audit_after_install,
+        timing,
+        compatibility_bin_names,
+        emit_install_report,
+        reserve_stdout,
+        caller_context,
+        lpm_root,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_with_options_with_discovery_bypasses<'fut>(
+    client: &'fut RegistryClient,
+    project_dir: &'fut Path,
+    json_output: bool,
+    offline: bool,
+    frozen_lockfile: FrozenLockfileMode,
+    force: bool,
+    allow_new: bool,
+    strict_integrity: bool,
+    cli_no_engine_strict: bool,
+    strict_peer_dependencies_override: Option<bool>,
+    linker_override: Option<lpm_linker::LinkerMode>,
+    lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
+    no_security_summary: bool,
+    auto_build: bool,
+    target_set: Option<&'fut [String]>,
+    direct_versions_out: Option<&'fut mut HashMap<String, lpm_semver::Version>>,
+    requested_add_count: Option<usize>,
+    script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
+    advisor_override: Option<String>,
+    min_release_age_override: Option<u64>,
+    min_release_age_exclude: &'fut [String],
+    drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
+    verify_policy: crate::provenance_fetch::VerifyPolicy,
+    omit_policy: InstallOmitPolicy,
+    strict_sandbox: bool,
+    no_sandbox: bool,
+    verbose: bool,
+    audit_after_install: bool,
+    timing: bool,
+    compatibility_bin_names: &'fut [String],
+    emit_install_report: bool,
+    reserve_stdout: bool,
+    caller_context: Option<InstallCallerContext<'fut>>,
+    lpm_root: lpm_common::LpmRoot,
+    discovery_firewall_bypasses: Option<cli_sources::DiscoveryFirewallBypasses>,
 ) -> lpm_common::BoxFuture<'fut, Result<InstallCompletion, LpmError>> {
     Box::pin(async move {
         let effective_target =
@@ -1379,6 +1487,7 @@ pub fn run_with_options_with_lpm_root<'fut>(
                     reserve_stdout,
                     caller_context,
                     lpm_root,
+                    discovery_firewall_bypasses,
                 )
             }));
             if dependency_skills_deferred() {
@@ -1567,6 +1676,7 @@ pub fn relink_local_copies<'fut>(
                     false, // reserve_stdout
                     None,  // caller_context
                     lpm_root,
+                    None,
                 ))),
             ),
         );
@@ -1711,6 +1821,7 @@ async fn run_install_pipeline(
     reserve_stdout: bool,
     caller_context: Option<InstallCallerContext<'_>>,
     lpm_root: lpm_common::LpmRoot,
+    discovery_firewall_bypasses: Option<cli_sources::DiscoveryFirewallBypasses>,
 ) -> Result<InstallCompletion, LpmError> {
     let policy_project_dir = caller_context
         .as_ref()
@@ -1897,7 +2008,10 @@ async fn run_install_pipeline(
         no_sandbox,
         strict_sandbox,
     };
-    let released_firewall_bypasses = OPEN_RELEASES.open();
+    let released_firewall_bypasses = discovery_firewall_bypasses.map_or_else(
+        || OPEN_RELEASES.open(),
+        cli_sources::DiscoveryFirewallBypasses::into_released,
+    );
     // Declared before the install so it reports after the install, and the
     // streaming check it owns, are dropped.
     let _unsettled_notice = UnsettledFirewallBypassNotice {

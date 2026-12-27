@@ -1919,7 +1919,10 @@ pub fn run_add_packages<'fut>(
                     cwd_canon.starts_with(&project_canon)
                 })
                 .unwrap_or_else(|| project_dir.to_path_buf());
-            let prepared = super::cli_sources::resolve_cli_package_specs(
+            let super::cli_sources::ResolvedCliPackageSpecs {
+                specs: prepared,
+                firewall_bypasses,
+            } = super::cli_sources::resolve_cli_package_specs(
                 client,
                 &invocation_dir,
                 Some(project_dir),
@@ -1932,6 +1935,7 @@ pub fn run_add_packages<'fut>(
                 },
             )
             .await?;
+            let mut discovery_firewall_bypasses = Some(firewall_bypasses);
             let packages = crate::typosquat_guard::guard_prepared_package_specs(
                 project_dir,
                 &prepared,
@@ -2120,7 +2124,8 @@ pub fn run_add_packages<'fut>(
                             cleanup_unused_catalogs: true,
                             finalized: &finalized_in_pipeline,
                         });
-                    let installed = run_with_options_with_lpm_root(
+                    let lpm_root = lpm_common::LpmRoot::from_env()?;
+                    let installed = run_with_options_with_discovery_bypasses(
                         client,
                         project_dir,
                         json_output,
@@ -2154,7 +2159,8 @@ pub fn run_add_packages<'fut>(
                         true,
                         false,
                         Some(caller_context),
-                        lpm_common::LpmRoot::from_env()?,
+                        lpm_root,
+                        discovery_firewall_bypasses.take(),
                     )
                     .await?;
                     maybe_test_panic("after-install");
@@ -2401,7 +2407,10 @@ pub fn run_install_filtered_add<'fut>(
                 dir_canon.starts_with(&ws_canon)
             })
             .unwrap_or_else(|| cwd.to_path_buf());
-        let prepared = super::cli_sources::resolve_cli_package_specs(
+        let super::cli_sources::ResolvedCliPackageSpecs {
+            specs: prepared,
+            firewall_bypasses,
+        } = super::cli_sources::resolve_cli_package_specs(
             client,
             &invocation_dir,
             None,
@@ -2414,6 +2423,7 @@ pub fn run_install_filtered_add<'fut>(
             },
         )
         .await?;
+        let mut discovery_firewall_bypasses = Some(firewall_bypasses);
         let requested_packages = crate::typosquat_guard::guard_prepared_package_specs(
             &workspace_root_for_config,
             &prepared,
@@ -2986,7 +2996,14 @@ pub fn run_install_filtered_add<'fut>(
                 active_client.clear_metadata_memory_cache();
 
                 if let Some(error) = first_err {
+                    if let Some(bypasses) = discovery_firewall_bypasses.take() {
+                        bypasses.settle_for_error(&error);
+                    }
                     return Err(error);
+                }
+
+                if let Some(bypasses) = discovery_firewall_bypasses.take() {
+                    bypasses.settle_after_install_succeeded();
                 }
 
                 outcomes.sort_unstable_by_key(|(idx, _, _)| *idx);
@@ -3012,7 +3029,10 @@ pub fn run_install_filtered_add<'fut>(
                             cleanup_unused_catalogs: false,
                             finalized: finalized_flags[idx].as_ref(),
                         });
-                    let install = run_with_options_with_lpm_root(
+                    let single_member_bypasses = (staged_manifests.len() == 1)
+                        .then(|| discovery_firewall_bypasses.take())
+                        .flatten();
+                    let install = run_with_options_with_discovery_bypasses(
                         active_client,
                         install_root,
                         json_output,
@@ -3047,6 +3067,7 @@ pub fn run_install_filtered_add<'fut>(
                         false,
                         Some(caller_context),
                         lpm_root.clone(),
+                        single_member_bypasses,
                     );
                     let install = super::firewall::scope_command_live_verdicts(
                         Arc::clone(&firewall_live_verdicts),
@@ -3072,7 +3093,13 @@ pub fn run_install_filtered_add<'fut>(
                 }
 
                 if let Some(e) = last_err {
+                    if let Some(bypasses) = discovery_firewall_bypasses.take() {
+                        bypasses.settle_for_error(&e);
+                    }
                     return Err(e);
+                }
+                if let Some(bypasses) = discovery_firewall_bypasses.take() {
+                    bypasses.settle_after_install_succeeded();
                 }
             }
             if member_installs.is_outermost() {

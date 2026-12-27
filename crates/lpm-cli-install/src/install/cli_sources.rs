@@ -153,6 +153,78 @@ pub(super) struct ResolveCliSourceOptions<'a> {
     pub(super) strict_integrity: bool,
 }
 
+#[derive(Debug)]
+pub(super) struct DiscoveryFirewallBypasses {
+    released: Option<Arc<super::ReleasedFirewallBypasses>>,
+    json_output: bool,
+}
+
+impl DiscoveryFirewallBypasses {
+    pub(super) fn open(json_output: bool) -> Self {
+        Self {
+            released: Some(super::OPEN_RELEASES.open()),
+            json_output,
+        }
+    }
+
+    pub(super) fn released(&self) -> &super::ReleasedFirewallBypasses {
+        self.released
+            .as_deref()
+            .expect("DiscoveryFirewallBypasses released handle still owned")
+    }
+
+    pub(super) fn into_released(mut self) -> Arc<super::ReleasedFirewallBypasses> {
+        self.released
+            .take()
+            .expect("DiscoveryFirewallBypasses released handle already transferred")
+    }
+
+    pub(super) fn settle_after_install_succeeded(mut self) {
+        let Some(released) = self.released.take() else {
+            return;
+        };
+        let record = released.close_into(&super::PROCESS_FIREWALL_BYPASSES);
+        if record.bypassed.is_empty() || self.json_output {
+            return;
+        }
+        record.print_unshown();
+    }
+
+    pub(super) fn settle_for_error(mut self, error: &LpmError) {
+        let Some(released) = self.released.take() else {
+            return;
+        };
+        if matches!(error, LpmError::NpmFirewallBlocked(_)) {
+            super::close_released_firewall_bypasses(&released, error, None);
+            return;
+        }
+        let record = released.close_into(&super::PROCESS_FIREWALL_BYPASSES);
+        if record.bypassed.is_empty() || self.json_output {
+            return;
+        }
+        record.print_unshown();
+    }
+}
+
+impl Drop for DiscoveryFirewallBypasses {
+    fn drop(&mut self) {
+        let Some(released) = self.released.take() else {
+            return;
+        };
+        let record = released.close_into(&super::PROCESS_FIREWALL_BYPASSES);
+        if record.bypassed.is_empty() || self.json_output {
+            return;
+        }
+        record.print_unshown();
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ResolvedCliPackageSpecs {
+    pub(super) specs: Vec<PreparedPackageSpec>,
+    pub(super) firewall_bypasses: DiscoveryFirewallBypasses,
+}
+
 /// Resolve CLI install arguments into [`PreparedPackageSpec`] entries.
 ///
 /// Relative local paths are interpreted relative to `invocation_dir`. When
@@ -166,15 +238,10 @@ pub(super) async fn resolve_cli_package_specs(
     target_manifest_dir: Option<&Path>,
     specs: &[String],
     options: ResolveCliSourceOptions<'_>,
-) -> Result<Vec<PreparedPackageSpec>, LpmError> {
+) -> Result<ResolvedCliPackageSpecs, LpmError> {
     let mut resolved = Vec::with_capacity(specs.len());
     let mut routed_client_cache: Option<Arc<RegistryClient>> = None;
-    let released_firewall_bypasses = super::OPEN_RELEASES.open();
-    let _unsettled_notice = super::UnsettledFirewallBypassNotice {
-        released: &released_firewall_bypasses,
-        command_report: None,
-        json_output: options.json_output,
-    };
+    let firewall_bypasses = DiscoveryFirewallBypasses::open(options.json_output);
     let mut firewall_state_cache: Option<(
         crate::npm_firewall_config::RuntimeFirewall,
         super::socket_firewall::SocketFirewall,
@@ -339,7 +406,7 @@ pub(super) async fn resolve_cli_package_specs(
                             bypass: &npm_firewall.bypass,
                             client: &active_client,
                             force: options.force,
-                            released_bypasses: &released_firewall_bypasses,
+                            released_bypasses: firewall_bypasses.released(),
                         }),
                         socket: socket_firewall,
                     };
@@ -466,7 +533,10 @@ pub(super) async fn resolve_cli_package_specs(
             }
         }
     }
-    Ok(resolved)
+    Ok(ResolvedCliPackageSpecs {
+        specs: resolved,
+        firewall_bypasses,
+    })
 }
 
 /// Rebase local `file:`/`link:` source specifiers that were originally resolved
@@ -555,10 +625,35 @@ fn manifest_relative_path(
     if abs_invocation == abs_base {
         return posix_raw;
     }
-    // Canonicalize only the base directories so symlinks in the user's target path stay intact.
-    let abs_target = normalize_lexical_path(&abs_invocation.join(raw));
-    relative_path_between(&abs_base, &abs_target)
-        .map_or(posix_raw, |rel| path_to_posix_string(&rel))
+    let abs_base_parts = normalize_lexical_components(&abs_base);
+    // Apply `raw.components()` onto `abs_invocation` components rather than
+    // calling `.components()` on `abs_invocation.join(raw)`: on Windows,
+    // `canonicalize` returns a verbatim `\\?\` path where `Path::components()`
+    // does not split `/` or parse `.`/`..` as `CurDir`/`ParentDir`.
+    let abs_target_parts = join_lexical_components(&abs_invocation, raw);
+    let rebased = relative_path_between_components(&abs_base_parts, &abs_target_parts)
+        .map_or_else(|| posix_raw.clone(), |rel| path_to_posix_string(&rel));
+
+    // Lexical normalization collapses `symlink/..` differently from OS traversal.
+    // When the original target exists, verify the rebased path resolves to the
+    // same canonical target; otherwise fall back to rebasing the canonical path.
+    if let Ok(expected_canon) = std::fs::canonicalize(invocation_dir.join(raw_path)) {
+        let rebased_canon =
+            std::fs::canonicalize(target_manifest_dir.join(&rebased)).or_else(|_| {
+                let joined: PathBuf = join_lexical_components(&abs_base, Path::new(&rebased))
+                    .into_iter()
+                    .collect();
+                std::fs::canonicalize(joined)
+            });
+        if rebased_canon.ok().as_ref() != Some(&expected_canon) {
+            let expected_parts = normalize_lexical_components(&expected_canon);
+            if let Some(rel) = relative_path_between_components(&abs_base_parts, &expected_parts) {
+                return path_to_posix_string(&rel);
+            }
+        }
+    }
+
+    rebased
 }
 
 fn normalize_raw_local_path_separators(raw_path: &str) -> String {
@@ -573,27 +668,55 @@ fn normalize_raw_local_path_separators(raw_path: &str) -> String {
     }
 }
 
-fn normalize_lexical_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
-                    out.pop();
-                } else if !out.has_root() {
-                    out.push(component);
-                }
-            }
-            other => out.push(other),
+fn push_normalized_component<'a>(parts: &mut Vec<Component<'a>>, component: Component<'a>) {
+    match component {
+        Component::Prefix(_) => {
+            parts.clear();
+            parts.push(component);
         }
+        Component::RootDir => {
+            parts.retain(|part| matches!(part, Component::Prefix(_)));
+            parts.push(component);
+        }
+        Component::CurDir => {}
+        Component::ParentDir => {
+            if matches!(parts.last(), Some(Component::Normal(_))) {
+                parts.pop();
+            } else if !parts
+                .iter()
+                .any(|part| matches!(part, Component::RootDir | Component::Prefix(_)))
+            {
+                parts.push(component);
+            }
+        }
+        Component::Normal(_) => parts.push(component),
     }
-    out
 }
 
-fn relative_path_between(from: &Path, to: &Path) -> Option<PathBuf> {
-    let from_parts: Vec<Component<'_>> = from.components().collect();
-    let to_parts: Vec<Component<'_>> = to.components().collect();
+fn normalize_lexical_components(path: &Path) -> Vec<Component<'_>> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        push_normalized_component(&mut parts, component);
+    }
+    parts
+}
+
+fn join_lexical_components<'a>(base: &'a Path, relative: &'a Path) -> Vec<Component<'a>> {
+    let mut parts = normalize_lexical_components(base);
+    for component in relative.components() {
+        push_normalized_component(&mut parts, component);
+    }
+    parts
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    normalize_lexical_components(path).into_iter().collect()
+}
+
+fn relative_path_between_components(
+    from_parts: &[Component<'_>],
+    to_parts: &[Component<'_>],
+) -> Option<PathBuf> {
     if from_parts.first() != to_parts.first() {
         return None;
     }
@@ -602,6 +725,13 @@ fn relative_path_between(from: &Path, to: &Path) -> Option<PathBuf> {
         .zip(to_parts.iter())
         .take_while(|(a, b)| a == b)
         .count();
+    if from_parts[common..]
+        .iter()
+        .chain(&to_parts[common..])
+        .any(|part| matches!(part, Component::Prefix(_) | Component::RootDir))
+    {
+        return None;
+    }
     let mut rel = PathBuf::new();
     for _ in common..from_parts.len() {
         rel.push("..");
@@ -769,7 +899,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .specs;
 
         assert_eq!(resolved.len(), 4);
         assert_eq!(resolved[0].name, "@org/local-lib");
@@ -855,7 +986,8 @@ mod tests {
             },
         )
         .await
-        .unwrap();
+        .unwrap()
+        .specs;
         let rebase_err = rebase_prepared_specs_for_member(&root_resolved, ws, &app).unwrap_err();
         assert_eq!(rebase_err.error_code(), "usage");
     }
@@ -900,7 +1032,8 @@ mod tests {
         let deferred_tarball =
             resolve_cli_package_specs(&client, &app_src, None, &["../bundle.tgz".into()], options)
                 .await
-                .unwrap();
+                .unwrap()
+                .specs;
         let rebased_for_app =
             rebase_prepared_specs_for_member(&deferred_tarball, &app_src, &app).unwrap();
         assert_eq!(
@@ -914,7 +1047,8 @@ mod tests {
         // Running `lpm install . --filter app` from packages/lib.
         let deferred_dot = resolve_cli_package_specs(&client, &lib, None, &[".".into()], options)
             .await
-            .unwrap();
+            .unwrap()
+            .specs;
         let rebased_dot_for_app =
             rebase_prepared_specs_for_member(&deferred_dot, &lib, &app).unwrap();
         assert_eq!(
@@ -996,7 +1130,8 @@ mod tests {
             },
         ))
         .await
-        .unwrap();
+        .unwrap()
+        .specs;
 
         assert_eq!(resolved.len(), 2);
         assert_eq!(resolved[0].name, "cached-gh-pkg");
@@ -1096,6 +1231,353 @@ mod tests {
                 .iter()
                 .any(|verdict| verdict.decision.name == pkg_name),
             "bypassed discovery download must be flushed to PROCESS_FIREWALL_BYPASSES on early error: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn manifest_relative_path_merges_relative_components_with_windows_separators_and_canonical_bases()
+     {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path();
+        let sub = ws.join("packages/sub");
+        let app = ws.join("packages/app");
+        let shared = ws.join("shared-lib");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+
+        assert_eq!(
+            manifest_relative_path(&sub, &app, "../../shared-lib"),
+            "../../shared-lib"
+        );
+        assert_eq!(
+            manifest_relative_path(&sub, &app, r"..\..\shared-lib"),
+            "../../shared-lib"
+        );
+        assert_eq!(
+            manifest_relative_path(ws, &app, r".\packages\.\..\shared-lib"),
+            "../../shared-lib"
+        );
+
+        let canon_sub = std::fs::canonicalize(&sub).unwrap();
+        let canon_app = std::fs::canonicalize(&app).unwrap();
+        assert_eq!(
+            manifest_relative_path(&canon_sub, &canon_app, "../../shared-lib"),
+            "../../shared-lib"
+        );
+
+        let base_parts = normalize_lexical_components(Path::new("/ws/packages/app"));
+        let target_parts = join_lexical_components(
+            Path::new("/ws/packages/sub"),
+            Path::new("../shared-lib/./pkg"),
+        );
+        let rel = relative_path_between_components(&base_parts, &target_parts).unwrap();
+        assert_eq!(path_to_posix_string(&rel), "../shared-lib/pkg");
+
+        #[cfg(windows)]
+        {
+            let verbatim_base = normalize_lexical_components(Path::new(r"\\?\C:\ws\packages\app"));
+            let verbatim_target = join_lexical_components(
+                Path::new(r"\\?\C:\ws\packages\sub"),
+                Path::new("../shared-lib/./pkg"),
+            );
+            let verbatim_rel =
+                relative_path_between_components(&verbatim_base, &verbatim_target).unwrap();
+            assert_eq!(path_to_posix_string(&verbatim_rel), "../shared-lib/pkg");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_relative_path_rebases_canonical_target_when_symlink_parent_traversal_diverges() {
+        let temp = tempfile::tempdir().unwrap();
+        let ws = temp.path();
+        let app = ws.join("packages/app");
+        let vendor_v1 = ws.join("vendor/v1");
+        let vendor_lib = ws.join("vendor/lib");
+        let alias = ws.join("alias");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&vendor_v1).unwrap();
+        std::fs::create_dir_all(&vendor_lib).unwrap();
+        std::os::unix::fs::symlink(&vendor_v1, &alias).unwrap();
+
+        let expected = std::fs::canonicalize(ws.join("./alias/../lib")).unwrap();
+        assert_eq!(expected, std::fs::canonicalize(&vendor_lib).unwrap());
+
+        let rebased_without_decoy = manifest_relative_path(ws, &app, "./alias/../lib");
+        assert_eq!(rebased_without_decoy, "../../vendor/lib");
+        assert_eq!(
+            std::fs::canonicalize(app.join(&rebased_without_decoy)).unwrap(),
+            expected
+        );
+
+        // Even when a decoy directory exists at the lexically normalized path
+        // (`ws/lib`), rebasing must still target `ws/vendor/lib`.
+        std::fs::create_dir_all(ws.join("lib")).unwrap();
+        let rebased_with_decoy = manifest_relative_path(ws, &app, "./alias/../lib");
+        assert_eq!(rebased_with_decoy, "../../vendor/lib");
+        assert_eq!(
+            std::fs::canonicalize(app.join(&rebased_with_decoy)).unwrap(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_firewall_bypasses_avoids_duplicate_flush_on_handoff_while_early_drop_flushes()
+     {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let lpm_home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let pkg_name = "cli-discovery-handoff-bypass-pkg";
+        let managed_policy = lpm_home.path().join("managed-security-policy.toml");
+        std::fs::write(
+            &managed_policy,
+            format!("[firewall]\nmode = \"enforce\"\nbypass = [\"{pkg_name}@1.0.0\"]\n"),
+        )
+        .unwrap();
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/registry/-/npm-firewall/verdicts"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "requestId": "req-cli-discovery-handoff",
+                "policyMode": "product_default",
+                "summary": {
+                    "total": 1,
+                    "allow": 0,
+                    "warn": 0,
+                    "block": 1,
+                    "unknown": 0,
+                    "matched": 1
+                },
+                "decisions": [{
+                    "decisionId": "decision-cli-discovery-handoff",
+                    "name": pkg_name,
+                    "version": "1.0.0",
+                    "action": "block",
+                    "verdict": "suspicious",
+                    "reason": "agent control surface",
+                    "matchSource": "package",
+                    "policyMode": "product_default",
+                    "enqueueScan": false,
+                    "policy": { "group": "lpm_ai_agent_control_surface" },
+                    "display": {
+                        "summary": "agent control surface",
+                        "reportUrl": format!("https://firewall.lpm.dev/npm/{pkg_name}/v/1.0.0")
+                    }
+                }]
+            })))
+            .mount(&server)
+            .await;
+
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.path().as_os_str().to_owned())),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(managed_policy.as_os_str().to_owned()),
+            ),
+            ("LPM_NPM_FIREWALL", None),
+            ("LPM_SOCKET_FIREWALL", Some("off".into())),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+            ),
+        ]);
+
+        let _ = super::super::PROCESS_FIREWALL_BYPASSES.take();
+        let _ = super::super::BLOCKED_FIREWALL_DOWNLOADS.take();
+
+        let global_config = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        let npm_firewall = crate::npm_firewall_config::resolve_runtime_firewall(
+            &global_config,
+            project.path(),
+            true,
+            crate::npm_firewall_config::BypassRuleScope::ProjectAndGlobal(project.path()),
+        )
+        .unwrap();
+        let socket_firewall = super::super::socket_firewall::SocketFirewall::resolve(
+            &global_config,
+            project.path(),
+            true,
+        )
+        .unwrap();
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_base_url(server.uri())
+                .with_token("firewall-token"),
+        );
+        let tarball_url = format!("https://registry.npmjs.org/{pkg_name}/-/{pkg_name}-1.0.0.tgz");
+
+        async fn precheck_into(
+            npm_firewall: &crate::npm_firewall_config::RuntimeFirewall,
+            socket_firewall: &super::super::socket_firewall::SocketFirewall,
+            client: &Arc<RegistryClient>,
+            pkg_name: &str,
+            tarball_url: &str,
+            bypasses: &DiscoveryFirewallBypasses,
+        ) {
+            let firewalls = TarballFirewalls {
+                npm: Some(NpmFirewallPrecheck {
+                    mode: npm_firewall.mode,
+                    lookup_mode: NpmFirewallLookupMode::from_env(),
+                    policy_profile: npm_firewall.policy_profile,
+                    bypass: &npm_firewall.bypass,
+                    client,
+                    force: false,
+                    released_bypasses: bypasses.released(),
+                }),
+                socket: socket_firewall,
+            };
+            let dep = TarballDependency {
+                name: pkg_name,
+                url: tarball_url,
+                integrity: None,
+            };
+            firewalls.precheck(&[dep], true).await.unwrap();
+        }
+
+        // 1. Early drop (e.g. typosquat decline or staging error after discovery):
+        // must remain unflushed while open, then flush once dropped.
+        let early_bypasses = DiscoveryFirewallBypasses::open(true);
+        precheck_into(
+            &npm_firewall,
+            &socket_firewall,
+            &client,
+            pkg_name,
+            &tarball_url,
+            &early_bypasses,
+        )
+        .await;
+        assert!(
+            super::super::PROCESS_FIREWALL_BYPASSES
+                .take()
+                .bypassed
+                .is_empty(),
+            "open discovery guard must not prematurely flush before handoff or drop"
+        );
+        drop(early_bypasses);
+        let early_recorded = super::super::PROCESS_FIREWALL_BYPASSES.take();
+        assert_eq!(early_recorded.bypassed.len(), 1);
+        assert_eq!(early_recorded.bypassed[0].decision.name, pkg_name);
+        let lifted = early_recorded.bypassed[0].clone();
+
+        // 2. Normal handoff to install pipeline + clean settlement:
+        // settling records once and dropping the notice guard does not re-flush.
+        let handoff_ok = DiscoveryFirewallBypasses::open(true);
+        precheck_into(
+            &npm_firewall,
+            &socket_firewall,
+            &client,
+            pkg_name,
+            &tarball_url,
+            &handoff_ok,
+        )
+        .await;
+        assert!(
+            super::super::PROCESS_FIREWALL_BYPASSES
+                .take()
+                .bypassed
+                .is_empty()
+        );
+        {
+            let released = handoff_ok.into_released();
+            let _notice = super::super::UnsettledFirewallBypassNotice {
+                released: &released,
+                command_report: None,
+                json_output: true,
+            };
+            let stats = super::super::NpmFirewallPreflightStats {
+                mode: npm_firewall.mode,
+                bypassed: vec![lifted.clone()],
+                ..super::super::NpmFirewallPreflightStats::default()
+            };
+            super::super::settle_released_firewall_bypasses(&released, &stats).unwrap();
+            assert!(released.close().bypassed.is_empty());
+        }
+        let settled_recorded = super::super::PROCESS_FIREWALL_BYPASSES.take();
+        assert_eq!(settled_recorded.bypassed.len(), 1);
+        assert_eq!(settled_recorded.bypassed[0].decision.name, pkg_name);
+
+        // 3. Normal handoff to install pipeline + subsequent NpmFirewallBlocked:
+        // must route to BLOCKED_FIREWALL_DOWNLOADS so exit_record omits versions
+        // already listed in error.bypassed.
+        let block_err =
+            LpmError::NpmFirewallBlocked(Box::new(lpm_common::NpmFirewallBlockedErrorContext {
+                source: lpm_common::NpmFirewallBlockSource::Registry,
+                packages: Vec::new(),
+                unattributed_count: 0,
+                unchecked_reason: None,
+                bypassed: vec![lpm_common::NpmFirewallBypassedPackage {
+                    name: pkg_name.into(),
+                    version: "1.0.0".into(),
+                    rule: format!("{pkg_name}@1.0.0"),
+                }],
+                bypass_command: None,
+                bypass_unavailable_reason: None,
+            }));
+        let handoff_block = DiscoveryFirewallBypasses::open(true);
+        precheck_into(
+            &npm_firewall,
+            &socket_firewall,
+            &client,
+            pkg_name,
+            &tarball_url,
+            &handoff_block,
+        )
+        .await;
+        {
+            let released = handoff_block.into_released();
+            let _notice = super::super::UnsettledFirewallBypassNotice {
+                released: &released,
+                command_report: None,
+                json_output: true,
+            };
+            super::super::close_released_firewall_bypasses(&released, &block_err, None);
+        }
+        let process_after_block = super::super::PROCESS_FIREWALL_BYPASSES.take();
+        let blocked_after_block = super::super::BLOCKED_FIREWALL_DOWNLOADS.take();
+        assert!(
+            process_after_block.bypassed.is_empty(),
+            "handoff ending in NpmFirewallBlocked must not leak into PROCESS_FIREWALL_BYPASSES"
+        );
+        let exit_after_block =
+            super::super::exit_record(process_after_block, blocked_after_block, &block_err);
+        assert!(
+            exit_after_block.bypassed.is_empty(),
+            "versions already in error.bypassed must not duplicate in security.firewall.bypassed: {exit_after_block:?}"
+        );
+
+        // 4. Multi-member settle_for_error(&block_err) also avoids duplicating
+        // error.bypassed, and show_unshown never double-prints an already-shown notice.
+        let multi_block = DiscoveryFirewallBypasses::open(true);
+        precheck_into(
+            &npm_firewall,
+            &socket_firewall,
+            &client,
+            pkg_name,
+            &tarball_url,
+            &multi_block,
+        )
+        .await;
+        multi_block.settle_for_error(&block_err);
+        let process_multi = super::super::PROCESS_FIREWALL_BYPASSES.take();
+        let blocked_multi = super::super::BLOCKED_FIREWALL_DOWNLOADS.take();
+        assert!(process_multi.bypassed.is_empty());
+        assert!(
+            super::super::exit_record(process_multi, blocked_multi, &block_err)
+                .bypassed
+                .is_empty()
+        );
+
+        let notices = super::super::FirewallBypassNotices::new();
+        let mut writes = 0usize;
+        notices.show(std::slice::from_ref(&lifted), |_| writes += 1);
+        notices.show_unshown(std::slice::from_ref(&lifted), |_| writes += 1);
+        assert_eq!(
+            writes, 1,
+            "show_unshown must not duplicate an already-shown notice"
         );
     }
 

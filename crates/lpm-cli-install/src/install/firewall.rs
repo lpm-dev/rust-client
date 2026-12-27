@@ -3371,6 +3371,15 @@ pub(super) fn print_bypassed_verdicts(bypassed: &[BypassedVerdict], monitor: boo
     });
 }
 
+pub(super) fn print_unshown_bypassed_verdicts(bypassed: &[BypassedVerdict], monitor: bool) {
+    if bypassed.is_empty() {
+        return;
+    }
+    super::FIREWALL_BYPASS_NOTICES.show_unshown(bypassed, |bypassed| {
+        write_bypassed_verdicts(bypassed, monitor);
+    });
+}
+
 /// Writes the notice [`print_bypassed_verdicts`] prints.
 pub(super) fn write_bypassed_verdicts(bypassed: &[BypassedVerdict], monitor: bool) {
     if bypassed.is_empty() {
