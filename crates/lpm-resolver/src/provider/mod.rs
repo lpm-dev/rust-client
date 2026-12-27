@@ -124,8 +124,7 @@ mod prelude {
     pub(super) use version_ranges::Ranges;
 }
 
+pub(crate) use cache::activate_workspace_fallback;
+pub use cache::insert_or_merge_cached_package_info;
 pub(crate) use cache::merge_cached_package_info;
-pub(crate) use cache::{
-    activate_workspace_fallback, insert_or_merge_cached_package_info,
-    record_refused_exact_version_in_cache,
-};
+pub(crate) use cache::record_refused_exact_version_in_cache;

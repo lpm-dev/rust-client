@@ -2007,7 +2007,7 @@ pub(super) fn seed_local_override_targets_into_cache(
         if manifests.is_empty() {
             continue;
         }
-        let mut info = lpm_resolver::CachedPackageInfo::from_manifest_versions(
+        let local_info = lpm_resolver::CachedPackageInfo::from_manifest_versions(
             Some("1970-01-01T00:00:00.000Z".to_string()),
             true,
             false,
@@ -2017,17 +2017,14 @@ pub(super) fn seed_local_override_targets_into_cache(
             None,
             manifests,
         );
-        if override_set
+        let unconditional = override_set
             .unconditional_workspace_override(name)
-            .is_some_and(|version| info.workspace_versions.contains(version))
-        {
-            info.versions_complete = true;
-            info.preserve_workspace_versions = true;
-        } else if override_set.has_workspace_override_for(name) {
-            info.preserve_workspace_versions = true;
-        }
+            .is_some_and(|version| local_info.workspace_versions.contains(version));
+        let mut wrapper = lpm_resolver::CachedPackageInfo::empty();
+        wrapper.versions_complete = unconditional;
+        wrapper.local_override_manifests = Some(Arc::new(local_info));
         let key = lpm_resolver::CanonicalKey::from_dep_name(name);
-        shared_cache.insert(key, Arc::new(info));
+        lpm_resolver::insert_or_merge_cached_package_info(shared_cache, key, Arc::new(wrapper));
     }
 }
 
@@ -2111,31 +2108,43 @@ pub(super) fn validate_workspace_self_dependencies(
     Ok(())
 }
 
-pub(super) fn workspace_member_source(project_dir: &Path, source_dir: &Path) -> String {
-    let source_path =
-        pathdiff::diff_paths(source_dir, project_dir).unwrap_or_else(|| source_dir.to_path_buf());
+fn relative_local_source_path(project_dir: &Path, source_dir: &Path) -> String {
+    let source_path = match (
+        crate::workspace_discovery_cache::canonicalize_cached(project_dir),
+        crate::workspace_discovery_cache::canonicalize_cached(source_dir),
+    ) {
+        (Ok(base), Ok(target)) => pathdiff::diff_paths(&target, &base),
+        _ => pathdiff::diff_paths(source_dir, project_dir),
+    }
+    .unwrap_or_else(|| source_dir.to_path_buf());
     let mut source = source_path.to_string_lossy().replace('\\', "/");
     if source.is_empty() {
         source.push('.');
     }
-    format!("directory+{source}")
+    source
+}
+
+pub(super) fn workspace_member_source(project_dir: &Path, source_dir: &Path) -> String {
+    format!(
+        "directory+{}",
+        relative_local_source_path(project_dir, source_dir)
+    )
 }
 
 pub(super) fn local_link_source(project_dir: &Path, source_dir: &Path) -> String {
-    let source_path =
-        pathdiff::diff_paths(source_dir, project_dir).unwrap_or_else(|| source_dir.to_path_buf());
-    let mut source = source_path.to_string_lossy().replace('\\', "/");
-    if source.is_empty() {
-        source.push('.');
-    }
-    format!("link+{source}")
+    format!(
+        "link+{}",
+        relative_local_source_path(project_dir, source_dir)
+    )
 }
 
 pub(super) fn rewrite_workspace_resolved_sources(
+    resolved: &[lpm_resolver::ResolvedPackage],
     packages: &mut [InstallPackage],
     resolver_cache: &HashMap<CanonicalKey, Arc<CachedPackageInfo>>,
     workspace_members: &[WorkspaceMemberLink],
     local_override_targets: &[LocalOverrideTarget],
+    local_override_nodes: &HashSet<lpm_common::ResolutionNodeId>,
     project_dir: &Path,
 ) -> Result<(), LpmError> {
     if workspace_members.is_empty() && local_override_targets.is_empty() {
@@ -2150,23 +2159,18 @@ pub(super) fn rewrite_workspace_resolved_sources(
             .or_insert(Some(member));
     }
 
-    for package in packages {
+    for (resolved_pkg, package) in resolved.iter().zip(packages.iter_mut()) {
         let Ok(version) = lpm_resolver::NpmVersion::parse(&package.version) else {
             continue;
         };
-        let canonical = CanonicalKey::from_dep_name(&package.name);
-        let selected_from_workspace = resolver_cache
-            .get(&canonical)
-            .is_some_and(|info| info.workspace_versions.contains(&version));
-        if !selected_from_workspace {
-            continue;
-        }
-        if let Some(target) = local_override_targets.iter().find(|target| {
-            target.name == package.name
-                && lpm_resolver::NpmVersion::parse(&target.version)
-                    .ok()
-                    .map_or(package.version == target.version, |tv| tv == version)
-        }) {
+        if local_override_nodes.contains(&resolved_pkg.resolution_id)
+            && let Some(target) = local_override_targets.iter().find(|target| {
+                target.name == package.name
+                    && lpm_resolver::NpmVersion::parse(&target.version)
+                        .ok()
+                        .map_or(package.version == target.version, |tv| tv == version)
+            })
+        {
             package.source = if target.is_link {
                 local_link_source(project_dir, &target.dir)
             } else {
@@ -2194,6 +2198,13 @@ pub(super) fn rewrite_workspace_resolved_sources(
                 package.node_engine = semantics.node_engine;
                 package.manifest_fingerprint = Some(semantics.fingerprint);
             }
+            continue;
+        }
+        let canonical = CanonicalKey::from_dep_name(&package.name);
+        let selected_from_workspace = resolver_cache
+            .get(&canonical)
+            .is_some_and(|info| info.workspace_versions.contains(&version));
+        if !selected_from_workspace {
             continue;
         }
         let Some(Some(member)) = members_by_name.get(package.name.as_str()) else {

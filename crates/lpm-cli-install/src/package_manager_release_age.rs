@@ -88,11 +88,7 @@ fn read_files(
     let (pnpm_minutes, pnpm_exclude, pnpm_strict) = match workspace_file {
         Some(file) => (
             file.minutes.or_else(|| last(pnpm_minutes)),
-            if file.exclude.is_empty() {
-                pnpm_exclude.unwrap_or_default()
-            } else {
-                file.exclude
-            },
+            file.exclude.or(pnpm_exclude).unwrap_or_default(),
             file.strict.or(npmrc_strict).unwrap_or(true),
         ),
         None => (
@@ -334,5 +330,62 @@ mod tests {
         let resolved = read(dir.path(), None, false).expect("npmrc release age should parse");
         assert_eq!(resolved.secs, 1440 * 60);
         assert!(!resolved.strict);
+    }
+
+    #[test]
+    fn pnpm_workspace_yaml_only_exclude_combines_with_npmrc_release_age() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(dir.path().join(".npmrc"), "minimum-release-age=1440\n").unwrap();
+        std::fs::write(
+            dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nminimumReleaseAgeExclude:\n  - react\n",
+        )
+        .unwrap();
+        let resolved = read(dir.path(), None, false).expect("pnpm release age should parse");
+        assert_eq!(resolved.secs, 1440 * 60);
+        assert_eq!(resolved.exclude, vec!["react".to_string()]);
+    }
+
+    #[test]
+    fn pnpm_workspace_yaml_empty_exclude_clears_npmrc_exclusions_while_omitted_inherits() {
+        let cleared_dir = tempfile::tempdir().unwrap();
+        std::fs::write(cleared_dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(
+            cleared_dir.path().join(".npmrc"),
+            "minimum-release-age=1440\nminimum-release-age-exclude=lodash\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cleared_dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nminimumReleaseAgeExclude: []\n",
+        )
+        .unwrap();
+        let cleared = read(cleared_dir.path(), None, false).expect("release age should parse");
+        assert_eq!(cleared.secs, 1440 * 60);
+        assert!(
+            cleared.exclude.is_empty(),
+            "explicit empty YAML minimumReleaseAgeExclude: [] must clear .npmrc exclusions"
+        );
+
+        let inherited_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            inherited_dir.path().join("package.json"),
+            r#"{"name":"app"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            inherited_dir.path().join(".npmrc"),
+            "minimum-release-age-exclude=lodash\n",
+        )
+        .unwrap();
+        std::fs::write(
+            inherited_dir.path().join("pnpm-workspace.yaml"),
+            "packages:\n  - packages/*\nminimumReleaseAge: 1440\n",
+        )
+        .unwrap();
+        let inherited = read(inherited_dir.path(), None, false).expect("release age should parse");
+        assert_eq!(inherited.secs, 1440 * 60);
+        assert_eq!(inherited.exclude, vec!["lodash".to_string()]);
     }
 }

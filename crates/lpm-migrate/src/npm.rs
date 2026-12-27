@@ -307,6 +307,15 @@ pub fn parse_value(json: &Value, lockfile_version: u32) -> Result<Vec<MigratedPa
     ))
 }
 
+fn should_keep_package_entry(
+    has_resolved: bool,
+    has_integrity: bool,
+    is_bundled: bool,
+    allow_missing_resolved: bool,
+) -> bool {
+    has_resolved || (has_integrity && (allow_missing_resolved || !is_bundled))
+}
+
 /// Return the normalized identity of one registry-backed v2/v3 package row.
 pub fn registry_package_identity<'a>(
     key: &str,
@@ -321,8 +330,7 @@ pub fn registry_package_identity<'a>(
     if key.is_empty()
         || value.get("link").and_then(Value::as_bool).unwrap_or(false)
         || !key.contains("node_modules/")
-        || in_bundle
-        || (!has_resolved && !has_integrity)
+        || !should_keep_package_entry(has_resolved, has_integrity, in_bundle, false)
     {
         return Ok(None);
     }
@@ -983,8 +991,12 @@ impl<'de> DeserializeSeed<'de> for V2PackagesSeed {
                         Some(mut pkg)
                             if may_keep
                                 && !pkg.link
-                                && (self.allow_missing_resolved || !pkg.in_bundle)
-                                && (pkg.resolved.is_some() || pkg.integrity.is_some()) =>
+                                && should_keep_package_entry(
+                                    pkg.resolved.is_some(),
+                                    pkg.integrity.is_some(),
+                                    pkg.in_bundle,
+                                    self.allow_missing_resolved,
+                                ) =>
                         {
                             validate_package_path(&key).map_err(de::Error::custom)?;
                             let name = extract_name_from_key(&key).ok_or_else(|| {
@@ -1594,10 +1606,14 @@ impl<'de> Visitor<'de> for V1PackageVisitor<'_> {
         }
 
         if let Some(version) = version
-            && (self.state.allow_missing_resolved || !bundled)
             && !version.starts_with("file:")
             && !version.starts_with("link:")
-            && (resolved.is_some() || integrity.is_some())
+            && should_keep_package_entry(
+                resolved.is_some(),
+                integrity.is_some(),
+                bundled,
+                self.state.allow_missing_resolved,
+            )
         {
             let (version, registry_name) = split_v1_alias(&version);
             self.state.entries.push(RawEntry {
@@ -1767,10 +1783,9 @@ fn collect_v1_entries(
             .and_then(Value::as_bool)
             .unwrap_or(false);
         if let Some(version) = value.get("version").and_then(Value::as_str)
-            && !bundled
             && !version.starts_with("file:")
             && !version.starts_with("link:")
-            && (resolved.is_some() || integrity.is_some())
+            && should_keep_package_entry(resolved.is_some(), integrity.is_some(), bundled, false)
         {
             let mut dep_names: Vec<String> = value
                 .get("requires")
@@ -3105,7 +3120,6 @@ mod tests {
                 "node_modules/bundled-child": {
                     "version": "2.0.0",
                     "inBundle": true,
-                    "resolved": "https://registry.npmjs.org/bundled-child/-/bundled-child-2.0.0.tgz",
                     "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
                 }
             }
@@ -3127,6 +3141,36 @@ mod tests {
     }
 
     #[test]
+    fn v3_root_bundle_dependency_with_resolved_and_integrity_is_migrated() {
+        let json = serde_json::json!({
+            "lockfileVersion": 3,
+            "packages": {
+                "": { "name": "app", "version": "1.0.0", "bundleDependencies": ["root-bundled"] },
+                "node_modules/root-bundled": {
+                    "version": "2.0.0",
+                    "inBundle": true,
+                    "resolved": "https://registry.npmjs.org/root-bundled/-/root-bundled-2.0.0.tgz",
+                    "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+                }
+            }
+        });
+        let raw = serde_json::to_string(&json).unwrap();
+        let parsed = parse_snapshot(&raw).expect("v3 snapshot parses");
+        assert_eq!(parsed.packages.len(), 1);
+        assert_eq!(parsed.packages[0].name, "root-bundled");
+        assert_eq!(parsed.packages[0].version, "2.0.0");
+        assert_eq!(
+            parsed.packages[0].resolved.as_deref(),
+            Some("https://registry.npmjs.org/root-bundled/-/root-bundled-2.0.0.tgz")
+        );
+        assert!(parsed.packages[0].integrity.is_some());
+
+        let parsed_dom = parse_value(&json, 3).expect("v3 DOM parses");
+        assert_eq!(parsed_dom.len(), 1);
+        assert_eq!(parsed_dom[0].name, "root-bundled");
+    }
+
+    #[test]
     fn v1_package_without_resolved_but_with_integrity_is_migrated_while_bundled_is_skipped() {
         let json = serde_json::json!({
             "lockfileVersion": 1,
@@ -3139,13 +3183,22 @@ mod tests {
                     "version": "2.0.0",
                     "bundled": true,
                     "integrity": "sha512-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=="
+                },
+                "root-bundled": {
+                    "version": "3.0.0",
+                    "bundled": true,
+                    "resolved": "https://registry.npmjs.org/root-bundled/-/root-bundled-3.0.0.tgz",
+                    "integrity": "sha512-CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=="
                 }
             }
         });
         let raw = serde_json::to_string(&json).unwrap();
         let parsed = parse_snapshot(&raw).expect("v1 snapshot parses");
-        assert_eq!(parsed.packages.len(), 1);
-        assert_eq!(parsed.packages[0].name, "missing-resolved");
-        assert_eq!(parsed.packages[0].version, "1.2.3");
+        let names: Vec<&str> = parsed.packages.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["missing-resolved", "root-bundled"]);
+
+        let parsed_dom = parse_value(&json, 1).expect("v1 DOM parses");
+        let dom_names: Vec<&str> = parsed_dom.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(dom_names, vec!["missing-resolved", "root-bundled"]);
     }
 }

@@ -74,8 +74,32 @@ impl LpmDependencyProvider {
         let info = self.cache.get(&key)?;
         let info = info.value();
 
+        if let Some(singleton) = range.as_singleton()
+            && self
+                .local_override_selections
+                .lock()
+                .contains(&(package.clone(), singleton.clone()))
+        {
+            return Some(singleton.clone());
+        }
+
         let preferred_locked = self.policy.preferred_versions_for(&key);
-        if let Some(preferred) = preferred_locked {
+        let is_exact_singleton = range.as_singleton().is_some();
+        let prefer_non_deprecated = info.has_deprecated_versions() && !is_exact_singleton;
+        let allowed_for = |v: &NpmVersion, relax_age: bool| {
+            if relax_age {
+                super::policy::version_allowed_by_policy_non_strict_fallback(
+                    &key,
+                    info,
+                    v,
+                    &self.policy,
+                )
+            } else {
+                version_allowed_by_policy(&key, info, v, &self.policy)
+            }
+        };
+        let pick_preferred = |relax_age: bool| -> Option<NpmVersion> {
+            let preferred = preferred_locked?;
             for version in preferred {
                 if !info.contains_version(version) {
                     continue;
@@ -83,33 +107,19 @@ impl LpmDependencyProvider {
                 if !range.contains(version) {
                     continue;
                 }
-                if !version_allowed_by_policy(&key, info, version, &self.policy) {
+                if !allowed_for(version, relax_age) {
                     continue;
                 }
                 return Some(version.clone());
             }
-        }
-
-        let is_exact_singleton = range.as_singleton().is_some();
-        let prefer_non_deprecated = info.has_deprecated_versions() && !is_exact_singleton;
+            None
+        };
         let pick_pass = |allow_deprecated: bool, relax_age: bool| -> Option<NpmVersion> {
-            let allowed = |v: &NpmVersion| {
-                if relax_age {
-                    super::policy::version_allowed_by_policy_non_strict_fallback(
-                        &key,
-                        info,
-                        v,
-                        &self.policy,
-                    )
-                } else {
-                    version_allowed_by_policy(&key, info, v, &self.policy)
-                }
-            };
             if let Some(latest) = info.latest_version.as_ref()
                 && !preferred_locked.is_some_and(|list| list.contains(latest))
                 && (allow_deprecated || !info.is_version_deprecated(latest))
                 && range.contains(latest)
-                && allowed(latest)
+                && allowed_for(latest, relax_age)
             {
                 return Some(latest.clone());
             }
@@ -127,7 +137,7 @@ impl LpmDependencyProvider {
                 if !range.contains(version) {
                     continue;
                 }
-                if !allowed(version) {
+                if !allowed_for(version, relax_age) {
                     continue;
                 }
 
@@ -142,6 +152,9 @@ impl LpmDependencyProvider {
             &[false, true]
         };
         for &relax_age in age_passes {
+            if let Some(version) = pick_preferred(relax_age) {
+                return Some(version);
+            }
             if prefer_non_deprecated {
                 if let Some(version) = pick_pass(false, relax_age) {
                     return Some(version);
@@ -201,6 +214,16 @@ impl LpmDependencyProvider {
         };
         match self.apply_override_target(child, &entry.target) {
             Ok(forced) => {
+                if entry.target.is_workspace_version()
+                    && self
+                        .cache
+                        .get(&CanonicalKey::from(child))
+                        .is_some_and(|info| info.has_local_override_version(&forced))
+                {
+                    self.local_override_selections
+                        .lock()
+                        .insert((child.clone(), forced.clone()));
+                }
                 if let Some(hit) = OverrideHit::changed_selection(
                     entry,
                     canonical,
@@ -235,6 +258,10 @@ impl LpmDependencyProvider {
                 original
             }
         }
+    }
+
+    pub(crate) fn take_local_override_selections(&self) -> HashSet<(ResolverPackage, NpmVersion)> {
+        std::mem::take(&mut *self.local_override_selections.lock())
     }
 
     pub(super) fn selected_override_hits(&self, solution: &PubGrubSolution) -> Vec<OverrideHit> {
@@ -506,11 +533,22 @@ impl DependencyProvider for LpmDependencyProvider {
                     )));
                 }
             };
-            let selected_from_workspace = info.workspace_versions.contains(version);
-            let dependencies = match crate::effective_deps::effective_dependencies(&info, version) {
-                Some(dependencies) => dependencies,
-                None => return Ok(Dependencies::Available(DependencyConstraints::default())),
+            let is_local_override = self
+                .local_override_selections
+                .lock()
+                .contains(&(package.clone(), version.clone()));
+            let effective_info = if is_local_override {
+                info.local_override_info().unwrap_or(&info)
+            } else {
+                &info
             };
+            let selected_from_workspace =
+                is_local_override || effective_info.workspace_versions.contains(version);
+            let dependencies =
+                match crate::effective_deps::effective_dependencies(effective_info, version) {
+                    Some(dependencies) => dependencies,
+                    None => return Ok(Dependencies::Available(DependencyConstraints::default())),
+                };
             let mut deps = Vec::with_capacity(dependencies.len());
             let mut bundled_count = 0usize;
             for dependency in dependencies {

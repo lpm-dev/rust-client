@@ -1300,6 +1300,21 @@ fn project_importer(
     }
     crate::overrides::sort_override_hits(&mut applied_overrides);
 
+    let local_override_nodes: HashSet<lpm_common::ResolutionNodeId> =
+        if union.local_override_nodes.is_empty() {
+            HashSet::new()
+        } else {
+            packages
+                .iter()
+                .filter_map(|pkg| {
+                    union
+                        .local_override_nodes
+                        .contains(&pkg.resolution_id)
+                        .then_some(pkg.resolution_id)
+                })
+                .collect()
+        };
+
     Ok(ImporterProjection::Projected(Box::new(ResolveResult {
         packages,
         cache: Arc::clone(&union.cache),
@@ -1307,6 +1322,7 @@ fn project_importer(
         platform_skipped: union.platform_skipped,
         root_aliases,
         root_resolutions,
+        local_override_nodes,
         ambient_peer_installs,
         removed_peers: HashSet::new(),
         peer_conflicts,
@@ -1932,15 +1948,21 @@ fn select_union_peer_candidate<'a>(
         .copied()
         .filter(|requirement| !requirement.3)
         .collect::<Vec<_>>();
-    let usable = |version: &crate::NpmVersion| {
-        !info.is_version_refused(version)
-            && (version_allowed_by_policy(&canonical_key, info, version, policy)
-                || crate::provider::version_allowed_by_policy_non_strict_fallback(
-                    &canonical_key,
-                    info,
-                    version,
-                    policy,
-                ))
+    let usable_for = |version: &crate::NpmVersion, relax_age: bool| {
+        if info.is_version_refused(version) {
+            return false;
+        }
+        let allowed = if relax_age {
+            crate::provider::version_allowed_by_policy_non_strict_fallback(
+                &canonical_key,
+                info,
+                version,
+                policy,
+            )
+        } else {
+            version_allowed_by_policy(&canonical_key, info, version, policy)
+        };
+        allowed
             && (!info.has_platform_metadata()
                 || info.platform_is_compatible_for(version).unwrap_or(true))
     };
@@ -1990,7 +2012,8 @@ fn select_union_peer_candidate<'a>(
     // `Err` when two versions tie on the specs and only `latest`, which the
     // partial metadata lacks, would decide.
     let workspace_pick = |accept: &dyn Fn(&crate::NpmVersion) -> bool,
-                          reqs: &[&PeerRequirement]|
+                          reqs: &[&PeerRequirement],
+                          relax_age: bool|
      -> Result<Option<&crate::NpmVersion>, ()> {
         for candidates in workspace_candidates.iter().flatten() {
             let mut best: Option<(&crate::NpmVersion, (usize, bool))> = None;
@@ -1998,7 +2021,7 @@ fn select_union_peer_candidate<'a>(
             for version in candidates.iter().map(|&index| &packages[index].version) {
                 if best.is_some_and(|(chosen, _)| chosen == version)
                     || !satisfies(reqs, version)
-                    || !usable(version)
+                    || !usable_for(version, relax_age)
                     || !accept(version)
                 {
                     continue;
@@ -2048,74 +2071,86 @@ fn select_union_peer_candidate<'a>(
         version: version.to_string(),
         unsatisfied: Vec::new(),
     };
-    for (accept, reqs) in tiers {
-        let Ok(workspace_version) = workspace_pick(accept, reqs) else {
-            return UnionPeerCandidate::NeedsHistory;
-        };
-        if let Some(version) = workspace_version {
-            return selected(version);
-        }
-        let preferred_settles_tier = partial
-            && policy_allows_partial
-            && preferred_locked.is_some_and(|list| {
-                list.iter()
-                    .find(|version| satisfies(reqs, version) && accept(version))
-                    .is_some_and(|top| info.contains_version(top) && usable(top))
-            });
-        let preferred_latest = preferred_latest_for(reqs);
-        let preserve_deprecated_latest = preserve_deprecated_latest_for(reqs);
-        let registry_version = find_union_registry_version(
-            info,
-            preferred_locked,
-            preferred_latest,
-            preserve_deprecated_latest,
-            |version| satisfies(reqs, version) && usable(version) && accept(version),
-        );
-        if partial
-            && ((!known_versions_settle && !preferred_settles_tier) || registry_version.is_none())
-        {
-            return UnionPeerCandidate::NeedsHistory;
-        }
-        if let Some(version) = registry_version {
-            return selected(version);
+    let age_passes: &[bool] = if policy.release_age_strict() {
+        &[false]
+    } else {
+        &[false, true]
+    };
+    for &relax_age in age_passes {
+        for &(accept, reqs) in &tiers {
+            let Ok(workspace_version) = workspace_pick(accept, reqs, relax_age) else {
+                return UnionPeerCandidate::NeedsHistory;
+            };
+            if let Some(version) = workspace_version {
+                return selected(version);
+            }
+            let preferred_settles_tier = partial
+                && policy_allows_partial
+                && preferred_locked.is_some_and(|list| {
+                    list.iter()
+                        .find(|version| satisfies(reqs, version) && accept(version))
+                        .is_some_and(|top| info.contains_version(top) && usable_for(top, relax_age))
+                });
+            let preferred_latest = preferred_latest_for(reqs);
+            let preserve_deprecated_latest = preserve_deprecated_latest_for(reqs);
+            let registry_version = find_union_registry_version(
+                info,
+                preferred_locked,
+                preferred_latest,
+                preserve_deprecated_latest,
+                |version| {
+                    satisfies(reqs, version) && usable_for(version, relax_age) && accept(version)
+                },
+            );
+            if partial
+                && ((!known_versions_settle && !preferred_settles_tier)
+                    || registry_version.is_none())
+            {
+                return UnionPeerCandidate::NeedsHistory;
+            }
+            if let Some(version) = registry_version {
+                return selected(version);
+            }
         }
     }
-    let mut best = None::<(&crate::NpmVersion, usize)>;
     let required_preferred_latest = preferred_latest_for(&required);
     let required_preserve_deprecated_latest = preserve_deprecated_latest_for(&required);
-    let _ = for_each_union_registry_version(
-        info,
-        preferred_locked,
-        required_preferred_latest,
-        required_preserve_deprecated_latest,
-        |candidate| {
-            if !usable(candidate) {
-                return std::ops::ControlFlow::<()>::Continue(());
-            }
-            let hits = required
-                .iter()
-                .filter(|requirement| info.range_satisfies(&requirement.2, candidate))
-                .count();
-            if hits == 0 {
-                return std::ops::ControlFlow::Continue(());
-            }
-            if best.as_ref().is_none_or(|(_, best_hits)| hits > *best_hits) {
-                best = Some((candidate, hits));
-            }
-            std::ops::ControlFlow::Continue(())
-        },
-    );
-    match best {
-        Some((version, _)) => UnionPeerCandidate::Selected {
-            version: version.to_string(),
-            unsatisfied: required
-                .iter()
-                .copied()
-                .filter(|requirement| !info.range_satisfies(&requirement.2, version))
-                .collect(),
-        },
-        None => UnionPeerCandidate::Unavailable,
+    for &relax_age in age_passes {
+        let mut best = None::<(&crate::NpmVersion, usize)>;
+        let _ = for_each_union_registry_version(
+            info,
+            preferred_locked,
+            required_preferred_latest,
+            required_preserve_deprecated_latest,
+            |candidate| {
+                if !usable_for(candidate, relax_age) {
+                    return std::ops::ControlFlow::<()>::Continue(());
+                }
+                let hits = required
+                    .iter()
+                    .filter(|requirement| info.range_satisfies(&requirement.2, candidate))
+                    .count();
+                if hits == 0 {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                if best.as_ref().is_none_or(|(_, best_hits)| hits > *best_hits) {
+                    best = Some((candidate, hits));
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+        );
+        if let Some((version, _)) = best {
+            return UnionPeerCandidate::Selected {
+                version: version.to_string(),
+                unsatisfied: required
+                    .iter()
+                    .copied()
+                    .filter(|requirement| !info.range_satisfies(&requirement.2, version))
+                    .collect(),
+            };
+        }
     }
+    UnionPeerCandidate::Unavailable
 }
 
 fn find_union_registry_version<'a>(
@@ -4732,5 +4767,108 @@ mod tests {
             }
             _ => panic!("expected active 1.0.0 after 2.0.0 is firewall-refused"),
         }
+    }
+
+    #[test]
+    fn select_union_peer_candidate_non_strict_prefers_mature_before_falling_back_to_immature() {
+        let mut versions = Vec::new();
+        for (ver, published_at, published_at_unix) in [
+            ("2.0.0", "2026-12-26T00:00:00.000Z", 1_798_243_200),
+            ("1.1.0", "2026-12-26T00:00:00.000Z", 1_798_243_200),
+            ("1.0.0", "2025-01-01T00:00:00.000Z", 1_735_689_600),
+        ] {
+            versions.push(crate::ManifestVersion {
+                version: crate::NpmVersion::parse(ver).unwrap(),
+                dependencies: Vec::new(),
+                peer_dependencies: Vec::new(),
+                node_engine: None,
+                platform: None,
+                dist: crate::CachedDistInfo {
+                    published_at: Some(published_at.to_string()),
+                    published_at_unix: Some(published_at_unix),
+                    ..Default::default()
+                },
+            });
+        }
+        let info = CachedPackageInfo::from_manifest_versions(
+            None,
+            true,
+            true,
+            HashSet::new(),
+            HashSet::new(),
+            true,
+            Some(crate::NpmVersion::parse("2.0.0").unwrap()),
+            versions,
+        );
+        let cutoff_unix = 1_760_000_000;
+        let strict_policy =
+            ResolverPolicy::with_cutoff_unix(86_400, cutoff_unix, Default::default());
+        let non_strict_policy = strict_policy.clone().with_release_age_strict(false);
+        let overrides = OverrideSet::empty();
+        let importer_roots = HashMap::new();
+
+        // When both mature 1.0.0 and immature 1.1.0 satisfy ^1.0.0, non-strict must pick 1.0.0.
+        let req_v1 = (
+            0usize,
+            "peer-pkg".to_string(),
+            NpmRange::parse("^1.0.0").unwrap(),
+            false,
+        );
+        let picked_v1 = select_union_peer_candidate(
+            "peer-pkg",
+            &[&req_v1],
+            [None, None],
+            &[],
+            &info,
+            false,
+            &overrides,
+            &non_strict_policy,
+            &importer_roots,
+            None,
+        );
+        match picked_v1 {
+            UnionPeerCandidate::Selected { version, .. } => assert_eq!(
+                version, "1.0.0",
+                "non-strict union peer selection must prefer mature 1.0.0 over immature 1.1.0"
+            ),
+            _ => panic!("expected mature 1.0.0"),
+        }
+
+        // When only immature 2.0.0 satisfies ^2.0.0, non-strict falls back while strict rejects.
+        let req_v2 = (
+            0usize,
+            "peer-pkg".to_string(),
+            NpmRange::parse("^2.0.0").unwrap(),
+            false,
+        );
+        let picked_v2 = select_union_peer_candidate(
+            "peer-pkg",
+            &[&req_v2],
+            [None, None],
+            &[],
+            &info,
+            false,
+            &overrides,
+            &non_strict_policy,
+            &importer_roots,
+            None,
+        );
+        match picked_v2 {
+            UnionPeerCandidate::Selected { version, .. } => assert_eq!(version, "2.0.0"),
+            _ => panic!("expected non-strict fallback to 2.0.0"),
+        }
+        let strict_v2 = select_union_peer_candidate(
+            "peer-pkg",
+            &[&req_v2],
+            [None, None],
+            &[],
+            &info,
+            false,
+            &overrides,
+            &strict_policy,
+            &importer_roots,
+            None,
+        );
+        assert!(matches!(strict_v2, UnionPeerCandidate::Unavailable));
     }
 }

@@ -1,7 +1,7 @@
 use super::prelude::*;
 use super::types::{CachedAvailableVersions, CachedRange, PubGrubSolution};
 
-pub(crate) fn insert_or_merge_cached_package_info(
+pub fn insert_or_merge_cached_package_info(
     shared_cache: &SharedCache,
     canonical: CanonicalKey,
     incoming: Arc<CachedPackageInfo>,
@@ -20,6 +20,8 @@ pub(crate) fn insert_or_merge_cached_package_info(
             if incoming.workspace_versions.is_empty()
                 && !existing.workspace_versions.is_empty()
                 && !existing.preserve_workspace_versions
+                && existing.local_override_manifests.is_none()
+                && incoming.local_override_manifests.is_none()
             {
                 let stored = if existing.has_refused_exact_versions() {
                     let mut merged = (*incoming).clone();
@@ -35,6 +37,8 @@ pub(crate) fn insert_or_merge_cached_package_info(
             if incoming.versions_complete
                 && !existing.versions_complete
                 && existing.workspace_versions.is_empty()
+                && existing.local_override_manifests.is_none()
+                && incoming.local_override_manifests.is_none()
             {
                 let stored = if existing.has_refused_exact_versions() {
                     let mut merged = (*incoming).clone();
@@ -73,7 +77,7 @@ pub(crate) fn activate_workspace_fallback(
     let existing = shared_cache
         .get(canonical)
         .map(|entry| Arc::clone(entry.value()))?;
-    if existing.workspace_versions.is_empty() {
+    if existing.workspace_versions.is_empty() && existing.local_override_manifests.is_none() {
         return None;
     }
 
@@ -129,18 +133,31 @@ pub(crate) fn merge_cached_package_info(
     existing: &CachedPackageInfo,
     incoming: &CachedPackageInfo,
 ) -> CachedPackageInfo {
+    let merged_local_overrides = match (
+        existing.local_override_manifests.as_ref(),
+        incoming.local_override_manifests.as_ref(),
+    ) {
+        (Some(ex), Some(inc)) => Some(Arc::new(merge_cached_package_info(ex, inc))),
+        (Some(ex), None) => Some(Arc::clone(ex)),
+        (None, Some(inc)) => Some(Arc::clone(inc)),
+        (None, None) => None,
+    };
     if incoming.expired_within_release_age_window
         && !existing.expired_within_release_age_window
         && existing.versions_complete
     {
-        return current_list_with_kept_overlays(existing, incoming);
+        let mut merged = current_list_with_kept_overlays(existing, incoming);
+        merged.local_override_manifests = merged_local_overrides;
+        return merged;
     }
     if existing.expired_within_release_age_window
         && !incoming.expired_within_release_age_window
         && incoming.versions_complete
         && existing.workspace_versions.is_empty()
     {
-        return current_list_with_kept_overlays(incoming, existing);
+        let mut merged = current_list_with_kept_overlays(incoming, existing);
+        merged.local_override_manifests = merged_local_overrides;
+        return merged;
     }
     let latest_version_hint = if incoming.latest_version.is_some() {
         incoming.latest_version_hint.clone()
@@ -228,6 +245,7 @@ pub(crate) fn merge_cached_package_info(
             merged.expired_within_release_age_window =
                 merged_expired_within_release_age_window(existing, incoming);
             merged.merge_refused_exact_versions_from(incoming);
+            merged.local_override_manifests = merged_local_overrides;
             return merged;
         }
     }
@@ -312,6 +330,7 @@ pub(crate) fn merge_cached_package_info(
         merged_expired_within_release_age_window(existing, incoming);
     merged.merge_refused_exact_versions_from(existing);
     merged.merge_refused_exact_versions_from(incoming);
+    merged.local_override_manifests = merged_local_overrides;
     merged
 }
 
@@ -646,19 +665,26 @@ impl LpmDependencyProvider {
             return Arc::clone(&cached.versions);
         }
 
-        let versions = if !self.policy.has_time_cutoff()
-            && !self.policy.trust_policy().is_no_downgrade()
-        {
-            Arc::clone(&info.versions)
-        } else {
-            Arc::from(
-                info.versions
-                    .iter()
-                    .filter(|version| version_allowed_by_policy(&key, info, version, &self.policy))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-        };
+        let versions =
+            if !self.policy.has_time_cutoff() && !self.policy.trust_policy().is_no_downgrade() {
+                Arc::clone(&info.versions)
+            } else {
+                Arc::from(
+                    info.versions
+                        .iter()
+                        .filter(|version| {
+                            version_allowed_by_policy(&key, info, version, &self.policy)
+                                || super::policy::version_allowed_by_policy_non_strict_fallback(
+                                    &key,
+                                    info,
+                                    version,
+                                    &self.policy,
+                                )
+                        })
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                )
+            };
         self.available_versions_cache.lock().insert(
             package.clone(),
             CachedAvailableVersions {

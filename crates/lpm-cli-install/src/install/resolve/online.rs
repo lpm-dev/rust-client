@@ -1465,6 +1465,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             RegistrySourceContext::new(&route_table, arc_client.as_ref()),
                             all_workspace_members,
                             local_override_targets,
+                            &resolve_result.local_override_nodes,
                             project_dir,
                         )?;
                         if !resolve_result.removed_peers.is_empty() {

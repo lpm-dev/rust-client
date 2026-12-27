@@ -113,15 +113,25 @@ fn override_selector_target_name(selector: &str, is_yarn_resolution: bool) -> Op
     lpm_resolver::override_selector_target_name(selector).ok()
 }
 
-fn expand_root_override_spec(
+enum ExpandedRootOverride {
+    Propagate(String),
+    Local {
+        spec: String,
+        is_link: bool,
+        rel_path: String,
+    },
+    Ignore,
+}
+
+fn expand_root_override_spec_classified(
     workspace_root_pkg: &lpm_workspace::PackageJson,
     selector: &str,
     raw_spec: &str,
     is_yarn_resolution: bool,
-) -> Result<Option<String>, LpmError> {
+) -> Result<ExpandedRootOverride, LpmError> {
     let trimmed = raw_spec.trim();
     if trimmed.is_empty() {
-        return Ok(None);
+        return Ok(ExpandedRootOverride::Ignore);
     }
     let resolved = if let Some(ref_name) = trimmed.strip_prefix('$') {
         if ref_name.is_empty() || ref_name.starts_with('$') {
@@ -184,13 +194,53 @@ fn expand_root_override_spec(
         resolved
     };
 
+    if let Some(rel) = final_spec.strip_prefix("link:") {
+        return Ok(ExpandedRootOverride::Local {
+            spec: final_spec.clone(),
+            is_link: true,
+            rel_path: rel.trim().to_string(),
+        });
+    }
+    if let Some(rel) = final_spec.strip_prefix("file:") {
+        return Ok(ExpandedRootOverride::Local {
+            spec: final_spec.clone(),
+            is_link: false,
+            rel_path: rel.trim().to_string(),
+        });
+    }
     if final_spec.is_empty()
         || final_spec.starts_with('$')
         || is_local_or_protocol_override_spec(&final_spec)
     {
-        return Ok(None);
+        return Ok(ExpandedRootOverride::Ignore);
     }
-    Ok(Some(final_spec))
+    Ok(ExpandedRootOverride::Propagate(final_spec))
+}
+
+#[cfg(test)]
+fn expand_root_override_spec(
+    workspace_root_pkg: &lpm_workspace::PackageJson,
+    selector: &str,
+    raw_spec: &str,
+    is_yarn_resolution: bool,
+) -> Result<Option<String>, LpmError> {
+    match expand_root_override_spec_classified(
+        workspace_root_pkg,
+        selector,
+        raw_spec,
+        is_yarn_resolution,
+    )? {
+        ExpandedRootOverride::Propagate(spec) => Ok(Some(spec)),
+        ExpandedRootOverride::Local { .. } | ExpandedRootOverride::Ignore => Ok(None),
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RootLocalOverride {
+    selector: String,
+    spec: String,
+    is_link: bool,
+    rel_path: String,
 }
 
 #[derive(Debug, Default)]
@@ -199,6 +249,7 @@ pub(in crate::commands::deploy) struct ExpandedRootOverrides {
     resolutions: Vec<(String, String)>,
     lpm_overrides: Vec<(String, String)>,
     pnpm_overrides: Vec<(String, String)>,
+    local_overrides: Vec<RootLocalOverride>,
 }
 
 impl ExpandedRootOverrides {
@@ -233,18 +284,32 @@ fn expand_all_workspace_root_overrides(
     workspace_root_pkg: &lpm_workspace::PackageJson,
 ) -> Result<ExpandedRootOverrides, LpmError> {
     let mut out = ExpandedRootOverrides::default();
-    let collect_map = |source: &HashMap<String, String>,
-                       is_yarn_resolution: bool,
-                       dest: &mut Vec<(String, String)>|
+    let mut collect_map = |source: &HashMap<String, String>,
+                           is_yarn_resolution: bool,
+                           dest: &mut Vec<(String, String)>|
      -> Result<(), LpmError> {
         let mut keys: Vec<&String> = source.keys().collect();
         keys.sort();
         for key in keys {
             let value = &source[key];
-            if let Some(expanded) =
-                expand_root_override_spec(workspace_root_pkg, key, value, is_yarn_resolution)?
-            {
-                dest.push((key.clone(), expanded));
+            match expand_root_override_spec_classified(
+                workspace_root_pkg,
+                key,
+                value,
+                is_yarn_resolution,
+            )? {
+                ExpandedRootOverride::Propagate(expanded) => dest.push((key.clone(), expanded)),
+                ExpandedRootOverride::Local {
+                    spec,
+                    is_link,
+                    rel_path,
+                } => out.local_overrides.push(RootLocalOverride {
+                    selector: key.clone(),
+                    spec,
+                    is_link,
+                    rel_path,
+                }),
+                ExpandedRootOverride::Ignore => {}
             }
         }
         Ok(())
@@ -263,15 +328,72 @@ fn expand_all_workspace_root_overrides(
         let mut keys: Vec<&String> = pnpm_overrides.keys().collect();
         keys.sort();
         for key in keys {
-            if let Some(spec) = pnpm_overrides[key].as_str()
-                && let Some(expanded) =
-                    expand_root_override_spec(workspace_root_pkg, key, spec, false)?
-            {
-                out.pnpm_overrides.push((key.clone(), expanded));
+            if let Some(spec) = pnpm_overrides[key].as_str() {
+                match expand_root_override_spec_classified(workspace_root_pkg, key, spec, false)? {
+                    ExpandedRootOverride::Propagate(expanded) => {
+                        out.pnpm_overrides.push((key.clone(), expanded));
+                    }
+                    ExpandedRootOverride::Local {
+                        spec,
+                        is_link,
+                        rel_path,
+                    } => out.local_overrides.push(RootLocalOverride {
+                        selector: key.clone(),
+                        spec,
+                        is_link,
+                        rel_path,
+                    }),
+                    ExpandedRootOverride::Ignore => {}
+                }
             }
         }
     }
     Ok(out)
+}
+
+fn member_declares_override_selector(
+    member_pkg: &lpm_workspace::PackageJson,
+    selector: &str,
+) -> bool {
+    member_pkg.overrides.contains_key(selector)
+        || member_pkg.resolutions.contains_key(selector)
+        || member_pkg
+            .lpm
+            .as_ref()
+            .is_some_and(|lpm| lpm.overrides.contains_key(selector))
+        || member_pkg.pnpm_overrides_map().contains_key(selector)
+}
+
+fn root_local_override_matches_locked_package(
+    workspace_root: &Path,
+    member_dir: &Path,
+    override_entry: &RootLocalOverride,
+    pkg: &lpm_lockfile::LockedPackage,
+) -> bool {
+    let Some(Ok(source)) = pkg.source_kind() else {
+        return false;
+    };
+    let (pkg_is_link, pkg_rel) = match source {
+        lpm_lockfile::Source::Link { path } => (true, path),
+        lpm_lockfile::Source::Directory { path } => (false, path),
+        _ => return false,
+    };
+    if pkg_is_link != override_entry.is_link {
+        return false;
+    }
+    let override_path = workspace_root.join(&override_entry.rel_path);
+    let override_canon = override_path.canonicalize().ok();
+    let candidates = if Path::new(&pkg_rel).is_absolute() {
+        vec![PathBuf::from(&pkg_rel)]
+    } else {
+        vec![member_dir.join(&pkg_rel), workspace_root.join(&pkg_rel)]
+    };
+    candidates.into_iter().any(
+        |pkg_path| match (&override_canon, pkg_path.canonicalize().ok()) {
+            (Some(a), Some(b)) => a == &b,
+            _ => override_path == pkg_path,
+        },
+    )
 }
 
 /// Validate workspace-lockfile member membership and expand + secret-scan
@@ -289,25 +411,77 @@ pub(in crate::commands::deploy) fn preflight_workspace_lockfile_and_overrides(
             )
         })?;
 
+    let member_key =
+        workspace_importer_key(&workspace.root, member_dir).unwrap_or_else(|| ".".to_string());
     let source_lockfile_path = workspace.root.join(lpm_lockfile::LOCKFILE_NAME);
-    if source_lockfile_path.is_file() {
+    let member_projected = if source_lockfile_path.is_file() {
         let union = lpm_lockfile::Lockfile::read_from_file(&source_lockfile_path).map_err(|e| {
             lockfile_failure(
                 format_args!("deploy: failed to read source lockfile {source_lockfile_path:?}"),
                 e,
             )
         })?;
-        let member_key =
-            workspace_importer_key(&workspace.root, member_dir).unwrap_or_else(|| ".".to_string());
-        if union.has_workspace_projections() && !union.importers.contains_key(&member_key) {
-            return Err(LpmError::Deploy(format!(
-                "deploy: workspace member `{member_key}` is not recorded in {}; run `lpm install` to update lpm.lock before deploying",
-                source_lockfile_path.display()
-            )));
+        if union.has_workspace_projections() {
+            if !union.importers.contains_key(&member_key) {
+                return Err(LpmError::Deploy(format!(
+                    "deploy: workspace member `{member_key}` is not recorded in {}; run `lpm install` to update lpm.lock before deploying",
+                    source_lockfile_path.display()
+                )));
+            }
+            Some(union.project_importer(&member_key).map_err(|e| {
+                lockfile_failure(
+                    format_args!(
+                        "deploy: failed to project source lockfile {source_lockfile_path:?}"
+                    ),
+                    e,
+                )
+            })?)
+        } else {
+            Some(union)
         }
-    }
+    } else {
+        None
+    };
 
     let expanded = expand_all_workspace_root_overrides(&workspace.root_package)?;
+    if member_key != "." && !expanded.local_overrides.is_empty() {
+        let member_pkg = workspace
+            .members
+            .iter()
+            .find(|m| {
+                m.path == member_dir
+                    || m.path
+                        .canonicalize()
+                        .ok()
+                        .zip(member_dir.canonicalize().ok())
+                        .is_some_and(|(a, b)| a == b)
+            })
+            .map(|m| &m.package);
+        for local_override in &expanded.local_overrides {
+            if member_pkg
+                .is_some_and(|pkg| member_declares_override_selector(pkg, &local_override.selector))
+            {
+                continue;
+            }
+            let used_by_member = match member_projected.as_ref() {
+                Some(projected) => projected.packages.iter().any(|pkg| {
+                    root_local_override_matches_locked_package(
+                        &workspace.root,
+                        member_dir,
+                        local_override,
+                        pkg,
+                    )
+                }),
+                None => workspace.root.join(&local_override.rel_path).is_dir(),
+            };
+            if used_by_member {
+                return Err(LpmError::Deploy(format!(
+                    "deploy: workspace root local override `{}` = `{}` is used by `{member_name}` but cannot be materialized into a standalone deploy output; publish the package, declare it as a workspace member, or move the override inside the deployed member",
+                    local_override.selector, local_override.spec,
+                )));
+            }
+        }
+    }
     if !expanded.is_empty()
         && let Some(scanner) = secrets
     {
@@ -1373,5 +1547,102 @@ mod override_expansion_tests {
             .refuse_findings(root, false)
             .expect_err("secret-bearing expanded $dep override must be caught before writing");
         assert!(matches!(err, LpmError::ExitCode(1)), "got: {err:?}");
+    }
+
+    #[test]
+    fn preflight_refuses_root_local_override_used_by_deployed_member_and_allows_unused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let app_used = root.join("apps/used");
+        let app_unused = root.join("apps/unused");
+        let shim_ms = root.join("shims/ms");
+        std::fs::create_dir_all(&app_used).unwrap();
+        std::fs::create_dir_all(&app_unused).unwrap();
+        std::fs::create_dir_all(&shim_ms).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{
+                "name": "root",
+                "private": true,
+                "workspaces": ["apps/*"],
+                "overrides": {
+                    "ms": "link:./shims/ms"
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_used.join("package.json"),
+            r#"{"name":"@acme/used","version":"1.0.0","dependencies":{"ms":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            app_unused.join("package.json"),
+            r#"{"name":"@acme/unused","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            shim_ms.join("package.json"),
+            r#"{"name":"ms","version":"2.1.98"}"#,
+        )
+        .unwrap();
+
+        let ms_id =
+            lpm_common::PackageInstanceId::derive("ms", "2.1.98", "link+../../shims/ms", "root/ms");
+        let mut used_standalone = lpm_lockfile::Lockfile::new();
+        used_standalone.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(ms_id),
+            name: "ms".to_string(),
+            version: "2.1.98".to_string(),
+            source: Some("link+../../shims/ms".to_string()),
+            manifest_fingerprint: Some(
+                "sha256-0000000000000000000000000000000000000000000000000000000000000000"
+                    .to_string(),
+            ),
+            ..Default::default()
+        });
+        used_standalone.root_resolutions.insert(
+            "ms".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(ms_id),
+                package: "ms".to_string(),
+                version: "2.1.98".to_string(),
+                source: Some("link+../../shims/ms".to_string()),
+            },
+        );
+        used_standalone.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                dependencies: std::collections::BTreeMap::from([(
+                    "ms".to_string(),
+                    "^2.0.0".to_string(),
+                )]),
+                ..Default::default()
+            },
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile
+            .absorb_importer("apps/used", used_standalone)
+            .unwrap();
+        lockfile
+            .absorb_importer("apps/unused", lpm_lockfile::Lockfile::new())
+            .unwrap();
+        lockfile
+            .write_all(&root.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let used_err = preflight_workspace_lockfile_and_overrides(&app_used, "@acme/used", None)
+            .expect_err("root link: override used by deployed member must fail preflight");
+        assert!(
+            matches!(used_err, LpmError::Deploy(_))
+                && used_err
+                    .to_string()
+                    .contains("workspace root local override `ms`")
+                && used_err.to_string().contains("link:./shims/ms"),
+            "expected actionable deploy error, got: {used_err}"
+        );
+
+        preflight_workspace_lockfile_and_overrides(&app_unused, "@acme/unused", None)
+            .expect("member that does not use the root local override must pass preflight");
     }
 }

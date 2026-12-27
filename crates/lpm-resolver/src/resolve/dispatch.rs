@@ -405,6 +405,7 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
 
             match result {
                 Ok((solution, provider)) => {
+                    let local_override_selections = provider.take_local_override_selections();
                     let (
                         cache,
                         applied_overrides,
@@ -477,6 +478,18 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
                         policy_trust_rejected_count: policy_snap.trust_policy.rejected_count,
                         ..StageTiming::default()
                     };
+                    let local_override_nodes = if local_override_selections.is_empty() {
+                        HashSet::new()
+                    } else {
+                        packages
+                            .iter()
+                            .filter(|pkg| {
+                                local_override_selections
+                                    .contains(&(pkg.package.clone(), pkg.version.clone()))
+                            })
+                            .map(|pkg| pkg.resolution_id)
+                            .collect()
+                    };
                     break Ok(ResolveResult {
                         packages,
                         cache: std::sync::Arc::new(cache),
@@ -484,6 +497,7 @@ pub fn resolve_with_shared_cache_options_and_policy_roots(
                         platform_skipped,
                         root_aliases,
                         root_resolutions,
+                        local_override_nodes,
                         // The PubGrub/walker arm doesn't implement eager
                         // peer auto-install (legacy correctness opt-out via
                         // `LPM_RESOLVER=pubgrub`). Users who pin to pubgrub

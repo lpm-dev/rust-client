@@ -2910,7 +2910,9 @@ struct PnpmWorkspaceConfig {
 pub struct PnpmReleaseAge {
     /// Minutes, unless the file gives something else.
     pub minutes: Option<String>,
-    pub exclude: Vec<String>,
+    /// `Some(entries)` when `minimumReleaseAgeExclude` is explicitly specified
+    /// as a sequence (including `[]`), or `None` when omitted.
+    pub exclude: Option<Vec<String>>,
     pub strict: Option<bool>,
 }
 
@@ -2990,17 +2992,19 @@ impl PnpmWorkspaceManifest {
                 _ => None,
             });
         let minutes = self.minimum_release_age.as_ref().and_then(yaml_scalar_text);
-        let exclude: Vec<String> = match &self.minimum_release_age_exclude {
+        let exclude = match &self.minimum_release_age_exclude {
             Some(serde_yaml::Value::Sequence(entries)) => {
-                entries.iter().filter_map(yaml_scalar_text).collect()
+                Some(entries.iter().filter_map(yaml_scalar_text).collect())
             }
-            _ => Vec::new(),
+            _ => None,
         };
-        let release_age = (minutes.is_some() || strict.is_some()).then_some(PnpmReleaseAge {
-            minutes,
-            exclude,
-            strict,
-        });
+        let release_age = (minutes.is_some() || strict.is_some() || exclude.is_some()).then_some(
+            PnpmReleaseAge {
+                minutes,
+                exclude,
+                strict,
+            },
+        );
 
         PnpmWorkspaceConfig {
             packages: self.packages,

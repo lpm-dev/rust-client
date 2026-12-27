@@ -62,8 +62,8 @@ pub use policy::{
 pub use provider::{
     CachedDistInfo, CachedPackageInfo, ManifestDependency, ManifestDependencyIter,
     ManifestDependencyRef, ManifestPeerDependency, ManifestPeerDependencyIter,
-    ManifestPeerDependencyRef, ManifestVersion, PlatformMeta, is_platform_compatible,
-    is_platform_compatible_values, is_platform_compatible_with_target,
+    ManifestPeerDependencyRef, ManifestVersion, PlatformMeta, insert_or_merge_cached_package_info,
+    is_platform_compatible, is_platform_compatible_values, is_platform_compatible_with_target,
 };
 pub use provider::{NotifyMap, SharedCache, StreamingBfsMetrics, WalkerDone};
 pub use ranges::NpmRange;

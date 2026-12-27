@@ -4248,12 +4248,20 @@ pub(super) async fn resolve_fused_pass(
                         &policy,
                     )
                     && info_arc.preferred_latest_satisfies(&edge.range);
-                if (info_arc.needs_metadata_for_range(&edge.range)
-                    && !preferred_covers_range
-                    && !preferred_locked_settles)
-                    || override_needs_history
-                    || preferred_locked_needs_history
-                    || prefer_lowest_needs_history
+                let local_override_alias_satisfied = state
+                    .local_override_alias_edges
+                    .contains(&(edge.parent, edge.local_name.clone()))
+                    && edge
+                        .range
+                        .exact_version_ref()
+                        .is_some_and(|version| info_arc.has_local_override_version(version));
+                if !local_override_alias_satisfied
+                    && ((info_arc.needs_metadata_for_range(&edge.range)
+                        && !preferred_covers_range
+                        && !preferred_locked_settles)
+                        || override_needs_history
+                        || preferred_locked_needs_history
+                        || prefer_lowest_needs_history)
                 {
                     let canonical = edge.canonical.clone();
                     let exact_version = edge
@@ -5487,6 +5495,12 @@ pub(super) async fn resolve_fused_pass(
     // Drain the override apply trace before `state` is moved by
     // `into_resolved_packages`. Same shape + order contract as the walker arm.
     let mut applied_overrides = state.overrides.take_hits();
+    let local_override_nodes: HashSet<lpm_common::ResolutionNodeId> = state
+        .local_override_nodes
+        .iter()
+        .copied()
+        .map(lpm_common::ResolutionNodeId::new)
+        .collect();
     let work_stats = state.work_stats;
     let peer_timing = state.peer_work_stats.snapshot();
     let packages = state.into_resolved_packages(&cache, &root_aliases);
@@ -5525,6 +5539,7 @@ pub(super) async fn resolve_fused_pass(
         platform_skipped,
         root_aliases,
         root_resolutions,
+        local_override_nodes,
         ambient_peer_installs,
         removed_peers,
         peer_conflicts,

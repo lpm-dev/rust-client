@@ -339,7 +339,7 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
 ) -> Result<(), LpmError> {
     let mut catalog_resolutions = Vec::new();
     let importer_dir = workspace.map(|ws| {
-        if importer == "." {
+        if importer == "." || importer.is_empty() {
             ws.root.clone()
         } else {
             ws.root.join(importer)

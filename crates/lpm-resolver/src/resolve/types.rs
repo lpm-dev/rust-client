@@ -307,6 +307,11 @@ pub struct ResolveResult {
     /// Keyed by the local manifest name so npm aliases retain their
     /// project-side link name.
     pub root_resolutions: HashMap<String, RootResolution>,
+    /// Exact package nodes selected from `CachedPackageInfo::local_override_manifests`
+    /// via a matching `link:`/`file:` override. Kept distinct from registry and
+    /// workspace-member nodes so scoped local overrides never rewrite unrelated
+    /// parents that resolve the same `name@version` from the registry.
+    pub local_override_nodes: HashSet<lpm_common::ResolutionNodeId>,
     /// Ambient installs synthesized by the eager peer-drain pass.
     /// Shape: each entry is the canonical name of a package the
     /// resolver auto-installed because some consumer declared it as a

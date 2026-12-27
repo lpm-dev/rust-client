@@ -414,6 +414,7 @@ impl CachedPackageInfo {
             covered_ranges,
             workspace_versions,
             preserve_workspace_versions: false,
+            local_override_manifests: None,
             has_stable_version,
             platform_metadata_complete: flags & PLATFORM_METADATA_COMPLETE != 0,
             platform_hydrated_versions,

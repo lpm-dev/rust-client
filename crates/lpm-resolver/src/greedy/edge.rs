@@ -91,6 +91,15 @@ pub(super) fn process_edge_with_preferred(
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
     state.work_stats.edge_process_count = state.work_stats.edge_process_count.saturating_add(1);
+    let is_local_override_alias = state
+        .local_override_alias_edges
+        .remove(&(edge.parent, edge.local_name.clone()));
+    if is_local_override_alias
+        && let Some(exact) = edge.range.exact_version_ref()
+        && info.has_local_override_version(exact)
+    {
+        return process_edge_inner(edge, info, Some((exact.clone(), true, None, true)), state);
+    }
     if state.overrides.is_empty()
         || (edge.parent == 0
             && state
@@ -100,7 +109,7 @@ pub(super) fn process_edge_with_preferred(
         return process_edge_inner(
             edge,
             info,
-            preferred.map(|version| (version, false, None)),
+            preferred.map(|version| (version, false, None, false)),
             state,
         );
     }
@@ -143,6 +152,8 @@ pub(super) fn process_edge_with_preferred(
             prefer_lowest,
         ) {
             Ok(forced) => {
+                let from_local_override =
+                    entry.target.is_workspace_version() && info.has_local_override_version(&forced);
                 let hit = OverrideHit::changed_selection(
                     &entry,
                     canonical.into_owned(),
@@ -151,7 +162,12 @@ pub(super) fn process_edge_with_preferred(
                     parent.as_deref(),
                 )
                 .map(|h| h.with_parent_version(parent_version));
-                return process_edge_inner(edge, info, Some((forced, true, hit)), state);
+                return process_edge_inner(
+                    edge,
+                    info,
+                    Some((forced, true, hit, from_local_override)),
+                    state,
+                );
             }
             Err(rejection) => {
                 tracing::warn!(
@@ -245,7 +261,7 @@ pub(super) fn process_edge_with_preferred(
         return process_edge_inner(
             edge,
             info,
-            preferred.map(|version| (version, false, None)),
+            preferred.map(|version| (version, false, None, false)),
             state,
         );
     }
@@ -367,6 +383,11 @@ pub(super) fn process_edge_with_preferred(
             let mut redirected = edge.clone();
             redirected.canonical = CanonicalKey::from_dep_name(alias_pkg);
             redirected.range = redirect_range;
+            if alias_target.is_workspace_version() {
+                state
+                    .local_override_alias_edges
+                    .insert((edge.parent, edge.local_name.clone()));
+            }
             state.task_queue.push_back(redirected);
             return Ok(());
         }
@@ -379,6 +400,8 @@ pub(super) fn process_edge_with_preferred(
             prefer_lowest,
         ) {
             Ok(forced) => {
+                let from_local_override =
+                    entry.target.is_workspace_version() && info.has_local_override_version(&forced);
                 if let Some(parents) = promoted_parents {
                     for (parent_name, pver) in parents {
                         if let Some(parent_entry) = state.overrides.find_match_with_parent_version(
@@ -410,7 +433,12 @@ pub(super) fn process_edge_with_preferred(
                     hit_parent,
                 )
                 .map(|h| h.with_parent_version(parent_version));
-                return process_edge_inner(edge, info, Some((forced, true, hit)), state);
+                return process_edge_inner(
+                    edge,
+                    info,
+                    Some((forced, true, hit, from_local_override)),
+                    state,
+                );
             }
             Err(crate::provider::OverrideTargetRejection::FirewallBlocked(failure)) => {
                 let error = ResolveError::Registry {
@@ -444,7 +472,7 @@ pub(super) fn process_edge_with_preferred(
     }
     match natural_pick {
         VersionPick::Picked(version) => {
-            process_edge_inner(edge, info, Some((version, false, None)), state)
+            process_edge_inner(edge, info, Some((version, false, None, false)), state)
         }
         VersionPick::NoSatisfying => handle_no_version(edge, info, false, state),
         VersionPick::BlockedByReleaseAge {
@@ -568,6 +596,9 @@ fn newest_satisfying_root_node(
     let ids = state.declared_root_nodes.get(&edge.canonical)?;
     ids.iter()
         .filter_map(|&id| {
+            if state.local_override_nodes.contains(&id) {
+                return None;
+            }
             let node = state.nodes.get(id as usize)?;
             info.range_satisfies(&edge.range, &node.version)
                 .then_some((&node.version, id))
@@ -581,13 +612,13 @@ fn newest_satisfying_root_node(
 fn process_edge_inner(
     edge: &Edge,
     info: &CachedPackageInfo,
-    selected: Option<(NpmVersion, bool, Option<OverrideHit>)>,
+    selected: Option<(NpmVersion, bool, Option<OverrideHit>, bool)>,
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
     let is_root_edge = edge.parent == 0;
 
     let preselected = selected.is_some();
-    let (target_version, override_selected, override_hit) = match selected {
+    let (target_version, override_selected, override_hit, from_local_override) = match selected {
         Some(selection) => selection,
         None => {
             let prefer_lowest = edge_prefers_lowest(edge, state);
@@ -659,11 +690,11 @@ fn process_edge_inner(
                     return super::manifest::propagate_fetch_error(edge, &error, state);
                 }
             };
-            (version, false, None)
+            (version, false, None, false)
         }
     };
 
-    if preselected {
+    if preselected && !from_local_override {
         if let Some(failure) = info.refused_exact_version_failure(&target_version) {
             let error = ResolveError::Registry {
                 package: edge.canonical.to_string(),
@@ -760,7 +791,10 @@ fn process_edge_inner(
         state.resolved.get(&edge.canonical).and_then(|nodes| {
             nodes
                 .iter()
-                .find(|(version, _)| version == &target_version)
+                .find(|(version, id)| {
+                    version == &target_version
+                        && state.local_override_nodes.contains(id) == from_local_override
+                })
                 .map(|(_, id)| *id)
         })
     });
@@ -789,12 +823,18 @@ fn process_edge_inner(
             id
         }
         None => {
+            let dep_info = if from_local_override {
+                info.local_override_info().unwrap_or(info)
+            } else {
+                info
+            };
             let new_id = state.nodes.len() as NodeId;
             let incoming_optional = edge_is_optional_in_context(edge, state);
-            let self_platform_compatible = !info.has_platform_metadata()
-                || info.platform_is_compatible_for(&target_version) != Some(false);
+            let self_platform_compatible = !dep_info.has_platform_metadata()
+                || dep_info.platform_is_compatible_for(&target_version) != Some(false);
             let host_materializable = parent_materializable && self_platform_compatible;
             let deferred_selected_event = (!host_materializable
+                && !from_local_override
                 && self_platform_compatible
                 && state.has_selected_package_tx())
             .then(|| {
@@ -816,22 +856,25 @@ fn process_edge_inner(
                 deferred_selected_event,
                 children: Vec::new(),
             });
+            if from_local_override {
+                state.local_override_nodes.insert(new_id);
+            }
             state
                 .resolved
                 .entry(edge.canonical.clone())
                 .or_default()
                 .push((target_version.clone(), new_id));
 
-            // Enqueue this version's deps once. Different versions of
-            // the same canonical each get their own children-enqueued
-            // entry because dep lists are version-specific (lodash@4
-            // has different deps from lodash@3).
-            let key = (edge.canonical.clone(), target_version.clone());
+            let key = (
+                edge.canonical.clone(),
+                target_version.clone(),
+                from_local_override,
+            );
             if !state.children_enqueued.contains(&key) {
                 state.children_enqueued.insert(key);
-                enqueue_child_deps(new_id, &edge.canonical, &target_version, info, state)?;
+                enqueue_child_deps(new_id, &edge.canonical, &target_version, dep_info, state)?;
             }
-            if host_materializable {
+            if host_materializable && !from_local_override {
                 state.emit_selected_package(
                     &edge.canonical,
                     &target_version,

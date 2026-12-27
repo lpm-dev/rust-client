@@ -22,7 +22,8 @@ pub(super) fn enqueue_child_deps(
             detail: conflict.to_owned(),
         });
     }
-    let selected_from_workspace = info.workspace_versions.contains(version);
+    let selected_from_workspace = info.workspace_versions.contains(version)
+        || state.local_override_nodes.contains(&parent_id);
 
     if let Some(dependencies) = effective_dependencies(info, version) {
         for dependency in dependencies {
@@ -105,7 +106,12 @@ pub(super) fn enqueue_child_deps(
                     state.overrides.record_hit(hit);
                     canonical = CanonicalKey::from_dep_name(alias_pkg);
                     range_str_owned = match alias_target.as_workspace_version() {
-                        Some(ver) => ver.to_string(),
+                        Some(ver) => {
+                            state
+                                .local_override_alias_edges
+                                .insert((parent_id, local_name.to_owned()));
+                            ver.to_string()
+                        }
                         None => alias_target.raw().to_string(),
                     };
                     range_str_owned.as_str()

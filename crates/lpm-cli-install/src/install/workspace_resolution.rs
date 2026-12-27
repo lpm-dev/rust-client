@@ -382,9 +382,10 @@ struct WorkspaceUnionState {
     trim_allocator: AllocatorTrim,
 }
 
-#[derive(Eq, Hash, PartialEq)]
+#[derive(Debug, Eq, Hash, PartialEq)]
 struct WorkspaceUnionGroupKey {
     overrides: String,
+    local_override_targets: Vec<(String, String, String, PathBuf, bool)>,
     policy: String,
     auto_install_peers: bool,
     include_optional_dependencies: bool,
@@ -1050,8 +1051,23 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
             groups.push((None, vec![index]));
             continue;
         };
+        let mut local_override_targets: Vec<(String, String, String, PathBuf, bool)> = request
+            .local_override_targets
+            .iter()
+            .map(|target| {
+                (
+                    target.selector_key.clone(),
+                    target.name.clone(),
+                    target.version.clone(),
+                    target.dir.clone(),
+                    target.is_link,
+                )
+            })
+            .collect();
+        local_override_targets.sort_unstable();
         let key = WorkspaceUnionGroupKey {
             overrides: request.overrides.fingerprint().to_string(),
+            local_override_targets,
             policy: request.policy.workspace_resolution_key(),
             auto_install_peers: request.auto_install_peers,
             include_optional_dependencies: request.include_optional_dependencies,
@@ -4515,5 +4531,44 @@ mod tests {
         assert!(project_state.rollback().is_empty());
         assert!(first_project.join("node_modules/old-package").is_dir());
         assert!(!first_project.join("node_modules/new-package").exists());
+    }
+
+    #[test]
+    fn workspace_union_group_key_separates_same_version_local_overrides_with_distinct_dirs_or_protocols()
+     {
+        let route = lpm_registry::RouteTable::from_mode_only(lpm_registry::RouteMode::Direct)
+            .workspace_resolution_key()
+            .expect("direct route key");
+        let make_key = |dir: &str, is_link: bool| WorkspaceUnionGroupKey {
+            overrides: "same-fingerprint".to_string(),
+            local_override_targets: vec![(
+                "ms".to_string(),
+                "ms".to_string(),
+                "2.1.98".to_string(),
+                PathBuf::from(dir),
+                is_link,
+            )],
+            policy: "default".to_string(),
+            auto_install_peers: true,
+            include_optional_dependencies: true,
+            npm_fanout: 4,
+            route: route.clone(),
+            target_platform: lpm_common::platform::TargetPlatform::host(),
+        };
+
+        let member_a_file = make_key("/repo/packages/a/shims/ms", false);
+        let member_b_file = make_key("/repo/packages/b/shims/ms", false);
+        let member_a_link = make_key("/repo/packages/a/shims/ms", true);
+        let member_a_same = make_key("/repo/packages/a/shims/ms", false);
+
+        assert_ne!(
+            member_a_file, member_b_file,
+            "members with same-version local overrides in different folders must not share a union group"
+        );
+        assert_ne!(
+            member_a_file, member_a_link,
+            "members with different local override protocols (file: vs link:) must not share a union group"
+        );
+        assert_eq!(member_a_file, member_a_same);
     }
 }

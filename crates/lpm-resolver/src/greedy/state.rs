@@ -377,13 +377,16 @@ pub(super) struct ResolveState {
     pub(super) root_children_set: AHashSet<NodeId>,
     /// Resolved nodes in declaration order. `nodes[i].id == i`.
     pub(super) nodes: Vec<ResolvedNodeBuilder>,
-    /// Set of `(canonical, version)` pairs whose declared deps have
-    /// already been enqueued as edges. Prevents re-enqueueing the
-    /// same package@version's children when a second parent reuses
-    /// the existing node. Different versions of the same canonical
-    /// each get their OWN entry here because their dep lists are
-    /// version-specific.
-    pub(super) children_enqueued: AHashSet<(CanonicalKey, NpmVersion)>,
+    /// Set of `(canonical, version, from_local_override)` triples whose declared
+    /// deps have already been enqueued as edges.
+    pub(super) children_enqueued: AHashSet<(CanonicalKey, NpmVersion, bool)>,
+    /// Nodes selected from `CachedPackageInfo::local_override_manifests` via a
+    /// matching local (`link:`/`file:`) override.
+    pub(super) local_override_nodes: AHashSet<NodeId>,
+    /// Redirected alias edges (`(parent, local_name)`) targeting a
+    /// `WorkspaceVersion` that should resolve from `local_override_manifests`
+    /// when present.
+    pub(super) local_override_alias_edges: AHashSet<(NodeId, String)>,
     /// Count of optional deps skipped because no platform-compatible version
     /// satisfied the declared range. Surfaced in `ResolveResult.platform_skipped`
     /// for the install pipeline's `--json` output.
@@ -562,6 +565,8 @@ impl ResolveState {
             root_children_set: AHashSet::with_capacity(64),
             nodes: Vec::with_capacity(512),
             children_enqueued: AHashSet::with_capacity(512),
+            local_override_nodes: AHashSet::new(),
+            local_override_alias_edges: AHashSet::new(),
             platform_skipped: 0,
             root_aliases: HashMap::new(),
             alias_redirect_counts: None,
@@ -785,7 +790,10 @@ impl ResolveState {
                 }
                 canonical_name = alias_pkg.to_string();
                 effective_range = match alias_target.as_workspace_version() {
-                    Some(version) => version.to_string(),
+                    Some(version) => {
+                        self.local_override_alias_edges.insert((0, name.clone()));
+                        version.to_string()
+                    }
                     None => alias_target.raw().to_string(),
                 };
             }
@@ -970,6 +978,7 @@ impl ResolveState {
         );
         let has_override_aliases = self.overrides.has_aliases();
         let peer_bindings = self.peer_bindings;
+        let local_override_nodes = self.local_override_nodes;
         let nodes = self.nodes;
         let id_to_version: Vec<String> = nodes.iter().map(|n| n.version.to_string()).collect();
         let id_to_canonical: Vec<String> = if has_override_aliases || !peer_bindings.is_empty() {
@@ -990,9 +999,16 @@ impl ResolveState {
                 let ver_str = &id_to_version[node_index];
                 let selected_peer_bindings = peer_bindings.get(&(node_index as NodeId));
                 let resolution_id = lpm_common::ResolutionNodeId::new(node_index as NodeId);
-                let version_view = cache
-                    .get(&n.canonical)
-                    .and_then(|info| info.version_view(ver_str));
+                let is_local_override = local_override_nodes.contains(&(node_index as NodeId));
+                let version_view = cache.get(&n.canonical).and_then(|info| {
+                    if is_local_override {
+                        info.local_override_info()
+                            .unwrap_or(info.as_ref())
+                            .version_view(ver_str)
+                    } else {
+                        info.version_view(ver_str)
+                    }
+                });
 
                 // Sort each parent's dependency list by local_name for
                 // byte-identical lockfile output across resolver arms.
