@@ -1625,7 +1625,28 @@ async fn global_update_dry_run_does_not_plan_an_implicit_registry_rollback() {
         .expect("seeded package row");
     active.saved_spec = "*".to_string();
     active.resolved = "2.0.0".to_string();
-    active.root = format!("installs/{package}@2.0.0");
+    active.root = format!("installs/{}@2.0.0", package.replace('/', "+"));
+    let install_root = root.global_root().join(&active.root);
+    let bin_dir = install_root.join("node_modules").join(".bin");
+    std::fs::create_dir_all(&bin_dir).expect("create healthy global bin dir");
+    let bin_path = lpm_global::project_command_path(&bin_dir, "rollback-update");
+    std::fs::write(&bin_path, "#!/bin/sh\necho ok\n").expect("write healthy global bin");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&bin_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod healthy global bin");
+    }
+    let lock_toml = lpm_lockfile::Lockfile::new()
+        .to_toml()
+        .expect("serialize empty global lockfile");
+    std::fs::write(install_root.join("lpm.lock"), lock_toml)
+        .expect("write healthy global lockfile");
+    lpm_global::write_marker(
+        &install_root,
+        &lpm_global::InstallReadyMarker::new(vec!["rollback-update".to_string()]),
+    )
+    .expect("write healthy global install marker");
     lpm_global::write_for(&root, &manifest).expect("write rollback manifest fixture");
 
     let mock = MockRegistry::start().await;

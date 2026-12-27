@@ -3273,18 +3273,17 @@ fn collect_bundled_dependencies(
         packed: std::collections::HashMap::with_capacity(direct_bundled.len()),
         reserved,
         root_unbundled_deps,
-        root_installed_cache: std::collections::HashMap::new(),
         active_roots: std::collections::HashMap::with_capacity(direct_bundled.len()),
         result,
     };
     let top_level_ancestors = vec!["node_modules".to_string()];
     for (name, source) in direct_bundled {
         collector.pack(
-            &source.package_root,
-            &source.source_dir,
+            &source,
             &name,
             &format!("node_modules/{name}"),
             &top_level_ancestors,
+            None,
         )?;
     }
     Ok(())
@@ -3358,10 +3357,38 @@ fn validate_bundle_name(name: &str) -> Result<(), LpmError> {
     Ok(())
 }
 
+enum ResolvedSourceHandle {
+    ProjectRelative(PathBuf),
+    VerifiedPath(PathBuf),
+}
+
 struct ResolvedDependency {
     package_root: PathBuf,
-    source_dir: Dir,
+    source_handle: ResolvedSourceHandle,
+    identity: DirectoryIdentity,
     package_local: bool,
+}
+
+impl ResolvedDependency {
+    fn open_dir(&self, project_source_dir: &Dir, expected_name: &str) -> Result<Dir, LpmError> {
+        let dir = match &self.source_handle {
+            ResolvedSourceHandle::ProjectRelative(relative) => {
+                open_cap_directory_path(project_source_dir, relative)?.ok_or_else(|| {
+                    LpmError::Publish(format!(
+                        "bundled dependency `{expected_name}` changed or became unavailable while packing"
+                    ))
+                })?
+            }
+            ResolvedSourceHandle::VerifiedPath(path) => open_tarball_source_root(path)?,
+        };
+        let reopened_identity = DirectoryIdentity::from_directory(&dir).map_err(LpmError::Io)?;
+        if reopened_identity != self.identity {
+            return Err(LpmError::Publish(format!(
+                "bundled dependency `{expected_name}` changed while packing"
+            )));
+        }
+        Ok(dir)
+    }
 }
 
 fn resolve_installed_dependency(
@@ -3507,9 +3534,17 @@ fn resolve_dependency_candidate(
         let candidate_path = base_path.join(&relative);
         if metadata.is_dir() && !metadata_is_link_or_reparse(&metadata) {
             let source_dir = open_cap_directory_entry(&parent, segment, &relative)?;
+            let identity = DirectoryIdentity::from_directory(&source_dir).map_err(LpmError::Io)?;
+            let source_handle = match candidate_path.strip_prefix(canonical_project_root) {
+                Ok(project_relative) => {
+                    ResolvedSourceHandle::ProjectRelative(project_relative.to_path_buf())
+                }
+                Err(_) => ResolvedSourceHandle::VerifiedPath(candidate_path.clone()),
+            };
             return Ok(Some(ResolvedDependency {
                 package_root: candidate_path,
-                source_dir,
+                source_handle,
+                identity,
                 package_local,
             }));
         }
@@ -3546,9 +3581,11 @@ fn resolve_dependency_candidate(
             else {
                 return Err(unverified_bundle_path(name, &candidate_path));
             };
+            let identity = DirectoryIdentity::from_directory(&source_dir).map_err(LpmError::Io)?;
             return Ok(Some(ResolvedDependency {
-                package_root: canonical_project_root.join(project_relative),
-                source_dir,
+                package_root: canonical_project_root.join(&project_relative),
+                source_handle: ResolvedSourceHandle::ProjectRelative(project_relative),
+                identity,
                 package_local,
             }));
         }
@@ -3573,9 +3610,13 @@ fn resolve_dependency_candidate(
             else {
                 return Err(unverified_bundle_path(name, &candidate_path));
             };
+            let identity = DirectoryIdentity::from_directory(&source_dir).map_err(LpmError::Io)?;
             return Ok(Some(ResolvedDependency {
                 package_root: canonical_project_root.join(project_relative),
-                source_dir,
+                source_handle: ResolvedSourceHandle::ProjectRelative(
+                    project_relative.to_path_buf(),
+                ),
+                identity,
                 package_local,
             }));
         }
@@ -3586,9 +3627,17 @@ fn resolve_dependency_candidate(
             return Err(unverified_bundle_path(name, &candidate_path));
         }
         let source_dir = open_tarball_source_root(&canonical_target)?;
+        let identity = DirectoryIdentity::from_directory(&source_dir).map_err(LpmError::Io)?;
+        let source_handle = match canonical_target.strip_prefix(canonical_project_root) {
+            Ok(project_relative) => {
+                ResolvedSourceHandle::ProjectRelative(project_relative.to_path_buf())
+            }
+            Err(_) => ResolvedSourceHandle::VerifiedPath(canonical_target.clone()),
+        };
         return Ok(Some(ResolvedDependency {
             package_root: canonical_target,
-            source_dir,
+            source_handle,
+            identity,
             package_local,
         }));
     }
@@ -3747,6 +3796,17 @@ fn unverified_bundle_path(name: &str, candidate: &Path) -> LpmError {
     ))
 }
 
+struct ActiveBundleRoot {
+    expected_name: String,
+    archive_roots: Vec<String>,
+}
+
+fn is_archive_descendant(archive_root: &str, ancestor_archive_root: &str) -> bool {
+    archive_root
+        .strip_prefix(ancestor_archive_root)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
 struct BundledDependencyCollector<'a> {
     home: LpmHome,
     project_dir: &'a Path,
@@ -3756,8 +3816,7 @@ struct BundledDependencyCollector<'a> {
     packed: std::collections::HashMap<String, PathBuf>,
     reserved: std::collections::HashMap<String, PathBuf>,
     root_unbundled_deps: std::collections::HashSet<String>,
-    root_installed_cache: std::collections::HashMap<String, Option<PathBuf>>,
-    active_roots: std::collections::HashMap<PathBuf, String>,
+    active_roots: std::collections::HashMap<PathBuf, ActiveBundleRoot>,
     result: &'a mut Vec<TarballCandidate>,
 }
 
@@ -3768,28 +3827,29 @@ impl BundledDependencyCollector<'_> {
             .or_else(|| self.reserved.get(archive_path))
     }
 
-    fn root_installed_dep(&mut self, name: &str) -> Option<&Path> {
-        if !self.root_installed_cache.contains_key(name) {
-            let resolved = resolve_installed_dependency(
-                self.project_dir,
-                self.project_source_dir,
-                None,
-                name,
-                self.canonical_project_root,
-                self.links_roots,
-            )
-            .ok()
-            .flatten()
-            .map(|dep| dep.package_root);
-            self.root_installed_cache.insert(name.to_string(), resolved);
+    fn is_packed_and_visible(
+        &self,
+        package_root: &Path,
+        dep_name: &str,
+        enclosing_nm_dirs: &[String],
+    ) -> bool {
+        for nm_dir in enclosing_nm_dirs.iter().rev() {
+            let candidate = format!("{nm_dir}/{dep_name}");
+            if let Some(owner) = self.archive_owner(&candidate) {
+                if owner != package_root {
+                    return false;
+                }
+                return self
+                    .packed
+                    .get(&candidate)
+                    .is_some_and(|packed_root| packed_root == package_root);
+            }
         }
-        self.root_installed_cache
-            .get(name)
-            .and_then(|entry| entry.as_deref())
+        false
     }
 
     fn choose_child_archive(
-        &mut self,
+        &self,
         archive_root: &str,
         enclosing_nm_dirs: &[String],
         child: &str,
@@ -3817,9 +3877,7 @@ impl BundledDependencyCollector<'_> {
             }
         }
 
-        if self.root_unbundled_deps.contains(child)
-            && self.root_installed_dep(child) != Some(source.package_root.as_path())
-        {
+        if self.root_unbundled_deps.contains(child) {
             return nested();
         }
 
@@ -3836,12 +3894,13 @@ impl BundledDependencyCollector<'_> {
 
     fn pack(
         &mut self,
-        package_root: &Path,
-        source_dir: &Dir,
+        source: &ResolvedDependency,
         expected_name: &str,
         archive_root: &str,
         enclosing_nm_dirs: &[String],
+        requester_enclosing_nm_dirs: Option<&[String]>,
     ) -> Result<(), LpmError> {
+        let package_root = source.package_root.as_path();
         if let Some(existing) = self.packed.get(archive_root) {
             if existing != package_root {
                 return Err(LpmError::Publish(format!(
@@ -3850,151 +3909,195 @@ impl BundledDependencyCollector<'_> {
             }
             return Ok(());
         }
-        if let Some(active_name) = self.active_roots.get(package_root) {
-            if active_name != expected_name {
+        let mut recurse_children = true;
+        if let Some(active) = self.active_roots.get(package_root) {
+            if active.expected_name != expected_name {
                 return Err(LpmError::Publish(format!(
                     "bundled dependency `{expected_name}` resolved to a package with a different identity"
                 )));
             }
-            return Ok(());
+            if requester_enclosing_nm_dirs
+                .is_some_and(|dirs| self.is_packed_and_visible(package_root, expected_name, dirs))
+            {
+                return Ok(());
+            }
+            // Write the nested copy needed for visibility, but do not recurse
+            // again if this placement sits beneath an already-active copy of
+            // the same package root.
+            if active
+                .archive_roots
+                .iter()
+                .any(|active_archive| is_archive_descendant(archive_root, active_archive))
+            {
+                recurse_children = false;
+            }
         }
         self.packed
             .insert(archive_root.to_string(), package_root.to_path_buf());
         self.active_roots
-            .insert(package_root.to_path_buf(), expected_name.to_string());
+            .entry(package_root.to_path_buf())
+            .or_insert_with(|| ActiveBundleRoot {
+                expected_name: expected_name.to_string(),
+                archive_roots: Vec::new(),
+            })
+            .archive_roots
+            .push(archive_root.to_string());
         let result = self.pack_active(
-            package_root,
-            source_dir,
+            source,
             expected_name,
             archive_root,
             enclosing_nm_dirs,
+            recurse_children,
         );
-        self.active_roots.remove(package_root);
+        if let Some(active) = self.active_roots.get_mut(package_root) {
+            active.archive_roots.pop();
+            if active.archive_roots.is_empty() {
+                self.active_roots.remove(package_root);
+            }
+        }
         result
     }
 
     fn pack_active(
         &mut self,
-        package_root: &Path,
-        source_dir: &Dir,
+        source: &ResolvedDependency,
         expected_name: &str,
         archive_root: &str,
         enclosing_nm_dirs: &[String],
+        recurse_children: bool,
     ) -> Result<(), LpmError> {
-        if self.home.is(&source_dir.dir_metadata()?, source_dir)? {
-            return Err(LpmError::LpmHome(format!(
-                "bundled dependency `{expected_name}` is the LPM home, which holds login and env secrets"
-            )));
-        }
-        let identity = DirectoryIdentity::from_directory(source_dir).map_err(LpmError::Io)?;
-        let source_root = Arc::new(TarballSourceRoot {
-            path: package_root.to_path_buf(),
-            directory: None,
-            identity: Some(identity),
-        });
-        let (manifest_sha256, children) = {
-            let (manifest_file, manifest_size) = open_tarball_source_file(
-                source_dir,
-                Path::new("package.json"),
-                &format!("{archive_root}/package.json"),
-            )?;
-            if manifest_size > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
-                return Err(LpmError::Publish(format!(
-                    "bundled dependency `{expected_name}` package.json exceeds the {} byte limit",
-                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
+        let package_root = source.package_root.as_path();
+        let planned_children = {
+            let source_dir = source.open_dir(self.project_source_dir, expected_name)?;
+            if self.home.is(&source_dir.dir_metadata()?, &source_dir)? {
+                return Err(LpmError::LpmHome(format!(
+                    "bundled dependency `{expected_name}` is the LPM home, which holds login and env secrets"
                 )));
             }
-            let manifest_content =
-                lpm_common::read_text_file_capped_from_open_file_with_known_size(
-                    manifest_file,
-                    &package_root.join("package.json"),
-                    lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-                    manifest_size,
+            let source_root = Arc::new(TarballSourceRoot {
+                path: package_root.to_path_buf(),
+                directory: None,
+                identity: Some(source.identity),
+            });
+            let (manifest_sha256, children) = {
+                let (manifest_file, manifest_size) = open_tarball_source_file(
+                    &source_dir,
+                    Path::new("package.json"),
+                    &format!("{archive_root}/package.json"),
                 )?;
-            let manifest =
-                serde_json::from_str::<serde_json::Value>(&manifest_content).map_err(|error| {
-                    LpmError::Publish(format!(
-                        "bundled dependency `{expected_name}` has an invalid package.json: {error}"
-                    ))
-                })?;
-            if manifest.get("name").and_then(|value| value.as_str()) != Some(expected_name) {
-                return Err(LpmError::Publish(format!(
-                    "bundled dependency `{expected_name}` resolved to a package with a different identity"
-                )));
-            }
-            use sha2::Digest as _;
-            let manifest_sha256: [u8; 32] =
-                sha2::Sha256::digest(manifest_content.as_bytes()).into();
-            let mut children = std::collections::BTreeMap::<String, bool>::new();
-            if let Some(dependencies) = manifest
-                .get("dependencies")
-                .and_then(serde_json::Value::as_object)
-            {
-                children.extend(dependencies.keys().cloned().map(|name| (name, true)));
-            }
-            if let Some(optional_dependencies) = manifest
-                .get("optionalDependencies")
-                .and_then(serde_json::Value::as_object)
-            {
-                children.extend(
-                    optional_dependencies
-                        .keys()
-                        .cloned()
-                        .map(|name| (name, false)),
-                );
-            }
-            (manifest_sha256, children)
-        };
-
-        collect_bundle_tree(
-            source_dir,
-            Path::new(""),
-            package_root,
-            &source_root,
-            archive_root,
-            &manifest_sha256,
-            self.home,
-            self.result,
-        )?;
-
-        // Reserve direct child placements before recursing so sibling order
-        // cannot hide a nested child that shadows top-level for another sibling.
-        let mut planned_children = Vec::with_capacity(children.len());
-        for (child, required) in children {
-            validate_bundle_name(&child)?;
-            let source = resolve_installed_dependency(
-                self.project_dir,
-                self.project_source_dir,
-                Some((package_root, source_dir)),
-                &child,
-                self.canonical_project_root,
-                self.links_roots,
-            )?;
-            let Some(source) = source else {
-                if required {
-                    return Err(LpmError::NotFound(format!(
-                        "bundled dependency `{expected_name}` requires `{child}`, but it is not installed; run `lpm install` before publishing"
+                if manifest_size > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
+                    return Err(LpmError::Publish(format!(
+                        "bundled dependency `{expected_name}` package.json exceeds the {} byte limit",
+                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
                     )));
                 }
-                continue;
+                let manifest_content =
+                    lpm_common::read_text_file_capped_from_open_file_with_known_size(
+                        manifest_file,
+                        &package_root.join("package.json"),
+                        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+                        manifest_size,
+                    )?;
+                let manifest = serde_json::from_str::<serde_json::Value>(&manifest_content)
+                    .map_err(|error| {
+                        LpmError::Publish(format!(
+                            "bundled dependency `{expected_name}` has an invalid package.json: {error}"
+                        ))
+                    })?;
+                if manifest.get("name").and_then(|value| value.as_str()) != Some(expected_name) {
+                    return Err(LpmError::Publish(format!(
+                        "bundled dependency `{expected_name}` resolved to a package with a different identity"
+                    )));
+                }
+                use sha2::Digest as _;
+                let manifest_sha256: [u8; 32] =
+                    sha2::Sha256::digest(manifest_content.as_bytes()).into();
+                let mut children = std::collections::BTreeMap::<String, bool>::new();
+                if let Some(dependencies) = manifest
+                    .get("dependencies")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    children.extend(dependencies.keys().cloned().map(|name| (name, true)));
+                }
+                if let Some(optional_dependencies) = manifest
+                    .get("optionalDependencies")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    children.extend(
+                        optional_dependencies
+                            .keys()
+                            .cloned()
+                            .map(|name| (name, false)),
+                    );
+                }
+                (manifest_sha256, children)
             };
-            let (target_archive, child_ancestors) =
-                self.choose_child_archive(archive_root, enclosing_nm_dirs, &child, &source);
-            if !self.active_roots.contains_key(&source.package_root) {
-                self.reserved
-                    .entry(target_archive.clone())
-                    .or_insert_with(|| source.package_root.clone());
-            }
-            planned_children.push((child, source, target_archive, child_ancestors));
-        }
 
-        for (child, source, target_archive, child_ancestors) in planned_children {
+            collect_bundle_tree(
+                &source_dir,
+                Path::new(""),
+                package_root,
+                &source_root,
+                archive_root,
+                &manifest_sha256,
+                self.home,
+                self.result,
+            )?;
+
+            if !recurse_children {
+                return Ok(());
+            }
+
+            // Reserve direct child placements before recursing so sibling order
+            // cannot hide a nested child that shadows top-level for another sibling.
+            let mut planned_children = Vec::with_capacity(children.len());
+            for (child, required) in children {
+                validate_bundle_name(&child)?;
+                let child_source = resolve_installed_dependency(
+                    self.project_dir,
+                    self.project_source_dir,
+                    Some((package_root, &source_dir)),
+                    &child,
+                    self.canonical_project_root,
+                    self.links_roots,
+                )?;
+                let Some(child_source) = child_source else {
+                    if required {
+                        return Err(LpmError::NotFound(format!(
+                            "bundled dependency `{expected_name}` requires `{child}`, but it is not installed; run `lpm install` before publishing"
+                        )));
+                    }
+                    continue;
+                };
+                let (target_archive, child_ancestors) = self.choose_child_archive(
+                    archive_root,
+                    enclosing_nm_dirs,
+                    &child,
+                    &child_source,
+                );
+                let skip_active_cycle = self.active_roots.contains_key(&child_source.package_root)
+                    && self.is_packed_and_visible(
+                        &child_source.package_root,
+                        &child,
+                        enclosing_nm_dirs,
+                    );
+                if !skip_active_cycle {
+                    self.reserved
+                        .entry(target_archive.clone())
+                        .or_insert_with(|| child_source.package_root.clone());
+                }
+                planned_children.push((child, child_source, target_archive, child_ancestors));
+            }
+            planned_children
+        };
+
+        for (child, child_source, target_archive, child_ancestors) in planned_children {
             self.pack(
-                &source.package_root,
-                &source.source_dir,
+                &child_source,
                 &child,
                 &target_archive,
                 &child_ancestors,
+                Some(enclosing_nm_dirs),
             )?;
         }
         Ok(())
@@ -10071,6 +10174,258 @@ mod tests {
         assert_eq!(
             archive["package/node_modules/p/node_modules/a/node_modules/child/index.js"],
             b"module.exports = 'child1';\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_transitive_dep_matching_root_unbundled_dep_is_still_nested() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let parent_entry = vstore.join("parent@1.0.0/node_modules");
+        let react_entry = vstore.join("react@18.3.0/node_modules");
+        std::fs::create_dir_all(parent_entry.join("parent")).unwrap();
+        std::fs::create_dir_all(react_entry.join("react")).unwrap();
+
+        std::fs::write(
+            parent_entry.join("parent/package.json"),
+            r#"{"name":"parent","version":"1.0.0","dependencies":{"react":"^18.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            parent_entry.join("parent/index.js"),
+            "module.exports = 'parent';\n",
+        )
+        .unwrap();
+        std::fs::write(
+            react_entry.join("react/package.json"),
+            r#"{"name":"react","version":"18.3.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            react_entry.join("react/index.js"),
+            "module.exports = 'react18';\n",
+        )
+        .unwrap();
+
+        symlink(
+            "../../react@18.3.0/node_modules/react",
+            parent_entry.join("react"),
+        )
+        .unwrap();
+        symlink(".lpm/parent@1.0.0/node_modules/parent", nm.join("parent")).unwrap();
+        symlink(".lpm/react@18.3.0/node_modules/react", nm.join("react")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "parent": "^1.0.0" },
+            "peerDependencies": { "react": "^18.0.0" },
+            "bundledDependencies": ["parent"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert!(
+            !archive.contains_key("package/node_modules/react/index.js"),
+            "root peerDependency/unbundled dep must never be hoisted to top-level package/node_modules/react"
+        );
+        assert_eq!(
+            archive["package/node_modules/parent/node_modules/react/index.js"],
+            b"module.exports = 'react18';\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_cycle_nests_active_dependency_when_top_level_shadows_it() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let p_entry = vstore.join("p@1.0.0/node_modules");
+        let a1_entry = vstore.join("a@1.0.0/node_modules");
+        let a2_entry = vstore.join("a@2.0.0/node_modules");
+        let b_entry = vstore.join("b@1.0.0/node_modules");
+        for dir in [
+            p_entry.join("p"),
+            a1_entry.join("a"),
+            a2_entry.join("a"),
+            b_entry.join("b"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        std::fs::write(
+            p_entry.join("p/package.json"),
+            r#"{"name":"p","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(p_entry.join("p/index.js"), "module.exports = 'p';\n").unwrap();
+        std::fs::write(
+            a1_entry.join("a/package.json"),
+            r#"{"name":"a","version":"1.0.0","dependencies":{"b":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(a1_entry.join("a/index.js"), "module.exports = 'a1';\n").unwrap();
+        std::fs::write(
+            a2_entry.join("a/package.json"),
+            r#"{"name":"a","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(a2_entry.join("a/index.js"), "module.exports = 'a2';\n").unwrap();
+        std::fs::write(
+            b_entry.join("b/package.json"),
+            r#"{"name":"b","version":"1.0.0","dependencies":{"a":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(b_entry.join("b/index.js"), "module.exports = 'b';\n").unwrap();
+
+        symlink("../../a@1.0.0/node_modules/a", p_entry.join("a")).unwrap();
+        symlink("../../b@1.0.0/node_modules/b", a1_entry.join("b")).unwrap();
+        symlink("../../a@1.0.0/node_modules/a", b_entry.join("a")).unwrap();
+        symlink(".lpm/a@2.0.0/node_modules/a", nm.join("a")).unwrap();
+        symlink(".lpm/p@1.0.0/node_modules/p", nm.join("p")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "a": "^2.0.0", "p": "^1.0.0" },
+            "bundledDependencies": ["a", "p"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert_eq!(
+            archive["package/node_modules/a/index.js"],
+            b"module.exports = 'a2';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/p/node_modules/a/index.js"],
+            b"module.exports = 'a1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/b/index.js"],
+            b"module.exports = 'b';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/b/node_modules/a/index.js"],
+            b"module.exports = 'a1';\n"
+        );
+        assert!(
+            !archive.contains_key("package/node_modules/b/node_modules/a/node_modules/b/index.js"),
+            "cycle must terminate once hoisted b is visible from b/node_modules/a"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bundled_shadowed_descendant_cycle_places_nested_copy_and_terminates() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let nm = root.path().join("node_modules");
+        let vstore = nm.join(".lpm");
+
+        let y1_entry = vstore.join("y@1.0.0/node_modules");
+        let x1_entry = vstore.join("x@1.0.0/node_modules");
+        let y2_entry = vstore.join("y@2.0.0/node_modules");
+        let z1_entry = vstore.join("z@1.0.0/node_modules");
+        for dir in [
+            y1_entry.join("y"),
+            x1_entry.join("x"),
+            y2_entry.join("y"),
+            z1_entry.join("z"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        std::fs::write(
+            y1_entry.join("y/package.json"),
+            r#"{"name":"y","version":"1.0.0","dependencies":{"x":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(y1_entry.join("y/index.js"), "module.exports = 'y1';\n").unwrap();
+        std::fs::write(
+            x1_entry.join("x/package.json"),
+            r#"{"name":"x","version":"1.0.0","dependencies":{"y":"^2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(x1_entry.join("x/index.js"), "module.exports = 'x1';\n").unwrap();
+        std::fs::write(
+            y2_entry.join("y/package.json"),
+            r#"{"name":"y","version":"2.0.0","dependencies":{"z":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(y2_entry.join("y/index.js"), "module.exports = 'y2';\n").unwrap();
+        std::fs::write(
+            z1_entry.join("z/package.json"),
+            r#"{"name":"z","version":"1.0.0","dependencies":{"y":"^1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(z1_entry.join("z/index.js"), "module.exports = 'z1';\n").unwrap();
+
+        // Nest x under y@1 and z under y@2 so z sits beneath both y@1 and y@2,
+        // where y@2 shadows y@1 in z's enclosing ancestor chain.
+        std::fs::create_dir_all(y1_entry.join("y/node_modules")).unwrap();
+        std::fs::create_dir_all(y2_entry.join("y/node_modules")).unwrap();
+        symlink(
+            "../../../../x@1.0.0/node_modules/x",
+            y1_entry.join("y/node_modules/x"),
+        )
+        .unwrap();
+        symlink("../../y@2.0.0/node_modules/y", x1_entry.join("y")).unwrap();
+        symlink(
+            "../../../../z@1.0.0/node_modules/z",
+            y2_entry.join("y/node_modules/z"),
+        )
+        .unwrap();
+        symlink("../../y@1.0.0/node_modules/y", z1_entry.join("y")).unwrap();
+        symlink(".lpm/y@1.0.0/node_modules/y", nm.join("y")).unwrap();
+
+        let pkg = serde_json::json!({
+            "name": "bundle-host",
+            "version": "1.0.0",
+            "dependencies": { "y": "^1.0.0" },
+            "bundledDependencies": ["y"]
+        });
+        std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
+
+        let (tarball, _) = create_tarball(root.path(), &pkg).unwrap();
+        let archive = tarball_contents(&tarball);
+        assert_eq!(
+            archive["package/node_modules/y/index.js"],
+            b"module.exports = 'y1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/y/node_modules/x/index.js"],
+            b"module.exports = 'x1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/y/node_modules/x/node_modules/y/index.js"],
+            b"module.exports = 'y2';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/y/node_modules/x/node_modules/y/node_modules/z/index.js"],
+            b"module.exports = 'z1';\n"
+        );
+        assert_eq!(
+            archive["package/node_modules/y/node_modules/x/node_modules/y/node_modules/z/node_modules/y/index.js"],
+            b"module.exports = 'y1';\n"
+        );
+        assert!(
+            !archive.contains_key(
+                "package/node_modules/y/node_modules/x/node_modules/y/node_modules/z/node_modules/y/node_modules/x/index.js"
+            ),
+            "shadowed descendant cycle must terminate after writing the visible nested copy"
         );
     }
 }
