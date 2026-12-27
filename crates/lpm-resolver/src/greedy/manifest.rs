@@ -39,7 +39,8 @@ pub(super) async fn ensure_manifest(
     // per cold install.
     let cached = shared_cache
         .get(canonical)
-        .map(|entry| entry.value().clone());
+        .map(|entry| entry.value().clone())
+        .filter(|info| info.versions_complete || !info.versions.is_empty());
     if let Some(info) = cached {
         return ensure_policy_metadata_for_cached_manifest(
             canonical,
@@ -69,7 +70,8 @@ pub(super) async fn ensure_manifest(
         // and now.
         let cached = shared_cache
             .get(canonical)
-            .map(|entry| entry.value().clone());
+            .map(|entry| entry.value().clone())
+            .filter(|info| info.versions_complete || !info.versions.is_empty());
         if let Some(info) = cached {
             return ensure_policy_metadata_for_cached_manifest(
                 canonical,
@@ -90,7 +92,8 @@ pub(super) async fn ensure_manifest(
                 Ok(()) => {
                     let cached = shared_cache
                         .get(canonical)
-                        .map(|entry| entry.value().clone());
+                        .map(|entry| entry.value().clone())
+                        .filter(|info| info.versions_complete || !info.versions.is_empty());
                     if let Some(info) = cached {
                         return ensure_policy_metadata_for_cached_manifest(
                             canonical,
@@ -121,7 +124,7 @@ pub(super) async fn ensure_manifest(
         trace_metadata_fetches,
     )
     .await?;
-    shared_cache.insert(canonical.clone(), info_arc.clone());
+    let info_arc = insert_or_merge_cached_package_info(shared_cache, canonical.clone(), info_arc);
     if let Some(n) = notify_map.get(canonical) {
         n.notify_waiters();
     }
@@ -153,7 +156,7 @@ pub(super) struct FetchedMetadata {
     pub(super) info: Arc<CachedPackageInfo>,
     pub(super) shared_fact: Option<Arc<CachedPackageInfo>>,
     pub(super) latest_version: Option<NpmVersion>,
-    pub(super) refused_exact_version: Option<String>,
+    pub(super) refused_exact_version: Option<(NpmVersion, crate::RegistryFetchFailure)>,
 }
 
 pub(super) type FetchResult = Result<FetchedMetadata, ResolveError>;
@@ -1674,6 +1677,13 @@ pub(super) async fn refresh_missing_range(
 /// resolves against a document the release-age window kept past its registry
 /// lifetime.
 fn range_resolves_against(info: &CachedPackageInfo, edge: &Edge) -> bool {
+    if edge
+        .range
+        .exact_version_ref()
+        .is_some_and(|version| info.is_version_refused(version))
+    {
+        return true;
+    }
     let tag_on_expired_document =
         info.expired_within_release_age_window && edge.range.dist_tag().is_some();
     !tag_on_expired_document
@@ -1694,7 +1704,11 @@ async fn revalidate_manifest(
     let metadata = crate::provider::revalidate_metadata(client, route_table, canonical)
         .await
         .map_err(|error| metadata_fetch_error(canonical, error))?;
-    let fresh = Arc::new(parse_owned_metadata_to_cache_info(metadata));
+    let mut fresh = parse_owned_metadata_to_cache_info(metadata);
+    if let Some(existing) = shared_cache.get(canonical) {
+        fresh.merge_refused_exact_versions_from(existing.value());
+    }
+    let fresh = Arc::new(fresh);
     shared_cache.insert(canonical.clone(), fresh.clone());
     ensure_policy_metadata_for_cached_manifest_inner(
         canonical,
@@ -2426,18 +2440,17 @@ pub(super) fn complete_metadata_fetch(
         Ok(fetched) => {
             let FetchedMetadata {
                 speculation,
-                info,
-                shared_fact,
+                mut info,
+                mut shared_fact,
                 latest_version,
                 refused_exact_version,
             } = fetched;
-            if let Some(refused) = refused_exact_version
-                && let Ok(version) = NpmVersion::parse(&refused)
-            {
-                completion
-                    .state
-                    .refused_exact_versions
-                    .insert((canonical.clone(), version));
+            if let Some((version, failure)) = refused_exact_version {
+                Arc::make_mut(&mut info)
+                    .record_refused_exact_version(version.clone(), failure.clone());
+                if let Some(fact) = shared_fact.as_mut() {
+                    Arc::make_mut(fact).record_refused_exact_version(version, failure);
+                }
             }
             publish_direct_base_fact(
                 completion.shared_fact_cache,
@@ -2499,27 +2512,45 @@ pub(super) fn complete_metadata_fetch(
             Ok(true)
         }
         Err(error) => {
+            let refused = match (&request.exact_version, &error) {
+                (
+                    Some(version),
+                    ResolveError::Registry {
+                        failure: failure @ crate::RegistryFetchFailure::FirewallBlocked(_),
+                        ..
+                    },
+                ) => Some((version.as_str(), failure)),
+                _ => None,
+            };
+            if let Some((version, failure)) = refused
+                && let Ok(parsed) = NpmVersion::parse(version)
+            {
+                crate::provider::record_refused_exact_version_in_cache(
+                    completion.shared_cache,
+                    &canonical,
+                    parsed.clone(),
+                    failure.clone(),
+                );
+                if let (Some(shared_fact_cache), CanonicalKey::Npm { name }) =
+                    (completion.shared_fact_cache, &canonical)
+                    && matches!(
+                        completion.route_table.route_for_package(name),
+                        UpstreamRoute::NpmDirect
+                    )
+                {
+                    crate::provider::record_refused_exact_version_in_cache(
+                        shared_fact_cache,
+                        &canonical,
+                        parsed,
+                        failure.clone(),
+                    );
+                }
+            }
             if let Some(edges) = completion.parked.remove(&request) {
                 // A firewall refusal of one exact version answers only the
                 // edges that pin it; a range that waited on the same request
                 // fetches the packument instead.
-                let refused_version = request.exact_version.as_deref().filter(|_| {
-                    matches!(
-                        error,
-                        ResolveError::Registry {
-                            failure: crate::RegistryFetchFailure::FirewallBlocked(_),
-                            ..
-                        }
-                    )
-                });
-                if let Some(version) = refused_version
-                    && let Ok(parsed) = NpmVersion::parse(version)
-                {
-                    completion
-                        .state
-                        .refused_exact_versions
-                        .insert((canonical, parsed));
-                }
+                let refused_version = refused.map(|(version, _)| version);
                 let mut waiting_ranges = Vec::new();
                 for edge in edges {
                     if let Some(version) = refused_version

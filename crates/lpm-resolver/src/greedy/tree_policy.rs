@@ -330,9 +330,11 @@ fn candidate_allowed(
     version: &NpmVersion,
     policy: &ResolverPolicy,
 ) -> bool {
-    matches!(
-        release_age_status_for_version(canonical, info, version, policy),
-        ReleaseTimeStatus::Allowed
-    ) && (!policy.trust_policy().is_no_downgrade()
-        || trust_downgrade_violation(canonical, info, version, policy).is_none())
+    !info.is_version_refused(version)
+        && matches!(
+            release_age_status_for_version(canonical, info, version, policy),
+            ReleaseTimeStatus::Allowed
+        )
+        && (!policy.trust_policy().is_no_downgrade()
+            || trust_downgrade_violation(canonical, info, version, policy).is_none())
 }

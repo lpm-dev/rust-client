@@ -423,6 +423,9 @@ fn picked(p: VersionPick) -> NpmVersion {
         VersionPick::BlockedByTrustPolicy { version, reason } => {
             panic!("expected Picked, got trust-policy block for {version}: {reason}")
         }
+        VersionPick::BlockedByFirewall(failure) => {
+            panic!("expected Picked, got firewall block: {failure}")
+        }
     }
 }
 
@@ -10173,6 +10176,426 @@ async fn fusion_fetches_the_packument_for_a_range_that_waited_on_a_refused_exact
         .collect();
     assert_eq!(shared, ["1.0.1"]);
     server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shared_cache_persists_firewall_refusal_across_passes_for_ranges_and_exact_pins() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let packument = serde_json::json!({
+        "name": "shared",
+        "dist-tags": { "latest": "1.0.1" },
+        "versions": {
+            "1.0.0": {
+                "name": "shared",
+                "version": "1.0.0",
+                "dependencies": {},
+                "dist": {
+                    "tarball": "https://example.invalid/shared-1.0.0.tgz",
+                    "integrity": "sha512-100"
+                }
+            },
+            "1.0.1": {
+                "name": "shared",
+                "version": "1.0.1",
+                "dependencies": {},
+                "dist": {
+                    "tarball": "https://example.invalid/shared-1.0.1.tgz",
+                    "integrity": "sha512-101"
+                }
+            }
+        },
+        "time": {
+            "1.0.0": "2025-01-01T00:00:00.000Z",
+            "1.0.1": "2025-01-02T00:00:00.000Z"
+        }
+    });
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/shared/1.0.0"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "blocked_by_lpm_firewall",
+            "package": "shared@1.0.0",
+            "verdict": "malicious",
+            "reason": "the registry policy refused this download"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(packument))
+        .with_priority(5)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let client = Arc::new(
+        RegistryClient::new()
+            .with_base_url(server.uri())
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(None),
+    );
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    let policy = ResolverPolicy::default().with_preferred_versions(Arc::new(
+        crate::PreferredVersionSet::new(AHashMap::from([(
+            CanonicalKey::npm("shared"),
+            vec![NpmVersion::new(1, 0, 0)],
+        )])),
+    ));
+
+    let pass1 = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([("shared".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::clone(&shared_cache),
+        true,
+        true,
+        policy.clone(),
+    )
+    .await
+    .expect("pass 1 should skip refused preferred 1.0.0 and resolve 1.0.1");
+    assert_eq!(pass1.packages[0].version.to_string(), "1.0.1");
+
+    // Second pass over the same shared_cache with the same preferred lockfile
+    // must remember that 1.0.0 was firewall-refused without re-picking it.
+    let pass2 = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([("shared".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::clone(&shared_cache),
+        true,
+        true,
+        policy,
+    )
+    .await
+    .expect("pass 2 over shared_cache must still skip refused 1.0.0");
+    assert_eq!(pass2.packages[0].version.to_string(), "1.0.1");
+
+    // A later pass with an explicit exact pin for the refused version must
+    // propagate the stored firewall error instead of selecting 1.0.0 from cache.
+    let pass3 = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        HashMap::from([("shared".to_string(), "1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await;
+    assert!(
+        matches!(
+            pass3,
+            Err(ResolveError::Registry {
+                failure: crate::RegistryFetchFailure::FirewallBlocked(_),
+                ..
+            })
+        ),
+        "exact pin in follow-up pass must propagate FirewallBlocked, got: {:?}",
+        pass3.err()
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn coalesced_exact_pin_on_refused_preferred_fetch_propagates_firewall_error() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let packument = |name: &str, latest: &str, versions: serde_json::Value| {
+        let time: serde_json::Map<String, serde_json::Value> = versions
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|version| {
+                (
+                    version.clone(),
+                    serde_json::json!("2025-01-01T00:00:00.000Z"),
+                )
+            })
+            .collect();
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": latest },
+            "versions": versions,
+            "time": time
+        })
+    };
+    let manifest = |name: &str, version: &str, deps: serde_json::Value| {
+        serde_json::json!({
+            "name": name,
+            "version": version,
+            "dependencies": deps,
+            "dist": {
+                "tarball": format!("https://example.invalid/{name}-{version}.tgz"),
+                "integrity": "sha512-test"
+            }
+        })
+    };
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+    // `ranger` resolves immediately and starts the preferred-only exact fetch `/shared/1.0.0`.
+    Mock::given(method("GET"))
+        .and(path("/ranger"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(packument(
+            "ranger",
+            "1.0.0",
+            serde_json::json!({
+                "1.0.0": manifest("ranger", "1.0.0", serde_json::json!({ "shared": "^1.0.0" }))
+            }),
+        )))
+        .mount(&server)
+        .await;
+    // `pinner` arrives while `/shared/1.0.0` is in flight so its explicit exact
+    // pin coalesces onto the preferred-only fetch.
+    Mock::given(method("GET"))
+        .and(path("/pinner"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(packument(
+                    "pinner",
+                    "1.0.0",
+                    serde_json::json!({
+                        "1.0.0": manifest("pinner", "1.0.0", serde_json::json!({ "shared": "1.0.0" }))
+                    }),
+                ))
+                .set_delay(std::time::Duration::from_millis(120)),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shared/1.0.0"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(serde_json::json!({
+                    "error": "blocked_by_lpm_firewall",
+                    "package": "shared@1.0.0",
+                    "verdict": "malicious",
+                    "reason": "the registry policy refused this download"
+                }))
+                .set_delay(std::time::Duration::from_millis(350)),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/shared"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(packument(
+            "shared",
+            "1.0.1",
+            serde_json::json!({
+                "1.0.0": manifest("shared", "1.0.0", serde_json::json!({})),
+                "1.0.1": manifest("shared", "1.0.1", serde_json::json!({}))
+            }),
+        )))
+        .with_priority(5)
+        .mount(&server)
+        .await;
+
+    let policy = ResolverPolicy::default().with_preferred_versions(Arc::new(
+        crate::PreferredVersionSet::new(AHashMap::from([(
+            CanonicalKey::npm("shared"),
+            vec![NpmVersion::new(1, 0, 0)],
+        )])),
+    ));
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::new(
+            RegistryClient::new()
+                .with_base_url(server.uri())
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        HashMap::from([
+            ("ranger".to_string(), "^1.0.0".to_string()),
+            ("pinner".to_string(), "^1.0.0".to_string()),
+        ]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        policy,
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(ResolveError::Registry {
+                failure: crate::RegistryFetchFailure::FirewallBlocked(_),
+                ..
+            })
+        ),
+        "coalesced explicit exact pin must propagate FirewallBlocked instead of selecting 1.0.0, got: {:?}",
+        result.err()
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn range_matching_only_firewall_refused_version_surfaces_firewall_error() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    reject_selected_histories(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/only-blocked/1.0.0"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(serde_json::json!({
+            "error": "blocked_by_lpm_firewall",
+            "package": "only-blocked@1.0.0",
+            "verdict": "malicious",
+            "reason": "the registry policy refused this download"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/only-blocked"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "only-blocked",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "only-blocked",
+                    "version": "1.0.0",
+                    "dependencies": {},
+                    "dist": {
+                        "tarball": "https://example.invalid/only-blocked-1.0.0.tgz",
+                        "integrity": "sha512-only"
+                    }
+                }
+            },
+            "time": { "1.0.0": "2025-01-01T00:00:00.000Z" }
+        })))
+        .with_priority(5)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let policy = ResolverPolicy::default().with_preferred_versions(Arc::new(
+        crate::PreferredVersionSet::new(AHashMap::from([(
+            CanonicalKey::npm("only-blocked"),
+            vec![NpmVersion::new(1, 0, 0)],
+        )])),
+    ));
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::new(
+            RegistryClient::new()
+                .with_base_url(server.uri())
+                .with_npm_registry_url(server.uri())
+                .with_cache_dir(None),
+        ),
+        HashMap::from([("only-blocked".to_string(), "^1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        8,
+        None,
+        Arc::new(dashmap::DashMap::new()),
+        true,
+        true,
+        policy,
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(ResolveError::Registry {
+                failure: crate::RegistryFetchFailure::FirewallBlocked(_),
+                ..
+            })
+        ),
+        "range with only firewall-refused candidate must surface FirewallBlocked instead of NoVersionFound, got: {:?}",
+        result.err()
+    );
+    server.verify().await;
+}
+
+#[test]
+fn override_and_peer_selectors_filter_firewall_refused_versions() {
+    let mut info = mk_info(&["1.0.1", "1.0.0"], &[]);
+    info.latest_version = Some(NpmVersion::new(1, 0, 0));
+    let failure = crate::RegistryFetchFailure::FirewallBlocked(Box::new(
+        lpm_common::NpmFirewallBlockedErrorContext::registry(
+            lpm_common::NpmFirewallBlockedPackage {
+                name: "shared".to_string(),
+                version: Some("1.0.0".to_string()),
+                verdict: "malicious".to_string(),
+                reason: "the registry policy refused this download".to_string(),
+                decision_id: None,
+                match_source: None,
+                policy_group: None,
+                summary: None,
+                report_url: None,
+                block_class: None,
+                bypassable: false,
+            },
+        ),
+    ));
+    info.record_refused_exact_version(NpmVersion::new(1, 0, 0), failure);
+
+    let canonical = CanonicalKey::npm("shared");
+    let policy = ResolverPolicy::default();
+
+    // Override range targeting ^1.0.0 skips refused 1.0.0 and picks 1.0.1.
+    let empty = HashMap::new();
+    let overrides = OverrideSet::parse(
+        &HashMap::from([("shared".to_string(), "^1.0.0".to_string())]),
+        &empty,
+        &empty,
+    )
+    .unwrap();
+    let entry = overrides
+        .find_match_with_parent_version("shared", Some(&NpmVersion::new(1, 0, 1)), None, None)
+        .expect("override should match");
+    let forced = crate::provider::select_override_target_for_edge(
+        &canonical,
+        &info,
+        &entry.target,
+        &policy,
+        false,
+    )
+    .expect("override range should pick non-refused 1.0.1");
+    assert_eq!(forced, NpmVersion::new(1, 0, 1));
+
+    // Override pinned to refused 1.0.0 reports FirewallBlocked.
+    let pin_overrides = OverrideSet::parse(
+        &HashMap::from([("shared".to_string(), "1.0.0".to_string())]),
+        &empty,
+        &empty,
+    )
+    .unwrap();
+    let pin_entry = pin_overrides
+        .find_match_with_parent_version("shared", Some(&NpmVersion::new(1, 0, 1)), None, None)
+        .expect("pin override should match");
+    let pin_res = crate::provider::select_override_target_for_edge(
+        &canonical,
+        &info,
+        &pin_entry.target,
+        &policy,
+        false,
+    );
+    assert!(matches!(
+        pin_res,
+        Err(crate::provider::OverrideTargetRejection::FirewallBlocked(_))
+    ));
 }
 
 /// Make every file under `root` two hours past its expiry, as a cache left

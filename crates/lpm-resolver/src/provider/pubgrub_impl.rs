@@ -779,6 +779,7 @@ impl DependencyProvider for LpmDependencyProvider {
                                 | OverrideTargetRejection::MissingReleaseTime
                                 | OverrideTargetRejection::NewerThanKeptDocument
                                 | OverrideTargetRejection::TrustPolicy(_)
+                                | OverrideTargetRejection::FirewallBlocked(_)
                         );
                         tracing::warn!(
                             "override {} could not select target {} for {}: {}",

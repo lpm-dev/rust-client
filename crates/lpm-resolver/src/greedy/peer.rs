@@ -244,8 +244,10 @@ fn peer_versions_by_policy_preference<'a>(
     policy: &'a ResolverPolicy,
 ) -> impl Iterator<Item = &'a NpmVersion> {
     let preferred_latest = info.latest_version.as_ref().filter(|latest| {
-        reqs.iter()
-            .any(|requirement| info.range_satisfies(&requirement.range, latest))
+        !info.is_version_refused(latest)
+            && reqs
+                .iter()
+                .any(|requirement| info.range_satisfies(&requirement.range, latest))
     });
     let preserve_deprecated_latest = reqs
         .iter()
@@ -256,7 +258,7 @@ fn peer_versions_by_policy_preference<'a>(
     let preferred_iter = preferred
         .into_iter()
         .flatten()
-        .filter(move |version| info.contains_version(version));
+        .filter(move |version| info.contains_version(version) && !info.is_version_refused(version));
 
     let base_candidates = move || {
         preferred_latest
@@ -264,6 +266,7 @@ fn peer_versions_by_policy_preference<'a>(
             .filter(move |latest| !preferred.is_some_and(|list| list.contains(*latest)))
             .chain(info.versions.iter().filter(move |version| {
                 preferred_latest != Some(*version)
+                    && !info.is_version_refused(version)
                     && !preferred.is_some_and(|list| list.contains(*version))
             }))
     };
@@ -439,6 +442,16 @@ where
         }
         let forced = match select_override_target(canonical, &info, &entry.target, &state.policy) {
             Ok(forced) => forced,
+            Err(crate::provider::OverrideTargetRejection::FirewallBlocked(failure)) => {
+                if requirement.optional {
+                    continue;
+                }
+                return Err(ResolveError::Registry {
+                    package: canonical_name.into_owned(),
+                    edge: None,
+                    failure: *failure,
+                });
+            }
             Err(rejection) => {
                 if entry.target.is_workspace_version() {
                     return Err(ResolveError::VersionChoice {

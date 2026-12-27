@@ -1922,7 +1922,8 @@ fn select_union_peer_candidate<'a>(
         .filter(|requirement| !requirement.3)
         .collect::<Vec<_>>();
     let usable = |version: &crate::NpmVersion| {
-        version_allowed_by_policy(&canonical_key, info, version, policy)
+        !info.is_version_refused(version)
+            && version_allowed_by_policy(&canonical_key, info, version, policy)
             && (!info.has_platform_metadata()
                 || info.platform_is_compatible_for(version).unwrap_or(true))
     };
@@ -2010,14 +2011,16 @@ fn select_union_peer_candidate<'a>(
         Ok(None)
     };
     let preferred_locked = policy.preferred_versions_for(&canonical_key);
-    let preferred_latest = info.latest_version.as_ref().filter(|latest| {
-        requirements
-            .iter()
-            .any(|requirement| info.range_satisfies(&requirement.2, latest))
-    });
-    let preserve_deprecated_latest = requirements
-        .iter()
-        .any(|requirement| requirement.2.is_latest_tag());
+    let preferred_latest_for = |reqs: &[&PeerRequirement]| {
+        info.latest_version.as_ref().filter(|latest| {
+            !info.is_version_refused(latest)
+                && reqs
+                    .iter()
+                    .any(|requirement| info.range_satisfies(&requirement.2, latest))
+        })
+    };
+    let preserve_deprecated_latest_for =
+        |reqs: &[&PeerRequirement]| reqs.iter().any(|requirement| requirement.2.is_latest_tag());
     // Versions known from partial metadata can be chosen only where nothing
     // the history holds could rank above them or change what's allowed.
     let policy_allows_partial = !policy.trust_policy_applies_to_package(&canonical_key)
@@ -2042,6 +2045,8 @@ fn select_union_peer_candidate<'a>(
                     .find(|version| satisfies(reqs, version) && accept(version))
                     .is_some_and(|top| info.contains_version(top) && usable(top))
             });
+        let preferred_latest = preferred_latest_for(reqs);
+        let preserve_deprecated_latest = preserve_deprecated_latest_for(reqs);
         let registry_version = find_union_registry_version(
             info,
             preferred_locked,
@@ -2059,11 +2064,13 @@ fn select_union_peer_candidate<'a>(
         }
     }
     let mut best = None::<(&crate::NpmVersion, usize)>;
+    let required_preferred_latest = preferred_latest_for(&required);
+    let required_preserve_deprecated_latest = preserve_deprecated_latest_for(&required);
     let _ = for_each_union_registry_version(
         info,
         preferred_locked,
-        preferred_latest,
-        preserve_deprecated_latest,
+        required_preferred_latest,
+        required_preserve_deprecated_latest,
         |candidate| {
             if !usable(candidate) {
                 return std::ops::ControlFlow::<()>::Continue(());
@@ -4592,5 +4599,120 @@ mod tests {
             latest_evals, 1,
             "explicit latest dist-tag must pick deprecated latest on the very first check"
         );
+    }
+
+    #[test]
+    fn union_peer_selection_recomputes_preserve_deprecated_latest_per_tier_and_skips_refused_versions()
+     {
+        let meta: lpm_registry::PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "peer-pkg",
+            "dist-tags": { "latest": "3.0.0" },
+            "versions": {
+                "1.0.0": { "name": "peer-pkg", "version": "1.0.0", "dependencies": {} },
+                "2.0.0": { "name": "peer-pkg", "version": "2.0.0", "dependencies": {} },
+                "3.0.0": {
+                    "name": "peer-pkg",
+                    "version": "3.0.0",
+                    "deprecated": "use replacement",
+                    "dependencies": {}
+                }
+            }
+        }))
+        .unwrap();
+        let mut info = crate::provider::parse_owned_metadata_to_cache_info(meta);
+
+        // An optional "^4.0.0" constraint has no matching version, so selection
+        // drops to the required-only "*" tier. That tier must not inherit
+        // preserve_deprecated_latest from the dropped optional "latest"
+        // constraint, so active 2.0.0 beats deprecated 3.0.0.
+        let req_required = (
+            0usize,
+            "peer-pkg".to_string(),
+            NpmRange::parse_registry_spec("*").unwrap(),
+            false,
+        );
+        let req_opt_latest = (
+            1usize,
+            "peer-pkg".to_string(),
+            NpmRange::parse_registry_spec("latest").unwrap(),
+            true,
+        );
+        let req_opt_unmatched = (
+            2usize,
+            "peer-pkg".to_string(),
+            NpmRange::parse_registry_spec("^4.0.0").unwrap(),
+            true,
+        );
+        let requirements = [&req_required, &req_opt_latest, &req_opt_unmatched];
+        let overrides = OverrideSet::empty();
+        let policy = ResolverPolicy::default();
+        let importer_roots = HashMap::new();
+
+        let pick = select_union_peer_candidate(
+            "peer-pkg",
+            &requirements,
+            [None, None],
+            &[],
+            &info,
+            false,
+            &overrides,
+            &policy,
+            &importer_roots,
+            None,
+        );
+        match pick {
+            UnionPeerCandidate::Selected {
+                version,
+                unsatisfied,
+            } => {
+                assert_eq!(version, "2.0.0");
+                assert!(unsatisfied.is_empty());
+            }
+            _ => panic!("expected active 2.0.0 from required-only tier"),
+        }
+
+        // Marking 2.0.0 firewall-refused must skip 2.0.0 and pick active 1.0.0.
+        info.record_refused_exact_version(
+            crate::NpmVersion::new(2, 0, 0),
+            crate::RegistryFetchFailure::FirewallBlocked(Box::new(
+                lpm_common::NpmFirewallBlockedErrorContext::registry(
+                    lpm_common::NpmFirewallBlockedPackage {
+                        name: "peer-pkg".to_string(),
+                        version: Some("2.0.0".to_string()),
+                        verdict: "malicious".to_string(),
+                        reason: "blocked".to_string(),
+                        decision_id: None,
+                        match_source: None,
+                        policy_group: None,
+                        summary: None,
+                        report_url: None,
+                        block_class: None,
+                        bypassable: false,
+                    },
+                ),
+            )),
+        );
+        let pick_after_refusal = select_union_peer_candidate(
+            "peer-pkg",
+            &requirements,
+            [None, None],
+            &[],
+            &info,
+            false,
+            &overrides,
+            &policy,
+            &importer_roots,
+            None,
+        );
+        match pick_after_refusal {
+            UnionPeerCandidate::Selected {
+                version,
+                unsatisfied,
+            } => {
+                assert_eq!(version, "1.0.0");
+                assert!(unsatisfied.is_empty());
+            }
+            _ => panic!("expected active 1.0.0 after 2.0.0 is firewall-refused"),
+        }
     }
 }

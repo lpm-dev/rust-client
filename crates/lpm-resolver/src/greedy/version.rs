@@ -22,6 +22,8 @@ pub(super) enum VersionPick {
     },
     /// The selected candidate would reduce publisher/provenance trust.
     BlockedByTrustPolicy { version: NpmVersion, reason: String },
+    /// Every matching candidate was refused by the registry firewall.
+    BlockedByFirewall(Box<crate::RegistryFetchFailure>),
 }
 
 const _: () = assert!(std::mem::size_of::<VersionPick>() <= 64);
@@ -50,7 +52,7 @@ pub(super) fn find_best_version_with_policy(
     range: &NpmRange,
     policy: &ResolverPolicy,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, false, true, None)
+    find_best_version_with_policy_impl(canonical, info, range, policy, false, true)
 }
 
 pub(super) fn find_best_version_with_policy_for_edge(
@@ -60,20 +62,7 @@ pub(super) fn find_best_version_with_policy_for_edge(
     policy: &ResolverPolicy,
     is_direct: bool,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, true, None)
-}
-
-pub(super) fn find_best_version_with_policy_for_edge_excluding(
-    canonical: &CanonicalKey,
-    info: &CachedPackageInfo,
-    range: &NpmRange,
-    policy: &ResolverPolicy,
-    is_direct: bool,
-    refused_exact_versions: &AHashSet<(CanonicalKey, NpmVersion)>,
-) -> VersionPick {
-    let excluded = (!refused_exact_versions.is_empty() && range.exact_version_ref().is_none())
-        .then_some(refused_exact_versions);
-    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, true, excluded)
+    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, true)
 }
 
 pub(super) fn find_best_version_with_policy_unprofiled(
@@ -82,7 +71,7 @@ pub(super) fn find_best_version_with_policy_unprofiled(
     range: &NpmRange,
     policy: &ResolverPolicy,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, false, false, None)
+    find_best_version_with_policy_impl(canonical, info, range, policy, false, false)
 }
 
 pub(super) fn find_best_version_with_policy_unprofiled_for_edge(
@@ -92,7 +81,7 @@ pub(super) fn find_best_version_with_policy_unprofiled_for_edge(
     policy: &ResolverPolicy,
     is_direct: bool,
 ) -> VersionPick {
-    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, false, None)
+    find_best_version_with_policy_impl(canonical, info, range, policy, is_direct, false)
 }
 
 #[inline]
@@ -103,8 +92,12 @@ fn find_best_version_with_policy_impl(
     policy: &ResolverPolicy,
     is_direct: bool,
     record_policy_profile: bool,
-    excluded_versions: Option<&AHashSet<(CanonicalKey, NpmVersion)>>,
 ) -> VersionPick {
+    if let Some(exact) = range.exact_version_ref()
+        && let Some(failure) = info.refused_exact_version_failure(exact)
+    {
+        return VersionPick::BlockedByFirewall(Box::new(failure.clone()));
+    }
     let prefer_lowest = is_direct
         && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect
         && range.dist_tag().is_none();
@@ -113,18 +106,18 @@ fn find_best_version_with_policy_impl(
             select_version_from_candidates(
                 canonical,
                 info,
+                range,
                 policy,
                 record_policy_profile,
-                excluded_versions,
                 versions_by_lowest_preference(info, range),
             )
         } else {
             select_version_from_candidates(
                 canonical,
                 info,
+                range,
                 policy,
                 record_policy_profile,
-                excluded_versions,
                 versions_by_npm_preference(info, range),
             )
         };
@@ -133,18 +126,18 @@ fn find_best_version_with_policy_impl(
         select_version_from_candidates(
             canonical,
             info,
+            range,
             policy,
             record_policy_profile,
-            excluded_versions,
             versions_by_policy_lowest_preference(canonical, info, range, policy),
         )
     } else {
         select_version_from_candidates(
             canonical,
             info,
+            range,
             policy,
             record_policy_profile,
-            excluded_versions,
             versions_by_policy_preference(canonical, info, range, policy),
         )
     }
@@ -154,18 +147,20 @@ fn find_best_version_with_policy_impl(
 fn select_version_from_candidates<'a>(
     canonical: &CanonicalKey,
     info: &CachedPackageInfo,
+    range: &NpmRange,
     policy: &ResolverPolicy,
     record_policy_profile: bool,
-    excluded_versions: Option<&AHashSet<(CanonicalKey, NpmVersion)>>,
     candidates: impl Iterator<Item = &'a NpmVersion>,
 ) -> VersionPick {
     let mut first_policy_block: Option<VersionPick> = None;
+    let mut first_firewall_block: Option<&crate::RegistryFetchFailure> = None;
     let check_time_cutoff = policy.time_cutoff_applies_to_package(canonical);
     let check_trust = !info.trust_is_empty() && policy.trust_policy_applies_to_package(canonical);
     for v in candidates {
-        if excluded_versions
-            .is_some_and(|excluded| excluded.contains(&(canonical.clone(), v.clone())))
-        {
+        if let Some(failure) = info.refused_exact_version_failure(v) {
+            if first_firewall_block.is_none() {
+                first_firewall_block = Some(failure);
+            }
             continue;
         }
         if check_time_cutoff {
@@ -230,7 +225,21 @@ fn select_version_from_candidates<'a>(
         }
         return VersionPick::Picked(v.clone());
     }
-    first_policy_block.unwrap_or(VersionPick::NoSatisfying)
+    if let Some(policy_block) = first_policy_block {
+        return policy_block;
+    }
+    if let Some(failure) = first_firewall_block {
+        return VersionPick::BlockedByFirewall(Box::new(failure.clone()));
+    }
+    if let Some(refused) = info.refused_exact_versions.as_deref()
+        && let Some((_, failure)) = refused
+            .iter()
+            .rev()
+            .find(|(version, _)| info.range_satisfies(range, version))
+    {
+        return VersionPick::BlockedByFirewall(Box::new(failure.clone()));
+    }
+    VersionPick::NoSatisfying
 }
 
 pub(super) fn versions_by_policy_preference<'a>(

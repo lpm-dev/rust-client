@@ -112,6 +112,7 @@ pub enum ExperimentalVersionSelection {
         version: NpmVersion,
         reason: String,
     },
+    BlockedByFirewall(Box<crate::RegistryFetchFailure>),
 }
 
 const _: () = assert!(std::mem::size_of::<ExperimentalVersionSelection>() <= 64);
@@ -175,6 +176,7 @@ impl From<version::VersionPick> for ExperimentalVersionSelection {
             version::VersionPick::BlockedByTrustPolicy { version, reason } => {
                 Self::BlockedByTrustPolicy { version, reason }
             }
+            version::VersionPick::BlockedByFirewall(failure) => Self::BlockedByFirewall(failure),
         }
     }
 }

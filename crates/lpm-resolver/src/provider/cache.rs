@@ -21,16 +21,30 @@ pub(crate) fn insert_or_merge_cached_package_info(
                 && !existing.workspace_versions.is_empty()
                 && !existing.preserve_workspace_versions
             {
-                entry.insert(Arc::clone(&incoming));
-                return incoming;
+                let stored = if existing.has_refused_exact_versions() {
+                    let mut merged = (*incoming).clone();
+                    merged.merge_refused_exact_versions_from(&existing);
+                    Arc::new(merged)
+                } else {
+                    Arc::clone(&incoming)
+                };
+                entry.insert(Arc::clone(&stored));
+                return stored;
             }
 
             if incoming.versions_complete
                 && !existing.versions_complete
                 && existing.workspace_versions.is_empty()
             {
-                entry.insert(Arc::clone(&incoming));
-                return incoming;
+                let stored = if existing.has_refused_exact_versions() {
+                    let mut merged = (*incoming).clone();
+                    merged.merge_refused_exact_versions_from(&existing);
+                    Arc::new(merged)
+                } else {
+                    Arc::clone(&incoming)
+                };
+                entry.insert(Arc::clone(&stored));
+                return stored;
             }
 
             let merged = Arc::new(merge_cached_package_info(&existing, &incoming));
@@ -38,6 +52,18 @@ pub(crate) fn insert_or_merge_cached_package_info(
             merged
         }
     }
+}
+
+pub(crate) fn record_refused_exact_version_in_cache(
+    shared_cache: &SharedCache,
+    canonical: &CanonicalKey,
+    version: NpmVersion,
+    failure: crate::RegistryFetchFailure,
+) {
+    let mut stub = CachedPackageInfo::empty();
+    stub.versions_complete = false;
+    stub.record_refused_exact_version(version, failure);
+    insert_or_merge_cached_package_info(shared_cache, canonical.clone(), Arc::new(stub));
 }
 
 pub(crate) fn activate_workspace_fallback(
@@ -81,6 +107,7 @@ fn current_list_with_kept_overlays(
             merged.merge_overlays_from(kept, diff);
         }
     }
+    merged.merge_refused_exact_versions_from(kept);
     merged
 }
 
@@ -200,6 +227,7 @@ pub(crate) fn merge_cached_package_info(
             merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
             merged.expired_within_release_age_window =
                 merged_expired_within_release_age_window(existing, incoming);
+            merged.merge_refused_exact_versions_from(incoming);
             return merged;
         }
     }
@@ -282,6 +310,8 @@ pub(crate) fn merge_cached_package_info(
     merged.preferred_latest = merged_preferred_latest(existing, incoming, &merged);
     merged.expired_within_release_age_window =
         merged_expired_within_release_age_window(existing, incoming);
+    merged.merge_refused_exact_versions_from(existing);
+    merged.merge_refused_exact_versions_from(incoming);
     merged
 }
 

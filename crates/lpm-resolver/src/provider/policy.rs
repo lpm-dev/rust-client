@@ -19,6 +19,7 @@ pub(crate) enum OverrideTargetRejection {
         before_cutoff_nanos: i128,
     },
     TrustPolicy(String),
+    FirewallBlocked(Box<crate::RegistryFetchFailure>),
     PlatformIncompatible,
 }
 
@@ -62,6 +63,7 @@ impl std::fmt::Display for OverrideTargetRejection {
             Self::TrustPolicy(reason) => {
                 write!(formatter, "blocked by trust-policy no-downgrade: {reason}")
             }
+            Self::FirewallBlocked(failure) => write!(formatter, "{failure}"),
             Self::PlatformIncompatible => {
                 formatter.write_str("incompatible with the current OS/CPU/libc")
             }
@@ -230,6 +232,11 @@ pub(crate) fn select_override_target_for_edge(
     prefer_lowest: bool,
 ) -> Result<NpmVersion, OverrideTargetRejection> {
     let candidate_rejection = |version: &NpmVersion| {
+        if let Some(failure) = info.refused_exact_version_failure(version) {
+            return Some(OverrideTargetRejection::FirewallBlocked(Box::new(
+                failure.clone(),
+            )));
+        }
         match release_age_status_for_version(package, info, version, policy) {
             ReleaseTimeStatus::Allowed => {}
             ReleaseTimeStatus::TooNew { remaining_secs } => {
@@ -284,6 +291,11 @@ pub(crate) fn select_override_target_for_edge(
     };
     match target {
         OverrideTarget::PinnedVersion { version, .. } => {
+            if let Some(failure) = info.refused_exact_version_failure(version) {
+                return Err(OverrideTargetRejection::FirewallBlocked(Box::new(
+                    failure.clone(),
+                )));
+            }
             if !info.contains_version(version) {
                 return Err(unmatched);
             }

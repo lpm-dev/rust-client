@@ -1216,6 +1216,41 @@ fn eligible_workspace_root_for_project(project_dir: &Path) -> Option<PathBuf> {
     result
 }
 
+fn current_inherited_node_options() -> Option<std::ffi::OsString> {
+    std::env::var_os("NODE_OPTIONS").or_else(|| {
+        std::env::vars_os()
+            .find(|(key, _)| key.as_encoded_bytes().eq_ignore_ascii_case(b"NODE_OPTIONS"))
+            .map(|(_, value)| value)
+    })
+}
+
+fn prepend_sanitized_inherited_node_options(
+    policy: lpm_common::child_env::ChildEnvPolicy,
+    inherited: Option<&std::ffi::OsStr>,
+    lpm_flags: String,
+) -> String {
+    if policy != lpm_common::child_env::ChildEnvPolicy::ProjectCommand {
+        return lpm_flags;
+    }
+    let Some(raw) = inherited else {
+        return lpm_flags;
+    };
+    let cleaned = match lpm_common::child_env::sanitize_inherited_node_options(raw) {
+        lpm_common::child_env::SanitizedNodeOptions::Unchanged => match raw.to_str() {
+            Some(text) => text.to_owned(),
+            None => return lpm_flags,
+        },
+        lpm_common::child_env::SanitizedNodeOptions::Remove => return lpm_flags,
+        lpm_common::child_env::SanitizedNodeOptions::Replace(cleaned) => cleaned,
+    };
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        lpm_flags
+    } else {
+        format!("{trimmed} {lpm_flags}")
+    }
+}
+
 /// Build trusted environment variables to preload LPM's embedded OXC
 /// TypeScript runtime loader for workspace scripts (`lpm run`, `lpm dev`,
 /// `lpm test`) when `project_dir` itself or a workspace member in its
@@ -1224,7 +1259,8 @@ fn eligible_workspace_root_for_project(project_dir: &Path) -> Option<PathBuf> {
 ///
 /// Security invariants:
 /// - Never derives `NODE_OPTIONS` from repository text; only uses LPM's own
-///   content-verified loader path inside `LpmRoot`.
+///   content-verified loader path inside `LpmRoot` (prepended with sanitized
+///   inherited caller `NODE_OPTIONS` only under `ProjectCommand`).
 /// - Scopes transformation strictly to canonical realpaths beneath the
 ///   discovered workspace root outside `node_modules`.
 /// - Sets `LPM_TS_RUNTIME_OPTIONAL=1` and omits `--disable-warning` so child
@@ -1248,11 +1284,14 @@ pub(crate) fn workspace_ts_runtime_trusted_env(project_dir: &Path) -> Vec<(Strin
         return Vec::new();
     };
     let cache_dir = runtime_root.join("transform-cache");
+    let inherited = current_inherited_node_options();
+    let node_options = prepend_sanitized_inherited_node_options(
+        crate::shell::active_child_env_policy(),
+        inherited.as_deref(),
+        format!("--require={}", quote_node_options_path(&loader)),
+    );
     vec![
-        (
-            "NODE_OPTIONS".to_string(),
-            format!("--require={}", quote_node_options_path(&loader)),
-        ),
+        ("NODE_OPTIONS".to_string(), node_options),
         (
             "LPM_TS_RUNTIME_PROJECT_DIR".to_string(),
             canonical_project.to_string_lossy().into_owned(),
@@ -1440,7 +1479,12 @@ fn build_command_plan(
             cache_dir,
             transformer,
         } => {
-            let node_options = lpm_ts_runtime_node_options(loader);
+            let inherited = current_inherited_node_options();
+            let node_options = prepend_sanitized_inherited_node_options(
+                crate::shell::active_child_env_policy(),
+                inherited.as_deref(),
+                lpm_ts_runtime_node_options(loader),
+            );
             let mut env_overrides = Vec::with_capacity(9);
             env_overrides.extend([
                 (
@@ -2337,5 +2381,149 @@ mod tests {
         )
         .unwrap();
         assert_eq!(warm, path);
+    }
+
+    #[test]
+    fn ts_runtime_node_options_preserves_sanitized_inherited_flags_under_project_command_only() {
+        use lpm_common::child_env::ChildEnvPolicy;
+        use std::ffi::OsStr;
+
+        let loader_flag = "--require=\"/cache/lpm-ts-runtime-loader.cjs\"".to_string();
+
+        assert_eq!(
+            prepend_sanitized_inherited_node_options(
+                ChildEnvPolicy::ProjectCommand,
+                Some(OsStr::new("--max-old-space-size=4096")),
+                loader_flag.clone(),
+            ),
+            "--max-old-space-size=4096 --require=\"/cache/lpm-ts-runtime-loader.cjs\""
+        );
+
+        assert_eq!(
+            prepend_sanitized_inherited_node_options(
+                ChildEnvPolicy::ProjectCommand,
+                Some(OsStr::new(
+                    "--max-old-space-size=4096 --disable-warning=ExperimentalWarning --require=/old/lpm-ts-runtime-loader.cjs --trace-warnings"
+                )),
+                loader_flag.clone(),
+            ),
+            "--max-old-space-size=4096 --trace-warnings --require=\"/cache/lpm-ts-runtime-loader.cjs\""
+        );
+
+        assert_eq!(
+            prepend_sanitized_inherited_node_options(
+                ChildEnvPolicy::StrictScrub,
+                Some(OsStr::new("--max-old-space-size=4096")),
+                loader_flag.clone(),
+            ),
+            loader_flag
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_ts_runtime_and_exec_plan_preserve_inherited_node_options_under_project_command() {
+        const SUB_CHILD: &str = "LPM_TEST_EXEC_TS_NODE_OPTIONS_POLICY";
+        if let Ok(mode) = std::env::var(SUB_CHILD) {
+            let strict = mode == "strict";
+            crate::shell::set_strict_scrub_env(strict);
+
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            let app_dir = root.join("apps/web");
+            let pkg_dir = root.join("packages/shared");
+            fs::create_dir_all(&app_dir).unwrap();
+            fs::create_dir_all(&pkg_dir).unwrap();
+            fs::write(
+                root.join("package.json"),
+                r#"{"name":"root","private":true,"workspaces":["apps/*","packages/*"]}"#,
+            )
+            .unwrap();
+            fs::write(
+                pkg_dir.join("package.json"),
+                r#"{"name":"@acme/shared","version":"1.0.0","exports":"./index.ts"}"#,
+            )
+            .unwrap();
+            fs::write(
+                app_dir.join("package.json"),
+                r#"{"name":"@acme/web","version":"1.0.0","dependencies":{"@acme/shared":"workspace:*"}}"#,
+            )
+            .unwrap();
+
+            let trusted = workspace_ts_runtime_trusted_env(&app_dir);
+            let workspace_node_options = trusted
+                .iter()
+                .find(|(k, _)| k == "NODE_OPTIONS")
+                .map(|(_, v)| v.as_str())
+                .expect("workspace TS runtime must emit NODE_OPTIONS");
+
+            write_project_file(dir.path(), "hello.ts");
+            write_fake_node(dir.path(), "v23.6.0");
+            let options = test_options(dir.path());
+            let plan = build_exec_plan(dir.path(), "hello.ts", &[], &options).unwrap();
+            let exec_node_options = plan
+                .command
+                .env_overrides
+                .iter()
+                .find(|(k, _)| k == "NODE_OPTIONS")
+                .map(|(_, v)| v.as_str())
+                .expect("lpm exec TS plan must emit NODE_OPTIONS");
+
+            if strict {
+                assert!(
+                    !workspace_node_options.contains("--max-old-space-size=4096"),
+                    "StrictScrub must drop inherited NODE_OPTIONS for workspace TS runtime: {workspace_node_options}"
+                );
+                assert!(
+                    !exec_node_options.contains("--max-old-space-size=4096"),
+                    "StrictScrub must drop inherited NODE_OPTIONS for lpm exec TS runtime: {exec_node_options}"
+                );
+            } else {
+                assert!(
+                    workspace_node_options.starts_with("--max-old-space-size=4096 --require="),
+                    "ProjectCommand must prepend sanitized inherited NODE_OPTIONS before workspace loader: {workspace_node_options}"
+                );
+                assert!(
+                    !workspace_node_options.contains("/stale/lpm-ts-runtime-loader.cjs"),
+                    "stale loader token must be stripped from inherited NODE_OPTIONS: {workspace_node_options}"
+                );
+                assert!(
+                    exec_node_options.starts_with(
+                        "--max-old-space-size=4096 --disable-warning=ExperimentalWarning --require="
+                    ),
+                    "ProjectCommand must prepend sanitized inherited NODE_OPTIONS before exec loader: {exec_node_options}"
+                );
+                assert!(
+                    !exec_node_options.contains("/stale/lpm-ts-runtime-loader.cjs"),
+                    "stale loader token must be stripped from exec inherited NODE_OPTIONS: {exec_node_options}"
+                );
+            }
+            return;
+        }
+
+        let tmp_home = tempfile::tempdir().unwrap();
+        for mode in ["project", "strict"] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "exec::tests::workspace_ts_runtime_and_exec_plan_preserve_inherited_node_options_under_project_command",
+                    "--nocapture",
+                ])
+                .env(SUB_CHILD, mode)
+                .env("HOME", tmp_home.path())
+                .env("LPM_HOME", tmp_home.path())
+                .env(
+                    "NODE_OPTIONS",
+                    "--max-old-space-size=4096 --require=/stale/lpm-ts-runtime-loader.cjs",
+                )
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "subprocess mode={mode} failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

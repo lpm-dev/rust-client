@@ -223,6 +223,14 @@ pub(super) fn process_edge_with_preferred(
                             state,
                         )
                     }
+                    crate::provider::OverrideTargetRejection::FirewallBlocked(failure) => {
+                        let error = ResolveError::Registry {
+                            package: edge.canonical.to_string(),
+                            edge: None,
+                            failure: *failure,
+                        };
+                        super::manifest::propagate_fetch_error(edge, &error, state)
+                    }
                     crate::provider::OverrideTargetRejection::PlatformIncompatible => {
                         handle_no_version(edge, info, true, state)
                     }
@@ -404,6 +412,14 @@ pub(super) fn process_edge_with_preferred(
                 .map(|h| h.with_parent_version(parent_version));
                 return process_edge_inner(edge, info, Some((forced, true, hit)), state);
             }
+            Err(crate::provider::OverrideTargetRejection::FirewallBlocked(failure)) => {
+                let error = ResolveError::Registry {
+                    package: edge.canonical.to_string(),
+                    edge: None,
+                    failure: *failure,
+                };
+                return super::manifest::propagate_fetch_error(edge, &error, state);
+            }
             Err(rejection) => {
                 if entry.target.is_workspace_version() {
                     return Err(ResolveError::VersionChoice {
@@ -469,6 +485,14 @@ pub(super) fn process_edge_with_preferred(
         }
         VersionPick::BlockedByTrustPolicy { version, reason } => {
             handle_policy_blocked(edge, PolicyBlock::TrustPolicy { version, reason }, state)
+        }
+        VersionPick::BlockedByFirewall(failure) => {
+            let error = ResolveError::Registry {
+                package: edge.canonical.to_string(),
+                edge: None,
+                failure: *failure,
+            };
+            super::manifest::propagate_fetch_error(edge, &error, state)
         }
     }
 }
@@ -567,13 +591,12 @@ fn process_edge_inner(
         Some(selection) => selection,
         None => {
             let prefer_lowest = edge_prefers_lowest(edge, state);
-            let version = match super::version::find_best_version_with_policy_for_edge_excluding(
+            let version = match find_best_version_with_policy_for_edge(
                 &edge.canonical,
                 info,
                 &edge.range,
                 &state.policy,
                 prefer_lowest,
-                &state.refused_exact_versions,
             ) {
                 VersionPick::Picked(v) => v,
                 VersionPick::NoSatisfying => {
@@ -627,12 +650,28 @@ fn process_edge_inner(
                         state,
                     );
                 }
+                VersionPick::BlockedByFirewall(failure) => {
+                    let error = ResolveError::Registry {
+                        package: edge.canonical.to_string(),
+                        edge: None,
+                        failure: *failure,
+                    };
+                    return super::manifest::propagate_fetch_error(edge, &error, state);
+                }
             };
             (version, false, None)
         }
     };
 
     if preselected {
+        if let Some(failure) = info.refused_exact_version_failure(&target_version) {
+            let error = ResolveError::Registry {
+                package: edge.canonical.to_string(),
+                edge: None,
+                failure: failure.clone(),
+            };
+            return super::manifest::propagate_fetch_error(edge, &error, state);
+        }
         match release_age_status_for_version(&edge.canonical, info, &target_version, &state.policy)
         {
             ReleaseTimeStatus::Allowed => {}

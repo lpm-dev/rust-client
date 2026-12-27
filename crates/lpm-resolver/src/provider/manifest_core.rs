@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 
@@ -86,6 +86,10 @@ pub struct CachedPackageInfo {
     /// so its version list can lack versions published since the registry
     /// last validated it. Only consumers granting the same window may use it.
     pub(crate) expired_within_release_age_window: bool,
+    /// Exact versions the registry firewall refused during this resolution
+    /// session, shared across passes that reuse `SharedCache`.
+    pub(crate) refused_exact_versions:
+        Option<Arc<BTreeMap<NpmVersion, crate::RegistryFetchFailure>>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -567,6 +571,60 @@ impl CachedPackageInfo {
             trust: Arc::from([]),
             trust_timeline: TrustTimeline::default(),
             expired_within_release_age_window: false,
+            refused_exact_versions: None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_refused_exact_versions(&self) -> bool {
+        self.refused_exact_versions
+            .as_ref()
+            .is_some_and(|map| !map.is_empty())
+    }
+
+    #[inline]
+    pub(crate) fn refused_exact_version_failure(
+        &self,
+        version: &NpmVersion,
+    ) -> Option<&crate::RegistryFetchFailure> {
+        self.refused_exact_versions.as_deref()?.get(version)
+    }
+
+    #[inline]
+    pub(crate) fn is_version_refused(&self, version: &NpmVersion) -> bool {
+        self.refused_exact_version_failure(version).is_some()
+    }
+
+    pub(crate) fn record_refused_exact_version(
+        &mut self,
+        version: NpmVersion,
+        failure: crate::RegistryFetchFailure,
+    ) {
+        let map = Arc::make_mut(
+            self.refused_exact_versions
+                .get_or_insert_with(|| Arc::new(BTreeMap::new())),
+        );
+        map.entry(version).or_insert(failure);
+    }
+
+    pub(crate) fn merge_refused_exact_versions_from(&mut self, other: &Self) {
+        let Some(other_map) = other.refused_exact_versions.as_deref() else {
+            return;
+        };
+        if other_map.is_empty() {
+            return;
+        }
+        if self.refused_exact_versions.is_none() {
+            self.refused_exact_versions = other.refused_exact_versions.clone();
+            return;
+        }
+        let map = Arc::make_mut(
+            self.refused_exact_versions
+                .get_or_insert_with(|| Arc::new(BTreeMap::new())),
+        );
+        for (version, failure) in other_map {
+            map.entry(version.clone())
+                .or_insert_with(|| failure.clone());
         }
     }
 
@@ -1234,6 +1292,7 @@ impl CachedPackageInfo {
             && self.preferred_latest.as_ref().is_some_and(|latest| {
                 self.latest_version.as_ref() == Some(latest)
                     && self.contains_version(latest)
+                    && !self.is_version_refused(latest)
                     && self.range_satisfies(range, latest)
                     && (range.dist_tag().is_some()
                         || range.exact_version_ref().is_some()
@@ -1255,21 +1314,23 @@ impl CachedPackageInfo {
             return true;
         }
         if let Some(exact) = range.exact_version_ref() {
-            return !self.contains_version(exact);
+            return !self.contains_version(exact) && !self.is_version_refused(exact);
         }
         let matching_slice = range
             .narrow_descending_with_dist_tag(&self.versions, self.tagged_version_for_range(range));
         if !self.covered_ranges.contains(range.raw())
-            || !matching_slice
-                .iter()
-                .any(|version| self.range_satisfies(range, version))
+            || !matching_slice.iter().any(|version| {
+                self.range_satisfies(range, version) && !self.is_version_refused(version)
+            })
         {
             return true;
         }
         if self.has_deprecated_versions()
             && range.dist_tag().is_none()
             && !matching_slice.iter().any(|version| {
-                self.range_satisfies(range, version) && !self.is_version_deprecated(version)
+                self.range_satisfies(range, version)
+                    && !self.is_version_refused(version)
+                    && !self.is_version_deprecated(version)
             })
         {
             return true;
@@ -1453,6 +1514,7 @@ impl CachedPackageInfo {
             trust: Arc::clone(&self.trust),
             trust_timeline: self.trust_timeline,
             expired_within_release_age_window: self.expired_within_release_age_window,
+            refused_exact_versions: self.refused_exact_versions.clone(),
         }
     }
 
@@ -2655,6 +2717,7 @@ impl ManifestCacheBuilder {
             trust,
             trust_timeline,
             expired_within_release_age_window: false,
+            refused_exact_versions: None,
         }
     }
 }

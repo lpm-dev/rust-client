@@ -2900,7 +2900,9 @@ impl RegistryClient {
                     });
                 }
             }
-            if let Some(cache_path) = self.cache_path(&cache_key) {
+            if !self.force_revalidate_metadata
+                && let Some(cache_path) = self.cache_path(&cache_key)
+            {
                 let secondary_path = if from_history {
                     self.cache_path(
                         &self.npm_direct_version_metadata_cache_key(name, version, access),
@@ -5382,6 +5384,7 @@ impl RegistryClient {
                 .collect();
 
             let pkg_name_owned = name.to_owned();
+            let force_revalidate = self.force_revalidate_metadata;
             let outcome = tokio::task::spawn_blocking(move || {
                 let mut result = crate::types::BlockedSetPackageMeta {
                     time: HashMap::with_capacity(version_paths.len()),
@@ -5392,14 +5395,22 @@ impl RegistryClient {
                 let mut cache_hit_count = 0usize;
                 let mut sidecars_to_backfill = Vec::new();
 
-                let source_content_id = source_cache_path.as_deref().and_then(|path| {
-                    let opened = super::cache::open_metadata_cache_entry(path)?;
-                    super::cache::remaining_cache_freshness(opened.modified)?;
-                    Some(opened.header.content_id)
-                });
+                let source_content_id = (!force_revalidate)
+                    .then(|| {
+                        source_cache_path.as_deref().and_then(|path| {
+                            let opened = super::cache::open_metadata_cache_entry(path)?;
+                            super::cache::remaining_cache_freshness(opened.modified)?;
+                            Some(opened.header.content_id)
+                        })
+                    })
+                    .flatten();
 
                 for vp in version_paths {
                     let version = vp.version;
+                    if force_revalidate {
+                        missing.push(version);
+                        continue;
+                    }
                     if let Some(path) = vp.selected_history.as_deref()
                         && let Some(entry) =
                             Self::read_metadata_cache_path_entry_as::<PackageMetadata>(path)

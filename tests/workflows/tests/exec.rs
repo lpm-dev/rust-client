@@ -2267,13 +2267,13 @@ fn exec_strips_inherited_node_options_before_installing_lpm_runtime() {
             "NODE_OPTIONS",
             format!("--require={}", bad_preload.display()),
         )
-        .args(["scripts/seed.ts"])
+        .args(["--scrub-env", "scripts/seed.ts"])
         .output()
-        .expect("failed to run lpm exec with inherited NODE_OPTIONS");
+        .expect("failed to run lpm --scrub-env scripts/seed.ts with inherited NODE_OPTIONS");
 
     assert!(
         output.status.success(),
-        "inherited NODE_OPTIONS must not hijack planning or execution:\nstdout: {}\nstderr: {}",
+        "inherited NODE_OPTIONS must not hijack planning or execution under --scrub-env:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
     );
