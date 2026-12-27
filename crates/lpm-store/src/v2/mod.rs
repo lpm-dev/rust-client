@@ -67,6 +67,7 @@ pub use fs_util::linux_copy::{
 #[cfg(windows)]
 pub use fs_util::windows_copy::{
     copy_file_plain_io_with_refs as windows_copy_file_io_with_refs,
+    pair_refs_support as windows_pair_refs_support,
     pair_supports_refs as windows_pair_supports_refs,
 };
 pub use fs_util::{ensure_tree_regular_files_owner_writable, is_staging_dir_name};
@@ -74,6 +75,8 @@ pub use graph_key::{DepEdge, GraphKey, GraphKeyInputs, LinkerModeTag, PeerEntry}
 pub use integrity::source_object_integrity;
 pub use link_meta::{
     LINK_META_FILENAME, LINK_META_SCHEMA_VERSION, LinkMeta, LinkMetaDep, LinkMetaPlatform,
+    PROJECT_STORE_INDEX_FILENAME, PROJECT_STORE_INDEX_LOCK_FILENAME,
+    PROJECT_STORE_INDEX_SCHEMA_VERSION, PendingStoreIndex, ProjectStoreIndex,
 };
 pub use local_source::local_source_fingerprint;
 pub use platform::PlatformTuple;

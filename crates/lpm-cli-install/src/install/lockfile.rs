@@ -2676,8 +2676,31 @@ pub(super) async fn run_offline_install_phase(
                     .is_ok_and(|(object, _)| object.is_some())
             };
             if unique_sris.len() >= 64 {
-                use rayon::prelude::*;
-                unique_sris.par_iter().map(validate).collect()
+                let workers = lpm_common::resources::effective_cpu_count()
+                    .clamp(1, 8)
+                    .min(unique_sris.len());
+                let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                let out: Vec<std::sync::atomic::AtomicBool> = (0..unique_sris.len())
+                    .map(|_| std::sync::atomic::AtomicBool::new(false))
+                    .collect();
+                std::thread::scope(|scope| {
+                    let run_worker = || loop {
+                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= unique_sris.len() {
+                            break;
+                        }
+                        if validate(&unique_sris[idx]) {
+                            out[idx].store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    };
+                    for _ in 1..workers {
+                        let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+                    }
+                    run_worker();
+                });
+                out.into_iter()
+                    .map(std::sync::atomic::AtomicBool::into_inner)
+                    .collect()
             } else {
                 unique_sris.iter().map(validate).collect()
             }

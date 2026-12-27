@@ -2987,12 +2987,70 @@ pub fn run_install_filtered_add<'fut>(
                     }
                 }
 
+                if first_err.is_some() {
+                    materialization.cancel_and_drain_links().await;
+                }
                 {
                     let coordinator = Arc::clone(&materialization);
-                    let _ = tokio::task::spawn_blocking(move || {
+                    let flush_res = tokio::task::spawn_blocking(move || {
+                        let res = coordinator.flush_shared_project_store_indexes();
                         coordinator.flush_shared_warm_link_indexes();
+                        res
                     })
-                    .await;
+                    .await
+                    .map_err(|e| {
+                        LpmError::Internal(format!("workspace store index flush failed: {e}"))
+                    })
+                    .and_then(|res| res);
+                    if let Err(error) = flush_res
+                        && first_err.is_none()
+                    {
+                        first_err = Some(error);
+                    }
+                }
+                if first_err.is_none() {
+                    let discovered_workspace = match preflight_workspace.as_ref() {
+                        Some(ws) => Ok(Some(Arc::clone(ws))),
+                        None => crate::workspace_discovery_cache::discover_workspace(
+                            &workspace_root_for_config,
+                        )
+                        .map_err(|error| LpmError::Workspace(error.to_string())),
+                    };
+                    match discovered_workspace {
+                        Ok(Some(workspace)) => {
+                            let ws_root = workspace.root.clone();
+                            let importer_dirs: Vec<PathBuf> = workspace
+                                .members
+                                .iter()
+                                .map(|member| member.path.clone())
+                                .collect();
+                            let root_strict_hoist =
+                                crate::linker_config::resolve_effective_strict_hoist_for_project(
+                                    &ws_root,
+                                );
+                            let reconcile_res = tokio::task::spawn_blocking(move || {
+                                lpm_linker::v2::reconcile_shared_workspace_virtual_store(
+                                    &ws_root,
+                                    &importer_dirs,
+                                    root_strict_hoist,
+                                )
+                            })
+                            .await
+                            .map_err(|e| {
+                                LpmError::Internal(format!(
+                                    "workspace virtual store reconcile failed: {e}"
+                                ))
+                            })
+                            .and_then(|res| res);
+                            if let Err(error) = reconcile_res {
+                                first_err = Some(error);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            first_err = Some(error);
+                        }
+                    }
                 }
 
                 let _ = tokio::time::timeout(

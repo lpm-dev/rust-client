@@ -492,22 +492,20 @@ fn windows_100ns_to_unix_ns(ticks_since_1601: i64) -> Option<u64> {
 }
 
 #[cfg(windows)]
-pub fn windows_regular_file_stamp_from_open_file(file: &std::fs::File) -> Option<WindowsFileStamp> {
-    use std::os::windows::io::AsRawHandle as _;
+fn windows_regular_file_stamp_from_raw_handle(
+    raw_handle: windows_sys::Win32::Foundation::HANDLE,
+    len: u64,
+) -> Option<WindowsFileStamp> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FileBasicInfo,
         GetFileInformationByHandleEx,
     };
 
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
     let mut basic = FILE_BASIC_INFO::default();
-    // SAFETY: `file` holds a live handle and `basic` is valid writable storage for `FILE_BASIC_INFO`.
+    // SAFETY: `raw_handle` is live and `basic` is valid writable storage for `FILE_BASIC_INFO`.
     if unsafe {
         GetFileInformationByHandleEx(
-            file.as_raw_handle(),
+            raw_handle,
             FileBasicInfo,
             (&raw mut basic).cast(),
             std::mem::size_of::<FILE_BASIC_INFO>() as u32,
@@ -520,14 +518,44 @@ pub fn windows_regular_file_stamp_from_open_file(file: &std::fs::File) -> Option
         return None;
     }
     let mtime_ns = windows_100ns_to_unix_ns(basic.LastWriteTime)?;
-    let ctime_ns = windows_100ns_to_unix_ns(basic.ChangeTime)?;
-    let identity = windows_file_identity_from_open_file(file).ok()?;
+    // FAT32, exFAT, and some SMB servers report ChangeTime == 0; preserve full
+    // 100ns precision on NTFS/ReFS while falling back to 0 when unsupported.
+    let ctime_ns = if basic.ChangeTime == 0 {
+        0
+    } else {
+        windows_100ns_to_unix_ns(basic.ChangeTime)?
+    };
+    let identity = windows_file_identity_from_raw_handle(raw_handle).ok()?;
     Some(WindowsFileStamp {
-        len: metadata.len(),
+        len,
         mtime_ns,
         ctime_ns,
         identity,
     })
+}
+
+#[cfg(windows)]
+pub fn windows_regular_file_stamp_from_open_file(file: &std::fs::File) -> Option<WindowsFileStamp> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    windows_regular_file_stamp_from_raw_handle(file.as_raw_handle(), metadata.len())
+}
+
+#[cfg(windows)]
+pub fn windows_regular_file_stamp_from_cap_file(
+    file: &cap_std::fs::File,
+) -> Option<WindowsFileStamp> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    windows_regular_file_stamp_from_raw_handle(file.as_raw_handle(), metadata.len())
 }
 
 #[cfg(windows)]
@@ -691,7 +719,13 @@ pub fn windows_dir_stamp_from_path(path: &Path) -> Option<WindowsFileStamp> {
         return None;
     }
     let mtime_ns = windows_100ns_to_unix_ns(basic.LastWriteTime)?;
-    let ctime_ns = windows_100ns_to_unix_ns(basic.ChangeTime)?;
+    // FAT32, exFAT, and some SMB servers report ChangeTime == 0; preserve full
+    // 100ns precision on NTFS/ReFS while falling back to 0 when unsupported.
+    let ctime_ns = if basic.ChangeTime == 0 {
+        0
+    } else {
+        windows_100ns_to_unix_ns(basic.ChangeTime)?
+    };
     let identity = windows_file_identity_from_open_file(&dir).ok()?;
     Some(WindowsFileStamp {
         len: 0,
@@ -738,7 +772,13 @@ pub fn windows_reparse_point_stamp_from_path(path: &Path) -> Option<WindowsFileS
         return None;
     }
     let mtime_ns = windows_100ns_to_unix_ns(basic.LastWriteTime)?;
-    let ctime_ns = windows_100ns_to_unix_ns(basic.ChangeTime)?;
+    // FAT32, exFAT, and some SMB servers report ChangeTime == 0; preserve full
+    // 100ns precision on NTFS/ReFS while falling back to 0 when unsupported.
+    let ctime_ns = if basic.ChangeTime == 0 {
+        0
+    } else {
+        windows_100ns_to_unix_ns(basic.ChangeTime)?
+    };
     let identity = windows_file_identity_from_open_file(&handle).ok()?;
     Some(WindowsFileStamp {
         len: 0,

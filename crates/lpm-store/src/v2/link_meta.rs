@@ -15,11 +15,14 @@
 //! - **`--max-age` prune** — `last_referenced_at` updated on each
 //!   install that resolves to this graph-key.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use lpm_common::LpmError;
 use lpm_common::Timestamp;
+use lpm_common::symlink::is_symlink_or_junction;
 use serde::{Deserialize, Serialize};
 
 use crate::v2::graph_key::GraphKey;
@@ -27,6 +30,23 @@ use crate::v2::graph_key::GraphKey;
 /// Sidecar file name. Lives at the root of every
 /// `links/<graph-key>/` directory (not inside `node_modules/`).
 pub const LINK_META_FILENAME: &str = ".lpm-link-meta.json";
+
+/// Consolidated project-local virtual-store metadata index. Lives at
+/// `<project>/node_modules/.lpm/.store-index` and maps `<graph-key>` dir names
+/// to their [`LinkMeta`], avoiding one `.lpm-link-meta.json` write per package
+/// inside project-local stores while remaining backwards-compatible with
+/// per-entry `.lpm-link-meta.json` sidecars.
+pub const PROJECT_STORE_INDEX_FILENAME: &str = ".store-index";
+
+/// Cross-process lockfile serializing concurrent read-merge-write updates to
+/// `<project>/node_modules/.lpm/.store-index`.
+pub const PROJECT_STORE_INDEX_LOCK_FILENAME: &str = ".store-index.lock";
+
+/// Schema version of [`ProjectStoreIndex`].
+pub const PROJECT_STORE_INDEX_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum `.store-index` size accepted on read (64 MiB).
+pub const PROJECT_STORE_INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Maximum sidecar size `LinkMeta::read_from` will accept. Real
 /// sidecars are a few hundred bytes (one `LinkMeta` + a `deps` list);
@@ -99,8 +119,27 @@ pub(crate) struct LinkMetaHeader {
 impl LinkMetaHeader {
     pub(crate) fn read_from(link_dir: &Path) -> Result<Self, LpmError> {
         let path = link_dir.join(LINK_META_FILENAME);
-        let bytes = lpm_common::read_text_file_capped_nofollow(&path, LINK_META_MAX_BYTES)
-            .map_err(|error| map_link_meta_read_error(&path, error))?;
+        let bytes = match lpm_common::read_text_file_capped_nofollow(&path, LINK_META_MAX_BYTES) {
+            Ok(bytes) => bytes,
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+                if let Some((meta, _)) = ProjectStoreIndex::lookup_for_link_dir(link_dir) {
+                    return Ok(Self {
+                        schema: meta.schema,
+                        graph_key: meta.graph_key,
+                        graph_key_digest_hex: meta.graph_key_digest_hex,
+                        name: meta.name,
+                        source_sri: meta.source_sri,
+                        linked_directory: meta.linked_directory,
+                        tree_snapshot: meta.tree_snapshot,
+                    });
+                }
+                return Err(map_link_meta_read_error(
+                    &path,
+                    lpm_common::BoundedReadError::NotFound { path: path.clone() },
+                ));
+            }
+            Err(error) => return Err(map_link_meta_read_error(&path, error)),
+        };
         let mut parsed: Self = serde_json::from_str(&bytes).map_err(|e| {
             LpmError::Store(format!(
                 "malformed virtual-store link sidecar at {}: {e}",
@@ -391,9 +430,22 @@ impl LinkMeta {
         link_dir: &Path,
     ) -> Result<(Self, Option<std::time::SystemTime>), LpmError> {
         let path = link_dir.join(LINK_META_FILENAME);
-        let (bytes, metadata) =
-            lpm_common::read_text_file_capped_nofollow_with_metadata(&path, LINK_META_MAX_BYTES)
-                .map_err(|error| map_link_meta_read_error(&path, error))?;
+        let (bytes, metadata) = match lpm_common::read_text_file_capped_nofollow_with_metadata(
+            &path,
+            LINK_META_MAX_BYTES,
+        ) {
+            Ok(read) => read,
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+                if let Some(found) = ProjectStoreIndex::lookup_for_link_dir(link_dir) {
+                    return Ok(found);
+                }
+                return Err(map_link_meta_read_error(
+                    &path,
+                    lpm_common::BoundedReadError::NotFound { path: path.clone() },
+                ));
+            }
+            Err(error) => return Err(map_link_meta_read_error(&path, error)),
+        };
         Self::parse_and_validate(&path, &bytes, metadata.modified().ok())
     }
 
@@ -408,7 +460,9 @@ impl LinkMeta {
             LINK_META_MAX_BYTES,
         ) {
             Ok(read) => read,
-            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+                return Ok(ProjectStoreIndex::lookup_for_link_dir(link_dir));
+            }
             Err(lpm_common::BoundedReadError::Io { source, .. })
                 if source.kind() == std::io::ErrorKind::NotADirectory
                     && link_dir.symlink_metadata().is_ok_and(|meta| meta.is_file()) =>
@@ -418,6 +472,63 @@ impl LinkMeta {
             Err(error) => return Err(map_link_meta_read_error(&path, error)),
         };
         Self::parse_and_validate(&path, &bytes, metadata.modified().ok()).map(Some)
+    }
+
+    fn validate_in_place(&mut self, path: &Path) -> Result<(), LpmError> {
+        if self.schema != LINK_META_SCHEMA_VERSION && self.schema != LINK_META_LEGACY_SCHEMA_VERSION
+        {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} has unsupported schema {} (expected {} or {})",
+                path.display(),
+                self.schema,
+                LINK_META_LEGACY_SCHEMA_VERSION,
+                LINK_META_SCHEMA_VERSION
+            )));
+        }
+        if self.schema == LINK_META_LEGACY_SCHEMA_VERSION && self.tree_snapshot.is_some() {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} carries an embedded tree snapshot under legacy schema {}",
+                path.display(),
+                LINK_META_LEGACY_SCHEMA_VERSION
+            )));
+        }
+        if let Err(why) = validate_name_for_path_join(&self.name) {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} has unsafe name {:?}: {why}",
+                path.display(),
+                self.name
+            )));
+        }
+        if !is_lower_hex_digest(&self.graph_key_digest_hex) {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} has invalid graph-key digest",
+                path.display()
+            )));
+        }
+        if self
+            .tree_digest
+            .as_deref()
+            .is_some_and(|digest| !is_lower_hex_digest(digest))
+        {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} has invalid CAS tree digest",
+                path.display()
+            )));
+        }
+        if self.linked_directory && (!self.deps.is_empty() || self.tree_digest.is_some()) {
+            return Err(LpmError::Store(format!(
+                "virtual-store link sidecar at {} records stored content for a linked directory",
+                path.display()
+            )));
+        }
+        if self
+            .tree_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| !snapshot.is_valid())
+        {
+            self.tree_snapshot = None;
+        }
+        Ok(())
     }
 
     fn parse_and_validate(
@@ -431,60 +542,7 @@ impl LinkMeta {
                 path.display()
             ))
         })?;
-        if parsed.schema != LINK_META_SCHEMA_VERSION
-            && parsed.schema != LINK_META_LEGACY_SCHEMA_VERSION
-        {
-            return Err(LpmError::Store(format!(
-                "virtual-store link sidecar at {} has unsupported schema {} (expected {} or {})",
-                path.display(),
-                parsed.schema,
-                LINK_META_LEGACY_SCHEMA_VERSION,
-                LINK_META_SCHEMA_VERSION
-            )));
-        }
-        if parsed.schema == LINK_META_LEGACY_SCHEMA_VERSION && parsed.tree_snapshot.is_some() {
-            return Err(LpmError::Store(format!(
-                "virtual-store link sidecar at {} carries an embedded tree snapshot under legacy schema {}",
-                path.display(),
-                LINK_META_LEGACY_SCHEMA_VERSION
-            )));
-        }
-        if let Err(why) = validate_name_for_path_join(&parsed.name) {
-            return Err(LpmError::Store(format!(
-                "virtual-store link sidecar at {} has unsafe name {:?}: {why}",
-                path.display(),
-                parsed.name
-            )));
-        }
-        if !is_lower_hex_digest(&parsed.graph_key_digest_hex) {
-            return Err(LpmError::Store(format!(
-                "virtual-store link sidecar at {} has invalid graph-key digest",
-                path.display()
-            )));
-        }
-        if parsed
-            .tree_digest
-            .as_deref()
-            .is_some_and(|digest| !is_lower_hex_digest(digest))
-        {
-            return Err(LpmError::Store(format!(
-                "virtual-store link sidecar at {} has invalid CAS tree digest",
-                path.display()
-            )));
-        }
-        if parsed.linked_directory && (!parsed.deps.is_empty() || parsed.tree_digest.is_some()) {
-            return Err(LpmError::Store(format!(
-                "virtual-store link sidecar at {} records stored content for a linked directory",
-                path.display()
-            )));
-        }
-        if parsed
-            .tree_snapshot
-            .as_ref()
-            .is_some_and(|snapshot| !snapshot.is_valid())
-        {
-            parsed.tree_snapshot = None;
-        }
+        parsed.validate_in_place(path)?;
         Ok((parsed, mtime))
     }
 
@@ -596,6 +654,658 @@ impl LinkMeta {
             return Ok(false);
         }
         Ok(self.tree_snapshot.is_some())
+    }
+}
+
+/// Consolidated metadata index for a project-local virtual store
+/// (`<project>/node_modules/.lpm/.store-index`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectStoreIndex {
+    pub schema: u32,
+    #[serde(default)]
+    pub entries: HashMap<String, LinkMeta>,
+}
+
+impl Default for ProjectStoreIndex {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StoreIndexFileStamp {
+    write_gen: u64,
+    #[cfg(unix)]
+    len: u64,
+    #[cfg(unix)]
+    mtime_ns: Option<i128>,
+    #[cfg(unix)]
+    ctime_ns: Option<i128>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    windows: lpm_common::WindowsFileStamp,
+    #[cfg(not(any(unix, windows)))]
+    len: u64,
+    #[cfg(not(any(unix, windows)))]
+    mtime_ns: Option<i128>,
+}
+
+impl StoreIndexFileStamp {
+    #[cfg(unix)]
+    fn from_unix_metadata(write_gen: u64, meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        let mtime_ns =
+            meta.modified()
+                .ok()
+                .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => d.as_nanos() as i128,
+                    Err(e) => -(e.duration().as_nanos() as i128),
+                });
+        let ctime_ns = Some(
+            i128::from(meta.ctime())
+                .saturating_mul(1_000_000_000)
+                .saturating_add(i128::from(meta.ctime_nsec())),
+        );
+        Self {
+            write_gen,
+            len: meta.len(),
+            mtime_ns,
+            ctime_ns,
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn from_windows_stamp(write_gen: u64, windows: lpm_common::WindowsFileStamp) -> Self {
+        Self { write_gen, windows }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn from_metadata(write_gen: u64, meta: &std::fs::Metadata) -> Self {
+        let mtime_ns =
+            meta.modified()
+                .ok()
+                .map(|t| match t.duration_since(std::time::UNIX_EPOCH) {
+                    Ok(d) => d.as_nanos() as i128,
+                    Err(e) => -(e.duration().as_nanos() as i128),
+                });
+        Self {
+            write_gen,
+            len: meta.len(),
+            mtime_ns,
+        }
+    }
+
+    fn probe_path(write_gen: u64, path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let meta = path.symlink_metadata().ok()?;
+            if !meta.is_file() || is_symlink_or_junction(&meta) {
+                return None;
+            }
+            Some(Self::from_unix_metadata(write_gen, &meta))
+        }
+        #[cfg(windows)]
+        {
+            let stamp = lpm_common::windows_regular_file_stamp_from_path(path)?;
+            Some(Self::from_windows_stamp(write_gen, stamp))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let meta = path.symlink_metadata().ok()?;
+            if !meta.is_file() || is_symlink_or_junction(&meta) {
+                return None;
+            }
+            Some(Self::from_metadata(write_gen, &meta))
+        }
+    }
+}
+
+struct CachedStoreIndex {
+    store_root: PathBuf,
+    stamp: StoreIndexFileStamp,
+    mtime: Option<std::time::SystemTime>,
+    /// `Some(index)` for valid cached parses; `None` caches corrupt/invalid
+    /// `.store-index` files under the same `(store_root, stamp)` so callers do
+    /// not re-parse a broken file on every package lookup.
+    index: Option<Arc<ProjectStoreIndex>>,
+}
+
+static STORE_INDEX_WRITE_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn store_index_read_cache() -> &'static Mutex<Vec<CachedStoreIndex>> {
+    static CACHE: OnceLock<Mutex<Vec<CachedStoreIndex>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn store_index_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// Thread-safe pending batch of `LinkMeta` updates destined for a project-local
+/// virtual store's `.store-index`.
+///
+/// Serializes flushes behind `flush_lock` and retains pending entries in memory
+/// until `ProjectStoreIndex::merge_and_write` succeeds, preventing a visibility
+/// hole between concurrent flushers and preserving unflushed entries on error.
+#[derive(Debug, Default)]
+pub struct PendingStoreIndex {
+    entries: Mutex<HashMap<String, LinkMeta>>,
+    flush_lock: Mutex<()>,
+}
+
+impl PendingStoreIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&self, key_dir: String, meta: LinkMeta) {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key_dir, meta);
+    }
+
+    pub fn get_cloned(&self, key_dir: &str) -> Option<LinkMeta> {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key_dir)
+            .cloned()
+    }
+
+    pub fn flush_to(&self, store_root: &Path) -> Result<(), LpmError> {
+        let _flush_guard = self
+            .flush_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let snapshot: HashMap<String, LinkMeta> = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if snapshot.is_empty() {
+            return Ok(());
+        }
+        ProjectStoreIndex::merge_and_write(store_root, snapshot.clone(), None)?;
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (key_dir, flushed_meta) in snapshot {
+            if guard.get(&key_dir) == Some(&flushed_meta) {
+                guard.remove(&key_dir);
+            }
+        }
+        Ok(())
+    }
+}
+
+enum StoreIndexReadError {
+    Malformed(LpmError),
+    UnsupportedSchema(LpmError),
+    TooLarge(LpmError),
+    Fatal(LpmError),
+}
+
+impl StoreIndexReadError {
+    fn into_lpm_error(self) -> LpmError {
+        match self {
+            Self::Malformed(e)
+            | Self::UnsupportedSchema(e)
+            | Self::TooLarge(e)
+            | Self::Fatal(e) => e,
+        }
+    }
+
+    fn is_deterministic_for_stamp(&self) -> bool {
+        matches!(
+            self,
+            Self::Malformed(_) | Self::UnsupportedSchema(_) | Self::TooLarge(_)
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct StoreIndexSchemaHeader {
+    schema: u32,
+}
+
+impl ProjectStoreIndex {
+    pub fn new() -> Self {
+        Self {
+            schema: PROJECT_STORE_INDEX_SCHEMA_VERSION,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn get(&self, key_dir: &str) -> Option<&LinkMeta> {
+        self.entries.get(key_dir)
+    }
+
+    pub fn insert(&mut self, key_dir: String, meta: LinkMeta) {
+        self.entries.insert(key_dir, meta);
+    }
+
+    pub fn retain_keys(&mut self, active: &HashSet<&str>) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|key_dir, _| active.contains(key_dir.as_str()));
+        self.entries.len() != before
+    }
+
+    /// Read and validate `<store_root>/.store-index`. Returns `Ok(None)` when
+    /// the index file does not exist or `store_root` is not a real directory.
+    pub fn read_from(store_root: &Path) -> Result<Option<Self>, LpmError> {
+        let write_gen = STORE_INDEX_WRITE_GEN.load(Ordering::Acquire);
+        Self::read_from_with_stamp(store_root, write_gen)
+            .map(|opt| opt.map(|(index, _, _)| index))
+            .map_err(StoreIndexReadError::into_lpm_error)
+    }
+
+    fn read_from_with_stamp(
+        store_root: &Path,
+        write_gen: u64,
+    ) -> Result<
+        Option<(Self, Option<std::time::SystemTime>, StoreIndexFileStamp)>,
+        StoreIndexReadError,
+    > {
+        let root_meta = match store_root.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(StoreIndexReadError::Fatal(LpmError::Store(format!(
+                    "failed to inspect project virtual-store root {}: {err}",
+                    store_root.display()
+                ))));
+            }
+        };
+        if !root_meta.is_dir() || is_symlink_or_junction(&root_meta) {
+            return Ok(None);
+        }
+        let path = store_root.join(PROJECT_STORE_INDEX_FILENAME);
+        let classify_read_err = |error: lpm_common::BoundedReadError| -> StoreIndexReadError {
+            let msg = format!(
+                "failed to read project virtual-store index at {}: {error}",
+                path.display()
+            );
+            match error {
+                lpm_common::BoundedReadError::InvalidUtf8 { .. } => {
+                    StoreIndexReadError::Malformed(LpmError::Store(msg))
+                }
+                lpm_common::BoundedReadError::TooLarge { .. } => {
+                    StoreIndexReadError::TooLarge(LpmError::Store(msg))
+                }
+                _ => StoreIndexReadError::Fatal(LpmError::Store(msg)),
+            }
+        };
+        #[cfg(windows)]
+        let (bytes, mtime, stamp) =
+            match lpm_common::read_text_file_capped_nofollow_with_windows_stamp(
+                &path,
+                PROJECT_STORE_INDEX_MAX_BYTES,
+            ) {
+                Ok((bytes, win_stamp)) => {
+                    let mtime = std::time::UNIX_EPOCH
+                        .checked_add(std::time::Duration::from_nanos(win_stamp.mtime_ns));
+                    (
+                        bytes,
+                        mtime,
+                        StoreIndexFileStamp::from_windows_stamp(write_gen, win_stamp),
+                    )
+                }
+                Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+                Err(error) => return Err(classify_read_err(error)),
+            };
+        #[cfg(not(windows))]
+        let (bytes, mtime, stamp) = match lpm_common::read_text_file_capped_nofollow_with_metadata(
+            &path,
+            PROJECT_STORE_INDEX_MAX_BYTES,
+        ) {
+            Ok((bytes, metadata)) => {
+                #[cfg(unix)]
+                let stamp = StoreIndexFileStamp::from_unix_metadata(write_gen, &metadata);
+                #[cfg(not(unix))]
+                let stamp = StoreIndexFileStamp::from_metadata(write_gen, &metadata);
+                (bytes, metadata.modified().ok(), stamp)
+            }
+            Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(classify_read_err(error)),
+        };
+        let parsed: Self = match serde_json::from_str(&bytes) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                if let Ok(header) = serde_json::from_str::<StoreIndexSchemaHeader>(&bytes)
+                    && header.schema != PROJECT_STORE_INDEX_SCHEMA_VERSION
+                {
+                    return Err(StoreIndexReadError::UnsupportedSchema(LpmError::Store(
+                        format!(
+                            "project virtual-store index at {} has unsupported schema {} (expected {}); remove node_modules/.lpm to rebuild",
+                            path.display(),
+                            header.schema,
+                            PROJECT_STORE_INDEX_SCHEMA_VERSION
+                        ),
+                    )));
+                }
+                return Err(StoreIndexReadError::Malformed(LpmError::Store(format!(
+                    "malformed project virtual-store index at {}: {e}",
+                    path.display()
+                ))));
+            }
+        };
+        if parsed.schema != PROJECT_STORE_INDEX_SCHEMA_VERSION {
+            return Err(StoreIndexReadError::UnsupportedSchema(LpmError::Store(
+                format!(
+                    "project virtual-store index at {} has unsupported schema {} (expected {}); remove node_modules/.lpm to rebuild",
+                    path.display(),
+                    parsed.schema,
+                    PROJECT_STORE_INDEX_SCHEMA_VERSION
+                ),
+            )));
+        }
+        let mut valid_entries = HashMap::with_capacity(parsed.entries.len());
+        for (key_dir, mut meta) in parsed.entries {
+            if meta.graph_key != key_dir {
+                continue;
+            }
+            if meta.validate_in_place(&path).is_err() {
+                continue;
+            }
+            let Some(expected_dir_name) = GraphKey::canonical_dir_name_from_hex(
+                &meta.name,
+                &meta.version,
+                &meta.graph_key_digest_hex,
+            ) else {
+                continue;
+            };
+            if key_dir != expected_dir_name {
+                continue;
+            }
+            valid_entries.insert(key_dir, meta);
+        }
+        Ok(Some((
+            Self {
+                schema: parsed.schema,
+                entries: valid_entries,
+            },
+            mtime,
+            stamp,
+        )))
+    }
+
+    /// Atomically persist `<store_root>/.store-index`.
+    pub fn write_to(&self, store_root: &Path) -> Result<PathBuf, LpmError> {
+        self.write_to_with_max_bytes(store_root, PROJECT_STORE_INDEX_MAX_BYTES)
+    }
+
+    fn write_to_with_max_bytes(
+        &self,
+        store_root: &Path,
+        max_bytes: u64,
+    ) -> Result<PathBuf, LpmError> {
+        let root_meta = store_root.symlink_metadata().map_err(|e| {
+            LpmError::Store(format!(
+                "failed to inspect project virtual-store root {}: {e}",
+                store_root.display()
+            ))
+        })?;
+        if !root_meta.is_dir() || is_symlink_or_junction(&root_meta) {
+            return Err(LpmError::Store(format!(
+                "refusing to write project virtual-store index into non-directory or symlink {}",
+                store_root.display()
+            )));
+        }
+        let final_path = store_root.join(PROJECT_STORE_INDEX_FILENAME);
+        let bytes = serde_json::to_vec(self).map_err(|e| {
+            LpmError::Store(format!(
+                "failed to serialize project virtual-store index: {e}"
+            ))
+        })?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(LpmError::Store(format!(
+                "project virtual-store index at {} would exceed {} byte cap ({} bytes)",
+                final_path.display(),
+                max_bytes,
+                bytes.len()
+            )));
+        }
+        lpm_common::write_file_atomic(&final_path, &bytes).map_err(|e| {
+            LpmError::Store(format!(
+                "failed to atomically write project virtual-store index at {}: {e}",
+                final_path.display()
+            ))
+        })?;
+        STORE_INDEX_WRITE_GEN.fetch_add(1, Ordering::AcqRel);
+        Ok(final_path)
+    }
+
+    /// Atomically read-merge-write `<store_root>/.store-index`, upserting
+    /// `upserts` and optionally pruning keys absent from `retain_keys`.
+    /// No-ops cleanly without disk writes when `upserts` is empty and no keys
+    /// are removed. If the merged index would exceed `PROJECT_STORE_INDEX_MAX_BYTES`,
+    /// falls back to writing per-entry `.lpm-link-meta.json` sidecars for the
+    /// upserted entries instead of publishing an unreadable oversized index.
+    pub fn merge_and_write(
+        store_root: &Path,
+        upserts: HashMap<String, LinkMeta>,
+        retain_keys: Option<&HashSet<&str>>,
+    ) -> Result<(), LpmError> {
+        Self::merge_and_write_with_max_bytes(
+            store_root,
+            upserts,
+            retain_keys,
+            PROJECT_STORE_INDEX_MAX_BYTES,
+        )
+    }
+
+    fn merge_and_write_with_max_bytes(
+        store_root: &Path,
+        upserts: HashMap<String, LinkMeta>,
+        retain_keys: Option<&HashSet<&str>>,
+        max_bytes: u64,
+    ) -> Result<(), LpmError> {
+        if upserts.is_empty() && retain_keys.is_none() {
+            return Ok(());
+        }
+        let root_meta = match store_root.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && upserts.is_empty() => {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(LpmError::Store(format!(
+                    "failed to inspect project virtual-store root {}: {err}",
+                    store_root.display()
+                )));
+            }
+        };
+        if !root_meta.is_dir() || is_symlink_or_junction(&root_meta) {
+            return Err(LpmError::Store(format!(
+                "refusing to update project virtual-store index in non-directory or symlink {}",
+                store_root.display()
+            )));
+        }
+        let _guard = store_index_write_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_lock = lpm_common::acquire_single_file_exclusive_lock(
+            store_root.join(PROJECT_STORE_INDEX_LOCK_FILENAME),
+        )?;
+        let write_gen = STORE_INDEX_WRITE_GEN.load(Ordering::Acquire);
+        let (existing_opt, healed_malformed) =
+            match Self::read_from_with_stamp(store_root, write_gen) {
+                Ok(opt) => (opt.map(|(index, _, _)| index), false),
+                Err(StoreIndexReadError::Malformed(err)) => {
+                    // Self-heal a truncated/corrupt regular `.store-index` under
+                    // the exclusive write lock while still failing closed on
+                    // unsupported schemas, symlinks, over-cap files, or I/O errors.
+                    tracing::warn!(
+                        store_root = %store_root.display(),
+                        error = %err,
+                        "rebuilding malformed project virtual-store index"
+                    );
+                    (None, true)
+                }
+                Err(other) => return Err(other.into_lpm_error()),
+            };
+        let had_existing = existing_opt.is_some();
+        let mut index = existing_opt.unwrap_or_default();
+        let mut pruned_existing = false;
+        if let Some(active) = retain_keys
+            && index.retain_keys(active)
+        {
+            pruned_existing = true;
+        }
+        let mut merged = index.clone();
+        for (key_dir, meta) in &upserts {
+            merged.entries.insert(key_dir.clone(), meta.clone());
+        }
+        if let Some(active) = retain_keys {
+            merged.retain_keys(active);
+        }
+        let changed = !upserts.is_empty() || pruned_existing || healed_malformed;
+        if !changed && had_existing {
+            return Ok(());
+        }
+        if merged.entries.is_empty() && !had_existing && !healed_malformed {
+            return Ok(());
+        }
+        let merged_bytes = serde_json::to_vec(&merged).map_err(|e| {
+            LpmError::Store(format!(
+                "failed to serialize project virtual-store index: {e}"
+            ))
+        })?;
+        if merged_bytes.len() as u64 <= max_bytes {
+            let final_path = store_root.join(PROJECT_STORE_INDEX_FILENAME);
+            lpm_common::write_file_atomic(&final_path, &merged_bytes).map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to atomically write project virtual-store index at {}: {e}",
+                    final_path.display()
+                ))
+            })?;
+            STORE_INDEX_WRITE_GEN.fetch_add(1, Ordering::AcqRel);
+            return Ok(());
+        }
+        // Merged index exceeds the bounded read cap: fall back to writing
+        // per-entry `.lpm-link-meta.json` sidecars for the new/updated entries
+        // so `LinkMeta::read_from` resolves them without publishing an
+        // unreadable `.store-index`.
+        tracing::warn!(
+            store_root = %store_root.display(),
+            serialized_bytes = merged_bytes.len(),
+            max_bytes,
+            "project virtual-store index exceeds size cap; falling back to per-entry sidecars"
+        );
+        for (key_dir, meta) in &upserts {
+            let entry_dir = store_root.join(key_dir);
+            let entry_meta = entry_dir.symlink_metadata().map_err(|e| {
+                LpmError::Store(format!(
+                    "failed to inspect project virtual-store entry {} for sidecar fallback: {e}",
+                    entry_dir.display()
+                ))
+            })?;
+            if !entry_meta.is_dir() || is_symlink_or_junction(&entry_meta) {
+                return Err(LpmError::Store(format!(
+                    "refusing to write fallback sidecar into non-directory or symlink {}",
+                    entry_dir.display()
+                )));
+            }
+            meta.write_to(&entry_dir)?;
+        }
+        if pruned_existing || healed_malformed {
+            let _ = index.write_to_with_max_bytes(store_root, max_bytes);
+        }
+        Ok(())
+    }
+
+    fn store_cached_index(
+        store_root: &Path,
+        stamp: StoreIndexFileStamp,
+        mtime: Option<std::time::SystemTime>,
+        index: Option<Arc<ProjectStoreIndex>>,
+    ) {
+        let mut cache = store_index_read_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = cache
+            .iter_mut()
+            .find(|entry| entry.store_root == store_root)
+        {
+            slot.stamp = stamp;
+            slot.mtime = mtime;
+            slot.index = index;
+        } else {
+            if cache.len() >= 8 {
+                cache.remove(0);
+            }
+            cache.push(CachedStoreIndex {
+                store_root: store_root.to_path_buf(),
+                stamp,
+                mtime,
+                index,
+            });
+        }
+    }
+
+    fn lookup_for_link_dir(link_dir: &Path) -> Option<(LinkMeta, Option<std::time::SystemTime>)> {
+        let store_root = link_dir.parent()?;
+        let key_dir = link_dir.file_name()?.to_str()?;
+        // Reconstruct `store_root.join(key_dir)` before `symlink_metadata()`
+        // so a trailing slash on `link_dir` cannot dereference a symlink.
+        let normalized_link_dir = store_root.join(key_dir);
+        let link_meta = normalized_link_dir.symlink_metadata().ok()?;
+        if !link_meta.is_dir() || is_symlink_or_junction(&link_meta) {
+            return None;
+        }
+        let root_meta = store_root.symlink_metadata().ok()?;
+        if !root_meta.is_dir() || is_symlink_or_junction(&root_meta) {
+            return None;
+        }
+        let index_path = store_root.join(PROJECT_STORE_INDEX_FILENAME);
+        let write_gen = STORE_INDEX_WRITE_GEN.load(Ordering::Acquire);
+        let probe_stamp = StoreIndexFileStamp::probe_path(write_gen, &index_path)?;
+        {
+            let cache = store_index_read_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(hit) = cache
+                .iter()
+                .find(|entry| entry.store_root == store_root && entry.stamp == probe_stamp)
+            {
+                return hit
+                    .index
+                    .as_ref()
+                    .and_then(|idx| idx.entries.get(key_dir))
+                    .cloned()
+                    .map(|meta| (meta, hit.mtime));
+            }
+        }
+        let read_write_gen = STORE_INDEX_WRITE_GEN.load(Ordering::Acquire);
+        match Self::read_from_with_stamp(store_root, read_write_gen) {
+            Ok(Some((parsed, mtime, actual_stamp))) => {
+                let result = parsed
+                    .entries
+                    .get(key_dir)
+                    .cloned()
+                    .map(|meta| (meta, mtime));
+                Self::store_cached_index(store_root, actual_stamp, mtime, Some(Arc::new(parsed)));
+                result
+            }
+            Ok(None) => None,
+            Err(err) => {
+                // Only negative-cache deterministic parse/schema/size failures;
+                // transient I/O errors (e.g. sharing violations) must retry.
+                if err.is_deterministic_for_stamp() {
+                    Self::store_cached_index(store_root, probe_stamp, None, None);
+                }
+                None
+            }
+        }
     }
 }
 
@@ -1016,5 +1726,117 @@ mod tests {
 
             assert!(LinkMeta::read_from(dir.path()).is_err());
         }
+    }
+
+    #[test]
+    fn project_store_index_round_trips_merges_prunes_and_backs_link_meta_read_from() {
+        let store_root = tempfile::tempdir().unwrap();
+        let meta_a = sample_meta();
+        let key_a = meta_a.graph_key.clone();
+        let entry_a = store_root.path().join(&key_a);
+        std::fs::create_dir_all(&entry_a).unwrap();
+
+        let mut upserts = HashMap::new();
+        upserts.insert(key_a, meta_a.clone());
+        ProjectStoreIndex::merge_and_write(store_root.path(), upserts, None).unwrap();
+
+        // `LinkMeta::read_from` transparently resolves entries stored in `.store-index`.
+        let loaded = LinkMeta::read_from(&entry_a).unwrap();
+        assert_eq!(loaded.graph_key_digest_hex, meta_a.graph_key_digest_hex);
+        assert_eq!(loaded.name, meta_a.name);
+
+        // Per-entry `.lpm-link-meta.json` still takes precedence over `.store-index`.
+        let mut override_meta = meta_a;
+        override_meta.source_sri = "sha512-local-override".into();
+        override_meta.write_to(&entry_a).unwrap();
+        let from_file = LinkMeta::read_from(&entry_a).unwrap();
+        assert_eq!(from_file.source_sri, "sha512-local-override");
+        std::fs::remove_file(entry_a.join(LINK_META_FILENAME)).unwrap();
+
+        // Pruning via `merge_and_write` removes stale keys and invalidates the read cache.
+        let active: HashSet<&str> = HashSet::new();
+        ProjectStoreIndex::merge_and_write(store_root.path(), HashMap::new(), Some(&active))
+            .unwrap();
+        assert!(
+            LinkMeta::read_from(&entry_a).is_err(),
+            "pruned entry must no longer resolve from .store-index"
+        );
+    }
+
+    #[test]
+    fn project_store_index_merge_self_heals_malformed_json_and_preserves_schema_guard() {
+        let store_root = tempfile::tempdir().unwrap();
+        let index_path = store_root.path().join(PROJECT_STORE_INDEX_FILENAME);
+        std::fs::write(&index_path, b"{truncated-json").unwrap();
+
+        let meta_a = sample_meta();
+        let key_a = meta_a.graph_key.clone();
+        let entry_a = store_root.path().join(&key_a);
+        std::fs::create_dir_all(&entry_a).unwrap();
+
+        let pending = PendingStoreIndex::new();
+        pending.insert(key_a.clone(), meta_a.clone());
+        pending
+            .flush_to(store_root.path())
+            .expect("malformed .store-index must self-heal on merge");
+        assert!(
+            pending.get_cloned(&key_a).is_none(),
+            "successfully flushed entries must be removed from PendingStoreIndex"
+        );
+        let loaded = LinkMeta::read_from(&entry_a).expect("healed index must serve entry");
+        assert_eq!(loaded.name, meta_a.name);
+
+        // Unsupported future schema (including breaking entry payloads that do
+        // not deserialize as schema-1 `LinkMeta`) must still fail closed and
+        // keep pending entries intact.
+        std::fs::write(
+            &index_path,
+            br#"{"schema":999,"entries":{"pkg":{"newFormat":true}}}"#,
+        )
+        .unwrap();
+        pending.insert(key_a.clone(), meta_a.clone());
+        assert!(
+            pending.flush_to(store_root.path()).is_err(),
+            "unsupported future schema with breaking payload must fail closed"
+        );
+        assert!(
+            pending.get_cloned(&key_a).is_some(),
+            "failed flush must preserve pending entries in PendingStoreIndex"
+        );
+
+        // Missing root with pending upserts must fail (preserving pending entries)
+        // rather than silently discarding writes.
+        let missing_root = store_root.path().join("does-not-exist");
+        assert!(
+            pending.flush_to(&missing_root).is_err(),
+            "missing store root with pending upserts must return an error"
+        );
+        assert!(
+            pending.get_cloned(&key_a).is_some(),
+            "missing store root error must preserve pending entries"
+        );
+
+        // Oversized index cap falls back cleanly to per-entry `.lpm-link-meta.json`
+        // sidecars without publishing an unreadable `.store-index`.
+        let capped_root = tempfile::tempdir().unwrap();
+        let capped_entry = capped_root.path().join(&key_a);
+        std::fs::create_dir_all(&capped_entry).unwrap();
+        let mut upserts = HashMap::new();
+        upserts.insert(key_a, meta_a.clone());
+        ProjectStoreIndex::merge_and_write_with_max_bytes(capped_root.path(), upserts, None, 32)
+            .expect("over-cap merge should fall back to per-entry sidecars");
+        assert!(
+            !capped_root
+                .path()
+                .join(PROJECT_STORE_INDEX_FILENAME)
+                .exists(),
+            "over-cap merge must not write an unreadable .store-index"
+        );
+        assert!(
+            capped_entry.join(LINK_META_FILENAME).is_file(),
+            "over-cap merge must write per-entry .lpm-link-meta.json fallback"
+        );
+        let fallback_loaded = LinkMeta::read_from(&capped_entry).unwrap();
+        assert_eq!(fallback_loaded.name, meta_a.name);
     }
 }

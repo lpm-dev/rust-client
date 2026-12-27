@@ -972,12 +972,11 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     // Materialize unpatched entries first (in parallel above the same
     // threshold as `link_packages_v2_with_plan`) so a failure on an unpatched
     // package never touches any shared patched v2 link entry.
-    use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let linked_count_atomic = AtomicUsize::new(0);
     let materialize_unpatched =
-        |v2t: &&lpm_linker::v2::V2Target| -> Result<MaterializedPackage, LpmError> {
+        |v2t: &lpm_linker::v2::V2Target| -> Result<MaterializedPackage, LpmError> {
             if let Some((mat, _)) = lpm_linker::v2::link_v2_try_warm_hit(&plan, v2t, store_v2)? {
                 return Ok(mat);
             }
@@ -989,19 +988,57 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
         };
     let unpatched_results: Vec<Result<MaterializedPackage, LpmError>> =
         if unpatched_targets.len() > lpm_linker::v2::V2_LINK_PARALLEL_THRESHOLD {
-            unpatched_targets
-                .par_iter()
-                .map(materialize_unpatched)
+            let workers = lpm_common::resources::effective_cpu_count()
+                .clamp(1, 8)
+                .min(unpatched_targets.len());
+            let next_idx = AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<MaterializedPackage, LpmError>>>> = (0
+                ..unpatched_targets.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            std::thread::scope(|scope| {
+                let run_worker = || loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= unpatched_targets.len() {
+                        break;
+                    }
+                    let res = materialize_unpatched(unpatched_targets[idx]);
+                    *slots[idx]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(res);
+                };
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+                }
+                run_worker();
+            });
+            slots
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .unwrap_or_else(|| {
+                            Err(LpmError::Internal(
+                                "parallel link worker dropped unpatched target slot".into(),
+                            ))
+                        })
+                })
                 .collect()
         } else {
             unpatched_targets
                 .iter()
-                .map(materialize_unpatched)
+                .map(|v2t| materialize_unpatched(v2t))
                 .collect()
         };
     let mut materialized = Vec::with_capacity(target_total);
     for result in unpatched_results {
-        materialized.push(result?);
+        match result {
+            Ok(item) => materialized.push(item),
+            Err(error) => {
+                let _ = plan.flush_pending_store_index();
+                return Err(error);
+            }
+        }
     }
     let mut linked_count = linked_count_atomic.into_inner();
 
@@ -1035,31 +1072,37 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
             if let Some(counts) = staged_counts {
                 sealer.record_staged_seal(mat.destination.clone(), counts);
             }
-        } else if !sealer.seal_reused_location(&mat, store_v2, lpm_root)? {
-            let mut restaged_counts: Option<(usize, usize, usize)> = None;
-            let (restaged_mat, _) = lpm_linker::v2::link_v2_one_with_post_stage_force_restage(
-                &plan,
-                v2t,
-                store_v2,
-                |staging_pkg_dir, pristine_object_dir| {
-                    let applied = sealer.apply_in_staging(
-                        &v2t.target.name,
-                        &v2t.target.version,
-                        &v2t.source_sri,
-                        staging_pkg_dir,
-                        pristine_object_dir,
-                    )?;
-                    let modified = applied.is_some();
-                    restaged_counts = applied;
-                    Ok(modified)
-                },
-            )?;
-            linked_count += 1;
-            if let Some(counts) = restaged_counts {
-                sealer.record_staged_seal(restaged_mat.destination.clone(), counts);
+        } else {
+            // Ensure any pending `.store-index` entries (e.g. from earlier
+            // targets or sibling workspace members sharing the virtual store)
+            // are visible on disk before `seal_reused_location` reads `LinkMeta`.
+            plan.flush_pending_store_index()?;
+            if !sealer.seal_reused_location(&mat, store_v2, lpm_root)? {
+                let mut restaged_counts: Option<(usize, usize, usize)> = None;
+                let (restaged_mat, _) = lpm_linker::v2::link_v2_one_with_post_stage_force_restage(
+                    &plan,
+                    v2t,
+                    store_v2,
+                    |staging_pkg_dir, pristine_object_dir| {
+                        let applied = sealer.apply_in_staging(
+                            &v2t.target.name,
+                            &v2t.target.version,
+                            &v2t.source_sri,
+                            staging_pkg_dir,
+                            pristine_object_dir,
+                        )?;
+                        let modified = applied.is_some();
+                        restaged_counts = applied;
+                        Ok(modified)
+                    },
+                )?;
+                linked_count += 1;
+                if let Some(counts) = restaged_counts {
+                    sealer.record_staged_seal(restaged_mat.destination.clone(), counts);
+                }
+                materialized.push(restaged_mat);
+                continue;
             }
-            materialized.push(restaged_mat);
-            continue;
         }
         materialized.push(mat);
     }

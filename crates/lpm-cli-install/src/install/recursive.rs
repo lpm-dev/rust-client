@@ -1552,6 +1552,7 @@ async fn run_selected_workspace_install(
                     materialization_coordinator.cancel_and_drain_links().await;
                     let coordinator = Arc::clone(&materialization_coordinator);
                     let _ = tokio::task::spawn_blocking(move || {
+                        let _ = coordinator.flush_shared_project_store_indexes();
                         coordinator.flush_shared_warm_link_indexes();
                     })
                     .await;
@@ -1586,15 +1587,28 @@ async fn run_selected_workspace_install(
             }
             None => None,
         };
-        // Flush every shared v2 store's `WarmLinkIndex` once now that all
-        // workspace members have finished linking, instead of 13 concurrent
-        // read-merge-write flushes inside `link_v2_finalize`.
+        // Flush every shared project-local `.store-index` and shared v2
+        // store's `WarmLinkIndex` once now that all workspace members have
+        // finished linking, instead of 13+ concurrent read-merge-write flushes
+        // inside `link_v2_finalize`.
         {
             let coordinator = Arc::clone(&materialization_coordinator);
-            let _ = tokio::task::spawn_blocking(move || {
+            let flush_result = tokio::task::spawn_blocking(move || {
+                let res = coordinator.flush_shared_project_store_indexes();
                 coordinator.flush_shared_warm_link_indexes();
+                res
             })
-            .await;
+            .await
+            .map_err(|e| LpmError::Internal(format!("workspace store index flush failed: {e}")))
+            .and_then(|res| res);
+            if let Err(error) = flush_result {
+                let rolled_back = rollback_workspace_project_state(
+                    &workspace_project_state_coordinator,
+                    error,
+                );
+                restore_shared_store_on_rollback(true);
+                return Err(rolled_back);
+            }
         }
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         let (reconciled_hidden_fallback, shared_workspace_scan) =

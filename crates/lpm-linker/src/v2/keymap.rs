@@ -63,9 +63,50 @@ impl<'a> EncodedSource<'a> {
     }
 }
 
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct LeafDigestKey {
+    name: String,
+    version: String,
+    source_sri: String,
+    project_scope: Option<Arc<str>>,
+    wrapper_id: Option<String>,
+    patch_fingerprint: Option<String>,
+    platform: PlatformTuple,
+    linker_tag: LinkerModeTag,
+}
+
+impl LeafDigestKey {
+    fn from_target(
+        target: &V2Target,
+        platform: &PlatformTuple,
+        linker_tag: LinkerModeTag,
+    ) -> Option<Self> {
+        let lt = &target.target;
+        if !(lt.dependencies.is_empty()
+            && lt.aliases.is_empty()
+            && lt.peers.is_empty()
+            && target.dependency_targets.is_empty()
+            && target.peer_targets.is_empty())
+        {
+            return None;
+        }
+        Some(Self {
+            name: lt.name.clone(),
+            version: lt.version.clone(),
+            source_sri: target.source_sri.clone(),
+            project_scope: target.project_scope.clone(),
+            wrapper_id: lt.wrapper_id.clone(),
+            patch_fingerprint: lt.patch_fingerprint.clone(),
+            platform: platform.clone(),
+            linker_tag,
+        })
+    }
+}
+
 #[derive(Default)]
 struct CachedKeys {
     by_digest: HashMap<[u8; 32], Arc<GraphKey>>,
+    leaf_digests: HashMap<LeafDigestKey, [u8; 32]>,
 }
 
 #[derive(Default)]
@@ -80,25 +121,67 @@ impl GraphKeyCache {
         platform: &PlatformTuple,
         linker_tag: LinkerModeTag,
     ) -> Vec<Arc<GraphKey>> {
+        let mut leaf_keys: Vec<Option<LeafDigestKey>> = Vec::with_capacity(targets.len());
+        let mut precomputed_leaves: Vec<Option<[u8; 32]>> = vec![None; targets.len()];
+        let mut any_leaf = false;
+        for target in targets {
+            let key = LeafDigestKey::from_target(target, platform, linker_tag);
+            any_leaf |= key.is_some();
+            leaf_keys.push(key);
+        }
+        if any_leaf {
+            let entries = self.lock();
+            if !entries.leaf_digests.is_empty() {
+                for (index, key_opt) in leaf_keys.iter().enumerate() {
+                    if let Some(key) = key_opt
+                        && let Some(&digest) = entries.leaf_digests.get(key)
+                    {
+                        precomputed_leaves[index] = Some(digest);
+                    }
+                }
+            }
+        }
+
         let mut borrowed_deps_scratch: Vec<(&str, &str)> = Vec::new();
         let mut own_digests: Vec<[u8; 32]> = Vec::with_capacity(targets.len());
         let mut encoded_sources: Vec<EncodedSource<'_>> = Vec::with_capacity(targets.len());
-        for target in targets {
-            own_digests.push(own_digest_with_scratch(
-                target,
-                platform,
-                linker_tag,
-                &mut borrowed_deps_scratch,
-            ));
-            encoded_sources.push(EncodedSource::from_sri(&target.source_sri));
+        for (index, target) in targets.iter().enumerate() {
+            if precomputed_leaves[index].is_some() {
+                own_digests.push([0u8; 32]);
+                encoded_sources.push(EncodedSource::Raw(""));
+            } else {
+                own_digests.push(own_digest_with_scratch(
+                    target,
+                    platform,
+                    linker_tag,
+                    &mut borrowed_deps_scratch,
+                ));
+                encoded_sources.push(EncodedSource::from_sri(&target.source_sri));
+            }
         }
 
         // Workspace members derive their keys at once, so the walk over the
         // graph stays outside the lock.
-        let digests = linked_digests_with_sources(targets, &own_digests, &encoded_sources);
+        let digests = linked_digests_with_sources_and_precomputed(
+            targets,
+            &own_digests,
+            &encoded_sources,
+            &precomputed_leaves,
+        );
         let mut entries = self.lock();
         if entries.by_digest.is_empty() {
             entries.by_digest.reserve(targets.len());
+        }
+        for ((leaf_key, precomputed), &digest) in leaf_keys
+            .into_iter()
+            .zip(precomputed_leaves.iter())
+            .zip(digests.iter())
+        {
+            if precomputed.is_none()
+                && let Some(key) = leaf_key
+            {
+                entries.leaf_digests.insert(key, digest);
+            }
         }
         targets
             .iter()
@@ -207,6 +290,15 @@ fn linked_digests_with_sources(
     own_digests: &[[u8; 32]],
     encoded_sources: &[EncodedSource<'_>],
 ) -> Vec<[u8; 32]> {
+    linked_digests_with_sources_and_precomputed(targets, own_digests, encoded_sources, &[])
+}
+
+fn linked_digests_with_sources_and_precomputed(
+    targets: &[Arc<V2Target>],
+    own_digests: &[[u8; 32]],
+    encoded_sources: &[EncodedSource<'_>],
+    precomputed_leaves: &[Option<[u8; 32]>],
+) -> Vec<[u8; 32]> {
     const UNSEEN: usize = usize::MAX;
 
     let mut discovered = vec![UNSEEN; targets.len()];
@@ -218,7 +310,13 @@ fn linked_digests_with_sources(
     // so they never enter Tarjan's stack or adjacency lists.
     let mut remaining_non_leaves = 0usize;
     for index in 0..targets.len() {
-        if targets[index].dependency_targets.is_empty() && targets[index].peer_targets.is_empty() {
+        if let Some(Some(digest)) = precomputed_leaves.get(index) {
+            discovered[index] = 0;
+            completed[index] = true;
+            digests[index] = *digest;
+        } else if targets[index].dependency_targets.is_empty()
+            && targets[index].peer_targets.is_empty()
+        {
             let mut hasher = Sha256::new();
             hasher.update(b"lpm-link-closure-v2\0");
             hasher.update([0]);
@@ -1258,6 +1356,26 @@ mod tests {
             map.get_for(&graph[0]),
             map.get_for(&graph[1]),
             "asymmetric duplicate-coordinate nodes inside one SCC must not collide"
+        );
+    }
+
+    #[test]
+    fn graph_key_cache_memoizes_leaf_digests_identically_to_uncached() {
+        let mut leaf_a = graph_node("ms");
+        leaf_a.instance_id = PackageInstanceId::derive("ms", "1.0.0", "registry+npm", "app-a");
+        let mut leaf_b = graph_node("ms");
+        leaf_b.instance_id = PackageInstanceId::derive("ms", "1.0.0", "registry+npm", "app-b");
+
+        let cache = GraphKeyCache::default();
+        let first = keys_of(&[Arc::new(leaf_a.clone())], Some(&cache));
+        let second = keys_of(&[Arc::new(leaf_b.clone())], Some(&cache));
+        let uncached = keys_of(&[Arc::new(leaf_b.clone())], None);
+
+        assert_eq!(first.get_for(&leaf_a), second.get_for(&leaf_b));
+        assert_eq!(
+            second.get_for(&leaf_b),
+            uncached.get_for(&leaf_b),
+            "memoized leaf GraphKey must match uncached derivation bit-for-bit"
         );
     }
 }

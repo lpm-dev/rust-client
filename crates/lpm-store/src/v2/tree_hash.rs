@@ -510,7 +510,7 @@ impl StreamedTreeBuilder {
 /// a file without a stamp, a path that isn't a plain relative path, two
 /// records for one path, or a file inside a root directory named like store
 /// metadata. Walk the tree then.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn extracted_tree_integrities(
     tree: &ExtractedTree,
     with_clone_preserved: bool,
@@ -641,28 +641,36 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
         match entry {
             Entry::Directory(directory) => {
                 stats.dir_count = stats.dir_count.saturating_add(1);
+                #[cfg(unix)]
+                let (dir_mode, dir_ctime_ns) = (directory.mode, i128::from(directory.ctime_ns));
+                #[cfg(not(unix))]
+                let (dir_mode, dir_ctime_ns) = (directory.mode, 0i128);
                 if let Some(root) = content_root.as_mut() {
-                    hash_entry_digest_record(root, b"dir", rel_bytes, directory.mode, 0, None);
+                    hash_entry_digest_record(root, b"dir", rel_bytes, dir_mode, 0, None);
                 }
                 metadata_hasher.update_fields(
                     b"dir",
                     rel_bytes,
-                    directory.mode,
+                    dir_mode,
                     directory.size,
                     i128::from(directory.mtime_ns),
-                    i128::from(directory.ctime_ns),
+                    dir_ctime_ns,
                     &[],
                 );
             }
             Entry::File(file, stamp) => {
                 stats.file_count = stats.file_count.saturating_add(1);
                 stats.unpacked_bytes = stats.unpacked_bytes.saturating_add(stamp.size);
+                #[cfg(unix)]
+                let (file_mode, file_ctime_ns) = (stamp.mode, i128::from(stamp.ctime_ns));
+                #[cfg(not(unix))]
+                let (file_mode, file_ctime_ns) = (u32::from(stamp.mode == 0o444), 0i128);
                 if let Some(root) = content_root.as_mut() {
                     hash_entry_digest_record(
                         root,
                         b"file",
                         rel_bytes,
-                        stamp.mode,
+                        file_mode,
                         stamp.size,
                         Some(&file.blake3_digest),
                     );
@@ -670,10 +678,10 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
                 metadata_hasher.update_fields(
                     b"file",
                     rel_bytes,
-                    stamp.mode,
+                    file_mode,
                     stamp.size,
                     i128::from(stamp.mtime_ns),
-                    i128::from(stamp.ctime_ns),
+                    file_ctime_ns,
                     &[],
                 );
             }
@@ -2290,7 +2298,6 @@ mod tests {
 
     /// A gzipped npm-style tarball: each entry is a path under `package/`,
     /// its contents (`None` for a directory entry) and its mode.
-    #[cfg(unix)]
     fn npm_tarball(entries: &[(&str, Option<&[u8]>, u32)]) -> Vec<u8> {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
@@ -2321,7 +2328,6 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
-    #[cfg(unix)]
     #[test]
     fn integrities_from_extraction_records_match_the_walk_of_the_extracted_tree() {
         let tarball = npm_tarball(&[
@@ -2351,15 +2357,19 @@ mod tests {
         let walked = StreamedTreeBuilder::from_extraction(tree.files)
             .finish(&object)
             .unwrap();
-        let walked_check = compute_tree_clone_check(&object, true, true).unwrap();
-
-        let recorded_preserved = recorded_preserved.unwrap();
-        assert_eq!(recorded_preserved.clone, walked_check.clone);
-        assert_eq!(
-            Some(&recorded_preserved.restored),
-            walked_check.restored.as_ref()
-        );
-        assert_eq!(Some(&recorded.metadata), walked_check.strict.as_ref());
+        #[cfg(unix)]
+        {
+            let walked_check = compute_tree_clone_check(&object, true, true).unwrap();
+            let recorded_preserved = recorded_preserved.unwrap();
+            assert_eq!(recorded_preserved.clone, walked_check.clone);
+            assert_eq!(
+                Some(&recorded_preserved.restored),
+                walked_check.restored.as_ref()
+            );
+            assert_eq!(Some(&recorded.metadata), walked_check.strict.as_ref());
+        }
+        #[cfg(not(unix))]
+        let _ = recorded_preserved;
         assert_eq!(recorded.content, walked.content);
         assert_eq!(recorded.metadata, walked.metadata);
         assert_eq!(recorded.metadata_no_ctime, walked.metadata_no_ctime);

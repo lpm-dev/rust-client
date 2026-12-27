@@ -17,7 +17,8 @@ use lpm_common::LpmError;
 use lpm_common::symlink::create_dir_symlink_or_junction;
 use lpm_common::symlink::{is_symlink_or_junction, remove_path_entry};
 use lpm_store::v2::{
-    DepLink, GraphKey, LinkEntryTimings, LinkMeta, LinkMetaDep, LinkMetaPlatform, Store,
+    DepLink, GraphKey, LinkEntryTimings, LinkMeta, LinkMetaDep, LinkMetaPlatform,
+    PROJECT_STORE_INDEX_FILENAME, ProjectStoreIndex, Store,
 };
 use serde::{Deserialize, Serialize};
 
@@ -337,11 +338,12 @@ pub fn ensure_virtual_store_id(virtual_store_root: &Path) -> Result<String, LpmE
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct VirtualStoreReadyState {
     pub(super) created_fresh: bool,
     pub(super) import_method_allows_hardlinks: bool,
     pub(super) needs_volume_populate_cap: bool,
+    pub(super) store_index: Option<Arc<ProjectStoreIndex>>,
     #[cfg(target_os = "linux")]
     pub(super) linux_dst_dev: Option<u64>,
     #[cfg(target_os = "linux")]
@@ -349,7 +351,7 @@ pub(super) struct VirtualStoreReadyState {
     #[cfg(target_os = "linux")]
     pub(super) linux_euid: Option<libc::uid_t>,
     #[cfg(windows)]
-    pub(super) windows_refs_capable: Option<bool>,
+    pub(super) windows_refs_support: Option<Option<Option<u64>>>,
 }
 
 impl VirtualStoreReadyState {
@@ -359,6 +361,14 @@ impl VirtualStoreReadyState {
         #[cfg(not(any(target_os = "linux", windows)))]
         let import_method_allows_hardlinks = false;
         let needs_volume_populate_cap = Store::path_needs_project_populate_cap(virtual_store_root);
+        let store_index = if created_fresh {
+            None
+        } else {
+            ProjectStoreIndex::read_from(virtual_store_root)
+                .ok()
+                .flatten()
+                .map(Arc::new)
+        };
         #[cfg(target_os = "linux")]
         let (linux_dst_dev, linux_dst_supports_reflink, linux_euid) = {
             use std::os::unix::fs::MetadataExt as _;
@@ -371,10 +381,10 @@ impl VirtualStoreReadyState {
             (dst_dev, reflink, euid)
         };
         #[cfg(windows)]
-        let windows_refs_capable = {
+        let windows_refs_support = {
             let objects_root = store.paths().objects_root();
             objects_root.exists().then(|| {
-                lpm_store::v2::windows_pair_supports_refs(&objects_root, virtual_store_root)
+                lpm_store::v2::windows_pair_refs_support(&objects_root, virtual_store_root)
             })
         };
         #[cfg(not(windows))]
@@ -383,6 +393,7 @@ impl VirtualStoreReadyState {
             created_fresh,
             import_method_allows_hardlinks,
             needs_volume_populate_cap,
+            store_index,
             #[cfg(target_os = "linux")]
             linux_dst_dev,
             #[cfg(target_os = "linux")]
@@ -390,7 +401,7 @@ impl VirtualStoreReadyState {
             #[cfg(target_os = "linux")]
             linux_euid,
             #[cfg(windows)]
-            windows_refs_capable,
+            windows_refs_support,
         }
     }
 }
@@ -806,12 +817,15 @@ pub fn detect_foreign_package_manager(project_dir: &Path) -> Option<&'static str
 }
 
 /// Fast warm-hit check for an already-materialized project-local link entry.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn try_warm_project_link_hit(
     virtual_store_root: &Path,
     v2t: &V2Target,
     store: &Store,
     key_map: &KeyMap,
     trust_existing_local_store: bool,
+    store_index: Option<&ProjectStoreIndex>,
+    pending_store_index: Option<&lpm_store::v2::PendingStoreIndex>,
 ) -> Result<Option<PathBuf>, LpmError> {
     if !trust_existing_local_store
         || store.force_reverify()
@@ -833,6 +847,8 @@ pub(super) fn try_warm_project_link_hit(
         &deps,
         store,
         trust_existing_local_store,
+        store_index,
+        pending_store_index,
     ) {
         return Ok(None);
     }
@@ -870,6 +886,7 @@ pub(super) fn populate_project_link_entry(
     defer_script_detach: bool,
     ready_state: VirtualStoreReadyState,
     direct_stage_eligible: bool,
+    pending_store_index: &lpm_store::v2::PendingStoreIndex,
 ) -> Result<PopulatedEntry, LpmError> {
     let key = key_map.get_for(v2t).cloned().ok_or_else(|| {
         LpmError::Store(format!(
@@ -903,6 +920,8 @@ pub(super) fn populate_project_link_entry(
             &deps,
             store,
             trust_existing_local_store,
+            ready_state.store_index.as_deref(),
+            Some(pending_store_index),
         )
     {
         return Ok(PopulatedEntry {
@@ -1039,8 +1058,8 @@ pub(super) fn populate_project_link_entry(
             #[cfg(target_os = "linux")]
             linux_euid: ready_state.linux_euid,
             #[cfg(windows)]
-            windows_refs_capable: (v2t.target.materialization == Materialization::CasBacked)
-                .then_some(ready_state.windows_refs_capable)
+            windows_refs_support: (v2t.target.materialization == Materialization::CasBacked)
+                .then_some(ready_state.windows_refs_support)
                 .flatten(),
         };
         Some(PreparedMaterialization {
@@ -1236,7 +1255,6 @@ pub(super) fn populate_project_link_entry(
     if !meta.linked_directory {
         meta.tree_digest = store.file_cas_tree_digest(&v2t.source_sri)?;
     }
-    meta.write_to_unpublished(&staging_dir)?;
     if post_stage_used {
         store.record_patched_link_snapshot(&staging_dir, &staging_pkg_dir, &v2t.source_sri)?;
     }
@@ -1259,8 +1277,13 @@ pub(super) fn populate_project_link_entry(
             &deps,
             store,
             trust_existing_local_store,
+            ready_state.store_index.as_deref(),
+            Some(pending_store_index),
         )?;
     }
+    // Record `LinkMeta` into the consolidated `.store-index` batch after the
+    // entry directory is live (flushed once atomically on finalize/reconcile).
+    pending_store_index.insert(key.dir_name().to_owned(), meta);
     staging_cleanup.0.take();
 
     let elapsed = started.elapsed();
@@ -1277,6 +1300,7 @@ pub(super) fn populate_project_link_entry(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_project_link_entry_reusable(
     virtual_store_root: &Path,
     final_dir: &Path,
@@ -1285,6 +1309,8 @@ fn is_project_link_entry_reusable(
     deps: &[DepLink],
     store: &Store,
     trust_existing_local_store: bool,
+    store_index: Option<&ProjectStoreIndex>,
+    pending_store_index: Option<&lpm_store::v2::PendingStoreIndex>,
 ) -> bool {
     if !trust_existing_local_store {
         return false;
@@ -1324,8 +1350,31 @@ fn is_project_link_entry_reusable(
     {
         return false;
     }
-    let Ok(meta) = LinkMeta::read_from(final_dir) else {
-        return false;
+    let pending_meta = pending_store_index.and_then(|pending| pending.get_cloned(key.dir_name()));
+    let disk_meta;
+    let meta: &LinkMeta = if let Some(ref m) = pending_meta {
+        m
+    } else if final_dir
+        .join(lpm_store::v2::LINK_META_FILENAME)
+        .symlink_metadata()
+        .is_ok()
+    {
+        // A per-entry `.lpm-link-meta.json` sidecar takes precedence over
+        // `.store-index` so a corrupt or tampered legacy sidecar forces a heal
+        // rather than being masked by `.store-index`.
+        let Ok(m) = LinkMeta::read_from(final_dir) else {
+            return false;
+        };
+        disk_meta = m;
+        &disk_meta
+    } else if let Some(m) = store_index.and_then(|idx| idx.get(key.dir_name())) {
+        m
+    } else {
+        let Ok(m) = LinkMeta::read_from(final_dir) else {
+            return false;
+        };
+        disk_meta = m;
+        &disk_meta
     };
     if meta.graph_key_digest_hex != key.digest_hex()
         || meta.source_sri != v2t.source_sri
@@ -1662,6 +1711,8 @@ fn publish_project_link_dir(
     deps: &[DepLink],
     store: &Store,
     trust_existing_local_store: bool,
+    store_index: Option<&ProjectStoreIndex>,
+    pending_store_index: Option<&lpm_store::v2::PendingStoreIndex>,
 ) -> Result<(), LpmError> {
     match lpm_common::rename_entry_with_retry(staging_dir, final_dir) {
         Ok(()) => Ok(()),
@@ -1679,6 +1730,8 @@ fn publish_project_link_dir(
                     deps,
                     store,
                     trust_existing_local_store,
+                    store_index,
+                    pending_store_index,
                 )
             {
                 let _ = remove_path_entry(staging_dir);
@@ -1708,6 +1761,8 @@ fn publish_project_link_dir(
                     deps,
                     store,
                     trust_existing_local_store,
+                    store_index,
+                    pending_store_index,
                 )
             {
                 let _ = remove_path_entry(staging_dir);
@@ -2454,8 +2509,21 @@ pub fn prune_orphaned_local_store_entries(
     {
         return Ok(());
     }
+    // Remove orphaned `.store-index` and its lock before pruning entries so a
+    // corrupt or unsupported orphaned index cannot abort cleanup.
+    let store_index = local_store.join(PROJECT_STORE_INDEX_FILENAME);
+    if store_index.symlink_metadata().is_ok() {
+        let _ = remove_path_entry(&store_index);
+    }
+    let store_index_lock = local_store.join(lpm_store::v2::PROJECT_STORE_INDEX_LOCK_FILENAME);
+    if store_index_lock.symlink_metadata().is_ok() {
+        let _ = remove_path_entry(&store_index_lock);
+    }
     let empty: HashSet<&str> = HashSet::new();
     prune_stale_project_store_entries(&local_store, &empty)?;
+    if store_index_lock.symlink_metadata().is_ok() {
+        let _ = remove_path_entry(&store_index_lock);
+    }
     let store_id = local_store.join(PROJECT_STORE_ID_FILENAME);
     if store_id.symlink_metadata().is_ok() {
         let _ = remove_path_entry(&store_id);
@@ -3025,6 +3093,9 @@ pub(super) fn prune_stale_project_store_entries(
     virtual_store_root: &Path,
     active_keys: &HashSet<&str>,
 ) -> Result<(), LpmError> {
+    // Prune `.store-index` first so a crash or deletion error mid-prune cannot
+    // leave removed keys referenced by the index.
+    ProjectStoreIndex::merge_and_write(virtual_store_root, HashMap::new(), Some(active_keys))?;
     let Ok(entries) = std::fs::read_dir(virtual_store_root) else {
         return Ok(());
     };
@@ -3034,6 +3105,8 @@ pub(super) fn prune_stale_project_store_entries(
         let name_str = name.to_string_lossy();
         if name_str == PROJECT_MANIFEST_FILENAME
             || name_str == PROJECT_STORE_ID_FILENAME
+            || name_str == PROJECT_STORE_INDEX_FILENAME
+            || name_str == lpm_store::v2::PROJECT_STORE_INDEX_LOCK_FILENAME
             || name_str == PROJECT_HIDDEN_NODE_MODULES
             || name_str == ".workspace-member-bins"
             || name_str == ".workspace-member-bins-unbuilt"

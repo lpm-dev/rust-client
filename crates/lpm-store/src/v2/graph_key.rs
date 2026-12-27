@@ -681,6 +681,27 @@ impl GraphKey {
         hex::encode(&self.digest[..Self::SHORT_HEX_LEN / 2])
     }
 
+    /// Pre-compute the canonical `<safe_name>@<version>+<short_hex>` directory
+    /// name from a validated 64-char lower-hex digest string.
+    pub(crate) fn canonical_dir_name_from_hex(
+        name: &str,
+        version: &str,
+        digest_hex: &str,
+    ) -> Option<String> {
+        if digest_hex.len() < Self::SHORT_HEX_LEN || !digest_hex.is_ascii() {
+            return None;
+        }
+        let safe_name: Cow<str> = if name.contains(['/', '\\']) {
+            Cow::Owned(name.replace(['/', '\\'], "+"))
+        } else {
+            Cow::Borrowed(name)
+        };
+        Some(format!(
+            "{safe_name}@{version}+{}",
+            &digest_hex[..Self::SHORT_HEX_LEN]
+        ))
+    }
+
     /// Filesystem-safe directory name under
     /// `~/.lpm/store/v2/links/<dir>/`. Format: `<safe_name>@<version>+<short_hex>`.
     /// `safe_name` replaces `/` and `\` with `+` so scoped packages

@@ -810,16 +810,27 @@ fn project_local_virtual_store_recovers_when_link_meta_is_missing() {
         .unwrap()
         .parent()
         .unwrap();
-    let meta_path = entry_dir.join(lpm_store::v2::LINK_META_FILENAME);
-    assert!(meta_path.is_file());
-    std::fs::remove_file(&meta_path).unwrap();
+    let store_index_path = entry_dir
+        .parent()
+        .unwrap()
+        .join(lpm_store::v2::PROJECT_STORE_INDEX_FILENAME);
+    assert!(
+        store_index_path.is_file(),
+        "project-local virtual store must persist consolidated .store-index"
+    );
+    assert!(
+        lpm_store::v2::LinkMeta::read_from(entry_dir).is_ok(),
+        "LinkMeta::read_from must resolve entries from consolidated .store-index"
+    );
+    std::fs::remove_file(&store_index_path).unwrap();
 
     let second = link().unwrap();
     assert_eq!(second.linked, 1, "entry missing LinkMeta must be rebuilt");
     assert!(
-        meta_path.is_file(),
-        "rebuilt entry must restore its LinkMeta sidecar"
+        store_index_path.is_file(),
+        "rebuilt entry must restore consolidated .store-index"
     );
+    assert!(lpm_store::v2::LinkMeta::read_from(entry_dir).is_ok());
     assert!(project.join("node_modules/tool/cli.js").is_file());
 }
 

@@ -453,15 +453,29 @@ impl OutputTree {
     }
 
     /// Checks every directory the extraction created is still the one it
-    /// created. Directory stamps are Unix-only: this backend's file modes and
-    /// change times differ from what the store's tree walk hashes.
+    /// created. On Windows, when file stamps were collected (`!skip_source_stamp`),
+    /// also returns directory stamps from the already-opened validated handles
+    /// so `lpm-store` can compute tree metadata integrity without re-walking the
+    /// extracted directory tree.
     pub(crate) fn validate(&mut self) -> Result<Option<Vec<crate::ExtractedDirStamp>>, LpmError> {
         self.parent = None;
         self.recent_parents.clear();
         self.validate_root()?;
+        #[cfg(windows)]
+        let collect_stamps = !self.skip_source_stamp;
         if self.directories.is_empty() {
+            #[cfg(windows)]
+            if collect_stamps {
+                return Ok(Some(Vec::new()));
+            }
             return Ok(None);
         }
+        #[cfg(windows)]
+        let mut dir_stamps = if collect_stamps {
+            Some(Vec::with_capacity(self.directories.len()))
+        } else {
+            None
+        };
         // Sort lexicographically so every recorded ancestor precedes its
         // descendants, allowing each directory to be opened once from an
         // already-validated parent handle instead of re-walking from root.
@@ -503,9 +517,41 @@ impl OutputTree {
                 self.open_recorded_directory(path)?
                     .ok_or_else(|| changed_directory(path))?
             };
+            #[cfg(windows)]
+            if let Some(stamps) = dir_stamps.as_mut() {
+                let stamp = opened.dir_metadata().ok().and_then(|meta| {
+                    let modified = meta.modified().ok()?.into_std();
+                    let mtime_ns = u64::try_from(
+                        modified
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .ok()?
+                            .as_nanos(),
+                    )
+                    .ok()?;
+                    Some(crate::ExtractedDirStamp {
+                        relative_path: path.to_path_buf(),
+                        mode: u32::from(meta.permissions().readonly()),
+                        size: meta.len(),
+                        mtime_ns,
+                        ctime_ns: 0,
+                    })
+                });
+                if let Some(stamp) = stamp {
+                    stamps.push(stamp);
+                } else {
+                    dir_stamps = None;
+                }
+            }
             stack.push((path, opened));
         }
-        Ok(None)
+        #[cfg(windows)]
+        {
+            Ok(dir_stamps)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(None)
+        }
     }
 
     pub(crate) fn accepted_file_identity(&self, path: &Path) -> Result<Identity, LpmError> {

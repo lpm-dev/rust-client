@@ -4182,7 +4182,10 @@ async fn run_with_options_under_store_lock(
             .is_some_and(|coordinator| coordinator.allow_defer_hidden_fallback());
         (
             defer_detach,
-            defer_detach && !member_has_lifecycle_scripts && workspace_allows_defer_fallback,
+            defer_detach
+                && !member_has_lifecycle_scripts
+                && !audit_after_install
+                && workspace_allows_defer_fallback,
         )
     };
     let workspace_member_names: HashSet<String> = all_workspace_members

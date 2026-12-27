@@ -227,7 +227,7 @@ pub(crate) struct ProjectMaterializeHints {
     #[cfg(target_os = "linux")]
     pub(crate) linux_euid: Option<libc::uid_t>,
     #[cfg(windows)]
-    pub(crate) windows_refs_capable: Option<bool>,
+    pub(crate) windows_refs_support: Option<Option<Option<u64>>>,
 }
 
 /// Materialize a package tree from the global store into a project-local
@@ -311,7 +311,7 @@ fn materialize_project_package_dir_windows(
     struct WinWalkCfg<'a> {
         windows_verify_immutable: bool,
         warm_source: bool,
-        refs_capable: bool,
+        refs_support: Option<Option<u64>>,
         allow_hardlinks: &'a AtomicBool,
     }
 
@@ -359,7 +359,7 @@ fn materialize_project_package_dir_windows(
                 )));
             } else if file_type.is_file() {
                 let can_try_hardlink = cfg.allow_hardlinks.load(Ordering::Relaxed);
-                let entry_meta = (cfg.refs_capable
+                let entry_meta = (cfg.refs_support.is_some()
                     || (can_try_hardlink && cfg.windows_verify_immutable))
                     .then(|| entry.metadata().ok())
                     .flatten();
@@ -375,7 +375,7 @@ fn materialize_project_package_dir_windows(
                         &src_path,
                         &dst_path,
                         cfg.warm_source,
-                        cfg.refs_capable,
+                        cfg.refs_support,
                         known_len,
                     )?;
                 } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
@@ -393,7 +393,11 @@ fn materialize_project_package_dir_windows(
                         &src_path,
                         &dst_path,
                         false,
-                        cfg.refs_capable && !is_cross_device,
+                        if is_cross_device {
+                            None
+                        } else {
+                            cfg.refs_support
+                        },
                         known_len,
                     )?;
                 }
@@ -418,15 +422,15 @@ fn materialize_project_package_dir_windows(
     }
 
     std::fs::create_dir_all(dst)?;
-    let refs_capable = hints
-        .windows_refs_capable
-        .unwrap_or_else(|| lpm_store::v2::windows_pair_supports_refs(src, dst));
-    let effective_hardlinks = allow_hardlinks && !refs_capable;
+    let refs_support = hints
+        .windows_refs_support
+        .unwrap_or_else(|| lpm_store::v2::windows_pair_refs_support(src, dst));
+    let effective_hardlinks = allow_hardlinks && refs_support.is_none();
     let allow_hardlinks_atomic = AtomicBool::new(effective_hardlinks);
     let cfg = WinWalkCfg {
         windows_verify_immutable: effective_hardlinks && !hints.source_known_readonly,
         warm_source,
-        refs_capable,
+        refs_support,
         allow_hardlinks: &allow_hardlinks_atomic,
     };
 
@@ -958,14 +962,14 @@ fn materialize_dir_recursive_with_hints(
 ) -> Result<(), LpmError> {
     let mut allow_hardlinks = allow_hardlinks;
     #[cfg(windows)]
-    let refs_capable = {
+    let refs_support = {
         std::fs::create_dir_all(dst)?;
-        lpm_store::v2::windows_pair_supports_refs(src, dst)
+        lpm_store::v2::windows_pair_refs_support(src, dst)
     };
     #[cfg(not(windows))]
-    let refs_capable = false;
+    let refs_support: Option<Option<u64>> = None;
     // ReFS does not support hardlinks; route ReFS directly to block clone.
-    if refs_capable {
+    if refs_support.is_some() {
         allow_hardlinks = false;
     }
     materialize_dir_recursive_inner(
@@ -974,7 +978,7 @@ fn materialize_dir_recursive_with_hints(
         &mut allow_hardlinks,
         windows_verify_immutable,
         warm_source,
-        refs_capable,
+        refs_support,
         true,
         true,
         excluded_root_names,
@@ -989,7 +993,7 @@ fn materialize_dir_recursive_inner(
     allow_hardlinks: &mut bool,
     windows_verify_immutable: bool,
     warm_source: bool,
-    refs_capable: bool,
+    refs_support: Option<Option<u64>>,
     allow_clonefile: bool,
     create_parents: bool,
     excluded_root_names: &[&str],
@@ -1064,7 +1068,8 @@ fn materialize_dir_recursive_inner(
             )));
         } else if file_type.is_file() {
             #[cfg(windows)]
-            let entry_meta = (refs_capable || (*allow_hardlinks && windows_verify_immutable))
+            let entry_meta = (refs_support.is_some()
+                || (*allow_hardlinks && windows_verify_immutable))
                 .then(|| entry.metadata().ok())
                 .flatten();
             #[cfg(windows)]
@@ -1081,7 +1086,7 @@ fn materialize_dir_recursive_inner(
             #[cfg(not(windows))]
             let file_can_hardlink = *allow_hardlinks;
             if !file_can_hardlink {
-                copy_regular_file(&src_path, &dst_path, warm_source, refs_capable, known_len)?;
+                copy_regular_file(&src_path, &dst_path, warm_source, refs_support, known_len)?;
             } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
                 // Short-circuit cross-device (`EXDEV`) failures for the rest of
                 // this directory tree so we don't pay a failed `link(2)` syscall
@@ -1100,7 +1105,7 @@ fn materialize_dir_recursive_inner(
                     &src_path,
                     &dst_path,
                     false,
-                    refs_capable && !is_cross_device,
+                    if is_cross_device { None } else { refs_support },
                     known_len,
                 )?;
             }
@@ -1115,7 +1120,7 @@ fn materialize_dir_recursive_inner(
             allow_hardlinks,
             windows_verify_immutable,
             warm_source,
-            refs_capable,
+            refs_support,
             false,
             false,
             &[],
@@ -1130,12 +1135,12 @@ fn copy_regular_file(
     src: &Path,
     dst: &Path,
     warm_source: bool,
-    refs_capable: bool,
+    refs_support: Option<Option<u64>>,
     known_len: Option<u64>,
 ) -> Result<(), LpmError> {
     #[cfg(target_os = "linux")]
     {
-        let _ = (refs_capable, known_len);
+        let _ = (refs_support, known_len);
         if warm_source {
             lpm_store::v2::linux_copy_file_warm_io(src, dst)?;
         } else {
@@ -1149,14 +1154,14 @@ fn copy_regular_file(
             src,
             dst,
             warm_source,
-            refs_capable,
+            refs_support,
             known_len,
         )?;
         Ok(())
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = (warm_source, refs_capable, known_len);
+        let _ = (warm_source, refs_support, known_len);
         std::fs::copy(src, dst)?;
         Ok(())
     }
@@ -1237,7 +1242,7 @@ mod tests {
                 &mut false,
                 false,
                 false,
-                false,
+                None,
                 false,
                 false,
                 &[],
@@ -1261,7 +1266,7 @@ mod tests {
                     &mut false,
                     false,
                     false,
-                    false,
+                    None,
                     false,
                     false,
                     &[],

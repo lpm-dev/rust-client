@@ -228,6 +228,16 @@ pub struct LinkPlanV2 {
     /// When `true`, the shared workspace virtual store was freshly created for
     /// this install run (even if a sibling member created the directory first).
     pub shared_store_created_fresh: bool,
+    /// Pending `LinkMeta` entries collected by `populate_project_link_entry`
+    /// and flushed atomically into `<virtual_store_root>/.store-index` once at
+    /// finalize (or once at workspace pre-commit reconcile when shared).
+    pending_store_index: Arc<lpm_store::v2::PendingStoreIndex>,
+    /// `true` when `pending_store_index` is owned by an outer workspace
+    /// coordinator (set via [`Self::with_shared_store_index`]), which is
+    /// responsible for flushing it on workspace completion/failure. Standalone
+    /// plans targeting a shared store still own their own pending batch and
+    /// therefore flush it on `Drop`.
+    has_external_store_index: bool,
 }
 
 impl LinkPlanV2 {
@@ -253,6 +263,18 @@ impl LinkPlanV2 {
         Ok(self)
     }
 
+    /// Share a coordinator-owned pending `.store-index` batch across workspace
+    /// members targeting the same shared virtual store root so the entire
+    /// monorepo flushes `<workspace>/node_modules/.lpm/.store-index` once.
+    pub fn with_shared_store_index(
+        mut self,
+        pending: Arc<lpm_store::v2::PendingStoreIndex>,
+    ) -> Self {
+        self.pending_store_index = pending;
+        self.has_external_store_index = true;
+        self
+    }
+
     fn ensure_store_ready(
         &self,
         store: &Store,
@@ -262,19 +284,18 @@ impl LinkPlanV2 {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         #[cfg_attr(not(windows), allow(unused_mut))]
-        if let Some(mut state) = *ready {
+        if let Some(state) = ready.as_mut() {
             #[cfg(windows)]
-            if state.windows_refs_capable.is_none() {
+            if state.windows_refs_support.is_none() {
                 let objects_root = store.paths().objects_root();
                 if objects_root.exists() {
-                    state.windows_refs_capable = Some(lpm_store::v2::windows_pair_supports_refs(
+                    state.windows_refs_support = Some(lpm_store::v2::windows_pair_refs_support(
                         &objects_root,
                         &self.virtual_store_root,
                     ));
-                    *ready = Some(state);
                 }
             }
-            return Ok(state);
+            return Ok(state.clone());
         }
         let created_fresh = project_store::ensure_virtual_store_ready(
             &self.project_dir,
@@ -286,8 +307,15 @@ impl LinkPlanV2 {
             store,
             created_fresh,
         );
-        *ready = Some(state);
+        *ready = Some(state.clone());
         Ok(state)
+    }
+
+    /// Flush any pending `.store-index` entries accumulated by this plan into
+    /// `<virtual_store_root>/.store-index`. Safe to call on error/abort paths
+    /// so entries already published on disk remain indexed for warm reuse.
+    pub fn flush_pending_store_index(&self) -> Result<(), LpmError> {
+        self.pending_store_index.flush_to(&self.virtual_store_root)
     }
 
     /// Allow direct-into-final-dir staging on a freshly created shared workspace
@@ -389,6 +417,19 @@ impl LinkPlanV2 {
             // resolver-threaded shape qualifies.
             !v2t.target.peers.is_empty() || target_declares_no_peers(&v2t.target)
         })
+    }
+}
+
+impl Drop for LinkPlanV2 {
+    fn drop(&mut self) {
+        // Best-effort flush for any plan that owns its own pending batch
+        // (isolated installs and standalone member installs targeting a shared
+        // store) if dropped after partial `link_v2_one` progress without
+        // reaching `link_v2_finalize`. Coordinator-backed batches are flushed
+        // once by the workspace coordinator.
+        if !self.has_external_store_index && self.virtual_store_root.is_dir() {
+            let _ = self.flush_pending_store_index();
+        }
     }
 }
 
@@ -509,9 +550,8 @@ pub fn link_packages_v2_with_plan(
     };
     let materialized: Vec<MaterializedPackage> =
         if augmented_slice.len() > V2_LINK_PARALLEL_THRESHOLD {
-            let workers = std::thread::available_parallelism()
-                .map_or(4, std::num::NonZeroUsize::get)
-                .clamp(2, 8)
+            let workers = lpm_common::resources::effective_cpu_count()
+                .clamp(1, 8)
                 .min(augmented_slice.len());
             let next_idx = AtomicUsize::new(0);
             let slots: Vec<std::sync::Mutex<Option<Result<MaterializedPackage, LpmError>>>> = (0
@@ -536,19 +576,37 @@ pub fn link_packages_v2_with_plan(
                 }
                 run_worker();
             });
-            slots
+            let res: Result<Vec<_>, _> = slots
                 .into_iter()
                 .map(|slot| {
                     slot.into_inner()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .expect("every target slot populated")
+                        .unwrap_or_else(|| {
+                            Err(LpmError::Internal(
+                                "parallel link worker dropped target slot".into(),
+                            ))
+                        })
                 })
-                .collect::<Result<Vec<_>, _>>()?
+                .collect();
+            match res {
+                Ok(items) => items,
+                Err(error) => {
+                    let _ = plan.flush_pending_store_index();
+                    return Err(error);
+                }
+            }
         } else {
-            augmented_slice
+            match augmented_slice
                 .iter()
                 .map(materialize_one)
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(items) => items,
+                Err(error) => {
+                    let _ = plan.flush_pending_store_index();
+                    return Err(error);
+                }
+            }
         };
     let linked_count = linked_count_atomic.into_inner();
 
@@ -822,6 +880,8 @@ fn link_v2_prepare_inner(
         defer_hidden_fallback: false,
         single_flight_shared_store: false,
         shared_store_created_fresh: false,
+        pending_store_index: Arc::new(lpm_store::v2::PendingStoreIndex::new()),
+        has_external_store_index: false,
     })
 }
 
@@ -943,6 +1003,7 @@ fn link_v2_one_inner(
         plan.defer_script_detach,
         ready_state,
         direct_stage_eligible,
+        &plan.pending_store_index,
     )?;
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
@@ -962,12 +1023,19 @@ pub fn link_v2_try_warm_hit(
     store: &Store,
 ) -> Result<Option<(MaterializedPackage, lpm_store::v2::LinkEntryTimings)>, LpmError> {
     let start = std::time::Instant::now();
+    let ready_state = plan
+        .virtual_store_ready
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let Some(pkg_dir) = project_store::try_warm_project_link_hit(
         &plan.virtual_store_root,
         target,
         store,
         &plan.key_map,
         plan.trust_existing_local_store,
+        ready_state.as_ref().and_then(|s| s.store_index.as_deref()),
+        Some(&plan.pending_store_index),
     )?
     else {
         return Ok(None);
@@ -1211,6 +1279,13 @@ fn link_v2_finalize_inner(
             .filter_map(|v2t| plan.key_map.get_for(v2t).map(|k| k.dir_name()))
             .collect();
         project_store::prune_stale_project_store_entries(&plan.virtual_store_root, &active_keys)?;
+    }
+    // Flush consolidated `.store-index` for standalone/isolated stores (and
+    // eagerly for shared workspace stores when scripts may run before the
+    // workspace-level pre-commit reconcile).
+    if !plan.is_shared_workspace_store || !(plan.defer_store_pruning && plan.defer_hidden_fallback)
+    {
+        plan.flush_pending_store_index()?;
     }
     let reconcile_ms = stage_timer.elapsed().as_millis();
 

@@ -1189,13 +1189,26 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
             }) => {
                 let projected_count = projected.iter().filter(|result| result.is_some()).count();
                 if let Some(materialization) = super::workspace_materialization::current() {
-                    materialization.publish_union_object_candidates(
-                        projected
-                            .iter()
-                            .flatten()
-                            .flat_map(|result| result.packages.iter())
-                            .filter_map(|package| package.integrity.clone()),
-                    );
+                    let union_candidates =
+                        lpm_common::platform::scope_target_platform(group_target_platform, async {
+                            let mut seen_union_sris = std::collections::HashSet::new();
+                            projected
+                                .iter()
+                                .flatten()
+                                .flat_map(|result| result.packages.iter())
+                                .filter(|package| {
+                                    package
+                                        .platform
+                                        .as_ref()
+                                        .is_none_or(lpm_resolver::is_platform_compatible)
+                                })
+                                .filter_map(|package| package.integrity.as_deref())
+                                .filter(|sri| !sri.is_empty() && seen_union_sris.insert(*sri))
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    materialization.publish_union_object_candidates(union_candidates);
                     if total_groups == 1
                         && projected_count == total_requests
                         && projected_count >= 2

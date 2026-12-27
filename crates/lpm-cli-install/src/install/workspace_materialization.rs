@@ -474,6 +474,33 @@ struct SharedLinkPoolState {
     active_workers: usize,
 }
 
+type SharedStoreIndexPending = Arc<lpm_store::v2::PendingStoreIndex>;
+
+/// Canonicalize `path` if it exists, or canonicalize its nearest existing
+/// ancestor and re-append the non-existent tail. This prevents symlinked
+/// prefixes (such as `/var` vs `/private/var` on macOS) from splitting keys
+/// before and after a virtual store directory is created.
+fn canonicalize_store_root_key(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cursor = path;
+    while let Some(parent) = cursor.parent() {
+        if let Some(name) = cursor.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = std::fs::canonicalize(parent) {
+            for component in tail.into_iter().rev() {
+                canon.push(component);
+            }
+            return canon;
+        }
+        cursor = parent;
+    }
+    path.to_path_buf()
+}
+
 pub struct WorkspaceMaterializationCoordinator {
     unshared_local_source_roots: Box<[std::path::PathBuf]>,
     shared_v2_stores: StdMutex<HashMap<SharedV2StoreKey, Arc<lpm_store::v2::Store>>>,
@@ -505,6 +532,7 @@ pub struct WorkspaceMaterializationCoordinator {
     allow_defer_hidden_fallback: std::sync::atomic::AtomicBool,
     dependency_script_ran: std::sync::atomic::AtomicBool,
     shared_virtual_stores_created_fresh: StdMutex<HashSet<std::path::PathBuf>>,
+    shared_store_index_entries: StdMutex<HashMap<std::path::PathBuf, SharedStoreIndexPending>>,
     shared_fallback_entries: dashmap::DashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>,
     workspace_root: OnceLock<std::path::PathBuf>,
     optional_peer_index:
@@ -559,6 +587,7 @@ impl WorkspaceMaterializationCoordinator {
             allow_defer_hidden_fallback: std::sync::atomic::AtomicBool::new(false),
             dependency_script_ran: std::sync::atomic::AtomicBool::new(false),
             shared_virtual_stores_created_fresh: StdMutex::new(HashSet::new()),
+            shared_store_index_entries: StdMutex::new(HashMap::new()),
             shared_fallback_entries: dashmap::DashMap::new(),
             workspace_root: OnceLock::new(),
             optional_peer_index: OnceLock::new(),
@@ -1052,6 +1081,49 @@ impl WorkspaceMaterializationCoordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
             .any(|shared| Arc::ptr_eq(shared, store))
+    }
+
+    /// Return the shared pending `.store-index` map for `store_root` so all
+    /// workspace members targeting that shared virtual store coalesce their
+    /// `LinkMeta` entries into a single atomic `.store-index` flush.
+    pub(crate) fn shared_store_index_for(
+        &self,
+        store_root: &std::path::Path,
+    ) -> SharedStoreIndexPending {
+        let canonical_root = canonicalize_store_root_key(store_root);
+        let mut guard = self
+            .shared_store_index_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            guard
+                .entry(canonical_root)
+                .or_insert_with(|| Arc::new(lpm_store::v2::PendingStoreIndex::new())),
+        )
+    }
+
+    /// Flush every shared project-local virtual store's `.store-index` once at
+    /// the end of a workspace install.
+    pub(super) fn flush_shared_project_store_indexes(&self) -> Result<(), LpmError> {
+        let roots: Vec<(std::path::PathBuf, SharedStoreIndexPending)> = self
+            .shared_store_index_entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(root, map)| (root.clone(), Arc::clone(map)))
+            .collect();
+        let mut first_err: Option<LpmError> = None;
+        for (store_root, pending) in roots {
+            if let Err(err) = pending.flush_to(&store_root)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Flush every shared v2 store's `WarmLinkIndex` once at the end of a

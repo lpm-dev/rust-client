@@ -1030,9 +1030,9 @@ fn materialize_tree_parallel_with_integrity(
     )?;
 
     #[cfg(windows)]
-    let refs_capable = windows_copy::pair_supports_refs(src, dst);
+    let refs_support = windows_copy::pair_refs_support(src, dst);
     #[cfg(not(windows))]
-    let refs_capable = false;
+    let refs_support: Option<Option<u64>> = None;
 
     let workers = if files.len() >= PARALLEL_MATERIALIZE_FILES_MIN {
         lpm_common::resources::effective_cpu_count().clamp(1, PARALLEL_MATERIALIZE_MAX_WORKERS)
@@ -1040,7 +1040,7 @@ fn materialize_tree_parallel_with_integrity(
         1
     };
     let file_metas = if workers > 1 {
-        materialize_regular_files_parallel(&files, warm_source, refs_capable, workers)?
+        materialize_regular_files_parallel(&files, warm_source, refs_support, workers)?
     } else {
         let mut metas = Vec::with_capacity(files.len());
         for (src_path, dst_path, known_len) in &files {
@@ -1049,7 +1049,7 @@ fn materialize_tree_parallel_with_integrity(
                 dst_path,
                 warm_source,
                 *known_len,
-                refs_capable,
+                refs_support,
             )?);
         }
         metas
@@ -1222,9 +1222,9 @@ fn materialize_into_inner_impl(
     entries.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
     #[cfg(windows)]
-    let refs_capable = windows_copy::pair_supports_refs(src, dst);
+    let refs_support = windows_copy::pair_refs_support(src, dst);
     #[cfg(not(windows))]
-    let refs_capable = false;
+    let refs_support: Option<Option<u64>> = None;
 
     let regular_file_count = if allow_parallel_files {
         entries
@@ -1267,7 +1267,7 @@ fn materialize_into_inner_impl(
         let parallel_results = materialize_regular_files_parallel(
             &regular_files,
             warm_source,
-            refs_capable,
+            refs_support,
             parallel_workers,
         )?;
         for ((name, file_type, _), regular_slot) in entries.into_iter().zip(regular_slots) {
@@ -1374,7 +1374,7 @@ fn materialize_into_inner_impl(
                 &dst_path,
                 warm_source,
                 known_len,
-                refs_capable,
+                refs_support,
             )?;
             if let Some(metadata) = tree_metadata.as_deref_mut() {
                 if let Some(dst_meta) = file_metadata {
@@ -1497,7 +1497,7 @@ where
 fn materialize_regular_files_parallel(
     files: &[(PathBuf, PathBuf, Option<u64>)],
     warm_source: bool,
-    refs_capable: bool,
+    refs_support: Option<Option<u64>>,
     workers: usize,
 ) -> Result<Vec<Option<std::fs::Metadata>>, LpmError> {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1525,7 +1525,7 @@ fn materialize_regular_files_parallel(
                     dst_path,
                     warm_source,
                     *known_len,
-                    refs_capable,
+                    refs_support,
                 ) {
                     Ok(meta) => local.push((start + offset, meta)),
                     Err(error) => {
@@ -1580,20 +1580,20 @@ fn materialize_regular_file(
     dst: &Path,
     warm_source: bool,
     known_len: Option<u64>,
-    refs_capable: bool,
+    refs_support: Option<Option<u64>>,
 ) -> Result<Option<std::fs::Metadata>, LpmError> {
     #[cfg(target_os = "linux")]
     {
-        let _ = (known_len, refs_capable);
+        let _ = (known_len, refs_support);
         linux_copy::copy_file_with_metadata(src, dst, warm_source)
     }
     #[cfg(windows)]
     {
-        windows_copy::copy_file_with_metadata(src, dst, warm_source, known_len, refs_capable)
+        windows_copy::copy_file_with_metadata(src, dst, warm_source, known_len, refs_support)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = (warm_source, known_len, refs_capable);
+        let _ = (warm_source, known_len, refs_support);
         std::fs::copy(src, dst).map_err(|copy_err| {
             LpmError::Store(format!(
                 "failed to copy virtual-store source file {} → {}: {copy_err}",
@@ -1643,12 +1643,47 @@ pub(crate) mod windows_copy {
     const MIN_REFS_CLONE_BYTES: u64 = 64 * 1024;
     const WARM_MIN_REFS_CLONE_BYTES: u64 = 4 * 1024;
     const MAX_DUPLICATE_EXTENTS_CHUNK_BYTES: u64 = 1024 * 1024 * 1024;
+    const FILE_ATTRIBUTE_INTEGRITY_STREAM: u32 = 0x0000_8000;
 
     #[derive(Clone, Copy)]
     struct WindowsVolumeInfo {
         serial: u32,
+        volume_id: Option<u64>,
         flags: u32,
         is_local_ntfs: bool,
+        refs_cluster_size: Option<u64>,
+    }
+
+    fn query_handle_integrity_info(handle: &File) -> Option<(u64, u16, u32)> {
+        let mut integrity = FSCTL_GET_INTEGRITY_INFORMATION_BUFFER {
+            ChecksumAlgorithm: 0,
+            Reserved: 0,
+            Flags: 0,
+            ChecksumChunkSizeInBytes: 0,
+            ClusterSizeInBytes: 0,
+        };
+        let mut bytes_returned = 0u32;
+        // SAFETY: `handle` is live and `integrity` is writable storage.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle.as_raw_handle(),
+                FSCTL_GET_INTEGRITY_INFORMATION,
+                std::ptr::null(),
+                0,
+                (&raw mut integrity).cast(),
+                std::mem::size_of::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>() as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let cluster_size = u64::from(integrity.ClusterSizeInBytes);
+        if cluster_size == 0 || !cluster_size.is_power_of_two() {
+            return None;
+        }
+        Some((cluster_size, integrity.ChecksumAlgorithm, integrity.Flags))
     }
 
     fn volume_mount_root(dir: &Path) -> Option<Vec<u16>> {
@@ -1703,10 +1738,20 @@ pub(crate) mod windows_copy {
                     && !vol.is_network()
                     && vol.file_system().eq_ignore_ascii_case("NTFS")
             });
+        let refs_cluster_size = if (flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0 {
+            query_handle_integrity_info(&handle).map(|(cluster_size, _, _)| cluster_size)
+        } else {
+            None
+        };
+        let volume_id = lpm_common::FileIdentity::from_open_file(&handle)
+            .ok()
+            .map(|id| id.volume);
         Some(WindowsVolumeInfo {
             serial,
+            volume_id,
             flags,
             is_local_ntfs,
+            refs_cluster_size,
         })
     }
 
@@ -1741,58 +1786,89 @@ pub(crate) mod windows_copy {
         dir_volume_info(dir).is_some_and(|info| info.is_local_ntfs)
     }
 
+    /// Returns `Some(cluster_size_opt)` when `src_dir` and `dst_dir` live on
+    /// the same local volume supporting `FILE_SUPPORTS_BLOCK_REFCOUNTING`
+    /// (ReFS / Dev Drive), carrying the mount-root-cached cluster size if
+    /// probed, or `None` when ReFS block cloning is unavailable.
+    pub fn pair_refs_support(src_dir: &Path, dst_dir: &Path) -> Option<Option<u64>> {
+        let src = dir_volume_info(src_dir)?;
+        if (src.flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) == 0 {
+            return None;
+        }
+        let dst = dir_volume_info(dst_dir)?;
+        let same_volume = match (src.volume_id, dst.volume_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => {
+                src.serial == dst.serial && volume_mount_root(src_dir) == volume_mount_root(dst_dir)
+            }
+        };
+        if same_volume && (dst.flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0 {
+            Some(src.refs_cluster_size.or(dst.refs_cluster_size))
+        } else {
+            None
+        }
+    }
+
     /// Returns `true` when `src_dir` and `dst_dir` live on the same local
     /// volume supporting `FILE_SUPPORTS_BLOCK_REFCOUNTING` (ReFS / Dev Drive).
     pub fn pair_supports_refs(src_dir: &Path, dst_dir: &Path) -> bool {
-        let Some(src) = dir_volume_info(src_dir) else {
-            return false;
-        };
-        if (src.flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) == 0 {
-            return false;
-        }
-        let Some(dst) = dir_volume_info(dst_dir) else {
-            return false;
-        };
-        src.serial == dst.serial && (dst.flags & FILE_SUPPORTS_BLOCK_REFCOUNTING) != 0
+        pair_refs_support(src_dir, dst_dir).is_some()
     }
 
     fn try_refs_block_clone(
         source: &File,
         source_meta: &Metadata,
         dst: &Path,
+        cached_cluster_size: Option<u64>,
     ) -> std::io::Result<bool> {
         let len = source_meta.len();
         if len == 0 {
             return Ok(false);
         }
-        let mut integrity = FSCTL_GET_INTEGRITY_INFORMATION_BUFFER {
-            ChecksumAlgorithm: 0,
-            Reserved: 0,
-            Flags: 0,
-            ChecksumChunkSizeInBytes: 0,
-            ClusterSizeInBytes: 0,
+        let has_integrity_stream =
+            (source_meta.file_attributes() & FILE_ATTRIBUTE_INTEGRITY_STREAM) != 0;
+        if !has_integrity_stream
+            && let Some(cluster_size) = cached_cluster_size
+            && try_refs_block_clone_with_params(source, source_meta, dst, cluster_size, 0, 0)?
+        {
+            return Ok(true);
+        }
+        // Fallback / integrity-stream path (also retries once if a cached
+        // mount-root cluster size was stale or mismatched): query the file
+        // handle directly via `FSCTL_GET_INTEGRITY_INFORMATION`.
+        let Some((cluster_size, checksum_algorithm, integrity_flags)) =
+            query_handle_integrity_info(source)
+        else {
+            return Ok(false);
         };
-        let mut bytes_returned = 0u32;
-        // SAFETY: `source` is a live handle and `integrity` is writable storage.
-        let got_integrity = unsafe {
-            DeviceIoControl(
-                source.as_raw_handle(),
-                FSCTL_GET_INTEGRITY_INFORMATION,
-                std::ptr::null(),
-                0,
-                (&raw mut integrity).cast(),
-                std::mem::size_of::<FSCTL_GET_INTEGRITY_INFORMATION_BUFFER>() as u32,
-                &mut bytes_returned,
-                std::ptr::null_mut(),
-            )
-        };
-        if got_integrity == 0 {
+        // Avoid repeating the exact same FSCTL attempt if the cached
+        // mount-root cluster size already tried `(cluster_size, 0, 0)`.
+        if !has_integrity_stream
+            && cached_cluster_size == Some(cluster_size)
+            && checksum_algorithm == 0
+            && integrity_flags == 0
+        {
             return Ok(false);
         }
-        let cluster_size = u64::from(integrity.ClusterSizeInBytes);
-        if cluster_size == 0 || !cluster_size.is_power_of_two() {
-            return Ok(false);
-        }
+        try_refs_block_clone_with_params(
+            source,
+            source_meta,
+            dst,
+            cluster_size,
+            checksum_algorithm,
+            integrity_flags,
+        )
+    }
+
+    fn try_refs_block_clone_with_params(
+        source: &File,
+        source_meta: &Metadata,
+        dst: &Path,
+        cluster_size: u64,
+        checksum_algorithm: u16,
+        integrity_flags: u32,
+    ) -> std::io::Result<bool> {
+        let len = source_meta.len();
 
         // `FSCTL_SET_INTEGRITY_INFORMATION` (`0x9C280`) requires both read and
         // write data access on the destination handle.
@@ -1822,11 +1898,11 @@ pub(crate) mod windows_copy {
                 }
             }
 
-            if integrity.ChecksumAlgorithm != 0 || integrity.Flags != 0 {
+            if checksum_algorithm != 0 || integrity_flags != 0 {
                 let set_integrity = FSCTL_SET_INTEGRITY_INFORMATION_BUFFER {
-                    ChecksumAlgorithm: integrity.ChecksumAlgorithm,
+                    ChecksumAlgorithm: checksum_algorithm,
                     Reserved: 0,
-                    Flags: integrity.Flags,
+                    Flags: integrity_flags,
                 };
                 let mut returned = 0u32;
                 // SAFETY: `destination` is live and `set_integrity` is valid for the call.
@@ -1928,9 +2004,10 @@ pub(crate) mod windows_copy {
         dst: &Path,
         warm_source: bool,
         known_len: Option<u64>,
-        refs_capable: bool,
+        refs_support: Option<Option<u64>>,
     ) -> Result<Option<Metadata>, LpmError> {
-        if !refs_capable && known_len.is_some_and(|len| len > WINDOWS_SMALL_COPY_MAX_BYTES) {
+        if refs_support.is_none() && known_len.is_some_and(|len| len > WINDOWS_SMALL_COPY_MAX_BYTES)
+        {
             std::fs::copy(src, dst).map_err(|copy_err| {
                 LpmError::Store(format!(
                     "failed to copy virtual-store source file {} → {}: {copy_err}",
@@ -1959,10 +2036,13 @@ pub(crate) mod windows_copy {
         } else {
             MIN_REFS_CLONE_BYTES
         };
-        if refs_capable
+        if let Some(cached_cluster_size) = refs_support
             && source_meta.is_file()
             && source_meta.len() >= refs_threshold
-            && matches!(try_refs_block_clone(&source, &source_meta, dst), Ok(true))
+            && matches!(
+                try_refs_block_clone(&source, &source_meta, dst, cached_cluster_size),
+                Ok(true)
+            )
         {
             return Ok(None);
         }
@@ -2058,7 +2138,7 @@ pub(crate) mod windows_copy {
         src: &Path,
         dst: &Path,
         warm_source: bool,
-        refs_capable: bool,
+        refs_support: Option<Option<u64>>,
         known_len: Option<u64>,
     ) -> std::io::Result<()> {
         let threshold = if warm_source {
@@ -2066,12 +2146,17 @@ pub(crate) mod windows_copy {
         } else {
             MIN_REFS_CLONE_BYTES
         };
-        if refs_capable && known_len.is_none_or(|len| len >= threshold) {
+        if let Some(cached_cluster_size) = refs_support
+            && known_len.is_none_or(|len| len >= threshold)
+        {
             let source = File::open(src)?;
             let source_meta = source.metadata()?;
             if source_meta.is_file()
                 && source_meta.len() >= threshold
-                && matches!(try_refs_block_clone(&source, &source_meta, dst), Ok(true))
+                && matches!(
+                    try_refs_block_clone(&source, &source_meta, dst, cached_cluster_size),
+                    Ok(true)
+                )
             {
                 return Ok(());
             }
@@ -3212,7 +3297,7 @@ mod parallel_fallback_tests {
         }
 
         FORCE_MATERIALIZE_SPAWN_FAILURE.with(|flag| flag.set(true));
-        let res = materialize_regular_files_parallel(&files, false, false, 4);
+        let res = materialize_regular_files_parallel(&files, false, None, 4);
         FORCE_MATERIALIZE_SPAWN_FAILURE.with(|flag| flag.set(false));
 
         let metas =

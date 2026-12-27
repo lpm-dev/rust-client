@@ -545,10 +545,17 @@ fn dir_is_nonempty(path: &Path) -> bool {
 /// a wrapper segment (`<safe>@<version>` or `<safe>+<wid>`).
 fn legacy_isolated_has_wrapper_segments(path: &Path) -> bool {
     // A project-local virtual store also resides at `node_modules/.lpm/` and
-    // records `.manifest.json` (and `.lpm-link-meta.json` inside each key dir
-    // even mid-install before finalize writes `.manifest.json`). Never mistake
-    // it for a pre-v2 legacy wrapper tree.
-    if path.join(".manifest.json").is_file() {
+    // records `.store-id` before any key directory is created, followed by
+    // `.manifest.json` / `.store-index` (and `.lpm-link-meta.json` inside
+    // legacy key dirs). Never mistake it for a pre-v2 legacy wrapper tree —
+    // especially mid-install before finalize writes `.manifest.json` and
+    // `.store-index`.
+    if path.join(crate::v2::PROJECT_STORE_ID_FILENAME).is_file()
+        || path.join(".manifest.json").is_file()
+        || path
+            .join(lpm_store::v2::PROJECT_STORE_INDEX_FILENAME)
+            .is_file()
+    {
         return false;
     }
     let Ok(entries) = std::fs::read_dir(path) else {
@@ -1274,6 +1281,25 @@ mod tests {
         assert!(
             layout.is_v2_install(&links_root),
             "scoped-package symlinks are nested one level under node_modules/@scope/"
+        );
+    }
+
+    #[test]
+    fn legacy_isolated_detector_never_mistakes_mid_install_v2_store_with_store_id() {
+        let dir = tmp_project();
+        let lpm_dir = dir.path().join("node_modules").join(".lpm");
+        fs::create_dir_all(lpm_dir.join("react@19.0.0+0123456789abcdef")).unwrap();
+        // Before `link_v2_finalize` writes `.manifest.json` or `.store-index`,
+        // only `.store-id` marks the directory as a live project-local v2 store.
+        fs::write(
+            lpm_dir.join(crate::v2::PROJECT_STORE_ID_FILENAME),
+            b"test-id",
+        )
+        .unwrap();
+
+        assert!(
+            !legacy_isolated_has_wrapper_segments(&lpm_dir),
+            "live project-local v2 store with .store-id must not be misdetected as legacy wrapper tree"
         );
     }
 }

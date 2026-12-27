@@ -361,6 +361,12 @@ pub(crate) struct RecordFileIdentity {
     mtime_secs: i64,
     #[cfg(unix)]
     mtime_nanos: i64,
+    #[cfg(windows)]
+    identity: lpm_common::FileIdentity,
+    #[cfg(windows)]
+    size: u64,
+    #[cfg(windows)]
+    mtime_ns: u64,
 }
 
 impl RecordFileIdentity {
@@ -388,6 +394,29 @@ impl RecordFileIdentity {
         }
     }
 
+    #[cfg(windows)]
+    fn from_windows_stamp(stamp: lpm_common::WindowsFileStamp) -> Self {
+        Self {
+            identity: stamp.identity,
+            size: stamp.len,
+            mtime_ns: stamp.mtime_ns,
+        }
+    }
+
+    /// Re-inspect `path` after the write handle has closed so Windows NTFS's
+    /// `IRP_MJ_CLEANUP` `LastWriteTime` settlement is captured without losing
+    /// identity verification against concurrent replacement.
+    #[cfg(windows)]
+    fn settle_after_close(self, path: &Path) -> Option<Self> {
+        if !parent_is_real_dir(path) {
+            return None;
+        }
+        let post =
+            Self::from_windows_stamp(lpm_common::windows_regular_file_stamp_from_path(path)?);
+        (post.identity == self.identity && post.size == self.size && post.mtime_ns >= self.mtime_ns)
+            .then_some(post)
+    }
+
     pub(crate) fn matches_object_dir(&self, object_dir: &Path) -> bool {
         object_record_path(object_dir).is_ok_and(|path| self.matches_path(&path))
     }
@@ -400,7 +429,13 @@ impl RecordFileIdentity {
                     meta.file_type().is_file() && Self::from_std_metadata(&meta) == *self
                 })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            parent_is_real_dir(path)
+                && lpm_common::windows_regular_file_stamp_from_path(path)
+                    .is_some_and(|stamp| Self::from_windows_stamp(stamp) == *self)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             false
@@ -803,9 +838,9 @@ fn create_record(path: &Path, bytes: &[u8]) -> std::io::Result<Option<RecordFile
         ));
     };
     let dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut created_identity: Option<RecordFileIdentity> = None;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let created_identity: Option<RecordFileIdentity> = None;
     match lpm_common::atomic_write::create_file_atomic_in_dir_with_options(
         &dir,
@@ -817,17 +852,23 @@ fn create_record(path: &Path, bytes: &[u8]) -> std::io::Result<Option<RecordFile
             if let Ok(meta) = file.metadata() {
                 created_identity = Some(RecordFileIdentity::from_cap_metadata(&meta));
             }
+            #[cfg(windows)]
+            if let Some(stamp) = lpm_common::windows_regular_file_stamp_from_cap_file(file) {
+                created_identity = Some(RecordFileIdentity::from_windows_stamp(stamp));
+            }
             Ok::<(), std::io::Error>(())
         },
     )? {
         Some(()) => {
-            // On Unix filesystems where `create_file_atomic_in_dir_with_options`
-            // falls back to `copy_into_new_file`, the destination receives a new
-            // inode; clear `created_identity` if it does not match `path` so
-            // callers safely fall back to full settlement rather than pinning a
-            // stale temp inode.
+            // On filesystems where `create_file_atomic_in_dir_with_options`
+            // falls back to `copy_into_new_file`, clear `created_identity` if
+            // it does not match `path`. On Windows NTFS, `IRP_MJ_CLEANUP` can
+            // bump `LastWriteTime` when the write handle closes, so settle the
+            // post-close stamp when file identity and size still match.
             #[cfg(unix)]
             let created_identity = created_identity.filter(|id| id.matches_path(path));
+            #[cfg(windows)]
+            let created_identity = created_identity.and_then(|id| id.settle_after_close(path));
             Ok(created_identity)
         }
         None => Err(std::io::ErrorKind::AlreadyExists.into()),
@@ -855,9 +896,9 @@ fn replace_record_bytes_with_identity(
     path: &Path,
     bytes: &[u8],
 ) -> Result<Option<RecordFileIdentity>, LpmError> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut replaced_identity: Option<RecordFileIdentity> = None;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let replaced_identity: Option<RecordFileIdentity> = None;
     lpm_common::atomic_write::write_file_atomic_with(
         path,
@@ -868,6 +909,10 @@ fn replace_record_bytes_with_identity(
             if let Ok(meta) = file.metadata() {
                 replaced_identity = Some(RecordFileIdentity::from_std_metadata(&meta));
             }
+            #[cfg(windows)]
+            if let Some(stamp) = lpm_common::windows_regular_file_stamp_from_open_file(file) {
+                replaced_identity = Some(RecordFileIdentity::from_windows_stamp(stamp));
+            }
             Ok::<(), std::io::Error>(())
         },
     )
@@ -877,6 +922,8 @@ fn replace_record_bytes_with_identity(
             path.display()
         ))
     })?;
+    #[cfg(windows)]
+    let replaced_identity = replaced_identity.and_then(|id| id.settle_after_close(path));
     Ok(replaced_identity)
 }
 

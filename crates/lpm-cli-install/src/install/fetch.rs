@@ -1762,7 +1762,7 @@ pub(super) async fn run_online_fetch_phase(
                         &plan.virtual_store_root,
                         plan.is_shared_workspace_store,
                     );
-                let (single_flight_shared, shared_created_fresh) =
+                let (single_flight_shared, shared_created_fresh, shared_store_index) =
                     if plan.is_shared_workspace_store
                         && let Some(coordinator) = coordinator_bg.as_deref()
                     {
@@ -1770,21 +1770,22 @@ pub(super) async fn run_online_fetch_phase(
                             true,
                             coordinator
                                 .is_shared_virtual_store_created_fresh(&plan.virtual_store_root),
+                            Some(coordinator.shared_store_index_for(&plan.virtual_store_root)),
                         )
                     } else {
-                        (false, false)
+                        (false, false, None)
                     };
-                Ok::<_, LpmError>(
-                    plan.with_strict_hoist(strict_hoist)
-                        .with_trust_existing_local_store(trust_local_store)
-                        .with_deferred_store_pruning(defer_store_pruning)
-                        .with_defer_script_detach(defer_script_detach)
-                        .with_defer_hidden_fallback(defer_hidden_fallback)
-                        .with_shared_store_direct_stage(
-                            single_flight_shared,
-                            shared_created_fresh,
-                        ),
-                )
+                let mut plan = plan
+                    .with_strict_hoist(strict_hoist)
+                    .with_trust_existing_local_store(trust_local_store)
+                    .with_deferred_store_pruning(defer_store_pruning)
+                    .with_defer_script_detach(defer_script_detach)
+                    .with_defer_hidden_fallback(defer_hidden_fallback)
+                    .with_shared_store_direct_stage(single_flight_shared, shared_created_fresh);
+                if let Some(shared_index) = shared_store_index {
+                    plan = plan.with_shared_store_index(shared_index);
+                }
+                Ok::<_, LpmError>(plan)
             })
         })
         .await
