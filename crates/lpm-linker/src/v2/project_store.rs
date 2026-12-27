@@ -787,6 +787,7 @@ pub(super) fn populate_project_link_entry(
     post_stage: Option<PostStageHook<'_>>,
     force_restage: bool,
     trust_existing_local_store: bool,
+    defer_script_detach: bool,
 ) -> Result<PopulatedEntry, LpmError> {
     let key = key_map.get_for(v2t).cloned().ok_or_else(|| {
         LpmError::Store(format!(
@@ -917,12 +918,19 @@ pub(super) fn populate_project_link_entry(
             (false, false, 0)
         } else {
             let source_dir = resolve_package_source_dir(store, v2t)?;
+            let warm_source = v2t.fresh_object.is_none();
+            #[cfg(target_os = "linux")]
             let allow_hardlinks = v2t.target.materialization == Materialization::CasBacked
                 && post_stage.is_none()
                 && v2t.target.patch_fingerprint.is_none()
                 && v2t.project_scope.is_none()
                 && package_import_method_allows_hardlinks()
-                && !package_has_lifecycle_scripts(&source_dir);
+                && (defer_script_detach || !package_has_lifecycle_scripts(&source_dir));
+            #[cfg(not(target_os = "linux"))]
+            let allow_hardlinks = {
+                let _ = defer_script_detach;
+                false
+            };
             let (adopted_preclone, preclone_wait_ns) =
                 store.try_adopt_precloned_package_dir(&source_dir, &staging_pkg_dir);
             if adopted_preclone {
@@ -937,6 +945,7 @@ pub(super) fn populate_project_link_entry(
                     &source_dir,
                     &staging_pkg_dir,
                     allow_hardlinks,
+                    warm_source,
                     STORE_INTERNAL_MARKERS,
                 )?;
             }
@@ -1182,12 +1191,14 @@ fn resolve_package_source_dir(store: &Store, v2t: &V2Target) -> Result<PathBuf, 
     )))
 }
 
+#[cfg(target_os = "linux")]
 fn package_import_method_allows_hardlinks() -> bool {
     !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
         .ok()
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn package_has_lifecycle_scripts(source_dir: &Path) -> bool {
     match source_dir.join("binding.gyp").symlink_metadata() {
         Ok(_) => return true,
@@ -1212,7 +1223,6 @@ fn package_has_lifecycle_scripts(source_dir: &Path) -> bool {
         preinstall: Option<String>,
         install: Option<String>,
         postinstall: Option<String>,
-        prepare: Option<String>,
     }
     let Ok(parsed) =
         serde_json::from_str::<LifecycleScriptsOnly>(raw.trim_start_matches('\u{feff}'))
@@ -1220,15 +1230,10 @@ fn package_has_lifecycle_scripts(source_dir: &Path) -> bool {
         return true;
     };
     parsed.scripts.is_some_and(|scripts| {
-        [
-            scripts.preinstall,
-            scripts.install,
-            scripts.postinstall,
-            scripts.prepare,
-        ]
-        .into_iter()
-        .flatten()
-        .any(|cmd| !cmd.trim().is_empty())
+        [scripts.preinstall, scripts.install, scripts.postinstall]
+            .into_iter()
+            .flatten()
+            .any(|cmd| !cmd.trim().is_empty())
     })
 }
 
@@ -1913,6 +1918,7 @@ pub fn finalize_deferred_isolated_store(
             pkg_name: String,
         }
         let mut winners: BTreeMap<String, IsolatedFallbackCandidate> = BTreeMap::new();
+        let mut excluded_optional_peers: HashSet<String> = HashSet::new();
         for key_dir in &manifest.store_keys {
             if !is_safe_store_key_dir_name(key_dir) {
                 continue;
@@ -1925,6 +1931,16 @@ pub fn finalize_deferred_isolated_store(
             {
                 continue;
             }
+            let pkg_dir = local_store
+                .join(key_dir)
+                .join("node_modules")
+                .join(&meta.name);
+            let present_deps: HashSet<&str> = meta.deps.iter().map(|d| d.local.as_str()).collect();
+            collect_unresolved_optional_peers_for_entry(
+                &pkg_dir,
+                &present_deps,
+                &mut excluded_optional_peers,
+            );
             let is_direct = direct_keys.contains(key_dir);
             let replace = match winners.get(&meta.name) {
                 None => true,
@@ -1961,6 +1977,7 @@ pub fn finalize_deferred_isolated_store(
         }
         let entries: Vec<(String, PathBuf, PathBuf)> = winners
             .into_values()
+            .filter(|winner| !excluded_optional_peers.contains(&winner.pkg_name))
             .map(|winner| {
                 let mut rel_target = PathBuf::new();
                 rel_target.push("..");
@@ -2521,6 +2538,7 @@ pub fn restore_pristine_project_package_dir(
             source_object_dir,
             &staging,
             false,
+            true,
             STORE_INTERNAL_MARKERS,
         )?;
         #[cfg(all(unix, not(target_os = "linux")))]
@@ -3153,10 +3171,13 @@ mod tests {
         std::fs::create_dir_all(&clean).unwrap();
         std::fs::write(
             clean.join("package.json"),
-            br#"{"name":"clean","scripts":{"test":"vitest"}}"#,
+            br#"{"name":"clean","scripts":{"test":"vitest","prepare":"expo-module prepare"}}"#,
         )
         .unwrap();
-        assert!(!package_has_lifecycle_scripts(&clean));
+        assert!(
+            !package_has_lifecycle_scripts(&clean),
+            "prepare-only packages never run install scripts and must remain hardlink-eligible"
+        );
 
         let escaped = tmp.path().join("escaped");
         std::fs::create_dir_all(&escaped).unwrap();

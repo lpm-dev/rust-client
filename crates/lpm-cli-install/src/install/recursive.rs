@@ -2350,6 +2350,7 @@ fn maybe_spawn_workspace_replay_prefetch(
     let streaming_fetch = std::env::var("LPM_STREAM_FETCH").map_or(true, |v| v != "0");
     let fused_specs = if !options.force
         && std::env::var("LPM_SERIAL_LINK").as_deref() != Ok("1")
+        && lpm_linker::v2::LinkPlanV2::supports_fused_cold_extract()
         && store_v2.fused_cold_extract_supported()
     {
         // Order importers heaviest-first so large members' primary GraphKeys

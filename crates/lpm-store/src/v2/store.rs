@@ -2407,6 +2407,49 @@ fn trees_match_pristine_object(object_dir: &Path, pkg_dir: &Path) -> bool {
     walk(object_dir, pkg_dir, true, allow_nested_self_nm)
 }
 
+#[cfg(target_os = "linux")]
+fn tree_is_readonly_object(tree_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    fn walk(dir: &Path, is_root: bool, saw_regular_file: &mut bool) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            if is_root
+                && super::tree_hash::is_object_metadata_name_ignoring_case(&entry.file_name())
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                return false;
+            };
+            let file_type = meta.file_type();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                if !walk(&path, false, saw_regular_file) {
+                    return false;
+                }
+            } else if file_type.is_file() {
+                if (meta.mode() & 0o222) != 0 {
+                    return false;
+                }
+                *saw_regular_file = true;
+            }
+        }
+        true
+    }
+
+    let mut saw_regular_file = false;
+    walk(tree_dir, true, &mut saw_regular_file) && saw_regular_file
+}
+
 impl Store {
     /// Deep-verify an existing store object (or adopted object) under `source_sri`
     /// once per `--force` store handle, holding the per-SRI move/adopt read locks.
@@ -6209,12 +6252,15 @@ impl Store {
         #[cfg(target_os = "linux")]
         let use_read_only_hardlink_objects = self.readonly_hardlink_objects
             && self.file_cas.is_none()
+            && unsafe { libc::geteuid() } != 0
+            && !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
+                .ok()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
             && !super::fs_util::linux_copy::dir_supports_reflink(tmp_dir);
         #[cfg(not(target_os = "linux"))]
         let use_read_only_hardlink_objects = false;
-        let compute_entry_digests = self.file_cas.is_some()
-            || policy != ObjectIntegrityPolicy::Source
-            || use_read_only_hardlink_objects;
+        let compute_entry_digests =
+            self.file_cas.is_some() || policy != ObjectIntegrityPolicy::Source;
         let extract_result = lpm_extractor::with_read_only_file_mode(
             use_read_only_hardlink_objects,
             || {
@@ -9106,10 +9152,21 @@ impl Store {
         }
 
         let actual_meta = compute_tree_metadata_integrities(tree_dir)?;
+        let no_ctime_matches = snapshot.metadata_integrity_no_ctime.as_deref()
+            == Some(actual_meta.metadata_no_ctime.as_str());
+        let readonly_hardlink_ctime_ok = {
+            #[cfg(target_os = "linux")]
+            {
+                no_ctime_matches && tree_is_readonly_object(tree_dir)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                false
+            }
+        };
         let matches = actual_meta.metadata == snapshot.metadata_integrity
-            || (trust_restored_store_enabled(self.object_integrity_policy)
-                && snapshot.metadata_integrity_no_ctime.as_deref()
-                    == Some(actual_meta.metadata_no_ctime.as_str()))
+            || (trust_restored_store_enabled(self.object_integrity_policy) && no_ctime_matches)
+            || readonly_hardlink_ctime_ok
             || super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(tree_dir)?
                 == snapshot.metadata_integrity;
         if !matches {

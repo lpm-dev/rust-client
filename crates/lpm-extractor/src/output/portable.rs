@@ -661,6 +661,22 @@ impl PendingFile {
         Ok(())
     }
 
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn commit_with_stamp_and_mode(
+        self,
+        _desired_mode: Option<u32>,
+    ) -> Result<(Identity, Option<ExtractedFileStamp>), LpmError> {
+        self.commit_with_stamp()
+    }
+
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn complete_with_mode(
+        self,
+        _desired_mode: Option<u32>,
+    ) -> Result<CompletedFile, LpmError> {
+        self.complete()
+    }
+
     pub(crate) fn complete(self) -> Result<CompletedFile, LpmError> {
         let identity = self.identity()?;
         #[cfg(windows)]

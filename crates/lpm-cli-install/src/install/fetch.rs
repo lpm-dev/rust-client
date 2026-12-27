@@ -1013,6 +1013,7 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) slow_package_timings: &'a mut SlowPackageTimings,
     pub(super) linker_mode: lpm_linker::LinkerMode,
     pub(super) compatibility_bin_names: &'a [String],
+    pub(super) defer_script_detach: bool,
 }
 
 pub(super) struct OnlineFetchPhaseResult {
@@ -1281,6 +1282,7 @@ pub(super) async fn run_online_fetch_phase(
         slow_package_timings,
         linker_mode,
         compatibility_bin_names,
+        defer_script_detach,
     } = input;
     let mut spec_stats = SpeculativeStats::default();
     let mut walker_summary_final: Option<lpm_resolver::WalkerSummary> = None;
@@ -1640,12 +1642,11 @@ pub(super) async fn run_online_fetch_phase(
         let target_platform = lpm_common::platform::TargetPlatform::effective();
         let strict_hoist =
             crate::linker_config::resolve_effective_strict_hoist_for_project(&project_dir_buf);
-        let global_cfg = lpm_cli_config::GlobalConfig::load();
         let isolate_for_strict_hoist =
             crate::linker_config::member_strict_hoist_differs_from_workspace_root(
                 &project_dir_buf,
                 strict_hoist,
-                &global_cfg,
+                global_config,
             );
         let allow_trust_local_store = !force;
         let defer_store_pruning = crate::commands::install::in_recursive_install();
@@ -1695,7 +1696,8 @@ pub(super) async fn run_online_fetch_phase(
                 Ok::<_, LpmError>(
                     plan.with_strict_hoist(strict_hoist)
                         .with_trust_existing_local_store(trust_local_store)
-                        .with_deferred_store_pruning(defer_store_pruning),
+                        .with_deferred_store_pruning(defer_store_pruning)
+                        .with_defer_script_detach(defer_script_detach),
                 )
             })
         })
@@ -1763,26 +1765,32 @@ pub(super) async fn run_online_fetch_phase(
                 }
             }
         }
-        let probe_targets: Vec<Arc<lpm_linker::v2::V2Target>> = packages
-            .iter()
-            .filter(|p| {
-                p.instance_id
-                    .is_none_or(|id| !warm_link_hits.contains_key(&id))
-                    && !matches!(
-                        p.source_kind(),
-                        Ok(lpm_lockfile::Source::Directory { .. })
-                            | Ok(lpm_lockfile::Source::Link { .. })
-                    )
-                    && !matches!(
-                        p.source_kind(),
-                        Ok(lpm_lockfile::Source::Tarball { url }) if url.starts_with("file:")
-                    )
-            })
-            .filter_map(|p| {
-                p.instance_id
-                    .and_then(|id| v2_target_by_instance.get(&id).cloned())
-            })
-            .collect();
+        let probe_targets: Vec<Arc<lpm_linker::v2::V2Target>> = if !plan.trust_existing_local_store
+            || store_v2.security_analysis_policy().is_enabled()
+        {
+            Vec::new()
+        } else {
+            packages
+                .iter()
+                .filter(|p| {
+                    p.instance_id
+                        .is_none_or(|id| !warm_link_hits.contains_key(&id))
+                        && !matches!(
+                            p.source_kind(),
+                            Ok(lpm_lockfile::Source::Directory { .. })
+                                | Ok(lpm_lockfile::Source::Link { .. })
+                        )
+                        && !matches!(
+                            p.source_kind(),
+                            Ok(lpm_lockfile::Source::Tarball { url }) if url.starts_with("file:")
+                        )
+                })
+                .filter_map(|p| {
+                    p.instance_id
+                        .and_then(|id| v2_target_by_instance.get(&id).cloned())
+                })
+                .collect()
+        };
         if !probe_targets.is_empty() {
             let store_v2_bg = std::sync::Arc::clone(store_v2);
             let plan_bg = std::sync::Arc::clone(plan);
@@ -1824,9 +1832,6 @@ pub(super) async fn run_online_fetch_phase(
             let probed: Vec<(lpm_common::PackageInstanceId, V2LinkTaskResult)> =
                 if worker_count <= 1 {
                     tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
-                        if !store_v2_bg.warm_link_index_has_entries() {
-                            return Ok(Vec::new());
-                        }
                         let mut hits = Vec::with_capacity(probe_targets.len());
                         for target in &probe_targets {
                             if let Some(hit) = probe_one(&plan_bg, &store_v2_bg, target)? {
@@ -1848,9 +1853,6 @@ pub(super) async fn run_online_fetch_phase(
                         let plan_chunk = Arc::clone(&plan_bg);
                         let store_chunk = Arc::clone(&store_v2_bg);
                         join_set.spawn_blocking(move || -> Result<Vec<_>, LpmError> {
-                            if !store_chunk.warm_link_index_has_entries() {
-                                return Ok(Vec::new());
-                            }
                             let mut hits = Vec::with_capacity(end_idx - start_idx);
                             for target in &targets_chunk[start_idx..end_idx] {
                                 if let Some(hit) = probe_one(&plan_chunk, &store_chunk, target)? {

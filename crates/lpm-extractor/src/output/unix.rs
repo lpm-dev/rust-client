@@ -921,8 +921,23 @@ impl PendingFile {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn complete(self) -> Result<CompletedFile, LpmError> {
-        let meta = self.file.metadata()?;
+        self.complete_with_mode(None)
+    }
+    pub(crate) fn complete_with_mode(
+        self,
+        desired_mode: Option<u32>,
+    ) -> Result<CompletedFile, LpmError> {
+        let mut meta = self.file.metadata()?;
+        if let Some(desired) = desired_mode {
+            use std::os::unix::fs::PermissionsExt;
+            if (meta.permissions().mode() & 0o7777) != desired {
+                self.file
+                    .set_permissions(std::fs::Permissions::from_mode(desired))?;
+                meta = self.file.metadata()?;
+            }
+        }
         let identity = Identity::from_metadata(&meta);
         let prechecked_stamp = self
             .private_staging
@@ -933,10 +948,19 @@ impl PendingFile {
             prechecked_stamp,
         })
     }
-    pub(crate) fn commit_with_stamp(
+    pub(crate) fn commit_with_stamp_and_mode(
         mut self,
+        desired_mode: Option<u32>,
     ) -> Result<(Identity, Option<ExtractedFileStamp>), LpmError> {
-        let meta = self.file.metadata()?;
+        let mut meta = self.file.metadata()?;
+        if let Some(desired) = desired_mode {
+            use std::os::unix::fs::PermissionsExt;
+            if (meta.permissions().mode() & 0o7777) != desired {
+                self.file
+                    .set_permissions(std::fs::Permissions::from_mode(desired))?;
+                meta = self.file.metadata()?;
+            }
+        }
         let identity = Identity::from_metadata(&meta);
         let stamp = unix_stamp_from_metadata(&meta);
         self.committed = true;

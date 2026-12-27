@@ -1495,6 +1495,23 @@ impl WorkspaceMaterializationCoordinator {
                                         ..super::timing::LinkTaskWaits::default()
                                     }
                                 });
+                                struct CompleteOnPanicGuard(
+                                    Option<Arc<RetainedOperation<LinkMaterialization>>>,
+                                );
+                                impl Drop for CompleteOnPanicGuard {
+                                    fn drop(&mut self) {
+                                        if let Some(op) = self.0.take() {
+                                            op.complete(Err(SharedMaterializationError::from(
+                                                LpmError::Internal(
+                                                    "virtual-store link worker panicked"
+                                                        .to_string(),
+                                                ),
+                                            )));
+                                        }
+                                    }
+                                }
+                                let mut panic_guard =
+                                    CompleteOnPanicGuard(Some(Arc::clone(&operation)));
                                 let result = lpm_linker::v2::link_v2_one_with_timings(
                                     &plan, &target, &store,
                                 )
@@ -1509,7 +1526,9 @@ impl WorkspaceMaterializationCoordinator {
                                 })
                                 .map_err(SharedMaterializationError::from);
                                 all_ok &= result.is_ok();
-                                operation.complete(result);
+                                if let Some(op) = panic_guard.0.take() {
+                                    op.complete(result);
+                                }
                             }
                             tracing::event!(
                                 name: "work_end",

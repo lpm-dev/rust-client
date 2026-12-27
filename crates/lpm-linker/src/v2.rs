@@ -188,6 +188,10 @@ pub struct LinkPlanV2 {
     /// When `true` (active recursive workspace transaction), defer destructive
     /// pruning of isolated stores until after the workspace transaction commits.
     pub defer_store_pruning: bool,
+    /// When `true`, unapproved lifecycle-script packages may still hardlink
+    /// read-only CAS files on Linux non-CoW filesystems because lifecycle
+    /// execution always calls `detach_package_hardlinks` before running scripts.
+    pub defer_script_detach: bool,
 }
 
 impl LinkPlanV2 {
@@ -242,6 +246,19 @@ impl LinkPlanV2 {
     pub fn with_deferred_store_pruning(mut self, defer: bool) -> Self {
         self.defer_store_pruning = defer;
         self
+    }
+
+    /// Allow hardlinking unapproved lifecycle-script packages on non-CoW Linux
+    /// filesystems when no lifecycle scripts will run eagerly during this install.
+    pub fn with_defer_script_detach(mut self, defer: bool) -> Self {
+        self.defer_script_detach = defer;
+        self
+    }
+
+    /// Whether project-local virtual store linking currently supports fused
+    /// cold extraction directly during download/extraction.
+    pub const fn supports_fused_cold_extract() -> bool {
+        false
     }
 
     /// Return the exact materialization key derived for `target`.
@@ -676,6 +693,7 @@ fn link_v2_prepare_inner(
         virtual_store_ready: std::sync::Mutex::new(false),
         trust_existing_local_store: true,
         defer_store_pruning: false,
+        defer_script_detach: false,
     })
 }
 
@@ -783,6 +801,7 @@ fn link_v2_one_inner(
         post_stage,
         force_restage,
         plan.trust_existing_local_store,
+        plan.defer_script_detach,
     )?;
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),

@@ -1619,13 +1619,15 @@ pub(crate) mod windows_copy {
     use lpm_common::LpmError;
     use std::fs::{File, Metadata, OpenOptions};
     use std::io::{Read as _, Write as _};
+    use std::os::windows::ffi::OsStrExt as _;
     use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
     use std::os::windows::io::AsRawHandle as _;
     use std::path::Path;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_SPARSE_FILE, FILE_END_OF_FILE_INFO, FILE_FLAG_BACKUP_SEMANTICS,
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FileEndOfFileInfo, GetVolumeInformationByHandleW, SetFileInformationByHandle,
+        FileEndOfFileInfo, GetVolumeInformationByHandleW, GetVolumePathNameW,
+        SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{
@@ -1640,7 +1642,26 @@ pub(crate) mod windows_copy {
     const WARM_MIN_REFS_CLONE_BYTES: u64 = 4 * 1024;
     const MAX_DUPLICATE_EXTENTS_CHUNK_BYTES: u64 = 1024 * 1024 * 1024;
 
-    fn dir_volume_info(dir: &Path) -> Option<(u32, u32)> {
+    fn volume_mount_root(dir: &Path) -> Option<Vec<u16>> {
+        let wide_dir: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut buf = vec![0u16; wide_dir.len().max(260) + 16];
+        // SAFETY: `wide_dir` is NUL-terminated and `buf` holds `buf.len()` UTF-16 units.
+        let ok = unsafe {
+            GetVolumePathNameW(
+                wide_dir.as_ptr(),
+                buf.as_mut_ptr(),
+                u32::try_from(buf.len()).ok()?,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        buf.truncate(end);
+        (!buf.is_empty()).then_some(buf)
+    }
+
+    fn dir_volume_info_uncached(dir: &Path) -> Option<(u32, u32)> {
         let handle = OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -1663,6 +1684,31 @@ pub(crate) mod windows_copy {
             )
         };
         (ok != 0).then_some((serial, flags))
+    }
+
+    fn dir_volume_info(dir: &Path) -> Option<(u32, u32)> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+
+        type VolumeInfoCache = HashMap<Vec<u16>, (u32, u32)>;
+        static CACHE: OnceLock<Mutex<VolumeInfoCache>> = OnceLock::new();
+        let Some(key) = volume_mount_root(dir) else {
+            return dir_volume_info_uncached(dir);
+        };
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Some(*cached);
+        }
+        let info = dir_volume_info_uncached(dir)?;
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(key, info);
+        }
+        Some(info)
     }
 
     /// Returns `true` when `src_dir` and `dst_dir` live on the same local
@@ -1983,15 +2029,16 @@ pub(crate) mod windows_copy {
         dst: &Path,
         warm_source: bool,
         refs_capable: bool,
+        known_len: Option<u64>,
     ) -> std::io::Result<()> {
-        if refs_capable {
+        let threshold = if warm_source {
+            WARM_MIN_REFS_CLONE_BYTES
+        } else {
+            MIN_REFS_CLONE_BYTES
+        };
+        if refs_capable && known_len.is_none_or(|len| len >= threshold) {
             let source = File::open(src)?;
             let source_meta = source.metadata()?;
-            let threshold = if warm_source {
-                WARM_MIN_REFS_CLONE_BYTES
-            } else {
-                MIN_REFS_CLONE_BYTES
-            };
             if source_meta.is_file()
                 && source_meta.len() >= threshold
                 && matches!(try_refs_block_clone(&source, &source_meta, dst), Ok(true))
@@ -2297,7 +2344,15 @@ pub(crate) mod linux_copy {
             .create_new(true)
             .mode(mode)
             .open(dst)?;
-        let copied = copy_open_files(source, &mut destination, source_metadata, mode, false, None);
+        let copied = copy_open_files(
+            source,
+            &mut destination,
+            source_metadata,
+            mode,
+            false,
+            None,
+            true,
+        );
         if copied.is_err() {
             drop(destination);
             let _ = std::fs::remove_file(dst);
@@ -2410,6 +2465,7 @@ pub(crate) mod linux_copy {
             warm_source,
             known_dst_dev,
             true,
+            false,
         )
         .map(|_| ())
         .map_err(|(_, error)| error)
@@ -2434,6 +2490,7 @@ pub(crate) mod linux_copy {
         mode: u32,
         warm_source: bool,
         known_dst_dev: Option<u64>,
+        need_metadata: bool,
     ) -> std::io::Result<Option<Metadata>> {
         fill(
             source,
@@ -2445,7 +2502,12 @@ pub(crate) mod linux_copy {
         let mut dst_meta = destination.metadata()?;
         if (dst_meta.permissions().mode() & 0o7777) != mode {
             destination.set_permissions(std::fs::Permissions::from_mode(mode))?;
-            dst_meta = destination.metadata()?;
+            if need_metadata {
+                dst_meta = destination.metadata()?;
+            }
+        }
+        if !need_metadata {
+            return Ok(None);
         }
         Ok(is_local_linux_fs(destination.as_raw_fd(), dst_meta.dev()).then_some(dst_meta))
     }
@@ -2482,6 +2544,7 @@ pub(crate) mod linux_copy {
             mode,
             warm_source,
             known_dst_dev,
+            true,
         );
         copied.map_err(|error| {
             drop(destination);
@@ -2504,6 +2567,7 @@ pub(crate) mod linux_copy {
             warm_source,
             known_dst_dev,
             false,
+            true,
         )
     }
 
@@ -2514,6 +2578,7 @@ pub(crate) mod linux_copy {
         warm_source: bool,
         known_dst_dev: Option<u64>,
         ensure_owner_writable: bool,
+        need_metadata: bool,
     ) -> Result<Option<Metadata>, (&'static str, std::io::Error)> {
         // SAFETY: `src_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
         let src_fd = unsafe {
@@ -2560,6 +2625,7 @@ pub(crate) mod linux_copy {
             mode,
             warm_source,
             known_dst_dev,
+            need_metadata,
         );
         copied.map_err(|error| {
             drop(destination);

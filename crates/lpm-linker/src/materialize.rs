@@ -182,16 +182,23 @@ pub(crate) fn materialize_project_package_dir(
     src: &Path,
     dst: &Path,
     allow_hardlinks: bool,
+    warm_source: bool,
     excluded_root_names: &[&str],
 ) -> Result<(), LpmError> {
     #[cfg(target_os = "linux")]
     {
-        materialize_project_package_dir_linux(src, dst, allow_hardlinks, excluded_root_names)
+        materialize_project_package_dir_linux(
+            src,
+            dst,
+            allow_hardlinks,
+            warm_source,
+            excluded_root_names,
+        )
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = allow_hardlinks;
-        materialize_dir_recursive(src, dst, false, false, excluded_root_names)
+        materialize_dir_recursive(src, dst, false, warm_source, excluded_root_names)
     }
 }
 
@@ -200,6 +207,7 @@ fn materialize_project_package_dir_linux(
     src: &Path,
     dst: &Path,
     allow_hardlinks: bool,
+    warm_source: bool,
     excluded_root_names: &[&str],
 ) -> Result<(), LpmError> {
     use std::ffi::CString;
@@ -238,6 +246,7 @@ fn materialize_project_package_dir_linux(
         src_path: &Path,
         dst_path: &Path,
         dst_dev: u64,
+        warm_source: bool,
         use_hardlinks: &mut bool,
         excluded_root_names: &[&str],
     ) -> Result<(), LpmError> {
@@ -325,7 +334,7 @@ fn materialize_project_package_dir_linux(
                             src_fd.as_raw_fd(),
                             dst_fd.as_raw_fd(),
                             &c_name,
-                            false,
+                            warm_source,
                             Some(dst_dev),
                         )?;
                     }
@@ -338,6 +347,7 @@ fn materialize_project_package_dir_linux(
                 &child_src_path,
                 &child_dst_path,
                 dst_dev,
+                warm_source,
                 use_hardlinks,
                 &[],
             )?;
@@ -358,7 +368,14 @@ fn materialize_project_package_dir_linux(
     let euid = unsafe { libc::geteuid() };
     let mut use_hardlinks =
         should_use_linux_hardlinks(allow_hardlinks, src_dev, dst_dev, euid, dst);
-    walk_fds(src, dst, dst_dev, &mut use_hardlinks, excluded_root_names)
+    walk_fds(
+        src,
+        dst,
+        dst_dev,
+        warm_source,
+        &mut use_hardlinks,
+        excluded_root_names,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -474,8 +491,14 @@ fn materialize_dir_recursive_inner(
                 src_path.display()
             )));
         } else if file_type.is_file() {
+            #[cfg(windows)]
+            let known_len = refs_capable
+                .then(|| entry.metadata().ok().map(|m| m.len()))
+                .flatten();
+            #[cfg(not(windows))]
+            let known_len: Option<u64> = None;
             if !*allow_hardlinks {
-                copy_regular_file(&src_path, &dst_path, warm_source, refs_capable)?;
+                copy_regular_file(&src_path, &dst_path, warm_source, refs_capable, known_len)?;
             } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
                 // Short-circuit cross-device (`EXDEV`) failures for the rest of
                 // this directory tree so we don't pay a failed `link(2)` syscall
@@ -495,6 +518,7 @@ fn materialize_dir_recursive_inner(
                     &dst_path,
                     false,
                     refs_capable && !is_cross_device,
+                    known_len,
                 )?;
             }
         }
@@ -522,10 +546,11 @@ fn copy_regular_file(
     dst: &Path,
     warm_source: bool,
     refs_capable: bool,
+    known_len: Option<u64>,
 ) -> Result<(), LpmError> {
     #[cfg(target_os = "linux")]
     {
-        let _ = refs_capable;
+        let _ = (refs_capable, known_len);
         if warm_source {
             lpm_store::v2::linux_copy_file_warm_io(src, dst)?;
         } else {
@@ -535,12 +560,18 @@ fn copy_regular_file(
     }
     #[cfg(windows)]
     {
-        lpm_store::v2::windows_copy_file_io_with_refs(src, dst, warm_source, refs_capable)?;
+        lpm_store::v2::windows_copy_file_io_with_refs(
+            src,
+            dst,
+            warm_source,
+            refs_capable,
+            known_len,
+        )?;
         Ok(())
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = (warm_source, refs_capable);
+        let _ = (warm_source, refs_capable, known_len);
         std::fs::copy(src, dst)?;
         Ok(())
     }
@@ -702,7 +733,7 @@ mod tests {
         let _restore = RestoreDirMode(src.clone());
 
         let dst_copy = dir.path().join("dst-copy");
-        materialize_project_package_dir(&src, &dst_copy, false, &[]).unwrap();
+        materialize_project_package_dir(&src, &dst_copy, false, false, &[]).unwrap();
         let copy_file_meta = std::fs::symlink_metadata(dst_copy.join("index.js")).unwrap();
         let copy_bin_meta = std::fs::symlink_metadata(dst_copy.join("cli.js")).unwrap();
         assert_eq!(copy_file_meta.permissions().mode() & 0o777, 0o644);
@@ -713,7 +744,7 @@ mod tests {
         );
 
         let dst_hl = dir.path().join("dst-hardlink");
-        materialize_project_package_dir(&src, &dst_hl, true, &[]).unwrap();
+        materialize_project_package_dir(&src, &dst_hl, true, false, &[]).unwrap();
         assert_eq!(
             std::fs::read(dst_hl.join("index.js")).unwrap(),
             b"module.exports = 1;\n"

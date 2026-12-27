@@ -2931,7 +2931,9 @@ where
                         exec_bits,
                         compute_blake3,
                     )?;
-                    let completed = file.complete()?;
+                    let desired_mode = (exec_bits != 0 || file_base_mode != 0o644)
+                        .then_some(file_base_mode | exec_bits);
+                    let completed = file.complete_with_mode(desired_mode)?;
                     if inspection_mode.has_in_memory_callback() {
                         inspector(EntryInfo {
                             relative_path: &relative_path,
@@ -3025,11 +3027,13 @@ where
                 compute_blake3,
             )?;
 
+            let desired_mode =
+                (exec_bits != 0 || file_base_mode != 0o644).then_some(file_base_mode | exec_bits);
             let (accepted_identity, source_stamp) = match inspection_mode {
                 InspectionMode::WithCallback => {
                     output.validate_parent_for_inspection()?;
                     pending.validate()?;
-                    let (_, stamp) = pending.commit_with_stamp()?;
+                    let (_, stamp) = pending.commit_with_stamp_and_mode(desired_mode)?;
                     inspector(EntryInfo {
                         relative_path: &relative_path,
                         size,
@@ -3039,7 +3043,7 @@ where
                     (output.accepted_file_identity(&relative_path)?, stamp)
                 }
                 InspectionMode::PrivateStagingInMemory => {
-                    let completed = pending.complete()?;
+                    let completed = pending.complete_with_mode(desired_mode)?;
                     let stamp = completed.verify_for_commit()?;
                     let identity = completed.finish_commit();
                     inspector(EntryInfo {
@@ -3051,11 +3055,13 @@ where
                     (identity, stamp)
                 }
                 InspectionMode::PrivateStagingWithoutCallback => {
-                    let completed = pending.complete()?;
+                    let completed = pending.complete_with_mode(desired_mode)?;
                     let stamp = completed.verify_for_commit()?;
                     (completed.finish_commit(), stamp)
                 }
-                InspectionMode::WithoutCallback => pending.commit_with_stamp()?,
+                InspectionMode::WithoutCallback => {
+                    pending.commit_with_stamp_and_mode(desired_mode)?
+                }
             };
             let extracted_file =
                 E::from_extracted_file(relative_path, size, blake3_digest, source_stamp)?;
@@ -3147,22 +3153,6 @@ fn write_entry_here(
             stream_entry_to_disk(entry, &mut pending.file, compute_blake3, size, buffer)?
         }
     };
-    #[cfg(unix)]
-    if exec_bits != 0 || base_mode != 0o644 {
-        use std::os::unix::fs::PermissionsExt;
-        let current_mode = pending
-            .file
-            .metadata()
-            .ok()
-            .map(|m| m.permissions().mode() & 0o7777);
-        if current_mode != Some(desired) {
-            pending
-                .file
-                .set_permissions(std::fs::Permissions::from_mode(desired))?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (base_mode, exec_bits);
     Ok((pending, digest))
 }
 
