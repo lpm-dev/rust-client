@@ -1961,7 +1961,7 @@ fn node_modules_entries_intact_after_cache_write(
             .and_then(|m| m.modified())
             .ok(),
     ) {
-        (Some(hash_t), Some(store_t)) => store_t > hash_t,
+        (Some(hash_t), Some(store_t)) => store_t >= hash_t,
         _ => true,
     };
     if store_root_modified_since_hash
@@ -2062,10 +2062,21 @@ fn root_entry_resolves_in_store(
     if !store_keys.contains(key_str) {
         return false;
     }
-    matches!(
+    if !matches!(
         comps.next(),
         Some(std::path::Component::Normal(seg)) if seg == "node_modules"
-    )
+    ) {
+        return false;
+    }
+    match comps.next() {
+        None => true,
+        Some(std::path::Component::Normal(scope))
+            if scope.to_str().is_some_and(|s| s.starts_with('@')) =>
+        {
+            comps.next().is_none()
+        }
+        _ => false,
+    }
 }
 
 fn package_manifest_name(pkg_dir: &Path) -> Option<String> {
