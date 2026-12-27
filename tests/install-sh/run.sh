@@ -385,7 +385,11 @@ run_shell_setup_tests() {
               }
             ;;
           *)
-            shell_rc="$shell_home/.${shell_name}rc"
+            if [ "$shell_name" = "bash" ] && [ "$(uname -s)" = "Darwin" ]; then
+              shell_rc="$shell_home/.bash_profile"
+            else
+              shell_rc="$shell_home/.${shell_name}rc"
+            fi
             HOME="$shell_home" LPM_TEST_RC="$shell_rc" LPM_TEST_BIN="$shell_home/.lpm/bin" \
               "$shell_bin" -c '. "$LPM_TEST_RC"; case ":$PATH:" in *":$LPM_TEST_BIN:"*) exit 0;; *) exit 1;; esac' \
               || fail "$shell_name did not preserve the literal installation path"
@@ -403,6 +407,13 @@ run_shell_setup_tests() {
         done
         case "$shell_name" in
           fish) shell_rc="$shell_home/.config/fish/config.fish" ;;
+          bash)
+            if [ "$(uname -s)" = "Darwin" ]; then
+              shell_rc="$shell_home/.bash_profile"
+            else
+              shell_rc="$shell_home/.bashrc"
+            fi
+            ;;
           *) shell_rc="$shell_home/.${shell_name}rc" ;;
         esac
         [ "$(grep -Fc "$shell_home/.lpm/bin" "$shell_rc")" -eq 1 ] \

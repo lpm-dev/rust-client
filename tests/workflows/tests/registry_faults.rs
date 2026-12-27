@@ -869,11 +869,14 @@ async fn offline_v2_tree_integrity_install_fails_cleanly_when_cached_object_is_c
         .paths()
         .object_dir(&integrity)
         .expect("test integrity should map to a v2 object dir");
-    std::fs::write(
-        object_dir.join("index.js"),
-        b"module.exports = 'corrupted';",
-    )
-    .expect("tamper cached object");
+    let object_index = object_dir.join("index.js");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&object_dir, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&object_index, std::fs::Permissions::from_mode(0o644));
+    }
+    std::fs::write(&object_index, b"module.exports = 'corrupted';").expect("tamper cached object");
     std::fs::remove_dir_all(project.path().join("node_modules"))
         .expect("remove node_modules before offline reinstall");
 

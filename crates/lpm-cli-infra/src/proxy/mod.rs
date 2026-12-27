@@ -700,8 +700,17 @@ impl DetachedStderrCapture {
             self.start_offset
         };
         file.seek(SeekFrom::Start(read_start)).ok()?;
-        let mut buf = Vec::with_capacity(available.min(MAX_TAIL_BYTES) as usize);
-        file.take(MAX_TAIL_BYTES).read_to_end(&mut buf).ok()?;
+        let cap = available.min(MAX_TAIL_BYTES) as usize;
+        let mut buf = Vec::with_capacity(cap);
+        let mut chunk = [0u8; 1024];
+        while buf.len() < cap {
+            let remaining = (cap - buf.len()).min(chunk.len());
+            let read = file.read(&mut chunk[..remaining]).ok()?;
+            if read == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+        }
         let content = String::from_utf8_lossy(&buf);
         summarize_detached_stderr(&content)
     }

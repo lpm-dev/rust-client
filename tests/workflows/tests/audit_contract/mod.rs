@@ -568,6 +568,16 @@ async fn audit_fix_accepts_an_installed_dependency_manifest_with_a_bom() {
     install_vulnerable_direct_dep_with_fixed_version(&project, &mock).await;
     let path = "node_modules/vuln-pkg/package.json";
     let content = project.read_file(path);
+    let abs_manifest = project.path().join(path);
+    #[cfg(unix)]
+    if let Some(dir) = abs_manifest
+        .parent()
+        .and_then(|parent| std::fs::canonicalize(parent).ok())
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
+    }
+    let _ = std::fs::remove_file(&abs_manifest);
     project.write_file(path, &format!("\u{feff}{content}"));
     mock.with_osv_querybatch(vec![vec![osv_fixed_vuln("GHSA-bom", "vuln-pkg", "1.0.1")]])
         .await;

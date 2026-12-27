@@ -1001,7 +1001,7 @@ fn write(mut job: OpenedJob) -> Result<Written, LpmError> {
         }
     }
     #[cfg(not(unix))]
-    let _ = job.exec_bits;
+    let _ = (job.base_mode, job.exec_bits);
     let size = job.bytes.len() as u64;
     Ok(Written {
         output: job.output.complete()?,

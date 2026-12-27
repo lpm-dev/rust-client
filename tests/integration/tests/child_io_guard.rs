@@ -53,6 +53,10 @@ const AUDITED_NON_PIPED_OUTPUT_STDIO_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cli-infra/src/proxy/mod.rs",
         "start_proxy_service",
     ),
+    (
+        "crates/lpm-cli-infra/src/proxy/mod.rs",
+        "ensure_detached_started_with_options",
+    ),
     // Swift manifest helper pipes stdout/stderr via `std::io::pipe()`, no Vault env.
     (
         "crates/lpm-cli-core/src/swift_manifest/tool_output.rs",

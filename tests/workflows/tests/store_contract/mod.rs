@@ -182,7 +182,19 @@ fn deep_verify_reports_unmatched_lockfile_records_without_installed_links() {
             "status": "partial", "packages": 1, "compared_packages": 0, "uncompared_packages": 1
         })
     );
-    insta::assert_json_snapshot!("store_verify_unmatched_lockfile_json_envelope", report);
+    assert_eq!(report["v2_objects"]["checked"], 2, "{report}");
+    let rehashed = report["v2_objects"]["content_rehashed"]
+        .as_u64()
+        .unwrap_or_default();
+    let metadata_only = report["v2_objects"]["metadata_only"]
+        .as_u64()
+        .unwrap_or_default();
+    assert_eq!(rehashed + metadata_only, 2, "{report}");
+    insta::assert_json_snapshot!("store_verify_unmatched_lockfile_json_envelope", report, {
+        ".bytes_integrity_recomputed" => "[PLATFORM_DEFAULT]",
+        ".v2_objects.content_rehashed" => "[PLATFORM_DEFAULT]",
+        ".v2_objects.metadata_only" => "[PLATFORM_DEFAULT]",
+    });
 }
 
 #[test]

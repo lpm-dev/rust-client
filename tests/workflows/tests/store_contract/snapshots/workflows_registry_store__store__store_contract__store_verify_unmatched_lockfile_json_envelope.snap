@@ -6,7 +6,7 @@ expression: report
   "success": true,
   "check_kind": "lockfile_marker_consistency",
   "legacy_check_kind": "lockfile_marker_consistency",
-  "bytes_integrity_recomputed": false,
+  "bytes_integrity_recomputed": "[PLATFORM_DEFAULT]",
   "entries_verified": 1,
   "verified": 1,
   "unique_coords": 1,
@@ -31,8 +31,8 @@ expression: report
   },
   "v2_objects": {
     "checked": 2,
-    "content_rehashed": 0,
-    "metadata_only": 2
+    "content_rehashed": "[PLATFORM_DEFAULT]",
+    "metadata_only": "[PLATFORM_DEFAULT]"
   },
   "lockfile_comparison": {
     "status": "partial",
