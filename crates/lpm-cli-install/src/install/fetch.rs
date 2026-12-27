@@ -1015,12 +1015,18 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) compatibility_bin_names: &'a [String],
     pub(super) defer_script_detach: bool,
     pub(super) defer_hidden_fallback: bool,
+    pub(super) omit_policy_is_default: bool,
+    pub(super) strict_peer_dependencies: bool,
+    pub(super) removed_peers_empty: bool,
+    pub(super) allow_unify_under_security_gates: bool,
+    pub(super) workspace_member_names: &'a HashSet<String>,
 }
 
 pub(super) struct OnlineFetchPhaseResult {
     pub(super) packages: Vec<InstallPackage>,
     pub(super) packages_for_lockfile: Option<Vec<InstallPackage>>,
     pub(super) link_targets: Vec<Arc<LinkTarget>>,
+    pub(super) unified_optional_peer_ids: HashSet<lpm_common::PackageInstanceId>,
     pub(super) event_driven_link: bool,
     pub(super) event_link_handles: Vec<LinkHandle>,
     pub(super) v2_mode: bool,
@@ -1285,6 +1291,11 @@ pub(super) async fn run_online_fetch_phase(
         compatibility_bin_names,
         defer_script_detach,
         defer_hidden_fallback,
+        omit_policy_is_default,
+        strict_peer_dependencies,
+        removed_peers_empty,
+        allow_unify_under_security_gates,
+        workspace_member_names,
     } = input;
     let mut spec_stats = SpeculativeStats::default();
     let mut walker_summary_final: Option<lpm_resolver::WalkerSummary> = None;
@@ -1452,6 +1463,77 @@ pub(super) async fn run_online_fetch_phase(
         }
     }
 
+    // Event-driven link mode runs per-package work inside the fetch pipeline,
+    // parallel with sibling tarball downloads, then runs final project wiring
+    // as one batch. `LPM_SERIAL_LINK=1` reverts to the single-shot
+    // `link_packages` path.
+    let serial_link = defer_link_for_peer_validation
+        || !current_patches.is_empty()
+        || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
+    let v2_mode = store_v2_handle.is_some();
+    let strict_hoist =
+        crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir);
+    let isolate_for_strict_hoist =
+        crate::linker_config::member_strict_hoist_differs_from_workspace_root(
+            project_dir,
+            strict_hoist,
+            global_config,
+        );
+    let provenance_or_cooldown_active =
+        (!allow_new && release_age_strict && effective_min_age_secs > 0)
+            || trust_policy.trust_policy().is_no_downgrade()
+            || crate::provenance_fetch::VerificationScope::from_config(
+                global_config.get_sigstore_scope().as_deref(),
+            )
+            .is_ok_and(|scope| scope.verifies_all())
+            || crate::provenance_fetch::AvailabilityMode::from_config(
+                global_config.get_sigstore_availability().as_deref(),
+            )
+            .is_ok_and(|mode| mode.is_strict())
+            || matches!(
+                &super::linking::cached_security_policy(policy_project_dir).trusted_dependencies,
+                lpm_workspace::TrustedDependencies::Rich(map) if !map.is_empty()
+            );
+    let can_unify_optional_peers = v2_mode
+        && !serial_link
+        && !strict_hoist
+        && !isolate_for_strict_hoist
+        && omit_policy_is_default
+        && !strict_peer_dependencies
+        && removed_peers_empty
+        && allow_unify_under_security_gates
+        && !provenance_or_cooldown_active
+        && (!used_lockfile || lockfile_peer_context_authoritative)
+        && lpm_linker::v2::resolve_virtual_store_root(project_dir).1
+        && packages.iter().all(|p| {
+            p.instance_id.is_some()
+                && (!matches!(
+                    p.source_kind(),
+                    Ok(lpm_lockfile::Source::Registry { .. }
+                        | lpm_lockfile::Source::Tarball { .. }
+                        | lpm_lockfile::Source::Git { .. })
+                ) || p.integrity.as_deref().is_some_and(names_stored_object))
+        });
+    let applied_optional_peer_unification = if can_unify_optional_peers
+        && let Some(index) = workspace_coordinator
+            .as_ref()
+            .and_then(|coordinator| coordinator.optional_peer_index())
+    {
+        index.apply_to_importer(
+            project_dir,
+            &mut packages,
+            &mut packages_for_lockfile,
+            workspace_member_names,
+        )
+    } else {
+        super::optional_peer_unification::AppliedOptionalPeerUnification::default()
+    };
+    let unified_optional_peer_ids = applied_optional_peer_unification.injected_provider_ids;
+    let unified_optional_peer_edges = applied_optional_peer_unification.injected_consumer_edges;
+    let original_link_target_len = packages
+        .len()
+        .saturating_sub(unified_optional_peer_ids.len());
+
     // Build link targets up front so the event-driven path can start
     // per-package linking as each tarball lands.
     // `LinkTarget` fields don't depend on fetch completion — just on
@@ -1502,20 +1584,11 @@ pub(super) async fn run_online_fetch_phase(
     if store_v2_handle.is_some() {
         super::linking::apply_pnpm_public_hoist_patterns_to_link_targets(
             policy_project_dir,
-            &mut link_targets,
+            &mut link_targets[..original_link_target_len],
             self_package_name,
         );
     }
 
-    // Event-driven link mode runs per-package work inside the fetch pipeline,
-    // parallel with sibling tarball downloads, then runs final project wiring
-    // as one batch. `LPM_SERIAL_LINK=1` reverts to the single-shot
-    // `link_packages` path. The hoisted linker uses the serial path because
-    // it has a different layout model.
-    let serial_link = defer_link_for_peer_validation
-        || !current_patches.is_empty()
-        || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
-    let v2_mode = store_v2_handle.is_some();
     if let Some(store_v2) = store_v2_handle.as_ref() {
         fetch_stage_timings.local_source_count +=
             populate_local_folder_objects(project_dir, &link_targets, store_v2).await?;
@@ -1577,6 +1650,7 @@ pub(super) async fn run_online_fetch_phase(
                         project_scope: scopes.scope(&instance_id, lt)?,
                         verified_object_integrity: None,
                         fresh_object: None,
+                        warm_object_hints: None,
                     }),
                     _ => {
                         all_have_sri = false;
@@ -1594,6 +1668,7 @@ pub(super) async fn run_online_fetch_phase(
                         project_scope: scopes.scope(&instance_id, lt)?,
                         verified_object_integrity: None,
                         fresh_object: None,
+                        warm_object_hints: None,
                     });
                 }
             }
@@ -1642,14 +1717,6 @@ pub(super) async fn run_online_fetch_phase(
         let compat_bins = compatibility_bin_names.to_vec();
         let coordinator_bg = workspace_coordinator.clone();
         let target_platform = lpm_common::platform::TargetPlatform::effective();
-        let strict_hoist =
-            crate::linker_config::resolve_effective_strict_hoist_for_project(&project_dir_buf);
-        let isolate_for_strict_hoist =
-            crate::linker_config::member_strict_hoist_differs_from_workspace_root(
-                &project_dir_buf,
-                strict_hoist,
-                global_config,
-            );
         let allow_trust_local_store = !force;
         let defer_store_pruning = crate::commands::install::in_recursive_install();
         let plan = tokio::task::spawn_blocking(move || {
@@ -1695,12 +1762,28 @@ pub(super) async fn run_online_fetch_phase(
                         &plan.virtual_store_root,
                         plan.is_shared_workspace_store,
                     );
+                let (single_flight_shared, shared_created_fresh) =
+                    if plan.is_shared_workspace_store
+                        && let Some(coordinator) = coordinator_bg.as_deref()
+                    {
+                        (
+                            true,
+                            coordinator
+                                .is_shared_virtual_store_created_fresh(&plan.virtual_store_root),
+                        )
+                    } else {
+                        (false, false)
+                    };
                 Ok::<_, LpmError>(
                     plan.with_strict_hoist(strict_hoist)
                         .with_trust_existing_local_store(trust_local_store)
                         .with_deferred_store_pruning(defer_store_pruning)
                         .with_defer_script_detach(defer_script_detach)
-                        .with_defer_hidden_fallback(defer_hidden_fallback),
+                        .with_defer_hidden_fallback(defer_hidden_fallback)
+                        .with_shared_store_direct_stage(
+                            single_flight_shared,
+                            shared_created_fresh,
+                        ),
                 )
             })
         })
@@ -2052,19 +2135,33 @@ pub(super) async fn run_online_fetch_phase(
         // wastes network on every package. Mock-registry workflow tests also
         // expect one tarball request per package.
         let package_key = install_pkg_key(p);
+        let is_unified_provider = p
+            .instance_id
+            .is_some_and(|id| unified_optional_peer_ids.contains(&id));
         if !warm_link_hits.is_empty()
             && let Some(instance_id) = p.instance_id
             && let Some(ready) = warm_link_hits.remove(&instance_id)
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
-            cached += 1;
-            if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
-                cached_blocked_prefetch.push((
-                    p.name.clone(),
-                    p.is_lpm,
-                    p.version.clone(),
-                    ready.materialized.destination.clone(),
-                ));
+            if !is_unified_provider {
+                cached += 1;
+                if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
+                    cached_blocked_prefetch.push((
+                        p.name.clone(),
+                        p.is_lpm,
+                        p.version.clone(),
+                        ready.materialized.destination.clone(),
+                    ));
+                }
+            }
+            if let (Some(coordinator), Some(plan), Some(target)) = (
+                workspace_coordinator.as_deref(),
+                v2_plan.as_deref(),
+                v2_target_by_instance.get(&instance_id),
+            ) && plan.is_shared_workspace_store
+                && let Ok(graph_key) = plan.graph_key_for(target)
+            {
+                coordinator.record_shared_fallback_entry(graph_key.dir_name(), target);
             }
             spec_tracker.mark_consumed_if_completed(&package_key);
             fetch_stage_timings.link_dispatch_count += 1;
@@ -2085,24 +2182,27 @@ pub(super) async fn run_online_fetch_phase(
                 stored_sri.and_then(|source_sri| v2_reusable_prevalidation.reusable(source_sri))
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
-            cached += 1;
-            if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
-                let prefetch_dir = if reusable_object.path.is_dir() {
-                    reusable_object.path.clone()
-                } else if let (Some(store_v2), Some(sri)) = (store_v2_handle.as_deref(), stored_sri)
-                {
-                    store_v2
-                        .resolved_object_dir(sri)
-                        .unwrap_or_else(|_| reusable_object.path.clone())
-                } else {
-                    reusable_object.path.clone()
-                };
-                cached_blocked_prefetch.push((
-                    p.name.clone(),
-                    p.is_lpm,
-                    p.version.clone(),
-                    prefetch_dir,
-                ));
+            if !is_unified_provider {
+                cached += 1;
+                if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
+                    let prefetch_dir = if reusable_object.path.is_dir() {
+                        reusable_object.path.clone()
+                    } else if let (Some(store_v2), Some(sri)) =
+                        (store_v2_handle.as_deref(), stored_sri)
+                    {
+                        store_v2
+                            .resolved_object_dir(sri)
+                            .unwrap_or_else(|_| reusable_object.path.clone())
+                    } else {
+                        reusable_object.path.clone()
+                    };
+                    cached_blocked_prefetch.push((
+                        p.name.clone(),
+                        p.is_lpm,
+                        p.version.clone(),
+                        prefetch_dir,
+                    ));
+                }
             }
             spec_tracker.mark_consumed_if_completed(&package_key);
             if let Some(stored_sri) = stored_sri
@@ -2125,6 +2225,11 @@ pub(super) async fn run_online_fetch_phase(
                     let mut target = (**target).clone();
                     target.verified_object_integrity =
                         Some(reusable_object.object_integrity.clone());
+                    target.warm_object_hints = Some(lpm_linker::v2::WarmObjectHints {
+                        readonly_files: reusable_object.readonly_files,
+                        clean_package_root: reusable_object.clean_package_root,
+                        no_optional_peers: reusable_object.no_optional_peers,
+                    });
                     cached_link_jobs.push(p.unpacked_size, Arc::new(target));
                 }
             }
@@ -2155,6 +2260,11 @@ pub(super) async fn run_online_fetch_phase(
             {
                 let mut target = (**target).clone();
                 target.verified_object_integrity = Some(reusable_object.object_integrity);
+                target.warm_object_hints = Some(lpm_linker::v2::WarmObjectHints {
+                    readonly_files: reusable_object.readonly_files,
+                    clean_package_root: reusable_object.clean_package_root,
+                    no_optional_peers: reusable_object.no_optional_peers,
+                });
                 cached_link_jobs.push(p.unpacked_size, Arc::new(target));
             }
             record_timing_detail_ms(
@@ -2209,7 +2319,9 @@ pub(super) async fn run_online_fetch_phase(
             match v2_store.populate_object_from_v1(&v1_pkg_dir, sri) {
                 Ok(_) => {
                     fetch_stage_timings.v1_to_v2_translate_count += 1;
-                    cached += 1;
+                    if !is_unified_provider {
+                        cached += 1;
+                    }
                     // Translation populated `objects/<sri>/`, so dispatch the
                     // v2 link entry immediately.
                     if v2_event_driven
@@ -2497,6 +2609,11 @@ pub(super) async fn run_online_fetch_phase(
     {
         let mut too_new = Vec::new();
         for p in &packages {
+            if p.instance_id
+                .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+            {
+                continue;
+            }
             if !release_age_policy_applies_to_install_package(release_age_policy, p) {
                 continue;
             }
@@ -2620,6 +2737,12 @@ pub(super) async fn run_online_fetch_phase(
     let mut verified_provenance_for_lockfile = std::collections::BTreeMap::new();
     if !lockfile_provenance.is_empty() {
         for package in &packages {
+            if package
+                .instance_id
+                .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+            {
+                continue;
+            }
             let lockfile_id = provenance_lockfile_id(package)?;
             let Some(evidence) = lockfile_provenance.get(&lockfile_id) else {
                 continue;
@@ -2649,7 +2772,11 @@ pub(super) async fn run_online_fetch_phase(
         Some(
             packages
                 .iter()
-                .map(|pkg| trust_downgrade_applies_to_package(pkg, trust_policy))
+                .map(|pkg| {
+                    pkg.instance_id
+                        .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+                        && trust_downgrade_applies_to_package(pkg, trust_policy)
+                })
                 .collect(),
         )
     } else {
@@ -2657,7 +2784,13 @@ pub(super) async fn run_online_fetch_phase(
     };
     let any_package_subject_to_trust_policy = match &pkg_subject_to_trust_policy {
         Some(flags) => flags.iter().any(|&applies| applies),
-        None => trust_no_downgrade && !packages.is_empty(),
+        None => {
+            trust_no_downgrade
+                && packages.iter().any(|pkg| {
+                    pkg.instance_id
+                        .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+                })
+        }
     };
     // Waiving drift waives the comparison with an approval's provenance,
     // not strict availability, which still needs each package's evidence.
@@ -2738,6 +2871,11 @@ pub(super) async fn run_online_fetch_phase(
                 fresh_job_indices.resize(packages.len(), None);
 
                 for (pkg_idx, p) in packages.iter().enumerate() {
+                    if p.instance_id
+                        .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+                    {
+                        continue;
+                    }
                     if !install_package_is_registry_source(p) {
                         continue;
                     }
@@ -2924,6 +3062,11 @@ pub(super) async fn run_online_fetch_phase(
             }
 
             for (pkg_idx, p) in packages.iter().enumerate() {
+                if p.instance_id
+                    .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+                {
+                    continue;
+                }
                 let pkg_trust_no_downgrade = match &pkg_subject_to_trust_policy {
                     Some(flags) => flags[pkg_idx],
                     None => trust_no_downgrade,
@@ -3177,7 +3320,13 @@ pub(super) async fn run_online_fetch_phase(
     }
     fetch_stage_timings.policy_gate_ms = policy_gate_start.elapsed().as_millis();
 
-    let downloaded = to_download.len();
+    let downloaded = to_download
+        .iter()
+        .filter(|p| {
+            p.instance_id
+                .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+        })
+        .count();
     super::resolve::prioritize_fetch_schedule(&mut to_download);
     let reserved_candidates = if !to_download.is_empty()
         && streaming_fetch
@@ -3288,7 +3437,12 @@ pub(super) async fn run_online_fetch_phase(
             let trace_slow_packages = timing_detail_mode.trace();
             let fetch_extract_limiter_c = fetch_extract_limiter.clone();
             let v2_streaming_lane_c = Arc::clone(&v2_streaming_lane);
-            let blocked_set_prefetch_c = blocked_set_prefetch.clone();
+            let is_unified_provider = p
+                .instance_id
+                .is_some_and(|id| unified_optional_peer_ids.contains(&id));
+            let blocked_set_prefetch_c = (!is_unified_provider)
+                .then(|| blocked_set_prefetch.clone())
+                .flatten();
 
             let fetch_span =
                 tracing::debug_span!(target: "lpm_install_timeline", "authoritative_fetch_task");
@@ -3419,6 +3573,12 @@ pub(super) async fn run_online_fetch_phase(
                                     let mut target_c = (**target).clone();
                                     target_c.verified_object_integrity =
                                         Some(reusable_object.object_integrity);
+                                    target_c.warm_object_hints =
+                                        Some(lpm_linker::v2::WarmObjectHints {
+                                            readonly_files: reusable_object.readonly_files,
+                                            clean_package_root: reusable_object.clean_package_root,
+                                            no_optional_peers: reusable_object.no_optional_peers,
+                                        });
                                     let store_c = std::sync::Arc::clone(store_v2);
                                     Some(spawn_v2_link_task(
                                         plan_c,
@@ -3863,7 +4023,14 @@ pub(super) async fn run_online_fetch_phase(
         );
         walker_summary_final = Some(summary);
     }
-    let final_graph_keys: HashSet<String> = packages.iter().map(install_pkg_key).collect();
+    let final_graph_keys: HashSet<String> = packages
+        .iter()
+        .filter(|pkg| {
+            pkg.instance_id
+                .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+        })
+        .map(install_pkg_key)
+        .collect();
     spec_stats.consumed_by_fetch = spec_tracker.consumed_count();
     spec_stats.duplicated_with_fetch = spec_tracker.duplicated_count();
     spec_stats.failed = spec_tracker.failed_count();
@@ -3875,10 +4042,51 @@ pub(super) async fn run_online_fetch_phase(
     // human output is intentionally quiet here — the persistent
     // `› Installing N packages` line above already narrates this phase.
 
+    if !unified_optional_peer_ids.is_empty() || !unified_optional_peer_edges.is_empty() {
+        let mut reverted_edges_by_consumer: HashMap<
+            lpm_common::PackageInstanceId,
+            HashSet<String>,
+        > = HashMap::new();
+        for (consumer_id, local_name) in unified_optional_peer_edges {
+            reverted_edges_by_consumer
+                .entry(consumer_id)
+                .or_default()
+                .insert(local_name);
+        }
+        let mut kept_packages = Vec::with_capacity(packages.len());
+        let mut kept_targets = Vec::with_capacity(link_targets.len());
+        for (mut pkg, mut target) in packages.into_iter().zip(link_targets) {
+            if pkg
+                .instance_id
+                .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+            {
+                continue;
+            }
+            if let Some(removed_locals) = pkg
+                .instance_id
+                .and_then(|id| reverted_edges_by_consumer.get(&id))
+            {
+                pkg.peers
+                    .retain(|peer| !removed_locals.contains(&peer.local_name));
+                for local_name in removed_locals {
+                    pkg.peer_targets.remove(local_name);
+                }
+                Arc::make_mut(&mut target)
+                    .peers
+                    .retain(|peer| !removed_locals.contains(&peer.local_name));
+            }
+            kept_packages.push(pkg);
+            kept_targets.push(target);
+        }
+        packages = kept_packages;
+        link_targets = kept_targets;
+    }
+
     Ok(OnlineFetchPhaseResult {
         packages,
         packages_for_lockfile,
         link_targets,
+        unified_optional_peer_ids,
         event_driven_link,
         event_link_handles,
         v2_mode,

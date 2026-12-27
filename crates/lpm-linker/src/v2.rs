@@ -91,13 +91,14 @@ use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
 pub use self::project_store::{
     PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME,
-    PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, SharedWorkspaceScan,
-    detect_foreign_package_manager, ensure_virtual_store_id, finalize_deferred_isolated_store,
-    is_lpm_managed_symlink, link_dir_in, link_package_dir_in, project_hidden_node_modules_dir,
-    project_link_dir, project_link_package_dir, project_manifest_path, project_virtual_store_root,
-    prune_orphaned_local_store_entries, prune_shared_workspace_virtual_store,
-    prune_shared_workspace_virtual_store_with_scan, read_virtual_store_id,
-    reconcile_shared_workspace_hidden_fallback,
+    PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, SharedFallbackEntryMeta,
+    SharedWorkspaceScan, detect_foreign_package_manager, ensure_virtual_store_id,
+    finalize_deferred_isolated_store, is_lpm_managed_symlink, link_dir_in, link_package_dir_in,
+    project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
+    project_manifest_path, project_virtual_store_root, prune_orphaned_local_store_entries,
+    prune_shared_workspace_virtual_store, prune_shared_workspace_virtual_store_with_scan,
+    read_virtual_store_id, reconcile_shared_workspace_hidden_fallback,
+    reconcile_shared_workspace_hidden_fallback_with_cache,
     reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
     resolve_installed_virtual_store_root, resolve_virtual_store_root,
     restore_pristine_project_package_dir,
@@ -108,6 +109,17 @@ use self::reconcile::{
     cleanup_v1_state, create_root_symlinks, create_self_ref, ensure_node_modules_dir_with_status,
     ensure_real_dir,
 };
+
+/// Cached immutable object flags forwarded from [`lpm_store::v2::ReusableObject`]
+/// so project-local linking avoids a second `<sri>.json` read on warm hits and
+/// hidden-fallback reconciliation can skip `package.json` scans for packages
+/// without `peerDependenciesMeta`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WarmObjectHints {
+    pub readonly_files: bool,
+    pub clean_package_root: bool,
+    pub no_optional_peers: bool,
+}
 
 /// One LinkTarget plus the source SRI needed to resolve its v2 object
 /// directory. The install pipeline carries the SRI via
@@ -136,6 +148,9 @@ pub struct V2Target {
     /// Warm cache paths cannot construct this value, so they leave it empty
     /// and use populate-time object validation.
     pub fresh_object: Option<ExtractedObject>,
+    /// Object record hints captured during warm validation so `populate_project_link_entry`
+    /// does not re-open `<sri>.json`.
+    pub warm_object_hints: Option<WarmObjectHints>,
 }
 
 /// Pre-computed plan handed across the three-phase v2 link API
@@ -206,6 +221,13 @@ pub struct LinkPlanV2 {
     /// the per-member additive hidden-fallback pass and let the single
     /// pre-commit `reconcile_shared_workspace_hidden_fallback` pass write it.
     pub defer_hidden_fallback: bool,
+    /// When `true`, the caller single-flights every `(virtual_store_root, graph_key)`
+    /// across workspace members so fresh shared virtual stores can safely stage
+    /// directly into `final_dir` without `.tmp-stage-*` + `rename`.
+    pub single_flight_shared_store: bool,
+    /// When `true`, the shared workspace virtual store was freshly created for
+    /// this install run (even if a sibling member created the directory first).
+    pub shared_store_created_fresh: bool,
 }
 
 impl LinkPlanV2 {
@@ -231,12 +253,27 @@ impl LinkPlanV2 {
         Ok(self)
     }
 
-    fn ensure_store_ready(&self) -> Result<project_store::VirtualStoreReadyState, LpmError> {
+    fn ensure_store_ready(
+        &self,
+        store: &Store,
+    ) -> Result<project_store::VirtualStoreReadyState, LpmError> {
         let mut ready = self
             .virtual_store_ready
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = *ready {
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        if let Some(mut state) = *ready {
+            #[cfg(windows)]
+            if state.windows_refs_capable.is_none() {
+                let objects_root = store.paths().objects_root();
+                if objects_root.exists() {
+                    state.windows_refs_capable = Some(lpm_store::v2::windows_pair_supports_refs(
+                        &objects_root,
+                        &self.virtual_store_root,
+                    ));
+                    *ready = Some(state);
+                }
+            }
             return Ok(state);
         }
         let created_fresh = project_store::ensure_virtual_store_ready(
@@ -244,10 +281,25 @@ impl LinkPlanV2 {
             &self.virtual_store_root,
             !self.is_shared_workspace_store,
         )?;
-        let state =
-            project_store::VirtualStoreReadyState::probe(&self.virtual_store_root, created_fresh);
+        let state = project_store::VirtualStoreReadyState::probe(
+            &self.virtual_store_root,
+            store,
+            created_fresh,
+        );
         *ready = Some(state);
         Ok(state)
+    }
+
+    /// Allow direct-into-final-dir staging on a freshly created shared workspace
+    /// virtual store when the caller single-flights every `(virtual_store_root, graph_key)`.
+    pub fn with_shared_store_direct_stage(
+        mut self,
+        single_flight: bool,
+        created_fresh: bool,
+    ) -> Self {
+        self.single_flight_shared_store = single_flight;
+        self.shared_store_created_fresh = created_fresh;
+        self
     }
 
     fn key_is_unique_in_plan(&self, key_dir_name: &str) -> bool {
@@ -535,7 +587,7 @@ pub fn finalize_existing_link_entries_with_compatibility_bin_names(
         linker_mode,
         compatibility_bin_names,
     )?;
-    finalize_existing_link_entries_with_plan(project_dir, plan, store, self_package_name)
+    finalize_existing_link_entries_with_plan(project_dir, &plan, store, self_package_name)
 }
 
 /// Recreate only the project-side v2 wiring for link entries that already
@@ -555,19 +607,18 @@ pub fn finalize_existing_link_entries_with_authoritative_peer_context_and_compat
         linker_mode,
         compatibility_bin_names,
     )?;
-    finalize_existing_link_entries_with_plan(project_dir, plan, store, self_package_name)
+    finalize_existing_link_entries_with_plan(project_dir, &plan, store, self_package_name)
 }
 
 pub fn finalize_existing_link_entries_with_plan(
     project_dir: &Path,
-    plan: LinkPlanV2,
+    plan: &LinkPlanV2,
     store: &Store,
     self_package_name: Option<&str>,
 ) -> Result<LinkResult, LpmError> {
-    let materialized = existing_link_entry_packages(&plan, store)?;
+    let materialized = existing_link_entry_packages(plan, store)?;
     let skipped = plan.augmented_targets.len();
-    let finalize =
-        link_v2_finalize_inner(project_dir, &plan, store, self_package_name, true, true)?;
+    let finalize = link_v2_finalize_inner(project_dir, plan, store, self_package_name, true, true)?;
 
     Ok(LinkResult {
         linked: 0,
@@ -769,6 +820,8 @@ fn link_v2_prepare_inner(
         defer_store_pruning: false,
         defer_script_detach: false,
         defer_hidden_fallback: false,
+        single_flight_shared_store: false,
+        shared_store_created_fresh: false,
     })
 }
 
@@ -866,9 +919,11 @@ fn link_v2_one_inner(
         version = %target.target.version,
     )
     .entered();
-    let ready_state = plan.ensure_store_ready()?;
-    let direct_stage_eligible = ready_state.created_fresh
-        && !plan.is_shared_workspace_store
+    let ready_state = plan.ensure_store_ready(store)?;
+    let store_created_fresh = ready_state.created_fresh
+        || (plan.is_shared_workspace_store && plan.shared_store_created_fresh);
+    let direct_stage_eligible = store_created_fresh
+        && (!plan.is_shared_workspace_store || plan.single_flight_shared_store)
         && post_stage.is_none()
         && !force_restage
         && !store.force_reverify()
@@ -1120,8 +1175,26 @@ fn link_v2_finalize_inner(
     .entered();
     let augmented_slice = &plan.augmented_targets[..];
     let stage_timer = std::time::Instant::now();
+    if augmented_slice.is_empty()
+        && self_package_name.is_none()
+        && project_dir.join("node_modules").symlink_metadata().is_err()
+    {
+        cleanup_v1_state(project_dir)?;
+        if flush_warm_index {
+            store.flush_warm_link_index();
+        }
+        return Ok(LinkV2FinalizeResult {
+            symlinked: 0,
+            bin_count: 0,
+            self_referenced: false,
+            reconcile_ms: stage_timer.elapsed().as_millis(),
+            root_symlinks_ms: 0,
+            compatibility_ms: 0,
+            bin_shims_ms: 0,
+        });
+    }
     let (_nm, finalize_fresh_nm) = ensure_node_modules_dir_with_status(project_dir)?;
-    plan.ensure_store_ready()?;
+    let ready_state = plan.ensure_store_ready(store)?;
     let fresh_node_modules =
         finalize_fresh_nm || project_store::node_modules_has_only_virtual_store(project_dir);
     cleanup_v1_state(project_dir)?;
@@ -1132,7 +1205,7 @@ fn link_v2_finalize_inner(
             self_package_name,
         )?;
     }
-    if !plan.is_shared_workspace_store && !plan.defer_store_pruning {
+    if !plan.is_shared_workspace_store && !plan.defer_store_pruning && !ready_state.created_fresh {
         let active_keys: HashSet<&str> = augmented_slice
             .iter()
             .filter_map(|v2t| plan.key_map.get_for(v2t).map(|k| k.dir_name()))

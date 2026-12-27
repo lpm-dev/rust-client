@@ -382,6 +382,7 @@ pub(super) fn build_v2_targets(
             project_scope: scopes.scope(&instance_id, target)?,
             verified_object_integrity: None,
             fresh_object: None,
+            warm_object_hints: None,
         });
     }
 
@@ -595,6 +596,7 @@ pub(super) fn relink_bins_after_lifecycle_build(
     compatibility_bin_names: &[String],
     store_version: lpm_store::StoreVersion,
     authoritative_peer_context: bool,
+    existing_v2_plan: Option<&lpm_linker::v2::LinkPlanV2>,
 ) -> Result<usize, LpmError> {
     let result = if store_version.uses_virtual_store() {
         let store_v2 = lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
@@ -602,26 +604,35 @@ pub(super) fn relink_bins_after_lifecycle_build(
             store_version,
             object_integrity_policy,
         );
-        let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
-        let base_plan = if authoritative_peer_context {
-            lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
-                project_dir,
-                v2_targets,
-                &store_v2,
-                linker_mode,
-                compatibility_bin_names,
-            )?
+        let prepared_plan;
+        let plan = if let Some(existing_plan) = existing_v2_plan {
+            existing_plan
         } else {
-            lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
+            let v2_targets = build_v2_targets(project_dir, packages, link_targets)?;
+            let base_plan = if authoritative_peer_context {
+                lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context_and_compatibility_bin_names(
+                    project_dir,
+                    v2_targets,
+                    &store_v2,
+                    linker_mode,
+                    compatibility_bin_names,
+                )?
+            } else {
+                lpm_linker::v2::link_v2_prepare_with_compatibility_bin_names(
+                    project_dir,
+                    v2_targets,
+                    &store_v2,
+                    linker_mode,
+                    compatibility_bin_names,
+                )?
+            };
+            prepared_plan = crate::linker_config::configure_link_plan_for_project(
                 project_dir,
-                v2_targets,
-                &store_v2,
-                linker_mode,
-                compatibility_bin_names,
-            )?
+                base_plan,
+                true,
+            )?;
+            &prepared_plan
         };
-        let plan =
-            crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
         let is_shared = plan.is_shared_workspace_store;
         let finalized = lpm_linker::v2::finalize_existing_link_entries_with_plan(
             project_dir,
@@ -1095,6 +1106,7 @@ pub(super) struct OnlineLinkPhaseInput<'a> {
     pub(super) current_patches: &'a HashMap<String, PatchedDependencyEntry>,
     pub(super) current_lockfile_patches: &'a lpm_lockfile::LockfilePatches,
     pub(super) require_locked_applied_patches: bool,
+    pub(super) unified_optional_peer_ids: &'a HashSet<lpm_common::PackageInstanceId>,
 }
 
 pub(super) struct OnlineLinkPhaseResult {
@@ -1122,6 +1134,7 @@ pub(super) async fn prepare_v2_link_tasks(
     v2_link_task_timings: &mut V2LinkTaskTimings,
     slow_package_timings: &mut SlowPackageTimings,
     timing_detail_mode: TimingDetailMode,
+    unified_optional_peer_ids: &HashSet<lpm_common::PackageInstanceId>,
 ) -> Result<PreparedV2LinkTasks, LpmError> {
     let mut materialized = Vec::with_capacity(handles.len());
     let mut linked_count = 0usize;
@@ -1146,7 +1159,12 @@ pub(super) async fn prepare_v2_link_tasks(
                 task.waits,
             );
         }
-        if task.freshly_populated {
+        if task.freshly_populated
+            && task
+                .materialized
+                .instance_id
+                .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+        {
             linked_count += 1;
         }
         materialized.push(task.materialized);
@@ -1187,6 +1205,7 @@ pub(super) async fn run_online_link_phase(
         current_patches,
         current_lockfile_patches,
         require_locked_applied_patches,
+        unified_optional_peer_ids,
     } = input;
 
     validate_store_graph_compatibility(packages, store_version)?;
@@ -1246,13 +1265,21 @@ pub(super) async fn run_online_link_phase(
                         v2_link_task_timings,
                         slow_package_timings,
                         timing_detail_mode,
+                        unified_optional_peer_ids,
                     )
                     .await?
                 }
             };
             await_ms = prepared.await_ms;
             let link_finalize_start = Instant::now();
-            let target_total = plan.augmented_targets.len();
+            let target_total = if unified_optional_peer_ids.is_empty() {
+                plan.augmented_targets.len()
+            } else {
+                plan.augmented_targets
+                    .iter()
+                    .filter(|target| !unified_optional_peer_ids.contains(&target.instance_id))
+                    .count()
+            };
             // Run `link_v2_finalize` inline via `block_in_place` (on multi-thread
             // runtimes) instead of `spawn_blocking`: if a sibling workspace member
             // fails and calls `in_flight.abort_all()`, `spawn_blocking` would keep
@@ -1744,6 +1771,11 @@ pub(super) async fn run_link_and_finish(
         .await
         {
             Ok(report) => {
+                if (report.built_any_packages() || report.covered_any_packages())
+                    && let Some(coordinator) = super::workspace_materialization::current()
+                {
+                    coordinator.note_dependency_script_ran();
+                }
                 auto_build_report = report;
             }
             Err(e) => {
@@ -1791,6 +1823,7 @@ pub(super) async fn run_link_and_finish(
             compatibility_bin_names,
             store_version,
             authoritative_peer_context,
+            None,
         )?;
         link_result.bin_linked = relinked_bins;
         // The relink after the build reconciled node_modules, which drops

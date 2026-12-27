@@ -1,8 +1,54 @@
 use crate::platform::create_fs_symlink;
 use lpm_common::LpmError;
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::path::PathBuf;
+
+#[cfg(any(target_os = "linux", windows))]
+struct IntraPkgHelperSlots {
+    count: usize,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl IntraPkgHelperSlots {
+    fn active_counter() -> &'static std::sync::atomic::AtomicUsize {
+        static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        &ACTIVE
+    }
+
+    fn acquire(desired: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        if desired == 0 {
+            return Self { count: 0 };
+        }
+        let max_helpers = lpm_common::resources::effective_cpu_count().clamp(2, 8);
+        let counter = Self::active_counter();
+        let mut acquired = 0usize;
+        while acquired < desired {
+            let current = counter.load(Ordering::Relaxed);
+            if current >= max_helpers {
+                break;
+            }
+            let take = (desired - acquired).min(max_helpers - current);
+            if counter
+                .compare_exchange_weak(current, current + take, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                acquired += take;
+            }
+        }
+        Self { count: acquired }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl Drop for IntraPkgHelperSlots {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            Self::active_counter().fetch_sub(self.count, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
 
 /// Materialize a `Source::Directory`
 /// (file: directory dep) into the consumer's `.lpm/<wrapper>/...`
@@ -172,7 +218,7 @@ pub(crate) struct ProjectMaterializeHints {
     pub(crate) source_known_readonly: bool,
     /// True when the global store object has no internal `.lpm-*`/`.integrity`
     /// markers inside its tree and (on macOS) already carries `0o755` root mode.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) clean_package_root: bool,
     #[cfg(target_os = "linux")]
     pub(crate) linux_dst_dev: Option<u64>,
@@ -180,6 +226,8 @@ pub(crate) struct ProjectMaterializeHints {
     pub(crate) linux_dst_supports_reflink: Option<bool>,
     #[cfg(target_os = "linux")]
     pub(crate) linux_euid: Option<libc::uid_t>,
+    #[cfg(windows)]
+    pub(crate) windows_refs_capable: Option<bool>,
 }
 
 /// Materialize a package tree from the global store into a project-local
@@ -222,28 +270,242 @@ pub(crate) fn materialize_project_package_dir(
             hints,
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        #[cfg(windows)]
-        let (windows_hardlinks, windows_verify_immutable) = (
+        materialize_project_package_dir_windows(
+            src,
+            dst,
             allow_hardlinks,
-            allow_hardlinks && !hints.source_known_readonly,
-        );
-        #[cfg(not(windows))]
-        let (windows_hardlinks, windows_verify_immutable) = {
-            let _ = allow_hardlinks;
-            (false, false)
-        };
+            warm_source,
+            excluded_root_names,
+            hints,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = allow_hardlinks;
         materialize_dir_recursive_with_hints(
             src,
             dst,
-            windows_hardlinks,
-            windows_verify_immutable,
+            false,
+            false,
             warm_source,
             excluded_root_names,
             hints.clean_package_root,
         )
     }
+}
+
+#[cfg(windows)]
+fn materialize_project_package_dir_windows(
+    src: &Path,
+    dst: &Path,
+    allow_hardlinks: bool,
+    warm_source: bool,
+    excluded_root_names: &[&str],
+    hints: ProjectMaterializeHints,
+) -> Result<(), LpmError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone, Copy)]
+    struct WinWalkCfg<'a> {
+        windows_verify_immutable: bool,
+        warm_source: bool,
+        refs_capable: bool,
+        allow_hardlinks: &'a AtomicBool,
+    }
+
+    fn process_single_dir_win(
+        src: &Path,
+        dst: &Path,
+        cfg: WinWalkCfg<'_>,
+        excluded_root_names: &[&str],
+        create_parents: bool,
+    ) -> Result<Vec<(PathBuf, PathBuf)>, LpmError> {
+        if create_parents {
+            std::fs::create_dir_all(dst)?;
+        } else {
+            match std::fs::create_dir(dst) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(dst)?;
+                    if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+                        return Err(error.into());
+                    }
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut subdirs = Vec::new();
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let file_name = entry.file_name();
+            if !excluded_root_names.is_empty()
+                && file_name
+                    .to_str()
+                    .is_some_and(|name| excluded_root_names.contains(&name))
+            {
+                continue;
+            }
+            let src_path = entry.path();
+            let dst_path = dst.join(file_name);
+            let file_type = entry.file_type()?;
+            if file_type.is_dir() {
+                subdirs.push((src_path, dst_path));
+            } else if file_type.is_symlink() {
+                return Err(LpmError::Store(format!(
+                    "refusing to follow symlink while linking package store entry: {}",
+                    src_path.display()
+                )));
+            } else if file_type.is_file() {
+                let can_try_hardlink = cfg.allow_hardlinks.load(Ordering::Relaxed);
+                let entry_meta = (cfg.refs_capable
+                    || (can_try_hardlink && cfg.windows_verify_immutable))
+                    .then(|| entry.metadata().ok())
+                    .flatten();
+                let known_len = entry_meta.as_ref().map(|m| m.len());
+                let file_can_hardlink = can_try_hardlink
+                    && (!cfg.windows_verify_immutable
+                        || (entry_meta
+                            .as_ref()
+                            .is_some_and(|m| !m.permissions().readonly())
+                            && !lpm_common::windows_file_is_writable_nofollow(&src_path)));
+                if !file_can_hardlink {
+                    copy_regular_file(
+                        &src_path,
+                        &dst_path,
+                        cfg.warm_source,
+                        cfg.refs_capable,
+                        known_len,
+                    )?;
+                } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
+                    let is_cross_device = e.kind() == std::io::ErrorKind::CrossesDevices;
+                    if is_cross_device {
+                        cfg.allow_hardlinks.store(false, Ordering::Relaxed);
+                    }
+                    tracing::trace!(
+                        src = %src_path.display(),
+                        dst = %dst_path.display(),
+                        error = %e,
+                        "link_dir_recursive: hardlink failed, falling back to copy",
+                    );
+                    copy_regular_file(
+                        &src_path,
+                        &dst_path,
+                        false,
+                        cfg.refs_capable && !is_cross_device,
+                        known_len,
+                    )?;
+                }
+            }
+        }
+        Ok(subdirs)
+    }
+
+    fn walk_subtree_win(
+        start_src: PathBuf,
+        start_dst: PathBuf,
+        cfg: WinWalkCfg<'_>,
+    ) -> Result<(), LpmError> {
+        let mut stack = vec![(start_src, start_dst)];
+        while let Some((src_dir, dst_dir)) = stack.pop() {
+            let subdirs = process_single_dir_win(&src_dir, &dst_dir, cfg, &[], false)?;
+            for pair in subdirs {
+                stack.push(pair);
+            }
+        }
+        Ok(())
+    }
+
+    std::fs::create_dir_all(dst)?;
+    let refs_capable = hints
+        .windows_refs_capable
+        .unwrap_or_else(|| lpm_store::v2::windows_pair_supports_refs(src, dst));
+    let effective_hardlinks = allow_hardlinks && !refs_capable;
+    let allow_hardlinks_atomic = AtomicBool::new(effective_hardlinks);
+    let cfg = WinWalkCfg {
+        windows_verify_immutable: effective_hardlinks && !hints.source_known_readonly,
+        warm_source,
+        refs_capable,
+        allow_hardlinks: &allow_hardlinks_atomic,
+    };
+
+    let depth1 = process_single_dir_win(src, dst, cfg, excluded_root_names, false)?;
+    if depth1.is_empty() {
+        return Ok(());
+    }
+
+    let mut work_roots: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if depth1.len() >= 6 {
+        work_roots = depth1;
+    } else {
+        for (child_src, child_dst) in depth1 {
+            let depth2 = process_single_dir_win(&child_src, &child_dst, cfg, &[], false)?;
+            work_roots.extend(depth2);
+        }
+    }
+    if work_roots.is_empty() {
+        return Ok(());
+    }
+
+    const INTRA_PKG_PARALLEL_MIN_SUBDIRS: usize = 6;
+    let desired_helpers = if work_roots.len() >= INTRA_PKG_PARALLEL_MIN_SUBDIRS {
+        lpm_common::resources::effective_cpu_count()
+            .clamp(1, 4)
+            .min(work_roots.len())
+            .saturating_sub(1)
+    } else {
+        0
+    };
+    let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
+    if helper_slots.count == 0 {
+        for (sub_src, sub_dst) in work_roots {
+            walk_subtree_win(sub_src, sub_dst, cfg)?;
+        }
+        return Ok(());
+    }
+
+    let queue = std::sync::Mutex::new(work_roots);
+    let first_error: std::sync::Mutex<Option<LpmError>> = std::sync::Mutex::new(None);
+    let failed = AtomicBool::new(false);
+    let drain_queue = || {
+        loop {
+            if failed.load(Ordering::Relaxed) {
+                break;
+            }
+            let next = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop();
+            let Some((sub_src, sub_dst)) = next else {
+                break;
+            };
+            if let Err(err) = walk_subtree_win(sub_src, sub_dst, cfg) {
+                failed.store(true, Ordering::Relaxed);
+                let mut slot = first_error
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if slot.is_none() {
+                    *slot = Some(err);
+                }
+                break;
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 0..helper_slots.count {
+            let _ = std::thread::Builder::new().spawn_scoped(scope, drain_queue);
+        }
+        drain_queue();
+    });
+    drop(helper_slots);
+    if let Some(err) = first_error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -591,14 +853,16 @@ fn materialize_project_package_dir_linux(
     }
 
     const INTRA_PKG_PARALLEL_MIN_SUBDIRS: usize = 6;
-    let worker_count = if work_roots.len() >= INTRA_PKG_PARALLEL_MIN_SUBDIRS {
+    let desired_helpers = if work_roots.len() >= INTRA_PKG_PARALLEL_MIN_SUBDIRS {
         lpm_common::resources::effective_cpu_count()
             .clamp(1, 4)
             .min(work_roots.len())
+            .saturating_sub(1)
     } else {
-        1
+        0
     };
-    if worker_count <= 1 {
+    let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
+    if helper_slots.count == 0 {
         for (sub_src, sub_dst) in work_roots {
             walk_subtree_bounded_fds(sub_src, sub_dst, cfg)?;
         }
@@ -634,13 +898,14 @@ fn materialize_project_package_dir_linux(
         }
     };
     std::thread::scope(|scope| {
-        for _ in 1..worker_count {
+        for _ in 0..helper_slots.count {
             let _ = std::thread::Builder::new().spawn_scoped(scope, drain_queue);
         }
         // Always execute work on the current thread too, so if OS thread
         // creation fails under a low container PID limit we still drain cleanly.
         drain_queue();
     });
+    drop(helper_slots);
     if let Some(err) = first_error
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

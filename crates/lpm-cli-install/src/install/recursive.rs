@@ -1096,8 +1096,44 @@ async fn run_selected_workspace_install(
             .then(|| client.clone_with_metadata_memory_cache());
         let client = workspace_client.as_ref().unwrap_or(client);
         let workspace_root = workspace.root.clone();
+        materialization_coordinator.set_workspace_root(workspace_root.clone());
         let shared_root_route_table =
             super::source_resolution::load_install_route_table(&workspace_root, client).ok();
+        if lockfile_replay_ready
+            && targets.len() > 1
+            && options.omit_policy.is_default()
+            && !crate::linker_config::resolve_effective_strict_hoist_for_project(&workspace_root)
+            && let (Some(existing_lockfile), Some(route_table)) = (
+                workspace_lockfile_coordinator.existing_lockfile(),
+                shared_root_route_table.as_ref(),
+            )
+            && let Ok(dependency_engine_policy) =
+                crate::engine_check::prepare_dependency_policy_in_context(
+                    &workspace_root,
+                    &workspace_root,
+                    options.no_engine_strict,
+                    options.json_output,
+                    crate::engine_check::NodeVersionReuse::recorded(
+                        super::state::observed_node_from_install_state(&workspace_root),
+                    ),
+                )
+        {
+            let active_importers: Vec<(&str, &Path)> = targets
+                .iter()
+                .map(|target| (target.importer.as_str(), target.path.as_path()))
+                .collect();
+            let gate_stats = super::GateStats::default();
+            if let Some(index) = super::optional_peer_unification::WorkspaceOptionalPeerIndex::from_workspace_lockfile(
+                existing_lockfile,
+                &active_importers,
+                route_table,
+                client,
+                &gate_stats,
+                &dependency_engine_policy,
+            ) {
+                materialization_coordinator.publish_optional_peer_index(index);
+            }
+        }
         let lpm_root = lpm_common::LpmRoot::from_env()?;
         let locked_integrities = &workspace_lockfile_coordinator.locked_integrities;
         let options = Arc::new(options);
@@ -1170,6 +1206,7 @@ async fn run_selected_workspace_install(
                     ))
                 })?;
                 let _ = lpm_linker::v2::ensure_virtual_store_id(&root_lpm)?;
+                materialization_coordinator.mark_shared_virtual_store_created_fresh(&root_lpm);
                 Some(root_had_node_modules)
             } else {
                 let _ = lpm_linker::v2::ensure_virtual_store_id(&root_lpm)?;
@@ -1557,10 +1594,21 @@ async fn run_selected_workspace_install(
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
         let (reconciled_hidden_fallback, shared_workspace_scan) =
             if !dedupe_skip_workspace_mutation {
-                match reconcile_workspace_hidden_fallback_before_commit_with_scan(
+                let in_memory_fallback = materialization_coordinator.take_shared_fallback_entries();
+                // If any workspace or dependency lifecycle script ran during
+                // the workspace install, a script may have mutated a package's
+                // `package.json` (e.g. adding `optionalDependencies` or
+                // generated exports) after the pre-script `no_optional_peers`
+                // flag was cached. Fall back to the full disk scan so cached
+                // flags cannot outlive mutations.
+                let fallback_cache = (!any_script_ran.load(Ordering::Acquire)
+                    && !materialization_coordinator.any_dependency_script_ran())
+                .then_some(&in_memory_fallback);
+                match reconcile_workspace_hidden_fallback_before_commit_with_cache(
                     &workspace_root,
                     &workspace.members,
                     targets_changed_state,
+                    fallback_cache,
                 ) {
                     Ok(result) => result,
                     Err(error) => {
@@ -2618,6 +2666,7 @@ fn reconcile_workspace_hidden_fallback_with_strict_hoist(
     members: &[lpm_workspace::WorkspaceMember],
     targets_changed_state: bool,
     root_strict_hoist: bool,
+    in_memory_entries: Option<&HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>>,
 ) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
     let should_reconcile = targets_changed_state
         || (root_strict_hoist
@@ -2626,19 +2675,21 @@ fn reconcile_workspace_hidden_fallback_with_strict_hoist(
         return Ok((false, None));
     }
     let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
-    let scan = lpm_linker::v2::reconcile_shared_workspace_hidden_fallback_with_scan(
+    let scan = lpm_linker::v2::reconcile_shared_workspace_hidden_fallback_with_cache(
         workspace_root,
         &all_member_dirs,
         root_strict_hoist,
+        in_memory_entries,
     )?;
     Ok((true, scan))
 }
 
 #[inline(never)]
-fn reconcile_workspace_hidden_fallback_before_commit_with_scan(
+fn reconcile_workspace_hidden_fallback_before_commit_with_cache(
     workspace_root: &Path,
     members: &[lpm_workspace::WorkspaceMember],
     targets_changed_state: bool,
+    in_memory_entries: Option<&HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>>,
 ) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
     let root_strict_hoist =
         crate::linker_config::resolve_effective_strict_hoist_for_project(workspace_root);
@@ -2647,6 +2698,7 @@ fn reconcile_workspace_hidden_fallback_before_commit_with_scan(
         members,
         targets_changed_state,
         root_strict_hoist,
+        in_memory_entries,
     )
 }
 
@@ -2657,12 +2709,15 @@ fn reconcile_workspace_hidden_fallback_before_commit(
     members: &[lpm_workspace::WorkspaceMember],
     targets_changed_state: bool,
 ) -> Result<bool, LpmError> {
-    Ok(reconcile_workspace_hidden_fallback_before_commit_with_scan(
-        workspace_root,
-        members,
-        targets_changed_state,
-    )?
-    .0)
+    Ok(
+        reconcile_workspace_hidden_fallback_before_commit_with_cache(
+            workspace_root,
+            members,
+            targets_changed_state,
+            None,
+        )?
+        .0,
+    )
 }
 
 #[inline(never)]
@@ -2676,6 +2731,7 @@ fn restore_workspace_hidden_fallback_on_rollback(
         members,
         true,
         pre_install_root_strict_hoist,
+        None,
     )?
     .0)
 }

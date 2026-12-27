@@ -341,20 +341,24 @@ pub fn ensure_virtual_store_id(virtual_store_root: &Path) -> Result<String, LpmE
 pub(super) struct VirtualStoreReadyState {
     pub(super) created_fresh: bool,
     pub(super) import_method_allows_hardlinks: bool,
+    pub(super) needs_volume_populate_cap: bool,
     #[cfg(target_os = "linux")]
     pub(super) linux_dst_dev: Option<u64>,
     #[cfg(target_os = "linux")]
     pub(super) linux_dst_supports_reflink: Option<bool>,
     #[cfg(target_os = "linux")]
     pub(super) linux_euid: Option<libc::uid_t>,
+    #[cfg(windows)]
+    pub(super) windows_refs_capable: Option<bool>,
 }
 
 impl VirtualStoreReadyState {
-    pub(super) fn probe(virtual_store_root: &Path, created_fresh: bool) -> Self {
+    pub(super) fn probe(virtual_store_root: &Path, store: &Store, created_fresh: bool) -> Self {
         #[cfg(any(target_os = "linux", windows))]
         let import_method_allows_hardlinks = package_import_method_allows_hardlinks();
         #[cfg(not(any(target_os = "linux", windows)))]
         let import_method_allows_hardlinks = false;
+        let needs_volume_populate_cap = Store::path_needs_project_populate_cap(virtual_store_root);
         #[cfg(target_os = "linux")]
         let (linux_dst_dev, linux_dst_supports_reflink, linux_euid) = {
             use std::os::unix::fs::MetadataExt as _;
@@ -366,17 +370,27 @@ impl VirtualStoreReadyState {
             let euid = Some(unsafe { libc::geteuid() });
             (dst_dev, reflink, euid)
         };
-        #[cfg(not(target_os = "linux"))]
-        let _ = virtual_store_root;
+        #[cfg(windows)]
+        let windows_refs_capable = {
+            let objects_root = store.paths().objects_root();
+            objects_root.exists().then(|| {
+                lpm_store::v2::windows_pair_supports_refs(&objects_root, virtual_store_root)
+            })
+        };
+        #[cfg(not(windows))]
+        let _ = store;
         Self {
             created_fresh,
             import_method_allows_hardlinks,
+            needs_volume_populate_cap,
             #[cfg(target_os = "linux")]
             linux_dst_dev,
             #[cfg(target_os = "linux")]
             linux_dst_supports_reflink,
             #[cfg(target_os = "linux")]
             linux_euid,
+            #[cfg(windows)]
+            windows_refs_capable,
         }
     }
 }
@@ -898,12 +912,155 @@ pub(super) fn populate_project_link_entry(
         });
     }
 
+    // Prepare all read-only source metadata BEFORE acquiring the volume-wide
+    // populate permit so APFS/Btrfs mutator slots are never held across
+    // `<sri>.json` / `package.json` / `lstat` probes.
+    struct PreparedMaterialization {
+        source_dir: PathBuf,
+        warm_source: bool,
+        clean_package_root: bool,
+        allow_hardlinks: bool,
+        materialize_hints: crate::materialize::ProjectMaterializeHints,
+    }
+    let prepared_mat = if v2t.target.materialization != Materialization::LinkedDirectory {
+        let source_dir = resolve_package_source_dir(store, v2t)?;
+        let warm_source = v2t.fresh_object.is_none();
+        let fresh_flags = if v2t.target.materialization == Materialization::CasBacked {
+            v2t.fresh_object
+                .as_ref()
+                .filter(|obj| obj.path() == source_dir)
+                .and_then(|obj| obj.materialization_flags())
+        } else {
+            None
+        };
+        let (record_readonly, clean_package_root) =
+            if v2t.target.materialization == Materialization::CasBacked {
+                fresh_flags
+                    .or_else(|| {
+                        v2t.warm_object_hints
+                            .map(|h| (h.readonly_files, h.clean_package_root))
+                    })
+                    .unwrap_or_else(|| store.object_materialization_flags(&v2t.source_sri))
+            } else {
+                (false, false)
+            };
+        let allow_o1_warm_immutability_probe = !store.force_reverify()
+            && store.object_integrity_policy() == lpm_store::v2::ObjectIntegrityPolicy::Source;
+
+        // Freshly published objects owned by this process skip per-file
+        // immutability stats directly. On warm Source-policy installs, use the
+        // `package.json` probe as a fast negative (immediately latching to copy
+        // mode if a restored cache stripped read-only permissions/DACLs), while
+        // still retaining per-file immutability checks during materialization
+        // so a partially restored writable file is never hardlinked into the
+        // shared global store (DECISIONS.md #10).
+        #[cfg(target_os = "linux")]
+        let (source_known_readonly, restored_cache_writable) = if record_readonly {
+            if fresh_flags.is_some() {
+                (true, false)
+            } else if allow_o1_warm_immutability_probe {
+                use std::os::unix::fs::PermissionsExt as _;
+                let pkg_immutable = source_dir
+                    .join("package.json")
+                    .symlink_metadata()
+                    .is_ok_and(|m| {
+                        m.file_type().is_file() && (m.permissions().mode() & 0o222) == 0
+                    });
+                (false, !pkg_immutable)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+        #[cfg(windows)]
+        let (source_known_readonly, restored_cache_writable) =
+            if record_readonly {
+                if v2t.fresh_object.as_ref().is_some_and(|obj| {
+                    obj.path() == source_dir && obj.was_published_by_this_process()
+                }) {
+                    (true, false)
+                } else if allow_o1_warm_immutability_probe {
+                    let pkg_json = source_dir.join("package.json");
+                    let pkg_immutable = pkg_json
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.file_type().is_file() && !m.permissions().readonly())
+                        && !lpm_common::windows_file_is_writable_nofollow(&pkg_json);
+                    (false, !pkg_immutable)
+                } else {
+                    (false, false)
+                }
+            } else {
+                (false, false)
+            };
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let (source_known_readonly, restored_cache_writable) = {
+            let _ = (
+                record_readonly,
+                fresh_flags,
+                allow_o1_warm_immutability_probe,
+            );
+            (false, false)
+        };
+
+        #[cfg(target_os = "linux")]
+        let allow_hardlinks = !restored_cache_writable
+            && v2t.target.materialization == Materialization::CasBacked
+            && post_stage.is_none()
+            && v2t.target.patch_fingerprint.is_none()
+            && v2t.project_scope.is_none()
+            && ready_state.import_method_allows_hardlinks
+            && (defer_script_detach || !package_has_lifecycle_scripts(&source_dir));
+        #[cfg(windows)]
+        let allow_hardlinks = record_readonly
+            && !restored_cache_writable
+            && v2t.target.materialization == Materialization::CasBacked
+            && post_stage.is_none()
+            && v2t.target.patch_fingerprint.is_none()
+            && v2t.project_scope.is_none()
+            && ready_state.import_method_allows_hardlinks
+            && (defer_script_detach || !package_has_lifecycle_scripts(&source_dir));
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let allow_hardlinks = {
+            let _ = (
+                restored_cache_writable,
+                defer_script_detach,
+                ready_state.import_method_allows_hardlinks,
+            );
+            false
+        };
+        let materialize_hints = crate::materialize::ProjectMaterializeHints {
+            source_known_readonly,
+            clean_package_root,
+            #[cfg(target_os = "linux")]
+            linux_dst_dev: ready_state.linux_dst_dev,
+            #[cfg(target_os = "linux")]
+            linux_dst_supports_reflink: ready_state.linux_dst_supports_reflink,
+            #[cfg(target_os = "linux")]
+            linux_euid: ready_state.linux_euid,
+            #[cfg(windows)]
+            windows_refs_capable: (v2t.target.materialization == Materialization::CasBacked)
+                .then_some(ready_state.windows_refs_capable)
+                .flatten(),
+        };
+        Some(PreparedMaterialization {
+            source_dir,
+            warm_source,
+            clean_package_root,
+            allow_hardlinks,
+            materialize_hints,
+        })
+    } else {
+        None
+    };
+
     // Bound concurrent filesystem mutators on APFS and Btrfs where kernel-level
     // directory/transaction locks degrade throughput above the per-volume cap.
-    let _volume_permit = store.acquire_project_populate_permit(store_root);
+    let _volume_permit =
+        Store::acquire_project_populate_permit_if(ready_state.needs_volume_populate_cap);
 
-    // On a freshly created standalone `.lpm/` directory with no post-stage hook
-    // and unique claimed graph key, stage directly into `final_dir` to save
+    // On a freshly created `.lpm/` directory with no post-stage hook and unique
+    // single-flight claimed graph key, stage directly into `final_dir` to save
     // `.tmp-stage-*` mkdir + rename syscalls per package.
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let direct_stage = direct_stage_eligible && std::fs::create_dir(&final_dir).is_ok();
@@ -953,156 +1110,88 @@ pub(super) fn populate_project_link_entry(
         })?;
     }
 
-    let (post_stage_used, adopted_preclone, preclone_wait_ns) =
-        if v2t.target.materialization == Materialization::LinkedDirectory {
-            #[cfg(unix)]
-            {
-                let link_parent = staging_pkg_dir.parent().unwrap_or(&staging_nm);
-                // Compute the relative path against the canonicalized final published
-                // parent directory so symlinked project ancestors (`/var` -> `/private/var`)
-                // never produce broken `../` chains.
-                let canon_store_root = store_root
-                    .canonicalize()
-                    .unwrap_or_else(|_| store_root.to_path_buf());
-                let final_pkg_path = canon_store_root
-                    .join(key.dir_name())
-                    .join("node_modules")
-                    .join(&v2t.target.name);
-                let final_parent = final_pkg_path
-                    .parent()
-                    .map_or_else(|| link_parent.to_path_buf(), Path::to_path_buf);
-                let rel_target = pathdiff::diff_paths(&v2t.target.store_path, &final_parent)
-                    .filter(|rel| {
-                        lpm_common::link_targets_equivalent(
-                            rel,
-                            &final_pkg_path,
-                            &v2t.target.store_path,
-                        )
-                    })
-                    .unwrap_or_else(|| v2t.target.store_path.clone());
-                std::os::unix::fs::symlink(&rel_target, &staging_pkg_dir).map_err(|e| {
-                    LpmError::Store(format!(
-                        "project-local virtual store: failed to link directory {} -> {}: {e}",
-                        staging_pkg_dir.display(),
-                        rel_target.display()
-                    ))
-                })?;
-            }
-            #[cfg(windows)]
-            {
-                create_dir_symlink_or_junction(&v2t.target.store_path, &staging_pkg_dir).map_err(
-                    |e| {
-                        LpmError::Store(format!(
-                            "project-local virtual store: failed to link directory {} -> {}: {e}",
-                            staging_pkg_dir.display(),
-                            v2t.target.store_path.display()
-                        ))
-                    },
-                )?;
-            }
-            (false, false, 0)
-        } else {
-            let source_dir = resolve_package_source_dir(store, v2t)?;
-            let warm_source = v2t.fresh_object.is_none();
-            let fresh_flags = if v2t.target.materialization == Materialization::CasBacked {
-                v2t.fresh_object
-                    .as_ref()
-                    .filter(|obj| obj.path() == source_dir)
-                    .and_then(|obj| obj.materialization_flags())
-            } else {
-                None
-            };
-            let (record_readonly, clean_package_root) = if v2t.target.materialization
-                == Materialization::CasBacked
-            {
-                fresh_flags.unwrap_or_else(|| store.object_materialization_flags(&v2t.source_sri))
-            } else {
-                (false, false)
-            };
-            // On Linux, only skip per-file `fstatat` mode verification when
-            // `source_dir` is THIS process's freshly published object AND its
-            // sidecar record identity still matches (`fresh_flags.is_some()`).
-            // On Windows (where `RecordFileIdentity` is unavailable), require
-            // `source_dir == obj.path() && obj.was_published_by_this_process()`;
-            // warm-disk or collided objects verify immutability per file.
-            #[cfg(target_os = "linux")]
-            let source_known_readonly = record_readonly && fresh_flags.is_some();
-            #[cfg(windows)]
-            let source_known_readonly = record_readonly
-                && v2t.fresh_object.as_ref().is_some_and(|obj| {
-                    obj.path() == source_dir && obj.was_published_by_this_process()
-                });
-            #[cfg(not(any(target_os = "linux", windows)))]
-            let source_known_readonly = {
-                let _ = (record_readonly, fresh_flags);
-                false
-            };
-            #[cfg(target_os = "linux")]
-            let allow_hardlinks = v2t.target.materialization == Materialization::CasBacked
-                && post_stage.is_none()
-                && v2t.target.patch_fingerprint.is_none()
-                && v2t.project_scope.is_none()
-                && ready_state.import_method_allows_hardlinks
-                && (defer_script_detach || !package_has_lifecycle_scripts(&source_dir));
-            #[cfg(windows)]
-            let allow_hardlinks = record_readonly
-                && v2t.target.materialization == Materialization::CasBacked
-                && post_stage.is_none()
-                && v2t.target.patch_fingerprint.is_none()
-                && v2t.project_scope.is_none()
-                && ready_state.import_method_allows_hardlinks
-                && (defer_script_detach || !package_has_lifecycle_scripts(&source_dir));
-            #[cfg(not(any(target_os = "linux", windows)))]
-            let allow_hardlinks = {
-                let _ = (
-                    defer_script_detach,
-                    ready_state.import_method_allows_hardlinks,
-                );
-                false
-            };
-            let materialize_hints = crate::materialize::ProjectMaterializeHints {
-                source_known_readonly,
-                clean_package_root,
-                #[cfg(target_os = "linux")]
-                linux_dst_dev: ready_state.linux_dst_dev,
-                #[cfg(target_os = "linux")]
-                linux_dst_supports_reflink: ready_state.linux_dst_supports_reflink,
-                #[cfg(target_os = "linux")]
-                linux_euid: ready_state.linux_euid,
-            };
-            let (adopted_preclone, preclone_wait_ns) =
-                store.try_adopt_precloned_package_dir(&source_dir, &staging_pkg_dir);
-            if adopted_preclone {
-                if !clean_package_root {
-                    for marker in STORE_INTERNAL_MARKERS {
-                        let marker_path = staging_pkg_dir.join(marker);
-                        if marker_path.symlink_metadata().is_ok() {
-                            let _ = remove_path_entry(&marker_path);
-                        }
-                    }
-                } else {
-                    let marker_path = staging_pkg_dir.join(".lpm-security.json");
+    let (post_stage_used, adopted_preclone, preclone_wait_ns) = if let Some(prepared) = prepared_mat
+    {
+        let (adopted_preclone, preclone_wait_ns) =
+            store.try_adopt_precloned_package_dir(&prepared.source_dir, &staging_pkg_dir);
+        if adopted_preclone {
+            if !prepared.clean_package_root {
+                for marker in STORE_INTERNAL_MARKERS {
+                    let marker_path = staging_pkg_dir.join(marker);
                     if marker_path.symlink_metadata().is_ok() {
                         let _ = remove_path_entry(&marker_path);
                     }
                 }
             } else {
-                crate::materialize::materialize_project_package_dir(
-                    &source_dir,
-                    &staging_pkg_dir,
-                    allow_hardlinks,
-                    warm_source,
-                    STORE_INTERNAL_MARKERS,
-                    materialize_hints,
-                )?;
+                let marker_path = staging_pkg_dir.join(".lpm-security.json");
+                if marker_path.symlink_metadata().is_ok() {
+                    let _ = remove_path_entry(&marker_path);
+                }
             }
+        } else {
+            crate::materialize::materialize_project_package_dir(
+                &prepared.source_dir,
+                &staging_pkg_dir,
+                prepared.allow_hardlinks,
+                prepared.warm_source,
+                STORE_INTERNAL_MARKERS,
+                prepared.materialize_hints,
+            )?;
+        }
 
-            let post_stage_used = post_stage.is_some();
-            if let Some(hook) = post_stage {
-                let _ = hook(&staging_pkg_dir, &source_dir)?;
-            }
-            (post_stage_used, adopted_preclone, preclone_wait_ns)
-        };
+        let post_stage_used = post_stage.is_some();
+        if let Some(hook) = post_stage {
+            let _ = hook(&staging_pkg_dir, &prepared.source_dir)?;
+        }
+        (post_stage_used, adopted_preclone, preclone_wait_ns)
+    } else {
+        #[cfg(unix)]
+        {
+            let link_parent = staging_pkg_dir.parent().unwrap_or(&staging_nm);
+            // Compute the relative path against the canonicalized final published
+            // parent directory so symlinked project ancestors (`/var` -> `/private/var`)
+            // never produce broken `../` chains.
+            let canon_store_root = store_root
+                .canonicalize()
+                .unwrap_or_else(|_| store_root.to_path_buf());
+            let final_pkg_path = canon_store_root
+                .join(key.dir_name())
+                .join("node_modules")
+                .join(&v2t.target.name);
+            let final_parent = final_pkg_path
+                .parent()
+                .map_or_else(|| link_parent.to_path_buf(), Path::to_path_buf);
+            let rel_target = pathdiff::diff_paths(&v2t.target.store_path, &final_parent)
+                .filter(|rel| {
+                    lpm_common::link_targets_equivalent(
+                        rel,
+                        &final_pkg_path,
+                        &v2t.target.store_path,
+                    )
+                })
+                .unwrap_or_else(|| v2t.target.store_path.clone());
+            std::os::unix::fs::symlink(&rel_target, &staging_pkg_dir).map_err(|e| {
+                LpmError::Store(format!(
+                    "project-local virtual store: failed to link directory {} -> {}: {e}",
+                    staging_pkg_dir.display(),
+                    rel_target.display()
+                ))
+            })?;
+        }
+        #[cfg(windows)]
+        {
+            create_dir_symlink_or_junction(&v2t.target.store_path, &staging_pkg_dir).map_err(
+                |e| {
+                    LpmError::Store(format!(
+                        "project-local virtual store: failed to link directory {} -> {}: {e}",
+                        staging_pkg_dir.display(),
+                        v2t.target.store_path.display()
+                    ))
+                },
+            )?;
+        }
+        (false, false, 0)
+    };
 
     // Create internal relative dep and peer symlinks inside `staging/node_modules/`.
     create_internal_dep_symlinks(
@@ -1664,21 +1753,30 @@ pub(super) fn collect_hidden_fallback_entries(
         let Some(key) = key_map.get_for(v2t) else {
             continue;
         };
-        let pkg_dir = virtual_store_root
-            .join(key.dir_name())
-            .join("node_modules")
-            .join(&v2t.target.name);
-        let present_deps: HashSet<&str> = v2t
-            .dependency_targets
-            .keys()
-            .chain(v2t.peer_targets.keys())
-            .map(String::as_str)
-            .collect();
-        collect_unresolved_optional_peers_for_entry(
-            &pkg_dir,
-            &present_deps,
-            &mut excluded_optional_peers,
-        );
+        let skip_optional_peer_scan = v2t.target.patch_fingerprint.is_none()
+            && v2t.target.materialization == Materialization::CasBacked
+            && (v2t.warm_object_hints.is_some_and(|h| h.no_optional_peers)
+                || v2t
+                    .fresh_object
+                    .as_ref()
+                    .is_some_and(|obj| obj.no_optional_peers()));
+        if !skip_optional_peer_scan {
+            let pkg_dir = virtual_store_root
+                .join(key.dir_name())
+                .join("node_modules")
+                .join(&v2t.target.name);
+            let present_deps: HashSet<&str> = v2t
+                .dependency_targets
+                .keys()
+                .chain(v2t.peer_targets.keys())
+                .map(String::as_str)
+                .collect();
+            collect_unresolved_optional_peers_for_entry(
+                &pkg_dir,
+                &present_deps,
+                &mut excluded_optional_peers,
+            );
+        }
         let name = v2t.target.name.as_str();
         if !is_safe_root_link_name(name) {
             continue;
@@ -1809,8 +1907,49 @@ fn write_hidden_fallback_entries(
         }
     }
 
+    #[cfg(unix)]
+    let hidden_fd = (fresh_hidden_nm || !retarget_listed)
+        .then(|| {
+            rustix::fs::open(
+                hidden_nm,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .ok()
+        })
+        .flatten();
+
     let emit_one =
         |(pkg_name, rel_target, abs_target): &(String, PathBuf, PathBuf)| -> Result<(), LpmError> {
+            #[cfg(unix)]
+            if let Some(dir_fd) = hidden_fd.as_ref() {
+                if fresh_hidden_nm {
+                    return rustix::fs::symlinkat(rel_target, dir_fd, pkg_name.as_str()).map_err(
+                        |e| {
+                            LpmError::Store(format!(
+                                "project-local virtual store: failed to symlink {}/{} -> {}: {e}",
+                                hidden_nm.display(),
+                                pkg_name,
+                                rel_target.display()
+                            ))
+                        },
+                    );
+                }
+                if !retarget_listed {
+                    return match rustix::fs::symlinkat(rel_target, dir_fd, pkg_name.as_str()) {
+                        Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
+                        Err(e) => Err(LpmError::Store(format!(
+                            "project-local virtual store: failed to symlink {}/{} -> {}: {e}",
+                            hidden_nm.display(),
+                            pkg_name,
+                            rel_target.display()
+                        ))),
+                    };
+                }
+            }
             let link_path = hidden_nm.join(pkg_name);
             if fresh_hidden_nm {
                 create_relative_dir_symlink(rel_target, abs_target, &link_path)
@@ -1988,6 +2127,17 @@ pub fn reconcile_shared_workspace_hidden_fallback(
     Ok(())
 }
 
+/// In-memory metadata for a shared workspace virtual-store entry collected
+/// during linking so pre-commit hidden-fallback reconciliation avoids re-reading
+/// `.lpm-link-meta.json` (and `package.json` when `no_optional_peers` is set).
+#[derive(Debug, Clone)]
+pub struct SharedFallbackEntryMeta {
+    pub name: String,
+    pub version: String,
+    pub no_optional_peers: bool,
+    pub present_dep_locals: Vec<String>,
+}
+
 /// Like [`reconcile_shared_workspace_hidden_fallback`], returning the scanned
 /// [`SharedWorkspaceScan`] when performed so post-commit pruning can reuse it
 /// without re-reading every workspace importer's `.manifest.json`.
@@ -1995,6 +2145,25 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_scan(
     workspace_root: &Path,
     importer_dirs: &[PathBuf],
     root_strict_hoist: bool,
+) -> Result<Option<SharedWorkspaceScan>, LpmError> {
+    reconcile_shared_workspace_hidden_fallback_with_cache(
+        workspace_root,
+        importer_dirs,
+        root_strict_hoist,
+        None,
+    )
+}
+
+/// Like [`reconcile_shared_workspace_hidden_fallback_with_scan`], reusing
+/// `in_memory_entries` (keyed by `<graph-key>` dir name) for entries already
+/// linked in this process so hidden-fallback reconciliation skips re-reading
+/// `.lpm-link-meta.json` and `package.json` from disk. Any active key absent
+/// from `in_memory_entries` falls back cleanly to on-disk reads.
+pub fn reconcile_shared_workspace_hidden_fallback_with_cache(
+    workspace_root: &Path,
+    importer_dirs: &[PathBuf],
+    root_strict_hoist: bool,
+    in_memory_entries: Option<&HashMap<String, SharedFallbackEntryMeta>>,
 ) -> Result<Option<SharedWorkspaceScan>, LpmError> {
     let shared_root = project_virtual_store_root(workspace_root);
     if !shared_root
@@ -2031,6 +2200,44 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_scan(
         .filter(|key_dir| is_safe_store_key_dir_name(key_dir))
         .collect();
     let read_one_entry = |key_dir: &str| -> Option<(SharedFallbackCandidate, Vec<String>)> {
+        let tier = if scan.root_direct_keys.contains(key_dir) {
+            2
+        } else if scan.member_direct_keys.contains(key_dir) {
+            1
+        } else {
+            0
+        };
+        if let Some(cached) = in_memory_entries.and_then(|map| map.get(key_dir))
+            && is_safe_root_link_name(&cached.name)
+            && key_dir_matches_package_name(key_dir, &cached.name)
+        {
+            let mut entry_excluded = HashSet::new();
+            if !cached.no_optional_peers {
+                let pkg_dir = shared_root
+                    .join(key_dir)
+                    .join("node_modules")
+                    .join(&cached.name);
+                let present_deps: HashSet<&str> = cached
+                    .present_dep_locals
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                collect_unresolved_optional_peers_for_entry(
+                    &pkg_dir,
+                    &present_deps,
+                    &mut entry_excluded,
+                );
+            }
+            return Some((
+                SharedFallbackCandidate {
+                    tier,
+                    version: cached.version.clone(),
+                    key_dir: key_dir.to_owned(),
+                    pkg_name: cached.name.clone(),
+                },
+                entry_excluded.into_iter().collect(),
+            ));
+        }
         let entry_dir = shared_root.join(key_dir);
         let meta = LinkMeta::read_from(&entry_dir).ok()?;
         if !is_safe_root_link_name(&meta.name) || !key_dir_matches_package_name(key_dir, &meta.name)
@@ -2041,13 +2248,6 @@ pub fn reconcile_shared_workspace_hidden_fallback_with_scan(
         let present_deps: HashSet<&str> = meta.deps.iter().map(|d| d.local.as_str()).collect();
         let mut entry_excluded = HashSet::new();
         collect_unresolved_optional_peers_for_entry(&pkg_dir, &present_deps, &mut entry_excluded);
-        let tier = if scan.root_direct_keys.contains(key_dir) {
-            2
-        } else if scan.member_direct_keys.contains(key_dir) {
-            1
-        } else {
-            0
-        };
         Some((
             SharedFallbackCandidate {
                 tier,
@@ -3046,6 +3246,7 @@ mod tests {
             project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
+            warm_object_hints: None,
         }
     }
 

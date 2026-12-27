@@ -669,6 +669,7 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
         strict_integrity: false,
         streaming_fetch: false,
         needs_packages_for_lockfile: false,
+        has_patches: false,
         dependency_engine_policy: policy,
     }));
     tokio::time::timeout(std::time::Duration::from_secs(5), async {

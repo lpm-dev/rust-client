@@ -32,8 +32,11 @@ fn v2_link_task_concurrency_with_limit(target_count: usize, limit: usize) -> usi
         return configured.min(target_count.max(1));
     }
     let parallelism = lpm_common::resources::effective_cpu_count();
-    lpm_common::resources::blocking_pool_batch_workers(parallelism.clamp(1, limit))
-        .min(target_count.max(1))
+    #[cfg(any(target_os = "linux", windows))]
+    let desired = parallelism.saturating_mul(2).clamp(1, limit);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let desired = parallelism.clamp(1, limit);
+    lpm_common::resources::blocking_pool_batch_workers(desired).min(target_count.max(1))
 }
 
 pub(super) struct V2ReusablePrevalidation {
@@ -242,9 +245,9 @@ pub(super) fn spawn_cached_v2_link_tasks(
             let total = jobs.jobs.len();
             let mut ordinals = Vec::with_capacity(total);
             let mut targets = Vec::with_capacity(total);
-            for (ordinal, _, target) in jobs.jobs.drain(..) {
+            for (ordinal, size, target) in jobs.jobs.drain(..) {
                 ordinals.push(ordinal);
-                targets.push(target);
+                targets.push((size, target));
             }
             let workspace_handles =
                 coordinator.dispatch_links_batched(Arc::clone(plan), targets, Arc::clone(store))?;

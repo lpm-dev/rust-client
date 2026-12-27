@@ -537,6 +537,12 @@ impl WorkspaceLockfileCoordinator {
         Ok(())
     }
 
+    pub(super) fn existing_lockfile(&self) -> Option<&lpm_lockfile::Lockfile> {
+        self.existing
+            .as_ref()
+            .map(lpm_lockfile::ValidatedLockfile::as_lockfile)
+    }
+
     pub(super) fn is_multi_importer(&self) -> bool {
         self.valid_importers.len() > 1
             || self
@@ -1126,6 +1132,7 @@ impl WorkspaceLockfileCoordinator {
                         project_scope,
                         verified_object_integrity: None,
                         fresh_object: None,
+                        warm_object_hints: None,
                     });
                 }
                 let tainted = if unclaimed_unshared.is_empty() {

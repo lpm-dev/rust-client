@@ -55,6 +55,11 @@ pub(crate) struct ObjectRecord {
     /// `chmod` or marker `lstat`s.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) clean_package_root: bool,
+    /// True when the package's root `package.json` contains neither
+    /// `peerDependenciesMeta` nor `\u` escapes, so hidden-fallback
+    /// reconciliation can skip opening `package.json` on disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_optional_peers: bool,
 }
 
 const ADOPTED_LINK_PATH_MAX_BYTES: usize = 1024;
@@ -208,6 +213,7 @@ impl ObjectRecord {
             adopted_link_graph_key_digest: None,
             readonly_files: false,
             clean_package_root: false,
+            no_optional_peers: false,
         }
     }
 
@@ -215,9 +221,11 @@ impl ObjectRecord {
         mut self,
         readonly_files: bool,
         clean_package_root: bool,
+        no_optional_peers: bool,
     ) -> Self {
         self.readonly_files = readonly_files;
         self.clean_package_root = clean_package_root;
+        self.no_optional_peers = no_optional_peers;
         self
     }
 
@@ -293,8 +301,18 @@ pub(crate) fn has_object_record(object_dir: &Path) -> bool {
 /// trusted: unreadable, oversized, malformed, from another schema, or
 /// holding values no store writer produces.
 pub(crate) fn read_object_record(object_dir: &Path) -> Option<ObjectRecord> {
+    read_object_record_with_parent_check(object_dir, true)
+}
+
+/// Like [`read_object_record`], allowing a validation batch that has already
+/// verified `objects/.lpm-object-meta` is a real non-symlink directory to skip
+/// repeating that parent `lstat` on every object.
+pub(crate) fn read_object_record_with_parent_check(
+    object_dir: &Path,
+    verify_parent: bool,
+) -> Option<ObjectRecord> {
     let path = object_record_path(object_dir).ok()?;
-    if !parent_is_real_dir(&path) {
+    if verify_parent && !parent_is_real_dir(&path) {
         return None;
     }
     let text = match lpm_common::read_text_file_capped_nofollow(&path, OBJECT_RECORD_MAX_BYTES) {

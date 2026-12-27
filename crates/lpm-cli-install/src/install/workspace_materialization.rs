@@ -406,11 +406,39 @@ struct SharedLinkWorkItem {
     store: Arc<lpm_store::v2::Store>,
     operation: Arc<RetainedOperation<LinkMaterialization>>,
     dispatched_at: std::time::Instant,
+    unpacked_size: u64,
+    seq: u64,
+}
+
+impl PartialEq for SharedLinkWorkItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.unpacked_size == other.unpacked_size && self.seq == other.seq
+    }
+}
+
+impl Eq for SharedLinkWorkItem {}
+
+impl PartialOrd for SharedLinkWorkItem {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SharedLinkWorkItem {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Max-heap by `unpacked_size` (Longest Processing Time first so large
+        // packages like `next` start at t=0 instead of waiting behind hundreds
+        // of small packages), breaking ties FIFO by lowest `seq`.
+        self.unpacked_size
+            .cmp(&other.unpacked_size)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
 }
 
 #[derive(Default)]
 struct SharedLinkPoolState {
-    queue: std::collections::VecDeque<SharedLinkWorkItem>,
+    queue: std::collections::BinaryHeap<SharedLinkWorkItem>,
+    next_seq: u64,
     active_workers: usize,
 }
 
@@ -443,6 +471,12 @@ pub struct WorkspaceMaterializationCoordinator {
         StdMutex<HashMap<LinkMaterializationKey, Arc<RetainedOperation<LinkMaterialization>>>>,
     links_cancelled: Arc<std::sync::atomic::AtomicBool>,
     allow_defer_hidden_fallback: std::sync::atomic::AtomicBool,
+    dependency_script_ran: std::sync::atomic::AtomicBool,
+    shared_virtual_stores_created_fresh: StdMutex<HashSet<std::path::PathBuf>>,
+    shared_fallback_entries: dashmap::DashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>,
+    workspace_root: OnceLock<std::path::PathBuf>,
+    optional_peer_index:
+        OnceLock<Arc<super::optional_peer_unification::WorkspaceOptionalPeerIndex>>,
     script_hash_cache: dashmap::DashMap<
         std::path::PathBuf,
         Result<Option<lpm_security::script_hash::ScriptHashWithPhaseBodies>, String>,
@@ -491,6 +525,11 @@ impl WorkspaceMaterializationCoordinator {
             link_materializations: StdMutex::new(HashMap::new()),
             links_cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             allow_defer_hidden_fallback: std::sync::atomic::AtomicBool::new(false),
+            dependency_script_ran: std::sync::atomic::AtomicBool::new(false),
+            shared_virtual_stores_created_fresh: StdMutex::new(HashSet::new()),
+            shared_fallback_entries: dashmap::DashMap::new(),
+            workspace_root: OnceLock::new(),
+            optional_peer_index: OnceLock::new(),
             script_hash_cache: dashmap::DashMap::new(),
             blocked_set_meta_cache: StdMutex::new(HashMap::new()),
         }
@@ -504,6 +543,119 @@ impl WorkspaceMaterializationCoordinator {
     pub(super) fn allow_defer_hidden_fallback(&self) -> bool {
         self.allow_defer_hidden_fallback
             .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn note_dependency_script_ran(&self) {
+        self.dependency_script_ran
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn any_dependency_script_ran(&self) -> bool {
+        self.dependency_script_ran
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn set_workspace_root(&self, root: std::path::PathBuf) {
+        let _ = self.workspace_root.set(root);
+    }
+
+    pub(super) fn workspace_root(&self) -> Option<&std::path::Path> {
+        self.workspace_root.get().map(std::path::PathBuf::as_path)
+    }
+
+    pub(super) fn publish_optional_peer_index(
+        &self,
+        index: super::optional_peer_unification::WorkspaceOptionalPeerIndex,
+    ) {
+        let _ = self.optional_peer_index.set(Arc::new(index));
+    }
+
+    pub(super) fn optional_peer_index(
+        &self,
+    ) -> Option<Arc<super::optional_peer_unification::WorkspaceOptionalPeerIndex>> {
+        self.optional_peer_index.get().map(Arc::clone)
+    }
+
+    pub(super) fn mark_shared_virtual_store_created_fresh(
+        &self,
+        virtual_store_root: &std::path::Path,
+    ) {
+        let key = virtual_store_root
+            .canonicalize()
+            .unwrap_or_else(|_| virtual_store_root.to_path_buf());
+        self.shared_virtual_stores_created_fresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key);
+    }
+
+    pub(super) fn is_shared_virtual_store_created_fresh(
+        &self,
+        virtual_store_root: &std::path::Path,
+    ) -> bool {
+        let stores = self
+            .shared_virtual_stores_created_fresh
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if stores.is_empty() {
+            return false;
+        }
+        if stores.contains(virtual_store_root) {
+            return true;
+        }
+        virtual_store_root
+            .canonicalize()
+            .is_ok_and(|canon| stores.contains(&canon))
+    }
+
+    pub(super) fn record_shared_fallback_entry(
+        &self,
+        key_dir: &str,
+        target: &lpm_linker::v2::V2Target,
+    ) {
+        if self.shared_fallback_entries.contains_key(key_dir) {
+            return;
+        }
+        let no_optional_peers = target.target.patch_fingerprint.is_none()
+            && target.target.materialization == lpm_linker::Materialization::CasBacked
+            && (target
+                .warm_object_hints
+                .is_some_and(|hints| hints.no_optional_peers)
+                || target
+                    .fresh_object
+                    .as_ref()
+                    .is_some_and(|obj| obj.no_optional_peers()));
+        let present_dep_locals = if no_optional_peers {
+            Vec::new()
+        } else {
+            let mut locals: Vec<String> = target
+                .dependency_targets
+                .keys()
+                .chain(target.peer_targets.keys())
+                .cloned()
+                .collect();
+            locals.sort_unstable();
+            locals.dedup();
+            locals
+        };
+        self.shared_fallback_entries
+            .entry(key_dir.to_owned())
+            .or_insert_with(|| lpm_linker::v2::SharedFallbackEntryMeta {
+                name: target.target.name.clone(),
+                version: target.target.version.clone(),
+                no_optional_peers,
+                present_dep_locals,
+            });
+    }
+
+    pub(super) fn take_shared_fallback_entries(
+        &self,
+    ) -> HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta> {
+        let mut out = HashMap::with_capacity(self.shared_fallback_entries.len());
+        for entry in self.shared_fallback_entries.iter() {
+            out.insert(entry.key().clone(), entry.value().clone());
+        }
+        out
     }
 
     fn validation_results_for(&self, policy: &StorePolicyKey) -> PolicyObjectValidationMap {
@@ -1237,7 +1389,7 @@ impl WorkspaceMaterializationCoordinator {
                 .shared_link_pool
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while let Some(item) = pool.queue.pop_front() {
+            while let Some(item) = pool.queue.pop() {
                 item.operation.complete(Err(err.clone()));
             }
         }
@@ -1261,6 +1413,9 @@ impl WorkspaceMaterializationCoordinator {
     ) -> Result<WorkspaceLinkHandle, LpmError> {
         let target_instance_id = target.instance_id;
         let graph_key = plan.graph_key_for(&target)?;
+        if plan.is_shared_workspace_store {
+            self.record_shared_fallback_entry(graph_key.dir_name(), &target);
+        }
         let key = LinkMaterializationKey {
             virtual_store_root: plan.virtual_store_root.clone(),
             store_policy: StorePolicyKey::from_store(&store),
@@ -1357,13 +1512,16 @@ impl WorkspaceMaterializationCoordinator {
     pub(super) fn dispatch_links_batched(
         &self,
         plan: Arc<lpm_linker::v2::LinkPlanV2>,
-        targets: Vec<Arc<lpm_linker::v2::V2Target>>,
+        targets: Vec<(Option<std::num::NonZeroU64>, Arc<lpm_linker::v2::V2Target>)>,
         store: Arc<lpm_store::v2::Store>,
     ) -> Result<Vec<WorkspaceLinkHandle>, LpmError> {
         let mut prepared = Vec::with_capacity(targets.len());
-        for target in targets {
+        for (size, target) in targets {
             let graph_key = plan.graph_key_for(&target)?;
-            prepared.push((target, graph_key));
+            if plan.is_shared_workspace_store {
+                self.record_shared_fallback_entry(graph_key.dir_name(), &target);
+            }
+            prepared.push((size.map_or(0, std::num::NonZeroU64::get), target, graph_key));
         }
 
         let mut handles = Vec::with_capacity(prepared.len());
@@ -1374,7 +1532,7 @@ impl WorkspaceMaterializationCoordinator {
                 .link_materializations
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for (target, graph_key) in prepared {
+            for (unpacked_size, target, graph_key) in prepared {
                 let target_instance_id = target.instance_id;
                 let key = LinkMaterializationKey {
                     virtual_store_root: plan.virtual_store_root.clone(),
@@ -1392,7 +1550,7 @@ impl WorkspaceMaterializationCoordinator {
                     }
                 };
                 if performed {
-                    work_items.push((target, Arc::clone(&operation)));
+                    work_items.push((unpacked_size, target, Arc::clone(&operation)));
                 }
                 handles.push(WorkspaceLinkHandle {
                     operation,
@@ -1407,7 +1565,7 @@ impl WorkspaceMaterializationCoordinator {
                 let err = SharedMaterializationError::from(LpmError::Internal(
                     "workspace link cancelled".to_string(),
                 ));
-                for (_, operation) in work_items {
+                for (_, _, operation) in work_items {
                     operation.complete(Err(err.clone()));
                 }
                 return Ok(handles);
@@ -1421,18 +1579,22 @@ impl WorkspaceMaterializationCoordinator {
                     let err = SharedMaterializationError::from(LpmError::Internal(
                         "workspace link cancelled".to_string(),
                     ));
-                    for (_, operation) in work_items {
+                    for (_, _, operation) in work_items {
                         operation.complete(Err(err.clone()));
                     }
                     return Ok(handles);
                 }
-                for (target, operation) in work_items {
-                    pool.queue.push_back(SharedLinkWorkItem {
+                for (unpacked_size, target, operation) in work_items {
+                    let seq = pool.next_seq;
+                    pool.next_seq = pool.next_seq.wrapping_add(1);
+                    pool.queue.push(SharedLinkWorkItem {
                         plan: Arc::clone(&plan),
                         target,
                         store: Arc::clone(&store),
                         operation,
                         dispatched_at,
+                        unpacked_size,
+                        seq,
                     });
                 }
                 let queued_len = pool.queue.len();
@@ -1475,7 +1637,7 @@ impl WorkspaceMaterializationCoordinator {
                                 let mut pool = shared_pool
                                     .lock()
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                while let Some(item) = pool.queue.pop_front() {
+                                while let Some(item) = pool.queue.pop() {
                                     item.operation.complete(Err(err.clone()));
                                 }
                                 if !guard.released {
@@ -1552,7 +1714,7 @@ impl WorkspaceMaterializationCoordinator {
                                     let mut pool = pool_for_blocking
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    if let Some(item) = pool.queue.pop_front() {
+                                    if let Some(item) = pool.queue.pop() {
                                         Some(item)
                                     } else {
                                         pool.active_workers = pool.active_workers.saturating_sub(1);
@@ -2101,6 +2263,7 @@ mod tests {
             project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
+            warm_object_hints: None,
         };
         let mut second_target = first_target.clone();
         second_target.source_sri = second_sri;
@@ -2179,6 +2342,7 @@ mod tests {
             project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
+            warm_object_hints: None,
         });
         let plan = Arc::new(
             lpm_linker::v2::link_v2_prepare_with_authoritative_peer_context(
@@ -2262,6 +2426,7 @@ mod tests {
                 project_scope: None,
                 verified_object_integrity: None,
                 fresh_object: None,
+                warm_object_hints: None,
             }));
         }
         std::fs::create_dir_all(&project).unwrap();
@@ -2283,7 +2448,11 @@ mod tests {
             .unwrap();
 
         let handles = coordinator
-            .dispatch_links_batched(plan, targets, store)
+            .dispatch_links_batched(
+                plan,
+                targets.into_iter().map(|target| (None, target)).collect(),
+                store,
+            )
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
         drop(held);
@@ -2384,6 +2553,7 @@ mod tests {
             project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
+            warm_object_hints: None,
         };
         let mut transitive_target = direct_target.clone();
         let transitive_link_target = Arc::make_mut(&mut transitive_target.target);
@@ -2470,6 +2640,7 @@ mod tests {
             project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
+            warm_object_hints: None,
         };
         let mut second_target = first_target.clone();
         second_target.source_sri = second_sri;
@@ -2598,6 +2769,7 @@ mod tests {
             project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
+            warm_object_hints: None,
         };
         let first_target = mk_target(first_id);
         let second_target = mk_target(second_id);

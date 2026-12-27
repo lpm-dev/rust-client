@@ -2071,6 +2071,7 @@ mod tests {
             project_scope: None,
             verified_object_integrity: None,
             fresh_object: None,
+            warm_object_hints: None,
         });
         let key_map = derive_graph_keys(
             std::slice::from_ref(&v2_target),

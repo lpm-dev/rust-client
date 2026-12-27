@@ -239,8 +239,28 @@ pub(super) fn create_root_symlinks(
     };
 
     let fast_create_only = fresh_node_modules && !has_duplicates;
+    #[cfg(unix)]
+    let nm_fd = fast_create_only
+        .then(|| {
+            rustix::fs::open(
+                &nm,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .ok()
+        })
+        .flatten();
     if workers <= 1 {
         for (root_name, rel_target, abs_target) in &items {
+            #[cfg(unix)]
+            if let Some(dir_fd) = nm_fd.as_ref()
+                && rustix::fs::symlinkat(rel_target, dir_fd, root_name.as_str()).is_ok()
+            {
+                continue;
+            }
             link_path.clear();
             link_path.push(&nm);
             link_path.push(root_name);
@@ -260,6 +280,8 @@ pub(super) fn create_root_symlinks(
     let failed = AtomicBool::new(false);
     let nm_ref = &nm;
     let items_ref = &items;
+    #[cfg(unix)]
+    let nm_fd_ref = nm_fd.as_ref();
 
     let run_worker = || -> Result<(), LpmError> {
         let mut local_link = PathBuf::with_capacity(nm_ref.as_os_str().len() + 64);
@@ -272,6 +294,12 @@ pub(super) fn create_root_symlinks(
             for (root_name, rel_target, abs_target) in &items_ref[start..end] {
                 if failed.load(Ordering::Relaxed) {
                     break;
+                }
+                #[cfg(unix)]
+                if let Some(dir_fd) = nm_fd_ref
+                    && rustix::fs::symlinkat(rel_target, dir_fd, root_name.as_str()).is_ok()
+                {
+                    continue;
                 }
                 local_link.clear();
                 local_link.push(nm_ref);
