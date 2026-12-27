@@ -1123,6 +1123,8 @@ impl WorkspaceLockfileCoordinator {
                             Some(Arc::from("__prefetch_unclaimed_unshared__"))
                         }
                     };
+                    let project_scope_writes_beside_only =
+                        scopes.writes_beside_only(&instance_id, &target);
                     v2_targets.push(lpm_linker::v2::V2Target {
                         instance_id,
                         target,
@@ -1130,6 +1132,7 @@ impl WorkspaceLockfileCoordinator {
                         peer_targets: p.peer_targets.clone(),
                         source_sri,
                         project_scope,
+                        project_scope_writes_beside_only,
                         verified_object_integrity: None,
                         fresh_object: None,
                         warm_object_hints: None,
@@ -3287,9 +3290,9 @@ pub(super) fn active_workspace_projection_for_hash() -> Option<ActiveWorkspacePr
                     has_dep_node_engines,
                     stream_projection: Box::new(move |hasher: &mut sha2::Sha256| {
                         use sha2::Digest as _;
-                        let toml = lockfile.to_toml()?;
-                        hasher.update(toml.as_bytes());
-                        Ok(())
+                        lockfile.stream_to_toml(|chunk| {
+                            hasher.update(chunk);
+                        })
                     }),
                 });
             }

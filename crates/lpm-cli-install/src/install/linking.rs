@@ -330,6 +330,24 @@ impl<'a> ProjectScopes<'a> {
                 .chain(from_dependents),
         )
     }
+
+    pub(super) fn writes_beside_only(
+        &self,
+        instance_id: &lpm_common::PackageInstanceId,
+        target: &LinkTarget,
+    ) -> bool {
+        if target.materialization != lpm_linker::Materialization::CasBacked {
+            return false;
+        }
+        let from_root = target.root_link_names.iter().flatten().map(String::as_str);
+        let from_dependents = self.aliases.get(instance_id).into_iter().flatten().copied();
+        self.unshared.writes_beside_only(
+            target.name.as_str(),
+            std::iter::once(target.name.as_str())
+                .chain(from_root)
+                .chain(from_dependents),
+        )
+    }
 }
 
 pub(super) fn build_v2_targets(
@@ -380,6 +398,7 @@ pub(super) fn build_v2_targets(
             peer_targets: package.peer_targets.clone(),
             source_sri: sri,
             project_scope: scopes.scope(&instance_id, target)?,
+            project_scope_writes_beside_only: scopes.writes_beside_only(&instance_id, target),
             verified_object_integrity: None,
             fresh_object: None,
             warm_object_hints: None,

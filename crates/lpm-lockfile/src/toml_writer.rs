@@ -820,6 +820,137 @@ pub(crate) fn serialize_lockfile_to_toml(lockfile: &Lockfile) -> String {
     out
 }
 
+/// Stream a validated lockfile's canonical TOML directly into `sink` using a
+/// best-effort ~4 KiB flush threshold (flushed between top-level sections and
+/// importer/package records; peak buffer size depends on the largest single
+/// buffered section) without allocating a full multi-MiB TOML `String`.
+/// Output is byte-for-byte identical to [`serialize_lockfile_to_toml`].
+pub(crate) fn serialize_lockfile_to_sink<F: FnMut(&[u8])>(lockfile: &Lockfile, mut sink: F) {
+    let mut out = String::with_capacity(4096);
+    let mut path = String::with_capacity(128);
+    // Every section emitted after `write_metadata` starts with a TOML table or
+    // array-of-tables header, which in `serialize_lockfile_to_toml` emits a
+    // leading `\n` whenever `out` is non-empty. After flushing `out`, `out` is
+    // empty again, so `flush_buf` prepends that omitted `\n` whenever `wrote_any`
+    // is already true and a non-empty chunk is being flushed.
+    let mut wrote_any = false;
+    fn flush_buf<F: FnMut(&[u8])>(buf: &mut String, wrote_any: &mut bool, sink: &mut F) {
+        if !buf.is_empty() {
+            if *wrote_any {
+                sink(b"\n");
+            }
+            sink(buf.as_bytes());
+            buf.clear();
+            *wrote_any = true;
+        }
+    }
+
+    if lockfile.packages.is_empty() {
+        out.push_str("packages = []\n");
+    }
+    if !lockfile.ambient_peer_installs.is_empty() {
+        write_kv_bare_str_array(
+            &mut out,
+            "ambient-peer-installs",
+            &lockfile.ambient_peer_installs,
+        );
+    }
+
+    write_metadata(&mut out, &lockfile.metadata);
+    flush_buf(&mut out, &mut wrote_any, &mut sink);
+
+    if !lockfile.importers.is_empty() {
+        path.push_str("importers");
+        for (importer_key, snapshot) in &lockfile.importers {
+            let saved = push_child_path(&mut path, importer_key);
+            write_importer_snapshot(
+                &mut out,
+                &mut path,
+                snapshot,
+                true,
+                lockfile.metadata.lockfile_version,
+            );
+            path.truncate(saved);
+            if out.len() >= 4096 {
+                flush_buf(&mut out, &mut wrote_any, &mut sink);
+            }
+        }
+        path.clear();
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !lockfile.patches.is_empty() {
+        path.push_str("patches");
+        write_patches(&mut out, &mut path, &lockfile.patches);
+        path.clear();
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !lockfile.catalogs.is_empty() {
+        path.push_str("catalogs");
+        write_catalogs(&mut out, &mut path, &lockfile.catalogs);
+        path.clear();
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !lockfile.provenance.is_empty() {
+        path.push_str("provenance");
+        write_provenance_map(&mut out, &mut path, &lockfile.provenance);
+        path.clear();
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !lockfile.packages.is_empty() {
+        path.push_str("packages");
+        for pkg in &lockfile.packages {
+            write_locked_package(&mut out, &mut path, pkg, true);
+            if out.len() >= 4096 {
+                flush_buf(&mut out, &mut wrote_any, &mut sink);
+            }
+        }
+        path.clear();
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !lockfile.workspace_packages.is_empty() {
+        path.push_str("workspace-packages");
+        for (pkg_id, pkg) in &lockfile.workspace_packages {
+            let saved = push_child_path(&mut path, pkg_id);
+            write_locked_package(&mut out, &mut path, pkg, false);
+            path.truncate(saved);
+            if out.len() >= 4096 {
+                flush_buf(&mut out, &mut wrote_any, &mut sink);
+            }
+        }
+        path.clear();
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !lockfile.root_aliases.is_empty() {
+        write_string_map_table(&mut out, "root-aliases", &lockfile.root_aliases);
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !lockfile.root_resolutions.is_empty() {
+        path.push_str("root-resolutions");
+        write_root_resolutions(&mut out, &mut path, &lockfile.root_resolutions);
+        path.clear();
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !lockfile.removed_peers.is_empty() {
+        write_removed_peers_table(&mut out, "removed-peers", &lockfile.removed_peers);
+        flush_buf(&mut out, &mut wrote_any, &mut sink);
+    }
+
+    if !lockfile.runtimes.is_empty() {
+        path.push_str("runtimes");
+        write_runtimes(&mut out, &mut path, &lockfile.runtimes);
+        path.clear();
+    }
+    flush_buf(&mut out, &mut wrote_any, &mut sink);
+}
+
 pub(crate) fn serialize_projected_importer_to_sink<F: FnMut(&[u8])>(
     metadata: &LockfileMetadata,
     snapshot: &ImporterSnapshot,
@@ -1424,5 +1555,138 @@ mod tests {
             .stream_projected_importer_toml("apps/web", |chunk| streamed.extend_from_slice(chunk))
             .unwrap();
         assert_eq!(String::from_utf8(streamed).unwrap(), projected_fast);
+    }
+
+    #[test]
+    fn stream_to_toml_matches_to_toml_byte_for_byte() {
+        let valid_pkg = |name: &str, with_peer: bool| {
+            let mut pkg = rich_package(name, with_peer);
+            pkg.integrity = Some(
+                lpm_common::integrity::Integrity::from_bytes(
+                    lpm_common::integrity::HashAlgorithm::Sha512,
+                    name.as_bytes(),
+                )
+                .to_string(),
+            );
+            pkg.manifest_fingerprint = None;
+            pkg.registry_signatures.clear();
+            pkg.registry_published_at = None;
+            pkg.dependencies.clear();
+            pkg.dependency_targets.clear();
+            pkg.alias_dependencies.clear();
+            pkg.optional_dependencies.clear();
+            pkg.peers.clear();
+            pkg.peer_edges.clear();
+            pkg.peer_targets.clear();
+            pkg
+        };
+        let alpha = valid_pkg("alpha", true);
+        let mut beta = valid_pkg("@scope/beta", false);
+        beta.peer_edges.push(lpm_common::PeerEdge::registry(
+            "alpha",
+            "alpha",
+            &alpha.version,
+        ));
+        beta.peer_targets
+            .insert("alpha".into(), alpha.instance_id.unwrap());
+
+        // Standalone lockfile with root aliases, root resolutions, removed_peers, and metadata.
+        let mut standalone = Lockfile::new();
+        standalone.metadata.auto_isolated_peer_conflicts = true;
+        standalone.metadata.resolved_with = Some("0.91.0".into());
+        standalone.ambient_peer_installs = vec!["alpha".into()];
+        standalone
+            .root_aliases
+            .insert("alias\"key".into(), "alpha".into());
+        standalone.root_resolutions.insert(
+            "alias\"key".into(),
+            LockedRootResolution {
+                instance_id: alpha.instance_id,
+                package: alpha.name.clone(),
+                version: alpha.version.clone(),
+                source: alpha.source.clone(),
+            },
+        );
+        standalone.root_resolutions.insert(
+            "alpha".into(),
+            LockedRootResolution {
+                instance_id: alpha.instance_id,
+                package: alpha.name.clone(),
+                version: alpha.version.clone(),
+                source: alpha.source.clone(),
+            },
+        );
+        standalone.root_resolutions.insert(
+            "@scope/beta".into(),
+            LockedRootResolution {
+                instance_id: beta.instance_id,
+                package: beta.name.clone(),
+                version: beta.version.clone(),
+                source: beta.source.clone(),
+            },
+        );
+        standalone.removed_peers.insert(
+            alpha.instance_id.unwrap(),
+            vec!["old-peer".into(), "other-peer".into()],
+        );
+        standalone.packages = vec![beta, alpha];
+        standalone.importers.insert(
+            ".".into(),
+            ImporterSnapshot {
+                dependencies: BTreeMap::from([
+                    ("alias\"key".into(), "npm:alpha@^1.0.0".into()),
+                    ("@scope/beta".into(), "^2.0.0".into()),
+                ]),
+                auto_install_peers: Some(true),
+                ..ImporterSnapshot::default()
+            },
+        );
+
+        let expected = standalone.to_toml().expect("standalone to_toml");
+        let mut streamed = Vec::new();
+        standalone
+            .stream_to_toml(|chunk| streamed.extend_from_slice(chunk))
+            .expect("standalone stream_to_toml");
+        assert_eq!(String::from_utf8(streamed).unwrap(), expected);
+
+        // Workspace union lockfile with >4 KiB of packages (exercises mid-loop
+        // chunk flushes across both `importers` and `workspace_packages`).
+        let mut union = Lockfile::new();
+        union.absorb_importer("apps/web", standalone).unwrap();
+        let mut bulk = Lockfile::new();
+        let mut bulk_deps = BTreeMap::new();
+        for idx in 0..20 {
+            let name = format!("pkg-{idx:02}");
+            let p = valid_pkg(&name, false);
+            bulk_deps.insert(name.clone(), "^1.0.0".into());
+            bulk.root_resolutions.insert(
+                name.clone(),
+                LockedRootResolution {
+                    instance_id: p.instance_id,
+                    package: p.name.clone(),
+                    version: p.version.clone(),
+                    source: p.source.clone(),
+                },
+            );
+            bulk.packages.push(p);
+        }
+        bulk.importers.insert(
+            ".".into(),
+            ImporterSnapshot {
+                dependencies: bulk_deps,
+                ..ImporterSnapshot::default()
+            },
+        );
+        union.absorb_importer("apps/bulk", bulk).unwrap();
+        let union_expected = union.to_toml().expect("union to_toml");
+        assert!(
+            union_expected.len() > 8192,
+            "union lockfile fixture must exceed 4 KiB chunk boundary"
+        );
+        let mut union_streamed = Vec::new();
+        union
+            .stream_to_toml(|chunk| union_streamed.extend_from_slice(chunk))
+            .expect("union stream_to_toml");
+        assert_eq!(String::from_utf8(union_streamed).unwrap(), union_expected);
     }
 }

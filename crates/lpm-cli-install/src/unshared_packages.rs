@@ -223,6 +223,40 @@ impl UnsharedPackages {
         Some(Some(digest_of(parts.map(str::as_bytes)).into()))
     }
 
+    /// Returns `true` when `package_name` is unshared SOLELY because it is a
+    /// writes-beside generator (`@prisma/client`, which writes generated output
+    /// into sibling `.prisma/client/` rather than mutating its own files) and
+    /// none of `all_names` (its canonical name plus any aliases/root link names)
+    /// is matched by `patch-package`, `REWRITERS`, `lpm.unsharedPackages`, or
+    /// another `GENERATED_INTO` package that may write inside its own dir.
+    ///
+    /// Checking `package_name == "@prisma/client"` (rather than any alias in
+    /// `all_names`) ensures a third-party fork aliased as `"@prisma/client":
+    /// "npm:@fork/client"` is never hardlinked.
+    pub fn writes_beside_only<'a>(
+        &self,
+        package_name: &str,
+        all_names: impl Iterator<Item = &'a str>,
+    ) -> bool {
+        if package_name != "@prisma/client" {
+            return false;
+        }
+        for name in all_names {
+            if self.patched.contains_key(name)
+                || self
+                    .patterns
+                    .iter()
+                    .any(|pattern| crate::install::package_name_glob_matches(pattern, name))
+            {
+                return false;
+            }
+            if name != "@prisma/client" && GENERATED_INTO.contains(&name) {
+                return false;
+            }
+        }
+        true
+    }
+
     fn is_unshared(&self, name: &str) -> bool {
         GENERATED_INTO.contains(&name)
             || self
@@ -802,5 +836,70 @@ mod tests {
             assert!(may_be_declared(&json.to_string()), "{name}");
         }
         assert!(!may_be_declared(r#"{"dependencies":{"react":"1"}}"#));
+    }
+
+    #[test]
+    fn writes_beside_only_allows_plain_prisma_client_and_rejects_patched_or_overridden() {
+        {
+            let plain = project(serde_json::json!({
+                "dependencies": { "@prisma/client": "^6.0.0" }
+            }));
+            let unshared = UnsharedPackages::for_project(plain.path());
+            assert!(unshared.writes_beside_only("@prisma/client", ["@prisma/client"].into_iter()));
+            assert!(unshared.writes_beside_only(
+                "@prisma/client",
+                ["@prisma/client", "my-db"].into_iter()
+            ));
+            // A fork aliased as `@prisma/client` must NOT be treated as writes-beside.
+            assert!(!unshared.writes_beside_only(
+                "@fork/client",
+                ["@fork/client", "@prisma/client"].into_iter()
+            ));
+            assert!(!unshared.writes_beside_only(
+                "@pothos/plugin-prisma",
+                ["@pothos/plugin-prisma"].into_iter()
+            ));
+            assert!(!unshared.writes_beside_only("lodash", ["lodash"].into_iter()));
+        }
+
+        // Explicit `lpm.unsharedPackages` must disable writes-beside hardlinking.
+        {
+            let explicit = project(serde_json::json!({
+                "dependencies": { "@prisma/client": "^6.0.0" },
+                "lpm": { "unsharedPackages": ["@prisma/*"] }
+            }));
+            let unshared_explicit = UnsharedPackages::for_project(explicit.path());
+            assert!(!unshared_explicit.writes_beside_only(
+                "@prisma/client",
+                ["@prisma/client"].into_iter()
+            ));
+        }
+
+        // `patch-package` targeting `@prisma/client` must disable writes-beside hardlinking.
+        {
+            let patched = project(serde_json::json!({
+                "dependencies": { "@prisma/client": "^6.0.0" },
+                "devDependencies": { "patch-package": "^8.0.0" }
+            }));
+            write(
+                patched.path(),
+                "patches/@prisma+client+6.0.0.patch",
+                "diff --git a/index.js b/index.js\n",
+            );
+            let unshared_patched = UnsharedPackages::for_project(patched.path());
+            assert!(!unshared_patched.writes_beside_only(
+                "@prisma/client",
+                ["@prisma/client"].into_iter()
+            ));
+        }
+
+        // `REWRITERS` (`ts-patch` -> `typescript`) must stay false.
+        {
+            let rewriter = project(serde_json::json!({
+                "devDependencies": { "ts-patch": "^3.0.0", "typescript": "^5.0.0" }
+            }));
+            let unshared_rewriter = UnsharedPackages::for_project(rewriter.path());
+            assert!(!unshared_rewriter.writes_beside_only("typescript", ["typescript"].into_iter()));
+        }
     }
 }

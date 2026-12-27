@@ -872,6 +872,40 @@ fn link_meta_deps_match(existing: &[LinkMetaDep], expected: &[DepLink]) -> bool 
     existing_pairs == expected_pairs
 }
 
+/// Packages whose generators only write into a sibling directory (e.g.
+/// `@prisma/client` writes generated output into sibling `.prisma/client/`,
+/// never mutating its own read-only files) keep per-project GraphKey isolation
+/// (`project_scope`) while safely hardlinking immutable CAS files under
+/// `--policy=deny` / deferred script detach. Packages patched by
+/// `patch-package`, matched by `REWRITERS`, or explicitly listed in
+/// `lpm.unsharedPackages` have `project_scope_writes_beside_only == false` and
+/// remain copied.
+#[inline]
+pub(super) fn project_scope_allows_hardlinks(v2t: &V2Target, defer_script_detach: bool) -> bool {
+    v2t.project_scope.is_none() || (defer_script_detach && v2t.project_scope_writes_beside_only)
+}
+
+/// Whether an existing reused `project_scope` entry for `v2t` needs a
+/// hardlink-detach pass because it may have been hardlinked by an earlier
+/// writes-beside install (`@prisma/client`) and this caller disallows hardlinks.
+///
+/// Packages with `patch_fingerprint.is_some()` or non-CAS materialization can
+/// never share a GraphKey with a hardlinked writes-beside entry, and packages
+/// other than `@prisma/client` are never hardlinked when `project_scope` is
+/// `Some`, so skipping the walk avoids redundant `lstat` traversals on
+/// `typescript`, native addons, and patched packages during warm installs.
+#[inline]
+pub(super) fn project_scope_requires_reuse_detach(
+    v2t: &V2Target,
+    defer_script_detach: bool,
+) -> bool {
+    v2t.project_scope.is_some()
+        && !project_scope_allows_hardlinks(v2t, defer_script_detach)
+        && v2t.target.materialization == Materialization::CasBacked
+        && v2t.target.patch_fingerprint.is_none()
+        && v2t.target.name == "@prisma/client"
+}
+
 /// Materialize one package into `<virtual_store_root>/<key>/`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn populate_project_link_entry(
@@ -924,6 +958,14 @@ pub(super) fn populate_project_link_entry(
             Some(pending_store_index),
         )
     {
+        // If this project-scoped entry no longer allows hardlinks (e.g. user
+        // added `lpm.unsharedPackages: ["@prisma/client"]`, switched to
+        // `--policy=allow`, or a workspace member opted out), detach any
+        // previously hardlinked files into independent writable copies.
+        if project_scope_requires_reuse_detach(v2t, defer_script_detach) {
+            let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+            crate::platform::detach_package_hardlinks(&pkg_dir)?;
+        }
         return Ok(PopulatedEntry {
             key,
             freshly_populated: false,
@@ -1046,12 +1088,14 @@ pub(super) fn populate_project_link_entry(
             (false, false)
         };
 
+        let project_scope_allows_hardlinks =
+            project_scope_allows_hardlinks(v2t, defer_script_detach);
         #[cfg(target_os = "linux")]
         let allow_hardlinks = !restored_cache_writable
             && v2t.target.materialization == Materialization::CasBacked
             && post_stage.is_none()
             && v2t.target.patch_fingerprint.is_none()
-            && v2t.project_scope.is_none()
+            && project_scope_allows_hardlinks
             && ready_state.import_method_allows_hardlinks
             && (defer_script_detach || !package_has_lifecycle_scripts(&source_dir));
         #[cfg(windows)]
@@ -1060,7 +1104,7 @@ pub(super) fn populate_project_link_entry(
             && v2t.target.materialization == Materialization::CasBacked
             && post_stage.is_none()
             && v2t.target.patch_fingerprint.is_none()
-            && v2t.project_scope.is_none()
+            && project_scope_allows_hardlinks
             && ready_state.import_method_allows_hardlinks
             && (defer_script_detach || !package_has_lifecycle_scripts(&source_dir));
         #[cfg(not(any(target_os = "linux", windows)))]
@@ -1068,6 +1112,7 @@ pub(super) fn populate_project_link_entry(
             let _ = (
                 restored_cache_writable,
                 defer_script_detach,
+                project_scope_allows_hardlinks,
                 ready_state.import_method_allows_hardlinks,
             );
             false
@@ -1301,6 +1346,7 @@ pub(super) fn populate_project_link_entry(
             &deps,
             store,
             trust_existing_local_store,
+            defer_script_detach,
             ready_state.store_index.as_deref(),
             Some(pending_store_index),
         )?;
@@ -1741,6 +1787,7 @@ fn publish_project_link_dir(
     deps: &[DepLink],
     store: &Store,
     trust_existing_local_store: bool,
+    defer_script_detach: bool,
     store_index: Option<&ProjectStoreIndex>,
     pending_store_index: Option<&lpm_store::v2::PendingStoreIndex>,
 ) -> Result<(), LpmError> {
@@ -1751,6 +1798,8 @@ fn publish_project_link_dir(
             // published the identical, complete content-addressed graph key and we
             // are not forcing a replacement, keep the live entry untouched so
             // concurrent readers never observe a transiently missing directory.
+            // If this caller disallows writes-beside hardlinks while the winner
+            // may have hardlinked `@prisma/client`, detach before returning.
             if !replace_existing
                 && is_project_link_entry_reusable(
                     store_root,
@@ -1765,6 +1814,10 @@ fn publish_project_link_dir(
                 )
             {
                 let _ = remove_path_entry(staging_dir);
+                if project_scope_requires_reuse_detach(v2t, defer_script_detach) {
+                    let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+                    crate::platform::detach_package_hardlinks(&pkg_dir)?;
+                }
                 return Ok(());
             }
             let backup = store_root.join(format!(".tmp-old-{}-{seq}", std::process::id()));
@@ -1796,6 +1849,10 @@ fn publish_project_link_dir(
                 )
             {
                 let _ = remove_path_entry(staging_dir);
+                if project_scope_requires_reuse_detach(v2t, defer_script_detach) {
+                    let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+                    crate::platform::detach_package_hardlinks(&pkg_dir)?;
+                }
                 Ok(())
             } else {
                 remove_path_entry(final_dir).map_err(|e| {
@@ -3356,6 +3413,7 @@ mod tests {
             peer_targets: HashMap::new(),
             source_sri: "sha512-test".to_string(),
             project_scope: None,
+            project_scope_writes_beside_only: false,
             verified_object_integrity: None,
             fresh_object: None,
             warm_object_hints: None,
@@ -4454,5 +4512,29 @@ mod tests {
             !stale_pkg_dir.exists(),
             "stale package store entries must still be pruned"
         );
+    }
+
+    #[test]
+    fn writes_beside_project_scope_hardlink_policy_gates_on_defer_script_detach_and_flag() {
+        let mut shared = make_test_v2_target("lodash", "4.17.21", true);
+        assert!(project_scope_allows_hardlinks(&shared, true));
+        assert!(project_scope_allows_hardlinks(&shared, false));
+
+        // Writes-beside package (`@prisma/client` without patches/overrides):
+        // allowed to hardlink under deferred script detach (`--policy=deny`),
+        // copied when scripts may run immediately (`--policy=allow`).
+        let mut prisma = make_test_v2_target("@prisma/client", "6.0.0", true);
+        prisma.project_scope = Some(Arc::from("owner-1"));
+        prisma.project_scope_writes_beside_only = true;
+        assert!(project_scope_allows_hardlinks(&prisma, true));
+        assert!(!project_scope_allows_hardlinks(&prisma, false));
+
+        // Same package when patched by `patch-package` or listed in
+        // `lpm.unsharedPackages` (`project_scope_writes_beside_only = false`),
+        // or a `REWRITERS` package like `typescript`: must stay copied.
+        prisma.project_scope_writes_beside_only = false;
+        assert!(!project_scope_allows_hardlinks(&prisma, true));
+        shared.project_scope = Some(Arc::from("owner-1"));
+        assert!(!project_scope_allows_hardlinks(&shared, true));
     }
 }

@@ -123,11 +123,13 @@ pub(crate) use lpm_common::symlink::{
 /// Break shared inodes inside a live per-package directory so subsequent
 /// writes cannot propagate to any other path referencing those inodes.
 ///
-/// **Why this exists.** Current v2/v3 virtual-store materialization uses
-/// independent writable inodes. The legacy v1 linker and synthetic or
-/// externally-created layouts can still contain hardlinks, so lifecycle
-/// execution keeps this Linux defense-in-depth boundary. macOS uses CoW
-/// clones and Windows copies, so they do not need inode detachment.
+/// **Why this exists.** On non-CoW Linux (ext4) and Windows NTFS, v2/v3
+/// project-local virtual-store entries hardlink immutable read-only CAS files
+/// under deferred script detach (`--policy=deny`), including writes-beside
+/// scoped generators (`@prisma/client`). Lifecycle execution, rebuilds, and
+/// explicit unshared opt-outs rely on this load-bearing detachment boundary to
+/// break shared inodes before any in-place write occurs. macOS uses APFS CoW
+/// clones, so it does not need inode detachment.
 ///
 /// **What it does.** Walks `dir` recursively. For every regular file
 /// with `nlink > 1`, copies the content to a sibling temp file and

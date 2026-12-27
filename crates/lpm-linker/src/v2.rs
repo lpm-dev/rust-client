@@ -149,6 +149,11 @@ pub struct V2Target {
     /// tools write into it. `None` for a package whose entry every project
     /// with the same graph links to.
     pub project_scope: Option<Arc<str>>,
+    /// True when `project_scope` exists solely because the package writes into
+    /// a sibling directory (e.g. `@prisma/client` -> `../.prisma/client/`),
+    /// NOT because it is patched by `patch-package`, matched by `REWRITERS`, or
+    /// explicitly listed in `lpm.unsharedPackages`.
+    pub project_scope_writes_beside_only: bool,
     /// Verified object digest available on warm cache hits.
     pub verified_object_integrity: Option<VerifiedObjectIntegrity>,
     /// Object produced by the extraction path for immediate link-populate.
@@ -366,6 +371,13 @@ impl LinkPlanV2 {
     pub fn with_defer_script_detach(mut self, defer: bool) -> Self {
         self.defer_script_detach = defer;
         self
+    }
+
+    /// Whether reusing an existing project-local entry for `target` under this
+    /// plan requires detaching previously hardlinked writes-beside files
+    /// (`@prisma/client`).
+    pub fn requires_reuse_detach(&self, target: &V2Target) -> bool {
+        project_store::project_scope_requires_reuse_detach(target, self.defer_script_detach)
     }
 
     /// Defer the per-member additive hidden-fallback write in a shared
@@ -1082,6 +1094,9 @@ pub fn link_v2_try_warm_hit(
     else {
         return Ok(None);
     };
+    if plan.requires_reuse_detach(target) {
+        crate::platform::detach_package_hardlinks(&pkg_dir)?;
+    }
     let elapsed_ms = start.elapsed().as_millis();
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),

@@ -828,6 +828,7 @@ mod tests {
             peer_targets: HashMap::from([("peer".to_string(), peer_id)]),
             source_sri: "sha512-shared".to_string(),
             project_scope: None,
+            project_scope_writes_beside_only: false,
             verified_object_integrity: None,
             fresh_object: None,
             warm_object_hints: None,

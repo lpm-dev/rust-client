@@ -1740,6 +1740,8 @@ pub(super) async fn run_online_fetch_phase(
                         peer_targets: p.peer_targets.clone(),
                         source_sri: sri.to_string(),
                         project_scope: scopes.scope(&instance_id, lt)?,
+                        project_scope_writes_beside_only: scopes
+                            .writes_beside_only(&instance_id, lt),
                         verified_object_integrity: None,
                         fresh_object: None,
                         warm_object_hints: None,
@@ -1758,6 +1760,8 @@ pub(super) async fn run_online_fetch_phase(
                         peer_targets: p.peer_targets.clone(),
                         source_sri: local_source_sri_for_target(lt),
                         project_scope: scopes.scope(&instance_id, lt)?,
+                        project_scope_writes_beside_only: scopes
+                            .writes_beside_only(&instance_id, lt),
                         verified_object_integrity: None,
                         fresh_object: None,
                         warm_object_hints: None,
@@ -1980,6 +1984,13 @@ pub(super) async fn run_online_fetch_phase(
                 Option<(lpm_common::PackageInstanceId, V2LinkTaskResult)>,
                 LpmError,
             > {
+                // Targets that may require detaching previously hardlinked
+                // writes-beside files must go through the tracked link path so
+                // an aborted workspace member can never leave an untracked
+                // `spawn_blocking` probe mutating `.lpm/` during rollback.
+                if plan_ref.requires_reuse_detach(target) {
+                    return Ok(None);
+                }
                 match lpm_linker::v2::link_v2_try_warm_hit(plan_ref, target, store_ref)? {
                     Some((materialized, timings)) => Ok(Some((
                         target.instance_id,

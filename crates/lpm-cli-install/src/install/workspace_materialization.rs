@@ -388,6 +388,13 @@ pub(super) struct WorkspaceLinkHandle {
     operation: Arc<RetainedOperation<LinkMaterialization>>,
     performed: bool,
     target_instance_id: lpm_common::PackageInstanceId,
+    /// Set when a workspace member waiting on another member's single-flight
+    /// materialization requires independent writable copies for a
+    /// project-scoped package (e.g. member B set `lpm.unsharedPackages:
+    /// ["@prisma/client"]` or enabled `--policy=allow` / trusted dependencies
+    /// while member A materialized it with hardlinks).
+    detach_if_reused: bool,
+    links_cancelled: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WorkspaceLinkHandle {
@@ -397,7 +404,8 @@ impl WorkspaceLinkHandle {
 
     pub(super) async fn wait(self) -> Result<Coordinated<LinkMaterialization>, LpmError> {
         let target_instance_id = self.target_instance_id;
-        self.operation
+        let coordinated = self
+            .operation
             .wait()
             .await
             .map(|mut value| {
@@ -407,7 +415,29 @@ impl WorkspaceLinkHandle {
                     performed: self.performed,
                 }
             })
-            .map_err(LpmError::from)
+            .map_err(LpmError::from)?;
+        if self.detach_if_reused {
+            if self.links_cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(LpmError::Internal("workspace link cancelled".to_string()));
+            }
+            // Run detach inline via `block_in_place` (on multi-thread runtimes)
+            // instead of an untracked `spawn_blocking`, matching `link_v2_finalize`,
+            // so `in_flight.abort_all()` / workspace rollback can never race a
+            // detached background thread mutating `.lpm/`.
+            let pkg_dir = &coordinated.value.materialized.destination;
+            let run_detach = || lpm_linker::detach_package_hardlinks(pkg_dir);
+            match tokio::runtime::Handle::try_current() {
+                Ok(handle)
+                    if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+                {
+                    let _ = tokio::task::block_in_place(run_detach)?;
+                }
+                _ => {
+                    let _ = run_detach()?;
+                }
+            }
+        }
+        Ok(coordinated)
     }
 }
 
@@ -1597,6 +1627,7 @@ impl WorkspaceMaterializationCoordinator {
                 }
             }
         };
+        let detach_if_reused = !performed && plan.requires_reuse_detach(&target);
         if performed {
             let task_operation = Arc::clone(&operation);
             let semaphore = Arc::clone(&self.v2_link_task_semaphore);
@@ -1666,6 +1697,8 @@ impl WorkspaceMaterializationCoordinator {
             operation,
             performed,
             target_instance_id,
+            detach_if_reused,
+            links_cancelled: Arc::clone(&self.links_cancelled),
         })
     }
 
@@ -1709,6 +1742,7 @@ impl WorkspaceMaterializationCoordinator {
                         (operation, true)
                     }
                 };
+                let detach_if_reused = !performed && plan.requires_reuse_detach(&target);
                 if performed {
                     work_items.push((unpacked_size, target, Arc::clone(&operation)));
                 }
@@ -1716,6 +1750,8 @@ impl WorkspaceMaterializationCoordinator {
                     operation,
                     performed,
                     target_instance_id,
+                    detach_if_reused,
+                    links_cancelled: Arc::clone(&self.links_cancelled),
                 });
             }
         }
@@ -2421,6 +2457,7 @@ mod tests {
             peer_targets: HashMap::new(),
             source_sri: first_sri,
             project_scope: None,
+            project_scope_writes_beside_only: false,
             verified_object_integrity: None,
             fresh_object: None,
             warm_object_hints: None,
@@ -2500,6 +2537,7 @@ mod tests {
             peer_targets: HashMap::new(),
             source_sri: sri,
             project_scope: None,
+            project_scope_writes_beside_only: false,
             verified_object_integrity: None,
             fresh_object: None,
             warm_object_hints: None,
@@ -2584,6 +2622,7 @@ mod tests {
                 peer_targets: HashMap::new(),
                 source_sri: sri,
                 project_scope: None,
+                project_scope_writes_beside_only: false,
                 verified_object_integrity: None,
                 fresh_object: None,
                 warm_object_hints: None,
@@ -2711,6 +2750,7 @@ mod tests {
             peer_targets: HashMap::new(),
             source_sri,
             project_scope: None,
+            project_scope_writes_beside_only: false,
             verified_object_integrity: None,
             fresh_object: None,
             warm_object_hints: None,
@@ -2798,6 +2838,7 @@ mod tests {
             peer_targets: HashMap::new(),
             source_sri: first_sri,
             project_scope: None,
+            project_scope_writes_beside_only: false,
             verified_object_integrity: None,
             fresh_object: None,
             warm_object_hints: None,
@@ -2927,6 +2968,7 @@ mod tests {
             peer_targets: HashMap::new(),
             source_sri: sri.clone(),
             project_scope: None,
+            project_scope_writes_beside_only: false,
             verified_object_integrity: None,
             fresh_object: None,
             warm_object_hints: None,
