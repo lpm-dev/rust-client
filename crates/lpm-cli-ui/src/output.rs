@@ -181,6 +181,19 @@ pub fn stdout_json_error(error: serde_json::Error, context: &str) -> lpm_common:
     }
 }
 
+/// Writes `bytes` to `writer` and flushes it, ignoring only `BrokenPipe` and
+/// propagating real I/O errors such as `ENOSPC` or `EIO`.
+pub fn write_stdout_ignoring_broken_pipe(
+    writer: &mut impl std::io::Write,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    match writer.write_all(bytes).and_then(|()| writer.flush()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Writes `line` followed by a newline to `writer` and flushes it, ignoring
 /// only `BrokenPipe` and propagating real I/O errors such as `ENOSPC` or `EIO`.
 pub fn write_stdout_line_ignoring_broken_pipe(

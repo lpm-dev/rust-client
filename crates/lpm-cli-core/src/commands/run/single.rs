@@ -318,7 +318,9 @@ pub(super) fn run_with_loaded_context(
             lpm_config,
         )?;
         let duration_ms = start.elapsed().as_millis() as u64;
-        if let (Some(context), Some(task)) = (cache_context.as_ref(), &task_marker) {
+        if !output.stdout_truncated
+            && let (Some(context), Some(task)) = (cache_context.as_ref(), &task_marker)
+        {
             try_cache_store_with_context(
                 CacheStoreRequest {
                     task,

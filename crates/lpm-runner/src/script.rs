@@ -1562,6 +1562,9 @@ pub struct ScriptOutput {
     pub stdout: String,
     /// Captured stderr (also displayed to terminal in real-time).
     pub stderr: String,
+    /// True when live stdout capture stopped early (such as on `BrokenPipe`),
+    /// leaving `stdout` incomplete and unsuitable for task-cache storage.
+    pub stdout_truncated: bool,
 }
 
 /// Run a script with tee-captured stdout/stderr.
@@ -1698,6 +1701,7 @@ pub fn run_package_script_bounded(
                     status,
                     stdout: String::new(),
                     stderr: String::new(),
+                    stdout_truncated: false,
                 })
             }
         },
@@ -1824,6 +1828,7 @@ fn run_script_with_output_at_path_and_config(
     let mut output = ScriptOutput {
         stdout: String::new(),
         stderr: String::new(),
+        stdout_truncated: false,
     };
     for (phase, declared_command) in phases {
         let Some(declared_command) = declared_command else {
@@ -1883,6 +1888,7 @@ fn run_script_with_output_at_path_and_config(
             }
             Err(error) => return Err(error),
         };
+        output.stdout_truncated |= captured.stdout_truncated;
         shell::append_capped_output(&mut output.stdout, &captured.stdout);
         shell::append_capped_output(&mut output.stderr, &captured.stderr);
         if !captured.status.success() {
@@ -2087,6 +2093,7 @@ fn run_command_buffered_named_with_config(
     Ok(ScriptOutput {
         stdout: captured.stdout,
         stderr: captured.stderr,
+        stdout_truncated: captured.stdout_truncated,
     })
 }
 
@@ -2297,6 +2304,7 @@ fn run_command_prefixed_named_with_config(
     Ok(ScriptOutput {
         stdout: captured.stdout,
         stderr: captured.stderr,
+        stdout_truncated: captured.stdout_truncated,
     })
 }
 
@@ -3219,6 +3227,7 @@ fn run_command_captured_named_with_config(
     Ok(ScriptOutput {
         stdout: captured.stdout,
         stderr: captured.stderr,
+        stdout_truncated: captured.stdout_truncated,
     })
 }
 
@@ -4379,6 +4388,7 @@ mod tests {
                         status: std::process::ExitStatus::from_raw(0),
                         stdout: "PRE_LOG\n".into(),
                         stderr: "PRE_ERROR\n".into(),
+                        stdout_truncated: false,
                     })
                 } else {
                     Err(LpmError::ExitCode(143))

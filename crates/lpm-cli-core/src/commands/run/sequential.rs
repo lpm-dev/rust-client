@@ -211,7 +211,8 @@ pub(super) fn run_tasks_sequential(
             ) {
                 Ok(captured) => {
                     let duration_ms = task_start.elapsed().as_millis() as u64;
-                    if let (Some(context), Some(task)) = (&cache_context, &task_marker)
+                    if !captured.stdout_truncated
+                        && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                         && let Some(identity) = try_cache_store_with_context(
                             CacheStoreRequest {
                                 task,
@@ -247,7 +248,8 @@ pub(super) fn run_tasks_sequential(
             ) {
                 Ok(captured) => {
                     let duration_ms = task_start.elapsed().as_millis() as u64;
-                    if let (Some(context), Some(task)) = (&cache_context, &task_marker)
+                    if !captured.stdout_truncated
+                        && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                         && let Some(identity) = try_cache_store_with_context(
                             CacheStoreRequest {
                                 task,
@@ -356,7 +358,7 @@ pub(super) fn run_tasks_sequential(
     print_results_summary(&results, total_start.elapsed());
 
     if output_policy.report_json {
-        print_json_summary(&results, total_start.elapsed());
+        print_json_summary(&results, total_start.elapsed())?;
     }
     Ok(TaskRunReport::with_cache_identities(
         results,

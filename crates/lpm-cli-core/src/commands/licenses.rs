@@ -120,7 +120,7 @@ pub async fn run(
     if json_output {
         emit_json(&inventory, &summary)?;
     } else {
-        emit_human(&inventory, &summary);
+        emit_human(&inventory, &summary)?;
     }
 
     if summary.failed {
@@ -447,7 +447,7 @@ fn emit_json(inventory: &LicenseInventory, summary: &PolicySummary) -> Result<()
     }
 }
 
-fn emit_human(inventory: &LicenseInventory, summary: &PolicySummary) {
+fn emit_human(inventory: &LicenseInventory, summary: &PolicySummary) -> Result<(), LpmError> {
     let mut table = install_ui::Table::new().indent(0);
     table.header(&["Package", "Version", "Scope", "License"]);
     for package in &inventory.packages {
@@ -458,7 +458,9 @@ fn emit_human(inventory: &LicenseInventory, summary: &PolicySummary) {
             license_cell(package),
         ]);
     }
-    table.print_stdout();
+    table
+        .try_print_stdout_ignoring_broken_pipe()
+        .map_err(LpmError::Io)?;
 
     if summary.failed {
         install_ui::warn_untrusted(&format!(
@@ -471,6 +473,7 @@ fn emit_human(inventory: &LicenseInventory, summary: &PolicySummary) {
             inventory.packages.len()
         ));
     }
+    Ok(())
 }
 
 fn normalize_policy_values(values: &[String]) -> Vec<String> {

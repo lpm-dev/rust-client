@@ -46,10 +46,10 @@ pub(super) fn is_test_source_path(rel_path: &Path) -> bool {
 }
 
 pub(super) fn is_project_test_source_path(project_dir: &Path, file_path: &Path) -> bool {
-    let rel_path = if file_path.is_relative() {
-        file_path
-    } else if let Ok(rel) = file_path.strip_prefix(project_dir) {
+    let rel_path = if let Ok(rel) = file_path.strip_prefix(project_dir) {
         rel
+    } else if file_path.is_relative() {
+        file_path
     } else {
         // Never inspect ancestor path components outside `project_dir`.
         return false;
@@ -211,18 +211,22 @@ mod tests {
 
     #[test]
     fn project_test_path_ignores_ancestor_directories_and_matches_setup_and_fixture_files() {
-        let project = Path::new("/tmp/tests/my-app");
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("tests").join("my-app");
+        let other_root = root.path().join("other-root");
         assert!(!is_project_test_source_path(
-            project,
-            Path::new("/tmp/tests/my-app/src/index.ts")
+            &project,
+            &project.join("src/index.ts")
         ));
         // When strip_prefix fails on a mismatched absolute path, never fall back
-        // to inspecting ancestor components like `/tmp/tests/...`.
+        // to inspecting ancestor components like `<tempdir>/tests/...`.
         assert!(!is_project_test_source_path(
-            Path::new("/tmp/other-root"),
-            Path::new("/tmp/tests/my-app/src/index.ts")
+            &other_root,
+            &project.join("src/index.ts")
         ));
-        assert!(!is_test_source_path(Path::new("/tmp/tests/src/index.ts")));
+        assert!(!is_test_source_path(
+            &root.path().join("tests/src/index.ts")
+        ));
 
         for test_file in [
             "src/setup-tests.ts",
@@ -234,10 +238,23 @@ mod tests {
             "src/__fixtures__/seed.ts",
         ] {
             assert!(
-                is_project_test_source_path(project, &project.join(test_file)),
+                is_project_test_source_path(&project, &project.join(test_file)),
                 "expected {test_file} to be classified as a test/dev-only source path"
             );
         }
+    }
+
+    #[test]
+    fn relative_project_root_under_tests_directory_ignores_its_own_ancestor_segment() {
+        let project = Path::new("tests/my-app");
+        assert!(!is_project_test_source_path(
+            project,
+            Path::new("tests/my-app/src/index.ts")
+        ));
+        assert!(is_project_test_source_path(
+            project,
+            Path::new("tests/my-app/src/index.test.ts")
+        ));
     }
 
     #[test]

@@ -455,7 +455,6 @@ async fn migrate_and_install(
 
     // Dry-run: stop here
     if dry_run {
-        let pm_field_warnings = foreign_package_manager_field_warnings(cwd);
         if json {
             let mut output = serde_json::json!({
                 "success": true,
@@ -465,7 +464,7 @@ async fn migrate_and_install(
                 "package_count": result.package_count,
                 "integrity_count": result.integrity_count,
                 "skipped_count": result.skipped.len(),
-                "warning_count": result.warnings.len() + turbo_plan.warnings.len() + pm_field_warnings.len(),
+                "warning_count": result.warnings.len() + turbo_plan.warnings.len(),
                 "workspace_members": result.workspace_members,
                 "registry_changes": registry_changes_json(&registry_changes),
                 "pnpm_overrides_to_translate": overrides_plan.to_apply.len(),
@@ -482,14 +481,8 @@ async fn migrate_and_install(
                     output["turbo_warnings"] = serde_json::json!(turbo_plan.warnings);
                 }
             }
-            if !pm_field_warnings.is_empty() {
-                output["package_manager_warnings"] = serde_json::json!(pm_field_warnings);
-            }
             println!("{}", serde_json::to_string_pretty(&output)?);
         } else {
-            for warning in &pm_field_warnings {
-                install_ui::warn_untrusted(warning);
-            }
             eprintln!();
             eprintln!(
                 "  {} {} packages would be migrated ({} with integrity)",

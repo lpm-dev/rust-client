@@ -705,7 +705,8 @@ fn finish_update_check(
         && !suppress_banner
         && let Some(notice) = snapshot.cached_notice()
     {
-        eprint!("{notice}");
+        use std::io::Write as _;
+        let _ = write!(std::io::stderr().lock(), "{notice}");
     }
     if allow_background_update && snapshot.should_spawn_background_check() {
         spawn_background_update_check();

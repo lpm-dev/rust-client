@@ -394,8 +394,11 @@ pub async fn run(
                     style_latest_version(&result.latest, &result.wanted),
                 ]);
             }
-            table.print_stdout();
-            println!();
+            table
+                .try_print_stdout_ignoring_broken_pipe()
+                .map_err(LpmError::Io)?;
+            crate::output::write_stdout_ignoring_broken_pipe(&mut std::io::stdout().lock(), b"\n")
+                .map_err(LpmError::Io)?;
             install_ui::done_untrusted(&format!(
                 "Found {} outdated {}",
                 outdated.len(),

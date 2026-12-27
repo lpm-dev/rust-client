@@ -192,7 +192,7 @@ impl PlanRun {
     /// run refreshed and left.
     fn finish_with(self, injected_copies: &sync_injected::RefreshReport) -> Result<(), LpmError> {
         if let Some((report, elapsed)) = &self.json_report {
-            report.print_json_summary(*elapsed, injected_copies);
+            report.print_json_summary(*elapsed, injected_copies)?;
         }
         self.result
     }

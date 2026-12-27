@@ -2297,16 +2297,14 @@ async fn run_locked(
         })?;
         crate::commands::install::attach_lockfile_libc_report(&mut output);
         crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
-        let stdout = std::io::stdout();
-        let mut stdout = stdout.lock();
-        serde_json::to_writer_pretty(&mut stdout, &output).map_err(|error| {
-            crate::output::stdout_json_error(error, "failed to serialize add output")
+        let rendered = serde_json::to_string_pretty(&output).map_err(|error| {
+            crate::output::json_output_error(error, "failed to serialize add output")
         })?;
-        use std::io::Write as _;
-        stdout
-            .write_all(b"\n")
-            .and_then(|()| stdout.flush())
-            .map_err(crate::output::stdout_io_error)?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
+            &mut std::io::stdout().lock(),
+            &rendered,
+        )
+        .map_err(LpmError::Io)?;
     } else if !json_output {
         if let Some(reconciled) = &dependency_skills {
             crate::dependency_skills::print_report(reconciled);

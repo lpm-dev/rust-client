@@ -990,7 +990,7 @@ fn json_summary_format() {
 
     // Just verify it doesn't panic — output goes to stdout
     // which is captured by the test harness
-    print_json_summary(&results, std::time::Duration::from_millis(300));
+    print_json_summary(&results, std::time::Duration::from_millis(300)).unwrap();
 }
 
 // --- dependsOn expansion: single script with deps should expand ---

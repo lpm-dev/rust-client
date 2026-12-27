@@ -365,13 +365,20 @@ impl TaskRunReport {
         &self,
         elapsed: std::time::Duration,
         injected_copies: &super::sync_injected::RefreshReport,
-    ) {
+    ) -> Result<(), LpmError> {
         let mut json = json_summary(&self.results, elapsed);
         if !injected_copies.is_empty() {
             json["injected_copies"] = injected_copies.to_json();
         }
         lpm_common::secret_mask::mask_json_values_only(&mut json);
-        println!("{}", serde_json::to_string_pretty(&json).unwrap());
+        let rendered = serde_json::to_string_pretty(&json).map_err(|error| {
+            crate::output::json_output_error(error, "failed to serialize run summary")
+        })?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
+            &mut std::io::stdout().lock(),
+            &rendered,
+        )
+        .map_err(LpmError::Io)
     }
 
     pub(super) fn task_states(&self) -> HashMap<String, bool> {
@@ -574,10 +581,17 @@ pub(super) fn format_duration(d: std::time::Duration) -> String {
 }
 
 /// Print a JSON summary of task results.
-pub(super) fn print_json_summary(results: &[TaskResult], elapsed: std::time::Duration) {
+pub(super) fn print_json_summary(
+    results: &[TaskResult],
+    elapsed: std::time::Duration,
+) -> Result<(), LpmError> {
     let mut json = json_summary(results, elapsed);
     lpm_common::secret_mask::mask_json_value(&mut json);
-    println!("{}", serde_json::to_string_pretty(&json).unwrap());
+    let rendered = serde_json::to_string_pretty(&json).map_err(|error| {
+        crate::output::json_output_error(error, "failed to serialize run summary")
+    })?;
+    crate::output::write_stdout_line_ignoring_broken_pipe(&mut std::io::stdout().lock(), &rendered)
+        .map_err(LpmError::Io)
 }
 
 fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_json::Value {

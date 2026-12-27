@@ -3465,11 +3465,9 @@ fn removable_dependency_hint_key(
     pkg: &lpm_workspace::PackageJson,
     package: &str,
 ) -> Option<String> {
-    manifest_lookup_keys(package).into_iter().find(|key| {
-        pkg.dependencies.contains_key(key)
-            || pkg.dev_dependencies.contains_key(key)
-            || pkg.optional_dependencies.contains_key(key)
-    })
+    manifest_lookup_keys(package)
+        .into_iter()
+        .find(|key| pkg.dependencies.contains_key(key) || pkg.dev_dependencies.contains_key(key))
 }
 
 #[cfg(test)]
@@ -4410,7 +4408,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_uninstall_hint_matches_optional_deps_but_excludes_peer_deps() {
+    fn remove_uninstall_hint_matches_regular_and_dev_deps_only() {
         let pkg: lpm_workspace::PackageJson = serde_json::from_str(
             r#"{
                 "name": "app",
@@ -4430,10 +4428,7 @@ mod tests {
             removable_dependency_hint_key(&pkg, "vitest").as_deref(),
             Some("vitest")
         );
-        assert_eq!(
-            removable_dependency_hint_key(&pkg, "fsevents").as_deref(),
-            Some("fsevents")
-        );
+        assert_eq!(removable_dependency_hint_key(&pkg, "fsevents"), None);
         assert_eq!(removable_dependency_hint_key(&pkg, "typescript"), None);
     }
 }

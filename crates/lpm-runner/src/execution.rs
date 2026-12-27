@@ -306,6 +306,7 @@ impl ExecutionSignals {
             status,
             stdout: bounded_text(&output.stdout),
             stderr: bounded_text(&output.stderr),
+            stdout_truncated: false,
         })
     }
 

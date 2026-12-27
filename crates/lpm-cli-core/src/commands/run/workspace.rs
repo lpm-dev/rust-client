@@ -620,7 +620,14 @@ pub async fn run_workspace(
                 "succeeded": 0,
                 "duration_ms": 0,
             });
-            println!("{}", serde_json::to_string_pretty(&json).unwrap());
+            let rendered = serde_json::to_string_pretty(&json).map_err(|error| {
+                crate::output::json_output_error(error, "failed to serialize workspace run summary")
+            })?;
+            crate::output::write_stdout_line_ignoring_broken_pipe(
+                &mut std::io::stdout().lock(),
+                &rendered,
+            )
+            .map_err(LpmError::Io)?;
             return Ok(());
         }
 
@@ -1057,7 +1064,14 @@ pub async fn run_workspace(
         ),
     };
     finalize_workspace_run(summary, json_output, signals.check(), |json| {
-        println!("{}", serde_json::to_string_pretty(json).unwrap());
+        let rendered = serde_json::to_string_pretty(json).map_err(|error| {
+            crate::output::json_output_error(error, "failed to serialize workspace run summary")
+        })?;
+        crate::output::write_stdout_line_ignoring_broken_pipe(
+            &mut std::io::stdout().lock(),
+            &rendered,
+        )
+        .map_err(LpmError::Io)
     })
 }
 
@@ -1075,7 +1089,7 @@ fn finalize_workspace_run(
     mut summary: WorkspaceRunSummary,
     json_output: bool,
     signal_result: Result<(), LpmError>,
-    mut emit_json: impl FnMut(&serde_json::Value),
+    mut emit_json: impl FnMut(&serde_json::Value) -> Result<(), LpmError>,
 ) -> Result<(), LpmError> {
     let interrupted = summary.interrupted || signal_result.is_err();
     if json_output {
@@ -1109,7 +1123,7 @@ fn finalize_workspace_run(
             json["stripped_env"] = serde_json::json!(stripped_env);
         }
         lpm_common::secret_mask::mask_json_values_only(&mut json);
-        emit_json(&json);
+        emit_json(&json)?;
     } else if !interrupted {
         install_ui::done_untrusted(&format!(
             "{} packages, {} succeeded ({:.1}s)",
@@ -1884,6 +1898,7 @@ mod tests {
             Err(LpmError::ExitCode(130)),
             |json| {
                 emitted = Some(json.clone());
+                Ok(())
             },
         );
 

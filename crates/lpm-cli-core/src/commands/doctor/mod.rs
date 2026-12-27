@@ -1339,12 +1339,8 @@ async fn run_inner(
         );
         serde_json::to_writer_pretty(&mut output, &payload)?;
         output.push(b'\n');
-        use std::io::Write as _;
-        match std::io::stdout().lock().write_all(&output) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
-            Err(error) => return Err(LpmError::Io(error)),
-        }
+        crate::output::write_stdout_ignoring_broken_pipe(&mut std::io::stdout().lock(), &output)
+            .map_err(LpmError::Io)?;
     } else {
         let failed = checks.iter().filter(|c| !c.passed).count();
         let warned = checks
@@ -1381,20 +1377,23 @@ async fn run_inner(
             .max()
             .unwrap_or(0);
 
-        println!();
+        use std::fmt::Write as _;
+        let mut rendered = String::new();
+        rendered.push('\n');
         for check in visible_checks {
             let icon = match check.severity {
                 Severity::Pass => "✓".green().to_string(),
                 Severity::Fail => "✗".red().to_string(),
                 Severity::Warn => "!".yellow().to_string(),
             };
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {icon} {:<name_width$} {}",
                 check.name(),
                 install_ui::dim(&check.detail)
             );
         }
-        println!();
+        rendered.push('\n');
 
         if fix_failed {
             let repair_count = fix_report.failed.len();
@@ -1403,7 +1402,8 @@ async fn run_inner(
             } else {
                 "repairs"
             };
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {} doctor found {}; {} failed {}",
                 "✗".red(),
                 format_doctor_issue_summary_colored(failed, warned),
@@ -1411,32 +1411,42 @@ async fn run_inner(
                 repair_word,
             );
         } else if failed == 0 && warned == 0 {
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {} All {} checks passed",
                 "✓".green(),
                 install_ui::green(&total.to_string())
             );
             if !all {
-                println!(
+                let _ = writeln!(
+                    rendered,
                     "\n  Run {} for registry, auth, tunnel, tooling, plugin, global,\n  \
                      sandbox, and full manifest-compat diagnostics.",
                     "lpm doctor --all".bold()
                 );
             }
         } else if failed == 0 {
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {} doctor found {}",
                 "!".yellow(),
                 format_doctor_issue_summary_colored(0, warned)
             );
         } else {
-            println!(
+            let _ = writeln!(
+                rendered,
                 "  {} doctor found {}",
                 "✗".red(),
                 format_doctor_issue_summary_colored(failed, warned)
             );
         }
-        println!();
+        rendered.push('\n');
+
+        crate::output::write_stdout_ignoring_broken_pipe(
+            &mut std::io::stdout().lock(),
+            rendered.as_bytes(),
+        )
+        .map_err(LpmError::Io)?;
     }
 
     // Exit code 1 when any check has hard failures (not warnings)
