@@ -3,6 +3,8 @@ mod support;
 
 #[path = "../check_typescript.rs"]
 mod check_typescript;
+#[path = "../config.rs"]
+mod config;
 #[path = "../env_folder_links.rs"]
 mod env_folder_links;
 #[path = "../env_overrides.rs"]

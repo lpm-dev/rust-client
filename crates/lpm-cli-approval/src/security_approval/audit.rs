@@ -17,6 +17,7 @@ pub(super) fn hash_json_value(value: &serde_json::Value) -> Result<String, LpmEr
 fn verify_audit_envelope(
     envelope: &SignedAuditEnvelope,
     expected_previous: &Option<String>,
+    verify: &mut impl FnMut(&serde_json::Value, &str) -> Result<bool, LpmError>,
 ) -> Result<(), LpmError> {
     if &envelope.previous_entry_hash != expected_previous {
         return Err(LpmError::SecurityApprovalStore(
@@ -29,7 +30,7 @@ fn verify_audit_envelope(
             "security audit log entry hash does not match payload; possible tampering".into(),
         ));
     }
-    if !verify_payload_value(&payload_value, &envelope.signature)? {
+    if !verify(&payload_value, &envelope.signature)? {
         return Err(LpmError::SecurityApprovalStore(
             "security audit log entry failed signature verification; possible tampering".into(),
         ));
@@ -37,7 +38,10 @@ fn verify_audit_envelope(
     Ok(())
 }
 
-fn legacy_audit_entry_hash(parsed: &serde_json::Value) -> Result<String, LpmError> {
+fn legacy_audit_entry_hash(
+    parsed: &serde_json::Value,
+    verify: &mut impl FnMut(&serde_json::Value, &str) -> Result<bool, LpmError>,
+) -> Result<String, LpmError> {
     let Some(signature) = parsed.get("signature").and_then(|value| value.as_str()) else {
         let _: AuditEvent = serde_json::from_value(parsed.clone()).map_err(|e| {
             LpmError::SecurityApprovalStore(format!(
@@ -52,7 +56,7 @@ fn legacy_audit_entry_hash(parsed: &serde_json::Value) -> Result<String, LpmErro
             "legacy security audit log entry is missing a payload".into(),
         )
     })?;
-    if !verify_payload_value(&payload, signature)? {
+    if !verify(&payload, signature)? {
         return Err(LpmError::SecurityApprovalStore(
             "legacy security audit log entry failed signature verification; possible tampering"
                 .into(),
@@ -64,7 +68,10 @@ fn legacy_audit_entry_hash(parsed: &serde_json::Value) -> Result<String, LpmErro
     hash_json_value(parsed)
 }
 
-pub(super) fn read_audit_log_tail(path: &Path) -> Result<(Option<String>, u64), LpmError> {
+fn read_audit_log_tail_with_verifier(
+    path: &Path,
+    mut verify: impl FnMut(&serde_json::Value, &str) -> Result<bool, LpmError>,
+) -> Result<(Option<String>, u64), LpmError> {
     if !path.exists() {
         return Ok((None, 0));
     }
@@ -81,14 +88,27 @@ pub(super) fn read_audit_log_tail(path: &Path) -> Result<(Option<String>, u64), 
                     "security audit log entry parse error: {e}"
                 ))
             })?;
-            verify_audit_envelope(&envelope, &previous)?;
+            verify_audit_envelope(&envelope, &previous, &mut verify)?;
             previous = Some(envelope.entry_hash);
         } else {
-            previous = Some(legacy_audit_entry_hash(&parsed)?);
+            previous = Some(legacy_audit_entry_hash(&parsed, &mut verify)?);
         }
         count += 1;
     }
     Ok((previous, count))
+}
+
+pub(super) fn read_audit_log_tail(path: &Path) -> Result<(Option<String>, u64), LpmError> {
+    read_audit_log_tail_with_verifier(path, verify_payload_value)
+}
+
+pub(super) fn read_audit_log_tail_with_secret(
+    path: &Path,
+    secret: &[u8],
+) -> Result<(Option<String>, u64), LpmError> {
+    read_audit_log_tail_with_verifier(path, |payload, signature| {
+        verify_payload_value_with_secret(payload, signature, secret)
+    })
 }
 
 fn load_audit_head() -> Result<Option<AuditHead>, LpmError> {

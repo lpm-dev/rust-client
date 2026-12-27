@@ -1664,6 +1664,67 @@ pub(crate) fn write_open_bytes_non_interactive(
     }
 }
 
+/// Outcome of a non-interactive macOS Keychain existence check used by
+/// anti-downgrade guards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NonInteractiveKeychainPresence {
+    Present,
+    Absent,
+    MissingEntitlement,
+    Unavailable(String),
+}
+
+pub(crate) fn interpret_non_interactive_presence(
+    presence: NonInteractiveKeychainPresence,
+) -> Result<bool, String> {
+    match presence {
+        NonInteractiveKeychainPresence::Present => Ok(true),
+        NonInteractiveKeychainPresence::Absent => Ok(false),
+        NonInteractiveKeychainPresence::MissingEntitlement => {
+            if cfg!(any(debug_assertions, test)) {
+                Ok(false)
+            } else {
+                Err(KeychainStorageError::MissingEntitlement.to_string())
+            }
+        }
+        NonInteractiveKeychainPresence::Unavailable(err) => Err(err),
+    }
+}
+
+fn classify_item_presence_status(
+    status: i32,
+    denial: Option<lpm_common::platform::MacosKeychainDenial>,
+) -> NonInteractiveKeychainPresence {
+    if status == 0 {
+        return NonInteractiveKeychainPresence::Present;
+    }
+    if status == ERR_SEC_ITEM_NOT_FOUND {
+        return NonInteractiveKeychainPresence::Absent;
+    }
+    match SecurityFrameworkBackend::map_status_in("read", status, denial) {
+        KeychainStorageError::InteractionNotAllowed => NonInteractiveKeychainPresence::Present,
+        KeychainStorageError::MissingEntitlement => {
+            NonInteractiveKeychainPresence::MissingEntitlement
+        }
+        error => NonInteractiveKeychainPresence::Unavailable(error.to_string()),
+    }
+}
+
+fn classify_accounts_presence_result(
+    result: Result<Vec<(String, ClaimedAccess)>, KeychainStorageError>,
+) -> NonInteractiveKeychainPresence {
+    match result {
+        Ok(accounts) if accounts.is_empty() => NonInteractiveKeychainPresence::Absent,
+        Ok(_) | Err(KeychainStorageError::InteractionNotAllowed) => {
+            NonInteractiveKeychainPresence::Present
+        }
+        Err(KeychainStorageError::MissingEntitlement) => {
+            NonInteractiveKeychainPresence::MissingEntitlement
+        }
+        Err(error) => NonInteractiveKeychainPresence::Unavailable(error.to_string()),
+    }
+}
+
 /// Checks whether `account` exists in `service` using an attributes-only
 /// strictly non-interactive query (never reads data, never prompts).
 /// Returns `Ok(true)` if the item exists (including when protected by an
@@ -1694,6 +1755,28 @@ pub(crate) fn item_exists_non_interactive(service: &str, account: &str) -> Resul
         KeychainStorageError::InteractionNotAllowed => Ok(true),
         error => Err(error.to_string()),
     }
+}
+
+pub(crate) fn item_presence_non_interactive(
+    service: &str,
+    account: &str,
+) -> NonInteractiveKeychainPresence {
+    let mut pairs = SecurityFrameworkBackend::identity_pairs(service, account);
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecUseAuthenticationContext) },
+        non_interactive_context(),
+    ));
+    pairs.push((
+        unsafe { CFString::wrap_under_get_rule(kSecReturnAttributes) },
+        CFBoolean::from(true).into_CFType(),
+    ));
+    let query = CFDictionary::from_CFType_pairs(&pairs);
+    let mut result: CFTypeRef = std::ptr::null();
+    let status = unsafe { SecItemCopyMatching(query.as_concrete_TypeRef(), &mut result) };
+    if !result.is_null() {
+        let _ = unsafe { CFType::wrap_under_create_rule(result) };
+    }
+    classify_item_presence_status(status, lpm_common::platform::macos_keychain_denial())
 }
 
 /// Delete an open (no-ACL) Keychain item strictly non-interactively.
@@ -1828,6 +1911,13 @@ pub(crate) fn accounts_with_access_non_interactive(
         Err(KeychainStorageError::InteractionNotAllowed) => Ok(None),
         Err(error) => Err(error.to_string()),
     }
+}
+
+pub(crate) fn accounts_presence_non_interactive(service: &str) -> NonInteractiveKeychainPresence {
+    classify_accounts_presence_result(SecurityFrameworkBackend::accounts_through(
+        service,
+        non_interactive_context(),
+    ))
 }
 
 /// Read `account` without authentication UI to learn whether it demands user
@@ -3023,5 +3113,91 @@ mod tests {
 
         assert_eq!(value, b"winner");
         assert_eq!(reads, 2);
+    }
+
+    #[test]
+    fn non_interactive_presence_only_treats_missing_entitlement_as_absent_and_fails_closed_otherwise()
+     {
+        assert_eq!(
+            classify_item_presence_status(0, None),
+            NonInteractiveKeychainPresence::Present
+        );
+        assert_eq!(
+            classify_item_presence_status(ERR_SEC_ITEM_NOT_FOUND, None),
+            NonInteractiveKeychainPresence::Absent
+        );
+        assert_eq!(
+            classify_item_presence_status(ERR_SEC_INTERACTION_NOT_ALLOWED, None),
+            NonInteractiveKeychainPresence::Present
+        );
+        assert_eq!(
+            classify_item_presence_status(ERR_SEC_MISSING_ENTITLEMENT, None),
+            NonInteractiveKeychainPresence::MissingEntitlement
+        );
+        assert!(matches!(
+            classify_item_presence_status(
+                ERR_SEC_MISSING_ENTITLEMENT,
+                Some(lpm_common::platform::MacosKeychainDenial::LifecycleSandbox)
+            ),
+            NonInteractiveKeychainPresence::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_item_presence_status(
+                ERR_SEC_NOT_AVAILABLE,
+                Some(lpm_common::platform::MacosKeychainDenial::OtherSandbox)
+            ),
+            NonInteractiveKeychainPresence::Unavailable(_)
+        ));
+        assert!(matches!(
+            classify_item_presence_status(-25291, None),
+            NonInteractiveKeychainPresence::Unavailable(_)
+        ));
+
+        assert_eq!(
+            classify_accounts_presence_result(Ok(Vec::new())),
+            NonInteractiveKeychainPresence::Absent
+        );
+        assert_eq!(
+            classify_accounts_presence_result(Ok(vec![(
+                "acct".to_owned(),
+                ClaimedAccess::Automatic
+            )])),
+            NonInteractiveKeychainPresence::Present
+        );
+        assert_eq!(
+            classify_accounts_presence_result(Err(KeychainStorageError::InteractionNotAllowed)),
+            NonInteractiveKeychainPresence::Present
+        );
+        assert_eq!(
+            classify_accounts_presence_result(Err(KeychainStorageError::MissingEntitlement)),
+            NonInteractiveKeychainPresence::MissingEntitlement
+        );
+        for err in [
+            KeychainStorageError::LifecycleSandboxDenied,
+            KeychainStorageError::OtherSandboxDenied { code: -25291 },
+            KeychainStorageError::Broker("sandbox broker denied".to_owned()),
+            KeychainStorageError::Security {
+                operation: "list",
+                code: -25291,
+            },
+        ] {
+            let presence = classify_accounts_presence_result(Err(err));
+            assert!(
+                matches!(presence, NonInteractiveKeychainPresence::Unavailable(_)),
+                "expected Unavailable for sandbox/broker/security error, got: {presence:?}"
+            );
+            assert!(interpret_non_interactive_presence(presence).is_err());
+        }
+
+        assert!(
+            interpret_non_interactive_presence(NonInteractiveKeychainPresence::Present).unwrap()
+        );
+        assert!(
+            !interpret_non_interactive_presence(NonInteractiveKeychainPresence::Absent).unwrap()
+        );
+        assert!(
+            !interpret_non_interactive_presence(NonInteractiveKeychainPresence::MissingEntitlement)
+                .unwrap()
+        );
     }
 }

@@ -106,8 +106,6 @@ fn use_file_signing_secret_backend() -> Result<bool, SigningSecretReadError> {
     {
         return Ok(false);
     }
-    lpm_common::key_storage::check_file_key_storage_platform_policy()
-        .map_err(SigningSecretReadError::Unavailable)?;
     let secret_path =
         signing_secret_path().map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?;
     let has_signed_state = has_existing_signed_security_state()
@@ -401,7 +399,7 @@ pub(super) fn sign_payload_value(payload: &serde_json::Value) -> Result<String, 
     sign_payload_value_with_secret(payload, &secret)
 }
 
-fn verify_payload_value_with_secret(
+pub(super) fn verify_payload_value_with_secret(
     payload: &serde_json::Value,
     signature: &str,
     secret: &[u8],
@@ -768,7 +766,12 @@ pub fn repair_security_state() -> Result<SecurityRepairReport, LpmError> {
 fn explicit_file_mode_allowed_for_repair() -> bool {
     !force_file_audit_head_backend()
         && lpm_common::key_storage::use_file_key_storage_checked().unwrap_or(false)
-        && lpm_common::key_storage::check_file_key_storage_platform_policy().is_ok()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ResolvedRepairSecret {
+    secret: Vec<u8>,
+    record_file_sticky_mode: bool,
 }
 
 fn resolve_repair_secret_with(
@@ -776,21 +779,37 @@ fn resolve_repair_secret_with(
     force_file_backend: bool,
     file_secret_exists: bool,
     explicit_file_mode_allowed: bool,
+    file_secret_fallback: impl FnOnce() -> Result<Vec<u8>, SigningSecretReadError>,
     keychain_fallback: impl FnOnce() -> Result<Vec<u8>, SigningSecretReadError>,
-) -> Result<Vec<u8>, SigningSecretReadError> {
+) -> Result<ResolvedRepairSecret, SigningSecretReadError> {
     match stored {
-        Ok(secret) => Ok(secret),
+        Ok(secret) => Ok(ResolvedRepairSecret {
+            secret,
+            record_file_sticky_mode: false,
+        }),
+        Err(SigningSecretReadError::Unavailable(_))
+            if !force_file_backend && file_secret_exists && explicit_file_mode_allowed =>
+        {
+            file_secret_fallback().map(|secret| ResolvedRepairSecret {
+                secret,
+                record_file_sticky_mode: true,
+            })
+        }
         Err(SigningSecretReadError::Unavailable(_))
             if !force_file_backend && !file_secret_exists =>
         {
             match keychain_fallback() {
+                Ok(secret) => Ok(ResolvedRepairSecret {
+                    secret,
+                    record_file_sticky_mode: false,
+                }),
                 Err(SigningSecretReadError::Unavailable(_)) if explicit_file_mode_allowed => {
                     Err(SigningSecretReadError::Missing)
                 }
-                other => other,
+                Err(err) => Err(err),
             }
         }
-        other => other,
+        Err(err) => Err(err),
     }
 }
 
@@ -807,15 +826,20 @@ fn repair_security_state_locked() -> Result<SecurityRepairReport, LpmError> {
     }
 
     let bypass_path = firewall_bypass_path()?;
+    let secret_path = signing_secret_path()?;
     let repair_secret = resolve_repair_secret_with(
         stored_signing_secret(),
         force_file_audit_head_backend(),
-        signing_secret_path()?.try_exists()?,
+        secret_path.try_exists()?,
         explicit_file_mode_allowed_for_repair(),
+        || read_file_signing_secret(&secret_path),
         stored_keychain_signing_secret,
     );
     match repair_secret {
-        Ok(secret) => {
+        Ok(ResolvedRepairSecret {
+            secret,
+            record_file_sticky_mode,
+        }) => {
             for path in paths {
                 let reason = match signed_json_unverified_reason(&path, &secret)? {
                     Some(reason) => Some(reason),
@@ -840,7 +864,7 @@ fn repair_security_state_locked() -> Result<SecurityRepairReport, LpmError> {
             if audit_reason.is_none()
                 && let Some(head) = read_signed_json_with_secret::<AuditHead>(&head_path, &secret)?
             {
-                let (tail, count) = super::audit::read_audit_log_tail(&log_path)?;
+                let (tail, count) = read_audit_log_tail_with_secret(&log_path, &secret)?;
                 if head.last_entry_hash != tail.as_deref().unwrap_or_default()
                     || head.entry_count != count
                 {
@@ -854,6 +878,13 @@ fn repair_security_state_locked() -> Result<SecurityRepairReport, LpmError> {
                         quarantined.push(quarantine_security_state_file(path, &reason)?);
                     }
                 }
+            }
+            if record_file_sticky_mode && let Ok(root) = lpm_common::LpmRoot::from_env() {
+                lpm_common::key_storage::record_sticky_mode(
+                    &root,
+                    lpm_common::key_storage::KeyStorageMode::File,
+                )
+                .map_err(security_store_error)?;
             }
         }
         Err(SigningSecretReadError::Missing) => {
@@ -942,6 +973,7 @@ mod tests {
             false,
             false,
             true,
+            || panic!("file secret fallback must not run when file secret does not exist"),
             || {
                 Err(SigningSecretReadError::Unavailable(
                     "D-Bus unavailable".to_string(),
@@ -958,6 +990,7 @@ mod tests {
             false,
             false,
             false,
+            || panic!("file secret fallback must not run when file secret does not exist"),
             || {
                 Err(SigningSecretReadError::Unavailable(
                     "keyring locked".to_string(),
@@ -974,10 +1007,119 @@ mod tests {
             false,
             false,
             false,
+            || panic!("file secret fallback must not run when file secret does not exist"),
             || Ok(vec![0x42; SIGNING_SECRET_BYTES]),
         )
         .unwrap();
-        assert_eq!(recovered, vec![0x42; SIGNING_SECRET_BYTES]);
+        assert_eq!(
+            recovered,
+            ResolvedRepairSecret {
+                secret: vec![0x42; SIGNING_SECRET_BYTES],
+                record_file_sticky_mode: false,
+            }
+        );
+    }
+
+    #[test]
+    fn repair_secret_resolution_uses_existing_file_secret_for_dual_secret_repair_in_permitted_file_mode()
+     {
+        let resolved = resolve_repair_secret_with(
+            Err(SigningSecretReadError::Unavailable(
+                "both file and keyring signing secrets exist".to_string(),
+            )),
+            false,
+            true,
+            true,
+            || Ok(vec![0x77; SIGNING_SECRET_BYTES]),
+            || panic!("keychain fallback must not run when existing file secret is selected"),
+        )
+        .unwrap();
+        assert_eq!(
+            resolved,
+            ResolvedRepairSecret {
+                secret: vec![0x77; SIGNING_SECRET_BYTES],
+                record_file_sticky_mode: true,
+            }
+        );
+
+        let refused = resolve_repair_secret_with(
+            Err(SigningSecretReadError::Unavailable(
+                "file mode forbidden by policy".to_string(),
+            )),
+            false,
+            true,
+            false,
+            || panic!("file secret fallback must not run when explicit file mode is not allowed"),
+            || panic!("keychain fallback must not run when file secret exists"),
+        )
+        .unwrap_err();
+        assert!(matches!(refused, SigningSecretReadError::Unavailable(_)));
+    }
+
+    #[test]
+    fn read_audit_log_tail_with_secret_verifies_chain_without_reloading_backend_secret() {
+        let temp = tempfile::tempdir().unwrap();
+        let log_path = temp.path().join("audit.jsonl");
+        let secret = vec![0x6Bu8; SIGNING_SECRET_BYTES];
+
+        let event1 = AuditEvent {
+            schema_version: AUDIT_EVENT_SCHEMA_VERSION,
+            occurred_at: Timestamp::now(),
+            event: "posture.approved".to_string(),
+            allowed: true,
+            scopes: vec!["script-policy".to_string()],
+            project_root: None,
+            packages: Vec::new(),
+            source: None,
+            unlock_id: None,
+            detail: None,
+        };
+        let payload1 = audit_signature_payload(&event1, &None);
+        let hash1 = hash_json_value(&payload1).unwrap();
+        let env1 = SignedAuditEnvelope {
+            payload: event1,
+            previous_entry_hash: None,
+            entry_hash: hash1.clone(),
+            signature: sign_payload_value_with_secret(&payload1, &secret).unwrap(),
+        };
+
+        let event2 = AuditEvent {
+            schema_version: AUDIT_EVENT_SCHEMA_VERSION,
+            occurred_at: Timestamp::now(),
+            event: "unlock.granted".to_string(),
+            allowed: true,
+            scopes: vec!["sandbox".to_string()],
+            project_root: None,
+            packages: Vec::new(),
+            source: None,
+            unlock_id: Some("u1".to_string()),
+            detail: None,
+        };
+        let payload2 = audit_signature_payload(&event2, &Some(hash1.clone()));
+        let hash2 = hash_json_value(&payload2).unwrap();
+        let env2 = SignedAuditEnvelope {
+            payload: event2,
+            previous_entry_hash: Some(hash1),
+            entry_hash: hash2.clone(),
+            signature: sign_payload_value_with_secret(&payload2, &secret).unwrap(),
+        };
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&env1).unwrap(),
+                serde_json::to_string(&env2).unwrap(),
+            ),
+        )
+        .unwrap();
+
+        let (tail, count) = read_audit_log_tail_with_secret(&log_path, &secret).unwrap();
+        assert_eq!(tail.as_deref(), Some(hash2.as_str()));
+        assert_eq!(count, 2);
+
+        let wrong_secret = vec![0x22u8; SIGNING_SECRET_BYTES];
+        assert!(read_audit_log_tail_with_secret(&log_path, &wrong_secret).is_err());
     }
 
     #[test]

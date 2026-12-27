@@ -2426,17 +2426,18 @@ fn deploy_command_filter_can_be_passed_multiple_times() {
 fn approve_scripts_no_args_parses_to_interactive_default() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs {
-            package,
-            yes,
-            list,
-            global,
-            group,
-            dry_run,
-            query,
-            sync_committed,
-            trust_manifest_hash,
-        }) => {
+        Commands::ApproveScripts(boxed) => {
+            let security::ApproveScriptsArgs {
+                package,
+                yes,
+                list,
+                global,
+                group,
+                dry_run,
+                query,
+                sync_committed,
+                trust_manifest_hash,
+            } = *boxed;
             assert!(package.is_none());
             assert!(!yes);
             assert!(!list);
@@ -2455,8 +2456,8 @@ fn approve_scripts_no_args_parses_to_interactive_default() {
 fn approve_scripts_with_pkg_argument_parses() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts", "esbuild"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { package, .. }) => {
-            assert_eq!(package, Some("esbuild".to_string()));
+        Commands::ApproveScripts(boxed) => {
+            assert_eq!(boxed.package, Some("esbuild".to_string()));
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2466,8 +2467,8 @@ fn approve_scripts_with_pkg_argument_parses() {
 fn approve_scripts_with_versioned_pkg_argument_parses() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts", "esbuild@0.25.1"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { package, .. }) => {
-            assert_eq!(package, Some("esbuild@0.25.1".to_string()));
+        Commands::ApproveScripts(boxed) => {
+            assert_eq!(boxed.package, Some("esbuild@0.25.1".to_string()));
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2477,8 +2478,8 @@ fn approve_scripts_with_versioned_pkg_argument_parses() {
 fn approve_scripts_yes_flag_parses() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts", "--yes"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { yes, .. }) => {
-            assert!(yes);
+        Commands::ApproveScripts(boxed) => {
+            assert!(boxed.yes);
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2488,8 +2489,8 @@ fn approve_scripts_yes_flag_parses() {
 fn approve_scripts_list_flag_parses() {
     let cli = Cli::try_parse_from(["lpm", "approve-scripts", "--list"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { list, .. }) => {
-            assert!(list);
+        Commands::ApproveScripts(boxed) => {
+            assert!(boxed.list);
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2533,7 +2534,7 @@ fn approve_scripts_json_with_list_parses() {
     let cli = Cli::try_parse_from(["lpm", "--json", "approve-scripts", "--list"]).unwrap();
     assert!(cli.json);
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs { list, .. }) => assert!(list),
+        Commands::ApproveScripts(boxed) => assert!(boxed.list),
         _ => panic!("expected ApproveScripts command"),
     }
 }
@@ -2543,15 +2544,10 @@ fn approve_scripts_global_group_list_parses() {
     let cli =
         Cli::try_parse_from(["lpm", "approve-scripts", "--global", "--group", "--list"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::ApproveScripts(security::ApproveScriptsArgs {
-            global,
-            group,
-            list,
-            ..
-        }) => {
-            assert!(global);
-            assert!(group);
-            assert!(list);
+        Commands::ApproveScripts(boxed) => {
+            assert!(boxed.global);
+            assert!(boxed.group);
+            assert!(boxed.list);
         }
         _ => panic!("expected ApproveScripts command"),
     }
@@ -2563,11 +2559,9 @@ fn rebuild_force_flag_parses() {
     // packages; assert it propagates as the `force` field on Rebuild.
     let cli = Cli::try_parse_from(["lpm", "rebuild", "--force", "esbuild"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {
-        Commands::Rebuild(lifecycle::RebuildArgs {
-            force, packages, ..
-        }) => {
-            assert!(force, "--force should set force=true");
-            assert_eq!(packages, vec!["esbuild".to_string()]);
+        Commands::Rebuild(boxed) => {
+            assert!(boxed.force, "--force should set force=true");
+            assert_eq!(boxed.packages, vec!["esbuild".to_string()]);
         }
         _ => panic!("expected Rebuild command"),
     }
@@ -2594,8 +2588,8 @@ fn rebuild_no_sandbox_is_single_flag() {
     let cli = Cli::try_parse_from(["lpm", "rebuild", "--no-sandbox"])
         .expect("`--no-sandbox` should parse standalone");
     match cli.command.expect("test parse missing subcommand") {
-        Commands::Rebuild(lifecycle::RebuildArgs { no_sandbox, .. }) => {
-            assert!(no_sandbox, "--no-sandbox should set no_sandbox=true");
+        Commands::Rebuild(boxed) => {
+            assert!(boxed.no_sandbox, "--no-sandbox should set no_sandbox=true");
         }
         _ => panic!("expected Rebuild command"),
     }
@@ -2637,13 +2631,9 @@ fn rebuild_strict_sandbox_alias_paranoid_parses() {
     let cli = Cli::try_parse_from(["lpm", "rebuild", "--strict-sandbox"])
         .expect("--strict-sandbox should parse");
     match cli.command.expect("test parse missing subcommand") {
-        Commands::Rebuild(lifecycle::RebuildArgs {
-            strict_sandbox,
-            paranoid,
-            ..
-        }) => {
-            assert!(strict_sandbox);
-            assert!(!paranoid);
+        Commands::Rebuild(boxed) => {
+            assert!(boxed.strict_sandbox);
+            assert!(!boxed.paranoid);
         }
         _ => panic!("expected Rebuild command"),
     }
@@ -2651,13 +2641,9 @@ fn rebuild_strict_sandbox_alias_paranoid_parses() {
     let cli = Cli::try_parse_from(["lpm", "rebuild", "--paranoid"])
         .expect("--paranoid (alias) should parse");
     match cli.command.expect("test parse missing subcommand") {
-        Commands::Rebuild(lifecycle::RebuildArgs {
-            strict_sandbox,
-            paranoid,
-            ..
-        }) => {
-            assert!(!strict_sandbox);
-            assert!(paranoid);
+        Commands::Rebuild(boxed) => {
+            assert!(!boxed.strict_sandbox);
+            assert!(boxed.paranoid);
         }
         _ => panic!("expected Rebuild command"),
     }

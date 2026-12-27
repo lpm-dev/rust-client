@@ -261,7 +261,7 @@ mod prelude {
     };
     pub(super) use super::audit::{
         AuditRecord, append_audit_event, audit_signature_payload, hash_json_value,
-        read_audit_log_tail, record_audit_event,
+        read_audit_log_tail, read_audit_log_tail_with_secret, record_audit_event,
     };
     pub(super) use super::helpers::{
         ProjectRoot, canonical_global_root, canonical_project_root, format_scope_list,
@@ -287,7 +287,8 @@ mod prelude {
         same_global_trust_shape, same_project_policy_shape, unlock_grant_covers_packages,
     };
     pub(super) use super::signed_store::{
-        read_signed_json, sign_payload_value, verify_payload_value, write_signed_json,
+        read_signed_json, sign_payload_value, verify_payload_value,
+        verify_payload_value_with_secret, write_signed_json,
     };
     pub(super) use super::types::{
         ApprovalScope, ApprovalSource, ApprovedGlobalTrustState, ApprovedProjectPolicyState,

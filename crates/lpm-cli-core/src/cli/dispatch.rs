@@ -3148,7 +3148,7 @@ async fn async_main(
                 no_engine_strict,
                 trust_committed_approvals,
                 trust_manifest_hash,
-            } = args;
+            } = *args;
             let cwd = package_root_for(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
@@ -3690,7 +3690,7 @@ async fn async_main(
                 query,
                 sync_committed,
                 trust_manifest_hash,
-            } = args;
+            } = *args;
             if sync_committed {
                 let cwd = package_root_for(
                     &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,

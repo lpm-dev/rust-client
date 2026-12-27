@@ -5,8 +5,6 @@ mod support;
 mod color_policy;
 #[path = "../completions.rs"]
 mod completions;
-#[path = "../config.rs"]
-mod config;
 #[path = "../coverage_audit.rs"]
 mod coverage_audit;
 #[path = "../coverage_audit_v2.rs"]

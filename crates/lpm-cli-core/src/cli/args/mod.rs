@@ -370,7 +370,7 @@ pub(crate) enum Commands {
     /// drops both containment AND env scrubbing in a single flag.
     ///
     /// Matches `npm rebuild` / `pnpm rebuild`.
-    Rebuild(lifecycle::RebuildArgs),
+    Rebuild(Box<lifecycle::RebuildArgs>),
 
     /// Health check: verify project state, runtime, store, and (with
     /// `--all`) auth, registry, tunnel, tooling, plugins, globals,
@@ -474,7 +474,7 @@ pub(crate) enum Commands {
     /// - `lpm approve-scripts --json`        — structured output for agents
     /// - `lpm approve-scripts --global`      — review global installs
     #[command(name = "approve-scripts")]
-    ApproveScripts(security::ApproveScriptsArgs),
+    ApproveScripts(Box<security::ApproveScriptsArgs>),
 
     /// Generate a local patch for an installed package, `patch-package` style.
     ///

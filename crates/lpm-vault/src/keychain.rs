@@ -697,31 +697,27 @@ fn record_keyring_sticky_mode() {
     }
 }
 
-pub(crate) fn has_existing_macos_keychain_vault_state() -> bool {
+pub(crate) fn has_existing_macos_keychain_vault_state() -> Result<bool, String> {
     if crate::force_file_vault_env_flag() {
-        return false;
+        return Ok(false);
     }
     has_existing_macos_keychain_vault_state_with(|| {
-        crate::macos_keychain::accounts_with_access_non_interactive(&service())
+        crate::macos_keychain::accounts_presence_non_interactive(&service())
     })
 }
 
 fn has_existing_macos_keychain_vault_state_with(
-    probe_accounts: impl FnOnce() -> Result<Option<Vec<(String, ClaimedAccess)>>, String>,
-) -> bool {
+    probe: impl FnOnce() -> crate::macos_keychain::NonInteractiveKeychainPresence,
+) -> Result<bool, String> {
     if let Ok(root) = lpm_common::LpmRoot::from_env()
         && matches!(
             lpm_common::key_storage::read_sticky_mode(&root),
             Ok(Some(lpm_common::key_storage::KeyStorageMode::Keyring))
         )
     {
-        return true;
+        return Ok(true);
     }
-    match probe_accounts() {
-        Ok(Some(accounts)) => !accounts.is_empty(),
-        Ok(None) => true,
-        Err(_) => false,
-    }
+    crate::macos_keychain::interpret_non_interactive_presence(probe())
 }
 
 pub(crate) struct KeychainProjectStorage;
@@ -6174,26 +6170,40 @@ mod tests {
         }
         lpm_common::key_storage::invalidate_key_storage_cache();
 
+        use crate::macos_keychain::NonInteractiveKeychainPresence;
+
         // Empty isolated home with empty Keychain listing reports false.
-        assert!(!has_existing_macos_keychain_vault_state_with(|| Ok(Some(
-            Vec::new()
-        ))));
+        assert!(
+            !has_existing_macos_keychain_vault_state_with(|| {
+                NonInteractiveKeychainPresence::Absent
+            })
+            .unwrap()
+        );
 
-        // Non-empty Keychain listing reports true.
-        assert!(has_existing_macos_keychain_vault_state_with(|| {
-            Ok(Some(vec![(
-                PROJECT_INDEX_MARKER_ACCOUNT.to_owned(),
-                ClaimedAccess::Automatic,
-            )]))
-        }));
+        // Non-empty Keychain listing or locked Keychain reports true.
+        assert!(
+            has_existing_macos_keychain_vault_state_with(|| {
+                NonInteractiveKeychainPresence::Present
+            })
+            .unwrap()
+        );
 
-        // Locked Keychain (InteractionNotAllowed => Ok(None)) fails closed as true.
-        assert!(has_existing_macos_keychain_vault_state_with(|| Ok(None)));
+        // Unsigned debug/test binary MissingEntitlement reports false when no sticky marker exists.
+        assert!(
+            !has_existing_macos_keychain_vault_state_with(|| {
+                NonInteractiveKeychainPresence::MissingEntitlement
+            })
+            .unwrap()
+        );
 
-        // Missing entitlement / unsigned probe error reports false when no sticky marker exists.
-        assert!(!has_existing_macos_keychain_vault_state_with(|| Err(
-            "missing entitlement".to_owned()
-        )));
+        // Sandbox, broker, and Security.framework errors fail closed.
+        let err = has_existing_macos_keychain_vault_state_with(|| {
+            NonInteractiveKeychainPresence::Unavailable(
+                "a sandbox around this process closes the macOS Keychain".to_owned(),
+            )
+        })
+        .unwrap_err();
+        assert!(err.contains("sandbox"));
 
         // Recording keyring sticky mode writes `.key-storage-mode = keyring` and makes detection return true without probing.
         record_keyring_sticky_mode();
@@ -6204,10 +6214,13 @@ mod tests {
             "keyring"
         );
         let mut probed = false;
-        assert!(has_existing_macos_keychain_vault_state_with(|| {
-            probed = true;
-            Ok(Some(Vec::new()))
-        }));
+        assert!(
+            has_existing_macos_keychain_vault_state_with(|| {
+                probed = true;
+                NonInteractiveKeychainPresence::Absent
+            })
+            .unwrap()
+        );
         assert!(
             !probed,
             "sticky keyring marker should short-circuit Keychain probing"

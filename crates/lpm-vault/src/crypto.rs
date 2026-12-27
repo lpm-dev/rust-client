@@ -78,11 +78,12 @@ pub fn read_legacy_wrapping_key() -> Result<Option<[u8; 32]>, String> {
         #[cfg(not(target_os = "macos"))]
         {
             let fallback = wrapping_store::read_file(directory, ".vault-key")?;
-            match try_read_wrapping_key_from_keyring() {
+            match probe_wrapping_key_in_keyring() {
                 Ok(Some(key)) => {
                     if fallback.is_some_and(|file| file != key) {
                         return Err("native and file-fallback env wrapping keys conflict; both were preserved".into());
                     }
+                    record_keyring_sticky_mode();
                     Ok(Some(key))
                 }
                 Ok(None) => Ok(fallback),
@@ -92,19 +93,49 @@ pub fn read_legacy_wrapping_key() -> Result<Option<[u8; 32]>, String> {
     })
 }
 
-pub(crate) fn has_existing_keyring_wrapping_key() -> bool {
+#[cfg_attr(not(target_os = "macos"), allow(clippy::unnecessary_wraps))]
+pub(crate) fn has_existing_keyring_wrapping_key() -> Result<bool, String> {
     if force_file_wrapping_key() {
-        return false;
+        return Ok(false);
     }
     #[cfg(target_os = "macos")]
     {
-        crate::macos_keychain::item_exists_non_interactive(&vault_key_service(), VAULT_KEY_ACCOUNT)
-            .unwrap_or(false)
+        has_existing_macos_keyring_wrapping_key_with(|| {
+            crate::macos_keychain::item_presence_non_interactive(
+                &vault_key_service(),
+                VAULT_KEY_ACCOUNT,
+            )
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        matches!(try_read_wrapping_key_from_keyring(), Ok(Some(_)))
+        Ok(matches!(probe_wrapping_key_in_keyring(), Ok(Some(_))))
     }
+}
+
+#[cfg(target_os = "macos")]
+fn has_existing_macos_keyring_wrapping_key_with(
+    probe: impl FnOnce() -> crate::macos_keychain::NonInteractiveKeychainPresence,
+) -> Result<bool, String> {
+    crate::macos_keychain::interpret_non_interactive_presence(probe())
+}
+
+fn get_or_create_file_mode_wrapping_key_with(
+    directory: &crate::storage_transaction::VaultStorageDirectory,
+    probe_keyring: impl FnOnce() -> Result<Option<[u8; 32]>, String>,
+) -> Result<[u8; 32], String> {
+    if let Some(existing) = wrapping_store::read_file(directory, ".vault-key")? {
+        return Ok(existing);
+    }
+    if matches!(probe_keyring(), Ok(Some(_))) {
+        return Err(
+            "refusing to create a new file wrapping key while an OS keyring wrapping key already exists; keep `key-storage = \"keyring\"`"
+                .to_owned(),
+        );
+    }
+    let mut candidate = [0u8; 32];
+    rand::rng().fill_bytes(&mut candidate);
+    get_or_create_wrapping_key_file(directory, &candidate)
 }
 
 fn get_or_create_wrapping_key_unlocked(
@@ -116,18 +147,7 @@ fn get_or_create_wrapping_key_unlocked(
         return get_or_create_wrapping_key_file(directory, &candidate);
     }
     if crate::use_file_vault_backend_checked()? {
-        if let Some(existing) = wrapping_store::read_file(directory, ".vault-key")? {
-            return Ok(existing);
-        }
-        if matches!(try_read_wrapping_key_from_keyring(), Ok(Some(_))) {
-            return Err(
-                "refusing to create a new file wrapping key while an OS keyring wrapping key already exists; keep `key-storage = \"keyring\"`"
-                    .to_owned(),
-            );
-        }
-        let mut candidate = [0u8; 32];
-        rand::rng().fill_bytes(&mut candidate);
-        return get_or_create_wrapping_key_file(directory, &candidate);
+        return get_or_create_file_mode_wrapping_key_with(directory, probe_wrapping_key_in_keyring);
     }
 
     #[cfg(target_os = "macos")]
@@ -146,6 +166,17 @@ fn get_or_create_wrapping_key_unlocked(
     }
 }
 
+fn record_keyring_sticky_mode() {
+    if !force_file_wrapping_key()
+        && let Ok(root) = lpm_common::LpmRoot::from_env()
+    {
+        let _ = lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::Keyring,
+        );
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn get_or_insert_wrapping_key_in_keyring(candidate: &[u8; 32]) -> Result<[u8; 32], String> {
     let encoded = hex::encode(candidate);
@@ -155,14 +186,7 @@ fn get_or_insert_wrapping_key_in_keyring(candidate: &[u8; 32]) -> Result<[u8; 32
         &encoded,
     )?;
     let key = decode_wrapping_key(&stored)?;
-    if !force_file_wrapping_key()
-        && let Ok(root) = lpm_common::LpmRoot::from_env()
-    {
-        let _ = lpm_common::key_storage::record_sticky_mode(
-            &root,
-            lpm_common::key_storage::KeyStorageMode::Keyring,
-        );
-    }
+    record_keyring_sticky_mode();
     Ok(key)
 }
 
@@ -173,36 +197,44 @@ fn force_file_wrapping_key() -> bool {
     lpm_common::acceptance::env_flag_enabled("LPM_FORCE_FILE_VAULT")
 }
 
-/// Read the wrapping key from the system keyring.
-fn try_read_wrapping_key_from_keyring() -> Result<Option<[u8; 32]>, String> {
-    #[cfg(target_os = "macos")]
-    let Some(hex_key) =
-        crate::macos_keychain::read_string(&vault_key_service(), VAULT_KEY_ACCOUNT)?
-    else {
+fn probe_wrapping_key_in_keyring_with(
+    read_raw: impl FnOnce() -> Result<Option<String>, String>,
+) -> Result<Option<[u8; 32]>, String> {
+    let Some(hex_key) = read_raw()? else {
         return Ok(None);
     };
+    decode_wrapping_key(&hex_key).map(Some)
+}
 
-    #[cfg(not(target_os = "macos"))]
-    let hex_key = {
-        let entry = lpm_keyring::entry(&vault_key_service(), VAULT_KEY_ACCOUNT)
-            .map_err(|error| format!("keyring entry error: {error}"))?;
-        match entry.get_password() {
-            Ok(value) => value,
-            Err(lpm_keyring::Error::NoEntry) => return Ok(None),
-            Err(error) => return Err(format!("keyring get error: {error}")),
+/// Probe the system keyring for a wrapping key without updating `.key-storage-mode`.
+fn probe_wrapping_key_in_keyring() -> Result<Option<[u8; 32]>, String> {
+    probe_wrapping_key_in_keyring_with(|| {
+        #[cfg(target_os = "macos")]
+        {
+            crate::macos_keychain::read_string(&vault_key_service(), VAULT_KEY_ACCOUNT)
         }
-    };
 
-    let key = decode_wrapping_key(&hex_key)?;
-    if !force_file_wrapping_key()
-        && let Ok(root) = lpm_common::LpmRoot::from_env()
-    {
-        let _ = lpm_common::key_storage::record_sticky_mode(
-            &root,
-            lpm_common::key_storage::KeyStorageMode::Keyring,
-        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            let entry = lpm_keyring::entry(&vault_key_service(), VAULT_KEY_ACCOUNT)
+                .map_err(|error| format!("keyring entry error: {error}"))?;
+            match entry.get_password() {
+                Ok(value) => Ok(Some(value)),
+                Err(lpm_keyring::Error::NoEntry) => Ok(None),
+                Err(error) => Err(format!("keyring get error: {error}")),
+            }
+        }
+    })
+}
+
+/// Read the wrapping key from the system keyring for a keyring-mode operation
+/// and record `keyring` sticky mode when present.
+fn try_read_wrapping_key_from_keyring() -> Result<Option<[u8; 32]>, String> {
+    let key = probe_wrapping_key_in_keyring()?;
+    if key.is_some() {
+        record_keyring_sticky_mode();
     }
-    Ok(Some(key))
+    Ok(key)
 }
 
 fn decode_wrapping_key(encoded: &str) -> Result<[u8; 32], String> {
@@ -1735,5 +1767,97 @@ mod tests {
             .unwrap(),
             content_key
         );
+    }
+
+    #[test]
+    fn read_only_wrapping_key_probe_in_file_mode_does_not_overwrite_sticky_marker() {
+        let _env_guard = crate::test_env_lock::acquire_env_lock();
+        let temp = tempfile::tempdir().unwrap();
+        let lpm_home = temp.path().join(".lpm");
+        let prior_home = crate::test_env_lock::HomeEnvSnapshot::set(temp.path());
+        let prior_force = std::env::var_os("LPM_FORCE_FILE_VAULT");
+        let prior_mode = std::env::var_os("LPM_KEY_STORAGE");
+        unsafe {
+            std::env::remove_var("LPM_FORCE_FILE_VAULT");
+            std::env::remove_var("LPM_KEY_STORAGE");
+        }
+        lpm_common::key_storage::invalidate_key_storage_cache();
+
+        let root = lpm_common::LpmRoot::from_dir(lpm_home);
+        lpm_common::key_storage::record_sticky_mode(
+            &root,
+            lpm_common::key_storage::KeyStorageMode::File,
+        )
+        .unwrap();
+
+        let fake_hex = hex::encode([0xABu8; 32]);
+        let probed = probe_wrapping_key_in_keyring_with(|| Ok(Some(fake_hex.clone()))).unwrap();
+        assert_eq!(probed, Some([0xABu8; 32]));
+        assert_eq!(
+            lpm_common::key_storage::read_sticky_mode(&root).unwrap(),
+            Some(lpm_common::key_storage::KeyStorageMode::File),
+            "read-only keyring probe must not overwrite .key-storage-mode with keyring"
+        );
+
+        let err = crate::storage_transaction::with_vault_transaction(|directory| {
+            get_or_create_file_mode_wrapping_key_with(directory, || {
+                probe_wrapping_key_in_keyring_with(|| Ok(Some(fake_hex.clone())))
+            })
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("OS keyring wrapping key already exists"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            lpm_common::key_storage::read_sticky_mode(&root).unwrap(),
+            Some(lpm_common::key_storage::KeyStorageMode::File),
+            "file-mode probe refusal must leave .key-storage-mode untouched"
+        );
+
+        unsafe {
+            match prior_force {
+                Some(v) => std::env::set_var("LPM_FORCE_FILE_VAULT", v),
+                None => std::env::remove_var("LPM_FORCE_FILE_VAULT"),
+            }
+            match prior_mode {
+                Some(v) => std::env::set_var("LPM_KEY_STORAGE", v),
+                None => std::env::remove_var("LPM_KEY_STORAGE"),
+            }
+        }
+        drop(prior_home);
+        lpm_common::key_storage::invalidate_key_storage_cache();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keyring_wrapping_key_probe_fails_closed_on_sandbox_and_security_errors() {
+        use crate::macos_keychain::NonInteractiveKeychainPresence;
+
+        assert!(
+            !has_existing_macos_keyring_wrapping_key_with(|| {
+                NonInteractiveKeychainPresence::Absent
+            })
+            .unwrap()
+        );
+        assert!(
+            has_existing_macos_keyring_wrapping_key_with(|| {
+                NonInteractiveKeychainPresence::Present
+            })
+            .unwrap()
+        );
+        assert!(
+            !has_existing_macos_keyring_wrapping_key_with(|| {
+                NonInteractiveKeychainPresence::MissingEntitlement
+            })
+            .unwrap()
+        );
+        let err = has_existing_macos_keyring_wrapping_key_with(|| {
+            NonInteractiveKeychainPresence::Unavailable(
+                "macOS Keychain read failed (OSStatus -25291)".to_owned(),
+            )
+        })
+        .unwrap_err();
+        assert!(err.contains("OSStatus -25291"));
     }
 }

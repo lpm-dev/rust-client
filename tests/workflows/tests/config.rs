@@ -4244,11 +4244,37 @@ fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_dow
         std::fs::write(&key_file, "headless-container-secret-material\n").unwrap();
         std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
 
-        let env_set = lpm(&vault_project)
+        #[cfg(target_os = "macos")]
+        {
+            let rejected_env_set = lpm(&vault_project)
+                .env_remove("LPM_FORCE_FILE_VAULT")
+                .env_remove("LPM_FORCE_FILE_AUTH")
+                .env_remove("LPM_SECURITY_POLICY_PATH")
+                .env("LPM_KEY_STORAGE", "file")
+                .env("LPM_VAULT_KEY_FILE", &key_file)
+                .args(["env", "set", "HEADLESS_API_URL=https://api.example.test"])
+                .output()
+                .expect("run lpm env set under LPM_KEY_STORAGE=file without managed policy");
+            assert!(
+                !rejected_env_set.status.success(),
+                "macOS must reject LPM_KEY_STORAGE=file without managed allow-file-key-storage=true"
+            );
+            let rejected_env_err = String::from_utf8_lossy(&rejected_env_set.stderr);
+            assert!(
+                rejected_env_err.contains("allow-file-key-storage = true"),
+                "expected managed policy requirement diagnostic, got:\n{rejected_env_err}"
+            );
+        }
+
+        let mut env_set_cmd = lpm(&vault_project);
+        env_set_cmd
             .env_remove("LPM_FORCE_FILE_VAULT")
             .env_remove("LPM_FORCE_FILE_AUTH")
             .env("LPM_KEY_STORAGE", "file")
-            .env("LPM_VAULT_KEY_FILE", &key_file)
+            .env("LPM_VAULT_KEY_FILE", &key_file);
+        #[cfg(target_os = "macos")]
+        env_set_cmd.env("LPM_SECURITY_POLICY_PATH", &allow_policy_path);
+        let env_set = env_set_cmd
             .args(["env", "set", "HEADLESS_API_URL=https://api.example.test"])
             .output()
             .expect("run lpm env set under LPM_KEY_STORAGE=file");
@@ -4259,11 +4285,15 @@ fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_dow
             String::from_utf8_lossy(&env_set.stderr),
         );
 
-        let env_get = lpm(&vault_project)
+        let mut env_get_cmd = lpm(&vault_project);
+        env_get_cmd
             .env_remove("LPM_FORCE_FILE_VAULT")
             .env_remove("LPM_FORCE_FILE_AUTH")
             .env("LPM_KEY_STORAGE", "file")
-            .env("LPM_VAULT_KEY_FILE", &key_file)
+            .env("LPM_VAULT_KEY_FILE", &key_file);
+        #[cfg(target_os = "macos")]
+        env_get_cmd.env("LPM_SECURITY_POLICY_PATH", &allow_policy_path);
+        let env_get = env_get_cmd
             .args(["env", "get", "HEADLESS_API_URL", "--reveal"])
             .output()
             .expect("run lpm env get under LPM_KEY_STORAGE=file");
@@ -4283,11 +4313,15 @@ fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_dow
         let wrong_key_file = vault_project.home().join("wrong-vault.key");
         std::fs::write(&wrong_key_file, "different-container-secret-material\n").unwrap();
         std::fs::set_permissions(&wrong_key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let wrong_get = lpm(&vault_project)
+        let mut wrong_get_cmd = lpm(&vault_project);
+        wrong_get_cmd
             .env_remove("LPM_FORCE_FILE_VAULT")
             .env_remove("LPM_FORCE_FILE_AUTH")
             .env("LPM_KEY_STORAGE", "file")
-            .env("LPM_VAULT_KEY_FILE", &wrong_key_file)
+            .env("LPM_VAULT_KEY_FILE", &wrong_key_file);
+        #[cfg(target_os = "macos")]
+        wrong_get_cmd.env("LPM_SECURITY_POLICY_PATH", &allow_policy_path);
+        let wrong_get = wrong_get_cmd
             .args(["env", "get", "HEADLESS_API_URL", "--reveal"])
             .output()
             .expect("run lpm env get with wrong LPM_VAULT_KEY_FILE");

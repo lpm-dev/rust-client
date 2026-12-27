@@ -1268,10 +1268,10 @@ pub fn has_existing_keyring_vault_state() -> Result<bool, String> {
         return Ok(true);
     }
     #[cfg(target_os = "macos")]
-    if keychain::has_existing_macos_keychain_vault_state() {
+    if keychain::has_existing_macos_keychain_vault_state()? {
         return Ok(true);
     }
-    Ok(crypto::has_existing_keyring_wrapping_key())
+    crypto::has_existing_keyring_wrapping_key()
 }
 
 /// Validate a vault key against the POSIX env var name shape

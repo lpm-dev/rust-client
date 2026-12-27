@@ -664,8 +664,14 @@ fn clear_credential_spelling_under_store_lock(
 ) -> Result<(), String> {
     let file_key = kind.file_key(registry);
     let was_keychain_authority = matches!(
-        credential_authority::read(registry, kind)?.and_then(|authority| authority.backend()),
-        Some(CredentialBackend::Keychain | CredentialBackend::SharedKeychain)
+        credential_authority::read(registry, kind)?,
+        Some(
+            CredentialAuthority::Revoked
+                | CredentialAuthority::Active {
+                    backend: CredentialBackend::Keychain | CredentialBackend::SharedKeychain,
+                    ..
+                }
+        )
     );
     // A failed delete must leave surviving backend bytes unreadable.
     credential_authority::set(registry, kind, CredentialAuthority::Revoked)
@@ -7540,13 +7546,28 @@ mod tests {
      {
         let home = tempfile::tempdir().unwrap();
         let lpm_home = home.path().join(".lpm");
-        let _env = super::test_env::ScopedEnv::set([
-            ("HOME", home.path().as_os_str().to_os_string()),
-            ("USERPROFILE", home.path().as_os_str().to_os_string()),
-            ("LPM_HOME", lpm_home.into_os_string()),
-            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
-            ("LPM_FORCE_FILE_AUTH", std::ffi::OsString::new()),
-        ]);
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let policy_path = {
+            let path = home.path().join("allow-file-policy.toml");
+            std::fs::write(&path, "allow-file-key-storage = true\n").unwrap();
+            path
+        };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let extra_policy =
+            std::iter::once(("LPM_SECURITY_POLICY_PATH", policy_path.into_os_string()));
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let extra_policy = std::iter::empty();
+        let _env = super::test_env::ScopedEnv::set(
+            [
+                ("HOME", home.path().as_os_str().to_os_string()),
+                ("USERPROFILE", home.path().as_os_str().to_os_string()),
+                ("LPM_HOME", lpm_home.into_os_string()),
+                ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+                ("LPM_FORCE_FILE_AUTH", std::ffi::OsString::new()),
+            ]
+            .into_iter()
+            .chain(extra_policy),
+        );
         lpm_common::key_storage::invalidate_key_storage_cache();
 
         let registry = "https://headless.lpm.test";
@@ -7586,14 +7607,29 @@ mod tests {
      {
         let home = tempfile::tempdir().unwrap();
         let lpm_home = home.path().join(".lpm");
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let policy_path = {
+            let path = home.path().join("allow-file-policy.toml");
+            std::fs::write(&path, "allow-file-key-storage = true\n").unwrap();
+            path
+        };
         {
-            let _env = super::test_env::ScopedEnv::set([
-                ("HOME", home.path().as_os_str().to_os_string()),
-                ("USERPROFILE", home.path().as_os_str().to_os_string()),
-                ("LPM_HOME", lpm_home.clone().into_os_string()),
-                ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
-                ("LPM_FORCE_FILE_AUTH", std::ffi::OsString::new()),
-            ]);
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let extra_policy =
+                std::iter::once(("LPM_SECURITY_POLICY_PATH", policy_path.into_os_string()));
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let extra_policy = std::iter::empty();
+            let _env = super::test_env::ScopedEnv::set(
+                [
+                    ("HOME", home.path().as_os_str().to_os_string()),
+                    ("USERPROFILE", home.path().as_os_str().to_os_string()),
+                    ("LPM_HOME", lpm_home.clone().into_os_string()),
+                    ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+                    ("LPM_FORCE_FILE_AUTH", std::ffi::OsString::new()),
+                ]
+                .into_iter()
+                .chain(extra_policy),
+            );
             lpm_common::key_storage::invalidate_key_storage_cache();
 
             // Active keychain authority must still propagate keyring delete errors even if LPM_KEY_STORAGE=file.
@@ -7616,6 +7652,32 @@ mod tests {
                 Some(CredentialAuthority::Revoked),
                 "failed keychain delete must leave credential authority revoked"
             );
+
+            // Retrying logout under LPM_KEY_STORAGE=file while the keyring is still unavailable
+            // must keep failing and preserve the Revoked tombstone until keyring deletion succeeds.
+            let retry_err = clear_stored_credential(registry, CredentialKind::Access, || {
+                clear_password_from_keychain_account_with(&scoped_account(registry), |_| {
+                    Err("keychain delete error: still locked".to_owned())
+                })
+            })
+            .unwrap_err();
+            assert!(retry_err.contains("keychain delete error: still locked"));
+            assert_eq!(
+                credential_authority::read(registry, CredentialKind::Access).unwrap(),
+                Some(CredentialAuthority::Revoked),
+                "retried logout with failed keyring delete must keep Revoked authority"
+            );
+
+            // Once keyring deletion succeeds, retry clears the Revoked tombstone.
+            clear_stored_credential(registry, CredentialKind::Access, || {
+                clear_password_from_keychain_account_with(&scoped_account(registry), |_| Ok(()))
+            })
+            .expect("retry after keyring unlock must succeed");
+            assert_eq!(
+                credential_authority::read(registry, CredentialKind::Access).unwrap(),
+                None,
+                "successful retry must clear Revoked authority"
+            );
         }
 
         // Non-file mode (keyring) must propagate keyring errors even with no authority record.
@@ -7632,5 +7694,29 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("keychain error: unavailable"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn use_file_auth_backend_rejects_file_key_storage_without_managed_policy_on_macos_and_windows()
+    {
+        let home = tempfile::tempdir().unwrap();
+        let lpm_home = home.path().join(".lpm");
+        let missing_policy = home.path().join("missing-policy.toml");
+        let _env = super::test_env::ScopedEnv::set([
+            ("HOME", home.path().as_os_str().to_os_string()),
+            ("USERPROFILE", home.path().as_os_str().to_os_string()),
+            ("LPM_HOME", lpm_home.into_os_string()),
+            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+            ("LPM_FORCE_FILE_AUTH", std::ffi::OsString::new()),
+            ("LPM_SECURITY_POLICY_PATH", missing_policy.into_os_string()),
+        ]);
+        lpm_common::key_storage::invalidate_key_storage_cache();
+
+        let err = use_file_auth_backend().unwrap_err();
+        assert!(
+            err.contains("allow-file-key-storage = true"),
+            "expected managed policy refusal on macOS/Windows, got: {err}"
+        );
     }
 }

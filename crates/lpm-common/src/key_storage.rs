@@ -323,16 +323,31 @@ pub fn check_file_key_storage_allowed_for_root(root: &LpmRoot) -> Result<(), Str
     Ok(())
 }
 
-pub fn check_file_key_storage_platform_policy() -> Result<(), String> {
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    expect(
+        clippy::unnecessary_wraps,
+        reason = "macOS and Windows require managed security policy opt-in"
+    )
+)]
+fn check_file_key_storage_platform_policy_setting(
+    managed_allow_file: Option<bool>,
+) -> Result<(), String> {
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        if managed_policy_file_key_storage_setting()? != Some(true) {
+        if managed_allow_file != Some(true) {
             return Err(format!(
                 "file-backed key storage is disabled on macOS and Windows unless explicitly permitted by managed security policy (`{ALLOW_FILE_KEY_STORAGE_POLICY_KEY} = true`)"
             ));
         }
     }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = managed_allow_file;
     Ok(())
+}
+
+pub fn check_file_key_storage_platform_policy() -> Result<(), String> {
+    check_file_key_storage_platform_policy_setting(managed_policy_file_key_storage_setting()?)
 }
 
 pub fn use_file_key_storage_checked_for_root(root: &LpmRoot) -> Result<bool, String> {
@@ -347,6 +362,7 @@ pub fn use_file_key_storage_checked_for_root(root: &LpmRoot) -> Result<bool, Str
         if state.sticky_mode? == Some(KeyStorageMode::Keyring) {
             return Err(anti_downgrade_error(root));
         }
+        check_file_key_storage_platform_policy_setting(state.managed_allow_file)?;
         return Ok(true);
     }
     Ok(false)
@@ -1041,6 +1057,39 @@ mod tests {
         record_sticky_mode(&root, KeyStorageMode::Keyring).unwrap();
         let err = use_file_key_storage_checked_for_root(&root).unwrap_err();
         assert!(err.contains("OS keyring-backed state already exists"));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn file_key_storage_requires_managed_policy_opt_in_on_macos_and_windows() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(temp.path().to_path_buf());
+        let missing_policy = temp.path().join("missing-policy.toml");
+
+        let _missing_env = EnvReset::set(&[
+            (KEY_STORAGE_ENV, Some("file")),
+            (
+                SECURITY_POLICY_PATH_ENV,
+                Some(missing_policy.to_str().unwrap()),
+            ),
+        ]);
+        let err = use_file_key_storage_checked_for_root(&root).unwrap_err();
+        assert!(
+            err.contains("allow-file-key-storage = true"),
+            "expected macOS/Windows managed policy requirement error, got: {err}"
+        );
+
+        let allow_policy = temp.path().join("allow-policy.toml");
+        std::fs::write(&allow_policy, "allow-file-key-storage = true\n").unwrap();
+        let _allow_env = EnvReset::set(&[
+            (KEY_STORAGE_ENV, Some("file")),
+            (
+                SECURITY_POLICY_PATH_ENV,
+                Some(allow_policy.to_str().unwrap()),
+            ),
+        ]);
+        assert!(use_file_key_storage_checked_for_root(&root).unwrap());
     }
 
     #[cfg(unix)]
