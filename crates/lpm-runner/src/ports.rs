@@ -1596,6 +1596,146 @@ fn wait_for_descendants_exit_until(
 }
 
 #[cfg(unix)]
+enum UnreapedChildExit {
+    ExitedPinned,
+    StillRunning,
+    AlreadyGone,
+}
+
+#[cfg(unix)]
+fn wait_for_unreaped_child_exit_until(
+    root_pid: u32,
+    deadline: std::time::Instant,
+) -> std::io::Result<UnreapedChildExit> {
+    let Ok(expected_pid) = libc::pid_t::try_from(root_pid) else {
+        return Ok(UnreapedChildExit::AlreadyGone);
+    };
+    loop {
+        // SAFETY: zeroed `siginfo_t` is valid output storage for `waitid`.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `root_pid` is our owned child and `WNOWAIT` observes exit
+        // without reaping it, keeping its detached PGID pinned until escalation finishes.
+        let rc = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                root_pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if rc == 0 {
+            // SAFETY: `waitid` returned 0, so `info` holds populated signal metadata.
+            if unsafe { info.si_pid() } == expected_pid {
+                return Ok(UnreapedChildExit::ExitedPinned);
+            }
+        } else {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::ECHILD) => return Ok(UnreapedChildExit::AlreadyGone),
+                _ => return Err(err),
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(UnreapedChildExit::StillRunning);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10).min(deadline - now));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detached_group_has_other_live_members(pgid: libc::pid_t, root_pid: u32) -> Option<bool> {
+    const PROC_PGRP_ONLY: u32 = 2;
+    const PID_BYTES: usize = std::mem::size_of::<libc::c_int>();
+
+    let pgrp = u32::try_from(pgid).ok()?;
+    // SAFETY: a null buffer asks only for the bytes the list needs.
+    let needed = unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgrp, std::ptr::null_mut(), 0) };
+    let needed = usize::try_from(needed).ok()?;
+    if needed == 0 {
+        return Some(false);
+    }
+    let mut capacity = needed / PID_BYTES + 16;
+    let mut pids = Vec::new();
+    let mut listed = None;
+    for _ in 0..2 {
+        pids.resize(capacity, 0 as libc::c_int);
+        let bytes = libc::c_int::try_from(pids.len() * PID_BYTES).ok()?;
+        // SAFETY: the buffer holds `bytes` bytes of `c_int`s for the call.
+        let filled =
+            unsafe { libc::proc_listpids(PROC_PGRP_ONLY, pgrp, pids.as_mut_ptr().cast(), bytes) };
+        let filled = usize::try_from(filled).ok()?;
+        if filled < pids.len() * PID_BYTES {
+            listed = Some(filled / PID_BYTES);
+            break;
+        }
+        capacity = capacity.saturating_mul(2);
+    }
+    let listed = listed?;
+    Some(
+        pids[..listed]
+            .iter()
+            .filter_map(|&pid| u32::try_from(pid).ok())
+            .any(|pid| pid > 0 && pid != root_pid),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn detached_group_has_other_live_members(pgid: libc::pid_t, root_pid: u32) -> Option<bool> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == root_pid {
+            continue;
+        }
+        let mut stat_path = entry.path();
+        stat_path.push("stat");
+        let Ok(stat) = lpm_common::read_text_file_capped(&stat_path, PROC_STAT_FILE_SIZE_CAP_BYTES)
+        else {
+            continue;
+        };
+        let Some((state, pgrp)) = parse_proc_stat_state_and_pgrp(&stat) else {
+            continue;
+        };
+        if pgrp == pgid && !matches!(state, "Z" | "X" | "x") {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn detached_group_has_other_live_members(_pgid: libc::pid_t, _root_pid: u32) -> Option<bool> {
+    None
+}
+
+#[cfg(unix)]
+fn wait_for_detached_group_members_exit_until(
+    pgid: libc::pid_t,
+    root_pid: u32,
+    deadline: std::time::Instant,
+) -> Option<bool> {
+    loop {
+        let has_members = detached_group_has_other_live_members(pgid, root_pid);
+        if has_members != Some(true) {
+            return has_members;
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Some(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20).min(deadline - now));
+    }
+}
+
+#[cfg(unix)]
 fn stop_child_process_tree_within(
     child: &mut Child,
     signal: i32,
@@ -1607,7 +1747,8 @@ fn stop_child_process_tree_within(
     let deadline = std::time::Instant::now() + grace;
     let detached_pgid = detached_group
         .then(|| libc::pid_t::try_from(root_pid).ok())
-        .flatten();
+        .flatten()
+        .filter(|&pgid| pgid > 1);
     // A terminal Ctrl+C reaches the whole foreground process group, the
     // child included. Sending SIGINT again would read as a second Ctrl+C,
     // which many tools treat as "quit without cleaning up". A SIGINT sent to
@@ -1645,33 +1786,49 @@ fn stop_child_process_tree_within(
     } else if !terminal_delivered {
         signal_process_tree(root_pid, &snapshot, signal);
     }
-    let mut child_exited = wait_for_child_exit(child, grace)?;
-    if !child_exited && terminal_delivered {
-        // The SIGINT may have been sent to LPM alone; ask once more, politely.
-        signal_process_tree(root_pid, &snapshot, libc::SIGTERM);
-        let second_deadline = std::time::Instant::now() + grace;
-        child_exited = wait_for_child_exit(child, grace)?;
-        wait_for_descendants_exit_until(root_pid, &snapshot.identities, second_deadline);
-    } else {
-        // Compound shell scripts (`node server.js && true`) can exit `sh` before
-        // child processes finish their SIGTERM cleanup; honor the remaining grace
-        // window for captured descendants before escalating to SIGKILL.
+    let (child_exited, pgid_pinned, detached_members_remaining) = if let Some(pgid) = detached_pgid
+    {
+        let leader_state = wait_for_unreaped_child_exit_until(root_pid, deadline)?;
+        let pgid_pinned = !matches!(leader_state, UnreapedChildExit::AlreadyGone);
+        let child_exited = !matches!(leader_state, UnreapedChildExit::StillRunning);
         wait_for_descendants_exit_until(root_pid, &snapshot.identities, deadline);
-    }
-    // Only rescan descendants or signal the detached group while the root child
-    // is still unreaped; once reaped, `root_pid` (and therefore `pgid`) may
-    // have been reused by an unrelated process. Surviving tracked descendants
-    // when `child_exited` is true are escalated by identity below.
+        let detached_members_remaining = if pgid_pinned {
+            wait_for_detached_group_members_exit_until(pgid, root_pid, deadline)
+        } else {
+            Some(false)
+        };
+        (child_exited, pgid_pinned, detached_members_remaining)
+    } else {
+        let mut child_exited = wait_for_child_exit(child, grace)?;
+        if !child_exited && terminal_delivered {
+            // The SIGINT may have been sent to LPM alone; ask once more, politely.
+            signal_process_tree(root_pid, &snapshot, libc::SIGTERM);
+            let second_deadline = std::time::Instant::now() + grace;
+            child_exited = wait_for_child_exit(child, grace)?;
+            wait_for_descendants_exit_until(root_pid, &snapshot.identities, second_deadline);
+        } else {
+            // Compound shell scripts (`node server.js && true`) can exit `sh` before
+            // child processes finish their SIGTERM cleanup; honor the remaining grace
+            // window for captured descendants before escalating to SIGKILL.
+            wait_for_descendants_exit_until(root_pid, &snapshot.identities, deadline);
+        }
+        (child_exited, false, Some(false))
+    };
     if !child_exited {
         let remaining = descendant_process_snapshot(root_pid);
         snapshot.identities.extend(remaining.identities);
         snapshot.uncertain_descendants |= remaining.uncertain_descendants;
-        if let Some(pgid) = detached_pgid {
-            // SAFETY: `child` is still unreaped, so `pgid` cannot have been
-            // recycled and still names our `setsid` child's detached group.
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
+    }
+    if let Some(pgid) = detached_pgid
+        && pgid_pinned
+        && (!child_exited
+            || snapshot.uncertain_descendants
+            || detached_members_remaining != Some(false))
+    {
+        // SAFETY: `child` was observed via `WNOWAIT` and has not been reaped,
+        // so `pgid` cannot have been recycled and still names our `setsid` group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
         }
     }
     let mut failures = usize::from(snapshot.uncertain_descendants);
@@ -1691,7 +1848,9 @@ fn stop_child_process_tree_within(
             failures += 1;
         }
     }
-    let _ = child.kill();
+    if !child_exited {
+        let _ = child.kill();
+    }
     wait_for_ended_child(
         child,
         std::time::Instant::now() + crate::shell::SERVICE_TREE_EXIT_TIMEOUT,
@@ -4631,6 +4790,15 @@ fn parse_proc_stat_parent_and_start_ticks(stat: &str) -> Option<(u32, u64)> {
     let parent = fields.next()?.parse::<u32>().ok()?;
     let start_ticks = fields.nth(17)?.parse::<u64>().ok()?;
     Some((parent, start_ticks))
+}
+
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn parse_proc_stat_state_and_pgrp(stat: &str) -> Option<(&str, libc::pid_t)> {
+    let mut fields = stat.rsplit_once(") ")?.1.split_whitespace();
+    let state = fields.next()?;
+    let _parent = fields.next()?;
+    let pgrp = fields.next()?.parse::<libc::pid_t>().ok()?;
+    Some((state, pgrp))
 }
 
 #[cfg(target_os = "linux")]
@@ -7827,6 +7995,102 @@ tcp4 0 0 127.0.0.1.60000 127.0.0.1.443 ESTABLISHED 1 2 3 4 node:99 00100\n",
             process_identity_for_pid(grandchild_pid).as_ref(),
             Some(&grandchild_id),
             "surviving grandchild must be terminated by identity after detached leader exits"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detached_stop_kills_orphaned_sigterm_ignoring_group_member_after_leader_exits() {
+        use std::os::unix::process::CommandExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let orphan_pid_file = dir.path().join("orphan.pid");
+        let ready = dir.path().join("ready");
+        let script = format!(
+            "(sh -c 'trap \"\" TERM; echo $$ > {pid_file}; echo ok > {ready}; sleep 60' &); \
+             trap 'exit 0' TERM; while :; do sleep 0.05; done",
+            pid_file = orphan_pid_file.display(),
+            ready = ready.display(),
+        );
+        let mut cmd = std::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        // SAFETY: `setsid` is async-signal-safe and places the child in a detached process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !ready.exists() && std::time::Instant::now() < wait_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(ready.exists(), "orphaned group member did not become ready");
+        let orphan_pid: u32 = std::fs::read_to_string(&orphan_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let orphan_id = process_identity_for_pid(orphan_pid).expect("orphan should be alive");
+
+        // Wait until the subshell exits so the background process is orphaned
+        // (no longer reachable from `child` via PPID).
+        let orphan_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while descendant_process_snapshot(child.id())
+            .identities
+            .contains_key(&orphan_pid)
+            && std::time::Instant::now() < orphan_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            !descendant_process_snapshot(child.id())
+                .identities
+                .contains_key(&orphan_pid),
+            "background process should be orphaned from leader PPID tree before stop"
+        );
+
+        let stop_result = stop_child_process_tree_within(
+            &mut child,
+            libc::SIGTERM,
+            std::time::Duration::from_millis(150),
+            true,
+        );
+
+        let check_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while process_identity_for_pid(orphan_pid).as_ref() == Some(&orphan_id)
+            && std::time::Instant::now() < check_deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let still_alive = process_identity_for_pid(orphan_pid).as_ref() == Some(&orphan_id);
+        if still_alive {
+            let _ = signal_unix_pid_if_process_identity(orphan_pid, &orphan_id, libc::SIGKILL);
+        }
+        stop_result.expect("detached stop should succeed");
+        assert!(
+            !still_alive,
+            "orphaned SIGTERM-ignoring member in detached process group must be killed"
+        );
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "detached leader must be reaped after group escalation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parse_proc_stat_state_and_pgrp_handles_parentheses_in_comm() {
+        assert_eq!(
+            parse_proc_stat_state_and_pgrp("42 (my (app) worker) S 1 1234 1234 0 -1"),
+            Some(("S", 1234))
+        );
+        assert_eq!(
+            parse_proc_stat_state_and_pgrp("43 (z) Z 1 1234 1234 0 -1"),
+            Some(("Z", 1234))
         );
     }
 

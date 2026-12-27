@@ -20,13 +20,23 @@ pub(crate) const KEYS: [&str; 10] = [
 const MANAGED_PREFIXES: [&str; 2] = ["npm_package_config_", "npm_package_bin_"];
 
 pub fn is_managed_key(key: &std::ffi::OsStr) -> bool {
-    if KEYS.iter().any(|managed| managed_key_matches(key, managed)) {
+    is_managed_key_with_case_policy(key, cfg!(windows))
+}
+
+pub(crate) fn is_managed_key_with_case_policy(
+    key: &std::ffi::OsStr,
+    case_insensitive: bool,
+) -> bool {
+    if KEYS
+        .iter()
+        .any(|managed| managed_key_matches_with_case_policy(key, managed, case_insensitive))
+    {
         return true;
     }
     let Some(text) = key.to_str() else {
         return false;
     };
-    if cfg!(windows) {
+    if case_insensitive {
         let lower = text.to_ascii_lowercase();
         MANAGED_PREFIXES
             .iter()
@@ -35,6 +45,18 @@ pub fn is_managed_key(key: &std::ffi::OsStr) -> bool {
         MANAGED_PREFIXES
             .iter()
             .any(|prefix| text.starts_with(prefix))
+    }
+}
+
+pub(crate) fn has_lifecycle_event_with_case_policy(
+    envs: &HashMap<String, String>,
+    case_insensitive: bool,
+) -> bool {
+    if case_insensitive {
+        envs.keys()
+            .any(|key| key.eq_ignore_ascii_case("npm_lifecycle_event"))
+    } else {
+        envs.contains_key("npm_lifecycle_event")
     }
 }
 
@@ -491,8 +513,12 @@ fn portable_cache_path(path: &Path, root: &Path) -> String {
     }
 }
 
-fn managed_key_matches(key: &std::ffi::OsStr, managed: &str) -> bool {
-    if cfg!(windows) {
+fn managed_key_matches_with_case_policy(
+    key: &std::ffi::OsStr,
+    managed: &str,
+    case_insensitive: bool,
+) -> bool {
+    if case_insensitive {
         key.eq_ignore_ascii_case(managed)
     } else {
         key == managed

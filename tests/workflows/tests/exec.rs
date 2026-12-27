@@ -2899,7 +2899,7 @@ setTimeout(()=>process.exit(0),30000);
             .collect();
         process.signal(signal);
         assert!(
-            process.exits_within(Duration::from_secs(5)),
+            process.exits_within(Duration::from_secs(8)),
             "exec did not stop"
         );
         assert_eq!(

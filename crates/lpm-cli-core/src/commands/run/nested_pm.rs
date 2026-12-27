@@ -238,12 +238,14 @@ fn parse_claim_pid(name: &str) -> Option<u32> {
     pid_str.parse::<u32>().ok()
 }
 
-fn prune_stale_claims_and_count_live(claim_dir: &Path, self_claim: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(claim_dir) else {
-        return 0;
-    };
+fn prune_stale_claims_and_count_live(
+    claim_dir: &Path,
+    self_claim: &Path,
+) -> std::io::Result<usize> {
+    let entries = std::fs::read_dir(claim_dir)?;
     let mut live = 0usize;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry?;
         let path = entry.path();
         if path == self_claim {
             continue;
@@ -254,7 +256,12 @@ fn prune_stale_claims_and_count_live(claim_dir: &Path, self_claim: &Path) -> usi
         let Some(pid) = parse_claim_pid(name) else {
             continue;
         };
-        if !entry.file_type().is_ok_and(|ft| ft.is_file()) {
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        if !file_type.is_file() {
             continue;
         }
         if lpm_runner::ports::process_identity_for_pid(pid).is_some() {
@@ -263,7 +270,7 @@ fn prune_stale_claims_and_count_live(claim_dir: &Path, self_claim: &Path) -> usi
             let _ = std::fs::remove_file(&path);
         }
     }
-    live
+    Ok(live)
 }
 
 struct EphemeralNpmLockCompat {
@@ -368,7 +375,9 @@ impl Drop for EphemeralNpmLockCompat {
         {
             let _ = std::fs::remove_file(&self.claim_path);
         }
-        let other_live = prune_stale_claims_and_count_live(&claim_dir, &self.claim_path);
+        let Ok(other_live) = prune_stale_claims_and_count_live(&claim_dir, &self.claim_path) else {
+            return;
+        };
         if other_live == 0 && read_exact_ephemeral_compat_lock(&self.path) {
             let _ = std::fs::remove_file(&self.path);
         }
@@ -2617,6 +2626,55 @@ mod tests {
         assert!(
             !lock_path.exists(),
             ".package-lock.json must be removed after all concurrent guards drop"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ephemeral_npm_lock_compat_preserves_lock_when_claim_dir_read_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // SAFETY: `geteuid` has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("lpm.lock"), "# lock\n").unwrap();
+        std::fs::create_dir(dir.path().join("node_modules")).unwrap();
+        let lock_path = dir.path().join("node_modules/.package-lock.json");
+
+        let guard = EphemeralNpmLockCompat::create_if_needed(dir.path()).expect("guard");
+        let claim_dir = dir
+            .path()
+            .join("node_modules/.lpm/.ephemeral-compat-claims");
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        // Keep write+execute so the advisory lock opens and our own claim unlinks,
+        // while removing read permission so `read_dir` fails with PermissionDenied.
+        std::fs::set_permissions(&claim_dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let _restore = RestoreMode(claim_dir);
+
+        drop(guard);
+
+        assert!(
+            lock_path.is_file(),
+            ".package-lock.json must be preserved when claim directory enumeration fails"
+        );
+    }
+
+    #[test]
+    fn prune_stale_claims_and_count_live_returns_error_when_claim_dir_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        let self_claim = missing.join("pid-1-0123456789abcdef");
+        assert!(
+            prune_stale_claims_and_count_live(&missing, &self_claim).is_err(),
+            "claim directory read errors must not be collapsed into zero live claims"
         );
     }
 }

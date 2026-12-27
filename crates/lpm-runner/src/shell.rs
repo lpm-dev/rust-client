@@ -1501,6 +1501,20 @@ pub(crate) fn prepare_shell_command_with_extra_args(
     })
 }
 
+fn strip_inherited_npm_managed_vars(
+    command: &mut Command,
+    envs: &HashMap<String, String>,
+    case_insensitive: bool,
+) {
+    if crate::npm_context::has_lifecycle_event_with_case_policy(envs, case_insensitive) {
+        for (key, _) in std::env::vars_os() {
+            if crate::npm_context::is_managed_key_with_case_policy(&key, case_insensitive) {
+                command.env_remove(&key);
+            }
+        }
+    }
+}
+
 fn configure_command_env(
     command: &mut Command,
     cwd: &Path,
@@ -1513,13 +1527,7 @@ fn configure_command_env(
     // Strip inherited hook vars before applying project envs so a `.env` override still works,
     // and set PATH last so `.env` cannot replace the bounded tool PATH.
     strip_inherited_env_hooks(command);
-    if envs.contains_key("npm_lifecycle_event") {
-        for (key, _) in std::env::vars_os() {
-            if crate::npm_context::is_managed_key(&key) {
-                command.env_remove(&key);
-            }
-        }
-    }
+    strip_inherited_npm_managed_vars(command, envs, cfg!(windows));
     strip_command_env_keys(command, remove_envs);
     #[cfg(unix)]
     if set_unix_pwd
@@ -3659,5 +3667,39 @@ mod tests {
         assert!(parse_simple_command("echo.exe hi").is_none());
         assert!(parse_simple_command("cd..").is_none());
         assert!(parse_simple_command("echo+hi").is_none());
+    }
+
+    #[test]
+    fn case_insensitive_shell_strips_inherited_npm_keys_for_uppercased_lifecycle_event() {
+        const KEY: &str = "NPM_PACKAGE_CONFIG_LPM_SHELL_UPPERCASE_LIFECYCLE_TEST";
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: `KEY` is unique to this test and nothing else reads or writes it.
+                unsafe { std::env::remove_var(self.0) };
+            }
+        }
+        // SAFETY: `KEY` is unique to this test and nothing else reads or writes it.
+        unsafe { std::env::set_var(KEY, "from-outer-package") };
+        let _guard = EnvGuard(KEY);
+
+        let envs = HashMap::from([("NPM_LIFECYCLE_EVENT".to_string(), "build".to_string())]);
+        let mut insensitive_cmd = Command::new("echo");
+        strip_inherited_npm_managed_vars(&mut insensitive_cmd, &envs, true);
+        assert!(
+            insensitive_cmd
+                .get_envs()
+                .any(|(k, v)| k == std::ffi::OsStr::new(KEY) && v.is_none()),
+            "case-insensitive env stripping must remove inherited managed npm keys when NPM_LIFECYCLE_EVENT is set"
+        );
+
+        let mut sensitive_cmd = Command::new("echo");
+        strip_inherited_npm_managed_vars(&mut sensitive_cmd, &envs, false);
+        assert!(
+            !sensitive_cmd
+                .get_envs()
+                .any(|(k, _)| k == std::ffi::OsStr::new(KEY)),
+            "case-sensitive env stripping should not trigger on uppercased NPM_LIFECYCLE_EVENT"
+        );
     }
 }
