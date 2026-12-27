@@ -638,6 +638,7 @@ fn link_packages_v2_materializes_next_compatibility_island_under_node_modules() 
         .join(".lpm")
         .canonicalize()
         .expect("project-local virtual store should exist");
+    assert!(virtual_root.is_dir());
     assert!(
         !project.join(".lpm").join("compat").exists(),
         "virtual store must live under node_modules/.lpm rather than project root",
@@ -948,6 +949,7 @@ fn link_packages_v2_compatibility_island_prefers_declared_dependency_context() {
         .join(".lpm")
         .canonicalize()
         .expect("project-local virtual store should exist");
+    assert!(virtual_root.is_dir());
     let server_real = project
         .join("node_modules")
         .join("dev-server")
@@ -1228,6 +1230,7 @@ fn link_packages_v2_materializes_direct_bin_without_unrelated_direct_deps() {
         .join(".lpm")
         .canonicalize()
         .expect("project-local virtual store should exist");
+    assert!(virtual_root.is_dir());
     assert!(
         !project.join("node_modules/.lpm/compat").exists(),
         "project-local virtual store must not duplicate packages into .lpm/compat"
@@ -1401,6 +1404,7 @@ fn finalize_existing_link_entries_refreshes_compatibility_copy_after_generated_b
         .join(".lpm")
         .canonicalize()
         .expect("project-local virtual store should exist");
+    assert!(virtual_root.is_dir());
     let shim = project.join("node_modules").join(".bin").join("tool");
     assert_unix_shim_executes_under(&shim, &virtual_root, "generated bin shim");
 }

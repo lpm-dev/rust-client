@@ -274,7 +274,7 @@ pub(crate) fn ensure_store_tier_dir_locked_once(path: &Path) -> std::io::Result<
     ensure_store_tier_dir_locked_once_with(path, || ensure_store_tier_dir_locked(path))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn ensure_store_tier_dir_locked_once_for_root(
     lpm_root: Option<&Path>,
     path: &Path,
@@ -341,7 +341,7 @@ pub(crate) fn harden_store_tier_once_if_present(path: &Path) -> std::io::Result<
     harden_store_tier_once_if_present_with(path, || ensure_store_tier_dir_locked(path))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn harden_store_tier_once_if_present_for_root(
     lpm_root: Option<&Path>,
     path: &Path,
