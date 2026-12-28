@@ -76,6 +76,7 @@ pub(in crate::commands::add) struct ShadcnGraphOutcome {
     pub dry_run_handoff: Option<ShadcnDryRunHandoff>,
     pub warnings: Vec<String>,
     pub ran_dependency_install: bool,
+    pub merge_conflicts: Vec<String>,
 }
 
 struct PlannedShadcnItem {
@@ -90,6 +91,10 @@ struct PlannedShadcnItem {
     planned_deps: Vec<PlannedDependency>,
     warnings: Vec<String>,
     missing_env_keys: Vec<String>,
+    /// Rendered Tailwind v4 CSS body to inject into `components.json > tailwind.css`.
+    injectable_css: Option<String>,
+    /// Target stylesheet path from `components.json > tailwind.css` when `injectable_css` is set.
+    css_target_path: Option<String>,
     /// Manifest paths of sensitive root files already owned and byte-identical
     /// to incoming content (permitted without `--force` as a no-op skip).
     owned_unchanged_sensitive: HashSet<PathBuf>,
@@ -120,6 +125,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     collect_item_json: bool,
     emit_human_summary: bool,
     firewall_bypass_report: &std::sync::Arc<crate::commands::install::FirewallBypassReport>,
+    update_options: crate::commands::add::AddUpdateOptions,
 ) -> Result<ShadcnGraphOutcome, LpmError> {
     let add_started = std::time::Instant::now();
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
@@ -167,6 +173,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     let mut all_dest_paths: Vec<PathBuf> = Vec::new();
     let mut combined_env_vars: BTreeMap<String, String> = BTreeMap::new();
     let mut total_planned_dep_count = 0usize;
+    let mut css_v4_target_cache: Option<Option<String>> = None;
 
     for (idx, resolved) in graph.items.iter().enumerate() {
         let previous_record = added_sources_state.package(&resolved.key);
@@ -223,7 +230,46 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         total_planned_dep_count += planned_deps.len();
 
         let mut item_warnings = Vec::new();
-        if let Some(style_warning) = resolved.item.manual_style_warning() {
+        let mut injectable_css: Option<String> = None;
+        let mut css_target_path: Option<String> = None;
+        if let Some(rendered_css) = resolved.item.render_injectable_css() {
+            let v4_target = css_v4_target_cache.get_or_insert_with(|| {
+                let configured_tailwind = project_ctx
+                    .components_json
+                    .as_ref()
+                    .and_then(|cj| cj.tailwind.as_ref());
+                let raw_css_path = configured_tailwind.and_then(|tw| tw.css.as_deref())?;
+                let configured_tailwind_config =
+                    configured_tailwind.and_then(|tw| tw.config.as_deref());
+                let (_, abs_css_path) =
+                    crate::commands::add::css_inject::resolve_existing_css_target(
+                        &project_root_canonical,
+                        raw_css_path,
+                    )
+                    .ok()??;
+                let css_bytes = std::fs::read(&abs_css_path).ok()?;
+                crate::commands::add::css_inject::is_tailwind_v4_compatible(
+                    configured_tailwind_config,
+                    &css_bytes,
+                )
+                .then(|| raw_css_path.to_string())
+            });
+            if let Some(raw_css_path) = v4_target {
+                injectable_css = Some(rendered_css);
+                css_target_path = Some(raw_css_path.clone());
+                if let Some(tw_warning) = resolved.item.manual_tailwind_config_warning() {
+                    if !json_output {
+                        emit_multiline_warning(&tw_warning);
+                    }
+                    item_warnings.push(tw_warning);
+                }
+            } else if let Some(style_warning) = resolved.item.manual_style_warning() {
+                if !json_output {
+                    emit_multiline_warning(&style_warning);
+                }
+                item_warnings.push(style_warning);
+            }
+        } else if let Some(style_warning) = resolved.item.manual_style_warning() {
             if !json_output {
                 emit_multiline_warning(&style_warning);
             }
@@ -299,6 +345,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             planned_deps,
             warnings: item_warnings,
             missing_env_keys,
+            injectable_css,
+            css_target_path,
             owned_unchanged_sensitive: HashSet::new(),
         });
     }
@@ -813,7 +861,78 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 // Matches real delivery: managed unchanged files always skip;
                 // `--force` overwrites unmanaged files even if byte-identical;
                 // non-force unmanaged byte-identical files skip.
-                let action = if current_digest.is_none() {
+                let mut preview_merge_action: Option<&'static str> = None;
+                if current_digest.is_some()
+                    && !managed
+                    && !preview_shadowed
+                    && update_options.enabled
+                    && !force
+                    && let Some(prev_digest) =
+                        previous_file.and_then(|p| p.installed_digest.as_deref())
+                {
+                    let ours_opt =
+                        crate::commands::add::merge::read_bounded_text_file(&file.dest_path);
+                    if ours_opt
+                        .as_deref()
+                        .is_some_and(crate::commands::add::merge::contains_conflict_markers)
+                    {
+                        preview_merge_action = Some("conflict");
+                    } else if incoming_digest == prev_digest {
+                        preview_merge_action = Some("skip");
+                    } else if let Some(base_bytes) = crate::commands::add::merge::read_cached_base(
+                        &project_root_canonical,
+                        prev_digest,
+                    ) {
+                        if let Some(ours_bytes) = ours_opt {
+                            preview_merge_action = Some(match crate::commands::add::merge::three_way_merge(
+                                &base_bytes,
+                                &ours_bytes,
+                                file.content.as_bytes(),
+                                update_options.strategy,
+                            ) {
+                                crate::commands::add::merge::ThreeWayMergeResult::NoChange => "skip",
+                                crate::commands::add::merge::ThreeWayMergeResult::Clean(_)
+                                | crate::commands::add::merge::ThreeWayMergeResult::ResolvedOurs(_) => {
+                                    "merged"
+                                }
+                                crate::commands::add::merge::ThreeWayMergeResult::ResolvedTheirs(_) => {
+                                    "overwrite"
+                                }
+                                crate::commands::add::merge::ThreeWayMergeResult::Conflicted(_)
+                                | crate::commands::add::merge::ThreeWayMergeResult::AlreadyConflicted => {
+                                    "conflict"
+                                }
+                                crate::commands::add::merge::ThreeWayMergeResult::BinaryFallback => {
+                                    if matches!(
+                                        update_options.strategy,
+                                        crate::commands::add::merge::MergeStrategy::Theirs
+                                    ) {
+                                        "overwrite"
+                                    } else {
+                                        "skip"
+                                    }
+                                }
+                            });
+                        } else if matches!(
+                            update_options.strategy,
+                            crate::commands::add::merge::MergeStrategy::Theirs
+                        ) {
+                            preview_merge_action = Some("overwrite");
+                        } else {
+                            preview_merge_action = Some("skip");
+                        }
+                    } else if matches!(
+                        update_options.strategy,
+                        crate::commands::add::merge::MergeStrategy::Theirs
+                    ) {
+                        preview_merge_action = Some("overwrite");
+                    } else {
+                        preview_merge_action = Some("skip");
+                    }
+                }
+                let action = if let Some(merged_act) = preview_merge_action {
+                    merged_act
+                } else if current_digest.is_none() {
                     "create"
                 } else if managed && current_digest.as_deref() == Some(incoming_digest.as_str()) {
                     "skip"
@@ -828,7 +947,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 } else {
                     "conflict"
                 };
-                if matches!(action, "create" | "overwrite") {
+                if matches!(action, "create" | "overwrite" | "merged") {
                     if let Some(existing_mp) = &same_origin_manifest_path {
                         if let Some(cands) = preview_other_owners_by_id.get(&manifest_id) {
                             for (other_key, other_path) in cands {
@@ -3510,6 +3629,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }),
             warnings: all_warnings,
             ran_dependency_install: false,
+            merge_conflicts: Vec::new(),
         });
     }
 
@@ -3763,9 +3883,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         stale_owned_directories: Vec<PathBuf>,
         added_env_keys: Vec<String>,
         removed_deps: Vec<plan::RemovedDependency>,
+        css_injected: Option<String>,
+        merge_conflicts: Vec<String>,
+        had_unmerged_missing_base: bool,
     }
 
     let mut per_item_stats: Vec<PerItemDeliveryStats> = Vec::with_capacity(planned_items.len());
+    let mut merge_conflicts: Vec<String> = Vec::new();
+    let mut pass1_extra_warnings: Vec<(usize, Vec<String>)> = Vec::new();
 
     // Pass 1: write files across all items so `matched_old_manifest_paths` is
     // complete (including cross-item case-only transfers in any order) before
@@ -3782,6 +3907,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             Vec::with_capacity(planned.files.len());
         let mut tracked_files: Vec<(PathBuf, AddedSourceFile)> =
             Vec::with_capacity(planned.files.len());
+        let mut item_merge_conflicts: Vec<String> = Vec::new();
+        let mut item_extra_warnings: Vec<String> = Vec::new();
+        let mut item_had_unmerged_missing_base = false;
 
         if !json_output && !planned.files.is_empty() {
             install_ui::phase_line(crate::install_ui::terminal_line!(
@@ -4068,7 +4196,204 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 )?;
             }
 
-            if dest_existed && !previous_is_current && same_origin_co_owner.is_none() {
+            let mut merged_write_override: Option<(Vec<u8>, &'static str)> = None;
+            let mut merge_skip_no_change = false;
+            let mut merge_skip_advance_digest = false;
+            if dest_existed
+                && !previous_is_current
+                && same_origin_co_owner.is_none()
+                && !shadowed_by_other_overwrite
+                && update_options.enabled
+                && !force
+                && let Some(prev_digest) = direct_previous_file
+                    .as_ref()
+                    .and_then(|p| p.installed_digest.as_deref())
+            {
+                let incoming_digest_for_merge =
+                    crate::added_sources_state::digest_bytes(file.content.as_bytes());
+                let ours_opt = crate::commands::add::merge::read_bounded_text_file(dest_path);
+                if ours_opt
+                    .as_deref()
+                    .is_some_and(crate::commands::add::merge::contains_conflict_markers)
+                {
+                    merge_conflicts.push(file.display_rel.clone());
+                    item_merge_conflicts.push(file.display_rel.clone());
+                    let warning = format!(
+                        "'{}' already contains unresolved conflict markers; resolve them or pass --force",
+                        file.display_rel
+                    );
+                    if !json_output {
+                        output::warn(&warning);
+                    }
+                    item_extra_warnings.push(warning);
+                    item_had_unmerged_missing_base = true;
+                    skipped += 1;
+                    file_actions.push((
+                        file.source_path.clone(),
+                        file.display_rel.clone(),
+                        "conflict",
+                    ));
+                    if let Some(prev) = direct_previous_file {
+                        let kept_path = case_only_rename_from.unwrap_or(manifest_path);
+                        tracked_files.push((kept_path, prev));
+                    }
+                    continue;
+                }
+                if incoming_digest_for_merge == prev_digest {
+                    let _ = crate::commands::add::merge::write_cached_base(
+                        &project_root_canonical,
+                        file.content.as_bytes(),
+                    );
+                    merge_skip_no_change = true;
+                } else if let Some(base_bytes) = crate::commands::add::merge::read_cached_base(
+                    &project_root_canonical,
+                    prev_digest,
+                ) {
+                    if let Some(ours_bytes) = ours_opt {
+                        match crate::commands::add::merge::three_way_merge(
+                            &base_bytes,
+                            &ours_bytes,
+                            file.content.as_bytes(),
+                            update_options.strategy,
+                        ) {
+                            crate::commands::add::merge::ThreeWayMergeResult::NoChange => {
+                                let _ = crate::commands::add::merge::write_cached_base(
+                                    &project_root_canonical,
+                                    file.content.as_bytes(),
+                                );
+                                merge_skip_no_change = true;
+                                merge_skip_advance_digest = true;
+                            }
+                            crate::commands::add::merge::ThreeWayMergeResult::Clean(merged) => {
+                                merged_write_override = Some((merged, "merged"));
+                            }
+                            crate::commands::add::merge::ThreeWayMergeResult::ResolvedOurs(
+                                ours,
+                            ) => {
+                                merged_write_override = Some((ours, "merged"));
+                            }
+                            crate::commands::add::merge::ThreeWayMergeResult::ResolvedTheirs(
+                                theirs,
+                            ) => {
+                                merged_write_override = Some((theirs, "overwrite"));
+                            }
+                            crate::commands::add::merge::ThreeWayMergeResult::Conflicted(
+                                marked,
+                            ) => {
+                                merge_conflicts.push(file.display_rel.clone());
+                                item_merge_conflicts.push(file.display_rel.clone());
+                                merged_write_override = Some((marked, "conflict"));
+                            }
+                            crate::commands::add::merge::ThreeWayMergeResult::AlreadyConflicted => {
+                                merge_conflicts.push(file.display_rel.clone());
+                                item_merge_conflicts.push(file.display_rel.clone());
+                                let warning = format!(
+                                    "'{}' already contains unresolved conflict markers; resolve them or pass --force",
+                                    file.display_rel
+                                );
+                                if !json_output {
+                                    output::warn(&warning);
+                                }
+                                item_extra_warnings.push(warning);
+                                item_had_unmerged_missing_base = true;
+                                skipped += 1;
+                                file_actions.push((
+                                    file.source_path.clone(),
+                                    file.display_rel.clone(),
+                                    "conflict",
+                                ));
+                                if let Some(prev) = direct_previous_file {
+                                    let kept_path = case_only_rename_from.unwrap_or(manifest_path);
+                                    tracked_files.push((kept_path, prev));
+                                }
+                                continue;
+                            }
+                            crate::commands::add::merge::ThreeWayMergeResult::BinaryFallback => {
+                                match update_options.strategy {
+                                    crate::commands::add::merge::MergeStrategy::Theirs => {
+                                        merged_write_override =
+                                            Some((file.content.as_bytes().to_vec(), "overwrite"));
+                                    }
+                                    crate::commands::add::merge::MergeStrategy::Ours
+                                    | crate::commands::add::merge::MergeStrategy::Markers => {
+                                        let warning = format!(
+                                            "cannot 3-way merge '{}' (binary or exceeds merge size limit); skipped — re-run with --update --theirs or --force to take upstream",
+                                            file.display_rel
+                                        );
+                                        if !json_output {
+                                            output::warn(&warning);
+                                        }
+                                        item_extra_warnings.push(warning);
+                                        item_had_unmerged_missing_base = true;
+                                        merge_skip_no_change = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match update_options.strategy {
+                            crate::commands::add::merge::MergeStrategy::Theirs => {
+                                merged_write_override =
+                                    Some((file.content.as_bytes().to_vec(), "overwrite"));
+                            }
+                            crate::commands::add::merge::MergeStrategy::Ours
+                            | crate::commands::add::merge::MergeStrategy::Markers => {
+                                let warning = format!(
+                                    "cannot 3-way merge '{}' (binary or exceeds merge size limit); skipped — re-run with --update --theirs or --force to take upstream",
+                                    file.display_rel
+                                );
+                                if !json_output {
+                                    output::warn(&warning);
+                                }
+                                item_extra_warnings.push(warning);
+                                item_had_unmerged_missing_base = true;
+                                merge_skip_no_change = true;
+                            }
+                        }
+                    }
+                } else {
+                    match update_options.strategy {
+                        crate::commands::add::merge::MergeStrategy::Theirs => {
+                            merged_write_override =
+                                Some((file.content.as_bytes().to_vec(), "overwrite"));
+                        }
+                        crate::commands::add::merge::MergeStrategy::Ours
+                        | crate::commands::add::merge::MergeStrategy::Markers => {
+                            let warning = format!(
+                                "cannot 3-way merge '{}' (cached base unavailable); skipped — re-run with --update --theirs or --force to take upstream",
+                                file.display_rel
+                            );
+                            if !json_output {
+                                output::warn(&warning);
+                            }
+                            item_extra_warnings.push(warning);
+                            item_had_unmerged_missing_base = true;
+                            merge_skip_no_change = true;
+                        }
+                    }
+                }
+            }
+
+            if merge_skip_no_change {
+                skipped += 1;
+                file_actions.push((file.source_path.clone(), file.display_rel.clone(), "skip"));
+                if let Some(mut prev) = direct_previous_file {
+                    if merge_skip_advance_digest {
+                        prev.installed_digest = Some(crate::added_sources_state::digest_bytes(
+                            file.content.as_bytes(),
+                        ));
+                    }
+                    let kept_path = case_only_rename_from.unwrap_or(manifest_path);
+                    tracked_files.push((kept_path, prev));
+                }
+                continue;
+            }
+
+            if dest_existed
+                && !previous_is_current
+                && same_origin_co_owner.is_none()
+                && merged_write_override.is_none()
+            {
                 let action = handle_file_conflict(
                     dest_path,
                     dest_path,
@@ -5090,18 +5415,28 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 ))
             })?;
 
+            let _ = crate::commands::add::merge::write_cached_base(
+                &project_root_canonical,
+                file.content.as_bytes(),
+            );
+            let (bytes_to_write, merge_action_override): (&[u8], Option<&'static str>) =
+                match &merged_write_override {
+                    Some((bytes, action)) => (bytes.as_slice(), Some(*action)),
+                    None => (file.content.as_bytes(), None),
+                };
+
             crate::install_recovery::write_source_with(&write_target, None, |writer| {
-                writer.write_all(file.content.as_bytes())
+                writer.write_all(bytes_to_write)
             })
             .map_err(LpmError::Io)?;
-            tx.restore_only_if_unchanged(&write_target, file.content.as_bytes())
+            tx.restore_only_if_unchanged(&write_target, bytes_to_write)
                 .map_err(LpmError::Io)?;
 
             if join_top_layer_peer_path.is_none() && case_only_rename_from.is_some() {
                 rename_case_only_with_rollback(
                     &write_target,
                     dest_path,
-                    Some(file.content.as_bytes()),
+                    Some(bytes_to_write),
                     &mut tx,
                 )?;
             }
@@ -5142,7 +5477,14 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 },
             ));
 
-            if dest_existed {
+            if let Some(merge_action) = merge_action_override {
+                updated += 1;
+                file_actions.push((
+                    file.source_path.clone(),
+                    file.display_rel.clone(),
+                    merge_action,
+                ));
+            } else if dest_existed {
                 updated += 1;
                 file_actions.push((
                     file.source_path.clone(),
@@ -5168,7 +5510,18 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             stale_owned_directories: Vec::new(),
             added_env_keys: Vec::new(),
             removed_deps: Vec::new(),
+            css_injected: None,
+            merge_conflicts: item_merge_conflicts,
+            had_unmerged_missing_base: item_had_unmerged_missing_base,
         });
+        if !item_extra_warnings.is_empty() {
+            // Merge warnings collected during Pass 1 into `planned_items[item_idx]`
+            // after the immutable pass loop completes below.
+            pass1_extra_warnings.push((item_idx, item_extra_warnings));
+        }
+    }
+    for (item_idx, extra) in pass1_extra_warnings {
+        planned_items[item_idx].warnings.extend(extra);
     }
 
     // Apply co-owner digest (and case-rename path) refreshes for out-of-graph
@@ -5969,6 +6322,187 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         }
     }
 
+    // Apply reversible Tailwind v4 CSS injections sequentially per stylesheet
+    // inside the same transaction so multiple items in one graph compose cleanly.
+    let mut applied_css_by_item: Vec<Option<crate::added_sources_state::AddedSourceCssInjection>> =
+        vec![None; planned_items.len()];
+    {
+        let mut pending_css_files: BTreeMap<PathBuf, (PathBuf, Vec<u8>, Vec<u8>)> = BTreeMap::new();
+        for (item_idx, planned) in planned_items.iter_mut().enumerate() {
+            let resolved = &graph.items[planned.resolved_idx];
+            let prev_css = previous_records[item_idx]
+                .as_ref()
+                .and_then(|r| r.css_injection.as_ref());
+
+            // Resolve new target (if any).
+            let new_target = match (&planned.injectable_css, &planned.css_target_path) {
+                (Some(body), Some(raw_css_path)) => {
+                    match crate::commands::add::css_inject::resolve_existing_css_target(
+                        &project_root_canonical,
+                        raw_css_path,
+                    ) {
+                        Ok(Some((rel, abs_path))) => Some((body.clone(), rel, abs_path)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+
+            // If a previous CSS block lived in a different stylesheet (or the
+            // updated item dropped its CSS), cleanly remove the old block first.
+            let mut prev_css_preserved_elsewhere: Option<
+                crate::added_sources_state::AddedSourceCssInjection,
+            > = None;
+            if let Some(old_css) = prev_css {
+                let target_changed_or_dropped = match &new_target {
+                    Some((_, new_rel, _)) => old_css.file != *new_rel,
+                    None => true,
+                };
+                if target_changed_or_dropped
+                    && let Ok(Some((old_rel, old_abs))) =
+                        crate::commands::add::css_inject::resolve_existing_css_target(
+                            &project_root_canonical,
+                            &old_css.file.to_string_lossy(),
+                        )
+                {
+                    let maybe_old_bytes = if let Some(entry) = pending_css_files.get_mut(&old_abs) {
+                        Some(&mut entry.2)
+                    } else if let Ok(bytes) = std::fs::read(&old_abs) {
+                        pending_css_files
+                            .insert(old_abs.clone(), (old_rel.clone(), bytes.clone(), bytes));
+                        Some(&mut pending_css_files.get_mut(&old_abs).unwrap().2)
+                    } else {
+                        prev_css_preserved_elsewhere = Some(old_css.clone());
+                        None
+                    };
+                    if let Some(current_bytes) = maybe_old_bytes {
+                        match crate::commands::add::css_inject::remove_css_block_from_bytes(
+                            current_bytes,
+                            &old_rel,
+                            old_css,
+                        ) {
+                            crate::commands::add::css_inject::CssRemovalBytes::Removed(updated) => {
+                                *current_bytes = updated;
+                            }
+                            crate::commands::add::css_inject::CssRemovalBytes::PreserveEdited => {
+                                prev_css_preserved_elsewhere = Some(old_css.clone());
+                            }
+                            crate::commands::add::css_inject::CssRemovalBytes::AlreadyAbsent => {}
+                        }
+                    }
+                }
+            }
+
+            let Some((body, rel, abs_path)) = new_target else {
+                applied_css_by_item[item_idx] = prev_css_preserved_elsewhere;
+                continue;
+            };
+            let prev_for_same_file = prev_css.filter(|old| old.file == rel);
+            let (_, _, current_bytes) = if let Some(entry) = pending_css_files.get_mut(&abs_path) {
+                entry
+            } else {
+                let bytes = std::fs::read(&abs_path).map_err(LpmError::Io)?;
+                pending_css_files.insert(abs_path.clone(), (rel.clone(), bytes.clone(), bytes));
+                pending_css_files.get_mut(&abs_path).unwrap()
+            };
+            match crate::commands::add::css_inject::apply_css_injection_to_bytes(
+                current_bytes,
+                &rel,
+                &resolved.key,
+                &body,
+                prev_for_same_file,
+                force,
+            ) {
+                Ok(crate::commands::add::css_inject::CssInjectionBytes::Applied {
+                    updated_bytes,
+                    record,
+                    action,
+                }) => {
+                    *current_bytes = updated_bytes;
+                    applied_css_by_item[item_idx] = Some(record);
+                    if action != crate::commands::add::css_inject::CssInjectionAction::Unchanged {
+                        let rel_display = rel.to_string_lossy().replace('\\', "/");
+                        per_item_stats[item_idx].css_injected = Some(rel_display.clone());
+                        if !json_output {
+                            install_ui::detail_line(crate::install_ui::terminal_line!(
+                                "{} Injected CSS for {} into {}",
+                                install_ui::green("+"),
+                                lpm_common::sanitize_terminal_inline(&resolved.key),
+                                install_ui::dim(&rel_display)
+                            ));
+                        }
+                    }
+                }
+                Ok(crate::commands::add::css_inject::CssInjectionBytes::PreserveEdited) => {
+                    applied_css_by_item[item_idx] = prev_for_same_file.cloned();
+                    let warning = format!(
+                        "preserved user-edited CSS block for '{}' in '{}' (use --force to overwrite)",
+                        lpm_common::sanitize_terminal_inline(&resolved.key),
+                        rel.display()
+                    );
+                    if !json_output {
+                        output::warn(&warning);
+                    }
+                    planned.warnings.push(warning);
+                }
+                Err(err) => {
+                    // Fall back to manual snippet warning instead of aborting delivery
+                    // (e.g., stylesheet grew past 4 MiB or has damaged markers).
+                    applied_css_by_item[item_idx] = prev_for_same_file.cloned();
+                    let fallback = resolved.item.manual_style_warning().unwrap_or_else(|| {
+                        format!("skipped CSS injection into '{}': {err}", rel.display())
+                    });
+                    if !json_output {
+                        emit_multiline_warning(&fallback);
+                    }
+                    planned.warnings.push(fallback);
+                }
+            }
+        }
+        let mut updated_css_digests: Vec<(PathBuf, String, String, Vec<u8>)> = Vec::new();
+        for (abs_path, (rel, original_bytes, updated_bytes)) in pending_css_files {
+            if updated_bytes != original_bytes {
+                let pre_digest = crate::added_sources_state::digest_bytes(&original_bytes);
+                let post_digest = crate::added_sources_state::digest_bytes(&updated_bytes);
+                tx.snapshot_path_with_bytes_if_unchanged(&abs_path, original_bytes)
+                    .map_err(LpmError::Io)?;
+                let mode =
+                    crate::added_sources_state::source_delivery_mode(&abs_path).unwrap_or(None);
+                crate::install_recovery::write_source_with(&abs_path, mode, |writer| {
+                    writer.write_all(&updated_bytes)
+                })
+                .map_err(LpmError::Io)?;
+                tx.restore_only_if_unchanged(&abs_path, &updated_bytes)
+                    .map_err(LpmError::Io)?;
+                updated_css_digests.push((rel, pre_digest, post_digest, updated_bytes));
+            }
+        }
+        // Only refresh `installed_digest` when the stylesheet was pristine before
+        // injection (its pre-injection digest matches `installed_digest`), so
+        // locally-edited stylesheets skipped in Pass 1 are never reclassified as
+        // unmodified; also cache the post-injection bytes as a merge base.
+        if !updated_css_digests.is_empty() {
+            for stats in &mut per_item_stats {
+                for (tracked_path, tracked_file) in &mut stats.tracked_files {
+                    if let Some((_, _, post_digest, post_bytes)) =
+                        updated_css_digests.iter().find(|(rel, pre_digest, _, _)| {
+                            same_physical_manifest_file(&project_root_canonical, rel, tracked_path)
+                                .unwrap_or(false)
+                                && tracked_file.installed_digest.as_deref()
+                                    == Some(pre_digest.as_str())
+                        })
+                    {
+                        let _ = crate::commands::add::merge::write_cached_base(
+                            &project_root_canonical,
+                            post_bytes,
+                        );
+                        tracked_file.installed_digest = Some(post_digest.clone());
+                    }
+                }
+            }
+        }
+    }
+
     // Compute union of exclusively-owned dependencies across updated graph items
     // (remember: all graph items were already taken out of `added_sources_state`).
     let mut combined_owned_deps: HashMap<String, AddedSourceDependency> = HashMap::new();
@@ -6152,9 +6686,17 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         all_created_dirs.retain(|dir| tracked_ancestors.contains(dir));
         all_stale_dirs.extend(stats.stale_owned_directories.iter().cloned());
 
+        let persisted_item_digest = if stats.had_unmerged_missing_base {
+            previous
+                .and_then(|r| r.source.as_ref())
+                .map_or_else(|| resolved.item_digest.clone(), |s| s.item_digest.clone())
+        } else {
+            resolved.item_digest.clone()
+        };
+
         added_sources_state.record_package_delivery(
             &resolved.key,
-            &resolved.item_digest,
+            &persisted_item_digest,
             stats.tracked_files.clone(),
             all_created_dirs,
             tracked_dependencies,
@@ -6183,13 +6725,15 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             AddedSourceOrigin {
                 kind: "shadcn".to_string(),
                 url: resolved.redacted_url.clone(),
-                item_digest: resolved.item_digest.clone(),
+                item_digest: persisted_item_digest,
                 item_name: persisted_item_name,
             },
             merged_required_by,
             resolved.direct,
             previously_direct,
         );
+        added_sources_state
+            .record_css_injection(&resolved.key, applied_css_by_item[item_idx].clone());
         all_warnings.extend(planned.warnings.iter().cloned());
     }
 
@@ -6236,6 +6780,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         if !orphan_record.transitive
             || !orphan_record.required_by.is_empty()
             || orphan_record.files.is_empty()
+            || orphan_record.css_injection.is_some()
             || orphan_record.files.values().any(|f| f.action.is_none())
         {
             continue;
@@ -6764,8 +7309,16 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                         && counted_written_deps.insert(dep.name.clone())
                 })
                 .count();
+            let item_errors: Vec<String> = if stats.merge_conflicts.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "3-way merge left conflict markers in: {}",
+                    stats.merge_conflicts.join(", ")
+                )]
+            };
             let mut obj = serde_json::json!({
-                "success": true,
+                "success": item_errors.is_empty(),
                 "package": {
                     "name": resolved.key,
                     "version": resolved.item_digest,
@@ -6782,8 +7335,12 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
                 "files": json_files,
                 "dependencies_installed": item_deps_installed,
                 "warnings": planned.warnings,
-                "errors": [],
+                "errors": item_errors,
             });
+            if !item_errors.is_empty() {
+                obj["error"] = serde_json::json!(item_errors[0]);
+                obj["error_code"] = serde_json::json!("merge_conflict");
+            }
             if !stats.stale_changes.is_empty() {
                 let stale_json: Vec<FileAction> = stats
                     .stale_changes
@@ -6800,6 +7357,9 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
             }
             if !stats.added_env_keys.is_empty() {
                 obj["env_vars_added"] = serde_json::json!(stats.added_env_keys);
+            }
+            if let Some(css_file) = &stats.css_injected {
+                obj["css_injected"] = serde_json::json!(css_file);
             }
             if let Some(docs) = resolved.item.docs.as_deref().map(str::trim)
                 && !docs.is_empty()
@@ -6820,6 +7380,7 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
         dry_run_handoff: None,
         warnings: all_warnings,
         ran_dependency_install,
+        merge_conflicts,
     })
 }
 

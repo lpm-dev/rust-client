@@ -698,7 +698,8 @@ pub(crate) struct UninstallArgs {
 #[derive(Args)]
 pub(crate) struct AddArgs {
     /// Package(s) to add (e.g. `@lpm.dev/owner.package`, `react`).
-    #[arg(value_name = "PACKAGE", required = true, num_args = 1..)]
+    /// Optional when `--update` is passed (updates all tracked direct sources in `lpm-sources.json`).
+    #[arg(value_name = "PACKAGE", required_unless_present = "update")]
     pub(crate) packages: Vec<String>,
 
     /// Target directory for extracted files.
@@ -712,6 +713,18 @@ pub(crate) struct AddArgs {
     /// Force overwrite existing files without prompting.
     #[arg(long)]
     pub(crate) force: bool,
+
+    /// Update tracked source package(s) using 3-way merge for locally edited files.
+    #[arg(long)]
+    pub(crate) update: bool,
+
+    /// Keep local edits on 3-way merge conflicts during `--update`.
+    #[arg(long, requires = "update", conflicts_with_all = ["theirs", "force"])]
+    pub(crate) ours: bool,
+
+    /// Take upstream changes on 3-way merge conflicts during `--update`.
+    #[arg(long, requires = "update", conflicts_with_all = ["ours", "force"])]
+    pub(crate) theirs: bool,
 
     /// Show what would be done without making changes.
     #[arg(long)]
@@ -768,6 +781,10 @@ pub(crate) struct OutdatedArgs {
     /// Limit checks to a single registry ecosystem.
     #[arg(long = "registry-only", value_enum, default_value_t = OutdatedRegistryScope::All)]
     pub(crate) registry_only: OutdatedRegistryScope,
+
+    /// Check tracked source packages and shadcn items in `lpm-sources.json` for upstream updates.
+    #[arg(long, conflicts_with = "registry_only")]
+    pub(crate) sources: bool,
 }
 
 #[derive(Args)]

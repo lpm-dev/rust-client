@@ -4544,6 +4544,8 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     let mut all_preserved: Vec<String> = Vec::new();
     let mut all_originals_elsewhere: Vec<String> = Vec::new();
     let mut all_removable_files: HashSet<PathBuf> = HashSet::new();
+    let mut css_removals: Vec<(String, crate::added_sources_state::AddedSourceCssInjection)> =
+        Vec::new();
     let mut combined_removed_record = AddedSourceRecord::default();
     let mut skill_candidates: Vec<(String, String)> = Vec::new();
 
@@ -4598,6 +4600,9 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             .extend(record.created_directories.iter().cloned());
         if let Some(short) = &record.skill_package_short {
             skill_candidates.push((current_key.clone(), short.clone()));
+        }
+        if let Some(css_inj) = record.css_injection.clone() {
+            css_removals.push((current_key.clone(), css_inj));
         }
 
         if !retained.files.is_empty() {
@@ -4711,7 +4716,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
             .push(PathBuf::from(&path));
         deduped_preserved.push(path);
     }
-    let all_preserved = deduped_preserved;
+    let mut all_preserved = deduped_preserved;
 
     let dependency_plan =
         plan_dependency_update(project_dir, &mut state, &combined_removed_record)?;
@@ -4762,6 +4767,108 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
         &all_removable_files,
     )?;
 
+    let mut css_file_edits: Vec<(PathBuf, PathBuf, Vec<u8>, Vec<u8>)> = Vec::new();
+    let mut preserved_css_paths: Vec<String> = Vec::new();
+    if !css_removals.is_empty() {
+        let removed_file_abs: HashSet<PathBuf> = all_file_removals
+            .iter()
+            .filter_map(|p| {
+                p.destination
+                    .canonicalize()
+                    .ok()
+                    .or_else(|| Some(p.destination.clone()))
+            })
+            .collect();
+        let mut pending_css_bytes: std::collections::BTreeMap<
+            PathBuf,
+            (PathBuf, Vec<u8>, Vec<u8>),
+        > = std::collections::BTreeMap::new();
+        for (pkg_key, css_inj) in &css_removals {
+            let raw_path = css_inj.file.to_string_lossy();
+            let resolved = match crate::commands::add::css_inject::resolve_existing_css_target(
+                &canonical_project,
+                &raw_path,
+            ) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => continue,
+                Err(_) => {
+                    // Preserve unremovable/oversized/symlinked stylesheet rather than blocking `lpm remove`.
+                    preserved_css_paths.push(crate::added_sources_state::display_manifest_path(
+                        &css_inj.file,
+                    ));
+                    if let Some(retained_rec) = state.packages.get_mut(pkg_key) {
+                        retained_rec.css_injection = Some(css_inj.clone());
+                    }
+                    continue;
+                }
+            };
+            let (rel, abs_path) = resolved;
+            // If this removal is already deleting or restoring the CSS file itself, do not resurrect/edit it.
+            if removed_file_abs.contains(&abs_path) {
+                continue;
+            }
+            let (_, _, current_bytes) = if let Some(entry) = pending_css_bytes.get_mut(&abs_path) {
+                entry
+            } else {
+                let Ok(bytes) = std::fs::read(&abs_path) else {
+                    preserved_css_paths
+                        .push(crate::added_sources_state::display_manifest_path(&rel));
+                    if let Some(retained_rec) = state.packages.get_mut(pkg_key) {
+                        retained_rec.css_injection = Some(css_inj.clone());
+                    }
+                    continue;
+                };
+                pending_css_bytes.insert(abs_path.clone(), (rel.clone(), bytes.clone(), bytes));
+                pending_css_bytes.get_mut(&abs_path).unwrap()
+            };
+            match crate::commands::add::css_inject::remove_css_block_from_bytes(
+                current_bytes,
+                &rel,
+                css_inj,
+            ) {
+                crate::commands::add::css_inject::CssRemovalBytes::Removed(updated) => {
+                    *current_bytes = updated;
+                }
+                crate::commands::add::css_inject::CssRemovalBytes::PreserveEdited => {
+                    preserved_css_paths
+                        .push(crate::added_sources_state::display_manifest_path(&rel));
+                    if let Some(retained_rec) = state.packages.get_mut(pkg_key) {
+                        retained_rec.css_injection = Some(css_inj.clone());
+                    }
+                }
+                crate::commands::add::css_inject::CssRemovalBytes::AlreadyAbsent => {}
+            }
+        }
+        for path in preserved_css_paths {
+            let cand_path = Path::new(&path);
+            let cand_id =
+                crate::commands::add::shadcn::adapter::portable_manifest_identity(cand_path);
+            if !matches_in_index(&cand_id, cand_path, &kept_preserved_by_id)? {
+                kept_preserved_by_id
+                    .entry(cand_id)
+                    .or_default()
+                    .push(PathBuf::from(&path));
+                all_preserved.push(path);
+            }
+        }
+        for (abs_path, (rel, original_bytes, updated_bytes)) in pending_css_bytes {
+            if updated_bytes != original_bytes {
+                manifest_transaction
+                    .snapshot_path_with_bytes_if_unchanged(&abs_path, original_bytes.clone())
+                    .map_err(|error| {
+                        guarded_file_error(
+                            error.kind(),
+                            format!(
+                                "failed to snapshot CSS file '{}' during removal: {error}",
+                                abs_path.display()
+                            ),
+                        )
+                    })?;
+                css_file_edits.push((rel, abs_path, original_bytes, updated_bytes));
+            }
+        }
+    }
+
     let mut removal_transaction = RemovalTransaction::new(project_dir)?;
     let editor_link_count: usize = skill_plans.iter().map(|plan| plan.editor_links.len()).sum();
     let mut removed =
@@ -4809,6 +4916,33 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
                 removal_transaction.move_path(&source, &destination)?;
             }
         }
+    }
+
+    for (_rel, abs_path, original_bytes, updated_bytes) in css_file_edits {
+        let current = std::fs::read(&abs_path).map_err(LpmError::Io)?;
+        if current != original_bytes {
+            return Err(LpmError::ProjectFile(format!(
+                "CSS file '{}' changed during removal; aborting to preserve concurrent edits",
+                abs_path.display()
+            )));
+        }
+        let mode = crate::added_sources_state::source_delivery_mode(&abs_path).unwrap_or(None);
+        crate::install_recovery::write_source_with(&abs_path, mode, |file| {
+            use std::io::Write as _;
+            file.write_all(&updated_bytes)
+        })
+        .map_err(LpmError::Io)?;
+        manifest_transaction
+            .restore_only_if_unchanged(&abs_path, &updated_bytes)
+            .map_err(|error| {
+                guarded_file_error(
+                    error.kind(),
+                    format!(
+                        "failed to guard CSS file '{}' during removal: {error}",
+                        abs_path.display()
+                    ),
+                )
+            })?;
     }
 
     for planned in all_file_removals {
@@ -4938,6 +5072,7 @@ async fn run_locked(project_dir: &Path, package: &str) -> Result<LockedRemoveRes
     let cleaned_directories = directory_cleanup.removed();
 
     manifest_transaction.commit();
+    crate::commands::add::merge::prune_unreferenced_bases(&canonical_project, &state);
     removal_transaction.commit();
     directory_cleanup.commit();
     Ok(LockedRemoveResult {

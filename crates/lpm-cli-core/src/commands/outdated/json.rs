@@ -1,7 +1,70 @@
-use super::{LookupFailure, OUTDATED_JSON_SCHEMA_VERSION, OutdatedResult};
+use super::{LookupFailure, OUTDATED_JSON_SCHEMA_VERSION, OutdatedResult, OutdatedSourceResult};
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 use std::collections::BTreeSet;
+
+pub(super) fn write_sources(
+    writer: impl std::io::Write,
+    results: &[OutdatedSourceResult],
+    failures: &[LookupFailure],
+) -> serde_json::Result<()> {
+    serde_json::to_writer_pretty(writer, &OutdatedSourcesJson { results, failures })
+}
+
+struct OutdatedSourcesJson<'a> {
+    results: &'a [OutdatedSourceResult],
+    failures: &'a [LookupFailure],
+}
+
+impl Serialize for OutdatedSourcesJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("schema_version", &OUTDATED_JSON_SCHEMA_VERSION)?;
+        map.serialize_entry("success", &self.failures.is_empty())?;
+        map.serialize_entry("sources", &SourceRows(self.results))?;
+        map.serialize_entry("count", &self.results.len())?;
+        map.serialize_entry(
+            "outdated_count",
+            &self.results.iter().filter(|r| r.outdated).count(),
+        )?;
+        if !self.failures.is_empty() {
+            map.serialize_entry("unresolved", &FailureRows(self.failures))?;
+            map.serialize_entry("unresolved_count", &self.failures.len())?;
+            map.serialize_entry(
+                "error",
+                &format!(
+                    "could not check {} tracked source(s) due to lookup failures",
+                    self.failures.len()
+                ),
+            )?;
+            map.serialize_entry("error_code", shared_error_code(self.failures))?;
+        }
+        map.end()
+    }
+}
+
+struct SourceRows<'a>(&'a [OutdatedSourceResult]);
+impl Serialize for SourceRows<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(|result| {
+            let mut obj = serde_json::json!({
+                "name": result.name,
+                "kind": result.kind,
+                "current": result.current,
+                "latest": result.latest,
+                "outdated": result.outdated,
+                "transitive": result.transitive,
+            });
+            if let Some(current_digest) = &result.current_digest {
+                obj["current_digest"] = serde_json::json!(current_digest);
+            }
+            if let Some(latest_digest) = &result.latest_digest {
+                obj["latest_digest"] = serde_json::json!(latest_digest);
+            }
+            obj
+        }))
+    }
+}
 
 pub(super) fn write(
     writer: impl std::io::Write,

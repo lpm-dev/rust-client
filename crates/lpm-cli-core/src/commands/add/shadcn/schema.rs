@@ -133,7 +133,7 @@ pub struct RegistryItem {
     #[serde(default)]
     pub css_vars: Option<RegistryCssVars>,
     #[serde(default)]
-    pub css: BTreeMap<String, serde_json::Value>,
+    pub css: serde_json::Map<String, serde_json::Value>,
     #[serde(default)]
     pub env_vars: BTreeMap<String, String>,
     #[serde(default)]
@@ -358,6 +358,148 @@ impl RegistryItem {
             lpm_common::sanitize_terminal_inline(&self.name)
         ))
     }
+
+    /// Renders `cssVars` (`@theme inline`, `:root`, `.dark`) and `css` rules
+    /// into a deterministic CSS block suitable for reversible injection into a
+    /// project's global CSS stylesheet. Returns `None` when the item declares
+    /// neither `cssVars` nor `css`, contains `@import` rules that must be
+    /// placed manually at the top of a stylesheet, or exceeds the combined
+    /// 64 KiB automatic injection cap, so the caller falls back to
+    /// `manual_style_warning()`.
+    pub fn render_injectable_css(&self) -> Option<String> {
+        let has_css_vars = self.css_vars.as_ref().is_some_and(|v| !v.is_empty());
+        let has_css = !self.css.is_empty();
+        if !has_css_vars && !has_css {
+            return None;
+        }
+
+        // CSS `@import` rules are invalid after non-import statements; fall back
+        // to the manual warning so the user places them at the top of the file.
+        if self
+            .css
+            .keys()
+            .any(|k| k.trim_start().to_ascii_lowercase().starts_with("@import"))
+        {
+            return None;
+        }
+
+        const MAX_INJECT_CSS_BYTES: usize = 64 * 1024;
+        let mut truncated = false;
+        let mut out = String::new();
+        if let Some(vars) = self.css_vars.as_ref().filter(|v| !v.is_empty()) {
+            let mut theme_entries = vars.theme.clone();
+            // Map light/dark color tokens into `@theme inline` (`--color-<name>: var(--<name>)`)
+            // so Tailwind v4 utility classes such as `bg-brand` resolve, matching shadcn v3.
+            let is_color_value = |v: &str| {
+                let t = v.trim();
+                if t.starts_with('#') {
+                    return true;
+                }
+                let lower = t.to_ascii_lowercase();
+                lower.starts_with("oklch(")
+                    || lower.starts_with("oklab(")
+                    || lower.starts_with("hsl(")
+                    || lower.starts_with("hsla(")
+                    || lower.starts_with("rgb(")
+                    || lower.starts_with("rgba(")
+                    || lower.starts_with("lab(")
+                    || lower.starts_with("lch(")
+                    || lower.starts_with("color(")
+                    || lower.starts_with("color-mix(")
+                    || lower.starts_with("var(")
+                    || matches!(
+                        lower.as_str(),
+                        "transparent" | "currentcolor" | "white" | "black"
+                    )
+            };
+            for (raw_key, raw_val) in vars.light.iter().chain(vars.dark.iter()) {
+                if !is_color_value(raw_val) {
+                    continue;
+                }
+                let bare = raw_key.strip_prefix("--").unwrap_or(raw_key);
+                if bare.is_empty()
+                    || bare == "radius"
+                    || bare.starts_with("color-")
+                    || bare.starts_with("font-")
+                    || bare.starts_with("spacing-")
+                    || bare.starts_with("shadow-")
+                    || bare.starts_with("radius-")
+                {
+                    continue;
+                }
+                let color_key = format!("color-{bare}");
+                let prefixed_key = format!("--{color_key}");
+                if !theme_entries.contains_key(&color_key)
+                    && !theme_entries.contains_key(&prefixed_key)
+                {
+                    theme_entries.insert(color_key, format!("var(--{bare})"));
+                }
+            }
+
+            let mut append_vars_block = |header: &str, entries: &BTreeMap<String, String>| {
+                if entries.is_empty() {
+                    return;
+                }
+                push_bounded_str(&mut out, header, MAX_INJECT_CSS_BYTES, &mut truncated);
+                for (k, v) in entries {
+                    push_bounded_str(&mut out, "  ", MAX_INJECT_CSS_BYTES, &mut truncated);
+                    if !k.starts_with("--") {
+                        push_bounded_str(&mut out, "--", MAX_INJECT_CSS_BYTES, &mut truncated);
+                    }
+                    push_bounded_str(&mut out, k, MAX_INJECT_CSS_BYTES, &mut truncated);
+                    push_bounded_str(&mut out, ": ", MAX_INJECT_CSS_BYTES, &mut truncated);
+                    push_bounded_str(&mut out, v, MAX_INJECT_CSS_BYTES, &mut truncated);
+                    push_bounded_str(&mut out, ";\n", MAX_INJECT_CSS_BYTES, &mut truncated);
+                }
+                push_bounded_str(&mut out, "}\n", MAX_INJECT_CSS_BYTES, &mut truncated);
+            };
+            append_vars_block("@theme inline {\n", &theme_entries);
+            append_vars_block(":root {\n", &vars.light);
+            append_vars_block(".dark {\n", &vars.dark);
+        }
+        if !self.css.is_empty() {
+            if !out.trim().is_empty() {
+                push_bounded_str(&mut out, "\n", MAX_INJECT_CSS_BYTES, &mut truncated);
+            }
+            let top_entries: Vec<(&str, &serde_json::Value)> =
+                self.css.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            render_css_entries(
+                &top_entries,
+                0,
+                &mut out,
+                MAX_INJECT_CSS_BYTES,
+                &mut truncated,
+            );
+        }
+        if truncated || out.len() > MAX_INJECT_CSS_BYTES {
+            return None;
+        }
+        let body = out.trim_end().to_string();
+        if body.trim().is_empty() {
+            None
+        } else {
+            Some(body)
+        }
+    }
+
+    /// Formats a warning for legacy `tailwind.config` mutations only (used when
+    /// `css` / `cssVars` were injected automatically into a Tailwind v4 CSS file).
+    pub fn manual_tailwind_config_warning(&self) -> Option<String> {
+        let tailwind = self.tailwind.as_ref().filter(|t| !t.is_empty())?;
+        let config = tailwind.config.as_ref()?;
+        const MAX_SECTION_RENDER_BYTES: usize = 16_384;
+        let (pretty, tw_truncated) = serialize_json_bounded(config, true, MAX_SECTION_RENDER_BYTES);
+        let snippet = format!("// tailwind.config\n{}", pretty.trim_end());
+        let (mut sanitized_snippet, snippet_truncated) =
+            sanitize_multiline_snippet_with_flag(&snippet, 8192);
+        if tw_truncated || snippet_truncated {
+            sanitized_snippet.push_str("\n... (truncated)");
+        }
+        Some(format!(
+            "shadcn item '{}' declares legacy tailwind.config updates that require manual setup:\n{sanitized_snippet}",
+            lpm_common::sanitize_terminal_inline(&self.name)
+        ))
+    }
 }
 
 pub fn sanitize_multiline_snippet(input: &str, max_chars: usize) -> String {
@@ -475,6 +617,19 @@ fn serialize_json_bounded(
     (text, writer.truncated)
 }
 
+fn is_css_statement_at_rule(selector: &str) -> bool {
+    let lower = selector.to_ascii_lowercase();
+    lower.starts_with("@plugin ")
+        || lower.starts_with("@apply ")
+        || lower.starts_with("@import ")
+        || lower.starts_with("@custom-variant ")
+        || lower.starts_with("@source ")
+        || lower.starts_with("@reference ")
+        || lower.starts_with("@config ")
+        || lower.starts_with("@charset ")
+        || lower.starts_with("@namespace ")
+}
+
 fn render_css_entries(
     entries: &[(&str, &serde_json::Value)],
     indent: usize,
@@ -505,15 +660,36 @@ fn render_css_entries(
             serde_json::Value::Object(nested) => {
                 if nested.is_empty() {
                     push_bounded_str(out, &pad, max_bytes, truncated);
-                    push_bounded_str(out, selector, max_bytes, truncated);
-                    push_bounded_str(out, " {}\n", max_bytes, truncated);
+                    let trimmed_sel = selector.trim().trim_end_matches(';').trim_end();
+                    if is_css_statement_at_rule(trimmed_sel) {
+                        if trimmed_sel
+                            .as_bytes()
+                            .get(..8)
+                            .is_some_and(|p| p.eq_ignore_ascii_case(b"@plugin "))
+                        {
+                            let arg = trimmed_sel[8..].trim();
+                            if !arg.starts_with('"') && !arg.starts_with('\'') {
+                                push_bounded_str(out, "@plugin \"", max_bytes, truncated);
+                                push_bounded_str(out, arg, max_bytes, truncated);
+                                push_bounded_str(out, "\";\n", max_bytes, truncated);
+                            } else {
+                                push_bounded_str(out, trimmed_sel, max_bytes, truncated);
+                                push_bounded_str(out, ";\n", max_bytes, truncated);
+                            }
+                        } else {
+                            push_bounded_str(out, trimmed_sel, max_bytes, truncated);
+                            push_bounded_str(out, ";\n", max_bytes, truncated);
+                        }
+                    } else {
+                        push_bounded_str(out, selector, max_bytes, truncated);
+                        push_bounded_str(out, " {}\n", max_bytes, truncated);
+                    }
                 } else {
                     push_bounded_str(out, &pad, max_bytes, truncated);
                     push_bounded_str(out, selector, max_bytes, truncated);
                     push_bounded_str(out, " {\n", max_bytes, truncated);
-                    let mut child_entries: Vec<(&str, &serde_json::Value)> =
+                    let child_entries: Vec<(&str, &serde_json::Value)> =
                         nested.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                    child_entries.sort_by_key(|(k, _)| *k);
                     render_css_entries(&child_entries, indent + 2, out, max_bytes, truncated);
                     push_bounded_str(out, &pad, max_bytes, truncated);
                     push_bounded_str(out, "}\n", max_bytes, truncated);
@@ -757,5 +933,44 @@ mod tests {
             dir.lookup("@magicui"),
             Some("https://magicui.design/r/{name}.json")
         );
+    }
+
+    #[test]
+    fn render_injectable_css_maps_color_vars_into_theme_inline_and_handles_apply_and_semicolons() {
+        let raw = r#"{
+            "name": "brand-card",
+            "type": "registry:ui",
+            "cssVars": {
+                "light": {
+                    "brand": "oklch(0.6 0.2 260)",
+                    "radius": "0.5rem",
+                    "header-height": "4rem"
+                },
+                "dark": {
+                    "brand": "oklch(0.75 0.2 260)"
+                }
+            },
+            "css": {
+                "@PLUGIN tailwindcss-animate;": {},
+                ".card": {
+                    "@apply bg-brand text-white;": {},
+                    "@apply é": {}
+                }
+            },
+            "files": []
+        }"#
+        .as_bytes();
+        let (item, _) = RegistryItem::parse_and_digest(raw, "brand-card").unwrap();
+        let css = item.render_injectable_css().expect("expected CSS");
+        assert!(css.contains("--color-brand: var(--brand);"), "css: {css}");
+        assert!(!css.contains("--color-radius:"), "css: {css}");
+        assert!(!css.contains("--color-header-height:"), "css: {css}");
+        assert!(
+            css.contains("@plugin \"tailwindcss-animate\";"),
+            "css: {css}"
+        );
+        assert!(css.contains("@apply bg-brand text-white;"), "css: {css}");
+        assert!(css.contains("@apply é;"), "css: {css}");
+        assert!(!css.contains(";;"), "css: {css}");
     }
 }

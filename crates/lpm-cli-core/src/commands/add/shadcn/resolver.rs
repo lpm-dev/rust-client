@@ -149,6 +149,90 @@ fn url_fetch_key_without_fragment(url: &Url) -> String {
     clean.to_string()
 }
 
+/// Resolved HTTP request plan for checking a tracked shadcn source item in
+/// `lpm outdated --sources`, reusing the same origin, header, param, and
+/// loopback guards as `lpm add`.
+#[derive(Debug, Clone)]
+pub struct TrackedShadcnFetchPlan {
+    pub url: Url,
+    pub display_url: String,
+    pub headers: BTreeMap<String, String>,
+    pub loopback_origin: Option<UrlOrigin>,
+    pub allow_any_loopback_http: bool,
+}
+
+/// Validates a direct URL recorded in committed `lpm-sources.json` (must be
+/// HTTPS and never grants loopback HTTP bypass).
+pub fn validate_tracked_direct_url(name: &str, recorded_url: &str) -> Result<Url, LpmError> {
+    let parsed = Url::parse(recorded_url).map_err(|_| {
+        LpmError::SourcePackage(format!(
+            "tracked shadcn source '{}' has an invalid URL",
+            lpm_common::sanitize_terminal_inline(name)
+        ))
+    })?;
+    validate_url_syntax(&parsed, None, false)?;
+    Ok(parsed)
+}
+
+/// Plans an authenticated, SSRF-safe fetch for a tracked shadcn source record
+/// from `lpm-sources.json` using `components.json` for namespaced registries.
+pub async fn plan_tracked_shadcn_fetch(
+    http: &ShadcnHttpClient,
+    public_directory: &mut Option<(RegistriesDirectory, Option<UrlOrigin>)>,
+    name: &str,
+    recorded_url: &str,
+    components_json: Option<&ComponentsJson>,
+    trust: &mut RegistryEnvTrust,
+) -> Result<TrackedShadcnFetchPlan, LpmError> {
+    let mut resolver = GraphResolver {
+        http: http.clone(),
+        components_json,
+        trust,
+        public_directory: public_directory.take(),
+        direct_requested_fetch_keys: std::collections::HashSet::new(),
+        direct_requested_fragments: HashMap::new(),
+        visiting: Vec::new(),
+        resolved_indices: HashMap::new(),
+        prefetched: HashMap::new(),
+        items: Vec::new(),
+        fetch_keys_by_item: Vec::new(),
+        requested_fragments_by_item: Vec::new(),
+        total_files: 0,
+        total_bytes: 0,
+        total_raw_bytes: 0,
+    };
+
+    let plan_result = if let Some((ns, item)) = split_namespaced_dep(name) {
+        resolver.plan_namespaced(ns, item, true, None, true).await
+    } else {
+        // Direct URL records come from committed `lpm-sources.json`; never
+        // grant loopback HTTP or attach `components.json` headers to them.
+        validate_tracked_direct_url(name, recorded_url).map(|parsed| {
+            let display_url = redact_url_for_storage(&parsed);
+            RequestPlan {
+                fetch_key: display_url.clone(),
+                requested_fragments: BTreeSet::new(),
+                base_key: display_url.clone(),
+                display_url,
+                url: parsed,
+                headers: BTreeMap::new(),
+                allow_any_loopback_http: false,
+                loopback_origin: None,
+            }
+        })
+    };
+    *public_directory = resolver.public_directory;
+    let plan = plan_result?;
+
+    Ok(TrackedShadcnFetchPlan {
+        url: plan.url,
+        display_url: plan.display_url,
+        headers: plan.headers,
+        loopback_origin: plan.loopback_origin,
+        allow_any_loopback_http: plan.allow_any_loopback_http,
+    })
+}
+
 /// Resolves one or more top-level shadcn targets and all transitive
 /// `registryDependencies` into a topologically ordered graph.
 pub async fn resolve_shadcn_graph(

@@ -320,6 +320,7 @@ pub(super) fn plan_package(
     answers: &lpm_source_config::Answers,
     recorded_install_path: Option<PathBuf>,
     recorded_slot_paths: BTreeMap<String, PathBuf>,
+    update_options: super::AddUpdateOptions,
     preview: &mut PreviewState,
 ) -> Result<(), LpmError> {
     let mut state = match preview.state.take() {
@@ -507,7 +508,69 @@ pub(super) fn plan_package(
         };
         let managed = !shadowed_by_higher_layer
             && plan::managed_file_matches(previous_file, current.as_deref());
-        let action = if current.is_none() {
+        let mut preview_merge_action: Option<&'static str> = None;
+        if current.is_some()
+            && !managed
+            && !force
+            && !shadowed_by_higher_layer
+            && update_options.enabled
+            && let Some(prev_digest) = previous_file.and_then(|p| p.installed_digest.as_deref())
+        {
+            let ours_opt = super::merge::read_bounded_text_file(destination);
+            if ours_opt
+                .as_deref()
+                .is_some_and(super::merge::contains_conflict_markers)
+            {
+                preview_merge_action = Some("conflict");
+            } else if incoming == prev_digest {
+                preview_merge_action = Some("skip");
+            } else if let Some(base_bytes) =
+                super::merge::read_cached_base(&canonical_project, prev_digest)
+            {
+                let theirs_opt = match &prepared {
+                    Some(text) => Some(text.as_bytes().to_vec()),
+                    None => super::merge::read_bounded_text_file(&source),
+                };
+                if let (Some(ours_bytes), Some(theirs_bytes)) = (ours_opt, theirs_opt) {
+                    preview_merge_action = Some(
+                        match super::merge::three_way_merge(
+                            &base_bytes,
+                            &ours_bytes,
+                            &theirs_bytes,
+                            update_options.strategy,
+                        ) {
+                            super::merge::ThreeWayMergeResult::NoChange => "skip",
+                            super::merge::ThreeWayMergeResult::BinaryFallback => {
+                                if matches!(
+                                    update_options.strategy,
+                                    super::merge::MergeStrategy::Theirs
+                                ) {
+                                    "overwrite"
+                                } else {
+                                    "skip"
+                                }
+                            }
+                            super::merge::ThreeWayMergeResult::Clean(_)
+                            | super::merge::ThreeWayMergeResult::ResolvedOurs(_) => "merged",
+                            super::merge::ThreeWayMergeResult::ResolvedTheirs(_) => "overwrite",
+                            super::merge::ThreeWayMergeResult::Conflicted(_)
+                            | super::merge::ThreeWayMergeResult::AlreadyConflicted => "conflict",
+                        },
+                    );
+                } else if matches!(update_options.strategy, super::merge::MergeStrategy::Theirs) {
+                    preview_merge_action = Some("overwrite");
+                } else {
+                    preview_merge_action = Some("skip");
+                }
+            } else if matches!(update_options.strategy, super::merge::MergeStrategy::Theirs) {
+                preview_merge_action = Some("overwrite");
+            } else {
+                preview_merge_action = Some("skip");
+            }
+        }
+        let action = if let Some(merge_act) = preview_merge_action {
+            merge_act
+        } else if current.is_none() {
             "create"
         } else if managed && current.as_ref() == Some(&incoming) {
             "skip"
@@ -516,7 +579,7 @@ pub(super) fn plan_package(
         } else {
             "skip"
         };
-        if action == "skip" {
+        if matches!(action, "skip" | "conflict") {
             if let Some(previous_file) = previous_file {
                 if managed
                     && !preview

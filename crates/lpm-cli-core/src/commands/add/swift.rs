@@ -117,6 +117,7 @@ impl SwiftTraversal {
 pub(super) struct SwiftDepsOutcome {
     pub(super) completion: crate::commands::install::InstallCompletion,
     pub(super) needs_skill_reconciliation: bool,
+    pub(super) merge_conflicts: Vec<String>,
 }
 
 /// For Swift packages: recursively install LPM dependencies.
@@ -133,10 +134,12 @@ pub(super) async fn handle_swift_lpm_deps(
     no_install_deps: bool,
     skills: crate::lpm_skills_config::LpmSkillsPreference,
     no_engine_strict: bool,
+    update_options: super::AddUpdateOptions,
     traversal: &mut SwiftTraversal,
 ) -> Result<SwiftDepsOutcome, LpmError> {
     let mut completion = crate::commands::install::InstallCompletion::confirmed();
     let mut needs_skill_reconciliation = false;
+    let mut merge_conflicts = Vec::new();
     // Check versionMeta for swift manifest dependencies
     // These are in the version's metadata, not in lpm.config.json
     let deps = &ver_meta.dependencies;
@@ -144,6 +147,7 @@ pub(super) async fn handle_swift_lpm_deps(
         return Ok(SwiftDepsOutcome {
             completion,
             needs_skill_reconciliation,
+            merge_conflicts,
         });
     }
 
@@ -157,6 +161,7 @@ pub(super) async fn handle_swift_lpm_deps(
         return Ok(SwiftDepsOutcome {
             completion,
             needs_skill_reconciliation,
+            merge_conflicts,
         });
     }
 
@@ -201,14 +206,17 @@ pub(super) async fn handle_swift_lpm_deps(
             false,
             false,
             false,
+            update_options,
         ))
         .await?;
         completion.merge(outcome.completion);
         needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
+        merge_conflicts.extend(outcome.merge_conflicts);
     }
 
     Ok(SwiftDepsOutcome {
         completion,
         needs_skill_reconciliation,
+        merge_conflicts,
     })
 }

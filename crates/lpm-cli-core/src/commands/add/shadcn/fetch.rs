@@ -98,6 +98,7 @@ fn format_host_for_url(host: &str) -> String {
 
 /// Reusable, SSRF-hardened HTTP clients built on `lpm_http::client_builder()`
 /// so all fetches in a shadcn graph share TLS sessions and HTTP/2 connections.
+#[derive(Clone)]
 pub struct ShadcnHttpClient {
     remote: reqwest::Client,
     loopback: reqwest::Client,

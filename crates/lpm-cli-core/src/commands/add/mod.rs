@@ -1,6 +1,8 @@
 mod conflict;
+pub(crate) mod css_inject;
 mod dependencies;
 mod display;
+pub mod merge;
 mod paths;
 mod picker;
 mod plan;
@@ -13,8 +15,16 @@ mod source;
 mod swift;
 mod target;
 
+pub use merge::MergeStrategy;
 pub use security::{print_install_security_warnings, print_security_warnings};
 pub use target::AddSourceOrigin;
+
+/// Options controlling `lpm add --update` 3-way merge behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AddUpdateOptions {
+    pub enabled: bool,
+    pub strategy: MergeStrategy,
+}
 
 use crate::commands::install::{
     NpmFirewallMaterializationPackage, SocketMaterialization,
@@ -962,7 +972,11 @@ fn print_file_changes(
     for (_, destination, action) in file_actions {
         match *action {
             "create" => print_add_file(destination),
-            "overwrite" => display::print_replaced_file(destination, None),
+            "overwrite" | "merged" => display::print_replaced_file(destination, None),
+            "conflict" => output::warn(&format!(
+                "merge conflict in {} (resolve conflict markers before committing)",
+                destination
+            )),
             _ => {}
         }
     }
@@ -1084,6 +1098,7 @@ struct RunLockedOutcome {
     item_json: Option<serde_json::Value>,
     dry_run_preview: Option<preview::PackagePreview>,
     needs_skill_reconciliation: bool,
+    merge_conflicts: Vec<String>,
 }
 
 pub(super) fn display_install_path(project_dir: &Path, target_dir: &Path) -> String {
@@ -1179,13 +1194,80 @@ pub async fn run(
     allow_registry_env: &[String],
     alias_override: Option<&str>,
     swift_target: Option<&str>,
+    update_options: AddUpdateOptions,
 ) -> Result<(), LpmError> {
-    if package_specs.is_empty() {
-        return Err(LpmError::Usage {
-            kind: lpm_common::UsageKind::MissingRequiredArgument,
-            message: "expected at least one package to add".to_string(),
-        });
-    }
+    let owned_update_specs: Vec<String>;
+    let owned_update_origins: Vec<AddSourceOrigin>;
+    let (package_specs, spec_origins): (&[String], Option<&[AddSourceOrigin]>) =
+        if package_specs.is_empty() && update_options.enabled {
+            let (state, _) = crate::added_sources_state::load_state_with_snapshot(project_dir)?;
+            let mut specs: Vec<String> = Vec::new();
+            let mut origins: Vec<AddSourceOrigin> = Vec::new();
+            let mut seen_specs = std::collections::HashSet::new();
+            for (key, record) in state.packages {
+                if record.transitive {
+                    continue;
+                }
+                // Skip partially-removed tombstone records whose version was cleared during `lpm remove`.
+                if record.version.is_none() {
+                    continue;
+                }
+                if let Some(origin) = record.source.as_ref().filter(|s| s.kind == "shadcn") {
+                    if source_origin == AddSourceOrigin::Npm {
+                        continue;
+                    }
+                    let spec = if let Some(item) = key.strip_prefix("@shadcn/") {
+                        format!("shadcn:{item}")
+                    } else if key.starts_with('@') {
+                        format!("shadcn:{key}")
+                    } else {
+                        // Direct URLs in committed `lpm-sources.json` must be HTTPS-only
+                        // and never grant loopback HTTP bypass or inject non-URL targets.
+                        shadcn::resolver::validate_tracked_direct_url(&key, &origin.url)?;
+                        if let Some((_, frag)) = key.split_once('#') {
+                            format!("{}#{frag}", origin.url)
+                        } else {
+                            origin.url.clone()
+                        }
+                    };
+                    if seen_specs.insert((spec.clone(), AddSourceOrigin::Shadcn)) {
+                        specs.push(spec);
+                        origins.push(AddSourceOrigin::Shadcn);
+                    }
+                } else {
+                    if source_origin == AddSourceOrigin::Shadcn {
+                        continue;
+                    }
+                    if record.files.is_empty() {
+                        continue;
+                    }
+                    let native_origin = if key.to_ascii_lowercase().starts_with("@lpm.dev/") {
+                        AddSourceOrigin::Auto
+                    } else {
+                        AddSourceOrigin::Npm
+                    };
+                    if seen_specs.insert((key.clone(), native_origin)) {
+                        specs.push(key);
+                        origins.push(native_origin);
+                    }
+                }
+            }
+            if specs.is_empty() {
+                return Err(LpmError::SourcePackage(
+                    "no tracked source packages found in lpm-sources.json to update".to_string(),
+                ));
+            }
+            owned_update_specs = specs;
+            owned_update_origins = origins;
+            (&owned_update_specs, Some(&owned_update_origins))
+        } else if package_specs.is_empty() {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: "expected at least one package to add".to_string(),
+            });
+        } else {
+            (package_specs, None)
+        };
     let parsed_allow_env: Vec<shadcn::AllowRegistryEnv> = allow_registry_env
         .iter()
         .map(|raw| shadcn::AllowRegistryEnv::parse(raw))
@@ -1214,10 +1296,11 @@ pub async fn run(
     let mut disambiguated = Vec::with_capacity(package_specs.len());
     let mut seen_names = HashSet::with_capacity(package_specs.len());
     let mut has_shadcn = false;
-    for spec in package_specs {
+    for (idx, spec) in package_specs.iter().enumerate() {
+        let item_origin = spec_origins.map_or(source_origin, |origins| origins[idx]);
         let (target, _, _) = resolve_command_line_target(
             spec,
-            source_origin,
+            item_origin,
             lenient_components.as_ref(),
             components_load_error,
             Some(&route_table_for_disambiguation),
@@ -1241,7 +1324,7 @@ pub async fn run(
                 disambiguated.push(DisambiguatedSpec::Shadcn(shadcn_target));
             }
             AddTarget::Lpm(_) | AddTarget::Npm { .. } => {
-                disambiguated.push(DisambiguatedSpec::Native(spec.clone()));
+                disambiguated.push(DisambiguatedSpec::Native(spec.to_string()));
             }
         }
     }
@@ -1378,6 +1461,7 @@ pub async fn run(
                 false,
                 false,
                 &firewall_bypass_report,
+                update_options,
             )
             .await?;
             command_warnings.extend(outcome.warnings);
@@ -1409,6 +1493,7 @@ pub async fn run(
                     false,
                     true,
                     show_shadcn_hint,
+                    update_options,
                 )
                 .await?;
                 if let Some(preview) = outcome.dry_run_preview {
@@ -1509,6 +1594,7 @@ pub async fn run(
                     let mut completion = crate::commands::install::InstallCompletion::confirmed();
                     let mut items = Vec::with_capacity(total_units);
                     let mut command_warnings = Vec::new();
+                    let mut all_merge_conflicts = Vec::new();
                     let mut any_needs_skill_reconciliation = false;
 
                     let shadcn_outcome = shadcn::deliver_resolved_shadcn_graph(
@@ -1529,11 +1615,13 @@ pub async fn run(
                         json_output,
                         reviewed_native_specs.is_empty(),
                         &firewall_bypass_report,
+                        update_options,
                     )
                     .await?;
                     completion.merge(shadcn_outcome.completion);
                     any_needs_skill_reconciliation |= shadcn_outcome.ran_dependency_install;
                     command_warnings.extend(shadcn_outcome.warnings);
+                    all_merge_conflicts.extend(shadcn_outcome.merge_conflicts);
                     items.extend(shadcn_outcome.item_jsons);
 
                     if completion.is_confirmed() && !reviewed_native_specs.is_empty() {
@@ -1560,6 +1648,7 @@ pub async fn run(
                                 false,
                                 true,
                                 show_shadcn_hint,
+                                update_options,
                             )
                             .await
                             {
@@ -1575,6 +1664,7 @@ pub async fn run(
                             };
                             completion.merge(outcome.completion);
                             any_needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
+                            all_merge_conflicts.extend(outcome.merge_conflicts);
                             if let Some(item_value) = outcome.item_json {
                                 items.push(item_value);
                             }
@@ -1589,14 +1679,21 @@ pub async fn run(
                         items,
                         any_needs_skill_reconciliation,
                         command_warnings,
+                        all_merge_conflicts,
                     ))
                 },
             ),
         )
         .await?;
+        merge::prune_unreferenced_bases_from_disk(project_dir);
 
-        let (completion, mut items, any_needs_skill_reconciliation, mut command_warnings) =
-            batch_result;
+        let (
+            completion,
+            mut items,
+            any_needs_skill_reconciliation,
+            mut command_warnings,
+            all_merge_conflicts,
+        ) = batch_result;
         let dependency_skills = (any_needs_skill_reconciliation
             && !crate::commands::install::dependency_skills_deferred())
         .then(|| {
@@ -1616,8 +1713,22 @@ pub async fn run(
         completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
         if json_output {
+            let conflict_errors: Vec<String> = if all_merge_conflicts.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "3-way merge left conflict markers in: {}",
+                    all_merge_conflicts.join(", ")
+                )]
+            };
             if !emit_multi && items.len() == 1 {
                 let mut single = items.pop().expect("checked len == 1");
+                if !conflict_errors.is_empty() {
+                    single["success"] = serde_json::Value::Bool(false);
+                    single["error"] = serde_json::json!(conflict_errors[0]);
+                    single["error_code"] = serde_json::json!("merge_conflict");
+                    single["errors"] = serde_json::json!(conflict_errors);
+                }
                 if let Some(reconciled) = dependency_skills
                     .as_ref()
                     .filter(|r| !r.is_quiet() || r.unchanged > 0)
@@ -1659,7 +1770,7 @@ pub async fn run(
                     .map(|n| n as usize)
                     .sum();
                 let envelope = MultiAddJsonOutput {
-                    success: true,
+                    success: conflict_errors.is_empty(),
                     items: &items,
                     total_files_copied,
                     total_files_skipped,
@@ -1669,15 +1780,29 @@ pub async fn run(
                         .filter(|reconciled| !reconciled.is_quiet() || reconciled.unchanged > 0)
                         .map(crate::dependency_skills::report_json),
                     warnings: &command_warnings,
-                    errors: &[],
+                    errors: &conflict_errors,
                 };
                 let mut output = serde_json::to_value(&envelope).map_err(|error| {
                     crate::output::json_output_error(error, "failed to serialize add output")
                 })?;
+                if !conflict_errors.is_empty() {
+                    output["error"] = serde_json::json!(conflict_errors[0]);
+                    output["error_code"] = serde_json::json!("merge_conflict");
+                }
                 crate::commands::install::attach_lockfile_libc_report(&mut output);
                 crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
                 write_json_stdout(&output)?;
             }
+            if !all_merge_conflicts.is_empty() {
+                return Err(LpmError::ExitCode(1));
+            }
+            return Ok(());
+        }
+        if !all_merge_conflicts.is_empty() {
+            return Err(LpmError::SourcePackage(format!(
+                "3-way merge left conflict markers in: {}; resolve the conflicts before committing",
+                all_merge_conflicts.join(", ")
+            )));
         }
         return Ok(());
     }
@@ -1777,6 +1902,7 @@ pub async fn run(
                 true,
                 false,
                 show_shadcn_hint,
+                update_options,
             )
             .await?;
             return outcome
@@ -1808,6 +1934,7 @@ pub async fn run(
                 false,
                 true,
                 show_shadcn_hint,
+                update_options,
             )
             .await?;
             if let Some(preview) = outcome.dry_run_preview {
@@ -1864,19 +1991,39 @@ pub async fn run(
                         true,
                         false,
                         show_shadcn_hint,
+                        update_options,
                     )
                     .await
                 },
             ),
         )
         .await?;
+        merge::prune_unreferenced_bases_from_disk(project_dir);
         outcome
             .completion
             .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
         if let Some(mut output) = outcome.item_json {
+            if !outcome.merge_conflicts.is_empty() {
+                let msg = format!(
+                    "3-way merge left conflict markers in: {}",
+                    outcome.merge_conflicts.join(", ")
+                );
+                output["success"] = serde_json::Value::Bool(false);
+                output["error"] = serde_json::json!(msg);
+                output["error_code"] = serde_json::json!("merge_conflict");
+                output["errors"] = serde_json::json!([msg]);
+            }
             crate::commands::install::attach_lockfile_libc_report(&mut output);
             crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
             write_json_stdout(&output)?;
+            if !outcome.merge_conflicts.is_empty() {
+                return Err(LpmError::ExitCode(1));
+            }
+        } else if !outcome.merge_conflicts.is_empty() {
+            return Err(LpmError::SourcePackage(format!(
+                "3-way merge left conflict markers in: {}; resolve the conflicts before committing",
+                outcome.merge_conflicts.join(", ")
+            )));
         }
         return Ok(());
     }
@@ -1910,6 +2057,7 @@ pub async fn run(
                 let mut completion = crate::commands::install::InstallCompletion::confirmed();
                 let mut items: Vec<serde_json::Value> =
                     Vec::with_capacity(reviewed_multi_specs.len());
+                let mut all_merge_conflicts = Vec::new();
                 let mut any_needs_skill_reconciliation = false;
 
                 for (idx, spec) in reviewed_multi_specs.iter().enumerate() {
@@ -1934,6 +2082,7 @@ pub async fn run(
                         false,
                         true,
                         show_shadcn_hint,
+                        update_options,
                     )
                     .await
                     {
@@ -1947,6 +2096,7 @@ pub async fn run(
                     };
                     completion.merge(outcome.completion);
                     any_needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
+                    all_merge_conflicts.extend(outcome.merge_conflicts);
                     if let Some(item_value) = outcome.item_json {
                         items.push(item_value);
                     }
@@ -1959,13 +2109,21 @@ pub async fn run(
                     items,
                     any_needs_skill_reconciliation,
                     command_warnings,
+                    all_merge_conflicts,
                 ))
             },
         ),
     )
     .await?;
+    merge::prune_unreferenced_bases_from_disk(project_dir);
 
-    let (completion, items, any_needs_skill_reconciliation, mut command_warnings) = batch_result;
+    let (
+        completion,
+        items,
+        any_needs_skill_reconciliation,
+        mut command_warnings,
+        all_merge_conflicts,
+    ) = batch_result;
     let dependency_skills = (any_needs_skill_reconciliation
         && !crate::commands::install::dependency_skills_deferred())
     .then(|| {
@@ -1985,6 +2143,14 @@ pub async fn run(
     completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
 
     if json_output {
+        let conflict_errors: Vec<String> = if all_merge_conflicts.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "3-way merge left conflict markers in: {}",
+                all_merge_conflicts.join(", ")
+            )]
+        };
         let total_files_copied: usize = items
             .iter()
             .filter_map(|v| v.get("files_copied").and_then(serde_json::Value::as_u64))
@@ -2004,7 +2170,7 @@ pub async fn run(
             .map(|n| n as usize)
             .sum();
         let envelope = MultiAddJsonOutput {
-            success: true,
+            success: conflict_errors.is_empty(),
             items: &items,
             total_files_copied,
             total_files_skipped,
@@ -2014,14 +2180,26 @@ pub async fn run(
                 .filter(|reconciled| !reconciled.is_quiet() || reconciled.unchanged > 0)
                 .map(crate::dependency_skills::report_json),
             warnings: &command_warnings,
-            errors: &[],
+            errors: &conflict_errors,
         };
         let mut output = serde_json::to_value(&envelope).map_err(|error| {
             crate::output::json_output_error(error, "failed to serialize add output")
         })?;
+        if !conflict_errors.is_empty() {
+            output["error"] = serde_json::json!(conflict_errors[0]);
+            output["error_code"] = serde_json::json!("merge_conflict");
+        }
         crate::commands::install::attach_lockfile_libc_report(&mut output);
         crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
         write_json_stdout(&output)?;
+        if !all_merge_conflicts.is_empty() {
+            return Err(LpmError::ExitCode(1));
+        }
+    } else if !all_merge_conflicts.is_empty() {
+        return Err(LpmError::SourcePackage(format!(
+            "3-way merge left conflict markers in: {}; resolve the conflicts before committing",
+            all_merge_conflicts.join(", ")
+        )));
     }
 
     Ok(())
@@ -2051,6 +2229,7 @@ async fn run_locked(
     emit_output: bool,
     skip_typosquat_review: bool,
     show_shadcn_hint: bool,
+    update_options: AddUpdateOptions,
 ) -> Result<RunLockedOutcome, LpmError> {
     let add_started = std::time::Instant::now();
     let no_skills = project_ctx.no_skills;
@@ -2267,6 +2446,7 @@ async fn run_locked(
                     item_json: None,
                     dry_run_preview: None,
                     needs_skill_reconciliation: false,
+                    merge_conflicts: Vec::new(),
                 });
             }
         }
@@ -3719,6 +3899,7 @@ async fn run_locked(
             &delivered_answers,
             preview_recorded_install_path,
             preview_recorded_slot_paths,
+            update_options,
             &mut swift_traversal.preview,
         )?;
         if ecosystem == "swift" {
@@ -3734,6 +3915,7 @@ async fn run_locked(
                 no_install_deps,
                 skills,
                 no_engine_strict,
+                update_options,
                 swift_traversal,
             )
             .await?
@@ -3760,6 +3942,7 @@ async fn run_locked(
                 item_json: None,
                 dry_run_preview: None,
                 needs_skill_reconciliation: false,
+                merge_conflicts: Vec::new(),
             });
         }
         let mut dry_run_preview = None;
@@ -3779,6 +3962,7 @@ async fn run_locked(
             item_json: None,
             dry_run_preview,
             needs_skill_reconciliation: false,
+            merge_conflicts: Vec::new(),
         });
     }
 
@@ -4101,6 +4285,8 @@ async fn run_locked(
 
     // Writes use the prepared canonical paths. Re-resolving authored paths
     // here would reintroduce package-controlled link traversal.
+    let mut merge_conflicts: Vec<String> = Vec::new();
+    let mut had_unmerged_missing_base = false;
     for (idx, ((src_rel, _), dest_path)) in files.iter().zip(final_dest_paths.iter()).enumerate() {
         let rewrite_dest = rewrite_dests[idx].as_str();
         let display_dest = display_dests[idx].as_str();
@@ -4242,15 +4428,52 @@ async fn run_locked(
             )?;
         }
 
-        // Check for conflicts using diff-aware resolution
+        // Check for conflicts using 3-way merge (under `--update`) or diff-aware resolution.
+        let mut merged_write_override: Option<(Vec<u8>, Vec<u8>, &'static str)> = None;
+        let mut force_overwrite_binary = false;
         if dest_existed && !previous_is_current {
-            let action =
-                handle_file_conflict(&src_path, dest_path, final_content, force, yes, json_output)?;
-            match action {
-                ConflictAction::Unchanged | ConflictAction::Skip => {
-                    if matches!(action, ConflictAction::Unchanged) {
-                        collected_external_imports.extend(file_imports);
+            if update_options.enabled
+                && !force
+                && !shadowed_by_higher_layer
+                && let Some(prev_digest) = previous_file
+                    .as_ref()
+                    .and_then(|p| p.installed_digest.as_deref())
+            {
+                let theirs_opt = match final_content {
+                    Some(text) => Some(text.as_bytes().to_vec()),
+                    None => merge::read_bounded_text_file(&src_path),
+                };
+                let incoming_digest_for_merge = match &theirs_opt {
+                    Some(bytes) => crate::added_sources_state::digest_bytes(bytes),
+                    None => crate::added_sources_state::digest_file(&src_path)?,
+                };
+                let ours_opt = merge::read_bounded_text_file(dest_path);
+                if ours_opt
+                    .as_deref()
+                    .is_some_and(merge::contains_conflict_markers)
+                {
+                    merge_conflicts.push(display_dest.to_string());
+                    let warning = format!(
+                        "'{}' already contains unresolved conflict markers; resolve them or pass --force",
+                        display_dest
+                    );
+                    if !json_output {
+                        output::warn(&warning);
                     }
+                    swift_traversal.push_warning(warning);
+                    had_unmerged_missing_base = true;
+                    skipped += 1;
+                    if let Some(previous) = previous_file.as_ref() {
+                        tracked_files.push((prev_manifest_path, previous.clone()));
+                    }
+                    file_actions.push((src_rel.as_str(), display_dest, "conflict"));
+                    continue;
+                }
+                if incoming_digest_for_merge == prev_digest {
+                    if let Some(theirs_bytes) = &theirs_opt {
+                        let _ = merge::write_cached_base(&project_root_canonical, theirs_bytes);
+                    }
+                    collected_external_imports.extend(file_imports);
                     skipped += 1;
                     if let Some(previous) = previous_file.as_ref() {
                         tracked_files.push((prev_manifest_path, previous.clone()));
@@ -4258,8 +4481,168 @@ async fn run_locked(
                     file_actions.push((src_rel.as_str(), display_dest, "skip"));
                     continue;
                 }
-                ConflictAction::Overwrite => {
-                    // Fall through to write
+                if let Some(base_bytes) =
+                    merge::read_cached_base(&project_root_canonical, prev_digest)
+                {
+                    if let (Some(ours_bytes), Some(theirs_bytes)) = (ours_opt, theirs_opt) {
+                        match merge::three_way_merge(
+                            &base_bytes,
+                            &ours_bytes,
+                            &theirs_bytes,
+                            update_options.strategy,
+                        ) {
+                            merge::ThreeWayMergeResult::NoChange => {
+                                let _ = merge::write_cached_base(
+                                    &project_root_canonical,
+                                    &theirs_bytes,
+                                );
+                                collected_external_imports.extend(file_imports);
+                                skipped += 1;
+                                if let Some(previous) = previous_file.as_ref() {
+                                    let mut updated_prev = previous.clone();
+                                    updated_prev.installed_digest = Some(
+                                        crate::added_sources_state::digest_bytes(&theirs_bytes),
+                                    );
+                                    tracked_files.push((prev_manifest_path, updated_prev));
+                                }
+                                file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                                continue;
+                            }
+                            merge::ThreeWayMergeResult::Clean(merged) => {
+                                merged_write_override = Some((merged, theirs_bytes, "merged"));
+                            }
+                            merge::ThreeWayMergeResult::ResolvedOurs(ours) => {
+                                merged_write_override = Some((ours, theirs_bytes, "merged"));
+                            }
+                            merge::ThreeWayMergeResult::ResolvedTheirs(theirs) => {
+                                merged_write_override = Some((theirs, theirs_bytes, "overwrite"));
+                            }
+                            merge::ThreeWayMergeResult::Conflicted(marked) => {
+                                merge_conflicts.push(display_dest.to_string());
+                                merged_write_override = Some((marked, theirs_bytes, "conflict"));
+                            }
+                            merge::ThreeWayMergeResult::AlreadyConflicted => {
+                                merge_conflicts.push(display_dest.to_string());
+                                let warning = format!(
+                                    "'{}' already contains unresolved conflict markers; resolve them or pass --force",
+                                    display_dest
+                                );
+                                if !json_output {
+                                    output::warn(&warning);
+                                }
+                                swift_traversal.push_warning(warning);
+                                had_unmerged_missing_base = true;
+                                skipped += 1;
+                                if let Some(previous) = previous_file.as_ref() {
+                                    tracked_files.push((prev_manifest_path, previous.clone()));
+                                }
+                                file_actions.push((src_rel.as_str(), display_dest, "conflict"));
+                                continue;
+                            }
+                            merge::ThreeWayMergeResult::BinaryFallback => {
+                                match update_options.strategy {
+                                    merge::MergeStrategy::Theirs => {
+                                        force_overwrite_binary = true;
+                                    }
+                                    merge::MergeStrategy::Ours | merge::MergeStrategy::Markers => {
+                                        let warning = format!(
+                                            "cannot 3-way merge '{}' (binary or exceeds merge size limit); skipped — re-run with --update --theirs or --force to take upstream",
+                                            display_dest
+                                        );
+                                        if !json_output {
+                                            output::warn(&warning);
+                                        }
+                                        swift_traversal.push_warning(warning);
+                                        had_unmerged_missing_base = true;
+                                        skipped += 1;
+                                        if let Some(previous) = previous_file.as_ref() {
+                                            tracked_files
+                                                .push((prev_manifest_path, previous.clone()));
+                                        }
+                                        file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match update_options.strategy {
+                            merge::MergeStrategy::Theirs => {
+                                force_overwrite_binary = true;
+                            }
+                            merge::MergeStrategy::Ours | merge::MergeStrategy::Markers => {
+                                let warning = format!(
+                                    "cannot 3-way merge '{}' (binary or exceeds merge size limit); skipped — re-run with --update --theirs or --force to take upstream",
+                                    display_dest
+                                );
+                                if !json_output {
+                                    output::warn(&warning);
+                                }
+                                swift_traversal.push_warning(warning);
+                                had_unmerged_missing_base = true;
+                                skipped += 1;
+                                if let Some(previous) = previous_file.as_ref() {
+                                    tracked_files.push((prev_manifest_path, previous.clone()));
+                                }
+                                file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                                continue;
+                            }
+                        }
+                    }
+                } else {
+                    match update_options.strategy {
+                        merge::MergeStrategy::Theirs => {
+                            if let Some(theirs_bytes) = theirs_opt {
+                                merged_write_override =
+                                    Some((theirs_bytes.clone(), theirs_bytes, "overwrite"));
+                            } else {
+                                force_overwrite_binary = true;
+                            }
+                        }
+                        merge::MergeStrategy::Ours | merge::MergeStrategy::Markers => {
+                            let warning = format!(
+                                "cannot 3-way merge '{}' (cached base unavailable); skipped — re-run with --update --theirs or --force to take upstream",
+                                display_dest
+                            );
+                            if !json_output {
+                                output::warn(&warning);
+                            }
+                            swift_traversal.push_warning(warning);
+                            had_unmerged_missing_base = true;
+                            skipped += 1;
+                            if let Some(previous) = previous_file.as_ref() {
+                                tracked_files.push((prev_manifest_path, previous.clone()));
+                            }
+                            file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                            continue;
+                        }
+                    }
+                }
+            }
+            if merged_write_override.is_none() && !force_overwrite_binary {
+                let action = handle_file_conflict(
+                    &src_path,
+                    dest_path,
+                    final_content,
+                    force,
+                    yes,
+                    json_output,
+                )?;
+                match action {
+                    ConflictAction::Unchanged | ConflictAction::Skip => {
+                        if matches!(action, ConflictAction::Unchanged) {
+                            collected_external_imports.extend(file_imports);
+                        }
+                        skipped += 1;
+                        if let Some(previous) = previous_file.as_ref() {
+                            tracked_files.push((prev_manifest_path, previous.clone()));
+                        }
+                        file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                        continue;
+                    }
+                    ConflictAction::Overwrite => {
+                        // Fall through to write
+                    }
                 }
             }
         }
@@ -4398,20 +4781,40 @@ async fn run_locked(
             ))
         })?;
         let source_mode = crate::added_sources_state::source_delivery_mode(&src_path)?;
-        let installed_digest = if let Some(text) = final_content {
-            use std::io::Write as _;
-            crate::install_recovery::write_source_with(dest_path, source_mode, |file| {
-                file.write_all(text.as_bytes())
-            })
-            .map_err(LpmError::Io)?;
-            crate::added_sources_state::digest_bytes(text.as_bytes())
-        } else {
-            crate::added_sources_state::copy_file_atomic_with_mode(
-                &src_path,
-                dest_path,
-                source_mode,
-            )?
-        };
+        let (installed_digest, action_label) =
+            if let Some((merged_bytes, upstream_bytes, merge_action)) = merged_write_override {
+                let _ = merge::write_cached_base(&project_root_canonical, &upstream_bytes);
+                use std::io::Write as _;
+                crate::install_recovery::write_source_with(dest_path, source_mode, |file| {
+                    file.write_all(&merged_bytes)
+                })
+                .map_err(LpmError::Io)?;
+                (
+                    crate::added_sources_state::digest_bytes(&upstream_bytes),
+                    merge_action,
+                )
+            } else if let Some(text) = final_content {
+                let _ = merge::write_cached_base(&project_root_canonical, text.as_bytes());
+                use std::io::Write as _;
+                crate::install_recovery::write_source_with(dest_path, source_mode, |file| {
+                    file.write_all(text.as_bytes())
+                })
+                .map_err(LpmError::Io)?;
+                (
+                    crate::added_sources_state::digest_bytes(text.as_bytes()),
+                    if dest_existed { "overwrite" } else { "create" },
+                )
+            } else {
+                let _ = merge::write_cached_base_from_file(&project_root_canonical, &src_path);
+                (
+                    crate::added_sources_state::copy_file_atomic_with_mode(
+                        &src_path,
+                        dest_path,
+                        source_mode,
+                    )?,
+                    if dest_existed { "overwrite" } else { "create" },
+                )
+            };
         tx.restore_only_if_current(dest_path)
             .map_err(LpmError::Io)?;
         collected_external_imports.extend(file_imports);
@@ -4453,11 +4856,7 @@ async fn run_locked(
                 layer: file_layer,
             },
         ));
-        file_actions.push((
-            src_rel.as_str(),
-            display_dest,
-            if dest_existed { "overwrite" } else { "create" },
-        ));
+        file_actions.push((src_rel.as_str(), display_dest, action_label));
     }
 
     let empty_force_unshared = HashSet::new();
@@ -4751,9 +5150,17 @@ async fn run_locked(
     }
     created_directories.extend(created_directories_this_run);
     created_directories.retain(|directory| tracked_ancestors.contains(directory));
+    let persisted_version = if had_unmerged_missing_base {
+        previous_package_record
+            .as_ref()
+            .and_then(|r| r.version.as_deref())
+            .unwrap_or(&version)
+    } else {
+        &version
+    };
     added_sources_state.record_package_delivery(
         &package_state_key,
-        &version,
+        persisted_version,
         tracked_files,
         created_directories,
         tracked_dependencies,
@@ -4929,11 +5336,13 @@ async fn run_locked(
             no_install_deps,
             skills,
             no_engine_strict,
+            update_options,
             swift_traversal,
         )
         .await?;
         completion.merge(swift_deps_outcome.completion);
         swift_deps_needs_skill_reconciliation = swift_deps_outcome.needs_skill_reconciliation;
+        merge_conflicts.extend(swift_deps_outcome.merge_conflicts);
     }
 
     let needs_skill_reconciliation = ran_dependency_install
@@ -4964,13 +5373,22 @@ async fn run_locked(
             item_json: None,
             dry_run_preview: None,
             needs_skill_reconciliation,
+            merge_conflicts: Vec::new(),
         });
     }
     let mut emitted_item_json = None;
     if json_output && json_mode != JsonOutputMode::Suppress {
         let item_warnings = swift_traversal.take_warnings();
+        let conflict_errors: Vec<String> = if merge_conflicts.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "3-way merge left conflict markers in: {}",
+                merge_conflicts.join(", ")
+            )]
+        };
         let output = AddJsonOutput {
-            success: true,
+            success: conflict_errors.is_empty(),
             package: AddJsonPackage {
                 name: target.json_name(),
                 version: &version,
@@ -4986,7 +5404,7 @@ async fn run_locked(
             config: &inline_config,
             alias: &buyer_alias,
             warnings: &item_warnings,
-            errors: &[],
+            errors: &conflict_errors,
             firewall: firewall_json,
             socket_firewall: socket_firewall_json,
             security: firewall_bypass_report.take().security_json(),
@@ -5003,22 +5421,25 @@ async fn run_locked(
                 .collect(),
             dependencies_removed: removed_stale_dependencies,
         };
-        emitted_item_json = Some(serde_json::to_value(&output).map_err(|error| {
+        let mut value = serde_json::to_value(&output).map_err(|error| {
             crate::output::json_output_error(error, "failed to serialize add output")
-        })?);
+        })?;
+        if let Some(msg) = conflict_errors.first() {
+            value["error"] = serde_json::json!(msg);
+            value["error_code"] = serde_json::json!("merge_conflict");
+        }
+        emitted_item_json = Some(value);
     } else if !json_output {
         if let Some(reconciled) = &dependency_skills {
             crate::dependency_skills::print_report(reconciled);
         }
+        let files_added = file_actions
+            .iter()
+            .filter(|(_, _, action)| *action == "create")
+            .count();
         let counts = display::ChangeCounts {
-            files_added: file_actions
-                .iter()
-                .filter(|(_, _, action)| *action == "create")
-                .count(),
-            files_updated: file_actions
-                .iter()
-                .filter(|(_, _, action)| *action == "overwrite")
-                .count()
+            files_added,
+            files_updated: copied.saturating_sub(files_added)
                 + stale_changes
                     .iter()
                     .filter(|change| change.action == plan::StaleFileAction::Restore)
@@ -5050,6 +5471,7 @@ async fn run_locked(
         item_json: emitted_item_json,
         dry_run_preview: None,
         needs_skill_reconciliation,
+        merge_conflicts,
     })
 }
 

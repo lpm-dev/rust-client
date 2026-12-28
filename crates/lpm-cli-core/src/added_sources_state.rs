@@ -18,7 +18,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The in-memory state's version: that of the newest `.lpm/added-sources.json`.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 /// The committed record's name, at the project root.
 pub const FILENAME: &str = "lpm-sources.json";
 /// The committed record's format version while no package in it holds
@@ -32,6 +32,8 @@ const RECORD_SCHEMA_VERSION_WITH_PATHS: u32 = 3;
 /// The format version of a record that holds external source origin metadata
 /// (such as shadcn registry URLs and item digests) or `requiredBy` edges.
 const RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN: u32 = 4;
+/// The format version of a record that holds reversible CSS injection metadata.
+const RECORD_SCHEMA_VERSION_WITH_CSS_INJECTION: u32 = 5;
 const LEGACY_FILENAME: &str = "added-sources.json";
 const BACKUP_DIRECTORY: &str = "added-source-backups";
 
@@ -107,6 +109,23 @@ pub struct AddedSourceRecord {
     /// rather than requested directly by the user.
     #[serde(default, skip_serializing_if = "is_false")]
     pub transitive: bool,
+    /// Reversible Tailwind v4 CSS block injected into a project stylesheet.
+    #[serde(
+        default,
+        rename = "cssInjection",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub css_injection: Option<AddedSourceCssInjection>,
+}
+
+/// Tracks a marker-delimited CSS block injected into a project stylesheet so
+/// `lpm add` can update it idempotently and `lpm remove` can undo it cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddedSourceCssInjection {
+    pub file: PathBuf,
+    pub marker: String,
+    pub digest: String,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -279,6 +298,16 @@ impl AddedSourcesState {
             } else {
                 entry.transitive = !entry.required_by.is_empty();
             }
+        }
+    }
+
+    pub fn record_css_injection(
+        &mut self,
+        package: &str,
+        css_injection: Option<AddedSourceCssInjection>,
+    ) {
+        if let Some(entry) = self.packages.get_mut(package) {
+            entry.css_injection = css_injection;
         }
     }
 }
@@ -1034,6 +1063,7 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
                         source: None,
                         required_by: BTreeSet::new(),
                         transitive: false,
+                        css_injection: None,
                     },
                 )
             })
@@ -1215,6 +1245,16 @@ struct SourcesRecordPackage {
     required_by: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     transitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    css_injection: Option<SourcesRecordCssInjection>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourcesRecordCssInjection {
+    file: String,
+    marker: String,
+    digest: String,
 }
 
 /// A delivered file. `originalDigest` and `originalMode` describe the file
@@ -1279,10 +1319,26 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
                 source: record.source.clone(),
                 required_by: record.required_by.clone(),
                 transitive: record.transitive,
+                css_injection: record
+                    .css_injection
+                    .as_ref()
+                    .map(|css| {
+                        Ok::<_, LpmError>(SourcesRecordCssInjection {
+                            file: portable_path(&css.file)?,
+                            marker: css.marker.clone(),
+                            digest: css.digest.clone(),
+                        })
+                    })
+                    .transpose()?,
             },
         );
     }
-    let schema_version = if packages.values().any(|package| {
+    let schema_version = if packages
+        .values()
+        .any(|package| package.css_injection.is_some())
+    {
+        RECORD_SCHEMA_VERSION_WITH_CSS_INJECTION
+    } else if packages.values().any(|package| {
         package.source.is_some()
             || !package.required_by.is_empty()
             || package.transitive
@@ -1387,6 +1443,17 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
                 source: entry.source,
                 required_by: entry.required_by,
                 transitive: entry.transitive,
+                css_injection: entry
+                    .css_injection
+                    .map(|css| {
+                        Ok::<_, String>(AddedSourceCssInjection {
+                            file: native_path(&css.file)?,
+                            marker: css.marker,
+                            digest: css.digest,
+                        })
+                    })
+                    .transpose()
+                    .map_err(invalid)?,
             },
         );
     }
@@ -1431,6 +1498,8 @@ struct SourcesRecordPackageSkillVersion {
     _required_by: serde::de::IgnoredAny,
     #[serde(default, rename = "transitive")]
     _transitive: serde::de::IgnoredAny,
+    #[serde(default, rename = "cssInjection")]
+    _css_injection: serde::de::IgnoredAny,
 }
 
 fn parse_record_skill_versions(
@@ -1454,12 +1523,13 @@ fn check_record_schema_version(path: &Path, version: u32) -> Result<(), LpmError
             | RECORD_SCHEMA_VERSION_WITH_ANSWERS
             | RECORD_SCHEMA_VERSION_WITH_PATHS
             | RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN
+            | RECORD_SCHEMA_VERSION_WITH_CSS_INJECTION
     ) {
         return Ok(());
     }
     Err(LpmError::SourcePackage(format!(
         "{} uses schema version {version} but this lpm binary reads versions \
-         {RECORD_SCHEMA_VERSION} through {RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN}",
+         {RECORD_SCHEMA_VERSION} through {RECORD_SCHEMA_VERSION_WITH_CSS_INJECTION}",
         path.display(),
     )))
 }

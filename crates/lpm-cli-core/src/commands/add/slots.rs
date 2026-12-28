@@ -111,7 +111,6 @@ pub struct ComponentsJson {
 #[serde(rename_all = "camelCase")]
 pub struct ComponentsTailwind {
     #[serde(default)]
-    #[expect(dead_code, reason = "staged for shadcn registry consumer")]
     pub config: Option<String>,
     #[serde(default)]
     pub css: Option<String>,
@@ -307,6 +306,14 @@ pub(crate) fn load_components_json_for_paths(
     let tailwind = match obj.get("tailwind") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::Object(tw)) => {
+            let config = match tw.get("config") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) => Some(s.clone()),
+                Some(_) => {
+                    warnings.push("ignoring non-string components.json tailwind.config".into());
+                    None
+                }
+            };
             let css = match tw.get("css") {
                 None | Some(serde_json::Value::Null) => None,
                 Some(serde_json::Value::String(s)) => Some(s.clone()),
@@ -316,6 +323,7 @@ pub(crate) fn load_components_json_for_paths(
                 }
             };
             Some(ComponentsTailwind {
+                config,
                 css,
                 ..Default::default()
             })

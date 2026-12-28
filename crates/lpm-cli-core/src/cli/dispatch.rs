@@ -2413,6 +2413,9 @@ async fn async_main(
                 path,
                 yes,
                 force,
+                update,
+                ours,
+                theirs,
                 dry_run,
                 no_install_deps,
                 skills,
@@ -2440,6 +2443,16 @@ async fn async_main(
             } else {
                 from
             };
+            let update_options = commands::add::AddUpdateOptions {
+                enabled: update,
+                strategy: if ours {
+                    commands::add::MergeStrategy::Ours
+                } else if theirs {
+                    commands::add::MergeStrategy::Theirs
+                } else {
+                    commands::add::MergeStrategy::Markers
+                },
+            };
             commands::add::run(
                 &client,
                 &cwd,
@@ -2456,6 +2469,7 @@ async fn async_main(
                 &allow_registry_env,
                 alias.as_deref(),
                 target.as_deref(),
+                update_options,
             )
             .await
         }
@@ -2914,18 +2928,42 @@ async fn async_main(
         Commands::Outdated(args) => {
             let lifecycle_args::OutdatedArgs {
                 registry_only,
+                sources,
             } = args;
-            let cwd = package_root_for(
-                &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
-                cli.json,
-            );
-            commands::outdated::run(
-                &client,
-                &cwd,
-                cli.json,
-                matches!(registry_only, OutdatedRegistryScope::All),
-            )
-            .await
+            let raw_cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
+            if sources {
+                let home_canonical = dirs::home_dir().and_then(|h| h.canonicalize().ok());
+                let raw_home = dirs::home_dir();
+                let mut found_sources_root = None;
+                for dir in raw_cwd.ancestors() {
+                    if raw_home.as_deref() == Some(dir)
+                        || home_canonical.as_deref().is_some_and(|hc| {
+                            dir.canonicalize().ok().as_deref() == Some(hc)
+                        })
+                    {
+                        break;
+                    }
+                    if dir.join("lpm-sources.json").is_file() {
+                        found_sources_root = Some(dir.to_path_buf());
+                        break;
+                    }
+                    if dir.join("package.json").is_file() {
+                        break;
+                    }
+                }
+                let cwd = found_sources_root
+                    .unwrap_or_else(|| package_root_for(&raw_cwd, cli.json));
+                commands::outdated::run_sources(&client, &cwd, cli.json).await
+            } else {
+                let cwd = package_root_for(&raw_cwd, cli.json);
+                commands::outdated::run(
+                    &client,
+                    &cwd,
+                    cli.json,
+                    matches!(registry_only, OutdatedRegistryScope::All),
+                )
+                .await
+            }
         }
         Commands::Upgrade(args) => async {
             let lifecycle_args::UpgradeArgs {

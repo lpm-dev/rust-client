@@ -11640,3 +11640,220 @@ async fn add_external_utils_rewrites_follow_lib_when_unconfigured_dir_alias_for_
         assert!(vite_card.contains("from '~/shared/api'"));
     }
 }
+
+#[tokio::test]
+async fn native_source_update_three_way_merges_clean_edits_marks_conflicts_and_supports_ours_theirs()
+ {
+    let mock = MockRegistry::start().await;
+    let pkg = "native-merge-kit";
+    let v1 = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"}
+            ]
+        }),
+        &[(
+            "widget.ts",
+            b"export const TITLE = 'v1';\nexport const BODY = 'v1';\nexport const FOOTER = 'v1';\n",
+        )],
+    );
+    let v2 = make_source_pkg_tarball(
+        pkg,
+        "2.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"}
+            ]
+        }),
+        &[(
+            "widget.ts",
+            b"export const TITLE = 'v1';\nexport const BODY = 'v1';\nexport const FOOTER = 'v2-upstream';\n",
+        )],
+    );
+    let v3 = make_source_pkg_tarball(
+        pkg,
+        "3.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"}
+            ]
+        }),
+        &[(
+            "widget.ts",
+            b"export const TITLE = 'v1';\nexport const BODY = 'v1';\nexport const FOOTER = 'v3-upstream';\n",
+        )],
+    );
+    let v4 = make_source_pkg_tarball(
+        pkg,
+        "4.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"}
+            ]
+        }),
+        &[(
+            "widget.ts",
+            b"export const TITLE = 'v1';\nexport const BODY = 'v1';\nexport const FOOTER = 'v4-upstream';\n",
+        )],
+    );
+    let make_meta = |latest: &str, versions: &[(&str, &Vec<u8>)]| {
+        let mut ver_map = serde_json::Map::new();
+        for (ver, bytes) in versions {
+            let tarball_url = format!("{}{}", mock.url(), MockRegistry::tarball_path(pkg, ver));
+            ver_map.insert(
+                (*ver).to_string(),
+                json!({
+                    "name": pkg,
+                    "version": ver,
+                    "dist": {
+                        "tarball": tarball_url,
+                        "integrity": support::mock_registry::compute_integrity(bytes),
+                    }
+                }),
+            );
+        }
+        json!({
+            "name": pkg,
+            "dist-tags": { "latest": latest },
+            "versions": ver_map,
+        })
+    };
+    mock.with_package_metadata_and_tarballs(
+        pkg,
+        make_meta(
+            "2.0.0",
+            &[
+                ("1.0.0", &v1),
+                ("2.0.0", &v2),
+                ("3.0.0", &v3),
+                ("4.0.0", &v4),
+            ],
+        ),
+        &[
+            ("1.0.0", v1.clone()),
+            ("2.0.0", v2.clone()),
+            ("3.0.0", v3.clone()),
+            ("4.0.0", v4.clone()),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"native-merge-host","version":"1.0.0"}"#);
+
+    // 1. Install v1 explicitly, then edit TITLE locally.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@1.0.0"),
+            "--path",
+            "src/components",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    project.write_file(
+        "src/components/widget.ts",
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'v1';\n",
+    );
+
+    // 2. Bare `lpm add --update` updates the tracked package to latest (2.0.0) with a clean 3-way merge.
+    let clean_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "--update",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        clean_out.status.success(),
+        "clean native --update failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&clean_out.stdout),
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    assert_eq!(
+        project.read_file("src/components/widget.ts"),
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'v2-upstream';\n",
+        "stdout: {}\nstderr: {}\nlpm-sources.json: {}",
+        String::from_utf8_lossy(&clean_out.stdout),
+        String::from_utf8_lossy(&clean_out.stderr),
+        project.read_file("lpm-sources.json"),
+    );
+
+    // 3. Edit FOOTER locally and update to v3 (which also edits FOOTER) -> conflict markers + exit 1.
+    project.write_file(
+        "src/components/widget.ts",
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'local-footer';\n",
+    );
+
+    let conflict_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@3.0.0"),
+            "--update",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !conflict_out.status.success(),
+        "overlapping native conflict must exit non-zero"
+    );
+    let conflicted = project.read_file("src/components/widget.ts");
+    assert!(conflicted.contains("<<<<<<< ours"), "{conflicted}");
+    assert!(conflicted.contains(">>>>>>> theirs"), "{conflicted}");
+
+    // 4. `--ours` keeps local hunks (advancing base to v3); then updating to v4 with `--theirs`
+    //    takes upstream FOOTER while preserving non-overlapping local TITLE.
+    project.write_file(
+        "src/components/widget.ts",
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'local-footer';\n",
+    );
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@3.0.0"),
+            "--update",
+            "--ours",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        project
+            .read_file("src/components/widget.ts")
+            .contains("FOOTER = 'local-footer'")
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@4.0.0"),
+            "--update",
+            "--theirs",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("src/components/widget.ts"),
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'v4-upstream';\n"
+    );
+}

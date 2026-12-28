@@ -8,7 +8,7 @@ use lpm_registry::RouteTable;
 use lpm_source_config::{ConfigOp, InlineAnswer, InlineConfig};
 
 /// Explicit source disambiguation mode for `lpm add --from <auto|npm|shadcn>` / `--shadcn`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, clap::ValueEnum)]
 pub enum AddSourceOrigin {
     #[default]
     Auto,
