@@ -24,7 +24,7 @@ use oxc_syntax::{
     scope::ScopeFlags,
 };
 
-use crate::lexer::trivia_builder::{COMMENT_INDEX_WASTED_SCAN_LIMIT, TriviaBuilder};
+use crate::lexer::trivia_builder::TriviaBuilder;
 
 const INLINE_PENDING: usize = 64;
 const INLINE_FRAMES: usize = 32;
@@ -53,15 +53,13 @@ impl CommentAttacher {
         let mut pending = BufferedVec::<&mut Vec<u32>, INLINE_PENDING>::new(&mut self.pending);
         if trivia.comment_index.is_none() {
             let mut promote_from = None;
-            for (offset, comment) in trivia.comments[range.clone()].iter().enumerate() {
-                if comment.node_id.get().is_none() {
-                    pending.push((range.start + offset) as u32);
-                } else {
-                    trivia.wasted_comment_scans = trivia.wasted_comment_scans.saturating_add(1);
-                    if trivia.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
-                        promote_from = Some(range.start + offset + 1);
-                        break;
-                    }
+            for offset in 0..range.len() {
+                let index = range.start + offset;
+                if trivia.comments[index].node_id.get().is_none() {
+                    pending.push(index as u32);
+                } else if trivia.record_wasted_comment_scan() {
+                    promote_from = Some(index + 1);
+                    break;
                 }
             }
             if let Some(next_start) = promote_from {

@@ -50,10 +50,7 @@ use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::node::{GetNodeId, NodeId};
 
-use crate::{
-    Kind, ParserConfig as Config, ParserImpl,
-    lexer::trivia_builder::{COMMENT_INDEX_WASTED_SCAN_LIMIT, TriviaBuilder},
-};
+use crate::{Kind, ParserConfig as Config, ParserImpl, lexer::trivia_builder::TriviaBuilder};
 
 pub use walker::CommentAttacher;
 use walker::{Walker, decorators_before, trailing_prefix_end};
@@ -81,6 +78,13 @@ pub struct ListComments {
 }
 
 impl<'a, C: Config> ParserImpl<'a, C> {
+    #[inline]
+    fn parse_stopped(&self) -> bool {
+        self.fatal_error.is_some()
+            || self.stack_exhausted.get()
+            || self.lexer.speculation_budget_exhausted()
+    }
+
     #[inline]
     pub(crate) fn has_assigned_comments(&self) -> bool {
         let trivia = &self.lexer.trivia_builder;
@@ -180,10 +184,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         element: &T,
         list: &mut ListComments,
     ) {
-        if self.has_fatal_error()
-            || self.stack_exhausted.get()
-            || self.lexer.speculation_budget_exhausted()
-        {
+        if self.parse_stopped() {
             return;
         }
         // Comments before the current token are after the element, and lead the next one.
@@ -363,8 +364,30 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         let trailing =
             leading_end + comments[leading_end..].partition_point(|c| c.span.start < span.end);
         let end = comments.len();
-        self.assign_comments(first..leading_end, target.node_id(), CommentPlacement::Leading);
-        self.assign_comments(trailing..end, target.node_id(), CommentPlacement::Trailing);
+        self.assign_parenthesized_target_comments(
+            first..leading_end,
+            target.node_id(),
+            CommentPlacement::Leading,
+        );
+        self.assign_parenthesized_target_comments(
+            trailing..end,
+            target.node_id(),
+            CommentPlacement::Trailing,
+        );
+    }
+
+    fn assign_parenthesized_target_comments(
+        &mut self,
+        range: Range<usize>,
+        node_id: NodeId,
+        placement: CommentPlacement,
+    ) {
+        for index in range {
+            if self.lexer.trivia_builder.comments[index].node_id.get().is_none() {
+                self.assign_comment(index, node_id, placement);
+                self.lexer.trivia_builder.record_parenthesized_target_comment(index);
+            }
+        }
     }
 
     fn assign_comments(
@@ -496,15 +519,33 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     /// the speculation budget so nested discards cannot repeatedly re-walk inner comments.
     #[inline]
     pub(crate) fn unassign_discarded_comments(&mut self, span: Span) {
-        if self.has_fatal_error()
-            || self.stack_exhausted.get()
-            || self.lexer.speculation_budget_exhausted()
-        {
+        if self.parse_stopped() {
             return;
         }
         if self.has_assigned_comments() && self.unassign_comments_in(span, false) > 0 {
             self.lexer.charge_speculation_budget(u64::from(span.size()));
         }
+    }
+
+    /// Unassign comments provisionally attached by `attach_parenthesized_target_comments`
+    /// inside `span` when an enclosing literal is converted by a cover grammar.
+    #[inline]
+    pub(crate) fn unassign_parenthesized_target_comments(&mut self, span: Span) {
+        if !self.parse_stopped()
+            && self.lexer.trivia_builder.parenthesized_target_comments.is_some()
+        {
+            self.unassign_parenthesized_target_comments_cold(span);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    fn unassign_parenthesized_target_comments_cold(&mut self, span: Span) {
+        let trivia = &mut self.lexer.trivia_builder;
+        let end = rfind_comment_start(&trivia.comments, trivia.comments.len(), span.end) as u32;
+        let start = rfind_comment_start(&trivia.comments, end as usize, span.start) as u32;
+        trivia.unassign_parenthesized_target_range(start, end);
     }
 
     /// Unassign comments in a node which is discarded, except applied annotation comments, when
@@ -520,7 +561,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     /// ```
     #[inline]
     pub(crate) fn unassign_comments_keeping_annotations(&mut self, span: Span) {
-        if self.has_assigned_comments() {
+        if !self.parse_stopped() && self.has_assigned_comments() {
             self.unassign_comments_in(span, true);
         }
     }
@@ -530,8 +571,8 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     fn unassign_comments_in(&mut self, span: Span, keep_annotations: bool) -> u32 {
         let trivia = &mut self.lexer.trivia_builder;
-        let start = trivia.comments.partition_point(|comment| comment.span.start < span.start) as u32;
-        let end = trivia.comments.partition_point(|comment| comment.span.start < span.end) as u32;
+        let end = rfind_comment_start(&trivia.comments, trivia.comments.len(), span.end) as u32;
+        let start = rfind_comment_start(&trivia.comments, end as usize, span.start) as u32;
         if start >= end {
             return 0;
         }
@@ -582,10 +623,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     /// /* @__PURE__ */ -> None (pending) -> eligible for the enclosing walk
     /// ```
     pub(crate) fn discard_comments(&mut self, checkpoint: CommentCheckpoint) {
-        if self.has_fatal_error()
-            || self.stack_exhausted.get()
-            || self.lexer.speculation_budget_exhausted()
-        {
+        if self.parse_stopped() {
             return;
         }
         if self.assigned_comments_count() != checkpoint.assigned_comments
@@ -724,9 +762,10 @@ fn assign_between_range(
     if trivia.comment_index.is_none() {
         let mut assigned = 0u32;
         let mut resume_at = None;
-        for (offset, comment) in trivia.comments[range.clone()].iter_mut().enumerate() {
+        for offset in 0..range.len() {
+            let index = range.start + offset;
+            let comment = &mut trivia.comments[index];
             if comment.node_id.get().is_none() {
-                let index = range.start + offset;
                 if let Some(sibling) = sibling
                     && index < trailing_end
                 {
@@ -737,12 +776,9 @@ fn assign_between_range(
                     comment.placement = CommentPlacement::Leading;
                 }
                 assigned += 1;
-            } else {
-                trivia.wasted_comment_scans = trivia.wasted_comment_scans.saturating_add(1);
-                if trivia.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
-                    resume_at = Some(range.start + offset + 1);
-                    break;
-                }
+            } else if trivia.record_wasted_comment_scan() {
+                resume_at = Some(index + 1);
+                break;
             }
         }
         trivia.unassigned_comments -= assigned;

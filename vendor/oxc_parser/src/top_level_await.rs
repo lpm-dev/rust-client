@@ -562,13 +562,13 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         let comments_start = trivia
             .comments
             .partition_point(|comment| comment.span.start < first.parser.prev_token_end());
-        let comments = trivia.comments.split_off(comments_start);
         let kept_len = lexer.comments_len();
+        trivia.truncate_comment_indices(kept_len);
+        let comments = trivia.comments.split_off(comments_start);
         let (leading_comments, _) = comments.split_at(kept_len - comments_start);
         for comment in leading_comments {
             trivia.comments.push(comment.clone());
         }
-        trivia.truncate_comment_indices(kept_len);
         let irregular_whitespaces =
             trivia.irregular_whitespaces.split_off(lexer.irregular_whitespaces_len());
         // Only parsing the statement assigns the comments before it

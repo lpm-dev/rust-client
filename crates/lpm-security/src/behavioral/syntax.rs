@@ -1990,6 +1990,12 @@ mod tests {
             "/**/;".repeat(8_000),
             "}])=>0;".repeat(2_000)
         );
+        let nested_paren_target_in_default = format!(
+            "{}{}{}",
+            "[a=()=>{".repeat(2_000),
+            "(b)/*c*/=1;".repeat(4_000),
+            "}]=d".repeat(2_000)
+        );
         for (label, source) in [
             ("nested_stmts", nested_stmts),
             ("nested_cover", nested_cover),
@@ -1999,6 +2005,10 @@ mod tests {
             ("nested_fn_default", nested_fn_default),
             ("nested_computed_key", nested_computed_key),
             ("nested_arrow_param_default", nested_arrow_param_default),
+            (
+                "nested_paren_target_in_default",
+                nested_paren_target_in_default,
+            ),
         ] {
             let flat = "x;".repeat(source.len() / 2);
             let elapsed = time_to_parse(source, SourceType::cjs());
@@ -2062,6 +2072,105 @@ mod tests {
                 elapsed < std::time::Duration::from_millis(500),
                 "{label}: took {elapsed:?}"
             );
+        }
+    }
+
+    #[test]
+    fn comment_ownership_stays_live_across_top_level_await_eof_discards_and_cover_conversions() {
+        use oxc_ast::CommentPlacement;
+        use oxc_ast_visit::Visit;
+        use oxc_semantic::NodeId;
+        use std::collections::HashSet;
+
+        struct LiveNodeIds {
+            ids: HashSet<NodeId>,
+        }
+        impl<'a> Visit<'a> for LiveNodeIds {
+            fn enter_node(&mut self, kind: oxc_ast::AstKind<'a>) {
+                self.ids.insert(kind.node_id());
+            }
+        }
+
+        let assert_all_comment_owners_live = |label: &str,
+                                              source: &str,
+                                              source_type: SourceType|
+         -> Vec<(CommentPlacement, Option<NodeId>)> {
+            let allocator = Allocator::default();
+            let parsed = Parser::new(&allocator, source, source_type).parse();
+            assert!(!parsed.fatal_error, "{label}: unexpected fatal_error");
+            let mut collector = LiveNodeIds {
+                ids: HashSet::new(),
+            };
+            collector.visit_program(&parsed.program);
+            collector.ids.insert(NodeId::ROOT);
+            let mut out = Vec::new();
+            for comment in &parsed.program.comments {
+                let owner = comment.node_id.get();
+                assert!(
+                    owner.is_some_and(|id| collector.ids.contains(&id)),
+                    "{label}: comment {:?} owns dead or missing NodeId {:?}",
+                    comment.span,
+                    owner
+                );
+                out.push((comment.placement, owner));
+            }
+            out
+        };
+
+        // Top-level await reparses must keep `unassigned_comments` accurate and
+        // never panic in debug or leave comments on discarded nodes.
+        for (label, source) in [
+            ("tla_leading_comment", "/*c*/await(a);/*d*/export{};"),
+            (
+                "tla_cover_after_import",
+                "await(0);import 'x';/*1*/[/*2*/a=1]=b;",
+            ),
+            (
+                "tla_cover_before_export",
+                "[/*x*/ a = 1] = await(0); /*c*/ export {};",
+            ),
+            (
+                "tla_duplicate_extends_eof",
+                "await(0);class A extends B,b{}/*c*/",
+            ),
+            (
+                "tla_extends_export_eof",
+                "await (class extends A, B {}); export const y = 1; /* eof */",
+            ),
+        ] {
+            let owners = assert_all_comment_owners_live(label, source, SourceType::unambiguous());
+            assert!(!owners.is_empty(), "{label}");
+        }
+
+        // Non-fatal error-recovery discards at EOF must still unassign comments
+        // from the discarded AST subtree so they attach as Dangling on the live node.
+        for (label, source) in [
+            (
+                "eof_interface_implements",
+                "interface I implements A<[/* c */ number]> {}",
+            ),
+            (
+                "eof_constructor_this_param",
+                "type Foo = new (this: [/* c */ number]) => any",
+            ),
+        ] {
+            let owners = assert_all_comment_owners_live(label, source, SourceType::ts());
+            assert_eq!(owners.len(), 1, "{label}");
+            assert_eq!(owners[0].0, CommentPlacement::Dangling, "{label}");
+        }
+
+        // Parenthesized-target comments inside cover-converted defaults/keys/bodies
+        // must match upstream's Dangling placement rather than keeping provisional Trailing.
+        for (label, source) in [
+            ("cover_default_paren_target", "[a=(b)/*c*/=c]=d;"),
+            ("cover_computed_key_paren_target", "({[(b)/*c*/=c]:a}=d);"),
+            ("cover_arrow_param_paren_target", "([a=(b)/*c*/=c])=>0;"),
+            ("cover_arrow_body_paren_target", "[b=()=>{(a)/*c*/=1;}]=y;"),
+            ("cover_member_paren_target", "[((b)/*c*/=1).x]=x;"),
+        ] {
+            let owners = assert_all_comment_owners_live(label, source, SourceType::ts());
+            assert_eq!(owners.len(), 1, "{label}");
+            assert_eq!(owners[0].0, CommentPlacement::Dangling, "{label}");
         }
     }
 

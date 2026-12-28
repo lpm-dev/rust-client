@@ -184,23 +184,29 @@ Linear time:
   `/*#__NOINLINE__*/` comment before parentheses started and the target
   call start offset it found, so nested `/*#__NOINLINE__*/(` takes linear
   time.
-- `TriviaBuilder` keeps a lazy two-level bitset index (`CommentIndex`:
-  `unassigned`, `assigned_ordinary`, `assigned_annotations` using inline
-  `[u64; 2]` + heap words + 64-way summary) that is only allocated once
-  linear range scans skip more than `COMMENT_INDEX_WASTED_SCAN_LIMIT`
-  (256) non-matching comments, keeping flat real-world files at zero
-  per-comment bitset overhead while keeping nested statements, class
-  bodies, and switch cases linear. `attach_list_element_comments` and
-  `leading_comments_start` find range bounds via backward-gallop search
+- `TriviaBuilder` keeps a lazy three-level hierarchical bitset index
+  (`CommentIndex`: `unassigned`, `assigned_ordinary`,
+  `assigned_annotations` using inline `[u64; 2]`, heap words, 64-way
+  `summary` words, and 64-way `summary_l2` words covering 262,144 comments
+  per bit) that is only allocated once cumulative non-matching linear scans
+  exceed `COMMENT_INDEX_WASTED_SCAN_BASE + 4 * comments.len()` (256 + 4C).
+  Real-world files stay unindexed with linear total scan work, while
+  adversarial nested statements, class bodies, and switch cases promote to
+  hierarchical bitset queries that skip empty spans in constant time.
+  `attach_list_element_comments`, `leading_comments_start`, and
+  `unassign_comments_in` find range bounds via backward-gallop search
   (`rfind_comment_start`) for L1 locality on short spans and O(log N)
   worst-case bounds.
 - Cover-grammar conversions in `js/grammar.rs` (`ArrayAssignmentTarget`,
   `ObjectAssignmentTarget`, `cover_expression_to_binding_pattern`, and
   `cover_expression_to_binding_element`) unassign only the direct gaps
   around replaced wrapper nodes (brackets, commas, `=`, `:`, `...`, and
-  unwrapped parentheses), preserving comment ownership inside unchanged
-  default initializers, computed property keys, and kept targets so nested
-  destructuring defaults with commented bodies stay linear.
+  unwrapped parentheses) plus any comments provisionally attached by
+  `attach_parenthesized_target_comments` inside the converted span (each
+  unassigned at most once). Comment ownership inside unchanged default
+  initializers, computed property keys, and kept targets is preserved, so
+  nested destructuring defaults with commented bodies stay linear while
+  matching upstream's comment attachment.
 - `reparse_top_level_awaits` puts back the shorthand initializers of the
   first parse that lie outside the source it parsed again in one pass:
   both are in source order, and the stretches parsed again don't overlap.

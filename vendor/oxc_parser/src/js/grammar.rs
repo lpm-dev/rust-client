@@ -121,6 +121,7 @@ impl<'a, C: Config> CoverGrammar<'a, ArrayExpression<'a>, C> for ArrayAssignment
     #[inline(never)]
     fn cover(expr: ArrayExpression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
         let array_span = expr.span;
+        p.unassign_parenthesized_target_comments(array_span);
         let len = expr.elements.len();
         // A final spread becomes `rest`, so it needs no slot in `elements`.
         let capacity = len
@@ -176,7 +177,7 @@ impl<'a, C: Config> CoverGrammar<'a, ArrayExpression<'a>, C> for ArrayAssignment
                     elements.push(ArrayAssignmentTargetElement::Elision(elision));
                 }
             }
-            cursor = elem_span.end;
+            cursor = cursor.max(elem_span.end);
         }
         unassign_gap(p, cursor, array_span.end);
 
@@ -226,6 +227,7 @@ impl<'a, C: Config> CoverGrammar<'a, ObjectExpression<'a>, C> for ObjectAssignme
     #[inline(never)]
     fn cover(expr: ObjectExpression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
         let object_span = expr.span;
+        p.unassign_parenthesized_target_comments(object_span);
         let len = expr.properties.len();
         // A final spread becomes `rest`, so it needs no slot in `properties`.
         let capacity = len
@@ -279,7 +281,7 @@ impl<'a, C: Config> CoverGrammar<'a, ObjectExpression<'a>, C> for ObjectAssignme
                     }
                 }
             }
-            cursor = elem_span.end;
+            cursor = cursor.max(elem_span.end);
         }
         unassign_gap(p, cursor, object_span.end);
 
@@ -569,6 +571,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             }
             Expression::ObjectExpression(object) => {
                 let ObjectExpression { span, properties, .. } = object.unbox();
+                self.unassign_parenthesized_target_comments(span);
                 let has_rest =
                     matches!(properties.last(), Some(ObjectPropertyKind::SpreadProperty(_)));
                 let mut list =
@@ -622,13 +625,14 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                             rest = Some(self.cover_spread_to_binding_rest(spread, span.start));
                         }
                     }
-                    cursor = elem_span.end;
+                    cursor = cursor.max(elem_span.end);
                 }
                 unassign_gap(self, cursor, span.end);
                 BindingPattern::new_object_pattern(span, list, rest, self)
             }
             Expression::ArrayExpression(array) => {
                 let ArrayExpression { span, elements, .. } = array.unbox();
+                self.unassign_parenthesized_target_comments(span);
                 let has_rest =
                     matches!(elements.last(), Some(ArrayExpressionElement::SpreadElement(_)));
                 let mut list =
@@ -651,7 +655,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                             list.push(ArrayPatternElement::from(element));
                         }
                     }
-                    cursor = elem_span.end;
+                    cursor = cursor.max(elem_span.end);
                 }
                 unassign_gap(self, cursor, span.end);
                 BindingPattern::new_array_pattern(span, list, rest, self)

@@ -1,5 +1,6 @@
 use std::{
     array,
+    collections::BTreeSet,
     num::NonZeroU32,
     ops::{Deref, DerefMut},
 };
@@ -101,21 +102,24 @@ impl DerefMut for Comments<'_> {
     }
 }
 
-/// Cumulative number of non-matching comments scanned linearly before building
-/// the lazy bitset index. Keeps flat real-world files at zero bitset overhead
-/// while switching adversarial nested inputs to O(1)/O(log C) bitset queries.
-pub(crate) const COMMENT_INDEX_WASTED_SCAN_LIMIT: u32 = 256;
+/// Base budget of non-matching comments scanned linearly before building the
+/// lazy bitset index. The effective limit is `BASE + 4 * comments.len()`, so
+/// cumulative unindexed scan work stays linear in comment count while large
+/// real-world files avoid maintaining bitsets altogether.
+pub(crate) const COMMENT_INDEX_WASTED_SCAN_BASE: u32 = 256;
 
-/// Two-level bitset over comment indices (`0..comments.len()`).
+/// Three-level hierarchical bitset over comment indices (`0..comments.len()`).
 ///
-/// Stores the first 128 indices inline so typical files avoid heap allocation,
-/// and maintains a 64-way summary bit per 4,096 indices once spilled so range
-/// queries skip empty spans without scanning every comment.
+/// Stores the first 128 indices inline so small files avoid heap allocation.
+/// Once spilled, maintains 64-way `summary` words (4,096 indices/bit) and
+/// `summary_l2` words (262,144 indices/bit) so range queries skip empty spans
+/// in constant time for files up to millions of comments.
 #[derive(Debug, Default)]
 pub(crate) struct CommentBitSet {
     inline: [u64; 2],
     words: Vec<u64>,
     summary: Vec<u64>,
+    summary_l2: Vec<u64>,
 }
 
 impl CommentBitSet {
@@ -133,7 +137,9 @@ impl CommentBitSet {
             self.grow(word_idx + 1);
         }
         self.words[word_idx] |= bit;
-        self.summary[word_idx >> 6] |= 1u64 << (word_idx & 63);
+        let s_idx = word_idx >> 6;
+        self.summary[s_idx] |= 1u64 << (word_idx & 63);
+        self.summary_l2[s_idx >> 6] |= 1u64 << (s_idx & 63);
     }
 
     #[cold]
@@ -144,7 +150,9 @@ impl CommentBitSet {
         self.words[0] = self.inline[0];
         self.words[1] = self.inline[1];
         self.inline = [0; 2];
-        self.summary.resize(new_words.div_ceil(64), 0);
+        let summary_len = new_words.div_ceil(64);
+        self.summary.resize(summary_len, 0);
+        self.summary_l2.resize(summary_len.div_ceil(64), 0);
         let mut s0 = 0u64;
         if self.words[0] != 0 {
             s0 |= 1;
@@ -153,6 +161,9 @@ impl CommentBitSet {
             s0 |= 2;
         }
         self.summary[0] = s0;
+        if s0 != 0 {
+            self.summary_l2[0] = 1;
+        }
     }
 
     #[cold]
@@ -162,6 +173,10 @@ impl CommentBitSet {
         let summary_len = min_words.div_ceil(64);
         if self.summary.len() < summary_len {
             self.summary.resize(summary_len, 0);
+        }
+        let l2_len = summary_len.div_ceil(64);
+        if self.summary_l2.len() < l2_len {
+            self.summary_l2.resize(l2_len, 0);
         }
     }
 
@@ -185,7 +200,11 @@ impl CommentBitSet {
         let present = (*word & bit) != 0;
         *word &= !bit;
         if *word == 0 {
-            self.summary[word_idx >> 6] &= !(1u64 << (word_idx & 63));
+            let s_idx = word_idx >> 6;
+            self.summary[s_idx] &= !(1u64 << (word_idx & 63));
+            if self.summary[s_idx] == 0 {
+                self.summary_l2[s_idx >> 6] &= !(1u64 << (s_idx & 63));
+            }
         }
         present
     }
@@ -224,7 +243,11 @@ impl CommentBitSet {
             removed += (*word & !keep_mask).count_ones();
             *word &= keep_mask;
             if *word == 0 {
-                self.summary[word_idx >> 6] &= !(1u64 << (word_idx & 63));
+                let s_idx = word_idx >> 6;
+                self.summary[s_idx] &= !(1u64 << (word_idx & 63));
+                if self.summary[s_idx] == 0 {
+                    self.summary_l2[s_idx >> 6] &= !(1u64 << (s_idx & 63));
+                }
             }
             word_idx + 1
         } else {
@@ -241,6 +264,19 @@ impl CommentBitSet {
             if rem != 0 {
                 let keep_mask = (1u64 << rem) - 1;
                 self.summary[new_summary_len - 1] &= keep_mask;
+            }
+            let last_s = new_summary_len - 1;
+            if self.summary[last_s] == 0 {
+                self.summary_l2[last_s >> 6] &= !(1u64 << (last_s & 63));
+            }
+        }
+        let new_l2_len = new_summary_len.div_ceil(64);
+        self.summary_l2.truncate(new_l2_len);
+        if new_l2_len > 0 {
+            let rem_s = new_summary_len & 63;
+            if rem_s != 0 {
+                let keep_mask = (1u64 << rem_s) - 1;
+                self.summary_l2[new_l2_len - 1] &= keep_mask;
             }
         }
         if new_words_len == 0 {
@@ -287,23 +323,42 @@ impl CommentBitSet {
         if next_word > end_word {
             return None;
         }
-        let mut s_idx = next_word >> 6;
+        let s_idx = next_word >> 6;
         let end_s_idx = end_word >> 6;
-        let mut s_word = self.summary[s_idx] & (!0u64 << (next_word & 63));
+        let s_word = self.summary[s_idx] & (!0u64 << (next_word & 63));
+        if s_word != 0 {
+            let w = (s_idx << 6) + s_word.trailing_zeros() as usize;
+            if w > end_word {
+                return None;
+            }
+            let idx = (w << 6) + self.words[w].trailing_zeros() as usize;
+            return (idx < limit).then_some(idx as u32);
+        }
+        let next_s = s_idx + 1;
+        if next_s > end_s_idx {
+            return None;
+        }
+        let mut l2_idx = next_s >> 6;
+        let end_l2_idx = end_s_idx >> 6;
+        let mut l2_word = self.summary_l2[l2_idx] & (!0u64 << (next_s & 63));
         loop {
-            if s_word != 0 {
-                let w = (s_idx << 6) + s_word.trailing_zeros() as usize;
+            if l2_word != 0 {
+                let s = (l2_idx << 6) + l2_word.trailing_zeros() as usize;
+                if s > end_s_idx {
+                    return None;
+                }
+                let w = (s << 6) + self.summary[s].trailing_zeros() as usize;
                 if w > end_word {
                     return None;
                 }
                 let idx = (w << 6) + self.words[w].trailing_zeros() as usize;
                 return (idx < limit).then_some(idx as u32);
             }
-            s_idx += 1;
-            if s_idx > end_s_idx {
+            l2_idx += 1;
+            if l2_idx > end_l2_idx {
                 return None;
             }
-            s_word = self.summary[s_idx];
+            l2_word = self.summary_l2[l2_idx];
         }
     }
 
@@ -351,26 +406,66 @@ impl CommentBitSet {
 
         let mid_start = start_word + 1;
         if mid_start < end_word {
-            let mut s_idx = mid_start >> 6;
             let last_mid = end_word - 1;
-            let end_s_idx = last_mid >> 6;
-            let mut s_mask = !0u64 << (mid_start & 63);
-            while s_idx <= end_s_idx {
-                if s_idx == end_s_idx {
-                    let rem = (last_mid & 63) + 1;
-                    if rem < 64 {
-                        s_mask &= (1u64 << rem) - 1;
+            let first_s = mid_start >> 6;
+            let last_s = last_mid >> 6;
+
+            let mut first_s_mask = !0u64 << (mid_start & 63);
+            if first_s == last_s {
+                let rem = (last_mid & 63) + 1;
+                if rem < 64 {
+                    first_s_mask &= (1u64 << rem) - 1;
+                }
+            }
+            let mut s_word = self.summary[first_s] & first_s_mask;
+            while s_word != 0 {
+                let tz = s_word.trailing_zeros() as usize;
+                let w = (first_s << 6) + tz;
+                f(w, self.words[w]);
+                s_word &= s_word - 1;
+            }
+
+            if first_s < last_s {
+                let mid_s_start = first_s + 1;
+                if mid_s_start < last_s {
+                    let last_mid_s = last_s - 1;
+                    let mut l2_idx = mid_s_start >> 6;
+                    let end_l2_idx = last_mid_s >> 6;
+                    let mut l2_mask = !0u64 << (mid_s_start & 63);
+                    while l2_idx <= end_l2_idx {
+                        if l2_idx == end_l2_idx {
+                            let rem = (last_mid_s & 63) + 1;
+                            if rem < 64 {
+                                l2_mask &= (1u64 << rem) - 1;
+                            }
+                        }
+                        let mut l2_word = self.summary_l2[l2_idx] & l2_mask;
+                        while l2_word != 0 {
+                            let s_tz = l2_word.trailing_zeros() as usize;
+                            let s = (l2_idx << 6) + s_tz;
+                            let mut s_word = self.summary[s];
+                            while s_word != 0 {
+                                let w_tz = s_word.trailing_zeros() as usize;
+                                let w = (s << 6) + w_tz;
+                                f(w, self.words[w]);
+                                s_word &= s_word - 1;
+                            }
+                            l2_word &= l2_word - 1;
+                        }
+                        l2_idx += 1;
+                        l2_mask = !0u64;
                     }
                 }
-                let mut s_word = self.summary[s_idx] & s_mask;
+
+                let rem = (last_mid & 63) + 1;
+                let last_s_mask = if rem == 64 { !0u64 } else { (1u64 << rem) - 1 };
+                let mut s_word = self.summary[last_s] & last_s_mask;
                 while s_word != 0 {
                     let tz = s_word.trailing_zeros() as usize;
-                    let w = (s_idx << 6) + tz;
+                    let w = (last_s << 6) + tz;
                     f(w, self.words[w]);
                     s_word &= s_word - 1;
                 }
-                s_idx += 1;
-                s_mask = !0u64;
             }
         }
 
@@ -402,8 +497,8 @@ impl CommentBitSet {
 }
 
 /// Lazily initialized bitset index over comment assignment states, built only
-/// when a wide range scan would otherwise inspect more than
-/// [`COMMENT_INDEX_THRESHOLD`] comments.
+/// when cumulative non-matching linear scans exceed
+/// `COMMENT_INDEX_WASTED_SCAN_BASE + 4 * comments.len()`.
 #[derive(Debug, Default)]
 pub(crate) struct CommentIndex {
     pub(crate) unassigned: CommentBitSet,
@@ -440,9 +535,14 @@ pub struct TriviaBuilder<'a> {
     /// promoting to `comment_index`.
     pub(crate) wasted_comment_scans: u32,
 
-    /// Lazy bitset index over comment states, built once linear scans skip
-    /// more than [`COMMENT_INDEX_WASTED_SCAN_LIMIT`] non-matching comments.
+    /// Lazy bitset index over comment states, built once cumulative non-matching
+    /// linear scans exceed `COMMENT_INDEX_WASTED_SCAN_BASE + 4 * comments.len()`.
     pub(crate) comment_index: Option<Box<CommentIndex>>,
+
+    /// Indices of comments provisionally attached by
+    /// `attach_parenthesized_target_comments`, cleared once an enclosing cover
+    /// conversion unassigns them.
+    pub(crate) parenthesized_target_comments: Option<Box<BTreeSet<u32>>>,
 }
 
 /// Trivia state saved by lexer checkpoints.
@@ -477,6 +577,7 @@ impl<'a> TriviaBuilder<'a> {
             unassigned_comments: 0,
             wasted_comment_scans: 0,
             comment_index: None,
+            parenthesized_target_comments: None,
             previous_token,
             annotation_comments: AnnotationComments::default(),
         }
@@ -683,17 +784,66 @@ impl<'a> TriviaBuilder<'a> {
 
     #[inline]
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn record_wasted_comment_scan(&mut self) -> bool {
+        self.wasted_comment_scans = self.wasted_comment_scans.saturating_add(1);
+        let limit =
+            (self.comments.len() as u32).saturating_mul(4).saturating_add(COMMENT_INDEX_WASTED_SCAN_BASE);
+        self.wasted_comment_scans > limit
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn record_parenthesized_target_comment(&mut self, index: usize) {
+        self.parenthesized_target_comments
+            .get_or_insert_with(|| Box::new(BTreeSet::new()))
+            .insert(index as u32);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn unassign_parenthesized_target_range(&mut self, start: u32, end: u32) {
+        if start >= end {
+            return;
+        }
+        let mut cursor = start;
+        loop {
+            let Some(idx) = self
+                .parenthesized_target_comments
+                .as_deref()
+                .and_then(|set| set.range(cursor..end).next().copied())
+            else {
+                return;
+            };
+            if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
+                set.remove(&idx);
+            }
+            let comment = &self.comments[idx as usize];
+            if comment.node_id.get().is_some()
+                && !(comment.is_pure() || comment.is_no_side_effects())
+            {
+                self.mark_unassigned(idx as usize);
+            }
+            cursor = idx + 1;
+        }
+    }
+
+    #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     pub(crate) fn mark_unassigned(&mut self, index: usize) {
         let comment = &mut self.comments[index];
         debug_assert!(comment.node_id.get().is_some());
         comment.node_id.set(None);
+        let idx = index as u32;
         if let Some(comment_index) = self.comment_index.as_deref_mut() {
-            let idx = index as u32;
             if !comment_index.assigned_ordinary.remove(idx) {
                 let removed = comment_index.assigned_annotations.remove(idx);
                 debug_assert!(removed);
             }
             comment_index.unassigned.insert(idx);
+        }
+        if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
+            set.remove(&idx);
         }
         self.unassigned_comments += 1;
     }
@@ -704,20 +854,17 @@ impl<'a> TriviaBuilder<'a> {
         }
         if self.comment_index.is_none() {
             let mut count = 0usize;
-            for (offset, comment) in self.comments[start..end].iter().enumerate() {
-                if comment.node_id.get().is_none() {
+            for offset in 0..(end - start) {
+                if self.comments[start + offset].node_id.get().is_none() {
                     count += 1;
-                } else {
-                    self.wasted_comment_scans = self.wasted_comment_scans.saturating_add(1);
-                    if self.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "Comment counts fit within u32"
-                        )]
-                        let (next, end_u32) = ((start + offset + 1) as u32, end as u32);
-                        return count
-                            + self.ensure_comment_index().unassigned.count_in_range(next, end_u32);
-                    }
+                } else if self.record_wasted_comment_scan() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Comment counts fit within u32"
+                    )]
+                    let (next, end_u32) = ((start + offset + 1) as u32, end as u32);
+                    return count
+                        + self.ensure_comment_index().unassigned.count_in_range(next, end_u32);
                 }
             }
             return count;
@@ -735,27 +882,21 @@ impl<'a> TriviaBuilder<'a> {
             let mut count = 0u32;
             let mut next_idx = start;
             let mut promote = false;
-            for (offset, comment) in
-                self.comments[start as usize..end as usize].iter_mut().enumerate()
-            {
+            for offset in 0..(end - start) {
+                let idx = (start + offset) as usize;
+                let comment = &mut self.comments[idx];
                 if comment.node_id.get().is_some()
                     && !(keep_annotations && (comment.is_pure() || comment.is_no_side_effects()))
                 {
                     comment.node_id.set(None);
-                    count += 1;
-                } else {
-                    self.wasted_comment_scans = self.wasted_comment_scans.saturating_add(1);
-                    if self.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
-                        #[expect(
-                            clippy::cast_possible_truncation,
-                            reason = "Comment counts fit within u32"
-                        )]
-                        {
-                            next_idx = start + offset as u32 + 1;
-                        }
-                        promote = true;
-                        break;
+                    if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
+                        set.remove(&(start + offset));
                     }
+                    count += 1;
+                } else if self.record_wasted_comment_scan() {
+                    next_idx = start + offset + 1;
+                    promote = true;
+                    break;
                 }
             }
             self.unassigned_comments += count;
@@ -807,22 +948,22 @@ impl<'a> TriviaBuilder<'a> {
             let mut count = 0u32;
             let mut next_idx = start;
             let mut promote = false;
-            for (offset, comment) in
-                self.comments[start as usize..end as usize].iter_mut().enumerate()
-            {
+            for offset in 0..(end - start) {
+                let idx = (start + offset) as usize;
+                let comment = &mut self.comments[idx];
                 if comment.node_id.get().is_some()
                     && (comment.span.start >= token_start
                         || comment.placement != CommentPlacement::Trailing)
                 {
                     comment.node_id.set(None);
-                    count += 1;
-                } else {
-                    self.wasted_comment_scans = self.wasted_comment_scans.saturating_add(1);
-                    if self.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
-                        next_idx = start + offset as u32 + 1;
-                        promote = true;
-                        break;
+                    if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
+                        set.remove(&(start + offset));
                     }
+                    count += 1;
+                } else if self.record_wasted_comment_scan() {
+                    next_idx = start + offset + 1;
+                    promote = true;
+                    break;
                 }
             }
             self.unassigned_comments += count;
@@ -891,8 +1032,11 @@ impl<'a> TriviaBuilder<'a> {
 
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     pub(crate) fn truncate_comment_indices(&mut self, len: usize) {
+        let cut = len as u32;
+        if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
+            set.split_off(&cut);
+        }
         if let Some(comment_index) = self.comment_index.as_deref_mut() {
-            let cut = len as u32;
             let discarded_unassigned = comment_index.unassigned.truncate(cut);
             comment_index.assigned_ordinary.truncate(cut);
             comment_index.assigned_annotations.truncate(cut);
@@ -914,6 +1058,9 @@ impl<'a> TriviaBuilder<'a> {
         previous: Option<NodeId>,
     ) {
         let idx = index as u32;
+        if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
+            set.remove(&idx);
+        }
         let old_unassigned = self.comments[index].node_id.get().is_none();
         let new_unassigned = original.node_id.get().is_none();
         if old_unassigned {
