@@ -502,9 +502,16 @@ async fn speculation_dispatches_projected_latest_metadata_without_claiming_compl
     for (_, frame) in &frames {
         assert!(!frame.info.versions_complete);
         assert!(
+            !frame
+                .info
+                .needs_metadata_for_range(&lpm_resolver::NpmRange::parse("^1").unwrap()),
+            "partial projection should cover the queried range"
+        );
+        assert!(
             frame
                 .info
-                .needs_metadata_for_range(&lpm_resolver::NpmRange::parse("^1").unwrap())
+                .needs_metadata_for_range(&lpm_resolver::NpmRange::parse("^2").unwrap()),
+            "partial projection must still require complete history for uncovered ranges"
         );
     }
     let borrowed = frames
