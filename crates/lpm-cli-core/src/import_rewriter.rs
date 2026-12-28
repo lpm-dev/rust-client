@@ -309,6 +309,122 @@ pub fn collect_bare_specifiers(content: &str, author_alias: Option<&str>) -> Has
     bare
 }
 
+/// Rewrites import/require specifiers using an explicit list of
+/// `(author_prefix, buyer_prefix)` rules, evaluated longest-prefix-first.
+///
+/// Prefix rules ending with `/` match any specifier starting with that prefix
+/// (for example `@/components/ui/` or `@ui/`). Prefix rules without a trailing
+/// `/` match either the exact specifier or a subpath separated by `/` (so
+/// `@/lib/utils` rewrites `@/lib/utils` and `@/lib/utils/cn`, never
+/// `@/lib/utils-extra`).
+///
+/// Relative specifiers (`./`, `../`, `.`, `..`) and protocol-relative URLs
+/// (`//`) are left unchanged.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "multi-prefix rewriting helper consumed by shadcn registry and multi-slot delivery"
+    )
+)]
+pub fn rewrite_imports_with_prefix_map(
+    content: &str,
+    prefix_map: &[(String, String)],
+) -> Option<String> {
+    if prefix_map.is_empty() {
+        return None;
+    }
+    // Keep identity (`from == to`) rules so a more-specific unchanged prefix
+    // stops matching before a shorter parent rule can clobber it.
+    let mut ordered: Vec<(&str, &str)> = prefix_map
+        .iter()
+        .filter(|(from, _)| !from.is_empty())
+        .map(|(from, to)| (from.as_str(), to.as_str()))
+        .collect();
+    if ordered.is_empty() {
+        return None;
+    }
+    ordered.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+
+    let mut replacements = Vec::new();
+    visit_code_specifier_ranges(content, |range| {
+        let specifier = &content[range.clone()];
+        if specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier == "."
+            || specifier == ".."
+            || specifier.starts_with("//")
+        {
+            return;
+        }
+        // Exact non-slash rules take precedence over trailing-slash barrel
+        // matches of the same base (e.g. `@/foo` vs `@/foo/`).
+        if let Some(&(_, to)) = ordered
+            .iter()
+            .find(|&&(from, _)| !from.ends_with('/') && specifier == from)
+        {
+            let target = to.trim_end_matches('/');
+            if !target.is_empty() && target != specifier {
+                replacements.push((range, target.to_string()));
+            }
+            return;
+        }
+        for &(from, to) in &ordered {
+            if let Some(from_barrel) = from.strip_suffix('/') {
+                if !from_barrel.is_empty() && specifier == from_barrel {
+                    let target = to.trim_end_matches('/');
+                    if !target.is_empty() && target != specifier {
+                        replacements.push((range, target.to_string()));
+                    }
+                    break;
+                }
+                if let Some(rest) = specifier.strip_prefix(from) {
+                    let rewritten = if to.ends_with('/') {
+                        format!("{to}{rest}")
+                    } else {
+                        format!("{to}/{rest}")
+                    };
+                    if rewritten != specifier {
+                        replacements.push((range, rewritten));
+                    }
+                    break;
+                }
+            } else if let Some(rest) = specifier
+                .strip_prefix(from)
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                let target = to.trim_end_matches('/');
+                let rewritten = format!("{target}/{rest}");
+                if rewritten != specifier {
+                    replacements.push((range, rewritten));
+                }
+                break;
+            }
+        }
+    });
+
+    if replacements.is_empty() {
+        return None;
+    }
+
+    let extra: usize = replacements
+        .iter()
+        .map(|(range, replacement)| replacement.len().saturating_sub(range.len()))
+        .sum();
+    let mut result = String::with_capacity(content.len() + extra);
+    let mut copied = 0;
+    for (range, replacement) in replacements {
+        if range.start < copied {
+            continue;
+        }
+        result.push_str(&content[copied..range.start]);
+        result.push_str(&replacement);
+        copied = range.end;
+    }
+    result.push_str(&content[copied..]);
+    Some(result)
+}
+
 fn visit_code_specifier_ranges(content: &str, mut visit: impl FnMut(std::ops::Range<usize>)) {
     visit_code_ranges(content.as_bytes(), 0, false, &mut visit);
 }
@@ -2112,5 +2228,138 @@ import { c } from "react";
         .expect("comment-separated require must be rewritten");
 
         assert!(rewritten.contains(r#""@/app/shared/util""#));
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_prefers_longest_prefix_and_preserves_scoped_packages() {
+        let code = r#"
+import { Button } from "@/components/ui/button";
+import { Header } from "@/components/header";
+import { cn } from "@/lib/utils";
+import { extra } from "@/lib/utils-extra";
+import { Slot } from "@radix-ui/react-slot";
+import { useMobile } from "@hooks/use-mobile";
+import { local } from "./local";
+// import { ignored } from "@/components/ui/button";
+"#;
+        let rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            ("@/components/ui/".to_string(), "~/ui/".to_string()),
+            ("@/lib/utils".to_string(), "~/helpers/cn".to_string()),
+            ("@/lib/".to_string(), "~/lib/".to_string()),
+            ("@hooks/".to_string(), "~/hooks/".to_string()),
+        ];
+
+        let rewritten =
+            rewrite_imports_with_prefix_map(code, &rules).expect("expected imports to rewrite");
+        assert!(rewritten.contains(r#"from "~/ui/button""#), "{rewritten}");
+        assert!(
+            rewritten.contains(r#"from "~/components/header""#),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains(r#"from "~/helpers/cn""#), "{rewritten}");
+        assert!(
+            rewritten.contains(r#"from "~/lib/utils-extra""#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "@radix-ui/react-slot""#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "~/hooks/use-mobile""#),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains(r#"from "./local""#), "{rewritten}");
+        assert!(
+            rewritten.contains(r#"// import { ignored } from "@/components/ui/button";"#),
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_preserves_unchanged_specific_slot_under_rewritten_parent() {
+        let code = r#"
+import { Button } from "@/components/ui/button";
+import { Header } from "@/components/header";
+import { cn } from "@/lib/utils";
+import { api } from "@/lib/api";
+"#;
+        let rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            (
+                "@/components/ui/".to_string(),
+                "@/components/ui/".to_string(),
+            ),
+            ("@/lib/".to_string(), "~/lib/".to_string()),
+            ("@/lib/utils".to_string(), "@/lib/utils".to_string()),
+        ];
+
+        let rewritten =
+            rewrite_imports_with_prefix_map(code, &rules).expect("parent imports must rewrite");
+        assert!(
+            rewritten.contains(r#"from "@/components/ui/button""#),
+            "unchanged ui slot must not be clobbered by parent rule: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "~/components/header""#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "@/lib/utils""#),
+            "unchanged utils alias must not be clobbered by lib rule: {rewritten}"
+        );
+        assert!(rewritten.contains(r#"from "~/lib/api""#), "{rewritten}");
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_handles_bare_barrel_imports_with_trailing_slash_rules() {
+        let code = r#"
+import { Button } from "@/components/ui";
+import { Header } from "@/components/header";
+"#;
+        let identity_rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            (
+                "@/components/ui/".to_string(),
+                "@/components/ui/".to_string(),
+            ),
+        ];
+        let rewritten = rewrite_imports_with_prefix_map(code, &identity_rules)
+            .expect("header import must rewrite");
+        assert!(
+            rewritten.contains(r#"from "@/components/ui""#),
+            "identity trailing-slash rule must protect bare barrel import: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "~/components/header""#),
+            "{rewritten}"
+        );
+
+        let moved_rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            ("@/components/ui/".to_string(), "~/ui/".to_string()),
+        ];
+        let rewritten_moved = rewrite_imports_with_prefix_map(code, &moved_rules)
+            .expect("moved barrel import must rewrite");
+        assert!(
+            rewritten_moved.contains(r#"from "~/ui""#),
+            "{rewritten_moved}"
+        );
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_prefers_exact_rule_over_same_base_trailing_slash_rule() {
+        let code = r#"
+import { a } from "@/foo";
+import { b } from "@/foo/bar";
+"#;
+        let rules = vec![
+            ("@/foo/".to_string(), "~/dir/".to_string()),
+            ("@/foo".to_string(), "~/exact".to_string()),
+        ];
+        let rewritten = rewrite_imports_with_prefix_map(code, &rules).expect("rewrites");
+        assert!(rewritten.contains(r#"from "~/exact""#), "{rewritten}");
+        assert!(rewritten.contains(r#"from "~/dir/bar""#), "{rewritten}");
     }
 }

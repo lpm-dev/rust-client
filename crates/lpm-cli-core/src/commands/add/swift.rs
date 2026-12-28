@@ -16,6 +16,13 @@ pub(super) struct SwiftTraversal {
 }
 
 impl SwiftTraversal {
+    /// Resets per-target warnings and firewall bypass reporting while keeping
+    /// the cross-target version-resolution map and dry-run preview state.
+    pub(super) fn begin_root_target(&mut self) {
+        self.warnings.clear();
+        self.firewall_bypass_report = Arc::new(FirewallBypassReport::default());
+    }
+
     /// What LPM Firewall bypass rules let through in every install the
     /// traversal runs, so the root `add` reports its source dependencies'
     /// installs too.
@@ -23,7 +30,31 @@ impl SwiftTraversal {
         Arc::clone(&self.firewall_bypass_report)
     }
 
-    pub(super) fn record_resolution(
+    /// Records an explicit top-level target's resolved version so later
+    /// recursive Swift dependencies cannot silently select a conflicting
+    /// version, without suppressing explicit top-level delivery.
+    pub(super) fn record_explicit_resolution(
+        &mut self,
+        package: &str,
+        version: &str,
+    ) -> Result<(), LpmError> {
+        let Some(existing) = self.resolved.get(package) else {
+            self.resolved
+                .insert(package.to_string(), version.to_string());
+            return Ok(());
+        };
+        if existing == version {
+            return Ok(());
+        }
+        Err(LpmError::SourcePackage(format!(
+            "Swift source dependency '{}' resolved to incompatible versions '{}' and '{}'",
+            sanitize_terminal_inline(package),
+            sanitize_terminal_inline(existing),
+            sanitize_terminal_inline(version)
+        )))
+    }
+
+    pub(super) fn record_swift_dependency(
         &mut self,
         package: &str,
         version: &str,
@@ -77,14 +108,15 @@ impl SwiftTraversal {
         self.warnings.push(warning);
     }
 
-    pub(super) fn warnings(&self) -> &[String] {
-        &self.warnings
-    }
-
     /// The warnings given so far, leaving none.
     pub(super) fn take_warnings(&mut self) -> Vec<String> {
         std::mem::take(&mut self.warnings)
     }
+}
+
+pub(super) struct SwiftDepsOutcome {
+    pub(super) completion: crate::commands::install::InstallCompletion,
+    pub(super) needs_skill_reconciliation: bool,
 }
 
 /// For Swift packages: recursively install LPM dependencies.
@@ -92,6 +124,7 @@ impl SwiftTraversal {
 pub(super) async fn handle_swift_lpm_deps(
     client: &RegistryClient,
     project_dir: &Path,
+    project_ctx: &super::ProjectAddContext,
     ver_meta: &VersionMetadata,
     yes: bool,
     json_output: bool,
@@ -102,13 +135,17 @@ pub(super) async fn handle_swift_lpm_deps(
     no_engine_strict: bool,
     pm: super::PackageManagerChoice,
     traversal: &mut SwiftTraversal,
-) -> Result<crate::commands::install::InstallCompletion, LpmError> {
+) -> Result<SwiftDepsOutcome, LpmError> {
     let mut completion = crate::commands::install::InstallCompletion::confirmed();
+    let mut needs_skill_reconciliation = false;
     // Check versionMeta for swift manifest dependencies
     // These are in the version's metadata, not in lpm.config.json
     let deps = &ver_meta.dependencies;
     if deps.is_empty() {
-        return Ok(completion);
+        return Ok(SwiftDepsOutcome {
+            completion,
+            needs_skill_reconciliation,
+        });
     }
 
     // Filter to LPM deps only
@@ -118,7 +155,10 @@ pub(super) async fn handle_swift_lpm_deps(
         .collect();
 
     if lpm_deps.is_empty() {
-        return Ok(completion);
+        return Ok(SwiftDepsOutcome {
+            completion,
+            needs_skill_reconciliation,
+        });
     }
 
     if !json_output {
@@ -139,9 +179,10 @@ pub(super) async fn handle_swift_lpm_deps(
                 sanitize_terminal_inline(dep_range)
             ));
         }
-        let installed = Box::pin(run_locked(
+        let outcome = Box::pin(run_locked(
             client,
             project_dir,
+            project_ctx,
             AddRequest::SwiftDependency {
                 name: dep_name,
                 range: dep_range,
@@ -158,11 +199,17 @@ pub(super) async fn handle_swift_lpm_deps(
             None,
             None,
             traversal,
+            super::JsonOutputMode::Suppress,
+            false,
             false,
         ))
         .await?;
-        completion.merge(installed);
+        completion.merge(outcome.completion);
+        needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
     }
 
-    Ok(completion)
+    Ok(SwiftDepsOutcome {
+        completion,
+        needs_skill_reconciliation,
+    })
 }

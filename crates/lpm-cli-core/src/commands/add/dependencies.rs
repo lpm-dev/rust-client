@@ -65,6 +65,8 @@ pub(super) struct DependencyOutcome {
     /// Entries this package owned that it removed, as the project has its
     /// own entry for the package in the section it now wants.
     pub yielded: Vec<super::plan::RemovedDependency>,
+    /// Whether `handle_dependencies` actually invoked `refresh_dependency_install`.
+    pub ran_install: bool,
 }
 
 /// A package.json entry other source packages rely on, as an add left it.
@@ -370,6 +372,7 @@ pub(super) async fn handle_dependencies(
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
             yielded: Vec::new(),
+            ran_install: false,
         });
     }
 
@@ -393,6 +396,7 @@ pub(super) async fn handle_dependencies(
                 completion: crate::commands::install::InstallCompletion::confirmed(),
                 moved: Vec::new(),
                 yielded: Vec::new(),
+                ran_install: false,
             });
         }
         Err(e) => {
@@ -804,17 +808,26 @@ pub(super) async fn handle_dependencies(
         }
 
         if doc_mutated {
-            let updated = serde_json::to_string_pretty(&doc).map_err(|e| {
+            let mut updated = serde_json::to_string_pretty(&doc).map_err(|e| {
                 LpmError::PackageJson(format!("failed to serialize package.json: {e}"))
             })?;
-            crate::install_recovery::write_manifest(
-                &pkg_json_path,
-                &content,
-                format!("{updated}\n"),
-            )
-            .map_err(|e| LpmError::PackageJson(format!("failed to write package.json: {e}")))?;
+            updated.push('\n');
             transaction
-                .restore_only_if_current(&pkg_json_path)
+                .snapshot_path_with_bytes_if_unchanged(&pkg_json_path, content.as_bytes().to_vec())
+                .map_err(|error| {
+                    LpmError::PackageJson(format!("failed to snapshot package.json: {error}"))
+                })?;
+            transaction
+                .restore_only_if_unchanged(&pkg_json_path, content.as_bytes())
+                .map_err(|error| {
+                    LpmError::PackageJson(format!(
+                        "failed to guard package.json before write: {error}"
+                    ))
+                })?;
+            crate::install_recovery::write_manifest(&pkg_json_path, &content, &updated)
+                .map_err(|e| LpmError::PackageJson(format!("failed to write package.json: {e}")))?;
+            transaction
+                .restore_only_if_unchanged(&pkg_json_path, updated.as_bytes())
                 .map_err(|error| {
                     LpmError::PackageJson(format!(
                         "failed to protect package.json from concurrent edits: {error}"
@@ -822,6 +835,13 @@ pub(super) async fn handle_dependencies(
                 })?;
         }
     }
+
+    // Snapshot lockfiles right before invoking the package manager so
+    // dependency-free or early-failing targets never disturb unrelated
+    // lockfiles, while a failed install still rolls back any partial lockfile
+    // it wrote. Post-install guards are armed right after refresh succeeds.
+    let lockfile_paths =
+        super::snapshot_lockfiles_for_install(project_dir, effective_pm, transaction)?;
 
     // Dispatch to the selected package manager. EVERY failure path
     // returns `Err`, which drops the caller's tx and rolls back the
@@ -839,6 +859,7 @@ pub(super) async fn handle_dependencies(
         firewall_bypass_report,
     )
     .await?;
+    super::guard_lockfiles_after_install(&lockfile_paths, transaction)?;
 
     Ok(DependencyOutcome {
         requirements,
@@ -846,6 +867,7 @@ pub(super) async fn handle_dependencies(
         completion,
         moved,
         yielded,
+        ran_install: true,
     })
 }
 
@@ -975,12 +997,13 @@ pub(super) fn pm_lockfile_paths(pm: PackageManager, project_dir: &Path) -> Vec<P
     };
     let mut roots = Vec::with_capacity(2);
     roots.push(project_dir.to_path_buf());
-    if let Some(workspace) = lpm_workspace::discover_workspace(project_dir)
+    if let Some(location) = lpm_workspace::find_workspace_location(project_dir)
         .ok()
         .flatten()
-        && workspace.root != project_dir
+        && location.undeclared_project.is_none()
+        && !lpm_workspace::is_same_directory(&location.root, project_dir)
     {
-        roots.push(workspace.root);
+        roots.push(location.root);
     }
     let mut paths = Vec::with_capacity(roots.len() * names.len());
     for root in roots {

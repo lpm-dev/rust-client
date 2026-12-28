@@ -22,11 +22,13 @@ pub const SCHEMA_VERSION: u32 = 3;
 /// The committed record's name, at the project root.
 pub const FILENAME: &str = "lpm-sources.json";
 /// The committed record's format version while no package in it holds
-/// saved answers, so older `lpm` keeps reading the projects that don't
-/// use them.
+/// saved answers or non-default remembered paths, so older `lpm` keeps
+/// reading those projects.
 const RECORD_SCHEMA_VERSION: u32 = 1;
-/// The format version of a record that holds saved answers.
+/// The format version of a record that holds saved answers without remembered paths.
 const RECORD_SCHEMA_VERSION_WITH_ANSWERS: u32 = 2;
+/// The format version of a record that holds non-default remembered install or slot paths.
+const RECORD_SCHEMA_VERSION_WITH_PATHS: u32 = 3;
 const LEGACY_FILENAME: &str = "added-sources.json";
 const BACKUP_DIRECTORY: &str = "added-source-backups";
 
@@ -71,6 +73,21 @@ pub struct AddedSourceRecord {
     /// package starts from.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config: lpm_source_config::Answers,
+    /// The project-relative install directory used for this delivery, so
+    /// subsequent updates reuse it without requiring `--path` again.
+    #[serde(
+        default,
+        rename = "installPath",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub install_path: Option<PathBuf>,
+    /// Per-slot project-relative directories used during multi-slot delivery.
+    #[serde(
+        default,
+        rename = "slotPaths",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub slot_paths: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +209,18 @@ impl AddedSourcesState {
         }
         if let Some(short) = skill_package_short {
             entry.skill_package_short = Some(short.to_string());
+        }
+    }
+
+    pub fn record_package_paths(
+        &mut self,
+        package: &str,
+        install_path: Option<PathBuf>,
+        slot_paths: BTreeMap<String, PathBuf>,
+    ) {
+        if let Some(entry) = self.packages.get_mut(package) {
+            entry.install_path = install_path;
+            entry.slot_paths = slot_paths;
         }
     }
 }
@@ -940,6 +969,8 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
                         dependencies: BTreeMap::new(),
                         skill_package_short: record.skill_package_short,
                         config: lpm_source_config::Answers::new(),
+                        install_path: None,
+                        slot_paths: BTreeMap::new(),
                     },
                 )
             })
@@ -1012,31 +1043,59 @@ fn parse_state_skill_versions(path: &Path, bytes: &[u8]) -> Result<PackageSkillV
 
 /// Writes the state to `lpm-sources.json`, or removes the record when no
 /// package remains, and removes the earlier `.lpm/added-sources.json`.
+#[cfg(test)]
 pub fn write_state(project_dir: &Path, state: &AddedSourcesState) -> Result<(), LpmError> {
+    if ensure_state_directory(project_dir, false)?.is_some() {
+        let legacy = legacy_state_path(project_dir);
+        ensure_regular_or_missing(&legacy, "added-source state")?;
+    }
+    let body = serialize_primary_state(state)?;
+    write_primary_state_bytes(project_dir, body.as_deref())?;
+    remove_legacy_state(project_dir)
+}
+
+/// Serializes `state` into the exact `lpm-sources.json` payload bytes (or
+/// `None` when no package remains), enforcing the size cap before any disk I/O
+/// so callers can perform serialization prior to their final pre-write guard.
+pub fn serialize_primary_state(state: &AddedSourcesState) -> Result<Option<Vec<u8>>, LpmError> {
+    if state.packages.is_empty() {
+        return Ok(None);
+    }
+    let mut body = serde_json::to_vec_pretty(&to_record(state)?)
+        .map_err(|error| LpmError::Internal(format!("failed to serialize {FILENAME}: {error}")))?;
+    body.push(b'\n');
+    if body.len() as u64 > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
+        return Err(LpmError::SourcePackage(format!(
+            "{FILENAME} exceeds the {} byte size limit",
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES
+        )));
+    }
+    Ok(Some(body))
+}
+
+/// Writes or removes `lpm-sources.json` using pre-serialized bytes from
+/// [`serialize_primary_state`] (without touching `.lpm/added-sources.json`).
+pub fn write_primary_state_bytes(project_dir: &Path, body: Option<&[u8]>) -> Result<(), LpmError> {
     let path = state_path(project_dir);
     ensure_regular_or_missing(&path, "source package record")?;
-    if state.packages.is_empty() {
-        match crate::install_recovery::remove_source(&path) {
+    match body {
+        None => match crate::install_recovery::remove_source(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(LpmError::Io(error)),
+        },
+        Some(bytes) => {
+            crate::install_recovery::write_source_with(&path, Some(0o644), |file| {
+                file.write_all(bytes)
+            })
+            .map_err(LpmError::Io)?;
         }
-    } else {
-        let mut body = serde_json::to_vec_pretty(&to_record(state)?).map_err(|error| {
-            LpmError::Internal(format!("failed to serialize {FILENAME}: {error}"))
-        })?;
-        body.push(b'\n');
-        if body.len() as u64 > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
-            return Err(LpmError::SourcePackage(format!(
-                "{FILENAME} exceeds the {} byte size limit",
-                lpm_common::STATE_FILE_SIZE_CAP_BYTES
-            )));
-        }
-        crate::install_recovery::write_source_with(&path, Some(0o644), |file| {
-            file.write_all(&body)
-        })
-        .map_err(LpmError::Io)?;
     }
+    Ok(())
+}
+
+/// Validates and removes the legacy `.lpm/added-sources.json` file if present.
+pub fn remove_legacy_state(project_dir: &Path) -> Result<(), LpmError> {
     if ensure_state_directory(project_dir, false)?.is_some() {
         let legacy = legacy_state_path(project_dir);
         ensure_regular_or_missing(&legacy, "added-source state")?;
@@ -1072,6 +1131,10 @@ struct SourcesRecordPackage {
     skills: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     config: lpm_source_config::Answers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    slot_paths: BTreeMap<String, String>,
 }
 
 /// A delivered file. `originalDigest` and `originalMode` describe the file
@@ -1120,10 +1183,25 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
                 dependencies: record.dependencies.clone(),
                 skills: record.skill_package_short.clone(),
                 config: record.config.clone(),
+                install_path: record
+                    .install_path
+                    .as_deref()
+                    .map(portable_dir_path)
+                    .transpose()?,
+                slot_paths: record
+                    .slot_paths
+                    .iter()
+                    .map(|(slot, path)| Ok((slot.clone(), portable_dir_path(path)?)))
+                    .collect::<Result<BTreeMap<_, _>, LpmError>>()?,
             },
         );
     }
-    let schema_version = if packages.values().any(|package| !package.config.is_empty()) {
+    let schema_version = if packages
+        .values()
+        .any(|package| package.install_path.is_some() || !package.slot_paths.is_empty())
+    {
+        RECORD_SCHEMA_VERSION_WITH_PATHS
+    } else if packages.values().any(|package| !package.config.is_empty()) {
         RECORD_SCHEMA_VERSION_WITH_ANSWERS
     } else {
         RECORD_SCHEMA_VERSION
@@ -1197,6 +1275,18 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
                 dependencies: entry.dependencies,
                 skill_package_short: entry.skills,
                 config: entry.config,
+                install_path: entry
+                    .install_path
+                    .as_deref()
+                    .map(native_dir_path)
+                    .transpose()
+                    .map_err(invalid)?,
+                slot_paths: entry
+                    .slot_paths
+                    .iter()
+                    .map(|(slot, path)| Ok((slot.clone(), native_dir_path(path)?)))
+                    .collect::<Result<BTreeMap<_, _>, String>>()
+                    .map_err(invalid)?,
             },
         );
     }
@@ -1231,6 +1321,10 @@ struct SourcesRecordPackageSkillVersion {
     skills: Option<String>,
     #[serde(default, rename = "config")]
     _config: serde::de::IgnoredAny,
+    #[serde(default, rename = "installPath")]
+    _install_path: serde::de::IgnoredAny,
+    #[serde(default, rename = "slotPaths")]
+    _slot_paths: serde::de::IgnoredAny,
 }
 
 fn parse_record_skill_versions(
@@ -1250,15 +1344,44 @@ fn parse_record_skill_versions(
 fn check_record_schema_version(path: &Path, version: u32) -> Result<(), LpmError> {
     if matches!(
         version,
-        RECORD_SCHEMA_VERSION | RECORD_SCHEMA_VERSION_WITH_ANSWERS
+        RECORD_SCHEMA_VERSION
+            | RECORD_SCHEMA_VERSION_WITH_ANSWERS
+            | RECORD_SCHEMA_VERSION_WITH_PATHS
     ) {
         return Ok(());
     }
     Err(LpmError::SourcePackage(format!(
         "{} uses schema version {version} but this lpm binary reads versions \
-         {RECORD_SCHEMA_VERSION} and {RECORD_SCHEMA_VERSION_WITH_ANSWERS}",
+         {RECORD_SCHEMA_VERSION} through {RECORD_SCHEMA_VERSION_WITH_PATHS}",
         path.display(),
     )))
+}
+
+fn portable_dir_path(path: &Path) -> Result<String, LpmError> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => normalized.push(name),
+            _ => {
+                return Err(LpmError::SourcePackage(format!(
+                    "{FILENAME} can only hold project-relative directory paths: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Ok(".".to_string());
+    }
+    portable_path(&normalized)
+}
+
+fn native_dir_path(portable: &str) -> Result<PathBuf, String> {
+    if portable == "." {
+        return Ok(PathBuf::from("."));
+    }
+    native_path(portable)
 }
 
 /// A project-relative path as the record stores it: its names joined by
@@ -1300,12 +1423,12 @@ fn native_path(portable: &str) -> Result<PathBuf, String> {
     let mut path = PathBuf::new();
     for name in portable.split('/') {
         if name.is_empty() || name == "." || name == ".." || name.contains('\\') {
-            return Err(format!("`{portable}` is not a project-relative path"));
+            return Err("entry is not a project-relative path".to_string());
         }
         path.push(name);
     }
     if path.as_os_str().is_empty() {
-        return Err(format!("`{portable}` is not a project-relative path"));
+        return Err("entry is not a project-relative path".to_string());
     }
     Ok(path)
 }
@@ -1480,7 +1603,7 @@ mod tests {
     fn skill_versions_reject_an_unknown_schema_or_field() {
         let dir = tempdir().unwrap();
         for record in [
-            r#"{"schemaVersion":3,"packages":{}}"#,
+            r#"{"schemaVersion":4,"packages":{}}"#,
             r#"{"schemaVersion":1,"packages":{"p":{"version":"1.0.0","skils":"o.p"}}}"#,
         ] {
             std::fs::write(dir.path().join(FILENAME), record).unwrap();
@@ -1551,6 +1674,76 @@ mod tests {
         let record: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
         assert_eq!(record["schemaVersion"], 1);
+    }
+
+    #[test]
+    fn recorded_install_and_slot_paths_raise_schema_version_to_3_and_round_trip() {
+        let dir = tempdir().unwrap();
+        let mut state = AddedSourcesState::default();
+        state.record_package_delivery(
+            "@lpm.dev/owner.kit",
+            "1.0.0",
+            [(
+                PathBuf::from("vendor/a.ts"),
+                created_file("a.ts", "sha256-a"),
+            )],
+            std::iter::empty(),
+            None,
+            Some("owner.kit"),
+            Default::default(),
+        );
+        state.record_package_paths(
+            "@lpm.dev/owner.kit",
+            Some(PathBuf::from("vendor")),
+            BTreeMap::from([
+                ("ui".to_string(), PathBuf::from("src/components/ui")),
+                ("root".to_string(), PathBuf::from(".")),
+            ]),
+        );
+        write_state(dir.path(), &state).unwrap();
+
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
+        assert_eq!(record["schemaVersion"], 3);
+        assert_eq!(
+            record["packages"]["@lpm.dev/owner.kit"]["installPath"],
+            serde_json::json!("vendor")
+        );
+        assert_eq!(
+            record["packages"]["@lpm.dev/owner.kit"]["slotPaths"],
+            serde_json::json!({"root": ".", "ui": "src/components/ui"})
+        );
+
+        let loaded = load_state_with_snapshot(dir.path()).unwrap().0;
+        let entry = loaded.package("@lpm.dev/owner.kit").unwrap();
+        assert_eq!(entry.install_path.as_deref(), Some(Path::new("vendor")));
+        assert_eq!(
+            entry.slot_paths.get("ui").map(PathBuf::as_path),
+            Some(Path::new("src/components/ui"))
+        );
+        assert_eq!(
+            entry.slot_paths.get("root").map(PathBuf::as_path),
+            Some(Path::new("."))
+        );
+        assert_eq!(
+            load_skill_versions(dir.path()).unwrap(),
+            vec![("owner.kit".to_string(), "1.0.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn malformed_install_and_slot_paths_errors_redact_rejected_values() {
+        let dir = tempdir().unwrap();
+        for payload in [
+            r#"{"schemaVersion":3,"packages":{"p":{"installPath":"ghp_secretToken//escape"}}}"#,
+            r#"{"schemaVersion":3,"packages":{"p":{"slotPaths":{"ui":"../ghp_secretToken"}}}}"#,
+        ] {
+            std::fs::write(dir.path().join(FILENAME), payload).unwrap();
+            let message = load_state_with_snapshot(dir.path())
+                .unwrap_err()
+                .to_string();
+            assert!(!message.contains("ghp_secretToken"), "{message}");
+        }
     }
 
     #[test]

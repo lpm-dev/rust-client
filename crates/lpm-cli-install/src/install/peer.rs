@@ -1,5 +1,4 @@
 use super::*;
-use std::fs::File;
 use std::io::Read;
 
 mod replay;
@@ -197,7 +196,7 @@ pub(super) fn lockfile_has_auto_isolated_peer_conflicts(lockfile_path: &Path) ->
         return workspace_lockfile::read_metadata_shared(lockfile_path)
             .is_ok_and(|lockfile| lockfile.metadata.auto_isolated_peer_conflicts);
     }
-    let Ok(file) = File::open(lockfile_path) else {
+    let Ok((file, _)) = lpm_common::open_regular_file_nonblocking(lockfile_path) else {
         return false;
     };
     reader_has_auto_isolated_peer_conflicts(file)

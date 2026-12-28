@@ -1775,6 +1775,9 @@ impl WorkspaceMemberMatcher {
         let Ok(relative) = project.strip_prefix(&self.root) else {
             return false;
         };
+        if path_contains_node_modules(relative) {
+            return false;
+        }
         self.inclusions
             .iter()
             .any(|glob| glob.matches_relative_directory(relative))

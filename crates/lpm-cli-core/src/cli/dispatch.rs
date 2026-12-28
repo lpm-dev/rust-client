@@ -2409,7 +2409,7 @@ async fn async_main(
         }
         Commands::Add(args) => {
             let lifecycle_args::AddArgs {
-                package,
+                packages,
                 path,
                 yes,
                 force,
@@ -2436,7 +2436,7 @@ async fn async_main(
             commands::add::run(
                 &client,
                 &cwd,
-                &package,
+                &packages,
                 path.as_deref(),
                 yes,
                 cli.json,
