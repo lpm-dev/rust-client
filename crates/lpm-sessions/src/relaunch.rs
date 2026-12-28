@@ -6,34 +6,53 @@ use lpm_common::LpmRoot;
 use lpm_runner::dev_session::RelaunchSpec;
 use std::ffi::{CString, OsString};
 use std::io::Read as _;
-use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::OpenOptionsExt as _;
-use std::os::unix::process::CommandExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_IDENTIFIER_LEN: usize = 128;
 const MAX_RELAUNCH_LOG_FILES: usize = 20;
 const LOGIN_PATH_TIMEOUT: Duration = Duration::from_secs(2);
+const LOGIN_PATH_RESOLVED_TTL: Duration = Duration::from_secs(300);
 const LOGIN_PATH_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
-const LOGIN_PATH_MAX_OUTPUT: u64 = 64 * 1024;
+const LOGIN_PATH_MAX_OUTPUT: usize = 64 * 1024;
 const EARLY_EXIT_CHECK_DELAY: Duration = Duration::from_millis(150);
 const PATH_START_MARKER: &str = "__LPM_PATH_START__";
 const PATH_END_MARKER: &str = "__LPM_PATH_END__";
 const DEFAULT_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 enum CachedPathProbe {
-    Resolved(String),
+    Resolved { value: String, probed_at: Instant },
     Fallback { value: String, failed_at: Instant },
 }
 
 static CACHED_LOGIN_PATH: Mutex<Option<CachedPathProbe>> = Mutex::new(None);
 
-/// Validates that a typed [`RelaunchSpec`] contains safe, non-flag identifiers.
+/// Outcome of the initial detached launch probe window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelaunchSpawnOutcome {
+    /// The child is still running; the background reaper thread will invoke
+    /// `on_exit` when it terminates.
+    Running { log_path: Option<PathBuf> },
+    /// The child exited cleanly during the early probe window (`on_exit` is
+    /// not invoked).
+    ExitedCleanly { log_path: Option<PathBuf> },
+}
+
+/// Validates that a typed [`RelaunchSpec`] contains safe, non-flag identifiers
+/// and can be faithfully reproduced without dropping custom arguments.
 pub fn validate_relaunch_spec(spec: &RelaunchSpec) -> Result<(), String> {
+    if !spec.can_relaunch() {
+        return Err(
+            "Cannot restart from the menu because the original command had custom arguments."
+                .to_string(),
+        );
+    }
     if let Some(env) = spec.environment() {
         validate_identifier(env, "environment name", true)?;
     }
@@ -46,6 +65,9 @@ pub fn validate_relaunch_spec(spec: &RelaunchSpec) -> Result<(), String> {
             }
             if flags.port == Some(0) {
                 return Err("Invalid port.".to_string());
+            }
+            if flags.inspect_port == Some(0) {
+                return Err("Invalid inspector port.".to_string());
             }
             if let Some(host) = &flags.host {
                 validate_identifier(host, "host", true)?;
@@ -84,8 +106,9 @@ fn validate_identifier(value: &str, label: &str, reject_whitespace: bool) -> Res
 /// Builds the exact `lpm` CLI argument vector for `spec`.
 ///
 /// Detached relaunches default to `--no-tunnel` unless the original session
-/// explicitly ran with a tunnel, preventing an `lpm.json` tunnel domain from
-/// exposing a previously private dev server.
+/// ran with a tunnel, and only pass `--tunnel` explicitly when the original
+/// launch passed `--tunnel`/`--domain` (so removing a configured `lpm.json`
+/// domain stops opening a tunnel on restart).
 pub fn build_relaunch_args(spec: &RelaunchSpec) -> Result<Vec<String>, String> {
     validate_relaunch_spec(spec)?;
     match spec {
@@ -95,8 +118,12 @@ pub fn build_relaunch_args(spec: &RelaunchSpec) -> Result<Vec<String>, String> {
             flags,
         } => {
             let mut args = vec!["dev".to_string(), "--no-open".to_string()];
-            if flags.tunnel {
-                args.push("--tunnel".to_string());
+            if !flags.tunnel {
+                args.push("--no-tunnel".to_string());
+            } else {
+                if flags.tunnel_explicit {
+                    args.push("--tunnel".to_string());
+                }
                 if flags.tunnel_auth {
                     args.push("--tunnel-auth".to_string());
                 }
@@ -104,8 +131,12 @@ pub fn build_relaunch_args(spec: &RelaunchSpec) -> Result<Vec<String>, String> {
                     args.push("--domain".to_string());
                     args.push(domain.clone());
                 }
-            } else {
-                args.push("--no-tunnel".to_string());
+                if flags.no_inspect {
+                    args.push("--no-inspect".to_string());
+                } else if let Some(inspect_port) = flags.inspect_port {
+                    args.push("--inspect-port".to_string());
+                    args.push(inspect_port.to_string());
+                }
             }
             if flags.no_https {
                 args.push("--no-https".to_string());
@@ -120,6 +151,9 @@ pub fn build_relaunch_args(spec: &RelaunchSpec) -> Result<Vec<String>, String> {
             }
             if flags.no_install {
                 args.push("--no-install".to_string());
+            }
+            if flags.no_verify_deps {
+                args.push("--no-verify-deps".to_string());
             }
             if flags.no_env_check {
                 args.push("--no-env-check".to_string());
@@ -146,6 +180,7 @@ pub fn build_relaunch_args(spec: &RelaunchSpec) -> Result<Vec<String>, String> {
             environment,
             scrub_env,
             no_env_check,
+            ..
         } => {
             let mut args = vec!["run".to_string()];
             if let Some(env) = environment {
@@ -162,6 +197,22 @@ pub fn build_relaunch_args(spec: &RelaunchSpec) -> Result<Vec<String>, String> {
             Ok(args)
         }
     }
+}
+
+fn paths_match_allowing_macos_private(recorded: &Path, resolved: &Path) -> bool {
+    if recorded == resolved {
+        return true;
+    }
+    let strip_private = |p: &Path| -> PathBuf {
+        if let Ok(rest) = p.strip_prefix("/private")
+            && (rest.starts_with("var") || rest.starts_with("tmp") || rest.starts_with("etc"))
+        {
+            Path::new("/").join(rest)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    strip_private(recorded) == strip_private(resolved)
 }
 
 fn open_validated_project_dir(project_dir: &Path) -> Result<(PathBuf, OwnedFd), String> {
@@ -221,7 +272,46 @@ fn open_validated_project_dir(project_dir: &Path) -> Result<(PathBuf, OwnedFd), 
         .unwrap_or(path_buf.len());
     path_buf.truncate(nul_pos);
     let resolved = PathBuf::from(OsString::from_vec(path_buf));
+    if !paths_match_allowing_macos_private(project_dir, &resolved) {
+        return Err(
+            "Refusing to start a session because the project folder path changed through a symlink."
+                .to_string(),
+        );
+    }
     Ok((resolved, fd))
+}
+
+fn dir_fd_contains_regular_manifest(dir_fd: RawFd, name: &std::ffi::CStr) -> bool {
+    // SAFETY: `dir_fd` is an open directory fd and `name` is a static C string.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        return false;
+    }
+    // SAFETY: `raw` is a valid newly opened fd.
+    let file_fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `file_fd` is open and `st` is writable.
+    if unsafe { libc::fstat(file_fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+}
+
+fn verify_project_root_in_dir_fd(dir_fd: RawFd) -> Result<(), String> {
+    if dir_fd_contains_regular_manifest(dir_fd, c"package.json")
+        || dir_fd_contains_regular_manifest(dir_fd, c"lpm.json")
+    {
+        return Ok(());
+    }
+    Err("The project folder no longer contains package.json or lpm.json.".to_string())
 }
 
 /// Validates that `project_dir` is an existing non-symlink directory owned by
@@ -231,20 +321,35 @@ pub fn validate_relaunch_project_dir(project_dir: &Path) -> Result<PathBuf, Stri
     Ok(resolved)
 }
 
+fn unix_exit_code(status: ExitStatus) -> Option<i32> {
+    status
+        .code()
+        .or_else(|| status.signal().map(|sig| 128 + sig))
+}
+
+fn is_normal_exit_code(code: Option<i32>) -> bool {
+    matches!(code, Some(0 | 129 | 130 | 143))
+}
+
 /// Spawns `lpm dev` or `lpm run <script>` detached in its own session (`setsid`)
 /// with its working directory bound to the validated directory descriptor via
 /// `fchdir` so the restarted server survives menubar restarts and upgrades.
+///
+/// `on_exit` is ONLY called when the child remains running past the initial
+/// probe window (i.e. when `Ok(RelaunchSpawnOutcome::Running { .. })` is
+/// returned). Immediate exits are reported directly through the return value.
 pub fn spawn_session_detached(
     root: &LpmRoot,
     project_dir: &Path,
     spec: &RelaunchSpec,
     on_exit: impl FnOnce(Option<i32>, Option<PathBuf>) + Send + 'static,
-) -> Result<Option<PathBuf>, String> {
-    let (_resolved_dir, dir_fd) = open_validated_project_dir(project_dir)?;
+) -> Result<RelaunchSpawnOutcome, String> {
+    let (resolved_dir, dir_fd) = open_validated_project_dir(project_dir)?;
+    verify_project_root_in_dir_fd(dir_fd.as_raw_fd())?;
     let args = build_relaunch_args(spec)?;
     let exe = crate::resolve_live_executable(Some(root))
         .map_err(|error| format!("Could not locate the lpm executable: {error}"))?;
-    let effective_path = resolve_relaunch_path();
+    let effective_path = resolve_relaunch_path_for_spec(spec);
     let (stdout_cfg, stderr_cfg, log_path) = open_relaunch_log_stdio(root);
     let raw_dir_fd = dir_fd.as_raw_fd();
 
@@ -253,6 +358,7 @@ pub fn spawn_session_detached(
         .args(&args)
         .env("LPM_HOME", root.root())
         .env("PATH", &effective_path)
+        .env("PWD", &resolved_dir)
         .env_remove("LPM_SESSIONS_READY_FD")
         .env_remove("LPM_SESSIONS_QUIET_START")
         .stdin(Stdio::null())
@@ -281,36 +387,31 @@ pub fn spawn_session_detached(
     // Briefly observe for immediate startup failures (e.g. invalid config or
     // missing script) so the user gets immediate feedback in the popover.
     std::thread::sleep(EARLY_EXIT_CHECK_DELAY);
-    match child.try_wait() {
-        Ok(Some(status)) if !status.success() => {
-            let code = status.code();
-            on_exit(code, log_path.clone());
-            let suffix = log_path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(|name| format!(" (see sessions/logs/{name})"))
-                .unwrap_or_default();
-            return Err(match code {
-                Some(code) => format!("Session exited immediately with code {code}{suffix}."),
-                None => format!("Session exited immediately{suffix}."),
-            });
+    if let Ok(Some(status)) = child.try_wait() {
+        let code = unix_exit_code(status);
+        if is_normal_exit_code(code) {
+            return Ok(RelaunchSpawnOutcome::ExitedCleanly { log_path });
         }
-        Ok(Some(_)) => {
-            on_exit(Some(0), log_path.clone());
-            return Ok(log_path);
-        }
-        Ok(None) | Err(_) => {}
+        let suffix = log_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|name| format!(" (see sessions/logs/{name})"))
+            .unwrap_or_default();
+        return Err(match code {
+            Some(code) => format!("Session exited immediately with code {code}{suffix}."),
+            None => format!("Session exited immediately{suffix}."),
+        });
     }
 
     let log_for_reaper = log_path.clone();
     let _ = std::thread::Builder::new()
         .name("lpm-sessions-relaunch-reap".to_string())
         .spawn(move || {
-            let code = child.wait().ok().and_then(|s| s.code());
+            let code = child.wait().ok().and_then(unix_exit_code);
             on_exit(code, log_for_reaper);
         });
-    Ok(log_path)
+    Ok(RelaunchSpawnOutcome::Running { log_path })
 }
 
 fn open_relaunch_log_stdio(root: &LpmRoot) -> (Stdio, Stdio, Option<PathBuf>) {
@@ -363,13 +464,44 @@ fn prune_old_logs(logs_dir: &Path) {
     }
 }
 
+fn sanitized_captured_path(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut kept = Vec::new();
+    for entry in raw.split(':').filter(|s| !s.is_empty()) {
+        // Reject relative entries (such as `.` or `bin`) that could hijack lookup.
+        if !entry.starts_with('/') {
+            continue;
+        }
+        if !kept.iter().any(|existing: &String| existing == entry) {
+            kept.push(entry.to_string());
+        }
+    }
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(":"))
+    }
+}
+
+fn resolve_relaunch_path_for_spec(spec: &RelaunchSpec) -> String {
+    if let Some(captured) = spec.launch_path().and_then(sanitized_captured_path) {
+        let home = crate::update::operating_system_home_dir()
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        return merge_fallback_paths(&captured, home.as_deref());
+    }
+    resolve_relaunch_path()
+}
+
 /// Resolves a usable `PATH` for dev servers spawned from the menubar.
 ///
 /// When the menubar was started by launchd at login, `PATH` is restricted to
 /// `/usr/bin:/bin:/usr/sbin:/sbin` (missing Homebrew, nvm, bun, etc.). In that
 /// case this probes the user's login shell (bounded to 2s) and merges standard
-/// macOS tool directories as fallback. Only successful probes are cached
-/// permanently; transient probe failures retry after a cooldown.
+/// macOS tool directories as fallback. Successful probes expire after 5 minutes
+/// so newly installed toolchains are picked up; transient failures retry after
+/// a cooldown without overwriting an existing resolved cache entry.
 pub fn resolve_relaunch_path() -> String {
     if let Ok(current) = std::env::var("PATH")
         && !is_minimal_system_path(&current)
@@ -381,7 +513,11 @@ pub fn resolve_relaunch_path() -> String {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         match cache.as_ref() {
-            Some(CachedPathProbe::Resolved(path)) => return path.clone(),
+            Some(CachedPathProbe::Resolved { value, probed_at })
+                if probed_at.elapsed() < LOGIN_PATH_RESOLVED_TTL =>
+            {
+                return value.clone();
+            }
             Some(CachedPathProbe::Fallback { value, failed_at })
                 if failed_at.elapsed() < LOGIN_PATH_RETRY_COOLDOWN =>
             {
@@ -394,21 +530,22 @@ pub fn resolve_relaunch_path() -> String {
     let home = crate::update::operating_system_home_dir()
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
     let probed = probe_login_shell_path(home.as_deref());
-    let merged = merge_fallback_paths(
-        probed.as_deref().unwrap_or(DEFAULT_SYSTEM_PATH),
-        home.as_deref(),
-    );
+    // Pass "" when probing fails so user/Homebrew directories precede `/usr/bin`.
+    let merged = merge_fallback_paths(probed.as_deref().unwrap_or(""), home.as_deref());
     let mut cache = CACHED_LOGIN_PATH
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    *cache = Some(if probed.is_some() {
-        CachedPathProbe::Resolved(merged.clone())
-    } else {
-        CachedPathProbe::Fallback {
+    if probed.is_some() {
+        *cache = Some(CachedPathProbe::Resolved {
+            value: merged.clone(),
+            probed_at: Instant::now(),
+        });
+    } else if !matches!(cache.as_ref(), Some(CachedPathProbe::Resolved { .. })) {
+        *cache = Some(CachedPathProbe::Fallback {
             value: merged.clone(),
             failed_at: Instant::now(),
-        }
-    });
+        });
+    }
     merged
 }
 
@@ -445,11 +582,28 @@ fn probe_login_shell_path(home: Option<&Path>) -> Option<String> {
 
     let mut child = cmd.spawn().ok()?;
     let pgid = i32::try_from(child.id()).ok();
-    let stdout = child.stdout.take()?;
+    let mut stdout = child.stdout.take()?;
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let mut buf = Vec::new();
-        let _ = stdout.take(LOGIN_PATH_MAX_OUTPUT).read_to_end(&mut buf);
+        let mut chunk = [0u8; 1024];
+        while buf.len() < LOGIN_PATH_MAX_OUTPUT {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = LOGIN_PATH_MAX_OUTPUT - buf.len();
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    if buf
+                        .windows(PATH_END_MARKER.len())
+                        .any(|w| w == PATH_END_MARKER.as_bytes())
+                    {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
         let _ = tx.send(buf);
     });
 
@@ -558,10 +712,17 @@ fn extract_sentinel_path(output: &str) -> Option<String> {
     Some(value.to_string())
 }
 
-fn latest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
-    let versions_dir = home.join(".nvm").join("versions").join("node");
+fn preferred_nvm_node_bin(home: &Path) -> Option<PathBuf> {
+    let nvm_dir = home.join(".nvm");
+    let versions_dir = nvm_dir.join("versions").join("node");
     let entries = std::fs::read_dir(&versions_dir).ok()?;
-    let mut best: Option<((u64, u64, u64), PathBuf)> = None;
+
+    let default_prefix = std::fs::read_to_string(nvm_dir.join("alias").join("default"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut parsed: Vec<((u64, u64, u64), String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
@@ -580,12 +741,23 @@ fn latest_nvm_node_bin(home: &Path) -> Option<PathBuf> {
         if !bin.is_dir() {
             continue;
         }
-        let ver = (maj, min, pat);
-        if best.as_ref().is_none_or(|(cur, _)| ver > *cur) {
-            best = Some((ver, bin));
+        parsed.push(((maj, min, pat), name_str.to_string(), bin));
+    }
+    parsed.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    if let Some(prefix) = default_prefix.as_deref() {
+        let clean = prefix.strip_prefix('v').unwrap_or(prefix);
+        if let Some((_, _, bin)) = parsed.iter().find(|(_, name, _)| {
+            let trimmed = name.strip_prefix('v').unwrap_or(name);
+            trimmed == clean
+                || trimmed
+                    .strip_prefix(clean)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        }) {
+            return Some(bin.clone());
         }
     }
-    best.map(|(_, bin)| bin)
+    parsed.into_iter().next().map(|(_, _, bin)| bin)
 }
 
 fn merge_fallback_paths(base: &str, home: Option<&Path>) -> String {
@@ -602,10 +774,10 @@ fn merge_fallback_paths(base: &str, home: Option<&Path>) -> String {
     if let Some(home_dir) = home {
         for rel in [
             ".lpm/bin",
+            ".n/bin",
             ".volta/bin",
             ".local/share/mise/shims",
             ".asdf/shims",
-            ".fnm/current/bin",
             ".bun/bin",
             ".cargo/bin",
             ".local/bin",
@@ -617,7 +789,7 @@ fn merge_fallback_paths(base: &str, home: Option<&Path>) -> String {
                 append_if_missing(s.to_string());
             }
         }
-        if let Some(nvm_bin) = latest_nvm_node_bin(home_dir)
+        if let Some(nvm_bin) = preferred_nvm_node_bin(home_dir)
             && let Some(s) = nvm_bin.to_str()
         {
             append_if_missing(s.to_string());
@@ -657,22 +829,47 @@ mod tests {
             vec!["dev", "--no-open", "--no-tunnel"]
         );
 
+        // Config-derived tunnel (tunnel=true, tunnel_explicit=false) omits `--tunnel` so
+        // removing `tunnel.domain` from `lpm.json` stops opening a tunnel on restart.
+        assert_eq!(
+            build_relaunch_args(&RelaunchSpec::Dev {
+                environment: None,
+                services: Vec::new(),
+                flags: DevRelaunchFlags {
+                    tunnel: true,
+                    tunnel_explicit: false,
+                    tunnel_auth: true,
+                    no_inspect: true,
+                    ..Default::default()
+                },
+            })
+            .unwrap(),
+            vec!["dev", "--no-open", "--tunnel-auth", "--no-inspect"]
+        );
+
         assert_eq!(
             build_relaunch_args(&RelaunchSpec::Dev {
                 environment: Some("staging".to_string()),
                 services: vec!["web".to_string(), "api".to_string()],
                 flags: DevRelaunchFlags {
                     tunnel: true,
+                    tunnel_explicit: true,
                     tunnel_auth: true,
                     https: true,
                     no_https: false,
                     network: true,
                     scrub_env: true,
                     no_install: true,
+                    no_verify_deps: true,
                     no_env_check: true,
+                    no_inspect: false,
+                    inspect_port: Some(49152),
                     port: Some(4321),
                     host: Some("dev.local".to_string()),
                     tunnel_domain: Some("acme.lpm.llc".to_string()),
+                    requested_environment: None,
+                    has_extra_args: false,
+                    launch_path: None,
                     selected_services: Vec::new(),
                 },
             })
@@ -684,10 +881,13 @@ mod tests {
                 "--tunnel-auth",
                 "--domain",
                 "acme.lpm.llc",
+                "--inspect-port",
+                "49152",
                 "--https",
                 "--network",
                 "--scrub-env",
                 "--no-install",
+                "--no-verify-deps",
                 "--no-env-check",
                 "--port",
                 "4321",
@@ -706,6 +906,8 @@ mod tests {
                 environment: Some("development".to_string()),
                 scrub_env: true,
                 no_env_check: true,
+                has_extra_args: false,
+                launch_path: None,
             })
             .unwrap(),
             vec![
@@ -720,13 +922,37 @@ mod tests {
     }
 
     #[test]
-    fn build_relaunch_args_rejects_flag_injection_and_control_characters() {
+    fn build_relaunch_args_rejects_custom_extra_args_flag_injection_and_control_characters() {
+        assert!(
+            build_relaunch_args(&RelaunchSpec::RunScript {
+                script: "dev".to_string(),
+                environment: None,
+                scrub_env: false,
+                no_env_check: false,
+                has_extra_args: true,
+                launch_path: None,
+            })
+            .is_err()
+        );
+        assert!(
+            build_relaunch_args(&RelaunchSpec::Dev {
+                environment: None,
+                services: Vec::new(),
+                flags: DevRelaunchFlags {
+                    has_extra_args: true,
+                    ..Default::default()
+                },
+            })
+            .is_err()
+        );
         assert!(
             build_relaunch_args(&RelaunchSpec::RunScript {
                 script: "--all".to_string(),
                 environment: None,
                 scrub_env: false,
                 no_env_check: false,
+                has_extra_args: false,
+                launch_path: None,
             })
             .is_err()
         );
@@ -763,23 +989,38 @@ mod tests {
                 environment: None,
                 scrub_env: false,
                 no_env_check: false,
+                has_extra_args: false,
+                launch_path: None,
             })
             .is_err()
         );
     }
 
     #[test]
-    fn validate_relaunch_project_dir_rejects_symlinks_world_writable_and_non_directories() {
+    fn validate_relaunch_project_dir_rejects_symlinks_world_writable_and_missing_manifests() {
         let dir = tempfile::tempdir().unwrap();
         let valid = dir.path().join("project");
         std::fs::create_dir(&valid).unwrap();
         std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(validate_relaunch_project_dir(&valid).is_ok());
+        let (_, fd) = open_validated_project_dir(&valid).unwrap();
+        assert!(
+            verify_project_root_in_dir_fd(fd.as_raw_fd()).is_err(),
+            "directory without package.json or lpm.json must be rejected"
+        );
+        std::fs::write(valid.join("package.json"), "{}").unwrap();
+        assert!(verify_project_root_in_dir_fd(fd.as_raw_fd()).is_ok());
 
         // Symlinked target directory must be rejected.
         let link = dir.path().join("project-link");
         std::os::unix::fs::symlink(&valid, &link).unwrap();
         assert!(validate_relaunch_project_dir(&link).is_err());
+
+        // Symlinked parent directory must also be rejected when path diverges.
+        let parent_link = dir.path().join("parent-link");
+        let sub = dir.path().join("real-parent").join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("real-parent"), &parent_link).unwrap();
+        assert!(validate_relaunch_project_dir(&parent_link.join("nested")).is_err());
 
         // World-writable directory (even with sticky bit) must be rejected.
         let world_writable = dir.path().join("shared-tmp");
@@ -834,24 +1075,35 @@ mod tests {
     }
 
     #[test]
-    fn merge_fallback_paths_preserves_order_and_includes_latest_nvm_version() {
+    fn merge_fallback_paths_puts_user_and_nvm_default_before_system_dirs() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".nvm/versions/node/v18.19.0/bin")).unwrap();
         std::fs::create_dir_all(dir.path().join(".nvm/versions/node/v22.12.0/bin")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".nvm/alias")).unwrap();
+        std::fs::write(dir.path().join(".nvm/alias/default"), "18\n").unwrap();
+        std::fs::create_dir_all(dir.path().join(".n/bin")).unwrap();
         std::fs::create_dir_all(dir.path().join(".volta/bin")).unwrap();
 
-        let merged = merge_fallback_paths("/custom/bin:/usr/bin", Some(dir.path()));
+        let merged = merge_fallback_paths("", Some(dir.path()));
         let parts: Vec<&str> = merged.split(':').collect();
-        assert_eq!(parts[0], "/custom/bin");
-        assert_eq!(parts[1], "/usr/bin");
-        assert!(parts.contains(&"/bin"));
-        assert_eq!(parts.iter().filter(|p| **p == "/usr/bin").count(), 1);
-        assert!(
-            parts
-                .iter()
-                .any(|p| p.ends_with(".nvm/versions/node/v22.12.0/bin"))
+        let n_pos = parts.iter().position(|p| p.ends_with(".n/bin")).unwrap();
+        let nvm_pos = parts
+            .iter()
+            .position(|p| p.ends_with(".nvm/versions/node/v18.19.0/bin"))
+            .unwrap();
+        let usr_bin_pos = parts.iter().position(|p| *p == "/usr/bin").unwrap();
+        assert!(n_pos < usr_bin_pos);
+        assert!(nvm_pos < usr_bin_pos);
+    }
+
+    #[test]
+    fn sanitized_captured_path_drops_relative_entries_and_deduplicates() {
+        assert_eq!(
+            sanitized_captured_path(".:/Users/me/.n/bin:relative:/Users/me/.n/bin:/usr/bin")
+                .as_deref(),
+            Some("/Users/me/.n/bin:/usr/bin")
         );
-        assert!(parts.iter().any(|p| p.ends_with(".volta/bin")));
+        assert_eq!(sanitized_captured_path(".\n/usr/bin"), None);
     }
 
     #[test]

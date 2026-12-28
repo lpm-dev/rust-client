@@ -1192,6 +1192,8 @@ pub fn run_script_with_envs_config_and_package(
         project_dir,
         script_name,
         loaded_env_name.as_deref().or(env_mode),
+        env_mode,
+        !extra_args.is_empty(),
         || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
         config,
     );
@@ -1861,6 +1863,8 @@ fn run_script_with_output_at_path_and_config(
                 project_dir,
                 script_name,
                 loaded_env_name.as_deref().or(env_mode),
+                env_mode,
+                !extra_args.is_empty(),
                 || environment.override_count() > 0 || environment.overrides_identity().is_some(),
                 config,
             )
@@ -2068,6 +2072,8 @@ fn run_command_buffered_named_with_config(
         project_dir,
         task_name,
         loaded_env_name.as_deref().or(env_mode),
+        env_mode,
+        !extra_args.is_empty(),
         || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
         config,
     );
@@ -2277,6 +2283,8 @@ fn run_command_prefixed_named_with_config(
         project_dir,
         task_name,
         loaded_env_name.as_deref().or(env_mode),
+        env_mode,
+        !extra_args.is_empty(),
         || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
         config,
     );
@@ -2478,6 +2486,8 @@ fn run_command_named_with_envs_and_config(
         project_dir,
         task_name,
         loaded_env_name.as_deref().or(env_mode),
+        env_mode,
+        !extra_args.is_empty(),
         || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
         config,
     );
@@ -3197,6 +3207,8 @@ fn run_command_captured_named_with_config(
         project_dir,
         task_name,
         loaded_env_name.as_deref().or(env_mode),
+        env_mode,
+        !extra_args.is_empty(),
         || env_vars.override_count() > 0 || env_vars.overrides_identity().is_some(),
         config,
     );

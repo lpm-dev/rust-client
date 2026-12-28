@@ -605,12 +605,13 @@ fn build_inactive_views(
 
     let mut views = Vec::new();
     for entry in recent {
-        let (is_script, script_name) = entry.relaunch.dedup_key();
-        let key = (
-            entry.project_dir.clone(),
-            is_script,
-            script_name.map(str::to_owned),
-        );
+        let (is_script, _) = entry.relaunch.dedup_key();
+        let script = entry
+            .relaunch
+            .script()
+            .map(sanitize_label)
+            .filter(|s| !s.is_empty());
+        let key = (entry.project_dir.clone(), is_script, script.clone());
         if active_keys.contains(&key) {
             continue;
         }
@@ -624,11 +625,6 @@ fn build_inactive_views(
             continue;
         }
         let project = label_for(&entry.project_dir);
-        let script = entry
-            .relaunch
-            .script()
-            .map(sanitize_label)
-            .filter(|s| !s.is_empty());
         views.push(InactiveSessionView {
             project_dir: entry.project_dir,
             worktree_root: entry.worktree_root,
@@ -1725,6 +1721,8 @@ mod tests {
                     environment: None,
                     scrub_env: false,
                     no_env_check: false,
+                    has_extra_args: false,
+                    launch_path: None,
                 },
                 stopped_at_ms: now_ms - 38 * 60_000,
                 exit_code: Some(1),

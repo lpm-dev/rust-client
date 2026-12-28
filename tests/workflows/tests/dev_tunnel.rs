@@ -1277,9 +1277,19 @@ server.listen(Number(process.env.PORT), "127.0.0.1", () => {
         launch["startedAtMs"].as_u64() <= launch["readyAtMs"].as_u64(),
         "a launch is ready only after it started: {launch}"
     );
+    let active_records: Vec<_> = fs::read_dir(&sessions_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".json"))
+        .collect();
     assert!(
-        fs::read_dir(&sessions_dir).map_or(true, |entries| entries.count() == 0),
-        "lpm dev left its session record behind after it stopped"
+        active_records.is_empty(),
+        "lpm dev left its session record behind after it stopped: {active_records:?}"
+    );
+    assert!(
+        sessions_dir.join(".recent.jsonl").is_file(),
+        "lpm dev should record the stopped session into recent history"
     );
 }
 

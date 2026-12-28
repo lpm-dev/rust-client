@@ -775,8 +775,12 @@ const RECENT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DevRelaunchFlags {
+    /// Resolved tunnel state when the session ran (config or explicit flag).
     #[serde(default, skip_serializing_if = "is_false")]
     pub tunnel: bool,
+    /// True only when the user explicitly passed `--tunnel` or `--domain`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tunnel_explicit: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub tunnel_auth: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -790,15 +794,51 @@ pub struct DevRelaunchFlags {
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_install: bool,
     #[serde(default, skip_serializing_if = "is_false")]
+    pub no_verify_deps: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
     pub no_env_check: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_inspect: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_domain: Option<String>,
+    /// Explicitly requested `--env <mode>` value, distinct from resolved `"default"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_environment: Option<String>,
+    /// True when the user passed custom script pass-through arguments after `--`
+    /// that are not persisted on disk for safety.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_extra_args: bool,
+    /// Non-minimal `PATH` from the original launch environment so detached
+    /// relaunch uses the same toolchain (nvm, n, fnm, mise, Homebrew).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub selected_services: Vec<String>,
+}
+
+const MAX_CAPTURED_LAUNCH_PATH_BYTES: usize = 4096;
+
+/// Captures the current process's `PATH` when it carries user/toolchain entries
+/// beyond the bare macOS launchd system path and contains no control characters.
+pub fn capture_launch_path() -> Option<String> {
+    let raw = std::env::var("PATH").ok()?;
+    if raw.is_empty()
+        || raw.len() > MAX_CAPTURED_LAUNCH_PATH_BYTES
+        || raw.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let minimal = raw
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .all(|entry| matches!(entry, "/usr/bin" | "/bin" | "/usr/sbin" | "/sbin"));
+    if minimal { None } else { Some(raw) }
 }
 
 impl DevRelaunchFlags {
@@ -828,6 +868,10 @@ pub enum RelaunchSpec {
         scrub_env: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         no_env_check: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        has_extra_args: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        launch_path: Option<String>,
     },
 }
 
@@ -852,6 +896,23 @@ impl RelaunchSpec {
             Self::Dev { environment, .. } | Self::RunScript { environment, .. } => {
                 environment.as_deref()
             }
+        }
+    }
+
+    /// True when the original launch can be faithfully reproduced from the menu
+    /// without dropping custom pass-through arguments.
+    pub fn can_relaunch(&self) -> bool {
+        match self {
+            Self::Dev { flags, .. } => !flags.has_extra_args,
+            Self::RunScript { has_extra_args, .. } => !has_extra_args,
+        }
+    }
+
+    /// Captured `PATH` from the original launch environment, if recorded.
+    pub fn launch_path(&self) -> Option<&str> {
+        match self {
+            Self::Dev { flags, .. } => flags.launch_path.as_deref(),
+            Self::RunScript { launch_path, .. } => launch_path.as_deref(),
         }
     }
 }
@@ -922,6 +983,15 @@ impl DevSessionLease {
     /// (used when replacing a lease mid-session or rolling back).
     pub fn suppress_recent_history(&mut self) {
         self.record_recent = false;
+    }
+
+    /// Captures the directory and recent-history template for this lease so an
+    /// observer withdrawing a live wrapper's listener can defer recording until
+    /// the wrapper process actually exits.
+    pub(crate) fn deferred_recent_snapshot(&self) -> Option<(PathBuf, RecentDevSession)> {
+        let directory = self.path.parent()?.to_path_buf();
+        let entry = recent_session_from_persisted(&self.record, 0, None)?;
+        Some((directory, entry))
     }
 
     /// Keeps the record current: writes it again if it is gone or holds
@@ -1226,23 +1296,24 @@ fn recent_session_from_persisted(
         return None;
     }
     let launch = record.launch.as_ref();
-    let environment = launch.and_then(|l| l.environment.clone());
     let relaunch = if let Some(script) = launch.and_then(|l| l.script.as_ref()) {
-        let trimmed = script.trim();
-        if trimmed.is_empty() {
+        if script.is_empty() || script.trim().is_empty() {
             return None;
         }
         let flags = launch.and_then(|l| l.relaunch_flags.as_ref());
         RelaunchSpec::RunScript {
-            script: trimmed.to_string(),
-            environment,
+            script: script.clone(),
+            environment: flags.and_then(|f| f.requested_environment.clone()),
             scrub_env: flags.is_some_and(|f| f.scrub_env),
             no_env_check: flags.is_some_and(|f| f.no_env_check),
+            has_extra_args: flags.is_some_and(|f| f.has_extra_args),
+            launch_path: flags.and_then(|f| f.launch_path.clone()),
         }
     } else if record.has_non_null_script {
         return None;
     } else if let Some(mut flags) = launch.and_then(|l| l.relaunch_flags.clone()) {
         let services = std::mem::take(&mut flags.selected_services);
+        let environment = flags.requested_environment.take();
         RelaunchSpec::Dev {
             environment,
             services,
@@ -1258,7 +1329,7 @@ fn recent_session_from_persisted(
             services.push(service.clone());
         }
         RelaunchSpec::Dev {
-            environment,
+            environment: None,
             services,
             flags: DevRelaunchFlags::default(),
         }
@@ -1376,6 +1447,19 @@ fn parse_recent_sessions_bytes(
 /// Appends and deduplicates a recently stopped session into `directory/.recent.jsonl`
 /// under an exclusive flock, pruning entries older than [`RECENT_SESSION_RETENTION_MS`].
 pub fn record_recent_session_in(directory: &Path, entry: RecentDevSession, now_ms: u64) {
+    record_recent_sessions_batch_in(directory, vec![entry], now_ms);
+}
+
+/// Appends and deduplicates a batch of recently stopped sessions into
+/// `directory/.recent.jsonl` under a single bounded exclusive flock acquisition.
+pub(crate) fn record_recent_sessions_batch_in(
+    directory: &Path,
+    new_entries: Vec<RecentDevSession>,
+    now_ms: u64,
+) {
+    if new_entries.is_empty() {
+        return;
+    }
     let Ok(lock_file) = lpm_common::open_lock_file_nofollow(&directory.join(RECENT_LOCK_NAME))
     else {
         return;
@@ -1404,10 +1488,12 @@ pub fn record_recent_session_in(directory: &Path, entry: RecentDevSession, now_m
     };
 
     let max_future_ms = now_ms.saturating_add(60_000);
-    if entry.stopped_at_ms <= max_future_ms
-        && now_ms.saturating_sub(entry.stopped_at_ms) <= RECENT_SESSION_RETENTION_MS
-    {
-        entries.push(entry);
+    for entry in new_entries {
+        if entry.stopped_at_ms <= max_future_ms
+            && now_ms.saturating_sub(entry.stopped_at_ms) <= RECENT_SESSION_RETENTION_MS
+        {
+            entries.push(entry);
+        }
     }
 
     let mut latest_by_key: HashMap<
@@ -2085,6 +2171,7 @@ impl DevSessionObservation {
         }
         let mut pruned_count = 0usize;
         let now_ms = unix_time_ms();
+        let mut tombstones = Vec::new();
         for stale in &self.stale {
             let removed = remove_record_if_unchanged_with(
                 &stale.path,
@@ -2106,11 +2193,17 @@ impl DevSessionObservation {
                     let stopped_at_ms = stale
                         .last_modified_ms
                         .map_or(now_ms, |mtime| mtime.min(now_ms));
-                    if now_ms.saturating_sub(stopped_at_ms) <= RECENT_SESSION_RETENTION_MS {
-                        record_recent_from_persisted(directory, &record, stopped_at_ms, None);
+                    if now_ms.saturating_sub(stopped_at_ms) <= RECENT_SESSION_RETENTION_MS
+                        && let Some(entry) =
+                            recent_session_from_persisted(&record, stopped_at_ms, None)
+                    {
+                        tombstones.push(entry);
                     }
                 }
             }
+        }
+        if !tombstones.is_empty() {
+            record_recent_sessions_batch_in(directory, tombstones, now_ms);
         }
         pruned_count
     }
@@ -6415,6 +6508,8 @@ mod tests {
                     environment: None,
                     scrub_env: false,
                     no_env_check: false,
+                    has_extra_args: false,
+                    launch_path: None,
                 },
                 stopped_at_ms: now_ms - 300_000,
                 exit_code: Some(0),

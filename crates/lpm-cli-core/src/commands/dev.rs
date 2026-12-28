@@ -1501,20 +1501,32 @@ pub async fn run(
         }
     }
     let has_services = lpm_config.as_ref().is_some_and(|c| !c.services.is_empty());
+    let tunnel_explicit = tunnel && matches!(tunnel_source, Some("--tunnel") | Some("--domain"));
     let relaunch_flags = lpm_runner::dev_session::DevRelaunchFlags {
         tunnel,
+        tunnel_explicit,
         tunnel_auth: tunnel && tunnel_auth,
         https,
         no_https: deps_flags.no_https,
         network,
         scrub_env: deps_flags.scrub_env,
         no_install: deps_flags.no_install,
+        no_verify_deps: deps_flags.no_verify_deps,
         no_env_check: deps_flags.no_env_check,
+        no_inspect: tunnel && no_inspect,
+        inspect_port: if tunnel && !no_inspect {
+            inspect_port
+        } else {
+            None
+        },
         port,
         host: host.map(str::to_owned),
         tunnel_domain: (tunnel && tunnel_source == Some("--domain"))
             .then(|| tunnel_domain.map(str::to_owned))
             .flatten(),
+        requested_environment: env_mode.map(str::to_owned),
+        has_extra_args: !has_services && !extra_args.is_empty(),
+        launch_path: lpm_runner::dev_session::capture_launch_path(),
         selected_services: if has_services {
             extra_args.to_vec()
         } else {
@@ -2488,11 +2500,19 @@ pub async fn run(
                                 launch,
                             ) {
                                 Ok(prepared) => match prepared.commit() {
-                                    Ok(lease) => match dev_session_slot.lock() {
-                                        Ok(mut slot) => *slot = Some(lease),
-                                        Err(_) => tracing::warn!(
-                                            "failed to store no-primary dev session lease: state lock poisoned"
-                                        ),
+                                    Ok(mut lease) => match dev_session_slot.lock() {
+                                        Ok(mut slot) => {
+                                            if let Some(previous) = slot.as_mut() {
+                                                previous.suppress_recent_history();
+                                            }
+                                            *slot = Some(lease);
+                                        }
+                                        Err(_) => {
+                                            lease.suppress_recent_history();
+                                            tracing::warn!(
+                                                "failed to store no-primary dev session lease: state lock poisoned"
+                                            );
+                                        }
                                     },
                                     Err(err) => tracing::warn!(
                                         "failed to publish no-primary dev session record: {err}"

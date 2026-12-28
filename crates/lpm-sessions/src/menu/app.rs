@@ -74,7 +74,9 @@ const PROJECT_TILE_GAP: CGFloat = 10.0;
 const QR_IMAGE_SIZE: CGFloat = 176.0;
 const PASTEBOARD_STRING_TYPE: &str = "public.utf8-plain-text";
 const WAKE_NOTIFICATION: &str = "NSWorkspaceDidWakeNotification";
-const RELAUNCH_PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Safety unlock ceiling if a menu-started child stays alive without ever
+/// publishing a session record (e.g. a hung script or non-listening task).
+const RELAUNCH_SAFETY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 type RelaunchKey = (PathBuf, bool, Option<String>);
 
@@ -85,6 +87,16 @@ fn relaunch_key(project_dir: &std::path::Path, relaunch: &RelaunchSpec) -> Relau
         is_script,
         script.map(crate::sanitize_label).filter(|s| !s.is_empty()),
     )
+}
+
+#[derive(Clone)]
+struct PendingRelaunch {
+    attempt_id: u64,
+    started_at: std::time::Instant,
+}
+
+struct ActiveRelaunchAttempt {
+    ever_became_active: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -276,14 +288,20 @@ enum MainMessage {
     },
     SessionRelaunchFinished {
         key: RelaunchKey,
+        attempt_id: u64,
         title: String,
-        result: Result<Option<PathBuf>, String>,
+        result: Result<crate::relaunch::RelaunchSpawnOutcome, String>,
     },
     SessionRelaunchExited {
         key: RelaunchKey,
+        attempt_id: u64,
         title: String,
         exit_code: Option<i32>,
         log_path: Option<PathBuf>,
+    },
+    SessionRelaunchTimeout {
+        key: RelaunchKey,
+        attempt_id: u64,
     },
     /// Atomically verify zero live managed tunnels on the main thread and
     /// latch handover shutdown only if the control waiter is still waiting.
@@ -478,7 +496,9 @@ struct ViewState {
     scroll_recent_crons_to_bottom: bool,
     inactive_sessions_expanded: bool,
     scroll_inactive_sessions_to_bottom: bool,
-    relaunching_sessions: HashMap<RelaunchKey, std::time::Instant>,
+    relaunching_sessions: HashMap<RelaunchKey, PendingRelaunch>,
+    active_relaunch_attempts: HashMap<u64, ActiveRelaunchAttempt>,
+    relaunch_attempt_seq: u64,
     profile: Option<ProfileSnapshot>,
     profile_was_disk_cached: bool,
     profile_error: Option<String>,
@@ -2124,6 +2144,7 @@ impl Controller {
                             refresh,
                             expanded,
                             relaunching_sessions,
+                            active_relaunch_attempts,
                             managed_tunnels,
                             stopping_tunnels,
                             expanded_tunnel_cards,
@@ -2135,22 +2156,25 @@ impl Controller {
                         if let Some(snapshot) = refresh.snapshot.as_ref() {
                             if !relaunching_sessions.is_empty() {
                                 let before = relaunching_sessions.len();
-                                relaunching_sessions.retain(
-                                    |(dir, is_script, script), started_at| {
-                                        if started_at.elapsed() >= RELAUNCH_PENDING_TIMEOUT {
-                                            return false;
+                                relaunching_sessions.retain(|(dir, is_script, script), pending| {
+                                    let active_now = snapshot.sessions.iter().any(|s| {
+                                        s.project_dir == *dir
+                                            && if *is_script {
+                                                s.is_passive_script && s.script == *script
+                                            } else {
+                                                !s.is_passive_script
+                                            }
+                                    });
+                                    if active_now {
+                                        if let Some(attempt) =
+                                            active_relaunch_attempts.get_mut(&pending.attempt_id)
+                                        {
+                                            attempt.ever_became_active = true;
                                         }
-                                        let active_now = snapshot.sessions.iter().any(|s| {
-                                            s.project_dir == *dir
-                                                && if *is_script {
-                                                    s.is_passive_script && s.script == *script
-                                                } else {
-                                                    !s.is_passive_script
-                                                }
-                                        });
-                                        !active_now
-                                    },
-                                );
+                                        return false;
+                                    }
+                                    pending.started_at.elapsed() < RELAUNCH_SAFETY_TIMEOUT
+                                });
                                 if relaunching_sessions.len() != before {
                                     tunnels_pruned = true;
                                 }
@@ -2920,33 +2944,49 @@ impl Controller {
                     self.render();
                 }
             }
-            MainMessage::SessionRelaunchFinished { key, title, result } => {
-                let should_refresh = {
+            MainMessage::SessionRelaunchFinished {
+                key,
+                attempt_id,
+                title,
+                result,
+            } => {
+                let (should_render, should_refresh) = {
                     let mut state = self.ivars().state.borrow_mut();
                     let popover_shown = state.phase == PopoverPhase::Shown;
+                    let is_current_pending = state
+                        .relaunching_sessions
+                        .get(&key)
+                        .is_some_and(|pending| pending.attempt_id == attempt_id);
                     match result {
-                        Ok(_) => {
-                            let msg = format!("Starting {title}…");
-                            if popover_shown {
-                                state.notice = Some(msg);
-                            } else {
-                                state.pending_closed_notice = Some(msg);
+                        Ok(crate::relaunch::RelaunchSpawnOutcome::Running { .. }) => {
+                            if is_current_pending && popover_shown {
+                                state.notice = Some(format!("Starting {title}…"));
                             }
-                            true
+                            (is_current_pending, true)
+                        }
+                        Ok(crate::relaunch::RelaunchSpawnOutcome::ExitedCleanly { .. }) => {
+                            state.active_relaunch_attempts.remove(&attempt_id);
+                            if is_current_pending {
+                                state.relaunching_sessions.remove(&key);
+                            }
+                            (is_current_pending, true)
                         }
                         Err(error) => {
-                            state.relaunching_sessions.remove(&key);
+                            state.active_relaunch_attempts.remove(&attempt_id);
+                            if is_current_pending {
+                                state.relaunching_sessions.remove(&key);
+                            }
                             let msg = lpm_common::sanitize_server_text(&error, 200);
                             if popover_shown {
                                 state.notice = Some(msg);
                             } else {
                                 state.pending_closed_notice = Some(msg);
                             }
-                            false
+                            (true, false)
                         }
                     }
                 };
-                if self.popover_shown() {
+                if should_render && self.popover_shown() {
                     self.render();
                 }
                 if should_refresh {
@@ -2955,18 +2995,30 @@ impl Controller {
             }
             MainMessage::SessionRelaunchExited {
                 key,
+                attempt_id,
                 title,
                 exit_code,
                 log_path,
             } => {
                 let changed = {
                     let mut state = self.ivars().state.borrow_mut();
-                    let was_pending = state.relaunching_sessions.remove(&key).is_some();
+                    let attempt = state.active_relaunch_attempts.remove(&attempt_id);
+                    let removed_pending = if state
+                        .relaunching_sessions
+                        .get(&key)
+                        .is_some_and(|pending| pending.attempt_id == attempt_id)
+                    {
+                        state.relaunching_sessions.remove(&key);
+                        true
+                    } else {
+                        false
+                    };
+                    let ever_became_active = attempt.as_ref().is_some_and(|a| a.ever_became_active);
                     let is_failure = match exit_code {
                         Some(code) => code != 0 && code != 129 && code != 130 && code != 143,
                         None => true,
                     };
-                    if was_pending && is_failure {
+                    if attempt.is_some() && !ever_became_active && is_failure {
                         let suffix = log_path
                             .as_ref()
                             .and_then(|p| p.file_name())
@@ -2984,12 +3036,30 @@ impl Controller {
                             state.pending_closed_notice = Some(msg);
                         }
                     }
-                    was_pending
+                    removed_pending || (attempt.is_some() && !ever_became_active && is_failure)
                 };
                 if changed && self.popover_shown() {
                     self.render();
                 }
                 self.request_refresh();
+            }
+            MainMessage::SessionRelaunchTimeout { key, attempt_id } => {
+                let changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state
+                        .relaunching_sessions
+                        .get(&key)
+                        .is_some_and(|pending| pending.attempt_id == attempt_id)
+                    {
+                        state.relaunching_sessions.remove(&key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed && self.popover_shown() {
+                    self.render();
+                }
             }
             MainMessage::PrepareQuitIfIdle(ticket) => {
                 let mut state = self.ivars().state.borrow_mut();
@@ -3485,23 +3555,49 @@ impl Controller {
                 relaunch,
                 title,
             } => {
+                if !relaunch.can_relaunch() {
+                    self.ivars().state.borrow_mut().notice = Some(
+                        "Cannot restart from the menu because the original command had custom arguments."
+                            .to_string(),
+                    );
+                    self.render();
+                    return;
+                }
                 let key = relaunch_key(&project_dir, &relaunch);
-                {
+                let attempt_id = {
                     let mut state = self.ivars().state.borrow_mut();
-                    if state.relaunching_sessions.contains_key(&key) {
+                    if state
+                        .relaunching_sessions
+                        .get(&key)
+                        .is_some_and(|p| p.started_at.elapsed() < RELAUNCH_SAFETY_TIMEOUT)
+                    {
                         return;
                     }
-                    state
-                        .relaunching_sessions
-                        .insert(key.clone(), std::time::Instant::now());
+                    state.relaunch_attempt_seq = state.relaunch_attempt_seq.wrapping_add(1);
+                    let id = state.relaunch_attempt_seq;
+                    state.relaunching_sessions.insert(
+                        key.clone(),
+                        PendingRelaunch {
+                            attempt_id: id,
+                            started_at: std::time::Instant::now(),
+                        },
+                    );
+                    state.active_relaunch_attempts.insert(
+                        id,
+                        ActiveRelaunchAttempt {
+                            ever_became_active: false,
+                        },
+                    );
                     state.notice = None;
-                }
+                    id
+                };
                 self.render();
                 let root = self.ivars().root.clone();
                 let dir_for_thread = project_dir;
                 let key_for_thread = key.clone();
                 let title_for_reaper = title.clone();
                 let key_for_reaper = key.clone();
+                let key_for_timer = key.clone();
                 let spawned = std::thread::Builder::new()
                     .name("lpm-sessions-relaunch".to_string())
                     .spawn(move || {
@@ -3512,14 +3608,30 @@ impl Controller {
                             move |exit_code, log_path| {
                                 post(MainMessage::SessionRelaunchExited {
                                     key: key_for_reaper,
+                                    attempt_id,
                                     title: title_for_reaper,
                                     exit_code,
                                     log_path,
                                 });
                             },
                         );
+                        if matches!(
+                            result,
+                            Ok(crate::relaunch::RelaunchSpawnOutcome::Running { .. })
+                        ) {
+                            let _ = std::thread::Builder::new()
+                                .name("lpm-sessions-relaunch-timeout".to_string())
+                                .spawn(move || {
+                                    std::thread::sleep(RELAUNCH_SAFETY_TIMEOUT);
+                                    post(MainMessage::SessionRelaunchTimeout {
+                                        key: key_for_timer,
+                                        attempt_id,
+                                    });
+                                });
+                        }
                         post(MainMessage::SessionRelaunchFinished {
                             key: key_for_thread,
+                            attempt_id,
                             title,
                             result,
                         });
@@ -3527,6 +3639,7 @@ impl Controller {
                 if spawned.is_err() {
                     let mut state = self.ivars().state.borrow_mut();
                     state.relaunching_sessions.remove(&key);
+                    state.active_relaunch_attempts.remove(&attempt_id);
                     state.notice =
                         Some("Could not start background thread to restart session.".to_string());
                     drop(state);
@@ -5398,7 +5511,11 @@ impl ViewBuilder<'_> {
         );
 
         let key = relaunch_key(&session.project_dir, &session.relaunch);
-        let launching = state.relaunching_sessions.contains_key(&key);
+        let launching = state
+            .relaunching_sessions
+            .get(&key)
+            .is_some_and(|p| p.started_at.elapsed() < RELAUNCH_SAFETY_TIMEOUT);
+        let can_relaunch = session.relaunch.can_relaunch();
         let start_btn = self.action_button(
             if launching { "Starting…" } else { "Start" },
             RowAction::RelaunchSession {
@@ -5414,9 +5531,14 @@ impl ViewBuilder<'_> {
         }
         start_btn.setControlSize(NSControlSize::Small);
         start_btn.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-        start_btn.setEnabled(!launching);
-        start_btn.setToolTip(Some(&NSString::from_str(&format!("Start {heading}"))));
-        start_btn.setAccessibilityLabel(Some(&NSString::from_str(&format!("Start {heading}"))));
+        start_btn.setEnabled(!launching && can_relaunch);
+        let start_tip = if can_relaunch {
+            format!("Start {heading}")
+        } else {
+            format!("Cannot restart {heading} from menu: original command had custom arguments")
+        };
+        start_btn.setToolTip(Some(&NSString::from_str(&start_tip)));
+        start_btn.setAccessibilityLabel(Some(&NSString::from_str(&start_tip)));
 
         let controls = horizontal(mtm, 8.0, &[&open_folder, &start_btn]);
         holds(&controls);
