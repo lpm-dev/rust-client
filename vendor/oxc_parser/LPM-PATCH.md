@@ -1,7 +1,7 @@
-# oxc_parser 0.161.0, patched
+# oxc_parser 0.164.0, patched
 
-This is `oxc_parser` 0.161.0 from crates.io (oxc commit
-`0601085d91bc88dc2427cac98de5947d074a9ca7`, `crates/oxc_parser`), MIT
+This is `oxc_parser` 0.164.0 from crates.io (oxc commit
+`949033f39bff1314a434fd988df05c039f16fd1a`, `crates/oxc_parser`), MIT
 licensed (see `LICENSE`), with three kinds of change: the parser can stop
 at a stack floor instead of overflowing its thread's stack, it can stop at
 a budget for the work it spends on speculative parses, and the inputs that
@@ -80,16 +80,33 @@ Stack floor:
     (`check_cover_binding` and `check_cover_binding_target`). They borrow
     the parser, so they record the stop in a `Cell` and fail; the parse
     then stops at the next token it reads, and reports the stop even if it
-    reads none.
-- Three recursions over a member chain, which the parser reads in a loop
+    reads none;
+  - `comment_attachment::Walker`, which walks AST nodes containing
+    unassigned comments after list elements and at the end of the program.
+    A left-deep chain read in a loop with a comment inside it (such as
+    `a/*c*/.b.b…`, `a/*c*/+b+b…`, `A/*c*/.B.B…`, `import('m').A/*c*/.B…`,
+    `<a/*c*/.b.b…/>`, or `namespace A/*c*/.B…`) would otherwise recurse
+    once per link; `Walker` prunes and guards all recursive AST cycles
+    (`TSQualifiedName`/`TSTypeName`, `JSXMemberExpression`/
+    `JSXMemberExpressionObject`, `TSImportTypeQualifiedName`/
+    `TSImportTypeQualifier`, `TSNamespaceDeclaration`/
+    `TSNamespaceDeclarationBody`, and `decorator_before_statement`)
+    against `stack_floor` and reports `stack_exhausted` through
+    `stop_at_stack_floor`.
+- Two recursions over a member chain, which the parser reads in a loop
   and so without using stack per member, are loops instead:
-  `set_pure_on_call_or_new_expr`, for `/*#__PURE__*/a.b.c…`;
   `jsx_member_expression_eq`, which compares `<a.b.c…>` with its closing
   tag; and `Expression::is_decorator_member_expression` from `oxc_ast`,
   which the check of a JavaScript decorator `@a.b.c…` calls, replaced by
-  the parser's own `is_decorator_member_expression`. A debug build
+  the parser's own `is_decorator_member_expression`. (Upstream converted
+  `set_pure_on_call_or_new_expr` to a loop in 0.164.0.) A debug build
   overflowed its stack on 200,000 members; a release build relied on the
   optimizer turning the tail calls into loops.
+- The debug-only `check_parser_return` and `check_expression` pointer
+  checks skip parses that set `stack_floor`, because the generated visitor
+  recurses through left-deep chains (`a.b.c…`, `X[][]…`, `A.B.C…`,
+  `<a.b.c…/>`) that the parser reads in a loop. `parse_expression_impl`
+  mirrors `parse_impl`'s sticky limit check.
 - Once the floor is reached, every later token read records the fatal error
   again. A speculative parse rewinds the fatal error away, and the parser
   then reads the other interpretation. If only reads below the floor
@@ -118,6 +135,16 @@ Speculation budget:
   at each move forward to the next one, at rewinds, and when the first
   parse resumes and the frontier is cleared, so the parse goes past the
   budget by at most one statement before it stops.
+- Discarded error-recovery subtrees that unassign inner comments
+  (`discard_comments` and `unassign_discarded_comments`, such as invalid
+  `extends` / `implements` clauses, invalid `this` parameters, and invalid
+  decorators) charge their byte span against `speculation_budget` via
+  `Lexer::charge_speculation_budget`. That bounds nested error-recovery
+  discards that would otherwise repeatedly unassign and re-walk inner
+  bodies. Once `fatal_error`, `stack_exhausted`, or
+  `speculation_budget_exhausted` is set, comment attachment and discard
+  hooks return early so unwinding frames do not repeat comment work before
+  `attach_comments_to_program` takes over.
 - A parse that reaches either limit stops at the next token it reads.
   `parse_impl` stops one that reads no token after, as when the first
   parse of top-level statements is put back at its end, so
@@ -146,9 +173,40 @@ Linear time:
   an index of the import entries by local name once there are more than 16
   of them and a local export to look up, keeping the first entry for each
   name as the search did.
-- `ParserState::pure_walks` keeps where each walk for a `/*#__PURE__*/`
-  comment started and what it found. A walk that reaches one of those
-  expressions takes its answer, so no node is walked twice.
+- `ParserState::pure_walks` caches results keyed by `(address, in_primary)`.
+  Entries with `in_primary == false` are recorded only when `primary ==
+  Address::DUMMY` (so member accesses are allowed throughout); entries with
+  `in_primary == true` are recorded at `primary` once reached (so the
+  answer depends only on the subtree inside `primary`). That preserves
+  upstream's primary-expression boundary while keeping nested
+  `/*#__PURE__*/(`, `/*#__PURE__*/(...)!`, and `/*#__PURE__*/<T>` linear.
+- `ParserState::no_inline_walks` keeps where each walk for a
+  `/*#__NOINLINE__*/` comment before parentheses started and the target
+  call start offset it found, so nested `/*#__NOINLINE__*/(` takes linear
+  time.
+- `TriviaBuilder` keeps a lazy three-level hierarchical bitset index
+  (`CommentIndex`: `unassigned`, `assigned_ordinary`,
+  `assigned_annotations` using inline `[u64; 2]`, heap words, 64-way
+  `summary` words, and 64-way `summary_l2` words covering 262,144 comments
+  per bit) that is only allocated once cumulative non-matching linear scans
+  exceed `COMMENT_INDEX_WASTED_SCAN_BASE + 4 * comments.len()` (256 + 4C).
+  Real-world files stay unindexed with linear total scan work, while
+  adversarial nested statements, class bodies, and switch cases promote to
+  hierarchical bitset queries that skip empty spans in constant time.
+  `attach_list_element_comments`, `leading_comments_start`, and
+  `unassign_comments_in` find range bounds via backward-gallop search
+  (`rfind_comment_start`) for L1 locality on short spans and O(log N)
+  worst-case bounds.
+- Cover-grammar conversions in `js/grammar.rs` (`ArrayAssignmentTarget`,
+  `ObjectAssignmentTarget`, `cover_expression_to_binding_pattern`, and
+  `cover_expression_to_binding_element`) unassign only the direct gaps
+  around replaced wrapper nodes (brackets, commas, `=`, `:`, `...`, and
+  unwrapped parentheses) plus any comments provisionally attached by
+  `attach_parenthesized_target_comments` inside the converted span (each
+  unassigned at most once). Comment ownership inside unchanged default
+  initializers, computed property keys, and kept targets is preserved, so
+  nested destructuring defaults with commented bodies stay linear while
+  matching upstream's comment attachment.
 - `reparse_top_level_awaits` puts back the shorthand initializers of the
   first parse that lie outside the source it parsed again in one pass:
   both are in source order, and the stretches parsed again don't overlap.
@@ -164,11 +222,10 @@ Linear time:
 thread has left, retries a source that runs out on a 64 MiB stack, and
 reads one that runs out of that too without parsing it. It gives each
 parse a speculation budget of twice the source's length, and at least
-64 KiB, and reads a source that exceeds it without parsing it. Across the
-370,776 JavaScript and TypeScript files of a local package store, the most
-any file read beyond its position was 0.75 bytes per byte, and no file used
-more than 30% of its budget. On 300 MB of those files, a release build
-parses about 2% slower than the published crate.
+64 KiB, and reads a source that exceeds it without parsing it. Across
+real-world JavaScript and TypeScript files (`lib.dom.d.ts`, `_tsc.js`,
+`lib.es5.d.ts`, `lodash.js`, `react-dom-client.development.js`, `fs.d.ts`),
+release parse times are within ~0.5–3% of the published 0.164.0 crate.
 
 ## Upgrading oxc
 

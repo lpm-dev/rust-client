@@ -5,6 +5,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use oxc_allocator::{Address, Allocator, ArenaVec};
 use oxc_ast::ast::Expression;
 use oxc_span::Span;
+use oxc_syntax::node::NodeId;
 
 use crate::{js::CoverElement, top_level_await::StatementCheckpoint, ts::TypeArgumentLookahead};
 
@@ -52,13 +53,18 @@ pub struct ParserState<'a> {
     /// can build another `ParenthesizedExpression` that starts there, and it records its own.
     pub last_parenthesized: (u32, u32),
 
-    /// Where each walk for a `/*#__PURE__*/` comment started, as the address of the expression
-    /// after the comment, and whether it found a call. Nested `/*#__PURE__*/(` wraps each level's
-    /// expression around one a level inside it walked, so a walk stops at the first start it
-    /// reaches and takes its answer. Each node is then walked at most once. An address can't
-    /// name another node: the arena never frees or reuses one, and no node on a walked path
-    /// changes after its walk.
-    pub pure_walks: FxHashMap<Address, bool>,
+    /// Cached results for `/*#__PURE__*/` walks, keyed by `(address, in_primary)`.
+    /// Entries with `in_primary == false` are recorded only when `primary == Address::DUMMY`
+    /// (so member accesses are allowed throughout); entries with `in_primary == true` are
+    /// recorded at `primary` once reached (so the result is independent of any enclosing
+    /// primary). An address can't name another node: the arena never frees or reuses one, and
+    /// no node on a walked path changes after its walk.
+    pub pure_walks: FxHashMap<(Address, bool), Option<NodeId>>,
+
+    /// Where each walk for a `/*#__NOINLINE__*/` comment started, as the address of the
+    /// parenthesized expression's inner expression, and the start offset of the call it targets.
+    /// Nested `/*#__NOINLINE__*/(` stops at the first cached expression, keeping the walk linear.
+    pub no_inline_walks: FxHashMap<Address, Option<u32>>,
 
     /// Zero outside speculative expression type arguments; otherwise their nesting depth.
     pub type_argument_depth: u32,
@@ -79,6 +85,16 @@ pub struct ParserState<'a> {
     /// Used for error reporting when covering a rest assignment target.
     /// Keyed by the expression start and consumed when checked.
     pub trailing_commas: BTreeMap<u32, Span>,
+
+    /// `invalid_assignment` spans of the array, object and assignment expressions directly inside
+    /// parentheses that `preserve_parens: false` omits, keyed by the expression start and sorted
+    /// by it. Checked when covering a nested assignment target, as in `[([])] = x` and
+    /// `[(a = b)] = x`.
+    ///
+    /// The span is the innermost parentheses around an array or object, or the assignment itself.
+    /// The entries inside parentheses are removed when they close, and those of a statement when
+    /// it ends: neither can be a nested assignment target anymore.
+    pub parenthesized_targets: ArenaVec<'a, (u32, Span)>,
 
     /// Checkpoints of the top-level statements from the first with an `await` identifier on,
     /// when `sourceType` is `unambiguous` and no module syntax has been found yet.
@@ -102,10 +118,12 @@ impl<'a> ParserState<'a> {
             cover_parenthesized: ArenaVec::new_in(&allocator),
             last_parenthesized: (u32::MAX, u32::MAX),
             pure_walks: FxHashMap::default(),
+            no_inline_walks: FxHashMap::default(),
             type_argument_depth: 0,
             type_argument_lookahead: None,
             cover_initialized_name: BTreeMap::new(),
             trailing_commas: BTreeMap::new(),
+            parenthesized_targets: ArenaVec::new_in(&allocator),
             statement_checkpoints: Vec::new(),
             encountered_await_identifier: false,
         }

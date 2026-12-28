@@ -276,12 +276,12 @@ diffy = "0.5"
 shlex = "2"
 
 # OXC parser crates MUST stay pinned to match vendor/oxc_parser/LPM-PATCH.md.
-oxc_allocator = "=0.161.0"
-oxc_ast = "=0.161.0"
-oxc_ast_visit = "=0.161.0"
-oxc_parser = "=0.161.0"
-oxc_span = "=0.161.0"
-oxc_syntax = "=0.161.0"
+oxc_allocator = "=0.164.0"
+oxc_ast = "=0.164.0"
+oxc_ast_visit = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_span = "=0.164.0"
+oxc_syntax = "=0.164.0"
 
 [profile.release]
 opt-level = 3
@@ -370,6 +370,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.jsonschema]
+opt-level = "z"
+
+[profile.release.package.jsonschema-graph]
 opt-level = "z"
 
 [profile.release.package.jsonschema-regex]

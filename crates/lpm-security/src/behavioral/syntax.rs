@@ -1627,6 +1627,14 @@ mod tests {
     /// How long parsing `source`, which is valid, takes on a stack deep
     /// enough for it, with no speculation budget.
     fn time_to_parse(source: String, source_type: SourceType) -> std::time::Duration {
+        time_to_parse_with_options(source, source_type, false)
+    }
+
+    fn time_to_parse_with_options(
+        source: String,
+        source_type: SourceType,
+        build_module_record: bool,
+    ) -> std::time::Duration {
         std::thread::Builder::new()
             .stack_size(512 * 1024 * 1024)
             .spawn(move || {
@@ -1634,6 +1642,7 @@ mod tests {
                 let started = std::time::Instant::now();
                 let parsed = Parser::new(&allocator, &source, source_type)
                     .with_options(ParseOptions {
+                        build_module_record,
                         stack_floor: current_stack_floor().unwrap(),
                         ..ParseOptions::default()
                     })
@@ -1693,8 +1702,8 @@ mod tests {
             "b,".repeat(names)
         );
         let flat = "x;".repeat(source.len() / 2);
-        let resolved = time_to_parse(source, SourceType::mjs());
-        let flat = time_to_parse(flat, SourceType::mjs());
+        let resolved = time_to_parse_with_options(source, SourceType::mjs(), true);
+        let flat = time_to_parse_with_options(flat, SourceType::mjs(), true);
         assert!(
             resolved < flat * 5 + std::time::Duration::from_millis(200),
             "resolved {resolved:?}, flat {flat:?}"
@@ -1707,22 +1716,36 @@ mod tests {
         // and each level must not walk every parenthesis inside it again, even
         // when a pure comment inside a computed key walks in between.
         let depth = 30_000;
-        for source in [
-            format!(
-                "{}a(){};",
-                "/*#__PURE__*/(".repeat(depth),
-                ")".repeat(depth)
+        for (source, source_type) in [
+            (
+                format!(
+                    "{}a(){};",
+                    "/*#__PURE__*/(".repeat(depth),
+                    ")".repeat(depth)
+                ),
+                SourceType::cjs(),
             ),
-            format!(
-                "{}a{};",
-                "/*#__PURE__*/(".repeat(depth),
-                ")[/*#__PURE__*/k()]".repeat(depth)
+            (
+                format!(
+                    "{}a{};",
+                    "/*#__PURE__*/(".repeat(depth),
+                    ")[/*#__PURE__*/k()]".repeat(depth)
+                ),
+                SourceType::cjs(),
+            ),
+            (
+                format!(
+                    "x={}a(){};",
+                    "/*#__PURE__*/(".repeat(depth),
+                    ")!".repeat(depth)
+                ),
+                SourceType::ts(),
             ),
         ] {
             let flat = "x;".repeat(source.len() / 2);
             let end = source[source.len() - 40..].to_owned();
-            let applied = time_to_parse(source, SourceType::cjs());
-            let flat = time_to_parse(flat, SourceType::cjs());
+            let applied = time_to_parse(source, source_type);
+            let flat = time_to_parse(flat, source_type);
             assert!(
                 applied < flat * 5 + std::time::Duration::from_millis(200),
                 "{end}: applied {applied:?}, flat {flat:?}"
@@ -1758,13 +1781,19 @@ mod tests {
                 "x=/*#__PURE__*/(/*#__PURE__*/(a()).b);",
                 SourceType::cjs(),
                 1,
-                2,
+                1,
             ),
             (
                 "x=/*#__PURE__*/<T>/*#__PURE__*/<T>a();",
                 SourceType::ts(),
                 1,
                 2,
+            ),
+            (
+                "x=/*#__PURE__*/<T>/*#__PURE__*/(a().b).c;",
+                SourceType::ts(),
+                1,
+                1,
             ),
         ] {
             let allocator = Allocator::default();
@@ -1831,12 +1860,340 @@ mod tests {
     }
 
     #[test]
+    fn no_inline_comments_on_nested_parentheses_parse_in_linear_time() {
+        let depth = 30_000;
+        let source = format!(
+            "{}a(){};",
+            "/*#__NOINLINE__*/(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let flat = "x;".repeat(source.len() / 2);
+        let applied = time_to_parse(source, SourceType::cjs());
+        let flat = time_to_parse(flat, SourceType::cjs());
+        assert!(
+            applied < flat * 5 + std::time::Duration::from_millis(200),
+            "applied {applied:?}, flat {flat:?}"
+        );
+    }
+
+    #[test]
+    fn comment_attachment_stops_at_stack_floor_on_deep_chains_with_comments() {
+        for (label, source, source_type, expected) in [
+            (
+                "member",
+                format!("x=a/*c*/{};", ".b".repeat(200_000)),
+                SourceType::cjs(),
+                (true, true),
+            ),
+            (
+                "binary",
+                format!("x=a/*c*/{};", "+b".repeat(200_000)),
+                SourceType::cjs(),
+                (true, true),
+            ),
+            (
+                "ts_qualified_name_inner",
+                format!("type T = A/*c*/{};", ".B".repeat(200_000)),
+                SourceType::ts(),
+                (true, true),
+            ),
+            (
+                "ts_qualified_name_outer",
+                format!("type T = A{}/*c*/.B;", ".B".repeat(200_000)),
+                SourceType::ts(),
+                (false, false),
+            ),
+            (
+                "ts_import_type_qualifier",
+                format!("type T = import('m').A/*c*/{};", ".B".repeat(200_000)),
+                SourceType::ts(),
+                (true, true),
+            ),
+            (
+                "jsx_member_expression",
+                format!("const x = <a/*c*/{} />;", ".b".repeat(200_000)),
+                SourceType::tsx(),
+                (true, true),
+            ),
+            (
+                "jsx_member_expression_sibling",
+                format!("const x = <a{} /*c*/ p='1' />;", ".b".repeat(200_000)),
+                SourceType::tsx(),
+                (false, false),
+            ),
+        ] {
+            let parsed = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let allocator = Allocator::default();
+                    let parsed = Parser::new(&allocator, &source, source_type)
+                        .with_options(ParseOptions {
+                            stack_floor: current_stack_floor().unwrap(),
+                            ..ParseOptions::default()
+                        })
+                        .parse();
+                    (parsed.stack_exhausted, parsed.fatal_error)
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(parsed, expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn nested_comment_attachment_and_unassign_take_linear_time() {
+        let nested_stmts = format!(
+            "{}{}{}",
+            "if(a/*c*/&&b){".repeat(8_000),
+            "/**/;".repeat(40_000),
+            "}".repeat(8_000)
+        );
+        let nested_cover = format!(
+            "/*x*/y;{}{}{}=0;",
+            "[".repeat(8_000),
+            "/*c*/a,".repeat(40_000),
+            "]".repeat(8_000)
+        );
+        let nested_cover_pure = format!(
+            "/*x*/y;{}{}{}=0;",
+            "[".repeat(8_000),
+            "a=/*#__PURE__*/f(),".repeat(20_000),
+            "]".repeat(8_000)
+        );
+        let nested_discard = format!(
+            "x={}{}",
+            "(class extends B, f(/*c*/a,".repeat(8_000),
+            "){})".repeat(8_000)
+        );
+        let nested_arrow_default = format!(
+            "{}{}{}",
+            "[a=()=>{".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "}]=b".repeat(2_000)
+        );
+        let nested_fn_default = format!(
+            "{}{}{}",
+            "[a=function(){".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "}]=b".repeat(2_000)
+        );
+        let nested_computed_key = format!(
+            "{}{}{}",
+            "({[f(()=>{".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "})]:a}=b)".repeat(2_000)
+        );
+        let nested_arrow_param_default = format!(
+            "{}{}{}",
+            "([a=()=>{".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "}])=>0;".repeat(2_000)
+        );
+        let nested_paren_target_in_default = format!(
+            "{}{}{}",
+            "[a=()=>{".repeat(2_000),
+            "(b)/*c*/=1;".repeat(4_000),
+            "}]=d".repeat(2_000)
+        );
+        for (label, source) in [
+            ("nested_stmts", nested_stmts),
+            ("nested_cover", nested_cover),
+            ("nested_cover_pure", nested_cover_pure),
+            ("nested_discard", nested_discard),
+            ("nested_arrow_default", nested_arrow_default),
+            ("nested_fn_default", nested_fn_default),
+            ("nested_computed_key", nested_computed_key),
+            ("nested_arrow_param_default", nested_arrow_param_default),
+            (
+                "nested_paren_target_in_default",
+                nested_paren_target_in_default,
+            ),
+        ] {
+            let flat = "x;".repeat(source.len() / 2);
+            let elapsed = time_to_parse(source, SourceType::cjs());
+            let flat = time_to_parse(flat, SourceType::cjs());
+            assert!(
+                elapsed < flat * 10 + std::time::Duration::from_millis(300),
+                "{label}: elapsed {elapsed:?}, flat {flat:?}"
+            );
+        }
+
+        // Invalid nested discarded heritage with inner statement comments must be
+        // bounded by the speculation budget rather than repeatedly unassigning
+        // and re-walking inner bodies.
+        let discarded_heritage = format!(
+            "{}{}{}",
+            "interface I extends f(class{m(){".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "}}){}".repeat(2_000)
+        );
+        let discarded_heritage_single_comment = format!(
+            "{}{}/*c*/;{}",
+            "interface I extends f(class{m(){".repeat(2_000),
+            ";".repeat(8_000),
+            "}}){}".repeat(2_000)
+        );
+        let discarded_decorator = format!(
+            "{}{}{}",
+            "class{@(()=>{".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "})static{}}".repeat(2_000)
+        );
+        for (label, source) in [
+            ("discarded_heritage", discarded_heritage),
+            (
+                "discarded_heritage_single_comment",
+                discarded_heritage_single_comment,
+            ),
+            ("discarded_decorator", discarded_decorator),
+        ] {
+            let budget = parse_speculation_budget(&source);
+            let started = std::time::Instant::now();
+            let parsed = std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let allocator = Allocator::default();
+                    let parsed = Parser::new(&allocator, &source, SourceType::ts())
+                        .with_options(ParseOptions {
+                            stack_floor: current_stack_floor().unwrap(),
+                            speculation_budget: budget,
+                            ..ParseOptions::default()
+                        })
+                        .parse();
+                    (parsed.speculation_budget_exhausted, parsed.fatal_error)
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(parsed, (true, true), "{label}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "{label}: took {elapsed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn comment_ownership_stays_live_across_top_level_await_eof_discards_and_cover_conversions() {
+        use oxc_ast::CommentPlacement;
+        use oxc_ast_visit::Visit;
+        use oxc_semantic::NodeId;
+        use std::collections::HashSet;
+
+        struct LiveNodeIds {
+            ids: HashSet<NodeId>,
+        }
+        impl<'a> Visit<'a> for LiveNodeIds {
+            fn enter_node(&mut self, kind: oxc_ast::AstKind<'a>) {
+                self.ids.insert(kind.node_id());
+            }
+        }
+
+        let assert_all_comment_owners_live = |label: &str,
+                                              source: &str,
+                                              source_type: SourceType|
+         -> Vec<(CommentPlacement, Option<NodeId>)> {
+            let allocator = Allocator::default();
+            let parsed = Parser::new(&allocator, source, source_type).parse();
+            assert!(!parsed.fatal_error, "{label}: unexpected fatal_error");
+            let mut collector = LiveNodeIds {
+                ids: HashSet::new(),
+            };
+            collector.visit_program(&parsed.program);
+            collector.ids.insert(NodeId::ROOT);
+            let mut out = Vec::new();
+            for comment in &parsed.program.comments {
+                let owner = comment.node_id.get();
+                assert!(
+                    owner.is_some_and(|id| collector.ids.contains(&id)),
+                    "{label}: comment {:?} owns dead or missing NodeId {:?}",
+                    comment.span,
+                    owner
+                );
+                out.push((comment.placement, owner));
+            }
+            out
+        };
+
+        // Top-level await reparses must keep `unassigned_comments` accurate and
+        // never panic in debug or leave comments on discarded nodes.
+        for (label, source) in [
+            ("tla_leading_comment", "/*c*/await(a);/*d*/export{};"),
+            (
+                "tla_cover_after_import",
+                "await(0);import 'x';/*1*/[/*2*/a=1]=b;",
+            ),
+            (
+                "tla_cover_before_export",
+                "[/*x*/ a = 1] = await(0); /*c*/ export {};",
+            ),
+            (
+                "tla_duplicate_extends_eof",
+                "await(0);class A extends B,b{}/*c*/",
+            ),
+            (
+                "tla_extends_export_eof",
+                "await (class extends A, B {}); export const y = 1; /* eof */",
+            ),
+        ] {
+            let owners = assert_all_comment_owners_live(label, source, SourceType::unambiguous());
+            assert!(!owners.is_empty(), "{label}");
+        }
+
+        // Non-fatal error-recovery discards at EOF must still unassign comments
+        // from the discarded AST subtree so they attach as Dangling on the live node.
+        for (label, source) in [
+            (
+                "eof_interface_implements",
+                "interface I implements A<[/* c */ number]> {}",
+            ),
+            (
+                "eof_constructor_this_param",
+                "type Foo = new (this: [/* c */ number]) => any",
+            ),
+        ] {
+            let owners = assert_all_comment_owners_live(label, source, SourceType::ts());
+            assert_eq!(owners.len(), 1, "{label}");
+            assert_eq!(owners[0].0, CommentPlacement::Dangling, "{label}");
+        }
+
+        // Parenthesized-target comments inside cover-converted defaults/keys/bodies
+        // must match upstream's Dangling placement rather than keeping provisional Trailing.
+        for (label, source) in [
+            ("cover_default_paren_target", "[a=(b)/*c*/=c]=d;"),
+            ("cover_computed_key_paren_target", "({[(b)/*c*/=c]:a}=d);"),
+            ("cover_arrow_param_paren_target", "([a=(b)/*c*/=c])=>0;"),
+            ("cover_arrow_body_paren_target", "[b=()=>{(a)/*c*/=1;}]=y;"),
+            ("cover_member_paren_target", "[((b)/*c*/=1).x]=x;"),
+        ] {
+            let owners = assert_all_comment_owners_live(label, source, SourceType::ts());
+            assert_eq!(owners.len(), 1, "{label}");
+            assert_eq!(owners[0].0, CommentPlacement::Dangling, "{label}");
+        }
+    }
+
+    #[test]
     fn a_top_level_await_parsed_again_records_its_dynamic_import_once() {
         let allocator = Allocator::default();
         let source = "await\nimport('x');\nexport {};\n";
-        let parsed = Parser::new(&allocator, source, SourceType::unambiguous()).parse();
+        let parsed = Parser::new(&allocator, source, SourceType::unambiguous())
+            .with_options(ParseOptions {
+                build_module_record: true,
+                ..ParseOptions::default()
+            })
+            .parse();
         assert!(parsed.diagnostics.is_empty());
-        assert_eq!(parsed.module_record.dynamic_imports.len(), 1);
+        assert_eq!(
+            parsed
+                .module_record
+                .as_ref()
+                .expect("build_module_record is enabled")
+                .dynamic_imports
+                .len(),
+            1
+        );
     }
 
     #[test]

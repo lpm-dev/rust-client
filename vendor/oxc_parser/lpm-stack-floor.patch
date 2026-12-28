@@ -1,5 +1,683 @@
---- a/src/cursor.rs
-+++ b/src/cursor.rs
+--- a/src/check_pointers.rs	2006-07-24 02:21:28
++++ b/src/check_pointers.rs	2026-12-28 16:43:42
+@@ -66,6 +66,8 @@
+             tokens: _,
+             fatal_error: _,
+             is_flow_language: _,
++            stack_exhausted: _,
++            speculation_budget_exhausted: _,
+         } = ret;
+ 
+         let checker = self.checker();
+--- a/src/comment_attachment/mod.rs	2006-07-24 02:21:28
++++ b/src/comment_attachment/mod.rs	2026-12-28 19:22:37
+@@ -50,7 +50,7 @@
+ use oxc_span::{GetSpan, Span};
+ use oxc_syntax::node::{GetNodeId, NodeId};
+ 
+-use crate::{Kind, ParserConfig as Config, ParserImpl};
++use crate::{Kind, ParserConfig as Config, ParserImpl, lexer::trivia_builder::TriviaBuilder};
+ 
+ pub use walker::CommentAttacher;
+ use walker::{Walker, decorators_before, trailing_prefix_end};
+@@ -79,6 +79,13 @@
+ 
+ impl<'a, C: Config> ParserImpl<'a, C> {
+     #[inline]
++    fn parse_stopped(&self) -> bool {
++        self.fatal_error.is_some()
++            || self.stack_exhausted.get()
++            || self.lexer.speculation_budget_exhausted()
++    }
++
++    #[inline]
+     pub(crate) fn has_assigned_comments(&self) -> bool {
+         let trivia = &self.lexer.trivia_builder;
+         trivia.comments.len() != trivia.unassigned_comments as usize
+@@ -177,6 +184,9 @@
+         element: &T,
+         list: &mut ListComments,
+     ) {
++        if self.parse_stopped() {
++            return;
++        }
+         // Comments before the current token are after the element, and lead the next one.
+         // Others are assigned once the element is complete, so the list has no unassigned
+         // comments unless some precede or are inside this element.
+@@ -208,16 +218,18 @@
+                 && !element.starts_before_span()
+                 && comments[start..end].iter().all(|comment| comment.node_id.get().is_none())
+             {
+-                debug_assert!(comments[end..lexed].iter().all(|c| c.node_id.get().is_some()));
+-                let trivia = &mut self.lexer.trivia_builder;
+-                assign_between_range(&mut trivia.comments, start..end, sibling, node_id);
+-                #[expect(
+-                    clippy::cast_possible_truncation,
+-                    reason = "Comment counts fit within u32"
+-                )]
++                #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+                 {
+-                    trivia.unassigned_comments -= pending as u32;
++                    if let Some(index) = self.lexer.trivia_builder.comment_index.as_deref() {
++                        debug_assert!(!index.unassigned.any_in_range(end as u32, lexed as u32));
++                    } else if lexed - end <= 64 {
++                        debug_assert!(
++                            comments[end..lexed].iter().all(|c| c.node_id.get().is_some())
++                        );
++                    }
+                 }
++                let trivia = &mut self.lexer.trivia_builder;
++                assign_between_range(trivia, start..end, sibling, node_id);
+             } else {
+                 self.attach_list_element_comments(element, list, lexed, pending);
+             }
+@@ -250,23 +262,11 @@
+         let from = list.from;
+         let sibling = list.prev_id;
+         let comments_before = list.comments_before_next as usize;
+-        let comments = &self.lexer.trivia_builder.comments;
+-        let mut inside_end = lexed;
+-        while inside_end > 0 && comments[inside_end - 1].span.start >= span.end {
+-            inside_end -= 1;
+-        }
+-        let mut inside_start = inside_end;
+-        while inside_start > 0 && comments[inside_start - 1].span.start >= span.start {
+-            inside_start -= 1;
+-        }
+-        let mut leading_start = inside_start;
+-        while leading_start > 0 && comments[leading_start - 1].span.start >= from {
+-            leading_start -= 1;
+-        }
+-        let unassigned_leading = comments[leading_start..inside_start]
+-            .iter()
+-            .filter(|comment| comment.node_id.get().is_none())
+-            .count();
++        let trivia = &mut self.lexer.trivia_builder;
++        let inside_end = rfind_comment_start(&trivia.comments, lexed, span.end);
++        let inside_start = rfind_comment_start(&trivia.comments, inside_end, span.start);
++        let leading_start = rfind_comment_start(&trivia.comments, inside_start, from);
++        let unassigned_leading = trivia.count_unassigned_in_range(leading_start, inside_start);
+         if element.starts_before_span() || inside_start > comments_before {
+             // Comments before decorators preceding the span are assigned by walking the enclosing
+             // node. Count them as outside so following elements stay on the fast path.
+@@ -276,16 +276,7 @@
+             }
+         } else if unassigned_leading > 0 {
+             let trivia = &mut self.lexer.trivia_builder;
+-            let assigned = assign_between_range(
+-                &mut trivia.comments,
+-                leading_start..inside_start,
+-                sibling,
+-                node_id,
+-            );
+-            #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+-            {
+-                trivia.unassigned_comments -= assigned as u32;
+-            }
++            assign_between_range(trivia, leading_start..inside_start, sibling, node_id);
+         }
+         // If any other pending comments remain, they are inside the element.
+         if inside_start < inside_end && (pending != unassigned_leading || inside_end != lexed) {
+@@ -295,12 +286,7 @@
+ 
+     /// Assign an unassigned comment.
+     fn assign_comment(&mut self, index: usize, node_id: NodeId, placement: CommentPlacement) {
+-        let trivia = &mut self.lexer.trivia_builder;
+-        let comment = &mut trivia.comments[index];
+-        debug_assert_eq!(comment.node_id.get(), None);
+-        comment.node_id.set(Some(node_id));
+-        comment.placement = placement;
+-        trivia.unassigned_comments -= 1;
++        self.lexer.trivia_builder.mark_assigned(index, node_id, placement);
+     }
+ 
+     /// Assign the unassigned comments in `range` by walking the node `visit` visits, which
+@@ -309,14 +295,17 @@
+     #[inline(never)]
+     fn walk_comments(&mut self, range: Range<usize>, visit: impl FnOnce(&mut Walker<'_, 'a>)) {
+         let trivia = &mut self.lexer.trivia_builder;
+-        let assigned = self.comment_attacher.walk(
+-            &mut trivia.comments,
++        let stack_exhausted = self.comment_attacher.walk(
++            trivia,
+             range,
+             self.source_text,
+             !self.options.preserve_parens,
++            self.options.stack_floor,
+             visit,
+         );
+-        trivia.unassigned_comments -= assigned;
++        if stack_exhausted {
++            self.stop_at_stack_floor();
++        }
+     }
+ 
+     /// Assign comments between the last element of a list and the current token, a separator or
+@@ -375,10 +364,32 @@
+         let trailing =
+             leading_end + comments[leading_end..].partition_point(|c| c.span.start < span.end);
+         let end = comments.len();
+-        self.assign_comments(first..leading_end, target.node_id(), CommentPlacement::Leading);
+-        self.assign_comments(trailing..end, target.node_id(), CommentPlacement::Trailing);
++        self.assign_parenthesized_target_comments(
++            first..leading_end,
++            target.node_id(),
++            CommentPlacement::Leading,
++        );
++        self.assign_parenthesized_target_comments(
++            trailing..end,
++            target.node_id(),
++            CommentPlacement::Trailing,
++        );
+     }
+ 
++    fn assign_parenthesized_target_comments(
++        &mut self,
++        range: Range<usize>,
++        node_id: NodeId,
++        placement: CommentPlacement,
++    ) {
++        for index in range {
++            if self.lexer.trivia_builder.comments[index].node_id.get().is_none() {
++                self.assign_comment(index, node_id, placement);
++                self.lexer.trivia_builder.record_parenthesized_target_comment(index);
++            }
++        }
++    }
++
+     fn assign_comments(
+         &mut self,
+         range: Range<usize>,
+@@ -485,11 +496,7 @@
+     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32 offsets")]
+     fn leading_comments_start(&self) -> u32 {
+         let comments = &self.lexer.trivia_builder.comments;
+-        let mut start = comments.len();
+-        while start > 0 && comments[start - 1].span.start >= self.prev_token_end {
+-            start -= 1;
+-        }
+-        start as u32
++        rfind_comment_start(comments, comments.len(), self.prev_token_end) as u32
+     }
+ 
+     /// Unassign comments in source which is parsed again, or whose nodes are discarded.
+@@ -508,6 +515,39 @@
+         }
+     }
+ 
++    /// Unassign comments in a discarded error-recovery subtree and charge its byte span to
++    /// the speculation budget so nested discards cannot repeatedly re-walk inner comments.
++    #[inline]
++    pub(crate) fn unassign_discarded_comments(&mut self, span: Span) {
++        if self.parse_stopped() {
++            return;
++        }
++        if self.has_assigned_comments() && self.unassign_comments_in(span, false) > 0 {
++            self.lexer.charge_speculation_budget(u64::from(span.size()));
++        }
++    }
++
++    /// Unassign comments provisionally attached by `attach_parenthesized_target_comments`
++    /// inside `span` when an enclosing literal is converted by a cover grammar.
++    #[inline]
++    pub(crate) fn unassign_parenthesized_target_comments(&mut self, span: Span) {
++        if !self.parse_stopped()
++            && self.lexer.trivia_builder.parenthesized_target_comments.is_some()
++        {
++            self.unassign_parenthesized_target_comments_cold(span);
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    fn unassign_parenthesized_target_comments_cold(&mut self, span: Span) {
++        let trivia = &mut self.lexer.trivia_builder;
++        let end = rfind_comment_start(&trivia.comments, trivia.comments.len(), span.end) as u32;
++        let start = rfind_comment_start(&trivia.comments, end as usize, span.start) as u32;
++        trivia.unassign_parenthesized_target_range(start, end);
++    }
++
+     /// Unassign comments in a node which is discarded, except applied annotation comments, when
+     /// the calls and functions which own them are kept.
+     ///
+@@ -521,27 +561,22 @@
+     /// ```
+     #[inline]
+     pub(crate) fn unassign_comments_keeping_annotations(&mut self, span: Span) {
+-        if self.has_assigned_comments() {
++        if !self.parse_stopped() && self.has_assigned_comments() {
+             self.unassign_comments_in(span, true);
+         }
+     }
+ 
+     #[cold]
+     #[inline(never)]
+-    fn unassign_comments_in(&mut self, span: Span, keep_annotations: bool) {
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    fn unassign_comments_in(&mut self, span: Span, keep_annotations: bool) -> u32 {
+         let trivia = &mut self.lexer.trivia_builder;
+-        let start = trivia.comments.partition_point(|comment| comment.span.start < span.start);
+-        for comment in &mut trivia.comments[start..] {
+-            if comment.span.start >= span.end {
+-                break;
+-            }
+-            if comment.node_id.get().is_some()
+-                && !(keep_annotations && (comment.is_pure() || comment.is_no_side_effects()))
+-            {
+-                comment.node_id.set(None);
+-                trivia.unassigned_comments += 1;
+-            }
++        let end = rfind_comment_start(&trivia.comments, trivia.comments.len(), span.end) as u32;
++        let start = rfind_comment_start(&trivia.comments, end as usize, span.start) as u32;
++        if start >= end {
++            return 0;
+         }
++        trivia.unassign_range(start, end, keep_annotations)
+     }
+ 
+     /// Unassign comments assigned after a checkpoint, whose owners may be discarded.
+@@ -561,22 +596,13 @@
+     /// ```
+     #[cold]
+     #[inline(never)]
+-    pub(crate) fn rewind_comments(&mut self, prev_token_end: u32, token_start: u32) {
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn rewind_comments(&mut self, prev_token_end: u32, token_start: u32) -> u32 {
+         let trivia = &mut self.lexer.trivia_builder;
+-        for comment in trivia
++        let start = trivia
+             .comments
+-            .iter_mut()
+-            .rev()
+-            .take_while(|comment| comment.span.start >= prev_token_end)
+-        {
+-            if comment.node_id.get().is_some()
+-                && (comment.span.start >= token_start
+-                    || comment.placement != CommentPlacement::Trailing)
+-            {
+-                comment.node_id.set(None);
+-                trivia.unassigned_comments += 1;
+-            }
+-        }
++            .partition_point(|comment| comment.span.start < prev_token_end) as u32;
++        trivia.rewind_assigned_comments(start, token_start)
+     }
+ 
+     pub(crate) fn comment_checkpoint(&self) -> CommentCheckpoint {
+@@ -597,9 +623,18 @@
+     /// /* @__PURE__ */ -> None (pending) -> eligible for the enclosing walk
+     /// ```
+     pub(crate) fn discard_comments(&mut self, checkpoint: CommentCheckpoint) {
+-        if self.assigned_comments_count() != checkpoint.assigned_comments {
+-            self.rewind_comments(checkpoint.prev_token_end, checkpoint.token_start);
++        if self.parse_stopped() {
++            return;
+         }
++        if self.assigned_comments_count() != checkpoint.assigned_comments
++            && self.rewind_comments(checkpoint.prev_token_end, checkpoint.token_start) > 0
++        {
++            let discarded = self
++                .prev_token_end
++                .max(self.cur_token().start())
++                .saturating_sub(checkpoint.token_start);
++            self.lexer.charge_speculation_budget(u64::from(discarded));
++        }
+     }
+ 
+     /// Restore the comment state before the current token, after resuming parsing at it with the
+@@ -681,36 +716,107 @@
+     )
+ }
+ 
++/// Find the first index in `0..end` whose comment starts at or after `target`,
++/// checking the tail linearly for L1 locality before galloping backwards.
++#[inline]
++fn rfind_comment_start(comments: &[Comment], end: usize, target: u32) -> usize {
++    let mut i = end;
++    let linear_floor = end.saturating_sub(4);
++    while i > linear_floor && comments[i - 1].span.start >= target {
++        i -= 1;
++    }
++    if i == 0 || comments[i - 1].span.start < target {
++        return i;
++    }
++    rfind_comment_start_gallop(comments, i, target)
++}
++
++#[cold]
++#[inline(never)]
++fn rfind_comment_start_gallop(comments: &[Comment], mut hi: usize, target: u32) -> usize {
++    let mut step = 4usize;
++    while hi > 0 && comments[hi - 1].span.start >= target {
++        let lo = hi.saturating_sub(step);
++        if lo == 0 || comments[lo - 1].span.start < target {
++            return lo + comments[lo..hi].partition_point(|c| c.span.start < target);
++        }
++        hi = lo;
++        step = step.saturating_mul(2);
++    }
++    hi
++}
++
+ /// Assign all unassigned comments in `range` between a list element with ID `sibling` and one
+-/// with ID `node_id`. Returns the number of comments assigned.
++/// with ID `node_id`.
++#[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+ fn assign_between_range(
+-    comments: &mut [Comment],
++    trivia: &mut TriviaBuilder<'_>,
+     range: Range<usize>,
+     sibling: Option<NodeId>,
+     node_id: NodeId,
+-) -> usize {
++) {
+     let trailing_end = match sibling {
+-        Some(_) => trailing_prefix_end(comments, range.clone()),
++        Some(_) => trailing_prefix_end(&trivia.comments, range.clone()),
+         None => range.start,
+     };
+-    let mut assigned = 0;
+-    if let Some(sibling) = sibling {
+-        for comment in &mut comments[range.start..trailing_end] {
++    if trivia.comment_index.is_none() {
++        let mut assigned = 0u32;
++        let mut resume_at = None;
++        for offset in 0..range.len() {
++            let index = range.start + offset;
++            let comment = &mut trivia.comments[index];
+             if comment.node_id.get().is_none() {
+-                comment.node_id.set(Some(sibling));
+-                comment.placement = CommentPlacement::Trailing;
++                if let Some(sibling) = sibling
++                    && index < trailing_end
++                {
++                    comment.node_id.set(Some(sibling));
++                    comment.placement = CommentPlacement::Trailing;
++                } else {
++                    comment.node_id.set(Some(node_id));
++                    comment.placement = CommentPlacement::Leading;
++                }
+                 assigned += 1;
++            } else if trivia.record_wasted_comment_scan() {
++                resume_at = Some(index + 1);
++                break;
+             }
+         }
++        trivia.unassigned_comments -= assigned;
++        let Some(resume_start) = resume_at else {
++            return;
++        };
++        trivia.ensure_comment_index();
++        assign_between_range_indexed(trivia, resume_start..range.end, trailing_end, sibling, node_id);
++        return;
+     }
+-    for comment in &mut comments[trailing_end..range.end] {
+-        if comment.node_id.get().is_none() {
+-            comment.node_id.set(Some(node_id));
+-            comment.placement = CommentPlacement::Leading;
+-            assigned += 1;
++    assign_between_range_indexed(trivia, range, trailing_end, sibling, node_id);
++}
++
++#[cold]
++#[inline(never)]
++#[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++fn assign_between_range_indexed(
++    trivia: &mut TriviaBuilder<'_>,
++    range: Range<usize>,
++    trailing_end: usize,
++    sibling: Option<NodeId>,
++    node_id: NodeId,
++) {
++    let mut cursor = range.start as u32;
++    let end = range.end as u32;
++    while let Some(idx) =
++        trivia.comment_index.as_deref().unwrap().unassigned.first_in_range(cursor, end)
++    {
++        let index = idx as usize;
++        if let Some(sibling) = sibling
++            && index < trailing_end
++        {
++            trivia.mark_assigned(index, sibling, CommentPlacement::Trailing);
++        } else {
++            trivia.mark_assigned(index, node_id, CommentPlacement::Leading);
+         }
++        cursor = idx + 1;
+     }
+-    assigned
+ }
+ 
+ /// A node in a list without separators, which owns the comments before it.
+--- a/src/comment_attachment/walker.rs	2006-07-24 02:21:28
++++ b/src/comment_attachment/walker.rs	2026-12-28 19:22:37
+@@ -8,8 +8,10 @@
+         AssignmentTarget, BindingPattern, BindingProperty, BlockStatement, Class, ClassBody,
+         ClassElement, Declaration, Decorator, ExportDefaultDeclarationKind, Expression,
+         FormalParameter, FormalParameters, Function, FunctionBody, JSXAttributeItem, JSXChild,
+-        ObjectPropertyKind, PropertyKey, Statement, SwitchCase, TSInterfaceBody, TSSignature,
+-        TSTemplateLiteralType, TSThisParameter, TSType, TSTypeAnnotation,
++        JSXMemberExpression, JSXMemberExpressionObject, ObjectPropertyKind, PropertyKey, Statement,
++        SwitchCase, TSImportTypeQualifiedName, TSImportTypeQualifier, TSInterfaceBody,
++        TSNamespaceDeclaration, TSNamespaceDeclarationBody, TSQualifiedName, TSSignature,
++        TSTemplateLiteralType, TSThisParameter, TSType, TSTypeAnnotation, TSTypeName,
+         TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateLiteral,
+         VariableDeclarator,
+     },
+@@ -22,6 +24,8 @@
+     scope::ScopeFlags,
+ };
+ 
++use crate::lexer::trivia_builder::TriviaBuilder;
++
+ const INLINE_PENDING: usize = 64;
+ const INLINE_FRAMES: usize = 32;
+ 
+@@ -34,33 +38,61 @@
+ 
+ impl CommentAttacher {
+     /// Assign the unassigned comments in `range` by walking the node `visit` visits, which
+-    /// contains them. Returns the number of comments assigned.
++    /// contains them. Returns whether the walker stopped at `stack_floor`.
+     #[inline]
+     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32 offsets")]
+     pub(super) fn walk<'a>(
+         &mut self,
+-        comments: &mut [Comment],
++        trivia: &mut TriviaBuilder<'a>,
+         range: Range<usize>,
+         source_text: &str,
+         allow_paren_before_comma: bool,
++        stack_floor: usize,
+         visit: impl FnOnce(&mut Walker<'_, 'a>),
+-    ) -> u32 {
++    ) -> bool {
+         let mut pending = BufferedVec::<&mut Vec<u32>, INLINE_PENDING>::new(&mut self.pending);
+-        for index in range {
+-            if comments[index].node_id.get().is_none() {
+-                pending.push(index as u32);
++        if trivia.comment_index.is_none() {
++            let mut promote_from = None;
++            for offset in 0..range.len() {
++                let index = range.start + offset;
++                if trivia.comments[index].node_id.get().is_none() {
++                    pending.push(index as u32);
++                } else if trivia.record_wasted_comment_scan() {
++                    promote_from = Some(index + 1);
++                    break;
++                }
+             }
++            if let Some(next_start) = promote_from {
++                trivia.ensure_comment_index().unassigned.for_each_in_range(
++                    next_start as u32,
++                    range.end as u32,
++                    |index| pending.push(index),
++                );
++            }
++        } else {
++            trivia.comment_index.as_deref().unwrap().unassigned.for_each_in_range(
++                range.start as u32,
++                range.end as u32,
++                |index| pending.push(index),
++            );
+         }
+         let pending = pending.as_slice();
+         if pending.is_empty() {
+-            return 0;
++            return false;
+         }
+-        let assigned = pending.len() as u32;
+-        let mut walker =
+-            Walker::new(comments, pending, &mut self.frames, source_text, allow_paren_before_comma);
++        let mut walker = Walker::new(
++            &mut trivia.comments,
++            pending,
++            &mut self.frames,
++            source_text,
++            allow_paren_before_comma,
++            stack_floor,
++        );
+         visit(&mut walker);
++        let stack_exhausted = walker.stack_exhausted;
+         walker.finish();
+-        assigned
++        trivia.mark_assigned_after_walk(pending);
++        stack_exhausted
+     }
+ }
+ 
+@@ -94,6 +126,11 @@
+     allow_paren_before_comma: bool,
+     /// Depth of the current node. Only children of the innermost frame's node can own comments.
+     depth: u32,
++    /// Lowest stack address the walker may descend below before stopping,
++    /// set to `usize::MAX` once exhausted so a single comparison checks both.
++    stop_below: usize,
++    /// Whether the walker stopped because the stack pointer crossed `stack_floor`.
++    stack_exhausted: bool,
+ }
+ 
+ impl<'w> Walker<'w, '_> {
+@@ -104,6 +141,7 @@
+         frames_overflow: &'w mut Vec<Frame>,
+         source_text: &'w str,
+         allow_paren_before_comma: bool,
++        stack_floor: usize,
+     ) -> Self {
+         let next_start =
+             pending.first().map_or(u32::MAX, |&index| comments[index as usize].span.start);
+@@ -126,9 +164,28 @@
+             allow_paren_before_comma,
+             depth: 0,
+             pending_this_param: None,
++            stop_below: stack_floor,
++            stack_exhausted: false,
+         }
+     }
+ 
++    #[inline]
++    fn below_stack_floor(&mut self) -> bool {
++        let marker = 0u8;
++        if (&raw const marker).addr() < self.stop_below {
++            return self.mark_stack_exhausted();
++        }
++        false
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn mark_stack_exhausted(&mut self) -> bool {
++        self.stop_below = usize::MAX;
++        self.stack_exhausted = true;
++        true
++    }
++
+     fn finish(mut self) {
+         self.assign_rest(self.frame);
+         while let Some(frame) = self.frames.pop() {
+@@ -138,6 +195,9 @@
+ 
+     /// Visit a child of the innermost frame's node. Returns whether it contains pending comments.
+     fn child(&mut self, node_id: NodeId, span: Span) -> bool {
++        if self.below_stack_floor() {
++            return false;
++        }
+         if self.frame.cursor == self.frame.end {
+             return false;
+         }
+@@ -168,6 +228,9 @@
+     /// as if the statement started at the decorator. Returns whether the decorator contains
+     /// pending comments.
+     fn decorator_before_statement(&mut self, decorator: &Decorator<'_>, statement: NodeId) -> bool {
++        if self.below_stack_floor() {
++            return false;
++        }
+         if self.frame.cursor == self.frame.end {
+             return false;
+         }
+@@ -255,13 +318,17 @@
+ 
+     #[inline]
+     fn frame_exhausted(&self) -> bool {
+-        self.depth > self.frame.depth
++        self.stack_exhausted
++            || self.depth > self.frame.depth
+             || (self.depth == self.frame.depth && self.frame.cursor == self.frame.end)
+     }
+ 
+     /// Visit a node without walking it unless it contains pending comments.
+     #[inline]
+     fn enter_pruned(&mut self, node_id: NodeId, span: Span) -> bool {
++        if self.below_stack_floor() {
++            return false;
++        }
+         if self.depth == self.frame.depth {
+             self.frame.cursor < self.frame.end && self.child(node_id, span)
+         } else {
+@@ -703,13 +770,41 @@
+         visit_jsx_children, visit_jsx_child, JSXChild;
+     }
+ 
++    fn visit_ts_type_name(&mut self, it: &TSTypeName<'a>) {
++        if !self.below_stack_floor() {
++            walk::walk_ts_type_name(self, it);
++        }
++    }
++
++    fn visit_jsx_member_expression_object(&mut self, it: &JSXMemberExpressionObject<'a>) {
++        if !self.below_stack_floor() {
++            walk::walk_jsx_member_expression_object(self, it);
++        }
++    }
++
++    fn visit_ts_import_type_qualifier(&mut self, it: &TSImportTypeQualifier<'a>) {
++        if !self.below_stack_floor() {
++            walk::walk_ts_import_type_qualifier(self, it);
++        }
++    }
++
++    fn visit_ts_namespace_declaration_body(&mut self, it: &TSNamespaceDeclarationBody<'a>) {
++        if !self.below_stack_floor() {
++            walk::walk_ts_namespace_declaration_body(self, it);
++        }
++    }
++
+     prune! {
+         visit_expression, walk_expression, Expression;
+         visit_binding_pattern, walk_binding_pattern, BindingPattern;
+         visit_object_property_kind, walk_object_property_kind, ObjectPropertyKind;
+         visit_class_element, walk_class_element, ClassElement;
+         visit_jsx_child, walk_jsx_child, JSXChild;
++        visit_jsx_member_expression, walk_jsx_member_expression, JSXMemberExpression;
+         visit_ts_type, walk_ts_type, TSType;
++        visit_ts_qualified_name, walk_ts_qualified_name, TSQualifiedName;
++        visit_ts_import_type_qualified_name, walk_ts_import_type_qualified_name, TSImportTypeQualifiedName;
++        visit_ts_namespace_declaration, walk_ts_namespace_declaration, TSNamespaceDeclaration;
+         visit_ts_signature, walk_ts_signature, TSSignature;
+         visit_argument, walk_argument, Argument;
+         visit_array_expression_element, walk_array_expression_element, ArrayExpressionElement;
+--- a/src/cursor.rs	2006-07-24 02:21:28
++++ b/src/cursor.rs	2026-12-28 16:43:42
 @@ -1,12 +1,14 @@
  //! Token cursor: reading, consuming, expecting and re-lexing the current token,
  //! and checkpoints for backtracking.
@@ -16,7 +694,7 @@
      lexer::{Kind, LexerCheckpoint, Token, cold_branch},
  };
  
-@@ -137,13 +139,87 @@
+@@ -140,13 +142,87 @@
          if self.token.escaped() && kind.is_any_keyword() {
              self.report_escaped_keyword(self.token.span());
          }
@@ -68,7 +746,7 @@
 +
 +    #[cold]
 +    #[inline(never)]
-+    fn stop_at_stack_floor(&mut self) {
++    pub(crate) fn stop_at_stack_floor(&mut self) {
 +        self.stack_exhausted.set(true);
 +        self.lexer.stop_before_every_token();
 +        self.set_fatal_error(diagnostics::stack_exhausted(self.token.span()));
@@ -104,7 +782,7 @@
          self.prev_token_end = self.token.end();
          self.token = self.lexer.next_jsx_child();
      }
-@@ -199,6 +275,9 @@
+@@ -202,6 +278,9 @@
          if self.token.escaped() && self.token.kind().is_any_keyword() {
              self.report_escaped_keyword(self.token.span());
          }
@@ -114,7 +792,7 @@
          self.prev_token_end = self.token.end();
          self.token = next;
      }
-@@ -292,6 +371,7 @@
+@@ -285,6 +364,7 @@
  
      /// Move to the next token, lexing it as a JSX attribute value.
      pub(crate) fn advance_for_jsx_attribute_value(&mut self) {
@@ -122,9 +800,9 @@
          self.prev_token_end = self.token.end();
          self.token = self.lexer.next_jsx_attribute_value();
      }
---- a/src/diagnostics.rs
-+++ b/src/diagnostics.rs
-@@ -94,6 +94,16 @@
+--- a/src/diagnostics.rs	2006-07-24 02:21:28
++++ b/src/diagnostics.rs	2026-12-28 16:42:57
+@@ -95,6 +95,16 @@
          OxcDiagnostic::error(MAX_LEN_ERROR)
      };
  
@@ -141,8 +819,8 @@
      file_appears_to_be_binary() => {
          ts_error("1490", "File appears to be binary.")
      };
---- a/src/js/arrow.rs
-+++ b/src/js/arrow.rs
+--- a/src/js/arrow.rs	2006-07-24 02:21:28
++++ b/src/js/arrow.rs	2026-12-28 18:17:45
 @@ -185,6 +185,7 @@
                  }
                  let expression = Expression::new_identifier(span, name, self);
@@ -162,9 +840,36 @@
              self.deferred_script_errors.truncate(deferred_script_errors_len);
              if !had_module_syntax {
                  self.module_record_builder.unset_module_syntax();
---- a/src/js/cover.rs
-+++ b/src/js/cover.rs
-@@ -797,15 +797,31 @@
+@@ -785,7 +786,7 @@
+         if let Some(this_param) = this_param {
+             // const x = (this: number) => {};
+             self.error(diagnostics::ts_arrow_function_this_parameter(this_param.span));
+-            self.unassign_comments(this_param.span);
++            self.unassign_discarded_comments(this_param.span);
+         }
+ 
+         let return_type = if self.is_ts { self.parse_ts_return_type_annotation() } else { None };
+--- a/src/js/cover.rs	2006-07-24 02:21:28
++++ b/src/js/cover.rs	2026-12-28 18:17:45
+@@ -363,7 +363,7 @@
+                     self.parse_ts_type_annotation();
+                     let span = self.end_span(start);
+                     self.error(diagnostics::ts_arrow_function_this_parameter(span));
+-                    self.unassign_comments(span);
++                    self.unassign_discarded_comments(span);
+                     if !self.at(Kind::RParen) {
+                         self.expect(Kind::Comma);
+                     }
+@@ -664,7 +664,7 @@
+                     {
+                         // `(this) => …`
+                         self.error(diagnostics::ts_arrow_function_this_parameter(this.span));
+-                        self.unassign_comments(this.span);
++                        self.unassign_discarded_comments(this.span);
+                         return None;
+                     }
+                     return Some(self.fatal_error(error));
+@@ -795,12 +795,14 @@
          // Record where the innermost expression starts, which is what an enclosing check
          // finds: inner parentheses leave no node without `preserve_parens`, and an assignment
          // target drops them in `((a)) = b`.
@@ -179,6 +884,10 @@
 +            self.state.last_parenthesized = (start, innermost);
              Expression::new_parenthesized_expression(self.end_span(start), expression, self)
          } else {
+             let target_span = match &expression {
+@@ -821,6 +823,20 @@
+                 targets.push((expression_start, span));
+             }
              expression
 +        }
 +    }
@@ -197,26 +906,67 @@
          }
      }
  
---- a/src/js/expression.rs
-+++ b/src/js/expression.rs
-@@ -1,7 +1,7 @@
- use std::num::NonZeroU32;
- 
- use cow_utils::CowUtils;
--use oxc_allocator::{ArenaBox, ArenaVec, GetAllocator};
-+use oxc_allocator::{Address, ArenaBox, ArenaVec, GetAddress, GetAllocator};
- use oxc_ast::ast::*;
- use oxc_data_structures::buffered_vec::BufferedVec;
- #[cfg(feature = "regular_expression")]
+--- a/src/js/expression.rs	2006-07-24 02:21:28
++++ b/src/js/expression.rs	2026-12-28 18:17:45
 @@ -9,6 +9,7 @@
  use oxc_span::{GetSpan, Span};
  use oxc_str::{Ident, JSStr, Str};
- use oxc_syntax::precedence::Precedence;
+ use oxc_syntax::{node::NodeId, precedence::Precedence};
 +use rustc_hash::FxHashMap;
  
  use super::{
      grammar::CoverGrammar,
-@@ -414,6 +415,8 @@
+@@ -368,15 +369,41 @@
+         {
+             return;
+         }
+-        let call = match expr.get_inner_expression() {
+-            Expression::CallExpression(call) => call,
+-            Expression::ChainExpression(chain) => {
+-                let ChainElement::CallExpression(call) = &chain.expression else { return };
+-                call
++        let start_addr = expr.address();
++        let target = Self::no_inline_target_call_start(expr, &self.state.no_inline_walks);
++        self.state.no_inline_walks.insert(start_addr, target);
++        if let Some(call_start) = target {
++            self.lexer.trivia_builder.comments[index].attached_to = call_start;
++        }
++    }
++
++    /// Walks down parenthesized and TS wrappers in a loop, stopping at any expression an earlier
++    /// `/*#__NOINLINE__*/` walk already resolved.
++    fn no_inline_target_call_start(
++        mut expr: &Expression<'a>,
++        walked: &FxHashMap<Address, Option<u32>>,
++    ) -> Option<u32> {
++        loop {
++            if let Some(&target) = walked.get(&expr.address()) {
++                return target;
+             }
+-            _ => return,
+-        };
+-        self.lexer.trivia_builder.comments[index].attached_to = call.span.start;
++            expr = match expr {
++                Expression::ParenthesizedExpression(e) => &e.expression,
++                Expression::TSAsExpression(e) => &e.expression,
++                Expression::TSSatisfiesExpression(e) => &e.expression,
++                Expression::TSInstantiationExpression(e) => &e.expression,
++                Expression::TSNonNullExpression(e) => &e.expression,
++                Expression::TSTypeAssertion(e) => &e.expression,
++                Expression::CallExpression(call) => return Some(call.span.start),
++                Expression::ChainExpression(chain) => {
++                    let ChainElement::CallExpression(call) = &chain.expression else {
++                        return None;
++                    };
++                    return Some(call.span.start);
++                }
++                _ => return None,
++            };
++        }
+     }
+ 
+     fn parse_parenthesized_expression(&mut self) -> Expression<'a> {
+@@ -448,6 +475,8 @@
          }
  
          if self.options.preserve_parens {
@@ -225,92 +975,83 @@
              Expression::new_parenthesized_expression(self.end_span(start), expression, self)
          } else {
              expression
-@@ -1948,7 +1951,10 @@
-         comments: (u32, NonZeroU32),
+@@ -1900,7 +1929,15 @@
          expr: &mut Expression<'a>,
+         primary: Address,
      ) {
--        if Self::set_pure_on_call_or_new_expr(expr) {
+-        if let Some(node_id) = Self::set_pure_on_call_or_new_expr(expr, primary) {
 +        let start = expr.address();
-+        let applied = Self::set_pure_on_call_or_new_expr(expr, &self.state.pure_walks);
-+        self.state.pure_walks.insert(start, applied);
-+        if applied {
++        let (node_id, reached_primary) =
++            Self::set_pure_on_call_or_new_expr(expr, primary, &self.state.pure_walks);
++        if primary == Address::DUMMY {
++            self.state.pure_walks.insert((start, false), node_id);
++        } else if reached_primary {
++            self.state.pure_walks.insert((primary, true), node_id);
++        }
++        if let Some(node_id) = node_id {
              self.lexer.trivia_builder.mark_pure_comments_applied(comments);
+             self.attach_annotation_comments(comments.0, comments.1.get(), node_id);
          }
-     }
-@@ -1965,34 +1971,49 @@
-         }
-     }
- 
--    fn set_pure_on_call_or_new_expr(expr: &mut Expression<'a>) -> bool {
--        match expr.get_inner_expression_mut() {
--            Expression::CallExpression(call_expr) => {
--                call_expr.pure = true;
--                true
-+    /// Walks down wrappers and a member chain in a loop: the parser reads a chain without
-+    /// recursing, so recursing once per member here could overflow the stack. Reaching an
-+    /// expression an earlier walk started at, it takes that walk's answer from `walked`.
+@@ -1936,19 +1973,27 @@
+     /// accesses: `/* #__PURE__ */ (a().b)` must not mark `a()`. Identify the primary by
+     /// address so the same boundary works with `preserve_parens: false`.
+     /// <https://github.com/javascript-compiler-hints/compiler-notations-spec/blob/main/pure-notation/pure-notation-spec.md>
+-    fn set_pure_on_call_or_new_expr(expr: &mut Expression<'a>, primary: Address) -> Option<NodeId> {
 +    fn set_pure_on_call_or_new_expr(
-+        mut expr: &mut Expression<'a>,
-+        walked: &FxHashMap<Address, bool>,
-+    ) -> bool {
-+        loop {
-+            if let Some(&applied) = walked.get(&expr.address()) {
-+                return applied;
-             }
--            Expression::NewExpression(new_expr) => {
--                new_expr.pure = true;
--                true
--            }
--            expr @ match_member_expression!(Expression) => {
--                Self::set_pure_on_call_or_new_expr(expr.to_member_expression_mut().object_mut())
--            }
--            Expression::ChainExpression(chain_expr) => match &mut chain_expr.expression {
--                ChainElement::CallExpression(call_expr) => {
-+            expr = match expr {
-+                Expression::ParenthesizedExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSAsExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSSatisfiesExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSInstantiationExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSNonNullExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSTypeAssertion(wrapper) => &mut wrapper.expression,
-+                Expression::CallExpression(call_expr) => {
++        expr: &mut Expression<'a>,
++        primary: Address,
++        walked: &FxHashMap<(Address, bool), Option<NodeId>>,
++    ) -> (Option<NodeId>, bool) {
+         let mut expr = expr;
+         let mut in_primary = false;
+         loop {
+-            in_primary |= expr.address() == primary;
++            let addr = expr.address();
++            in_primary |= primary != Address::DUMMY && addr == primary;
++            if let Some(&target) = walked.get(&(addr, in_primary)) {
++                return (target, in_primary);
++            }
+             expr = match expr {
+                 Expression::CallExpression(call_expr) => {
                      call_expr.pure = true;
--                    true
-+                    return true;
+-                    return Some(call_expr.node_id());
++                    return (Some(call_expr.node_id()), in_primary);
                  }
--                element @ match_member_expression!(ChainElement) => {
--                    Self::set_pure_on_call_or_new_expr(
--                        element.to_member_expression_mut().object_mut(),
--                    )
-+                Expression::NewExpression(new_expr) => {
-+                    new_expr.pure = true;
-+                    return true;
+                 Expression::NewExpression(new_expr) => {
+                     new_expr.pure = true;
+-                    return Some(new_expr.node_id());
++                    return (Some(new_expr.node_id()), in_primary);
                  }
--                ChainElement::TSNonNullExpression(non_null_expr) => {
--                    Self::set_pure_on_call_or_new_expr(&mut non_null_expr.expression)
-+                expr @ match_member_expression!(Expression) => {
-+                    expr.to_member_expression_mut().object_mut()
-                 }
--            },
--            _ => false,
-+                Expression::ChainExpression(chain_expr) => match &mut chain_expr.expression {
-+                    ChainElement::CallExpression(call_expr) => {
-+                        call_expr.pure = true;
-+                        return true;
-+                    }
-+                    element @ match_member_expression!(ChainElement) => {
-+                        element.to_member_expression_mut().object_mut()
-+                    }
-+                    ChainElement::TSNonNullExpression(non_null_expr) => {
-+                        &mut non_null_expr.expression
-+                    }
-+                },
-+                _ => return false,
-+            };
+                 expr @ match_member_expression!(Expression) if !in_primary => {
+                     expr.to_member_expression_mut().object_mut()
+@@ -1956,7 +2001,7 @@
+                 Expression::ChainExpression(chain_expr) => match &mut chain_expr.expression {
+                     ChainElement::CallExpression(call_expr) => {
+                         call_expr.pure = true;
+-                        return Some(call_expr.node_id());
++                        return (Some(call_expr.node_id()), in_primary);
+                     }
+                     element @ match_member_expression!(ChainElement) if !in_primary => {
+                         element.to_member_expression_mut().object_mut()
+@@ -1964,7 +2009,7 @@
+                     ChainElement::TSNonNullExpression(non_null_expr) => {
+                         &mut non_null_expr.expression
+                     }
+-                    _ => return None,
++                    _ => return (None, in_primary),
+                 },
+                 // Step through one wrapper at a time, so the walk cannot skip past the primary
+                 // (`(a().b)!.c`).
+@@ -1974,7 +2019,7 @@
+                 Expression::TSInstantiationExpression(e) => &mut e.expression,
+                 Expression::TSNonNullExpression(e) => &mut e.expression,
+                 Expression::TSTypeAssertion(e) => &mut e.expression,
+-                _ => return None,
++                _ => return (None, in_primary),
+             };
          }
      }
- 
-@@ -2260,8 +2281,10 @@
+@@ -2255,8 +2300,10 @@
              }
          } else {
              let is_valid = match expr {
@@ -323,12 +1064,10 @@
              };
              if is_valid {
                  return;
-@@ -2269,6 +2292,19 @@
-             diagnostics::decorator_expression_not_parenthesized(expr.span())
-         };
+@@ -2266,13 +2313,26 @@
          self.error(error);
-+    }
-+
+     }
+ 
 +    /// `Expression::is_decorator_member_expression` in a loop: the parser reads a member chain
 +    /// without recursing, so recursing once per member here could overflow the stack.
 +    fn is_decorator_member_expression(mut expr: &Expression<'a>) -> bool {
@@ -340,12 +1079,35 @@
 +                _ => return false,
 +            };
 +        }
++    }
++
+     pub(crate) fn report_decorators_not_valid_here(
+         &mut self,
+         decorators: ArenaVec<'a, Decorator<'a>>,
+     ) {
+         for decorator in decorators {
+             self.error(diagnostics::decorators_are_not_valid_here(decorator.span));
+-            self.unassign_comments(decorator.span);
++            self.unassign_discarded_comments(decorator.span);
+         }
      }
  
-     fn is_yield_expression(&mut self) -> bool {
---- a/src/js/grammar.rs
-+++ b/src/js/grammar.rs
-@@ -14,6 +14,11 @@
+--- a/src/js/grammar.rs	2006-07-24 02:21:28
++++ b/src/js/grammar.rs	2026-12-28 19:22:37
+@@ -8,12 +8,24 @@
+ use super::cover::{Cover, CoverCheck, CoverElement};
+ use crate::{ParserConfig as Config, ParserImpl, diagnostics};
+ 
++#[inline]
++fn unassign_gap<C: Config>(p: &mut ParserImpl<'_, C>, start: u32, end: u32) {
++    if start < end {
++        p.unassign_comments_keeping_annotations(Span::new(start, end));
++    }
++}
++
+ pub trait CoverGrammar<'a, T, C: Config>: Sized {
+     fn cover(value: T, p: &mut ParserImpl<'a, C>) -> Self;
+ }
  
  impl<'a, C: Config> CoverGrammar<'a, Expression<'a>, C> for AssignmentTarget<'a> {
      fn cover(expr: Expression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
@@ -357,7 +1119,7 @@
          match expr {
              Expression::ArrayExpression(array_expr) => {
                  let pat = ArrayAssignmentTarget::cover(array_expr.unbox(), p);
-@@ -30,6 +35,10 @@
+@@ -30,6 +42,10 @@
  
  impl<'a, C: Config> CoverGrammar<'a, Expression<'a>, C> for SimpleAssignmentTarget<'a> {
      fn cover(expr: Expression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
@@ -368,7 +1130,192 @@
          match expr {
              Expression::Identifier(ident) => {
                  SimpleAssignmentTarget::AssignmentTargetIdentifier(ident)
-@@ -308,6 +317,12 @@
+@@ -44,7 +60,12 @@
+                     Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
+                         p.fatal_error(diagnostics::invalid_assignment(span))
+                     }
+-                    expr => SimpleAssignmentTarget::cover(expr, p),
++                    expr => {
++                        let inner_span = expr.span();
++                        unassign_gap(p, span.start, inner_span.start);
++                        unassign_gap(p, inner_span.end, span.end);
++                        SimpleAssignmentTarget::cover(expr, p)
++                    }
+                 }
+             }
+             Expression::TSAsExpression(expr) => match expr.expression.get_inner_expression() {
+@@ -99,9 +120,8 @@
+     // would otherwise carry this body's large stack frame + callee-saved spills on every call.
+     #[inline(never)]
+     fn cover(expr: ArrayExpression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
+-        // Comments may be assigned to elements discarded by the conversion. Calls and functions
+-        // are moved to the target, so annotation comments keep their owners.
+-        p.unassign_comments_keeping_annotations(expr.span);
++        let array_span = expr.span;
++        p.unassign_parenthesized_target_comments(array_span);
+         let len = expr.elements.len();
+         // A final spread becomes `rest`, so it needs no slot in `elements`.
+         let capacity = len
+@@ -111,8 +131,11 @@
+             ));
+         let mut elements = ArenaVec::with_capacity_in(capacity, p);
+         let mut rest = None;
++        let mut cursor = array_span.start;
+ 
+         for (i, elem) in expr.elements.into_iter().enumerate() {
++            let elem_span = elem.span();
++            unassign_gap(p, cursor, elem_span.start);
+             match elem {
+                 match_expression!(ArrayExpressionElement) => {
+                     let expr = elem.into_expression();
+@@ -123,6 +146,8 @@
+                     if i == len - 1 {
+                         let span = elem.span;
+                         let argument = elem.unbox().argument;
++                        let arg_span = argument.span();
++                        unassign_gap(p, span.start, arg_span.start);
+                         if !matches!(
+                             argument.get_inner_expression(),
+                             Expression::Identifier(_)
+@@ -138,8 +163,9 @@
+                             Some(span) => p.fatal_error(diagnostics::invalid_assignment(span)),
+                             None => AssignmentTarget::cover(argument, p),
+                         };
++                        unassign_gap(p, arg_span.end, span.end);
+                         rest = Some(AssignmentTargetRest::boxed(span, target, p));
+-                        if let Some(span) = p.state.trailing_commas.remove(&expr.span.start) {
++                        if let Some(span) = p.state.trailing_commas.remove(&array_span.start) {
+                             p.error(diagnostics::rest_element_trailing_comma(span));
+                         }
+                     } else {
+@@ -151,9 +177,11 @@
+                     elements.push(ArrayAssignmentTargetElement::Elision(elision));
+                 }
+             }
++            cursor = cursor.max(elem_span.end);
+         }
++        unassign_gap(p, cursor, array_span.end);
+ 
+-        ArrayAssignmentTarget::new(expr.span, elements, rest, p)
++        ArrayAssignmentTarget::new(array_span, elements, rest, p)
+     }
+ }
+ 
+@@ -184,6 +212,11 @@
+     for AssignmentTargetWithDefault<'a>
+ {
+     fn cover(expr: AssignmentExpression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
++        let left_span = expr.left.span();
++        let right_span = expr.right.span();
++        unassign_gap(p, expr.span.start, left_span.start);
++        unassign_gap(p, left_span.end, right_span.start);
++        unassign_gap(p, right_span.end, expr.span.end);
+         AssignmentTargetWithDefault::new(expr.span, expr.left, expr.right, p)
+     }
+ }
+@@ -193,9 +226,8 @@
+     // inlining this large body into the hot `AssignmentTarget::cover` dispatcher.
+     #[inline(never)]
+     fn cover(expr: ObjectExpression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
+-        // Comments may be assigned to elements discarded by the conversion. Calls and functions
+-        // are moved to the target, so annotation comments keep their owners.
+-        p.unassign_comments_keeping_annotations(expr.span);
++        let object_span = expr.span;
++        p.unassign_parenthesized_target_comments(object_span);
+         let len = expr.properties.len();
+         // A final spread becomes `rest`, so it needs no slot in `properties`.
+         let capacity = len
+@@ -205,8 +237,11 @@
+             ));
+         let mut properties = ArenaVec::with_capacity_in(capacity, p);
+         let mut rest = None;
++        let mut cursor = object_span.start;
+ 
+         for (i, elem) in expr.properties.into_iter().enumerate() {
++            let elem_span = elem.span();
++            unassign_gap(p, cursor, elem_span.start);
+             match elem {
+                 ObjectPropertyKind::ObjectProperty(property) => {
+                     let target = AssignmentTargetProperty::cover(property.unbox(), p);
+@@ -221,6 +256,8 @@
+                     if i == len - 1 {
+                         let span = spread.span;
+                         let argument = spread.unbox().argument;
++                        let arg_span = argument.span();
++                        unassign_gap(p, span.start, arg_span.start);
+                         if !matches!(
+                             argument.get_inner_expression(),
+                             Expression::Identifier(_)
+@@ -230,27 +267,31 @@
+                         ) {
+                             p.error(diagnostics::invalid_rest_assignment_target(argument.span()));
+                         }
+-                        if let Some(span) = p.state.trailing_commas.remove(&expr.span.start) {
++                        if let Some(span) = p.state.trailing_commas.remove(&object_span.start) {
+                             p.error(diagnostics::rest_element_trailing_comma(span));
+                         }
+                         let target = match p.parenthesized_target_error_span(&argument) {
+                             Some(span) => p.fatal_error(diagnostics::invalid_assignment(span)),
+                             None => AssignmentTarget::cover(argument, p),
+                         };
++                        unassign_gap(p, arg_span.end, span.end);
+                         rest = Some(AssignmentTargetRest::boxed(span, target, p));
+                     } else {
+                         return p.fatal_error(diagnostics::spread_last_element(spread.span));
+                     }
+                 }
+             }
++            cursor = cursor.max(elem_span.end);
+         }
++        unassign_gap(p, cursor, object_span.end);
+ 
+-        ObjectAssignmentTarget::new(expr.span, properties, rest, p)
++        ObjectAssignmentTarget::new(object_span, properties, rest, p)
+     }
+ }
+ 
+ impl<'a, C: Config> CoverGrammar<'a, ObjectProperty<'a>, C> for AssignmentTargetProperty<'a> {
+     fn cover(property: ObjectProperty<'a>, p: &mut ParserImpl<'a, C>) -> Self {
++        let prop_span = property.span;
+         if property.shorthand {
+             let binding = match property.value {
+                 Expression::Identifier(ident) => ident.unbox(),
+@@ -260,18 +301,28 @@
+             let init = p
+                 .state
+                 .cover_initialized_name
+-                .remove(&property.span.start)
++                .remove(&prop_span.start)
+                 .map(|cover| cover.initializer);
++            unassign_gap(p, prop_span.start, binding.span.start);
++            if let Some(ref init) = init {
++                let init_span = init.span();
++                unassign_gap(p, binding.span.end, init_span.start);
++                unassign_gap(p, init_span.end, prop_span.end);
++            } else {
++                unassign_gap(p, binding.span.end, prop_span.end);
++            }
+             AssignmentTargetProperty::new_assignment_target_property_identifier(
+-                property.span,
+-                binding,
+-                init,
+-                p,
++                prop_span, binding, init, p,
+             )
+         } else {
++            let key_span = property.key.span();
++            let value_span = property.value.span();
++            unassign_gap(p, prop_span.start, key_span.start);
++            unassign_gap(p, key_span.end, value_span.start);
++            unassign_gap(p, value_span.end, prop_span.end);
+             let binding = AssignmentTargetMaybeDefault::cover(property.value, p);
+             AssignmentTargetProperty::new_assignment_target_property_property(
+-                property.span,
++                prop_span,
+                 property.key,
+                 binding,
+                 p,
+@@ -336,6 +387,12 @@
  
      /// Check that `expression` covers a `BindingIdentifier` or a `BindingPattern`.
      pub(super) fn check_cover_binding(&self, expression: &Expression<'a>) -> CoverCheck<'a> {
@@ -381,7 +1328,7 @@
          match expression {
              Expression::Identifier(ident) if !self.is_cover_parenthesized(ident.span.start) => {
                  Ok(())
-@@ -381,6 +396,9 @@
+@@ -409,6 +466,9 @@
      /// Check that an assignment target, which an expression was already refined to, covers
      /// a `BindingIdentifier` or a `BindingPattern`.
      fn check_cover_binding_target(&self, target: &AssignmentTarget<'a>) -> CoverCheck<'a> {
@@ -391,7 +1338,19 @@
          match target {
              AssignmentTarget::AssignmentTargetIdentifier(ident)
                  if !self.is_cover_parenthesized(ident.span.start) =>
-@@ -457,6 +475,9 @@
+@@ -477,6 +537,11 @@
+         match expression {
+             Expression::AssignmentExpression(assignment) => {
+                 let AssignmentExpression { span, left, right, .. } = assignment.unbox();
++                let left_span = left.span();
++                let right_span = right.span();
++                unassign_gap(self, span.start, left_span.start);
++                unassign_gap(self, left_span.end, right_span.start);
++                unassign_gap(self, right_span.end, span.end);
+                 let left = self.cover_assignment_target_to_binding_pattern(left);
+                 BindingPattern::new_assignment_pattern(span, left, right, self)
+             }
+@@ -489,6 +554,9 @@
          &mut self,
          expression: Expression<'a>,
      ) -> BindingPattern<'a> {
@@ -401,7 +1360,117 @@
          match expression {
              Expression::Identifier(ident) => {
                  BindingPattern::new_binding_identifier(ident.span, ident.name, self)
-@@ -562,6 +583,9 @@
+@@ -502,40 +570,54 @@
+                 BindingPattern::new_binding_identifier(span, name, self)
+             }
+             Expression::ObjectExpression(object) => {
+-                self.unassign_comments_keeping_annotations(object.span);
+                 let ObjectExpression { span, properties, .. } = object.unbox();
++                self.unassign_parenthesized_target_comments(span);
+                 let has_rest =
+                     matches!(properties.last(), Some(ObjectPropertyKind::SpreadProperty(_)));
+                 let mut list =
+                     ArenaVec::with_capacity_in(properties.len() - usize::from(has_rest), self);
+                 let mut rest = None;
++                let mut cursor = span.start;
+                 for property in properties {
++                    let elem_span = property.span();
++                    unassign_gap(self, cursor, elem_span.start);
+                     match property {
+                         ObjectPropertyKind::ObjectProperty(property) => {
+-                            let ObjectProperty { span, key, value, shorthand, .. } =
++                            let ObjectProperty { span: prop_span, key, value, shorthand, .. } =
+                                 property.unbox();
+                             let value = if shorthand {
+                                 // `{ a }`, or the `CoverInitializedName` `{ a = b }`.
++                                let val_span = value.span();
+                                 let binding = self.cover_expression_to_binding_pattern(value);
+-                                let cover_initialized_name = &mut self.state.cover_initialized_name;
+-                                if cover_initialized_name.is_empty() {
+-                                    binding
+-                                } else if let Some(cover) =
+-                                    cover_initialized_name.remove(&span.start)
+-                                {
++                                let cover = if self.state.cover_initialized_name.is_empty() {
++                                    None
++                                } else {
++                                    self.state.cover_initialized_name.remove(&prop_span.start)
++                                };
++                                unassign_gap(self, prop_span.start, val_span.start);
++                                if let Some(cover) = cover {
++                                    let init_span = cover.initializer.span();
++                                    unassign_gap(self, val_span.end, init_span.start);
++                                    unassign_gap(self, init_span.end, prop_span.end);
+                                     BindingPattern::new_assignment_pattern(
+-                                        span,
++                                        prop_span,
+                                         binding,
+                                         cover.initializer,
+                                         self,
+                                     )
+                                 } else {
++                                    unassign_gap(self, val_span.end, prop_span.end);
+                                     binding
+                                 }
+                             } else {
++                                let key_span = key.span();
++                                let val_span = value.span();
++                                unassign_gap(self, prop_span.start, key_span.start);
++                                unassign_gap(self, key_span.end, val_span.start);
++                                unassign_gap(self, val_span.end, prop_span.end);
+                                 self.cover_expression_to_binding_element(value)
+                             };
+-                            list.push(BindingProperty::new(span, key, value, shorthand, self));
++                            list.push(BindingProperty::new(prop_span, key, value, shorthand, self));
+                         }
+                         // The check rejects methods and accessors.
+                         ObjectPropertyKind::MethodProperty(_) => {}
+@@ -543,18 +625,23 @@
+                             rest = Some(self.cover_spread_to_binding_rest(spread, span.start));
+                         }
+                     }
++                    cursor = cursor.max(elem_span.end);
+                 }
++                unassign_gap(self, cursor, span.end);
+                 BindingPattern::new_object_pattern(span, list, rest, self)
+             }
+             Expression::ArrayExpression(array) => {
+-                self.unassign_comments_keeping_annotations(array.span);
+                 let ArrayExpression { span, elements, .. } = array.unbox();
++                self.unassign_parenthesized_target_comments(span);
+                 let has_rest =
+                     matches!(elements.last(), Some(ArrayExpressionElement::SpreadElement(_)));
+                 let mut list =
+                     ArenaVec::with_capacity_in(elements.len() - usize::from(has_rest), self);
+                 let mut rest = None;
++                let mut cursor = span.start;
+                 for element in elements {
++                    let elem_span = element.span();
++                    unassign_gap(self, cursor, elem_span.start);
+                     match element {
+                         ArrayExpressionElement::Elision(elision) => {
+                             list.push(ArrayPatternElement::Elision(elision));
+@@ -568,7 +655,9 @@
+                             list.push(ArrayPatternElement::from(element));
+                         }
+                     }
++                    cursor = cursor.max(elem_span.end);
+                 }
++                unassign_gap(self, cursor, span.end);
+                 BindingPattern::new_array_pattern(span, list, rest, self)
+             }
+             // The check rejects every other expression.
+@@ -584,6 +673,9 @@
+         literal_start: u32,
+     ) -> ArenaBox<'a, BindingRestElement<'a>> {
+         let SpreadElement { span, argument, .. } = spread.unbox();
++        let arg_span = argument.span();
++        unassign_gap(self, span.start, arg_span.start);
++        unassign_gap(self, arg_span.end, span.end);
+         let argument = self.cover_expression_to_binding_element(argument);
+         if let BindingPattern::AssignmentPattern(pattern) = &argument {
+             self.error(diagnostics::a_rest_element_cannot_have_an_initializer(pattern.span));
+@@ -602,6 +694,9 @@
          &mut self,
          target: AssignmentTarget<'a>,
      ) -> BindingPattern<'a> {
@@ -411,8 +1480,8 @@
          match target {
              AssignmentTarget::AssignmentTargetIdentifier(ident) => {
                  BindingPattern::new_binding_identifier(ident.span, ident.name, self)
---- a/src/jsx/mod.rs
-+++ b/src/jsx/mod.rs
+--- a/src/jsx/mod.rs	2006-07-24 02:21:28
++++ b/src/jsx/mod.rs	2026-12-28 16:42:57
 @@ -664,27 +664,31 @@
          }
      }
@@ -464,8 +1533,8 @@
          }
      }
  }
---- a/src/lexer/mod.rs
-+++ b/src/lexer/mod.rs
+--- a/src/lexer/mod.rs	2006-07-24 02:21:28
++++ b/src/lexer/mod.rs	2026-12-28 18:16:57
 @@ -5,7 +5,7 @@
  //!     * [rustc](https://github.com/rust-lang/rust/blob/1.82.0/compiler/rustc_lexer/src)
  //!     * [v8](https://v8.dev/blog/scanner)
@@ -475,7 +1544,16 @@
  
  use rustc_hash::FxHashMap;
  
-@@ -142,6 +142,30 @@
+@@ -41,7 +41,7 @@
+ mod string;
+ mod template;
+ mod token;
+-mod trivia_builder;
++pub(crate) mod trivia_builder;
+ mod typescript;
+ mod unicode;
+ mod whitespace;
+@@ -146,6 +146,30 @@
  
      /// Config
      pub(crate) config: C,
@@ -506,7 +1584,7 @@
  }
  
  impl<'a, C: Config> Lexer<'a, C> {
-@@ -188,9 +212,41 @@
+@@ -189,9 +213,41 @@
              escaped_templates: FxHashMap::default(),
              tokens,
              config,
@@ -548,7 +1626,7 @@
      /// Create a [`Lexer`], and call `f` with it. Returns what `f` returns.
      ///
      /// The `Lexer` is passed to `f`, not returned, because that's what makes `'brand`
-@@ -251,7 +307,7 @@
+@@ -258,7 +314,7 @@
          self.errors.truncate(checkpoint.errors_len);
  
          self.tokens.truncate(checkpoint.tokens_len);
@@ -557,7 +1635,7 @@
          self.trivia_builder.rewind(checkpoint.trivia);
      }
  
-@@ -261,10 +317,62 @@
+@@ -268,10 +324,69 @@
      pub(crate) fn resume(&mut self, checkpoint: &LexerCheckpoint<'a>) {
          debug_assert_eq!(self.pending, PendingToken::NONE);
  
@@ -605,6 +1683,13 @@
 +        }
 +    }
 +
++    /// Charge bytes from a discarded AST subtree against the speculation budget so nested
++    /// error-recovery discards that force comment re-walks stay linear.
++    pub(crate) fn charge_speculation_budget(&mut self, bytes: u64) {
++        self.bytes_rewound = self.bytes_rewound.saturating_add(bytes);
++        self.check_speculation_budget();
++    }
++
 +    /// See [`Self::resume_frontier`]: the first parse resumes at `checkpoint`.
 +    pub(crate) fn set_resume_frontier(&mut self, checkpoint: &LexerCheckpoint<'a>) {
 +        self.resume_frontier = self.source.offset_of(checkpoint.source_position);
@@ -621,7 +1706,7 @@
      pub fn peek_token(&mut self) -> Token {
          let checkpoint = self.checkpoint();
          let token = self.next_token();
-@@ -588,7 +696,9 @@
+@@ -595,7 +710,9 @@
      /// Advance source cursor to end of file.
      #[inline]
      pub fn advance_to_end(&mut self) {
@@ -631,9 +1716,946 @@
      }
  
      // ---------- Private Methods ---------- //
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -64,7 +64,7 @@
+--- a/src/lexer/trivia_builder.rs	2006-07-24 02:21:28
++++ b/src/lexer/trivia_builder.rs	2026-12-28 19:23:10
+@@ -1,12 +1,14 @@
+ use std::{
+     array,
++    collections::BTreeSet,
+     num::NonZeroU32,
+     ops::{Deref, DerefMut},
+ };
+ 
+ use oxc_allocator::{Allocator, ArenaVec, GetAllocator, TakeIn};
+-use oxc_ast::ast::{Comment, CommentContent, CommentKind, CommentPosition};
++use oxc_ast::ast::{Comment, CommentContent, CommentKind, CommentPlacement, CommentPosition};
+ use oxc_span::Span;
++use oxc_syntax::node::NodeId;
+ 
+ use super::{Kind, PendingToken, Token};
+ 
+@@ -100,6 +102,410 @@
+     }
+ }
+ 
++/// Base budget of non-matching comments scanned linearly before building the
++/// lazy bitset index. The effective limit is `BASE + 4 * comments.len()`, so
++/// cumulative unindexed scan work stays linear in comment count while large
++/// real-world files avoid maintaining bitsets altogether.
++pub(crate) const COMMENT_INDEX_WASTED_SCAN_BASE: u32 = 256;
++
++/// Three-level hierarchical bitset over comment indices (`0..comments.len()`).
++///
++/// Stores the first 128 indices inline so small files avoid heap allocation.
++/// Once spilled, maintains 64-way `summary` words (4,096 indices/bit) and
++/// `summary_l2` words (262,144 indices/bit) so range queries skip empty spans
++/// in constant time for files up to millions of comments.
++#[derive(Debug, Default)]
++pub(crate) struct CommentBitSet {
++    inline: [u64; 2],
++    words: Vec<u64>,
++    summary: Vec<u64>,
++    summary_l2: Vec<u64>,
++}
++
++impl CommentBitSet {
++    #[inline]
++    pub(crate) fn insert(&mut self, index: u32) {
++        let word_idx = (index >> 6) as usize;
++        let bit = 1u64 << (index & 63);
++        if self.words.is_empty() {
++            if word_idx < 2 {
++                self.inline[word_idx] |= bit;
++                return;
++            }
++            self.spill_to_heap(word_idx + 1);
++        } else if word_idx >= self.words.len() {
++            self.grow(word_idx + 1);
++        }
++        self.words[word_idx] |= bit;
++        let s_idx = word_idx >> 6;
++        self.summary[s_idx] |= 1u64 << (word_idx & 63);
++        self.summary_l2[s_idx >> 6] |= 1u64 << (s_idx & 63);
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn spill_to_heap(&mut self, min_words: usize) {
++        let new_words = min_words.max(4);
++        self.words.resize(new_words, 0);
++        self.words[0] = self.inline[0];
++        self.words[1] = self.inline[1];
++        self.inline = [0; 2];
++        let summary_len = new_words.div_ceil(64);
++        self.summary.resize(summary_len, 0);
++        self.summary_l2.resize(summary_len.div_ceil(64), 0);
++        let mut s0 = 0u64;
++        if self.words[0] != 0 {
++            s0 |= 1;
++        }
++        if self.words[1] != 0 {
++            s0 |= 2;
++        }
++        self.summary[0] = s0;
++        if s0 != 0 {
++            self.summary_l2[0] = 1;
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn grow(&mut self, min_words: usize) {
++        self.words.resize(min_words, 0);
++        let summary_len = min_words.div_ceil(64);
++        if self.summary.len() < summary_len {
++            self.summary.resize(summary_len, 0);
++        }
++        let l2_len = summary_len.div_ceil(64);
++        if self.summary_l2.len() < l2_len {
++            self.summary_l2.resize(l2_len, 0);
++        }
++    }
++
++    #[inline]
++    pub(crate) fn remove(&mut self, index: u32) -> bool {
++        let word_idx = (index >> 6) as usize;
++        let bit = 1u64 << (index & 63);
++        if self.words.is_empty() {
++            if word_idx < 2 {
++                let word = &mut self.inline[word_idx];
++                let present = (*word & bit) != 0;
++                *word &= !bit;
++                return present;
++            }
++            return false;
++        }
++        if word_idx >= self.words.len() {
++            return false;
++        }
++        let word = &mut self.words[word_idx];
++        let present = (*word & bit) != 0;
++        *word &= !bit;
++        if *word == 0 {
++            let s_idx = word_idx >> 6;
++            self.summary[s_idx] &= !(1u64 << (word_idx & 63));
++            if self.summary[s_idx] == 0 {
++                self.summary_l2[s_idx >> 6] &= !(1u64 << (s_idx & 63));
++            }
++        }
++        present
++    }
++
++    pub(crate) fn truncate(&mut self, len: u32) -> u32 {
++        let word_idx = (len >> 6) as usize;
++        let bit_idx = len & 63;
++        if self.words.is_empty() {
++            if word_idx >= 2 {
++                return 0;
++            }
++            let mut removed = 0u32;
++            if bit_idx != 0 {
++                let keep_mask = (1u64 << bit_idx) - 1;
++                removed += (self.inline[word_idx] & !keep_mask).count_ones();
++                self.inline[word_idx] &= keep_mask;
++                if word_idx == 0 {
++                    removed += self.inline[1].count_ones();
++                    self.inline[1] = 0;
++                }
++            } else {
++                for slot in &mut self.inline[word_idx..] {
++                    removed += slot.count_ones();
++                    *slot = 0;
++                }
++            }
++            return removed;
++        }
++        if word_idx >= self.words.len() {
++            return 0;
++        }
++        let mut removed = 0u32;
++        let new_words_len = if bit_idx != 0 {
++            let keep_mask = (1u64 << bit_idx) - 1;
++            let word = &mut self.words[word_idx];
++            removed += (*word & !keep_mask).count_ones();
++            *word &= keep_mask;
++            if *word == 0 {
++                let s_idx = word_idx >> 6;
++                self.summary[s_idx] &= !(1u64 << (word_idx & 63));
++                if self.summary[s_idx] == 0 {
++                    self.summary_l2[s_idx >> 6] &= !(1u64 << (s_idx & 63));
++                }
++            }
++            word_idx + 1
++        } else {
++            word_idx
++        };
++        for &word in &self.words[new_words_len..] {
++            removed += word.count_ones();
++        }
++        self.words.truncate(new_words_len);
++        let new_summary_len = new_words_len.div_ceil(64);
++        self.summary.truncate(new_summary_len);
++        if new_summary_len > 0 {
++            let rem = new_words_len & 63;
++            if rem != 0 {
++                let keep_mask = (1u64 << rem) - 1;
++                self.summary[new_summary_len - 1] &= keep_mask;
++            }
++            let last_s = new_summary_len - 1;
++            if self.summary[last_s] == 0 {
++                self.summary_l2[last_s >> 6] &= !(1u64 << (last_s & 63));
++            }
++        }
++        let new_l2_len = new_summary_len.div_ceil(64);
++        self.summary_l2.truncate(new_l2_len);
++        if new_l2_len > 0 {
++            let rem_s = new_summary_len & 63;
++            if rem_s != 0 {
++                let keep_mask = (1u64 << rem_s) - 1;
++                self.summary_l2[new_l2_len - 1] &= keep_mask;
++            }
++        }
++        if new_words_len == 0 {
++            self.inline = [0; 2];
++        }
++        removed
++    }
++
++    #[inline]
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn first_in_range(&self, start: u32, end: u32) -> Option<u32> {
++        if start >= end {
++            return None;
++        }
++        if self.words.is_empty() {
++            let limit = end.min(128);
++            if start >= limit {
++                return None;
++            }
++            let start_word = (start >> 6) as usize;
++            let first = self.inline[start_word] & (!0u64 << (start & 63));
++            if first != 0 {
++                let idx = ((start_word as u32) << 6) + first.trailing_zeros();
++                return (idx < limit).then_some(idx);
++            }
++            if start_word == 0 && limit > 64 && self.inline[1] != 0 {
++                let idx = 64 + self.inline[1].trailing_zeros();
++                return (idx < limit).then_some(idx);
++            }
++            return None;
++        }
++        let limit = (end as usize).min(self.words.len() * 64);
++        if (start as usize) >= limit {
++            return None;
++        }
++        let start_word = (start >> 6) as usize;
++        let first = self.words[start_word] & (!0u64 << (start & 63));
++        if first != 0 {
++            let idx = (start_word << 6) + first.trailing_zeros() as usize;
++            return (idx < limit).then_some(idx as u32);
++        }
++        let next_word = start_word + 1;
++        let end_word = (limit - 1) >> 6;
++        if next_word > end_word {
++            return None;
++        }
++        let s_idx = next_word >> 6;
++        let end_s_idx = end_word >> 6;
++        let s_word = self.summary[s_idx] & (!0u64 << (next_word & 63));
++        if s_word != 0 {
++            let w = (s_idx << 6) + s_word.trailing_zeros() as usize;
++            if w > end_word {
++                return None;
++            }
++            let idx = (w << 6) + self.words[w].trailing_zeros() as usize;
++            return (idx < limit).then_some(idx as u32);
++        }
++        let next_s = s_idx + 1;
++        if next_s > end_s_idx {
++            return None;
++        }
++        let mut l2_idx = next_s >> 6;
++        let end_l2_idx = end_s_idx >> 6;
++        let mut l2_word = self.summary_l2[l2_idx] & (!0u64 << (next_s & 63));
++        loop {
++            if l2_word != 0 {
++                let s = (l2_idx << 6) + l2_word.trailing_zeros() as usize;
++                if s > end_s_idx {
++                    return None;
++                }
++                let w = (s << 6) + self.summary[s].trailing_zeros() as usize;
++                if w > end_word {
++                    return None;
++                }
++                let idx = (w << 6) + self.words[w].trailing_zeros() as usize;
++                return (idx < limit).then_some(idx as u32);
++            }
++            l2_idx += 1;
++            if l2_idx > end_l2_idx {
++                return None;
++            }
++            l2_word = self.summary_l2[l2_idx];
++        }
++    }
++
++    #[inline]
++    pub(crate) fn any_in_range(&self, start: u32, end: u32) -> bool {
++        self.first_in_range(start, end).is_some()
++    }
++
++    #[inline]
++    fn for_each_word_in_range(&self, start: u32, end: u32, mut f: impl FnMut(usize, u64)) {
++        if start >= end {
++            return;
++        }
++        let words: &[u64] = if self.words.is_empty() { &self.inline } else { &self.words };
++        let limit = (end as usize).min(words.len() * 64);
++        if (start as usize) >= limit {
++            return;
++        }
++        let start_word = (start >> 6) as usize;
++        let end_word = (limit - 1) >> 6;
++        let start_mask = !0u64 << (start & 63);
++        let end_rem = limit & 63;
++        let end_mask = if end_rem == 0 { !0u64 } else { (1u64 << end_rem) - 1 };
++
++        if start_word == end_word {
++            let masked = words[start_word] & start_mask & end_mask;
++            if masked != 0 {
++                f(start_word, masked);
++            }
++            return;
++        }
++
++        let first = words[start_word] & start_mask;
++        if first != 0 {
++            f(start_word, first);
++        }
++
++        if self.words.is_empty() {
++            let last = words[1] & end_mask;
++            if last != 0 {
++                f(1, last);
++            }
++            return;
++        }
++
++        let mid_start = start_word + 1;
++        if mid_start < end_word {
++            let last_mid = end_word - 1;
++            let first_s = mid_start >> 6;
++            let last_s = last_mid >> 6;
++
++            let mut first_s_mask = !0u64 << (mid_start & 63);
++            if first_s == last_s {
++                let rem = (last_mid & 63) + 1;
++                if rem < 64 {
++                    first_s_mask &= (1u64 << rem) - 1;
++                }
++            }
++            let mut s_word = self.summary[first_s] & first_s_mask;
++            while s_word != 0 {
++                let tz = s_word.trailing_zeros() as usize;
++                let w = (first_s << 6) + tz;
++                f(w, self.words[w]);
++                s_word &= s_word - 1;
++            }
++
++            if first_s < last_s {
++                let mid_s_start = first_s + 1;
++                if mid_s_start < last_s {
++                    let last_mid_s = last_s - 1;
++                    let mut l2_idx = mid_s_start >> 6;
++                    let end_l2_idx = last_mid_s >> 6;
++                    let mut l2_mask = !0u64 << (mid_s_start & 63);
++                    while l2_idx <= end_l2_idx {
++                        if l2_idx == end_l2_idx {
++                            let rem = (last_mid_s & 63) + 1;
++                            if rem < 64 {
++                                l2_mask &= (1u64 << rem) - 1;
++                            }
++                        }
++                        let mut l2_word = self.summary_l2[l2_idx] & l2_mask;
++                        while l2_word != 0 {
++                            let s_tz = l2_word.trailing_zeros() as usize;
++                            let s = (l2_idx << 6) + s_tz;
++                            let mut s_word = self.summary[s];
++                            while s_word != 0 {
++                                let w_tz = s_word.trailing_zeros() as usize;
++                                let w = (s << 6) + w_tz;
++                                f(w, self.words[w]);
++                                s_word &= s_word - 1;
++                            }
++                            l2_word &= l2_word - 1;
++                        }
++                        l2_idx += 1;
++                        l2_mask = !0u64;
++                    }
++                }
++
++                let rem = (last_mid & 63) + 1;
++                let last_s_mask = if rem == 64 { !0u64 } else { (1u64 << rem) - 1 };
++                let mut s_word = self.summary[last_s] & last_s_mask;
++                while s_word != 0 {
++                    let tz = s_word.trailing_zeros() as usize;
++                    let w = (last_s << 6) + tz;
++                    f(w, self.words[w]);
++                    s_word &= s_word - 1;
++                }
++            }
++        }
++
++        let last = words[end_word] & end_mask;
++        if last != 0 {
++            f(end_word, last);
++        }
++    }
++
++    pub(crate) fn count_in_range(&self, start: u32, end: u32) -> usize {
++        let mut count = 0usize;
++        self.for_each_word_in_range(start, end, |_, word| {
++            count += word.count_ones() as usize;
++        });
++        count
++    }
++
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn for_each_in_range(&self, start: u32, end: u32, mut f: impl FnMut(u32)) {
++        self.for_each_word_in_range(start, end, |word_idx, mut word| {
++            let base = (word_idx as u32) << 6;
++            while word != 0 {
++                let tz = word.trailing_zeros();
++                f(base + tz);
++                word &= word - 1;
++            }
++        });
++    }
++}
++
++/// Lazily initialized bitset index over comment assignment states, built only
++/// when cumulative non-matching linear scans exceed
++/// `COMMENT_INDEX_WASTED_SCAN_BASE + 4 * comments.len()`.
++#[derive(Debug, Default)]
++pub(crate) struct CommentIndex {
++    pub(crate) unassigned: CommentBitSet,
++    assigned_ordinary: CommentBitSet,
++    assigned_annotations: CommentBitSet,
++}
++
+ #[derive(Debug)]
+ #[repr(C)]
+ pub struct TriviaBuilder<'a> {
+@@ -124,6 +530,19 @@
+ 
+     /// Number of comments not yet assigned to an AST node.
+     pub(crate) unassigned_comments: u32,
++
++    /// Cumulative non-matching comments skipped by linear range scans before
++    /// promoting to `comment_index`.
++    pub(crate) wasted_comment_scans: u32,
++
++    /// Lazy bitset index over comment states, built once cumulative non-matching
++    /// linear scans exceed `COMMENT_INDEX_WASTED_SCAN_BASE + 4 * comments.len()`.
++    pub(crate) comment_index: Option<Box<CommentIndex>>,
++
++    /// Indices of comments provisionally attached by
++    /// `attach_parenthesized_target_comments`, cleared once an enclosing cover
++    /// conversion unassigns them.
++    pub(crate) parenthesized_target_comments: Option<Box<BTreeSet<u32>>>,
+ }
+ 
+ /// Trivia state saved by lexer checkpoints.
+@@ -156,6 +575,9 @@
+             token_comments_start: 0,
+             processed: 0,
+             unassigned_comments: 0,
++            wasted_comment_scans: 0,
++            comment_index: None,
++            parenthesized_target_comments: None,
+             previous_token,
+             annotation_comments: AnnotationComments::default(),
+         }
+@@ -181,12 +603,7 @@
+     /// a speculative parse can lex JSX text as a comment.
+     pub(super) fn rewind(&mut self, checkpoint: TriviaCheckpoint) {
+         if self.comments.len() != checkpoint.comments_len {
+-            #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+-            let discarded_unassigned = self.comments[checkpoint.comments_len..]
+-                .iter()
+-                .filter(|comment| comment.node_id.get().is_none())
+-                .count() as u32;
+-            self.unassigned_comments -= discarded_unassigned;
++            self.truncate_comment_indices(checkpoint.comments_len);
+             self.comments.truncate(checkpoint.comments_len);
+         }
+         self.irregular_whitespaces.truncate(checkpoint.irregular_whitespaces_len);
+@@ -246,9 +663,21 @@
+                     }),
+                     Some(range.end - 1)
+                 );
+-                for comment in &mut self.comments[range] {
++                for idx in range {
++                    let comment = &mut self.comments[idx];
+                     if comment.content == applied {
+                         comment.content = not_applied;
++                        if comment.node_id.get().is_some()
++                            && let Some(index) = self.comment_index.as_deref_mut()
++                        {
++                            #[expect(
++                                clippy::cast_possible_truncation,
++                                reason = "Comment counts fit within u32"
++                            )]
++                            let idx_u32 = idx as u32;
++                            index.assigned_annotations.remove(idx_u32);
++                            index.assigned_ordinary.insert(idx_u32);
++                        }
+                     }
+                 }
+             }
+@@ -268,21 +697,419 @@
+     }
+ 
+     pub fn mark_pure_comments_applied(&mut self, (start, end): (u32, NonZeroU32)) {
+-        for comment in &mut self.comments[start as usize..end.get() as usize] {
++        for idx in start as usize..end.get() as usize {
++            let comment = &mut self.comments[idx];
+             if comment.content == CommentContent::PureNotApplied {
+                 comment.content = CommentContent::Pure;
++                if comment.node_id.get().is_some()
++                    && let Some(index) = self.comment_index.as_deref_mut()
++                {
++                    #[expect(
++                        clippy::cast_possible_truncation,
++                        reason = "Comment counts fit within u32"
++                    )]
++                    let idx_u32 = idx as u32;
++                    index.assigned_ordinary.remove(idx_u32);
++                    index.assigned_annotations.insert(idx_u32);
++                }
+             }
+         }
+     }
+ 
+     pub fn mark_no_side_effects_comments_applied(&mut self, (start, end): (u32, NonZeroU32)) {
+-        for comment in &mut self.comments[start as usize..end.get() as usize] {
++        for idx in start as usize..end.get() as usize {
++            let comment = &mut self.comments[idx];
+             if comment.content == CommentContent::NoSideEffectsNotApplied {
+                 comment.content = CommentContent::NoSideEffects;
++                if comment.node_id.get().is_some()
++                    && let Some(index) = self.comment_index.as_deref_mut()
++                {
++                    #[expect(
++                        clippy::cast_possible_truncation,
++                        reason = "Comment counts fit within u32"
++                    )]
++                    let idx_u32 = idx as u32;
++                    index.assigned_ordinary.remove(idx_u32);
++                    index.assigned_annotations.insert(idx_u32);
++                }
+             }
+         }
+     }
+ 
++    #[cold]
++    #[inline(never)]
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn ensure_comment_index(&mut self) -> &CommentIndex {
++        if self.comment_index.is_none() {
++            let mut index = Box::new(CommentIndex::default());
++            for (idx, comment) in self.comments.iter().enumerate() {
++                let idx = idx as u32;
++                if comment.node_id.get().is_none() {
++                    index.unassigned.insert(idx);
++                } else if comment.is_pure() || comment.is_no_side_effects() {
++                    index.assigned_annotations.insert(idx);
++                } else {
++                    index.assigned_ordinary.insert(idx);
++                }
++            }
++            self.comment_index = Some(index);
++        }
++        self.comment_index.as_deref().unwrap()
++    }
++
++    #[inline]
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn mark_assigned(
++        &mut self,
++        index: usize,
++        node_id: NodeId,
++        placement: CommentPlacement,
++    ) {
++        let comment = &mut self.comments[index];
++        debug_assert_eq!(comment.node_id.get(), None);
++        comment.node_id.set(Some(node_id));
++        comment.placement = placement;
++        if let Some(comment_index) = self.comment_index.as_deref_mut() {
++            let idx = index as u32;
++            let removed = comment_index.unassigned.remove(idx);
++            debug_assert!(removed);
++            if comment.is_pure() || comment.is_no_side_effects() {
++                comment_index.assigned_annotations.insert(idx);
++            } else {
++                comment_index.assigned_ordinary.insert(idx);
++            }
++        }
++        self.unassigned_comments -= 1;
++    }
++
++    #[inline]
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn record_wasted_comment_scan(&mut self) -> bool {
++        self.wasted_comment_scans = self.wasted_comment_scans.saturating_add(1);
++        let limit =
++            (self.comments.len() as u32).saturating_mul(4).saturating_add(COMMENT_INDEX_WASTED_SCAN_BASE);
++        self.wasted_comment_scans > limit
++    }
++
++    #[cold]
++    #[inline(never)]
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn record_parenthesized_target_comment(&mut self, index: usize) {
++        self.parenthesized_target_comments
++            .get_or_insert_with(|| Box::new(BTreeSet::new()))
++            .insert(index as u32);
++    }
++
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn unassign_parenthesized_target_range(&mut self, start: u32, end: u32) {
++        if start >= end {
++            return;
++        }
++        let mut cursor = start;
++        loop {
++            let Some(idx) = self
++                .parenthesized_target_comments
++                .as_deref()
++                .and_then(|set| set.range(cursor..end).next().copied())
++            else {
++                return;
++            };
++            if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
++                set.remove(&idx);
++            }
++            let comment = &self.comments[idx as usize];
++            if comment.node_id.get().is_some()
++                && !(comment.is_pure() || comment.is_no_side_effects())
++            {
++                self.mark_unassigned(idx as usize);
++            }
++            cursor = idx + 1;
++        }
++    }
++
++    #[inline]
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn mark_unassigned(&mut self, index: usize) {
++        let comment = &mut self.comments[index];
++        debug_assert!(comment.node_id.get().is_some());
++        comment.node_id.set(None);
++        let idx = index as u32;
++        if let Some(comment_index) = self.comment_index.as_deref_mut() {
++            if !comment_index.assigned_ordinary.remove(idx) {
++                let removed = comment_index.assigned_annotations.remove(idx);
++                debug_assert!(removed);
++            }
++            comment_index.unassigned.insert(idx);
++        }
++        if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
++            set.remove(&idx);
++        }
++        self.unassigned_comments += 1;
++    }
++
++    pub(crate) fn count_unassigned_in_range(&mut self, start: usize, end: usize) -> usize {
++        if start >= end {
++            return 0;
++        }
++        if self.comment_index.is_none() {
++            let mut count = 0usize;
++            for offset in 0..(end - start) {
++                if self.comments[start + offset].node_id.get().is_none() {
++                    count += 1;
++                } else if self.record_wasted_comment_scan() {
++                    #[expect(
++                        clippy::cast_possible_truncation,
++                        reason = "Comment counts fit within u32"
++                    )]
++                    let (next, end_u32) = ((start + offset + 1) as u32, end as u32);
++                    return count
++                        + self.ensure_comment_index().unassigned.count_in_range(next, end_u32);
++                }
++            }
++            return count;
++        }
++        #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++        let (start, end) = (start as u32, end as u32);
++        self.comment_index.as_deref().unwrap().unassigned.count_in_range(start, end)
++    }
++
++    pub(crate) fn unassign_range(&mut self, start: u32, end: u32, keep_annotations: bool) -> u32 {
++        if start >= end {
++            return 0;
++        }
++        if self.comment_index.is_none() {
++            let mut count = 0u32;
++            let mut next_idx = start;
++            let mut promote = false;
++            for offset in 0..(end - start) {
++                let idx = (start + offset) as usize;
++                let comment = &mut self.comments[idx];
++                if comment.node_id.get().is_some()
++                    && !(keep_annotations && (comment.is_pure() || comment.is_no_side_effects()))
++                {
++                    comment.node_id.set(None);
++                    if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
++                        set.remove(&(start + offset));
++                    }
++                    count += 1;
++                } else if self.record_wasted_comment_scan() {
++                    next_idx = start + offset + 1;
++                    promote = true;
++                    break;
++                }
++            }
++            self.unassigned_comments += count;
++            if !promote {
++                return count;
++            }
++            return count + self.unassign_range_indexed(next_idx, end, keep_annotations);
++        }
++        self.unassign_range_indexed(start, end, keep_annotations)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn unassign_range_indexed(&mut self, start: u32, end: u32, keep_annotations: bool) -> u32 {
++        self.ensure_comment_index();
++        let mut count = 0u32;
++        let mut cursor = start;
++        while let Some(idx) =
++            self.comment_index.as_deref().unwrap().assigned_ordinary.first_in_range(cursor, end)
++        {
++            self.mark_unassigned(idx as usize);
++            count += 1;
++            cursor = idx + 1;
++        }
++        if !keep_annotations {
++            let mut cursor = start;
++            while let Some(idx) = self
++                .comment_index
++                .as_deref()
++                .unwrap()
++                .assigned_annotations
++                .first_in_range(cursor, end)
++            {
++                self.mark_unassigned(idx as usize);
++                count += 1;
++                cursor = idx + 1;
++            }
++        }
++        count
++    }
++
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn rewind_assigned_comments(&mut self, start: u32, token_start: u32) -> u32 {
++        let end = self.comments.len() as u32;
++        if start >= end {
++            return 0;
++        }
++        if self.comment_index.is_none() {
++            let mut count = 0u32;
++            let mut next_idx = start;
++            let mut promote = false;
++            for offset in 0..(end - start) {
++                let idx = (start + offset) as usize;
++                let comment = &mut self.comments[idx];
++                if comment.node_id.get().is_some()
++                    && (comment.span.start >= token_start
++                        || comment.placement != CommentPlacement::Trailing)
++                {
++                    comment.node_id.set(None);
++                    if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
++                        set.remove(&(start + offset));
++                    }
++                    count += 1;
++                } else if self.record_wasted_comment_scan() {
++                    next_idx = start + offset + 1;
++                    promote = true;
++                    break;
++                }
++            }
++            self.unassigned_comments += count;
++            if !promote {
++                return count;
++            }
++            return count + self.rewind_assigned_comments_indexed(next_idx, end, token_start);
++        }
++        self.rewind_assigned_comments_indexed(start, end, token_start)
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn rewind_assigned_comments_indexed(
++        &mut self,
++        start: u32,
++        end: u32,
++        token_start: u32,
++    ) -> u32 {
++        self.ensure_comment_index();
++        let mut count = 0u32;
++        let mut cursor = start;
++        while let Some(idx) =
++            self.comment_index.as_deref().unwrap().assigned_ordinary.first_in_range(cursor, end)
++        {
++            let comment = &self.comments[idx as usize];
++            if comment.span.start >= token_start || comment.placement != CommentPlacement::Trailing
++            {
++                self.mark_unassigned(idx as usize);
++                count += 1;
++            }
++            cursor = idx + 1;
++        }
++        let mut cursor = start;
++        while let Some(idx) =
++            self.comment_index.as_deref().unwrap().assigned_annotations.first_in_range(cursor, end)
++        {
++            let comment = &self.comments[idx as usize];
++            if comment.span.start >= token_start || comment.placement != CommentPlacement::Trailing
++            {
++                self.mark_unassigned(idx as usize);
++                count += 1;
++            }
++            cursor = idx + 1;
++        }
++        count
++    }
++
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn mark_assigned_after_walk(&mut self, pending: &[u32]) {
++        if let Some(comment_index) = self.comment_index.as_deref_mut() {
++            for &idx in pending {
++                let comment = &self.comments[idx as usize];
++                debug_assert!(comment.node_id.get().is_some());
++                let removed = comment_index.unassigned.remove(idx);
++                debug_assert!(removed);
++                if comment.is_pure() || comment.is_no_side_effects() {
++                    comment_index.assigned_annotations.insert(idx);
++                } else {
++                    comment_index.assigned_ordinary.insert(idx);
++                }
++            }
++        }
++        self.unassigned_comments -= pending.len() as u32;
++    }
++
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn truncate_comment_indices(&mut self, len: usize) {
++        let cut = len as u32;
++        if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
++            set.split_off(&cut);
++        }
++        if let Some(comment_index) = self.comment_index.as_deref_mut() {
++            let discarded_unassigned = comment_index.unassigned.truncate(cut);
++            comment_index.assigned_ordinary.truncate(cut);
++            comment_index.assigned_annotations.truncate(cut);
++            self.unassigned_comments -= discarded_unassigned;
++        } else {
++            let discarded_unassigned = self.comments[len..]
++                .iter()
++                .filter(|comment| comment.node_id.get().is_none())
++                .count() as u32;
++            self.unassigned_comments -= discarded_unassigned;
++        }
++    }
++
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn replace_comment(
++        &mut self,
++        index: usize,
++        original: Comment,
++        previous: Option<NodeId>,
++    ) {
++        let idx = index as u32;
++        if let Some(set) = self.parenthesized_target_comments.as_deref_mut() {
++            set.remove(&idx);
++        }
++        let old_unassigned = self.comments[index].node_id.get().is_none();
++        let new_unassigned = original.node_id.get().is_none();
++        if old_unassigned {
++            self.unassigned_comments -= 1;
++        }
++        if new_unassigned {
++            self.unassigned_comments += 1;
++        } else if original.placement == CommentPlacement::Trailing
++            && let Some(previous) = previous
++        {
++            original.node_id.set(Some(previous));
++        }
++        if let Some(comment_index) = self.comment_index.as_deref_mut() {
++            if old_unassigned {
++                let removed = comment_index.unassigned.remove(idx);
++                debug_assert!(removed);
++            } else if !comment_index.assigned_ordinary.remove(idx) {
++                let removed = comment_index.assigned_annotations.remove(idx);
++                debug_assert!(removed);
++            }
++            if new_unassigned {
++                comment_index.unassigned.insert(idx);
++            } else if original.is_pure() || original.is_no_side_effects() {
++                comment_index.assigned_annotations.insert(idx);
++            } else {
++                comment_index.assigned_ordinary.insert(idx);
++            }
++        }
++        self.comments[index] = original;
++    }
++
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
++    pub(crate) fn push_existing_comment(&mut self, comment: Comment) {
++        let idx = self.comments.len() as u32;
++        if comment.node_id.get().is_none() {
++            self.unassigned_comments += 1;
++            if let Some(comment_index) = self.comment_index.as_deref_mut() {
++                comment_index.unassigned.insert(idx);
++            }
++        } else if let Some(comment_index) = self.comment_index.as_deref_mut() {
++            if comment.is_pure() || comment.is_no_side_effects() {
++                comment_index.assigned_annotations.insert(idx);
++            } else {
++                comment_index.assigned_ordinary.insert(idx);
++            }
++        }
++        self.comments.push(comment);
++    }
++
+     pub fn add_irregular_whitespace(&mut self, start: u32, end: u32) {
+         self.irregular_whitespaces.push(Span::new(start, end));
+     }
+@@ -360,12 +1187,17 @@
+ 
+     /// Add a comment, once it is complete.
+     #[inline]
++    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+     fn push_comment(&mut self, comment: Comment) {
+         // Set annotation flags here (not when working out the content) so the index is correct
+         // even when a duplicate from parser lookahead/rewind was skipped.
+         debug_assert_eq!(comment.node_id.get(), None);
+-        self.set_annotation_flags(comment.content, self.comments.len());
++        let idx = self.comments.len();
++        self.set_annotation_flags(comment.content, idx);
+         self.comments.push(comment);
++        if let Some(comment_index) = self.comment_index.as_deref_mut() {
++            comment_index.unassigned.insert(idx as u32);
++        }
+         self.unassigned_comments += 1;
+     }
+ 
+--- a/src/lib.rs	2006-07-24 02:21:28
++++ b/src/lib.rs	2026-12-28 17:26:55
+@@ -65,7 +65,7 @@
  //!
  //! See [full linter example](https://github.com/Boshen/oxc/blob/ab2ef4f89ba3ca50c68abb2ca43e36b7793f3673/crates/oxc_linter/examples/linter.rs#L38-L39)
  
@@ -641,8 +2663,8 @@
 +use std::{any::Any, cell::Cell};
  
  mod ast_builder;
- pub mod config;
-@@ -220,6 +220,17 @@
+ #[cfg(debug_assertions)]
+@@ -247,6 +247,17 @@
  
      /// Whether the file is [flow](https://flow.org).
      pub is_flow_language: bool,
@@ -660,10 +2682,10 @@
  }
  
  // `ParserReturn` is the output of `ParserImpl::parse`.
-@@ -290,6 +301,33 @@
+@@ -325,6 +336,33 @@
      ///
-     /// Default: `true`
-     pub enable_ident_hashes: bool,
+     /// Default: `false`
+     pub build_module_record: bool,
 +
 +    /// Lowest address on the parsing thread's stack the parser may use.
 +    ///
@@ -694,16 +2716,16 @@
  }
  
  impl Default for ParseOptions {
-@@ -301,6 +339,8 @@
-             preserve_parens: true,
+@@ -337,6 +375,8 @@
              allow_v8_intrinsics: false,
              enable_ident_hashes: true,
+             build_module_record: false,
 +            stack_floor: 0,
 +            speculation_budget: 0,
          }
      }
  }
-@@ -562,6 +602,10 @@
+@@ -846,6 +886,10 @@
  
      /// Precomputed typescript detection
      is_ts: bool,
@@ -714,61 +2736,133 @@
  }
  
  impl<'a, C: ParserConfig> ParserImpl<'a, C> {
-@@ -588,7 +632,8 @@
-                 source_type,
-                 config.lexer_config(),
-                 brand_origin,
--            ),
-+            )
-+            .with_parse_limits(options.stack_floor, options.speculation_budget),
+@@ -868,7 +912,8 @@
+ 
+         Self {
+             options,
+-            lexer: Lexer::new(&source, config.lexer_config(), brand_origin),
++            lexer: Lexer::new(&source, config.lexer_config(), brand_origin)
++                .with_parse_limits(options.stack_floor, options.speculation_budget),
              source_type,
              source_text,
              errors: vec![],
-@@ -601,6 +646,7 @@
-             ast: ParserAstBuilder::new(allocator),
-             module_record_builder: ModuleRecordBuilder::new(allocator, source_type),
+@@ -886,6 +931,7 @@
+                 options.build_module_record,
+             ),
              is_ts: source_type.is_typescript(),
 +            stack_exhausted: Cell::new(false),
          }
      }
  
-@@ -637,6 +683,15 @@
-         let mut program = self.parse_program();
+@@ -911,9 +957,14 @@
+             brand_scope.extend_lifetime::<ParserReturn>(ret)
+         });
+ 
+-        // Check every pointer in the output points into the arena or the source text
++        // Check every pointer in the output points into the arena or the source text.
++        // Skip under a bounded `stack_floor`: the generated checker recurses through
++        // left-deep chains (member accesses, `X[][]`, `A.B.C`, `<a.b.c/>`) that the
++        // parser reads in a loop, which overflows a debug build's stack.
+         #[cfg(debug_assertions)]
+-        source_region.check_parser_return(&ret);
++        if options.stack_floor == 0 {
++            source_region.check_parser_return(&ret);
++        }
+ 
+         ret
+     }
+@@ -935,6 +986,15 @@
+         let mut program = parser.parse_program();
          let mut has_fatal_error = false;
  
 +        // A parse that reaches a limit stops with a fatal error at the next token it reads. One
 +        // that reads none after it, as when putting back the first parse of top-level statements
 +        // at its end, stops here, so a reached limit always comes with a fatal error.
-+        if self.fatal_error.is_none()
-+            && (self.stack_exhausted.get() || self.lexer.speculation_budget_exhausted())
++        if parser.fatal_error.is_none()
++            && (parser.stack_exhausted.get() || parser.lexer.speculation_budget_exhausted())
 +        {
-+            self.stop_at_parse_limit();
++            parser.stop_at_parse_limit();
 +        }
 +
-         if let Some(fatal_error) = self.fatal_error.take() {
+         if let Some(fatal_error) = parser.fatal_error.take() {
              has_fatal_error = true;
-             self.errors.truncate(fatal_error.errors_len);
-@@ -718,6 +773,9 @@
+             parser.errors.truncate(fatal_error.errors_len);
+@@ -957,6 +1017,18 @@
+             );
+         } else {
+             parser.attach_remaining_comments(&program);
++            if let Some(fatal_error) = parser.fatal_error.take() {
++                has_fatal_error = true;
++                parser.errors.truncate(fatal_error.errors_len);
++                parser.error(fatal_error.error);
++
++                program = Program::dummy(parser.allocator());
++                program.source_type = parser.source_type;
++                program.source_text = parser.source_text;
++                comment_attachment::attach_comments_to_program(
++                    &mut parser.lexer.trivia_builder.comments,
++                );
++            }
+         }
+ 
+         let mut is_flow_language = false;
+@@ -1024,6 +1096,9 @@
              tokens,
              fatal_error: has_fatal_error,
              is_flow_language,
-+            stack_exhausted: self.stack_exhausted.get(),
-+            speculation_budget_exhausted: self.lexer.speculation_budget_exhausted()
-+                && !self.stack_exhausted.get(),
++            stack_exhausted: parser.stack_exhausted.get(),
++            speculation_budget_exhausted: parser.lexer.speculation_budget_exhausted()
++                && !parser.stack_exhausted.get(),
          }
      }
  
---- a/src/module_record.rs
-+++ b/src/module_record.rs
-@@ -5,6 +5,7 @@
- use oxc_ecmascript::BoundNames;
+@@ -1063,9 +1138,12 @@
+             brand_scope.extend_lifetime::<ExpressionParserReturn>(ExpressionParserReturn(ret)).0
+         });
+ 
+-        // Check every pointer in the output points into the arena or the source text
++        // Check every pointer in the output points into the arena or the source text.
++        // Skip under a bounded `stack_floor`, matching `ParserImpl::parse`.
+         #[cfg(debug_assertions)]
+-        if let Ok(expression) = &ret {
++        if options.stack_floor == 0
++            && let Ok(expression) = &ret
++        {
+             source_region.check_expression(expression);
+         }
+ 
+@@ -1095,6 +1173,11 @@
+         if !parser.at(Kind::Eof) {
+             parser.set_unexpected();
+         }
++        if parser.fatal_error.is_none()
++            && (parser.stack_exhausted.get() || parser.lexer.speculation_budget_exhausted())
++        {
++            parser.stop_at_parse_limit();
++        }
+         if let Some(FatalError { error, .. }) = parser.fatal_error.take() {
+             return Err(error.into_diagnostic().into());
+         }
+@@ -1213,6 +1296,8 @@
+         tokens: ArenaVec::new_in(&allocator),
+         fatal_error: true,
+         is_flow_language: false,
++        stack_exhausted: false,
++        speculation_budget_exhausted: false,
+     }
+ }
+ 
+--- a/src/module_record.rs	2006-07-24 02:21:28
++++ b/src/module_record.rs	2026-12-28 16:42:57
+@@ -6,6 +6,7 @@
  use oxc_span::{GetSpan, Span};
+ use oxc_str::Str;
  use oxc_syntax::module_record::*;
 +use rustc_hash::FxHashMap;
  
  use crate::diagnostics;
  
-@@ -248,6 +249,25 @@
+@@ -266,6 +267,25 @@
              }
          }
  
@@ -794,7 +2888,7 @@
          // Retain local exports in their original buffer, avoiding a second arena allocation.
          // 10. For each ExportEntry Record ee of exportEntries, do
          export_entries.retain_mut(|entry| {
-@@ -258,11 +278,16 @@
+@@ -276,11 +296,16 @@
                      // 1. Append ee to localExportEntries.
                      return true;
                  };
@@ -816,9 +2910,9 @@
                      // i. If ee.[[LocalName]] is not an element of importedBoundNames, then
                      // 1. Append ee to localExportEntries.
                      return true;
---- a/src/state.rs
-+++ b/src/state.rs
-@@ -1,6 +1,8 @@
+--- a/src/state.rs	2006-07-24 02:21:28
++++ b/src/state.rs	2026-12-28 17:27:49
+@@ -1,8 +1,11 @@
 +use std::collections::BTreeMap;
 +
  use rustc_hash::{FxHashMap, FxHashSet};
@@ -827,8 +2921,11 @@
 +use oxc_allocator::{Address, Allocator, ArenaVec};
  use oxc_ast::ast::Expression;
  use oxc_span::Span;
++use oxc_syntax::node::NodeId;
  
-@@ -43,6 +45,21 @@
+ use crate::{js::CoverElement, top_level_await::StatementCheckpoint, ts::TypeArgumentLookahead};
+ 
+@@ -43,6 +46,26 @@
      /// Like `cover_elements`, each cover list owns the entries above its recorded length.
      pub cover_parenthesized: ArenaVec<'a, u32>,
  
@@ -839,18 +2936,23 @@
 +    /// can build another `ParenthesizedExpression` that starts there, and it records its own.
 +    pub last_parenthesized: (u32, u32),
 +
-+    /// Where each walk for a `/*#__PURE__*/` comment started, as the address of the expression
-+    /// after the comment, and whether it found a call. Nested `/*#__PURE__*/(` wraps each level's
-+    /// expression around one a level inside it walked, so a walk stops at the first start it
-+    /// reaches and takes its answer. Each node is then walked at most once. An address can't
-+    /// name another node: the arena never frees or reuses one, and no node on a walked path
-+    /// changes after its walk.
-+    pub pure_walks: FxHashMap<Address, bool>,
++    /// Cached results for `/*#__PURE__*/` walks, keyed by `(address, in_primary)`.
++    /// Entries with `in_primary == false` are recorded only when `primary == Address::DUMMY`
++    /// (so member accesses are allowed throughout); entries with `in_primary == true` are
++    /// recorded at `primary` once reached (so the result is independent of any enclosing
++    /// primary). An address can't name another node: the arena never frees or reuses one, and
++    /// no node on a walked path changes after its walk.
++    pub pure_walks: FxHashMap<(Address, bool), Option<NodeId>>,
++
++    /// Where each walk for a `/*#__NOINLINE__*/` comment started, as the address of the
++    /// parenthesized expression's inner expression, and the start offset of the call it targets.
++    /// Nested `/*#__NOINLINE__*/(` stops at the first cached expression, keeping the walk linear.
++    pub no_inline_walks: FxHashMap<Address, Option<u32>>,
 +
      /// Zero outside speculative expression type arguments; otherwise their nesting depth.
      pub type_argument_depth: u32,
  
-@@ -51,12 +68,17 @@
+@@ -51,12 +74,17 @@
  
      /// Temporary storage for `CoverInitializedName` `({ foo = bar })`.
      /// Keyed by `ObjectProperty`'s span.start.
@@ -868,26 +2970,36 @@
 -    pub trailing_commas: FxHashMap<u32, Span>,
 +    pub trailing_commas: BTreeMap<u32, Span>,
  
-     /// Checkpoints of the top-level statements from the first with an `await` identifier on,
-     /// when `sourceType` is `unambiguous` and no module syntax has been found yet.
-@@ -78,10 +100,12 @@
+     /// `invalid_assignment` spans of the array, object and assignment expressions directly inside
+     /// parentheses that `preserve_parens: false` omits, keyed by the expression start and sorted
+@@ -88,10 +116,13 @@
              mentions_await: false,
              cover_depth: 0,
              cover_parenthesized: ArenaVec::new_in(&allocator),
 +            last_parenthesized: (u32::MAX, u32::MAX),
 +            pure_walks: FxHashMap::default(),
++            no_inline_walks: FxHashMap::default(),
              type_argument_depth: 0,
              type_argument_lookahead: None,
 -            cover_initialized_name: FxHashMap::default(),
 -            trailing_commas: FxHashMap::default(),
 +            cover_initialized_name: BTreeMap::new(),
 +            trailing_commas: BTreeMap::new(),
+             parenthesized_targets: ArenaVec::new_in(&allocator),
              statement_checkpoints: Vec::new(),
              encountered_await_identifier: false,
-         }
---- a/src/top_level_await.rs
-+++ b/src/top_level_await.rs
-@@ -291,13 +291,9 @@
+--- a/src/top_level_await.rs	2006-07-24 02:21:28
++++ b/src/top_level_await.rs	2026-12-28 19:22:37
+@@ -50,7 +50,7 @@
+ use std::{mem, ops::Range, vec};
+ 
+ use oxc_allocator::{ArenaVec, GetAllocator};
+-use oxc_ast::ast::{Comment, CommentPlacement, Directive, Statement};
++use oxc_ast::ast::{Comment, Directive, Statement};
+ use oxc_span::{GetSpan, Span};
+ use oxc_syntax::{module_record::DynamicImport, node::GetNodeId};
+ 
+@@ -304,13 +304,9 @@
              self.deferred_script_errors.split_off(first.deferred_script_errors_len);
          // Keyed by source position. Left in, the module parse could find them at the same
          // positions.
@@ -904,7 +3016,7 @@
  
          FirstParse {
              checkpoints,
-@@ -336,6 +332,8 @@
+@@ -349,6 +345,8 @@
          } = first_parse;
          let (first, end) = (&checkpoints[0], &checkpoints[checkpoints.len() - 1]);
  
@@ -913,7 +3025,7 @@
          self.rewind_to_statement(first, statements, first_statement);
          self.set_await_context(false);
          if lexer_error_copied {
-@@ -366,6 +364,7 @@
+@@ -379,6 +377,7 @@
          // Its token is `Eof` or `Undetermined`, which `finalize_tokens` expects to be the last
          // token, unless there is a fatal error, which discards the tokens.
          self.resume_at(end);
@@ -921,7 +3033,7 @@
      }
  
      /// Whether parsing since `checkpoint` had errors other than deferred errors, which depend on
-@@ -379,7 +378,7 @@
+@@ -392,7 +391,7 @@
          self.fatal_error.is_some()
              || self.errors.len() > checkpoint.parser.errors_len()
              || self.lexer.errors.len() > checkpoint.parser.lexer().errors_len()
@@ -930,7 +3042,7 @@
      }
  
      /// Whether parsing since `checkpoint` had errors which a script reports.
-@@ -412,8 +411,8 @@
+@@ -428,8 +427,8 @@
          self.lexer.deferred_module_errors.truncate(checkpoint.deferred_module_errors_len);
          self.deferred_script_errors.truncate(checkpoint.deferred_script_errors_len);
          let start = checkpoint.start();
@@ -941,7 +3053,7 @@
          self.take_module_record(checkpoint);
      }
  
-@@ -428,13 +427,15 @@
+@@ -445,13 +444,15 @@
          // The first parse stopped at the start of the statement after the last checkpoint
          checkpoints.push(self.statement_checkpoint());
          let end_index = checkpoints.len() - 1;
@@ -958,7 +3070,7 @@
  
          // Source which was parsed again
          let mut reparsed = vec![];
-@@ -460,6 +461,8 @@
+@@ -479,6 +480,8 @@
                      break true;
                  };
                  statements.push(statement);
@@ -967,7 +3079,7 @@
                  if self.has_fatal_error() {
                      break true;
                  }
-@@ -507,11 +510,17 @@
+@@ -527,11 +530,17 @@
              self.module_record_builder.append(declarations);
          }
  
@@ -986,3 +3098,86 @@
      }
  
      /// Move the output of the first parse after `first` out of the parser.
+@@ -553,16 +562,13 @@
+         let comments_start = trivia
+             .comments
+             .partition_point(|comment| comment.span.start < first.parser.prev_token_end());
++        let kept_len = lexer.comments_len();
++        trivia.truncate_comment_indices(kept_len);
+         let comments = trivia.comments.split_off(comments_start);
+-        let (leading_comments, later_comments) =
+-            comments.split_at(lexer.comments_len() - comments_start);
++        let (leading_comments, _) = comments.split_at(kept_len - comments_start);
+         for comment in leading_comments {
+             trivia.comments.push(comment.clone());
+         }
+-        #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+-        let later_unassigned_comments =
+-            later_comments.iter().filter(|comment| comment.node_id.get().is_none()).count() as u32;
+-        trivia.unassigned_comments -= later_unassigned_comments;
+         let irregular_whitespaces =
+             trivia.irregular_whitespaces.split_off(lexer.irregular_whitespaces_len());
+         // Only parsing the statement assigns the comments before it
+@@ -657,26 +663,13 @@
+         let mut comments = original
+             .comments
+             .take(from_lexer.comments_len() - leading_comments..to_lexer.comments_len());
+-        for (comment, original) in trivia.comments[comments_start..].iter_mut().zip(&mut comments) {
+-            debug_assert_eq!(comment.span, original.span);
+-            if comment.node_id.get().is_none() {
+-                trivia.unassigned_comments -= 1;
+-            }
+-            *comment = original;
+-            if comment.node_id.get().is_none() {
+-                trivia.unassigned_comments += 1;
+-            } else if comment.placement == CommentPlacement::Trailing
+-                && let Some(previous) = previous
+-            {
+-                // Trailing comments before a statement trail the previous statement
+-                comment.node_id.set(Some(previous));
+-            }
++        for (offset, original) in comments.by_ref().take(leading_comments).enumerate() {
++            let index = comments_start + offset;
++            debug_assert_eq!(trivia.comments[index].span, original.span);
++            trivia.replace_comment(index, original, previous);
+         }
+         for comment in comments {
+-            if comment.node_id.get().is_none() {
+-                trivia.unassigned_comments += 1;
+-            }
+-            trivia.comments.push(comment);
++            trivia.push_existing_comment(comment);
+         }
+         trivia.irregular_whitespaces.extend(
+             original
+--- a/src/ts/statement.rs	2006-07-24 02:21:28
++++ b/src/ts/statement.rs	2026-12-28 18:17:45
+@@ -312,7 +312,7 @@
+         if let Some((implements_kw_span, implements)) = implements {
+             self.error(diagnostics::interface_implements(implements_kw_span));
+             for item in &implements {
+-                self.unassign_comments(item.span);
++                self.unassign_discarded_comments(item.span);
+             }
+         }
+         TSInterfaceDeclaration::boxed(
+--- a/src/ts/types.rs	2006-07-24 02:21:28
++++ b/src/ts/types.rs	2026-12-28 18:17:45
+@@ -78,7 +78,7 @@
+             if let Some(this_param) = &this_param {
+                 // type Foo = new (this: number) => any;
+                 self.error(diagnostics::ts_constructor_this_parameter(this_param.span));
+-                self.unassign_comments(this_param.span);
++                self.unassign_discarded_comments(this_param.span);
+             }
+             TSType::new_ts_constructor_type(
+                 span,
+@@ -1807,7 +1807,7 @@
+         {
+             // interface Foo { new(this: number): Foo }
+             self.error(diagnostics::ts_constructor_this_parameter(this_param.span));
+-            self.unassign_comments(this_param.span);
++            self.unassign_discarded_comments(this_param.span);
+         }
+         let return_type = self.parse_ts_return_type_annotation();
+         self.parse_type_member_semicolon();
