@@ -1138,9 +1138,12 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
             brand_scope.extend_lifetime::<ExpressionParserReturn>(ExpressionParserReturn(ret)).0
         });
 
-        // Check every pointer in the output points into the arena or the source text
+        // Check every pointer in the output points into the arena or the source text.
+        // Skip under a bounded `stack_floor`, matching `ParserImpl::parse`.
         #[cfg(debug_assertions)]
-        if let Ok(expression) = &ret {
+        if options.stack_floor == 0
+            && let Ok(expression) = &ret
+        {
             source_region.check_expression(expression);
         }
 
@@ -1169,6 +1172,11 @@ impl<'a, C: ParserConfig> ParserImpl<'a, C> {
         let expr = parser.parse_expr();
         if !parser.at(Kind::Eof) {
             parser.set_unexpected();
+        }
+        if parser.fatal_error.is_none()
+            && (parser.stack_exhausted.get() || parser.lexer.speculation_budget_exhausted())
+        {
+            parser.stop_at_parse_limit();
         }
         if let Some(FatalError { error, .. }) = parser.fatal_error.take() {
             return Err(error.into_diagnostic().into());

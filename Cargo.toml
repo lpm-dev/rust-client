@@ -372,6 +372,9 @@ opt-level = "z"
 [profile.release.package.jsonschema]
 opt-level = "z"
 
+[profile.release.package.jsonschema-graph]
+opt-level = "z"
+
 [profile.release.package.jsonschema-regex]
 opt-level = "z"
 

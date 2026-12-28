@@ -1930,8 +1930,13 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         primary: Address,
     ) {
         let start = expr.address();
-        let node_id = Self::set_pure_on_call_or_new_expr(expr, primary, &self.state.pure_walks);
-        self.state.pure_walks.insert((start, start == primary), node_id);
+        let (node_id, reached_primary) =
+            Self::set_pure_on_call_or_new_expr(expr, primary, &self.state.pure_walks);
+        if primary == Address::DUMMY {
+            self.state.pure_walks.insert((start, false), node_id);
+        } else if reached_primary {
+            self.state.pure_walks.insert((primary, true), node_id);
+        }
         if let Some(node_id) = node_id {
             self.lexer.trivia_builder.mark_pure_comments_applied(comments);
             self.attach_annotation_comments(comments.0, comments.1.get(), node_id);
@@ -1972,23 +1977,23 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         expr: &mut Expression<'a>,
         primary: Address,
         walked: &FxHashMap<(Address, bool), Option<NodeId>>,
-    ) -> Option<NodeId> {
+    ) -> (Option<NodeId>, bool) {
         let mut expr = expr;
         let mut in_primary = false;
         loop {
             let addr = expr.address();
-            in_primary |= addr == primary;
+            in_primary |= primary != Address::DUMMY && addr == primary;
             if let Some(&target) = walked.get(&(addr, in_primary)) {
-                return target;
+                return (target, in_primary);
             }
             expr = match expr {
                 Expression::CallExpression(call_expr) => {
                     call_expr.pure = true;
-                    return Some(call_expr.node_id());
+                    return (Some(call_expr.node_id()), in_primary);
                 }
                 Expression::NewExpression(new_expr) => {
                     new_expr.pure = true;
-                    return Some(new_expr.node_id());
+                    return (Some(new_expr.node_id()), in_primary);
                 }
                 expr @ match_member_expression!(Expression) if !in_primary => {
                     expr.to_member_expression_mut().object_mut()
@@ -1996,7 +2001,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 Expression::ChainExpression(chain_expr) => match &mut chain_expr.expression {
                     ChainElement::CallExpression(call_expr) => {
                         call_expr.pure = true;
-                        return Some(call_expr.node_id());
+                        return (Some(call_expr.node_id()), in_primary);
                     }
                     element @ match_member_expression!(ChainElement) if !in_primary => {
                         element.to_member_expression_mut().object_mut()
@@ -2004,7 +2009,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                     ChainElement::TSNonNullExpression(non_null_expr) => {
                         &mut non_null_expr.expression
                     }
-                    _ => return None,
+                    _ => return (None, in_primary),
                 },
                 // Step through one wrapper at a time, so the walk cannot skip past the primary
                 // (`(a().b)!.c`).
@@ -2014,7 +2019,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 Expression::TSInstantiationExpression(e) => &mut e.expression,
                 Expression::TSNonNullExpression(e) => &mut e.expression,
                 Expression::TSTypeAssertion(e) => &mut e.expression,
-                _ => return None,
+                _ => return (None, in_primary),
             };
         }
     }

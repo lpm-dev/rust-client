@@ -53,12 +53,12 @@ pub struct ParserState<'a> {
     /// can build another `ParenthesizedExpression` that starts there, and it records its own.
     pub last_parenthesized: (u32, u32),
 
-    /// Where each walk for a `/*#__PURE__*/` comment started, as `(address, in_primary)`, and the
-    /// target call or `new` node it found. Nested `/*#__PURE__*/(` wraps each level's expression
-    /// around one a level inside it walked, so a walk stops at the first start it reaches with the
-    /// same `in_primary` state and takes its answer. Each node is then walked at most once. An
-    /// address can't name another node: the arena never frees or reuses one, and no node on a
-    /// walked path changes after its walk.
+    /// Cached results for `/*#__PURE__*/` walks, keyed by `(address, in_primary)`.
+    /// Entries with `in_primary == false` are recorded only when `primary == Address::DUMMY`
+    /// (so member accesses are allowed throughout); entries with `in_primary == true` are
+    /// recorded at `primary` once reached (so the result is independent of any enclosing
+    /// primary). An address can't name another node: the arena never frees or reuses one, and
+    /// no node on a walked path changes after its walk.
     pub pure_walks: FxHashMap<(Address, bool), Option<NodeId>>,
 
     /// Where each walk for a `/*#__NOINLINE__*/` comment started, as the address of the

@@ -50,7 +50,7 @@ use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::node::{GetNodeId, NodeId};
 
-use crate::{Kind, ParserConfig as Config, ParserImpl};
+use crate::{Kind, ParserConfig as Config, ParserImpl, lexer::trivia_builder::TriviaBuilder};
 
 pub use walker::CommentAttacher;
 use walker::{Walker, decorators_before, trailing_prefix_end};
@@ -210,14 +210,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             {
                 debug_assert!(comments[end..lexed].iter().all(|c| c.node_id.get().is_some()));
                 let trivia = &mut self.lexer.trivia_builder;
-                assign_between_range(&mut trivia.comments, start..end, sibling, node_id);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "Comment counts fit within u32"
-                )]
-                {
-                    trivia.unassigned_comments -= pending as u32;
-                }
+                assign_between_range(trivia, start..end, sibling, node_id);
             } else {
                 self.attach_list_element_comments(element, list, lexed, pending);
             }
@@ -250,22 +243,15 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         let from = list.from;
         let sibling = list.prev_id;
         let comments_before = list.comments_before_next as usize;
-        let comments = &self.lexer.trivia_builder.comments;
-        let mut inside_end = lexed;
-        while inside_end > 0 && comments[inside_end - 1].span.start >= span.end {
-            inside_end -= 1;
-        }
-        let mut inside_start = inside_end;
-        while inside_start > 0 && comments[inside_start - 1].span.start >= span.start {
-            inside_start -= 1;
-        }
-        let mut leading_start = inside_start;
-        while leading_start > 0 && comments[leading_start - 1].span.start >= from {
-            leading_start -= 1;
-        }
-        let unassigned_leading = comments[leading_start..inside_start]
-            .iter()
-            .filter(|comment| comment.node_id.get().is_none())
+        let trivia = &self.lexer.trivia_builder;
+        let comments = &trivia.comments;
+        let inside_end = comments[..lexed].partition_point(|c| c.span.start < span.end);
+        let inside_start = comments[..inside_end].partition_point(|c| c.span.start < span.start);
+        let leading_start = comments[..inside_start].partition_point(|c| c.span.start < from);
+        #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+        let unassigned_leading = trivia
+            .unassigned_indices
+            .range(leading_start as u32..inside_start as u32)
             .count();
         if element.starts_before_span() || inside_start > comments_before {
             // Comments before decorators preceding the span are assigned by walking the enclosing
@@ -276,16 +262,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             }
         } else if unassigned_leading > 0 {
             let trivia = &mut self.lexer.trivia_builder;
-            let assigned = assign_between_range(
-                &mut trivia.comments,
-                leading_start..inside_start,
-                sibling,
-                node_id,
-            );
-            #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
-            {
-                trivia.unassigned_comments -= assigned as u32;
-            }
+            assign_between_range(trivia, leading_start..inside_start, sibling, node_id);
         }
         // If any other pending comments remain, they are inside the element.
         if inside_start < inside_end && (pending != unassigned_leading || inside_end != lexed) {
@@ -295,12 +272,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
 
     /// Assign an unassigned comment.
     fn assign_comment(&mut self, index: usize, node_id: NodeId, placement: CommentPlacement) {
-        let trivia = &mut self.lexer.trivia_builder;
-        let comment = &mut trivia.comments[index];
-        debug_assert_eq!(comment.node_id.get(), None);
-        comment.node_id.set(Some(node_id));
-        comment.placement = placement;
-        trivia.unassigned_comments -= 1;
+        self.lexer.trivia_builder.mark_assigned(index, node_id, placement);
     }
 
     /// Assign the unassigned comments in `range` by walking the node `visit` visits, which
@@ -309,15 +281,14 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     #[inline(never)]
     fn walk_comments(&mut self, range: Range<usize>, visit: impl FnOnce(&mut Walker<'_, 'a>)) {
         let trivia = &mut self.lexer.trivia_builder;
-        let (assigned, stack_exhausted) = self.comment_attacher.walk(
-            &mut trivia.comments,
+        let stack_exhausted = self.comment_attacher.walk(
+            trivia,
             range,
             self.source_text,
             !self.options.preserve_parens,
             self.options.stack_floor,
             visit,
         );
-        trivia.unassigned_comments -= assigned;
         if stack_exhausted {
             self.stop_at_stack_floor();
         }
@@ -489,11 +460,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32 offsets")]
     fn leading_comments_start(&self) -> u32 {
         let comments = &self.lexer.trivia_builder.comments;
-        let mut start = comments.len();
-        while start > 0 && comments[start - 1].span.start >= self.prev_token_end {
-            start -= 1;
-        }
-        start as u32
+        comments.partition_point(|comment| comment.span.start < self.prev_token_end) as u32
     }
 
     /// Unassign comments in source which is parsed again, or whose nodes are discarded.
@@ -532,19 +499,26 @@ impl<'a, C: Config> ParserImpl<'a, C> {
 
     #[cold]
     #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     fn unassign_comments_in(&mut self, span: Span, keep_annotations: bool) {
         let trivia = &mut self.lexer.trivia_builder;
-        let start = trivia.comments.partition_point(|comment| comment.span.start < span.start);
-        for comment in &mut trivia.comments[start..] {
-            if comment.span.start >= span.end {
-                break;
-            }
-            if comment.node_id.get().is_some()
-                && !(keep_annotations && (comment.is_pure() || comment.is_no_side_effects()))
-            {
-                comment.node_id.set(None);
-                trivia.unassigned_comments += 1;
-            }
+        let start = trivia.comments.partition_point(|comment| comment.span.start < span.start) as u32;
+        let end = trivia.comments.partition_point(|comment| comment.span.start < span.end) as u32;
+        if start >= end {
+            return;
+        }
+        let to_unassign: Vec<u32> = if keep_annotations {
+            trivia.assigned_indices.range(start..end).copied().collect()
+        } else {
+            trivia
+                .assigned_indices
+                .range(start..end)
+                .chain(trivia.assigned_annotation_indices.range(start..end))
+                .copied()
+                .collect()
+        };
+        for idx in to_unassign {
+            trivia.mark_unassigned(idx as usize);
         }
     }
 
@@ -565,21 +539,24 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     /// ```
     #[cold]
     #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     pub(crate) fn rewind_comments(&mut self, prev_token_end: u32, token_start: u32) {
         let trivia = &mut self.lexer.trivia_builder;
-        for comment in trivia
+        let start = trivia
             .comments
-            .iter_mut()
-            .rev()
-            .take_while(|comment| comment.span.start >= prev_token_end)
-        {
-            if comment.node_id.get().is_some()
-                && (comment.span.start >= token_start
-                    || comment.placement != CommentPlacement::Trailing)
-            {
-                comment.node_id.set(None);
-                trivia.unassigned_comments += 1;
-            }
+            .partition_point(|comment| comment.span.start < prev_token_end) as u32;
+        let to_unassign: Vec<u32> = trivia
+            .assigned_indices
+            .range(start..)
+            .chain(trivia.assigned_annotation_indices.range(start..))
+            .copied()
+            .filter(|&idx| {
+                let comment = &trivia.comments[idx as usize];
+                comment.span.start >= token_start || comment.placement != CommentPlacement::Trailing
+            })
+            .collect();
+        for idx in to_unassign {
+            trivia.mark_unassigned(idx as usize);
         }
     }
 
@@ -686,35 +663,30 @@ fn is_unapplied_annotation(comment: &Comment) -> bool {
 }
 
 /// Assign all unassigned comments in `range` between a list element with ID `sibling` and one
-/// with ID `node_id`. Returns the number of comments assigned.
+/// with ID `node_id`.
+#[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
 fn assign_between_range(
-    comments: &mut [Comment],
+    trivia: &mut TriviaBuilder<'_>,
     range: Range<usize>,
     sibling: Option<NodeId>,
     node_id: NodeId,
-) -> usize {
+) {
     let trailing_end = match sibling {
-        Some(_) => trailing_prefix_end(comments, range.clone()),
+        Some(_) => trailing_prefix_end(&trivia.comments, range.clone()),
         None => range.start,
     };
-    let mut assigned = 0;
-    if let Some(sibling) = sibling {
-        for comment in &mut comments[range.start..trailing_end] {
-            if comment.node_id.get().is_none() {
-                comment.node_id.set(Some(sibling));
-                comment.placement = CommentPlacement::Trailing;
-                assigned += 1;
-            }
+    let indices: Vec<u32> =
+        trivia.unassigned_indices.range(range.start as u32..range.end as u32).copied().collect();
+    for idx in indices {
+        let index = idx as usize;
+        if let Some(sibling) = sibling
+            && index < trailing_end
+        {
+            trivia.mark_assigned(index, sibling, CommentPlacement::Trailing);
+        } else {
+            trivia.mark_assigned(index, node_id, CommentPlacement::Leading);
         }
     }
-    for comment in &mut comments[trailing_end..range.end] {
-        if comment.node_id.get().is_none() {
-            comment.node_id.set(Some(node_id));
-            comment.placement = CommentPlacement::Leading;
-            assigned += 1;
-        }
-    }
-    assigned
 }
 
 /// A node in a list without separators, which owns the comments before it.

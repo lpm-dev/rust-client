@@ -50,7 +50,7 @@
 use std::{mem, ops::Range, vec};
 
 use oxc_allocator::{ArenaVec, GetAllocator};
-use oxc_ast::ast::{Comment, CommentPlacement, Directive, Statement};
+use oxc_ast::ast::{Comment, Directive, Statement};
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::{module_record::DynamicImport, node::GetNodeId};
 
@@ -563,15 +563,12 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             .comments
             .partition_point(|comment| comment.span.start < first.parser.prev_token_end());
         let comments = trivia.comments.split_off(comments_start);
-        let (leading_comments, later_comments) =
-            comments.split_at(lexer.comments_len() - comments_start);
+        let kept_len = lexer.comments_len();
+        let (leading_comments, _) = comments.split_at(kept_len - comments_start);
         for comment in leading_comments {
             trivia.comments.push(comment.clone());
         }
-        #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
-        let later_unassigned_comments =
-            later_comments.iter().filter(|comment| comment.node_id.get().is_none()).count() as u32;
-        trivia.unassigned_comments -= later_unassigned_comments;
+        trivia.truncate_comment_indices(kept_len);
         let irregular_whitespaces =
             trivia.irregular_whitespaces.split_off(lexer.irregular_whitespaces_len());
         // Only parsing the statement assigns the comments before it
@@ -666,26 +663,13 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         let mut comments = original
             .comments
             .take(from_lexer.comments_len() - leading_comments..to_lexer.comments_len());
-        for (comment, original) in trivia.comments[comments_start..].iter_mut().zip(&mut comments) {
-            debug_assert_eq!(comment.span, original.span);
-            if comment.node_id.get().is_none() {
-                trivia.unassigned_comments -= 1;
-            }
-            *comment = original;
-            if comment.node_id.get().is_none() {
-                trivia.unassigned_comments += 1;
-            } else if comment.placement == CommentPlacement::Trailing
-                && let Some(previous) = previous
-            {
-                // Trailing comments before a statement trail the previous statement
-                comment.node_id.set(Some(previous));
-            }
+        for (offset, original) in comments.by_ref().take(leading_comments).enumerate() {
+            let index = comments_start + offset;
+            debug_assert_eq!(trivia.comments[index].span, original.span);
+            trivia.replace_comment(index, original, previous);
         }
         for comment in comments {
-            if comment.node_id.get().is_none() {
-                trivia.unassigned_comments += 1;
-            }
-            trivia.comments.push(comment);
+            trivia.push_existing_comment(comment);
         }
         trivia.irregular_whitespaces.extend(
             original

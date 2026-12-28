@@ -8,8 +8,10 @@ use oxc_ast::{
         AssignmentTarget, BindingPattern, BindingProperty, BlockStatement, Class, ClassBody,
         ClassElement, Declaration, Decorator, ExportDefaultDeclarationKind, Expression,
         FormalParameter, FormalParameters, Function, FunctionBody, JSXAttributeItem, JSXChild,
-        ObjectPropertyKind, PropertyKey, Statement, SwitchCase, TSInterfaceBody, TSSignature,
-        TSTemplateLiteralType, TSThisParameter, TSType, TSTypeAnnotation,
+        JSXMemberExpression, JSXMemberExpressionObject, ObjectPropertyKind, PropertyKey, Statement,
+        SwitchCase, TSImportTypeQualifiedName, TSImportTypeQualifier, TSInterfaceBody,
+        TSNamespaceDeclaration, TSNamespaceDeclarationBody, TSQualifiedName, TSSignature,
+        TSTemplateLiteralType, TSThisParameter, TSType, TSTypeAnnotation, TSTypeName,
         TSTypeParameterDeclaration, TSTypeParameterInstantiation, TemplateLiteral,
         VariableDeclarator,
     },
@@ -21,6 +23,8 @@ use oxc_syntax::{
     identifier::is_white_space, line_terminator::is_line_terminator, node::NodeId,
     scope::ScopeFlags,
 };
+
+use crate::lexer::trivia_builder::TriviaBuilder;
 
 const INLINE_PENDING: usize = 64;
 const INLINE_FRAMES: usize = 32;
@@ -34,31 +38,28 @@ pub struct CommentAttacher {
 
 impl CommentAttacher {
     /// Assign the unassigned comments in `range` by walking the node `visit` visits, which
-    /// contains them. Returns the number of comments assigned.
+    /// contains them. Returns whether the walker stopped at `stack_floor`.
     #[inline]
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32 offsets")]
     pub(super) fn walk<'a>(
         &mut self,
-        comments: &mut [Comment],
+        trivia: &mut TriviaBuilder<'a>,
         range: Range<usize>,
         source_text: &str,
         allow_paren_before_comma: bool,
         stack_floor: usize,
         visit: impl FnOnce(&mut Walker<'_, 'a>),
-    ) -> (u32, bool) {
+    ) -> bool {
         let mut pending = BufferedVec::<&mut Vec<u32>, INLINE_PENDING>::new(&mut self.pending);
-        for index in range {
-            if comments[index].node_id.get().is_none() {
-                pending.push(index as u32);
-            }
+        for &index in trivia.unassigned_indices.range(range.start as u32..range.end as u32) {
+            pending.push(index);
         }
         let pending = pending.as_slice();
         if pending.is_empty() {
-            return (0, false);
+            return false;
         }
-        let assigned = pending.len() as u32;
         let mut walker = Walker::new(
-            comments,
+            &mut trivia.comments,
             pending,
             &mut self.frames,
             source_text,
@@ -68,7 +69,8 @@ impl CommentAttacher {
         visit(&mut walker);
         let stack_exhausted = walker.stack_exhausted;
         walker.finish();
-        (assigned, stack_exhausted)
+        trivia.mark_assigned_after_walk(pending);
+        stack_exhausted
     }
 }
 
@@ -199,6 +201,9 @@ impl<'w> Walker<'w, '_> {
     /// as if the statement started at the decorator. Returns whether the decorator contains
     /// pending comments.
     fn decorator_before_statement(&mut self, decorator: &Decorator<'_>, statement: NodeId) -> bool {
+        if self.below_stack_floor() {
+            return false;
+        }
         if self.frame.cursor == self.frame.end {
             return false;
         }
@@ -738,13 +743,41 @@ impl<'a> Visit<'a> for Walker<'_, 'a> {
         visit_jsx_children, visit_jsx_child, JSXChild;
     }
 
+    fn visit_ts_type_name(&mut self, it: &TSTypeName<'a>) {
+        if !self.below_stack_floor() {
+            walk::walk_ts_type_name(self, it);
+        }
+    }
+
+    fn visit_jsx_member_expression_object(&mut self, it: &JSXMemberExpressionObject<'a>) {
+        if !self.below_stack_floor() {
+            walk::walk_jsx_member_expression_object(self, it);
+        }
+    }
+
+    fn visit_ts_import_type_qualifier(&mut self, it: &TSImportTypeQualifier<'a>) {
+        if !self.below_stack_floor() {
+            walk::walk_ts_import_type_qualifier(self, it);
+        }
+    }
+
+    fn visit_ts_namespace_declaration_body(&mut self, it: &TSNamespaceDeclarationBody<'a>) {
+        if !self.below_stack_floor() {
+            walk::walk_ts_namespace_declaration_body(self, it);
+        }
+    }
+
     prune! {
         visit_expression, walk_expression, Expression;
         visit_binding_pattern, walk_binding_pattern, BindingPattern;
         visit_object_property_kind, walk_object_property_kind, ObjectPropertyKind;
         visit_class_element, walk_class_element, ClassElement;
         visit_jsx_child, walk_jsx_child, JSXChild;
+        visit_jsx_member_expression, walk_jsx_member_expression, JSXMemberExpression;
         visit_ts_type, walk_ts_type, TSType;
+        visit_ts_qualified_name, walk_ts_qualified_name, TSQualifiedName;
+        visit_ts_import_type_qualified_name, walk_ts_import_type_qualified_name, TSImportTypeQualifiedName;
+        visit_ts_namespace_declaration, walk_ts_namespace_declaration, TSNamespaceDeclaration;
         visit_ts_signature, walk_ts_signature, TSSignature;
         visit_argument, walk_argument, Argument;
         visit_array_expression_element, walk_array_expression_element, ArrayExpressionElement;

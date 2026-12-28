@@ -1,12 +1,14 @@
 use std::{
     array,
+    collections::BTreeSet,
     num::NonZeroU32,
     ops::{Deref, DerefMut},
 };
 
 use oxc_allocator::{Allocator, ArenaVec, GetAllocator, TakeIn};
-use oxc_ast::ast::{Comment, CommentContent, CommentKind, CommentPosition};
+use oxc_ast::ast::{Comment, CommentContent, CommentKind, CommentPlacement, CommentPosition};
 use oxc_span::Span;
+use oxc_syntax::node::NodeId;
 
 use super::{Kind, PendingToken, Token};
 
@@ -124,6 +126,15 @@ pub struct TriviaBuilder<'a> {
 
     /// Number of comments not yet assigned to an AST node.
     pub(crate) unassigned_comments: u32,
+
+    /// Sorted indices of comments with `node_id == None`.
+    pub(crate) unassigned_indices: BTreeSet<u32>,
+
+    /// Sorted indices of assigned comments that are not applied annotations.
+    pub(crate) assigned_indices: BTreeSet<u32>,
+
+    /// Sorted indices of assigned comments that are applied `Pure` or `NoSideEffects` annotations.
+    pub(crate) assigned_annotation_indices: BTreeSet<u32>,
 }
 
 /// Trivia state saved by lexer checkpoints.
@@ -156,6 +167,9 @@ impl<'a> TriviaBuilder<'a> {
             token_comments_start: 0,
             processed: 0,
             unassigned_comments: 0,
+            unassigned_indices: BTreeSet::new(),
+            assigned_indices: BTreeSet::new(),
+            assigned_annotation_indices: BTreeSet::new(),
             previous_token,
             annotation_comments: AnnotationComments::default(),
         }
@@ -181,12 +195,7 @@ impl<'a> TriviaBuilder<'a> {
     /// a speculative parse can lex JSX text as a comment.
     pub(super) fn rewind(&mut self, checkpoint: TriviaCheckpoint) {
         if self.comments.len() != checkpoint.comments_len {
-            #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
-            let discarded_unassigned = self.comments[checkpoint.comments_len..]
-                .iter()
-                .filter(|comment| comment.node_id.get().is_none())
-                .count() as u32;
-            self.unassigned_comments -= discarded_unassigned;
+            self.truncate_comment_indices(checkpoint.comments_len);
             self.comments.truncate(checkpoint.comments_len);
         }
         self.irregular_whitespaces.truncate(checkpoint.irregular_whitespaces_len);
@@ -246,9 +255,19 @@ impl<'a> TriviaBuilder<'a> {
                     }),
                     Some(range.end - 1)
                 );
-                for comment in &mut self.comments[range] {
+                for idx in range {
+                    let comment = &mut self.comments[idx];
                     if comment.content == applied {
                         comment.content = not_applied;
+                        if comment.node_id.get().is_some() {
+                            #[expect(
+                                clippy::cast_possible_truncation,
+                                reason = "Comment counts fit within u32"
+                            )]
+                            let idx_u32 = idx as u32;
+                            self.assigned_annotation_indices.remove(&idx_u32);
+                            self.assigned_indices.insert(idx_u32);
+                        }
                     }
                 }
             }
@@ -268,19 +287,148 @@ impl<'a> TriviaBuilder<'a> {
     }
 
     pub fn mark_pure_comments_applied(&mut self, (start, end): (u32, NonZeroU32)) {
-        for comment in &mut self.comments[start as usize..end.get() as usize] {
+        for idx in start as usize..end.get() as usize {
+            let comment = &mut self.comments[idx];
             if comment.content == CommentContent::PureNotApplied {
                 comment.content = CommentContent::Pure;
+                if comment.node_id.get().is_some() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Comment counts fit within u32"
+                    )]
+                    let idx_u32 = idx as u32;
+                    self.assigned_indices.remove(&idx_u32);
+                    self.assigned_annotation_indices.insert(idx_u32);
+                }
             }
         }
     }
 
     pub fn mark_no_side_effects_comments_applied(&mut self, (start, end): (u32, NonZeroU32)) {
-        for comment in &mut self.comments[start as usize..end.get() as usize] {
+        for idx in start as usize..end.get() as usize {
+            let comment = &mut self.comments[idx];
             if comment.content == CommentContent::NoSideEffectsNotApplied {
                 comment.content = CommentContent::NoSideEffects;
+                if comment.node_id.get().is_some() {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "Comment counts fit within u32"
+                    )]
+                    let idx_u32 = idx as u32;
+                    self.assigned_indices.remove(&idx_u32);
+                    self.assigned_annotation_indices.insert(idx_u32);
+                }
             }
         }
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn mark_assigned(
+        &mut self,
+        index: usize,
+        node_id: NodeId,
+        placement: CommentPlacement,
+    ) {
+        let comment = &mut self.comments[index];
+        debug_assert_eq!(comment.node_id.get(), None);
+        comment.node_id.set(Some(node_id));
+        comment.placement = placement;
+        let idx = index as u32;
+        let removed = self.unassigned_indices.remove(&idx);
+        debug_assert!(removed);
+        if comment.is_pure() || comment.is_no_side_effects() {
+            self.assigned_annotation_indices.insert(idx);
+        } else {
+            self.assigned_indices.insert(idx);
+        }
+        self.unassigned_comments -= 1;
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn mark_unassigned(&mut self, index: usize) {
+        let comment = &mut self.comments[index];
+        debug_assert!(comment.node_id.get().is_some());
+        comment.node_id.set(None);
+        let idx = index as u32;
+        if !self.assigned_indices.remove(&idx) {
+            let removed = self.assigned_annotation_indices.remove(&idx);
+            debug_assert!(removed);
+        }
+        self.unassigned_indices.insert(idx);
+        self.unassigned_comments += 1;
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn mark_assigned_after_walk(&mut self, pending: &[u32]) {
+        for &idx in pending {
+            let comment = &self.comments[idx as usize];
+            debug_assert!(comment.node_id.get().is_some());
+            let removed = self.unassigned_indices.remove(&idx);
+            debug_assert!(removed);
+            if comment.is_pure() || comment.is_no_side_effects() {
+                self.assigned_annotation_indices.insert(idx);
+            } else {
+                self.assigned_indices.insert(idx);
+            }
+        }
+        self.unassigned_comments -= pending.len() as u32;
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn truncate_comment_indices(&mut self, len: usize) {
+        let cut = len as u32;
+        let discarded_unassigned = self.unassigned_indices.split_off(&cut).len() as u32;
+        self.assigned_indices.split_off(&cut);
+        self.assigned_annotation_indices.split_off(&cut);
+        self.unassigned_comments -= discarded_unassigned;
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn replace_comment(
+        &mut self,
+        index: usize,
+        original: Comment,
+        previous: Option<NodeId>,
+    ) {
+        let idx = index as u32;
+        if self.comments[index].node_id.get().is_none() {
+            let removed = self.unassigned_indices.remove(&idx);
+            debug_assert!(removed);
+            self.unassigned_comments -= 1;
+        } else if !self.assigned_indices.remove(&idx) {
+            let removed = self.assigned_annotation_indices.remove(&idx);
+            debug_assert!(removed);
+        }
+        if original.node_id.get().is_none() {
+            self.unassigned_indices.insert(idx);
+            self.unassigned_comments += 1;
+        } else {
+            if original.placement == CommentPlacement::Trailing
+                && let Some(previous) = previous
+            {
+                original.node_id.set(Some(previous));
+            }
+            if original.is_pure() || original.is_no_side_effects() {
+                self.assigned_annotation_indices.insert(idx);
+            } else {
+                self.assigned_indices.insert(idx);
+            }
+        }
+        self.comments[index] = original;
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn push_existing_comment(&mut self, comment: Comment) {
+        let idx = self.comments.len() as u32;
+        if comment.node_id.get().is_none() {
+            self.unassigned_indices.insert(idx);
+            self.unassigned_comments += 1;
+        } else if comment.is_pure() || comment.is_no_side_effects() {
+            self.assigned_annotation_indices.insert(idx);
+        } else {
+            self.assigned_indices.insert(idx);
+        }
+        self.comments.push(comment);
     }
 
     pub fn add_irregular_whitespace(&mut self, start: u32, end: u32) {
@@ -360,12 +508,15 @@ impl<'a> TriviaBuilder<'a> {
 
     /// Add a comment, once it is complete.
     #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     fn push_comment(&mut self, comment: Comment) {
         // Set annotation flags here (not when working out the content) so the index is correct
         // even when a duplicate from parser lookahead/rewind was skipped.
         debug_assert_eq!(comment.node_id.get(), None);
-        self.set_annotation_flags(comment.content, self.comments.len());
+        let idx = self.comments.len();
+        self.set_annotation_flags(comment.content, idx);
         self.comments.push(comment);
+        self.unassigned_indices.insert(idx as u32);
         self.unassigned_comments += 1;
     }
 

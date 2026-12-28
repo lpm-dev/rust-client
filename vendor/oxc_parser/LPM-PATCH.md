@@ -84,8 +84,14 @@ Stack floor:
   - `comment_attachment::Walker`, which walks AST nodes containing
     unassigned comments after list elements and at the end of the program.
     A left-deep chain read in a loop with a comment inside it (such as
-    `a/*c*/.b.b…` or `a/*c*/+b+b…`) would otherwise recurse once per link;
-    `Walker` stops at `stack_floor` and reports `stack_exhausted` through
+    `a/*c*/.b.b…`, `a/*c*/+b+b…`, `A/*c*/.B.B…`, `import('m').A/*c*/.B…`,
+    `<a/*c*/.b.b…/>`, or `namespace A/*c*/.B…`) would otherwise recurse
+    once per link; `Walker` prunes and guards all recursive AST cycles
+    (`TSQualifiedName`/`TSTypeName`, `JSXMemberExpression`/
+    `JSXMemberExpressionObject`, `TSImportTypeQualifiedName`/
+    `TSImportTypeQualifier`, `TSNamespaceDeclaration`/
+    `TSNamespaceDeclarationBody`, and `decorator_before_statement`)
+    against `stack_floor` and reports `stack_exhausted` through
     `stop_at_stack_floor`.
 - Two recursions over a member chain, which the parser reads in a loop
   and so without using stack per member, are loops instead:
@@ -96,10 +102,11 @@ Stack floor:
   `set_pure_on_call_or_new_expr` to a loop in 0.164.0.) A debug build
   overflowed its stack on 200,000 members; a release build relied on the
   optimizer turning the tail calls into loops.
-- The debug-only `check_parser_return` pointer check skips parses that set
-  `stack_floor`, because its generated visitor recurses through left-deep
-  chains (`a.b.c…`, `X[][]…`, `A.B.C…`, `<a.b.c…/>`) that the parser reads
-  in a loop.
+- The debug-only `check_parser_return` and `check_expression` pointer
+  checks skip parses that set `stack_floor`, because the generated visitor
+  recurses through left-deep chains (`a.b.c…`, `X[][]…`, `A.B.C…`,
+  `<a.b.c…/>`) that the parser reads in a loop. `parse_expression_impl`
+  mirrors `parse_impl`'s sticky limit check.
 - Once the floor is reached, every later token read records the fatal error
   again. A speculative parse rewinds the fatal error away, and the parser
   then reads the other interpretation. If only reads below the floor
@@ -156,15 +163,26 @@ Linear time:
   an index of the import entries by local name once there are more than 16
   of them and a local export to look up, keeping the first entry for each
   name as the search did.
-- `ParserState::pure_walks` keeps `(address, in_primary)` for where each
-  walk for a `/*#__PURE__*/` comment started and the target call or `new`
-  `NodeId` it found. A walk that reaches a cached `(address, in_primary)`
-  pair takes its answer, so no node is walked twice while preserving the
-  primary-expression boundary for member accesses.
+- `ParserState::pure_walks` caches results keyed by `(address, in_primary)`.
+  Entries with `in_primary == false` are recorded only when `primary ==
+  Address::DUMMY` (so member accesses are allowed throughout); entries with
+  `in_primary == true` are recorded at `primary` once reached (so the
+  answer depends only on the subtree inside `primary`). That preserves
+  upstream's primary-expression boundary while keeping nested
+  `/*#__PURE__*/(`, `/*#__PURE__*/(...)!`, and `/*#__PURE__*/<T>` linear.
 - `ParserState::no_inline_walks` keeps where each walk for a
   `/*#__NOINLINE__*/` comment before parentheses started and the target
   call start offset it found, so nested `/*#__NOINLINE__*/(` takes linear
   time.
+- `TriviaBuilder` keeps ordered index sets (`unassigned_indices`,
+  `assigned_indices`, `assigned_annotation_indices`) and
+  `attach_list_element_comments` / `leading_comments_start` find range
+  bounds with `partition_point`. Comment-attachment walks, cover-grammar
+  `unassign_comments_keeping_annotations`, and `rewind_comments` /
+  `discard_comments` touch only comments whose state actually changes in
+  the target range, avoiding quadratic rescans across nested statements,
+  class bodies, switch cases, destructuring conversions, and discarded
+  heritage/parameter parses.
 - `reparse_top_level_awaits` puts back the shorthand initializers of the
   first parse that lie outside the source it parsed again in one pass:
   both are in source order, and the stretches parsed again don't overlap.

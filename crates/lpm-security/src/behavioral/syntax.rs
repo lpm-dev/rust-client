@@ -1716,22 +1716,36 @@ mod tests {
         // and each level must not walk every parenthesis inside it again, even
         // when a pure comment inside a computed key walks in between.
         let depth = 30_000;
-        for source in [
-            format!(
-                "{}a(){};",
-                "/*#__PURE__*/(".repeat(depth),
-                ")".repeat(depth)
+        for (source, source_type) in [
+            (
+                format!(
+                    "{}a(){};",
+                    "/*#__PURE__*/(".repeat(depth),
+                    ")".repeat(depth)
+                ),
+                SourceType::cjs(),
             ),
-            format!(
-                "{}a{};",
-                "/*#__PURE__*/(".repeat(depth),
-                ")[/*#__PURE__*/k()]".repeat(depth)
+            (
+                format!(
+                    "{}a{};",
+                    "/*#__PURE__*/(".repeat(depth),
+                    ")[/*#__PURE__*/k()]".repeat(depth)
+                ),
+                SourceType::cjs(),
+            ),
+            (
+                format!(
+                    "x={}a(){};",
+                    "/*#__PURE__*/(".repeat(depth),
+                    ")!".repeat(depth)
+                ),
+                SourceType::ts(),
             ),
         ] {
             let flat = "x;".repeat(source.len() / 2);
             let end = source[source.len() - 40..].to_owned();
-            let applied = time_to_parse(source, SourceType::cjs());
-            let flat = time_to_parse(flat, SourceType::cjs());
+            let applied = time_to_parse(source, source_type);
+            let flat = time_to_parse(flat, source_type);
             assert!(
                 applied < flat * 5 + std::time::Duration::from_millis(200),
                 "{end}: applied {applied:?}, flat {flat:?}"
@@ -1774,6 +1788,12 @@ mod tests {
                 SourceType::ts(),
                 1,
                 2,
+            ),
+            (
+                "x=/*#__PURE__*/<T>/*#__PURE__*/(a().b).c;",
+                SourceType::ts(),
+                1,
+                1,
             ),
         ] {
             let allocator = Allocator::default();
@@ -1858,15 +1878,55 @@ mod tests {
 
     #[test]
     fn comment_attachment_stops_at_stack_floor_on_deep_chains_with_comments() {
-        for source in [
-            format!("x=a/*c*/{};", ".b".repeat(200_000)),
-            format!("x=a/*c*/{};", "+b".repeat(200_000)),
+        for (label, source, source_type, expected) in [
+            (
+                "member",
+                format!("x=a/*c*/{};", ".b".repeat(200_000)),
+                SourceType::cjs(),
+                (true, true),
+            ),
+            (
+                "binary",
+                format!("x=a/*c*/{};", "+b".repeat(200_000)),
+                SourceType::cjs(),
+                (true, true),
+            ),
+            (
+                "ts_qualified_name_inner",
+                format!("type T = A/*c*/{};", ".B".repeat(200_000)),
+                SourceType::ts(),
+                (true, true),
+            ),
+            (
+                "ts_qualified_name_outer",
+                format!("type T = A{}/*c*/.B;", ".B".repeat(200_000)),
+                SourceType::ts(),
+                (false, false),
+            ),
+            (
+                "ts_import_type_qualifier",
+                format!("type T = import('m').A/*c*/{};", ".B".repeat(200_000)),
+                SourceType::ts(),
+                (true, true),
+            ),
+            (
+                "jsx_member_expression",
+                format!("const x = <a/*c*/{} />;", ".b".repeat(200_000)),
+                SourceType::tsx(),
+                (true, true),
+            ),
+            (
+                "jsx_member_expression_sibling",
+                format!("const x = <a{} /*c*/ p='1' />;", ".b".repeat(200_000)),
+                SourceType::tsx(),
+                (false, false),
+            ),
         ] {
             let parsed = std::thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
                 .spawn(move || {
                     let allocator = Allocator::default();
-                    let parsed = Parser::new(&allocator, &source, SourceType::cjs())
+                    let parsed = Parser::new(&allocator, &source, source_type)
                         .with_options(ParseOptions {
                             stack_floor: current_stack_floor().unwrap(),
                             ..ParseOptions::default()
@@ -1877,7 +1937,48 @@ mod tests {
                 .unwrap()
                 .join()
                 .unwrap();
-            assert_eq!(parsed, (true, true));
+            assert_eq!(parsed, expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn nested_comment_attachment_and_unassign_take_linear_time() {
+        let nested_stmts = format!(
+            "{}{}{}",
+            "if(a/*c*/&&b){".repeat(8_000),
+            "/**/;".repeat(40_000),
+            "}".repeat(8_000)
+        );
+        let nested_cover = format!(
+            "/*x*/y;{}{}{}=0;",
+            "[".repeat(8_000),
+            "/*c*/a,".repeat(40_000),
+            "]".repeat(8_000)
+        );
+        let nested_cover_pure = format!(
+            "/*x*/y;{}{}{}=0;",
+            "[".repeat(8_000),
+            "a=/*#__PURE__*/f(),".repeat(20_000),
+            "]".repeat(8_000)
+        );
+        let nested_discard = format!(
+            "x={}{}",
+            "(class extends B, f(/*c*/a,".repeat(8_000),
+            "){})".repeat(8_000)
+        );
+        for (label, source) in [
+            ("nested_stmts", nested_stmts),
+            ("nested_cover", nested_cover),
+            ("nested_cover_pure", nested_cover_pure),
+            ("nested_discard", nested_discard),
+        ] {
+            let flat = "x;".repeat(source.len() / 2);
+            let elapsed = time_to_parse(source, SourceType::cjs());
+            let flat = time_to_parse(flat, SourceType::cjs());
+            assert!(
+                elapsed < flat * 10 + std::time::Duration::from_millis(300),
+                "{label}: elapsed {elapsed:?}, flat {flat:?}"
+            );
         }
     }
 

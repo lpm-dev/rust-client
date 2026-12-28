@@ -41,7 +41,7 @@ mod source;
 mod string;
 mod template;
 mod token;
-mod trivia_builder;
+pub(crate) mod trivia_builder;
 mod typescript;
 mod unicode;
 mod whitespace;
