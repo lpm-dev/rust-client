@@ -1459,6 +1459,17 @@ mod tests {
         );
         assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
         assert_eq!(std::fs::read(&plist_path).unwrap(), binary_bytes);
+
+        // Once the binary plist's executable disappears, healing repairs it
+        // while preserving LPM_NO_UPDATE_CHECK=1.
+        std::fs::remove_file(&real_exe).unwrap();
+        assert!(heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        let healed_binary = read_plist_utf8(&plist_path).unwrap();
+        assert!(plist_has_no_update_check(&healed_binary));
+        assert_ne!(
+            parse_plist_first_arg(&healed_binary).as_deref(),
+            Some(real_exe.as_path())
+        );
     }
 
     #[test]

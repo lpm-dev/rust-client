@@ -718,6 +718,7 @@ fn start_json_envelope(status: &StartStatus) -> Value {
     doc
 }
 
+#[cfg_attr(not(target_os = "macos"), expect(clippy::unnecessary_wraps))]
 fn start_menu_quiet(root: &LpmRoot) -> Result<StartStatus, LpmError> {
     #[cfg(target_os = "macos")]
     {
