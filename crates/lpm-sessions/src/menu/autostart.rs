@@ -266,7 +266,10 @@ fn heal_missing_executable_at(label: &str, path: &Path, root: &LpmRoot) -> Resul
     let Ok(existing_content) = read_plist_utf8(path) else {
         return Ok(false);
     };
-    let Some(registered_exe) = parse_plist_first_arg(&existing_content) else {
+    let Some(parsed) = parse_plist(&existing_content) else {
+        return Ok(false);
+    };
+    let Some(registered_exe) = parsed.first_program_arg else {
         return Ok(false);
     };
     // Only heal when the registered executable explicitly returns NotFound.
@@ -274,10 +277,9 @@ fn heal_missing_executable_at(label: &str, path: &Path, root: &LpmRoot) -> Resul
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         _ => return Ok(false),
     }
-    let existing_no_update_check = plist_has_no_update_check(&existing_content);
     let exe = resolve_launch_agent_executable(root, None)?;
     let canonical_home = root.identity();
-    write_plist_at(label, path, &exe, &canonical_home, existing_no_update_check)
+    write_plist_at(label, path, &exe, &canonical_home, parsed.no_update_check)
 }
 
 /// Disables Start at login for `root` by removing its LaunchAgent plist and
@@ -455,7 +457,7 @@ fn read_plist_utf8(path: &Path) -> Result<String, LpmError> {
 }
 
 fn plist_has_no_update_check(content: &str) -> bool {
-    content.contains("<key>LPM_NO_UPDATE_CHECK</key>")
+    parse_plist(content).is_some_and(|parsed| parsed.no_update_check)
 }
 
 /// Writes the rendered plist atomically if it does not exist or its contents
@@ -653,20 +655,360 @@ fn xml_escape(value: &str) -> String {
     escaped
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedPlist {
+    first_program_arg: Option<PathBuf>,
+    no_update_check: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum XmlTag<'a> {
+    Open(&'a str),
+    Close(&'a str),
+    Empty(&'a str),
+}
+
+struct XmlCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> XmlCursor<'a> {
+    fn new(src: &'a str) -> Self {
+        let pos = usize::from(src.starts_with('\u{feff}')) * '\u{feff}'.len_utf8();
+        Self { src, pos }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.src.len()
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Option<()> {
+        loop {
+            let trimmed = self
+                .rest()
+                .trim_start_matches(|c: char| c.is_ascii_whitespace());
+            self.pos = self.src.len() - trimmed.len();
+            if let Some(after_open) = self.rest().strip_prefix("<!--") {
+                let end = after_open.find("-->")?;
+                self.pos += "<!--".len() + end + "-->".len();
+            } else {
+                return Some(());
+            }
+        }
+    }
+
+    fn skip_prolog(&mut self) -> Option<()> {
+        loop {
+            self.skip_ws_and_comments()?;
+            if let Some(after_pi) = self.rest().strip_prefix("<?") {
+                let end = after_pi.find("?>")?;
+                self.pos += "<?".len() + end + "?>".len();
+            } else if self.rest().starts_with("<!DOCTYPE") {
+                self.skip_doctype()?;
+            } else {
+                return Some(());
+            }
+        }
+    }
+
+    fn skip_doctype(&mut self) -> Option<()> {
+        let bytes = self.src.as_bytes();
+        let mut i = self.pos + "<!DOCTYPE".len();
+        let mut quote: Option<u8> = None;
+        let mut bracket_depth: usize = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else {
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'[' => bracket_depth += 1,
+                    b']' => bracket_depth = bracket_depth.checked_sub(1)?,
+                    b'>' if bracket_depth == 0 => {
+                        self.pos = i + 1;
+                        return Some(());
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn read_tag(&mut self) -> Option<XmlTag<'a>> {
+        self.skip_ws_and_comments()?;
+        if !self.rest().starts_with('<') {
+            return None;
+        }
+        self.pos += 1;
+        if self.rest().starts_with('/') {
+            self.pos += 1;
+            let name = self.read_name()?;
+            let after_ws = self
+                .rest()
+                .trim_start_matches(|c: char| c.is_ascii_whitespace());
+            self.pos = self.src.len() - after_ws.len();
+            if !self.rest().starts_with('>') {
+                return None;
+            }
+            self.pos += 1;
+            return Some(XmlTag::Close(name));
+        }
+
+        let name = self.read_name()?;
+        let bytes = self.src.as_bytes();
+        let mut i = self.pos;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else {
+                match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'<' => return None,
+                    b'>' => {
+                        self.pos = i + 1;
+                        return Some(XmlTag::Open(name));
+                    }
+                    b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'>' => {
+                        self.pos = i + 2;
+                        return Some(XmlTag::Empty(name));
+                    }
+                    _ => {}
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+
+    fn read_name(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        let bytes = self.src.as_bytes();
+        let first = *bytes.get(start)?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        let mut i = start + 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.') {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        self.pos = i;
+        Some(&self.src[start..i])
+    }
+
+    fn read_text_until_close(&mut self, expected_tag: &str) -> Option<String> {
+        let mut raw = String::new();
+        loop {
+            let lt = self.rest().find('<')?;
+            raw.push_str(&self.rest()[..lt]);
+            self.pos += lt;
+            if let Some(after_open) = self.rest().strip_prefix("<!--") {
+                let end = after_open.find("-->")?;
+                self.pos += "<!--".len() + end + "-->".len();
+                continue;
+            }
+            if !self.rest().starts_with("</") {
+                return None;
+            }
+            self.pos += 2;
+            let name = self.read_name()?;
+            if name != expected_tag {
+                return None;
+            }
+            let after_ws = self
+                .rest()
+                .trim_start_matches(|c: char| c.is_ascii_whitespace());
+            self.pos = self.src.len() - after_ws.len();
+            if !self.rest().starts_with('>') {
+                return None;
+            }
+            self.pos += 1;
+            return xml_unescape(&raw);
+        }
+    }
+
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        let tag = self.read_tag()?;
+        self.skip_value_after_tag(tag, depth)
+    }
+
+    fn skip_value_after_tag(&mut self, tag: XmlTag<'a>, depth: usize) -> Option<()> {
+        const MAX_DEPTH: usize = 32;
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        match tag {
+            XmlTag::Empty("true" | "false" | "string" | "data" | "array" | "dict") => Some(()),
+            XmlTag::Open("dict") => loop {
+                match self.read_tag()? {
+                    XmlTag::Close("dict") => return Some(()),
+                    XmlTag::Open("key") => {
+                        let _ = self.read_text_until_close("key")?;
+                        self.skip_value(depth + 1)?;
+                    }
+                    _ => return None,
+                }
+            },
+            XmlTag::Open("array") => loop {
+                match self.read_tag()? {
+                    XmlTag::Close("array") => return Some(()),
+                    other => self.skip_value_after_tag(other, depth + 1)?,
+                }
+            },
+            XmlTag::Open(leaf @ ("string" | "integer" | "real" | "date" | "data")) => {
+                let _ = self.read_text_until_close(leaf)?;
+                Some(())
+            }
+            _ => None,
+        }
+    }
+}
+
+fn xml_unescape(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after_amp = &rest[amp + 1..];
+        let semi = after_amp.find(';')?;
+        let entity = &after_amp[..semi];
+        match entity {
+            "amp" => out.push('&'),
+            "lt" => out.push('<'),
+            "gt" => out.push('>'),
+            "quot" => out.push('"'),
+            "apos" => out.push('\''),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                let code = u32::from_str_radix(&entity[2..], 16).ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            _ if entity.starts_with('#') => {
+                let code = entity[1..].parse::<u32>().ok()?;
+                out.push(char::from_u32(code)?);
+            }
+            _ => return None,
+        }
+        rest = &after_amp[semi + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn parse_plist(plist: &str) -> Option<ParsedPlist> {
+    let mut cursor = XmlCursor::new(plist);
+    cursor.skip_prolog()?;
+    if cursor.read_tag()? != XmlTag::Open("plist") {
+        return None;
+    }
+
+    let mut first_program_arg = None;
+    let mut no_update_check = false;
+
+    match cursor.read_tag()? {
+        XmlTag::Empty("dict") => {}
+        XmlTag::Open("dict") => loop {
+            match cursor.read_tag()? {
+                XmlTag::Close("dict") => break,
+                XmlTag::Open("key") => {
+                    let key = cursor.read_text_until_close("key")?;
+                    match key.as_str() {
+                        "ProgramArguments" => match cursor.read_tag()? {
+                            XmlTag::Empty("array") => {}
+                            XmlTag::Open("array") => {
+                                let mut index = 0usize;
+                                loop {
+                                    match cursor.read_tag()? {
+                                        XmlTag::Close("array") => break,
+                                        XmlTag::Open("string") if index == 0 => {
+                                            let arg = cursor.read_text_until_close("string")?;
+                                            if !arg.is_empty() {
+                                                first_program_arg = Some(PathBuf::from(arg));
+                                            }
+                                            index += 1;
+                                        }
+                                        XmlTag::Empty("string") if index == 0 => {
+                                            index += 1;
+                                        }
+                                        other => {
+                                            cursor.skip_value_after_tag(other, 1)?;
+                                            index += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            _ => return None,
+                        },
+                        "EnvironmentVariables" => match cursor.read_tag()? {
+                            XmlTag::Empty("dict") => {}
+                            XmlTag::Open("dict") => loop {
+                                match cursor.read_tag()? {
+                                    XmlTag::Close("dict") => break,
+                                    XmlTag::Open("key") => {
+                                        let env_key = cursor.read_text_until_close("key")?;
+                                        if env_key == "LPM_NO_UPDATE_CHECK" {
+                                            match cursor.read_tag()? {
+                                                XmlTag::Open("string") => {
+                                                    no_update_check = !cursor
+                                                        .read_text_until_close("string")?
+                                                        .is_empty();
+                                                }
+                                                XmlTag::Empty("string") => {
+                                                    no_update_check = false;
+                                                }
+                                                other => cursor.skip_value_after_tag(other, 1)?,
+                                            }
+                                        } else {
+                                            cursor.skip_value(1)?;
+                                        }
+                                    }
+                                    _ => return None,
+                                }
+                            },
+                            _ => return None,
+                        },
+                        _ => cursor.skip_value(0)?,
+                    }
+                }
+                _ => return None,
+            }
+        },
+        _ => return None,
+    }
+
+    if cursor.read_tag()? != XmlTag::Close("plist") {
+        return None;
+    }
+    cursor.skip_ws_and_comments()?;
+    if !cursor.is_eof() {
+        return None;
+    }
+
+    Some(ParsedPlist {
+        first_program_arg,
+        no_update_check,
+    })
+}
+
 fn parse_plist_first_arg(plist: &str) -> Option<PathBuf> {
-    let idx = plist.find("<key>ProgramArguments</key>")?;
-    let rest = &plist[idx..];
-    let start = rest.find("<string>")? + "<string>".len();
-    let tail = &rest[start..];
-    let end = tail.find("</string>")?;
-    let raw = &tail[..end];
-    let unescaped = raw
-        .replace("&apos;", "'")
-        .replace("&quot;", "\"")
-        .replace("&gt;", ">")
-        .replace("&lt;", "<")
-        .replace("&amp;", "&");
-    Some(PathBuf::from(unescaped))
+    parse_plist(plist).and_then(|parsed| parsed.first_program_arg)
 }
 
 fn skip_launchctl() -> bool {
@@ -907,6 +1249,89 @@ mod tests {
         std::fs::write(&plist_path, binary_plist).unwrap();
         assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
         assert_eq!(std::fs::read(&plist_path).unwrap(), binary_plist);
+    }
+
+    #[test]
+    fn parse_plist_ignores_xml_comments_and_rejects_malformed_xml() {
+        let temp = tempfile::tempdir().unwrap();
+        let plist_path = temp
+            .path()
+            .join("LaunchAgents")
+            .join("dev.lpm.sessions.plist");
+        std::fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+        let real_exe = temp.path().join("real").join("lpm");
+        std::fs::create_dir_all(real_exe.parent().unwrap()).unwrap();
+        std::fs::write(&real_exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = LpmRoot::from_dir(temp.path().join(".lpm"));
+
+        // Commented-out stale <string> both before ProgramArguments and inside
+        // <array> must not fool startup heal into overwriting a healthy plist.
+        let commented = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- <key>ProgramArguments</key><array><string>/gone/before/lpm</string></array> -->
+  <key>Label</key>
+  <string>dev.lpm.sessions</string>
+  <key>ProgramArguments</key>
+  <array>
+    <!-- <string>/gone/inside/lpm</string> -->
+    <string>{}</string>
+    <string>internal-sessions-menu</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- <key>LPM_NO_UPDATE_CHECK</key><string>1</string> -->
+    <key>LPM_HOME</key>
+    <string>{}</string>
+  </dict>
+</dict>
+</plist>
+"#,
+            xml_escape(real_exe.to_str().unwrap()),
+            xml_escape(root.identity().to_str().unwrap()),
+        );
+        assert_eq!(
+            parse_plist_first_arg(&commented).as_deref(),
+            Some(real_exe.as_path())
+        );
+        assert!(!plist_has_no_update_check(&commented));
+
+        std::fs::write(&plist_path, &commented).unwrap();
+        assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        assert_eq!(read_plist_utf8(&plist_path).unwrap(), commented);
+
+        // Truncated or structurally invalid XML must return None and leave the
+        // file untouched.
+        let malformed =
+            "<plist version=\"1.0\"><dict><key>ProgramArguments</key><string>/gone/lpm</string>";
+        assert_eq!(parse_plist_first_arg(malformed), None);
+        std::fs::write(&plist_path, malformed).unwrap();
+        assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        assert_eq!(read_plist_utf8(&plist_path).unwrap(), malformed);
+
+        // Valid UTF-8 XML without ProgramArguments must leave the file untouched.
+        let without_args = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>dev.lpm.sessions</string></dict></plist>"#;
+        assert_eq!(parse_plist_first_arg(without_args), None);
+        std::fs::write(&plist_path, without_args).unwrap();
+        assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        assert_eq!(read_plist_utf8(&plist_path).unwrap(), without_args);
+
+        // Single-pass XML entity unescaping preserves literal entity-like text.
+        let escaped = render_plist_with_env(
+            SERVICE_LABEL,
+            Path::new("/tmp/a&lt;b/lpm"),
+            &root.identity(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_plist_first_arg(&escaped).as_deref(),
+            Some(Path::new("/tmp/a&lt;b/lpm"))
+        );
     }
 
     #[test]
