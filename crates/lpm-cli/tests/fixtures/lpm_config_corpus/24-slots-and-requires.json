@@ -1,0 +1,32 @@
+{
+  "$schema": "https://cli.lpm.dev/schemas/lpm.config.json",
+  "type": "source",
+  "ecosystem": "js",
+  "importAlias": "@/",
+  "configSchema": {
+    "components": {
+      "type": "select",
+      "multiSelect": true,
+      "required": true,
+      "label": "Components",
+      "options": [
+        { "value": "button", "label": "Button" },
+        { "value": "checkbox", "label": "Checkbox" },
+        { "value": "table", "label": "Table", "requires": ["button"] },
+        { "value": "data-table", "label": "Data Table", "requires": ["table", "checkbox"] }
+      ]
+    }
+  },
+  "defaultConfig": {
+    "components": "button"
+  },
+  "files": [
+    { "src": "ui/button.tsx", "dest": "button.tsx", "slot": "ui", "include": "when", "condition": { "components": "button" } },
+    { "src": "components/header.tsx", "dest": "header.tsx", "slot": "components" },
+    { "src": "hooks/use-table.ts", "dest": "use-table.ts", "slot": "hooks", "include": "when", "condition": { "components": "data-table" } },
+    { "src": "lib/cn.ts", "dest": "cn.ts", "slot": "lib" },
+    { "src": "lib/utils.ts", "dest": "utils.ts", "slot": "utils" },
+    { "src": "styles/tokens.css", "dest": "tokens.css", "slot": "styles" },
+    { "src": "root/.env.example", "dest": ".env.example", "slot": "root" }
+  ]
+}

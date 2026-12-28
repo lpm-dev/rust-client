@@ -4,12 +4,314 @@ use crate::config::{
 use indexmap::IndexMap;
 use lpm_common::LpmError;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Answers by field, spelled as in `?field=value`: a boolean is `true` or
 /// `false`, a multi-select's options are joined by commas, and an empty
 /// value is an explicit "none".
 pub type Answers = BTreeMap<String, String>;
+
+/// Maximum number of options a non-required, undefaulted `multiSelect` field
+/// may have before unattended runs (`--yes` / CI / `--json`) require an
+/// explicit selection instead of silently selecting every option.
+pub const LARGE_MULTI_SELECT_THRESHOLD: usize = 10;
+
+/// Operator used in an inline `?field<op>value` configuration parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigOp {
+    /// `?field=value` — replace the field's answer.
+    Set,
+    /// `?field+=a,b` — merge options onto the existing selection (starts empty on first install).
+    Add,
+    /// `?field-=a,b` — remove options from the existing selection (preserving options required by kept selections).
+    Remove,
+}
+
+/// A parsed inline configuration entry from a package spec's `?query` string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineAnswer {
+    pub op: ConfigOp,
+    pub value: String,
+}
+
+/// Inline configuration operations keyed by field name.
+pub type InlineConfig = BTreeMap<String, InlineAnswer>;
+
+/// Result of applying [`InlineConfig`] operations against a package's schema
+/// and saved answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppliedInlineConfig {
+    pub answers: Answers,
+    /// Explanatory notes when `-=` kept options still required by another kept selection.
+    pub notes: Vec<String>,
+}
+
+/// Expands `selected` option values in a `multiSelect` field by adding their
+/// transitive `requires` closure. Returns unique option values in the field's
+/// declaration order; cycles are broken safely via a visited set.
+pub fn expand_multi_select_requires<'a>(field: &'a Field, selected: &[&str]) -> Vec<&'a str> {
+    if !field.is_multi_select() {
+        return Vec::new();
+    }
+    let mut active: HashSet<&'a str> = HashSet::with_capacity(selected.len());
+    let mut queue: VecDeque<&'a str> = VecDeque::with_capacity(selected.len());
+    let opt_by_value: HashMap<&'a str, &'a crate::config::SelectOption> =
+        field.options.iter().map(|opt| (opt.value(), opt)).collect();
+    for &raw in selected {
+        if let Some(&opt) = opt_by_value.get(raw)
+            && active.insert(opt.value())
+        {
+            queue.push_back(opt.value());
+        }
+    }
+    while let Some(cur) = queue.pop_front() {
+        let Some(&opt) = opt_by_value.get(cur) else {
+            continue;
+        };
+        for req in opt.requires() {
+            if let Some(&target) = opt_by_value.get(req.as_str())
+                && active.insert(target.value())
+            {
+                queue.push_back(target.value());
+            }
+        }
+    }
+    field
+        .option_values()
+        .filter(|value| active.contains(value))
+        .collect()
+}
+
+/// Returns option values pulled in transitively via `requires` that were not
+/// directly present in `selected`, in field declaration order.
+pub fn extra_required_options<'a>(field: &'a Field, selected: &[&str]) -> Vec<&'a str> {
+    if !field.has_requires() {
+        return Vec::new();
+    }
+    let direct: HashSet<&str> = selected.iter().copied().collect();
+    expand_multi_select_requires(field, selected)
+        .into_iter()
+        .filter(|value| !direct.contains(value))
+        .collect()
+}
+
+/// Applies inline `?key=value`, `?key+=value`, and `?key-=value` operations
+/// against `config` and `saved` answers.
+///
+/// For `+=` and `-=`:
+/// - On first install (`!has_existing_record`) or when a previously saved
+///   answer for `key` was completely rejected by the new schema
+///   (`rejected_saved_keys`), starts from an empty selection (never from
+///   `defaultConfig` or "all options").
+/// - On re-add (`has_existing_record` and not in `rejected_saved_keys`), starts
+///   from `saved[key]` if present, else `config.default_answer(key)`, else all
+///   options for small optional fields (`<= LARGE_MULTI_SELECT_THRESHOLD`).
+///   Required or large (`> LARGE_MULTI_SELECT_THRESHOLD`) fields without a
+///   saved answer or default are refused with an actionable `?key=<items>`
+///   error rather than guessing from delivered files.
+/// - On `-=`, any removed option still transitively required by a kept option
+///   remains active and produces an explanatory note in [`AppliedInlineConfig::notes`].
+pub fn apply_inline_config(
+    config: &SourceConfig,
+    inline: &InlineConfig,
+    saved: &Answers,
+    has_existing_record: bool,
+    rejected_saved_keys: &BTreeSet<String>,
+) -> Result<AppliedInlineConfig, LpmError> {
+    let Some(fields) = config.fields.as_ref() else {
+        if inline.values().any(|entry| entry.op != ConfigOp::Set) {
+            return Err(LpmError::SourcePackage(
+                "operators '+=' and '-=' require a declared multiSelect field in configSchema"
+                    .to_string(),
+            ));
+        }
+        let answers = inline
+            .iter()
+            .map(|(k, v)| (k.clone(), v.value.clone()))
+            .collect();
+        return Ok(AppliedInlineConfig {
+            answers,
+            notes: Vec::new(),
+        });
+    };
+
+    if inline.keys().any(|key| !fields.contains_key(key)) {
+        let declared = fields.keys().map(String::as_str).collect::<Vec<_>>();
+        return Err(LpmError::SourcePackage(if declared.is_empty() {
+            "inline configuration names a key this package doesn't declare; it declares none"
+                .to_string()
+        } else {
+            format!(
+                "inline configuration names a key this package doesn't declare; it declares: {}",
+                declared.join(", ")
+            )
+        }));
+    }
+
+    let mut answers = Answers::new();
+    let mut notes = Vec::new();
+
+    for (key, entry) in inline {
+        let field = &fields[key];
+        match entry.op {
+            ConfigOp::Set => {
+                let canonical = canonical_answer(key, field, &entry.value)?;
+                answers.insert(key.clone(), canonical);
+            }
+            ConfigOp::Add | ConfigOp::Remove => {
+                if !field.is_multi_select() {
+                    return Err(LpmError::SourcePackage(format!(
+                        "configuration '{key}' only supports '=' because it is not a multiSelect field"
+                    )));
+                }
+                let op_label = if entry.op == ConfigOp::Add {
+                    "+="
+                } else {
+                    "-="
+                };
+                if entry.value.trim().is_empty() {
+                    return Err(LpmError::SourcePackage(format!(
+                        "configuration '{key}' requires at least one option after '{op_label}'"
+                    )));
+                }
+                let operand: Vec<&str> = entry.value.split(',').map(str::trim).collect();
+                if operand
+                    .iter()
+                    .any(|item| item.is_empty() || !field.has_option(item))
+                {
+                    return Err(LpmError::SourcePackage(format!(
+                        "configuration '{key}' accepts only: {}",
+                        field.option_values().collect::<Vec<_>>().join(", ")
+                    )));
+                }
+
+                let mut base: Vec<String> = if let Some(saved_val) = saved.get(key) {
+                    saved_val
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                } else if has_existing_record && !rejected_saved_keys.contains(key) {
+                    if let Some(default_val) = config.default_answer(key) {
+                        default_val
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                            .collect()
+                    } else if !field.required && field.options.len() <= LARGE_MULTI_SELECT_THRESHOLD
+                    {
+                        field.option_values().map(str::to_string).collect()
+                    } else {
+                        return Err(LpmError::SourcePackage(format!(
+                            "cannot apply '{op_label}' to '{key}' on an existing install without a saved selection; \
+                             pass '?{key}=<items>' once to record your selection or run interactively without '?{key}{op_label}...'"
+                        )));
+                    }
+                } else {
+                    Vec::new()
+                };
+
+                match entry.op {
+                    ConfigOp::Add => {
+                        for item in operand {
+                            if !base.iter().any(|existing| existing == item) {
+                                base.push(item.to_string());
+                            }
+                        }
+                    }
+                    ConfigOp::Remove => {
+                        let to_remove: HashSet<&str> = operand.iter().copied().collect();
+                        base.retain(|existing| !to_remove.contains(existing.as_str()));
+
+                        let kept_refs: Vec<&str> = base.iter().map(String::as_str).collect();
+                        let kept_closure: HashSet<&str> =
+                            expand_multi_select_requires(field, &kept_refs)
+                                .into_iter()
+                                .collect();
+                        let protected_removed: Vec<&str> = {
+                            let mut seen_rm = HashSet::new();
+                            operand
+                                .iter()
+                                .copied()
+                                .filter(|&r| seen_rm.insert(r) && kept_closure.contains(r))
+                                .collect()
+                        };
+                        if !protected_removed.is_empty() {
+                            // Build reverse adjacency (`req -> dependents`) once in O(V + E),
+                            // then run one reverse BFS per protected removed option.
+                            let opt_count = field.options.len();
+                            let opt_index: HashMap<&str, usize> = field
+                                .options
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, opt)| (opt.value(), idx))
+                                .collect();
+                            let mut required_by: Vec<Vec<usize>> = vec![Vec::new(); opt_count];
+                            for (idx, opt) in field.options.iter().enumerate() {
+                                for req in opt.requires() {
+                                    if let Some(&req_idx) = opt_index.get(req.as_str()) {
+                                        required_by[req_idx].push(idx);
+                                    }
+                                }
+                            }
+                            let mut kept_order: Vec<Option<usize>> = vec![None; opt_count];
+                            for (pos, &kept_opt) in kept_refs.iter().enumerate() {
+                                if let Some(&idx) = opt_index.get(kept_opt) {
+                                    kept_order[idx] = Some(pos);
+                                }
+                            }
+                            let mut visited = vec![0u32; opt_count];
+                            let mut visit_epoch = 0u32;
+                            let mut queue = VecDeque::new();
+                            for removed in protected_removed {
+                                let Some(&start_idx) = opt_index.get(removed) else {
+                                    continue;
+                                };
+                                visit_epoch += 1;
+                                visited[start_idx] = visit_epoch;
+                                queue.clear();
+                                queue.push_back(start_idx);
+                                let mut requirer_positions: Vec<usize> = Vec::new();
+                                while let Some(cur) = queue.pop_front() {
+                                    for &dep_idx in &required_by[cur] {
+                                        if visited[dep_idx] == visit_epoch {
+                                            continue;
+                                        }
+                                        visited[dep_idx] = visit_epoch;
+                                        if let Some(pos) = kept_order[dep_idx] {
+                                            requirer_positions.push(pos);
+                                        }
+                                        queue.push_back(dep_idx);
+                                    }
+                                }
+                                requirer_positions.sort_unstable();
+                                let requirers: Vec<&str> = requirer_positions
+                                    .into_iter()
+                                    .map(|pos| kept_refs[pos])
+                                    .collect();
+                                if !requirers.is_empty() {
+                                    notes.push(format!(
+                                        "Kept '{removed}' in '{key}' because it is required by: {}",
+                                        requirers.join(", ")
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    ConfigOp::Set => unreachable!(),
+                }
+
+                let joined = base.join(",");
+                let canonical = canonical_answer(key, field, &joined)?;
+                answers.insert(key.clone(), canonical);
+            }
+        }
+    }
+
+    Ok(AppliedInlineConfig { answers, notes })
+}
 
 /// Checks answers against the questions the package declares and puts them
 /// in their canonical form. An empty answer means "none": it stays empty
@@ -128,7 +430,27 @@ pub fn usable_saved_answers(
             {
                 usable.insert(key.clone(), value);
             }
-            _ => rejected.push(key.clone()),
+            _ => {
+                // For a multiSelect field whose schema dropped some saved options,
+                // retain any still-valid options (that also satisfy template rules)
+                // while still reporting the field.
+                if field.is_multi_select() && !value.is_empty() {
+                    let retained: Vec<&str> = value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|item| !item.is_empty() && field.has_option(item))
+                        .collect();
+                    if !retained.is_empty() {
+                        let joined = retained.join(",");
+                        if !template_fields.contains(key.as_str())
+                            || crate::is_template_value(&joined)
+                        {
+                            usable.insert(key.clone(), joined);
+                        }
+                    }
+                }
+                rejected.push(key.clone());
+            }
         }
     }
     (usable, rejected)
@@ -145,13 +467,26 @@ pub fn initial_answer(config: &SourceConfig, key: &str, saved: &Answers) -> Opti
 
 /// Answers every question nobody answered, without prompting: from the
 /// saved answers, else the package defaults, else, for a required field, a
-/// boolean's `false` or a select's only option. A multi-select stays
-/// unanswered, which takes every option, and so does an optional field;
-/// any other required field is an error.
+/// boolean's `false` or a single-select's only option. A required or large
+/// (`> LARGE_MULTI_SELECT_THRESHOLD` options) multi-select with no saved
+/// answer or default is an error instead of silently selecting every option;
+/// smaller non-required multi-selects keep the legacy all-options behavior.
 pub fn resolve_unattended(
     config: &SourceConfig,
     answers: &mut Answers,
     saved: &Answers,
+) -> Result<(), LpmError> {
+    resolve_unattended_with_state(config, answers, saved, false)
+}
+
+/// Like [`resolve_unattended`], tailoring the non-interactive error hint when
+/// `has_existing_record` is true (directing users to `?key=<items>` instead of
+/// `?key+=<item>`).
+pub fn resolve_unattended_with_state(
+    config: &SourceConfig,
+    answers: &mut Answers,
+    saved: &Answers,
+    has_existing_record: bool,
 ) -> Result<(), LpmError> {
     for (key, field) in config.fields() {
         if answers.contains_key(key) {
@@ -163,7 +498,9 @@ pub fn resolve_unattended(
         }
         let fallback = || match field.kind {
             FieldKind::Boolean if field.required => Some("false".to_string()),
-            FieldKind::Select if field.required && field.options.len() == 1 => {
+            FieldKind::Select
+                if !field.multi_select && field.required && field.options.len() == 1 =>
+            {
                 Some(field.options[0].value().to_string())
             }
             _ => None,
@@ -173,7 +510,21 @@ pub fn resolve_unattended(
             .map(|value| value.into_owned())
             .or_else(fallback)
         else {
-            if field.required && !field.is_multi_select() {
+            if field.is_multi_select() {
+                if field.required || field.options.len() > LARGE_MULTI_SELECT_THRESHOLD {
+                    let hint = if has_existing_record {
+                        format!("pass '?{key}=<items>' to record your selection")
+                    } else {
+                        format!("pass '?{key}+=<item>' (or '?{key}=<item>')")
+                    };
+                    return Err(LpmError::SourcePackage(format!(
+                        "configuration '{key}' requires a selection in non-interactive mode; \
+                         {hint} or run interactively"
+                    )));
+                }
+                continue;
+            }
+            if field.required {
                 return Err(LpmError::SourcePackage(format!(
                     "required configuration '{key}' has no default; provide it in the package spec as '?{key}=value'"
                 )));
@@ -211,15 +562,38 @@ pub struct DeclaredDependency<'a> {
 
 /// What a set of answers selects. A question nobody answered still has a
 /// meaning: a multi-select takes every option, a boolean is `false`, and a
-/// single select or a string matches nothing.
+/// single select or a string matches nothing. For `multiSelect` fields whose
+/// options declare `requires`, selecting an option activates its transitive
+/// `requires` closure for conditions and dependencies alike.
 pub struct Selection<'a> {
     config: &'a SourceConfig,
     answers: &'a Answers,
+    expanded_multi: HashMap<&'a str, (Vec<&'a str>, HashSet<&'a str>)>,
 }
 
 impl<'a> Selection<'a> {
     pub fn new(config: &'a SourceConfig, answers: &'a Answers) -> Self {
-        Self { config, answers }
+        let mut expanded_multi = HashMap::new();
+        for (key, field) in config.fields() {
+            if !field.is_multi_select() || !field.has_requires() {
+                continue;
+            }
+            if let Some(answer) = answers.get(key) {
+                let selected: Vec<&str> = answer
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .collect();
+                let ordered = expand_multi_select_requires(field, &selected);
+                let set: HashSet<&'a str> = ordered.iter().copied().collect();
+                expanded_multi.insert(key, (ordered, set));
+            }
+        }
+        Self {
+            config,
+            answers,
+            expanded_multi,
+        }
     }
 
     /// `text` with its template tokens filled from the answers.
@@ -266,7 +640,11 @@ impl<'a> Selection<'a> {
             FieldKind::Select if field.multi_select => match answer {
                 None => field.has_option(expected),
                 Some(answer) => {
-                    !answer.is_empty() && answer.split(',').any(|value| value == expected)
+                    if let Some((_, expanded_set)) = self.expanded_multi.get(key) {
+                        expanded_set.contains(expected)
+                    } else {
+                        !answer.is_empty() && answer.split(',').any(|value| value == expected)
+                    }
                 }
             },
             FieldKind::Select => {
@@ -290,10 +668,16 @@ impl<'a> Selection<'a> {
             (FieldKind::Boolean, None) => vec!["false"],
             (FieldKind::Select, None) if field.multi_select => field.option_values().collect(),
             (_, None) => Vec::new(),
-            (FieldKind::Select, Some(answer)) if field.multi_select => answer
-                .split(',')
-                .filter(|value| !value.is_empty())
-                .collect(),
+            (FieldKind::Select, Some(answer)) if field.multi_select => {
+                if let Some((expanded, _)) = self.expanded_multi.get(key) {
+                    expanded.clone()
+                } else {
+                    answer
+                        .split(',')
+                        .filter(|value| !value.is_empty())
+                        .collect()
+                }
+            }
             (FieldKind::Select, Some("")) => Vec::new(),
             (_, Some(answer)) => vec![answer],
         }
@@ -500,17 +884,36 @@ mod tests {
     }
 
     #[test]
-    fn an_unattended_required_checklist_takes_every_option_as_the_prompt_starts() {
-        let config = config(json!({"configSchema": {
+    fn unattended_required_or_large_multi_select_without_saved_or_default_fails_with_actionable_error()
+     {
+        let required_cfg = config(json!({"configSchema": {
             "parts": {"type": "select", "multiSelect": true, "options": ["a", "b"], "required": true}
         }}));
+        let err =
+            resolve_unattended(&required_cfg, &mut Answers::new(), &Answers::new()).unwrap_err();
+        assert!(err.to_string().contains("?parts+=<item>"), "{err}");
+
+        let large_opts: Vec<String> = (0..11).map(|i| format!("c{i}")).collect();
+        let large_cfg = config(json!({"configSchema": {
+            "components": {"type": "select", "multiSelect": true, "options": large_opts}
+        }}));
+        let err = resolve_unattended(&large_cfg, &mut Answers::new(), &Answers::new()).unwrap_err();
+        assert!(err.to_string().contains("?components+=<item>"), "{err}");
+
+        // Legacy small non-required multi-select without default keeps selecting every option.
+        let small_opts: Vec<String> = (0..10).map(|i| format!("c{i}")).collect();
+        let small_cfg = config(json!({"configSchema": {
+            "components": {"type": "select", "multiSelect": true, "options": small_opts}
+        }}));
         let mut resolved = Answers::new();
-
-        resolve_unattended(&config, &mut resolved, &Answers::new()).unwrap();
-
+        resolve_unattended(&small_cfg, &mut resolved, &Answers::new()).unwrap();
         assert!(resolved.is_empty());
-        let selection = Selection::new(&config, &resolved);
-        assert_eq!(selection.values("parts"), ["a", "b"]);
+        assert_eq!(
+            Selection::new(&small_cfg, &resolved)
+                .values("components")
+                .len(),
+            10
+        );
     }
 
     #[test]
@@ -802,5 +1205,372 @@ mod tests {
             .collect();
 
         assert_eq!(selected, ["clsx@^2", "slugify@^1", "no-tests@1"]);
+    }
+
+    #[test]
+    fn expand_multi_select_requires_computes_transitive_closure_in_declaration_order_and_breaks_cycles()
+     {
+        let cfg = config(json!({
+            "configSchema": {
+                "components": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "options": [
+                        "button",
+                        "checkbox",
+                        {"value": "table", "requires": ["button"]},
+                        {"value": "data-table", "requires": ["table", "checkbox"]},
+                        {"value": "cycle-a", "requires": ["cycle-b"]},
+                        {"value": "cycle-b", "requires": ["cycle-a"]}
+                    ]
+                }
+            }
+        }));
+        let field = cfg.field("components").unwrap();
+
+        assert_eq!(
+            expand_multi_select_requires(field, &["data-table"]),
+            ["button", "checkbox", "table", "data-table"]
+        );
+        assert_eq!(
+            extra_required_options(field, &["data-table"]),
+            ["button", "checkbox", "table"]
+        );
+        assert_eq!(
+            expand_multi_select_requires(field, &["cycle-a"]),
+            ["cycle-a", "cycle-b"]
+        );
+    }
+
+    #[test]
+    fn selection_conditions_and_dependencies_activate_transitive_requires_closure() {
+        let cfg = config(json!({
+            "configSchema": {
+                "components": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "options": [
+                        "button",
+                        {"value": "dialog", "requires": ["button"]},
+                        "chart"
+                    ]
+                }
+            },
+            "dependencies": {
+                "components": {
+                    "button": ["clsx@^2"],
+                    "dialog": ["@radix-ui/react-dialog@^1"],
+                    "chart": ["recharts@^2"]
+                }
+            }
+        }));
+        let given = answers(&[("components", "dialog")]);
+        let selection = Selection::new(&cfg, &given);
+
+        assert!(selection.matches(&condition(json!({"components": "button"}))));
+        assert!(selection.matches(&condition(json!({"components": "dialog"}))));
+        assert!(!selection.matches(&condition(json!({"components": "chart"}))));
+        assert_eq!(selection.values("components"), ["button", "dialog"]);
+        let deps: Vec<&str> = selection
+            .dependencies(|_| false)
+            .into_iter()
+            .map(|d| d.spec)
+            .collect();
+        assert_eq!(deps, ["clsx@^2", "@radix-ui/react-dialog@^1"]);
+    }
+
+    #[test]
+    fn apply_inline_config_add_starts_empty_on_first_install_and_merges_on_readd() {
+        let cfg = config(json!({
+            "configSchema": {
+                "components": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "options": ["button", "dialog", "chart"],
+                    "default": "button,dialog"
+                }
+            }
+        }));
+
+        let mut add_chart = InlineConfig::new();
+        add_chart.insert(
+            "components".to_string(),
+            InlineAnswer {
+                op: ConfigOp::Add,
+                value: "chart".to_string(),
+            },
+        );
+
+        // First install (`has_existing_record = false`): starts from empty, never defaultConfig or all.
+        let no_rejected = BTreeSet::new();
+        let first =
+            apply_inline_config(&cfg, &add_chart, &Answers::new(), false, &no_rejected).unwrap();
+        assert_eq!(first.answers["components"], "chart");
+        assert!(first.notes.is_empty());
+
+        // Re-add with saved answer: merges onto saved.
+        let merged = apply_inline_config(
+            &cfg,
+            &add_chart,
+            &answers(&[("components", "button")]),
+            true,
+            &no_rejected,
+        )
+        .unwrap();
+        assert_eq!(merged.answers["components"], "button,chart");
+
+        // Re-add without explicit saved answer (installed via defaultConfig): merges onto defaultConfig.
+        let merged_default =
+            apply_inline_config(&cfg, &add_chart, &Answers::new(), true, &no_rejected).unwrap();
+        assert_eq!(merged_default.answers["components"], "button,dialog,chart");
+
+        // Re-add when saved answer was completely rejected on upgrade: starts empty, not defaultConfig.
+        let rejected = BTreeSet::from(["components".to_string()]);
+        let after_reject =
+            apply_inline_config(&cfg, &add_chart, &Answers::new(), true, &rejected).unwrap();
+        assert_eq!(after_reject.answers["components"], "chart");
+    }
+
+    #[test]
+    fn apply_inline_config_refuses_unsaved_large_readd_and_retains_partial_saved_multiselect() {
+        let opts: Vec<String> = (1..=12).map(|i| format!("o{i}")).collect();
+        let cfg = config(json!({
+            "configSchema": {
+                "components": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "options": opts
+                }
+            }
+        }));
+        let no_rejected = BTreeSet::new();
+
+        // Existing install with no saved selection for a large field refuses both `--yes` and `+=` with an explicit `?key=<items>` hint.
+        let err = resolve_unattended_with_state(&cfg, &mut Answers::new(), &Answers::new(), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("?components=<items>"), "{err}");
+
+        let mut add_o3 = InlineConfig::new();
+        add_o3.insert(
+            "components".to_string(),
+            InlineAnswer {
+                op: ConfigOp::Add,
+                value: "o3".to_string(),
+            },
+        );
+        let add_err =
+            apply_inline_config(&cfg, &add_o3, &Answers::new(), true, &no_rejected).unwrap_err();
+        assert!(
+            add_err.to_string().contains("?components=<items>"),
+            "{add_err}"
+        );
+
+        // Explicit `=` works cleanly to record the user's selection.
+        let mut set_o3 = InlineConfig::new();
+        set_o3.insert(
+            "components".to_string(),
+            InlineAnswer {
+                op: ConfigOp::Set,
+                value: "o3".to_string(),
+            },
+        );
+        let set_out =
+            apply_inline_config(&cfg, &set_o3, &Answers::new(), true, &no_rejected).unwrap();
+        assert_eq!(set_out.answers["components"], "o3");
+
+        // Required small (<= 10 options) field without saved selection also refuses `--yes` and `+=` on re-add.
+        let req_small = config(json!({
+            "configSchema": {
+                "parts": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "required": true,
+                    "options": ["a", "b", "c"]
+                }
+            }
+        }));
+        let req_err =
+            resolve_unattended_with_state(&req_small, &mut Answers::new(), &Answers::new(), true)
+                .unwrap_err();
+        assert!(req_err.to_string().contains("?parts=<items>"), "{req_err}");
+        let mut add_a = InlineConfig::new();
+        add_a.insert(
+            "parts".to_string(),
+            InlineAnswer {
+                op: ConfigOp::Add,
+                value: "a".to_string(),
+            },
+        );
+        let req_add_err =
+            apply_inline_config(&req_small, &add_a, &Answers::new(), true, &no_rejected)
+                .unwrap_err();
+        assert!(
+            req_add_err.to_string().contains("?parts=<items>"),
+            "{req_add_err}"
+        );
+
+        // Partial schema drop retains still-valid saved options while still reporting rejection.
+        let (usable, rejected) = usable_saved_answers(
+            &cfg,
+            &answers(&[("components", "o1,o2,removed-in-v2")]),
+            &BTreeSet::new(),
+        );
+        assert_eq!(usable["components"], "o1,o2");
+        assert_eq!(rejected, ["components"]);
+
+        // Template-backed multiSelect does not retain an invalid template value when filtering options.
+        let (usable_tpl, rejected_tpl) = usable_saved_answers(
+            &cfg,
+            &answers(&[("components", "o1,o2,removed-in-v2")]),
+            &BTreeSet::from(["components"]),
+        );
+        assert!(usable_tpl.is_empty());
+        assert_eq!(rejected_tpl, ["components"]);
+    }
+
+    #[test]
+    fn apply_inline_config_remove_handles_one_thousand_option_chain_quickly() {
+        let mut opts = Vec::with_capacity(1_000);
+        opts.push(json!({"value": "o0"}));
+        for i in 1..1_000 {
+            opts.push(json!({"value": format!("o{i}"), "requires": [format!("o{}", i - 1)]}));
+        }
+        let cfg = config(json!({
+            "configSchema": {
+                "components": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "options": opts
+                }
+            }
+        }));
+        let saved_all: String = (0..1_000)
+            .map(|i| format!("o{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let remove_first_500: String = (0..500)
+            .map(|i| format!("o{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut rm = InlineConfig::new();
+        rm.insert(
+            "components".to_string(),
+            InlineAnswer {
+                op: ConfigOp::Remove,
+                value: remove_first_500,
+            },
+        );
+        let start = std::time::Instant::now();
+        let out = apply_inline_config(
+            &cfg,
+            &rm,
+            &answers(&[("components", &saved_all)]),
+            true,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(out.notes.len(), 500);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn apply_inline_config_remove_prunes_unrequired_and_protects_reverse_dependencies() {
+        let cfg = config(json!({
+            "configSchema": {
+                "components": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "options": [
+                        "button",
+                        "checkbox",
+                        {"value": "table", "requires": ["button"]},
+                        {"value": "data-table", "requires": ["table", "checkbox"]},
+                        "chart"
+                    ]
+                }
+            }
+        }));
+        let saved = answers(&[("components", "data-table,chart,button")]);
+
+        // Removing `button` while `data-table` is kept notes reverse-dependency protection.
+        let mut rm_button = InlineConfig::new();
+        rm_button.insert(
+            "components".to_string(),
+            InlineAnswer {
+                op: ConfigOp::Remove,
+                value: "button".to_string(),
+            },
+        );
+        let kept_result =
+            apply_inline_config(&cfg, &rm_button, &saved, true, &BTreeSet::new()).unwrap();
+        assert_eq!(kept_result.answers["components"], "data-table,chart");
+        assert_eq!(
+            kept_result.notes,
+            ["Kept 'button' in 'components' because it is required by: data-table"]
+        );
+        // `button` stays active in Selection via `data-table`.
+        assert!(
+            Selection::new(&cfg, &kept_result.answers)
+                .values("components")
+                .contains(&"button")
+        );
+
+        // Removing `data-table` from `data-table,chart` leaves only `chart`, pruning `table`, `checkbox`, `button`.
+        let mut rm_dt = InlineConfig::new();
+        rm_dt.insert(
+            "components".to_string(),
+            InlineAnswer {
+                op: ConfigOp::Remove,
+                value: "data-table".to_string(),
+            },
+        );
+        let pruned =
+            apply_inline_config(&cfg, &rm_dt, &kept_result.answers, true, &BTreeSet::new())
+                .unwrap();
+        assert_eq!(pruned.answers["components"], "chart");
+        assert!(pruned.notes.is_empty());
+        assert_eq!(
+            Selection::new(&cfg, &pruned.answers).values("components"),
+            ["chart"]
+        );
+    }
+
+    #[test]
+    fn apply_inline_config_rejects_add_and_remove_on_non_multiselect_or_empty_operands() {
+        let cfg = sample();
+        for (key, op, value, expected) in [
+            ("dates", ConfigOp::Add, "intl", "not a multiSelect field"),
+            ("tests", ConfigOp::Remove, "true", "not a multiSelect field"),
+            (
+                "parts",
+                ConfigOp::Add,
+                "",
+                "requires at least one option after '+='",
+            ),
+            (
+                "parts",
+                ConfigOp::Remove,
+                "  ",
+                "requires at least one option after '-='",
+            ),
+            ("parts", ConfigOp::Add, "unknown", "accepts only: cn, slug"),
+        ] {
+            let mut inline = InlineConfig::new();
+            inline.insert(
+                key.to_string(),
+                InlineAnswer {
+                    op,
+                    value: value.to_string(),
+                },
+            );
+            let err = apply_inline_config(&cfg, &inline, &Answers::new(), false, &BTreeSet::new())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(expected), "{key} {op:?} {value}: {err}");
+        }
     }
 }

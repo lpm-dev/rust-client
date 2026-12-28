@@ -1,5 +1,7 @@
 use lpm_common::LpmError;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(any(target_os = "macos", windows))]
+use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 const RUNTIME_SOURCE_TEXT_SIZE_CAP_BYTES: u64 = 64 * 1024 * 1024;
@@ -51,12 +53,14 @@ pub(super) fn read_lpm_config(
 #[derive(Debug)]
 pub(super) struct ConfiguredFiles {
     /// Source and destination paths, relative to the package and the
-    /// install directory.
+    /// install directory (or slot directory when `file_slots[i]` is `Some`).
     pub files: Vec<(String, String)>,
+    /// Optional destination slot for each entry in `files`.
+    pub file_slots: Vec<Option<lpm_source_config::FileSlot>>,
+    /// Whether each entry in `files` came from a `template: true` rule.
+    pub file_is_template: Vec<bool>,
     /// Whether each rule delivers at least one file, by its index.
     pub delivering_rules: Vec<bool>,
-    /// The destinations of delivered files whose text `lpm add` fills.
-    pub template_destinations: HashSet<String>,
 }
 
 /// The string questions a package's template rules fill, read before any
@@ -121,8 +125,9 @@ pub(super) fn filter_config_files(
     selection: &lpm_source_config::Selection<'_>,
 ) -> Result<ConfiguredFiles, LpmError> {
     let mut files = Vec::new();
+    let mut file_slots = Vec::new();
+    let mut file_is_template = Vec::new();
     let mut delivering_rules = vec![false; files_rules.len()];
-    let mut template_destinations = HashSet::new();
 
     for (rule_index, rule) in files_rules.iter().enumerate() {
         if !selection.includes(rule) {
@@ -137,16 +142,18 @@ pub(super) fn filter_config_files(
                 lpm_source_config::destination(&src_pattern, rule.dest.as_deref(), &src_rel);
             if rule.template {
                 dest_rel = selection.fill(&dest_rel).into_owned();
-                template_destinations.insert(dest_rel.clone());
             }
             files.push((src_rel, dest_rel));
+            file_slots.push(rule.slot);
+            file_is_template.push(rule.template);
         }
     }
 
     Ok(ConfiguredFiles {
         files,
+        file_slots,
+        file_is_template,
         delivering_rules,
-        template_destinations,
     })
 }
 

@@ -1,0 +1,8 @@
+{
+  "files": [
+    {
+      "src": "ui/button.tsx",
+      "slot": "widgets"
+    }
+  ]
+}

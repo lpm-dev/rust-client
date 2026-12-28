@@ -122,7 +122,8 @@ pub(in crate::commands::add) async fn deliver_resolved_shadcn_graph(
     firewall_bypass_report: &std::sync::Arc<crate::commands::install::FirewallBypassReport>,
 ) -> Result<ShadcnGraphOutcome, LpmError> {
     let add_started = std::time::Instant::now();
-    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let project_root_canonical = project_dir.canonicalize().map_err(LpmError::Io)?;
 
     if let Some(override_path) = explicit_target_path {

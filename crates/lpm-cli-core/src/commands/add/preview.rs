@@ -45,6 +45,8 @@ pub(super) struct PreviewState {
     manifest: Option<serde_json::Value>,
     paths: BTreeMap<String, Option<String>>,
     directories: HashSet<String>,
+    created_dirs_by_folded: std::collections::HashMap<String, Vec<PathBuf>>,
+    non_dir_paths_by_folded: std::collections::HashMap<String, Vec<PathBuf>>,
     observed_directories: BTreeMap<PathBuf, Vec<std::ffi::OsString>>,
     // Preview leaves version resolution to install, but earlier source declarations protect shared names.
     dependency_owners: HashSet<String>,
@@ -65,6 +67,33 @@ fn digest_if_present(path: &Path) -> Result<Option<String>, LpmError> {
 impl PreviewState {
     pub(super) fn state(&self) -> Option<&AddedSourcesState> {
         self.state.as_ref()
+    }
+
+    pub(super) fn has_directory(&self, path: &Path) -> bool {
+        let planned =
+            super::project::planned_target_root(path).unwrap_or_else(|_| path.to_path_buf());
+        let folded = super::paths::portable_destination_identity(&planned);
+        if let Some(bucket) = self.created_dirs_by_folded.get(&folded)
+            && bucket.iter().any(|created| {
+                created == &planned
+                    || created == path
+                    || lpm_common::project_git::same_entry(&planned, created)
+                    || lpm_common::project_git::missing_paths_alias(&planned, created)
+            })
+        {
+            return true;
+        }
+        if let Some(bucket) = self.non_dir_paths_by_folded.get(&folded)
+            && bucket.iter().any(|non_dir| {
+                non_dir == &planned
+                    || non_dir == path
+                    || lpm_common::project_git::same_entry(&planned, non_dir)
+                    || lpm_common::project_git::missing_paths_alias(&planned, non_dir)
+            })
+        {
+            return false;
+        }
+        path.is_dir()
     }
 
     pub(super) fn planned_digest(&self, path: &Path) -> Option<Option<&str>> {
@@ -94,8 +123,13 @@ impl PreviewState {
         for (path, digest) in handoff.planned_files {
             if digest.is_some() {
                 for parent in path.ancestors().skip(1) {
-                    self.directories
-                        .insert(super::paths::portable_destination_identity(parent));
+                    let identity = super::paths::portable_destination_identity(parent);
+                    self.directories.insert(identity.clone());
+                    let bucket = self.created_dirs_by_folded.entry(identity).or_default();
+                    let parent_buf = parent.to_path_buf();
+                    if !bucket.contains(&parent_buf) {
+                        bucket.push(parent_buf);
+                    }
                 }
             }
             self.set(&path, digest);
@@ -151,7 +185,23 @@ impl PreviewState {
                 continue;
             }
             self.paths.insert(identity.clone(), None);
-            self.directories.remove(&identity);
+            if let Some(bucket) = self.created_dirs_by_folded.get_mut(&identity) {
+                bucket.retain(|created| {
+                    created != &directory
+                        && !lpm_common::project_git::same_entry(&directory, created)
+                        && !lpm_common::project_git::missing_paths_alias(&directory, created)
+                });
+                if bucket.is_empty() {
+                    self.created_dirs_by_folded.remove(&identity);
+                }
+            }
+            if !self.created_dirs_by_folded.contains_key(&identity) {
+                self.directories.remove(&identity);
+            }
+            let non_dir_bucket = self.non_dir_paths_by_folded.entry(identity).or_default();
+            if !non_dir_bucket.contains(&directory) {
+                non_dir_bucket.push(directory);
+            }
         }
         Ok(())
     }
@@ -175,7 +225,12 @@ impl PreviewState {
                     parent.display()
                 )));
             }
-            self.directories.insert(identity);
+            self.directories.insert(identity.clone());
+            let bucket = self.created_dirs_by_folded.entry(identity).or_default();
+            let parent_buf = parent.to_path_buf();
+            if !bucket.contains(&parent_buf) {
+                bucket.push(parent_buf);
+            }
         }
         Ok(())
     }
@@ -193,8 +248,13 @@ impl PreviewState {
     }
 
     fn set(&mut self, path: &Path, digest: Option<String>) {
-        self.paths
-            .insert(super::paths::portable_destination_identity(path), digest);
+        let identity = super::paths::portable_destination_identity(path);
+        self.paths.insert(identity.clone(), digest);
+        let bucket = self.non_dir_paths_by_folded.entry(identity).or_default();
+        let path_buf = path.to_path_buf();
+        if !bucket.contains(&path_buf) {
+            bucket.push(path_buf);
+        }
     }
 
     fn manifest(&mut self, project: &Path) -> Result<&mut serde_json::Value, LpmError> {
@@ -247,6 +307,9 @@ pub(super) fn plan_package(
     sources: &Path,
     target: &Path,
     files: &[(String, String)],
+    file_is_template: &[bool],
+    rewrite_dests: &[String],
+    display_dests: &[String],
     destinations: &[PathBuf],
     content: &SourceContent<'_>,
     force: bool,
@@ -255,6 +318,8 @@ pub(super) fn plan_package(
     no_install_deps: bool,
     dependencies: &[super::dependencies::PlannedDependency],
     answers: &lpm_source_config::Answers,
+    recorded_install_path: Option<PathBuf>,
+    recorded_slot_paths: BTreeMap<String, PathBuf>,
     preview: &mut PreviewState,
 ) -> Result<(), LpmError> {
     let mut state = match preview.state.take() {
@@ -362,7 +427,10 @@ pub(super) fn plan_package(
     let mut actions = Vec::with_capacity(files.len());
     let mut declared = HashSet::with_capacity(files.len());
     let mut external_imports = HashSet::new();
-    for ((source_relative, destination_relative), destination) in files.iter().zip(destinations) {
+    for (idx, ((source_relative, _), destination)) in files.iter().zip(destinations).enumerate() {
+        let rewrite_dest = rewrite_dests[idx].as_str();
+        let display_dest = &display_dests[idx];
+        let is_template = file_is_template.get(idx).copied().unwrap_or(false);
         let source = sources.join(source_relative);
         preview.prepare_destination(destination)?;
         let manifest_path = added_sources_state::manifest_path_for_file(project, destination);
@@ -429,7 +497,8 @@ pub(super) fn plan_package(
         let prepared = content.prepare(
             &source,
             source_relative,
-            destination_relative,
+            rewrite_dest,
+            is_template,
             &mut external_imports,
         )?;
         let incoming = match &prepared {
@@ -883,7 +952,7 @@ pub(super) fn plan_package(
             tracked_files.push((manifest_path, file));
         }
         actions.push(FileAction {
-            path: destination_relative.clone(),
+            path: display_dest.clone(),
             action,
         });
     }
@@ -1022,7 +1091,7 @@ pub(super) fn plan_package(
     );
     if let Some(previous) = &previous {
         preview.prune_directories(
-            project,
+            &canonical_project,
             previous
                 .created_directories
                 .iter()
@@ -1063,6 +1132,22 @@ pub(super) fn plan_package(
             .dependency_owners
             .extend(desired.into_iter().map(str::to_string));
     }
+    let mut merged_slot_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if let Some(prev) = previous.as_ref() {
+        for (slot_name, rel_path) in &prev.slot_paths {
+            let still_referenced = tracked_files.iter().any(|(file_rel, _)| {
+                if rel_path == Path::new(".") {
+                    true
+                } else {
+                    file_rel.starts_with(rel_path)
+                }
+            });
+            if still_referenced {
+                merged_slot_paths.insert(slot_name.clone(), rel_path.clone());
+            }
+        }
+    }
+    merged_slot_paths.extend(recorded_slot_paths);
     state.record_package_delivery(
         &key,
         version,
@@ -1074,6 +1159,7 @@ pub(super) fn plan_package(
             .and_then(|record| record.skill_package_short.as_deref()),
         answers.clone(),
     );
+    state.record_package_paths(&key, recorded_install_path, merged_slot_paths);
     preview.state = Some(state);
     preview.packages.push(PackagePreview {
         success: true,

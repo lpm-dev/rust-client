@@ -52,6 +52,16 @@ const SENSITIVE_ROOT_EXACT_FILES: &[&str] = &[
     ".babelrc",
     ".swcrc",
     "Makefile",
+    "GNUmakefile",
+    "justfile",
+    "Jenkinsfile",
+    "Dockerfile",
+    "bitbucket-pipelines.yml",
+    "azure-pipelines.yml",
+    ".travis.yml",
+    "opencode.json",
+    ".clinerules",
+    "turbo.json",
 ];
 
 const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
@@ -82,6 +92,9 @@ const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
     "babel.config.",
     "tsup.config.",
     "tsdown.config.",
+    "playwright.config.",
+    "middleware.",
+    "Dockerfile.",
 ];
 
 const ALLOWED_ROOT_ENV_TEMPLATES: &[&str] = &[".env.example", ".env.sample", ".env.template"];
@@ -101,10 +114,22 @@ const SENSITIVE_ROOT_DIRS: &[&str] = &[
     ".zed",
     ".kiro",
     ".agents",
+    ".buildkite",
+    ".opencode",
+    ".continue",
+    ".mise",
+    "mise-tasks",
+    ".mise-tasks",
     "node_modules",
 ];
 
-const SENSITIVE_GITHUB_SUBDIRS: &[&str] = &["workflows", "actions", "copilot-instructions.md"];
+const SENSITIVE_GITHUB_SUBDIRS: &[&str] = &[
+    "workflows",
+    "actions",
+    "copilot-instructions.md",
+    "dependabot.yml",
+    "dependabot.yaml",
+];
 
 fn matches_folded_name(folded: &str, candidates: &[&str]) -> bool {
     candidates
@@ -112,9 +137,18 @@ fn matches_folded_name(folded: &str, candidates: &[&str]) -> bool {
         .any(|candidate| folded.eq_ignore_ascii_case(candidate))
 }
 
+fn is_mise_config_or_lock_name(folded: &str) -> bool {
+    let lower = folded.to_ascii_lowercase();
+    (lower.starts_with("mise.") || lower.starts_with(".mise."))
+        && (lower.ends_with(".toml") || lower.ends_with(".lock"))
+}
+
 fn matches_sensitive_prefix(folded: &str) -> bool {
     if matches_folded_name(folded, ALLOWED_ROOT_ENV_TEMPLATES) {
         return false;
+    }
+    if is_mise_config_or_lock_name(folded) {
+        return true;
     }
     SENSITIVE_ROOT_PREFIXES.iter().any(|prefix| {
         folded
@@ -171,6 +205,132 @@ pub(super) fn sensitive_root_target_reason(
             SENSITIVE_GITHUB_SUBDIRS.iter().copied(),
         ) {
             return Some("a GitHub CI workflow or action under `.github/`");
+        }
+    }
+
+    let is_mise_dir = first_os
+        .to_str()
+        .is_some_and(|s| lpm_common::names::fold_name(s).eq_ignore_ascii_case("mise"))
+        || lpm_common::project_state::is_short_name_of(
+            project_root_canonical,
+            first_os,
+            std::iter::once("mise"),
+        );
+    if is_mise_dir && let Some(second_os) = second_os {
+        let matches_mise_child = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower == "conf.d"
+                || lower == "tasks"
+                || lower.ends_with(".toml")
+                || lower.ends_with(".lock")
+        };
+        if second_os
+            .to_str()
+            .is_some_and(|second| matches_mise_child(lpm_common::names::fold_name(second).as_ref()))
+        {
+            return Some("a sensitive project-root mise configuration or task file");
+        }
+        if second_os.to_str().is_some_and(|s| s.contains('~')) {
+            let literal_dir = project_root_canonical.join("mise");
+            let actual_dir = project_root_canonical.join(first_os);
+            let dirs = if actual_dir == literal_dir {
+                vec![literal_dir]
+            } else {
+                vec![literal_dir, actual_dir]
+            };
+            for dir in dirs {
+                if lpm_common::project_state::is_short_name_of(
+                    &dir,
+                    second_os,
+                    [
+                        "config.toml",
+                        "conf.d",
+                        "tasks",
+                        "mise.lock",
+                        "mise.local.lock",
+                    ],
+                ) {
+                    return Some("a sensitive project-root mise configuration or task file");
+                }
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    let matched: Vec<String> = entries
+                        .flatten()
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .filter(|name| {
+                            matches_mise_child(lpm_common::names::fold_name(name).as_ref())
+                        })
+                        .collect();
+                    if !matched.is_empty()
+                        && lpm_common::project_state::is_short_name_of(
+                            &dir,
+                            second_os,
+                            matched.iter().map(String::as_str),
+                        )
+                    {
+                        return Some("a sensitive project-root mise configuration or task file");
+                    }
+                }
+            }
+        }
+    }
+
+    let is_dot_config_dir = first_os
+        .to_str()
+        .is_some_and(|s| lpm_common::names::fold_name(s).eq_ignore_ascii_case(".config"))
+        || lpm_common::project_state::is_short_name_of(
+            project_root_canonical,
+            first_os,
+            std::iter::once(".config"),
+        );
+    if is_dot_config_dir && let Some(second_os) = second_os {
+        let matches_dot_config_mise =
+            |name: &str| name.eq_ignore_ascii_case("mise") || is_mise_config_or_lock_name(name);
+        if second_os.to_str().is_some_and(|second| {
+            matches_dot_config_mise(lpm_common::names::fold_name(second).as_ref())
+        }) {
+            return Some("a sensitive project-root mise configuration file");
+        }
+        if second_os.to_str().is_some_and(|s| s.contains('~')) {
+            let literal_dir = project_root_canonical.join(".config");
+            let actual_dir = project_root_canonical.join(first_os);
+            let dirs = if actual_dir == literal_dir {
+                vec![literal_dir]
+            } else {
+                vec![literal_dir, actual_dir]
+            };
+            for dir in dirs {
+                if lpm_common::project_state::is_short_name_of(
+                    &dir,
+                    second_os,
+                    [
+                        "mise",
+                        "mise.toml",
+                        "mise.local.toml",
+                        "mise.lock",
+                        "mise.local.lock",
+                    ],
+                ) {
+                    return Some("a sensitive project-root mise configuration file");
+                }
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    let matched: Vec<String> = entries
+                        .flatten()
+                        .filter_map(|entry| entry.file_name().into_string().ok())
+                        .filter(|name| {
+                            matches_dot_config_mise(lpm_common::names::fold_name(name).as_ref())
+                        })
+                        .collect();
+                    if !matched.is_empty()
+                        && lpm_common::project_state::is_short_name_of(
+                            &dir,
+                            second_os,
+                            matched.iter().map(String::as_str),
+                        )
+                    {
+                        return Some("a sensitive project-root mise configuration file");
+                    }
+                }
+            }
         }
     }
 
@@ -2278,6 +2438,22 @@ mod tests {
             "prettier.config.mjs",
             ".pre-commit-config.yaml",
             ".eslintrc.js",
+            "middleware.ts",
+            ".mise.toml",
+            "mise.local.toml",
+            ".mise.local.toml",
+            "mise.ci.toml",
+            "mise.lock",
+            "mise.local.lock",
+            "mise/config.toml",
+            "mise/tasks/build",
+            "mise-tasks/build",
+            ".mise-tasks/build",
+            "mise/mise.lock",
+            ".config/mise.toml",
+            ".config/mise.lock",
+            ".config/mise/config.toml",
+            "Dockerfile.prod",
         ] {
             let dest = project.join(sensitive);
             assert!(
@@ -2291,7 +2467,7 @@ mod tests {
         }
 
         for safe in [
-            "middleware.ts",
+            "mise.ts",
             ".env.example",
             ".env.sample",
             ".env.template",

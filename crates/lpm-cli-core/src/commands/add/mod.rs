@@ -2,6 +2,7 @@ mod conflict;
 mod dependencies;
 mod display;
 mod paths;
+mod picker;
 mod plan;
 mod preview;
 mod project;
@@ -166,10 +167,14 @@ fn left_out_warning(package: &str, version: &str, left_out: &BTreeSet<PathBuf>) 
     ))
 }
 
-fn ensure_unique_destinations(files: &[(String, String)]) -> Result<(), LpmError> {
+fn ensure_unique_destinations(
+    files: &[(String, String)],
+    file_slots: &[Option<lpm_source_config::FileSlot>],
+) -> Result<(), LpmError> {
     let mut destinations = HashSet::with_capacity(files.len());
-    for (_, destination) in files {
-        if !destinations.insert(destination.as_str()) {
+    for (idx, (_, destination)) in files.iter().enumerate() {
+        let slot = file_slots.get(idx).copied().flatten();
+        if !destinations.insert((slot, destination.as_str())) {
             return Err(LpmError::SourcePackage(format!(
                 "source package declares destination '{}' more than once",
                 destination_for_display(destination)
@@ -256,8 +261,7 @@ fn validate_destination_plan(
     project_dir: &Path,
     project_root_canonical: &Path,
     workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
-    target_root_canonical: &Path,
-    target_dir: &Path,
+    file_base_dirs: &[(&Path, &Path)],
     files: &[(String, String)],
     previous_package_record: Option<&crate::added_sources_state::AddedSourceRecord>,
     preview: Option<&preview::PreviewState>,
@@ -266,17 +270,17 @@ fn validate_destination_plan(
     let mut identities = HashSet::with_capacity(files.len());
     let mut destinations = Vec::with_capacity(files.len());
     let mut planned_parents: HashMap<PathBuf, PathBuf> = HashMap::new();
-    for (_, destination) in files {
-        let removed = preview.is_some_and(|preview| preview.removed(&target_dir.join(destination)));
+    for ((_, destination), (base_dir, base_root_canonical)) in files.iter().zip(file_base_dirs) {
+        let removed = preview.is_some_and(|preview| preview.removed(&base_dir.join(destination)));
         let resolved = if removed {
             paths::resolve_safe_dest_validate_planned(
-                target_root_canonical,
-                target_dir,
+                base_root_canonical,
+                base_dir,
                 destination,
                 true,
             )
         } else {
-            paths::resolve_safe_dest_validate(target_root_canonical, target_dir, destination)
+            paths::resolve_safe_dest_validate(base_root_canonical, base_dir, destination)
         }?;
         let resolved =
             if let (Some(parent), Some(file_name)) = (resolved.parent(), resolved.file_name()) {
@@ -1316,7 +1320,8 @@ pub async fn run(
             }
         }
 
-        let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+        let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && std::io::IsTerminal::is_terminal(&std::io::stderr());
         let allowed_lpm_origins = shadcn::configured_lpm_origins(client.base_url());
         let mut trust = shadcn::RegistryEnvTrust::load(
             project_dir,
@@ -2049,7 +2054,8 @@ async fn run_locked(
 ) -> Result<RunLockedOutcome, LpmError> {
     let add_started = std::time::Instant::now();
     let no_skills = project_ctx.no_skills;
-    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
     let review = |spec: &str| -> Result<String, LpmError> {
         if skip_typosquat_review {
             return Ok(spec.to_string());
@@ -2069,16 +2075,16 @@ async fn run_locked(
 
     // `@lpm.dev/owner.name` → AddTarget::Lpm(PackageName); everything else
     // → AddTarget::Npm { spec } verbatim. No dotted-name auto-prepend.
-    let (target, version_spec, mut inline_config) = match request {
+    let (target, version_spec, inline_ops) = match request {
         AddRequest::CommandLine(argument) => {
-            let (requested, inline_config) = split_inline_configuration(argument)?;
+            let (requested, inline_ops) = split_inline_configuration(argument)?;
             let (target, version_spec) = parse_add_target(&review(requested)?)?;
-            (target, version_spec, inline_config)
+            (target, version_spec, inline_ops)
         }
         AddRequest::SwiftDependency { name, range } => (
             add_target_for_name(review(name)?)?,
             Some(range.to_string()),
-            lpm_source_config::Answers::new(),
+            lpm_source_config::InlineConfig::new(),
         ),
     };
 
@@ -2405,9 +2411,14 @@ async fn run_locked(
             lpm_common::sanitize_terminal_inline(&target.json_name()),
         )));
     }
+    let has_existing_record = added_sources_state.package(&target.json_name()).is_some();
     let remembered_install_path = added_sources_state
         .package(&target.json_name())
         .and_then(|record| record.install_path.clone());
+    let remembered_slot_paths = added_sources_state
+        .package(&target.json_name())
+        .map(|record| record.slot_paths.clone())
+        .unwrap_or_default();
 
     let is_non_interactive = yes || json_output || !is_tty;
     if lpm_config.is_none()
@@ -2428,16 +2439,15 @@ async fn run_locked(
         Some(config) => source::scan_templates(&mut source_index, config)?,
         None => source::TemplateScan::default(),
     };
-    let saved_answers = match &lpm_config {
+    let (mut inline_config, saved_answers) = match &lpm_config {
         Some(config) => {
-            lpm_source_config::check_answers(config, &mut inline_config)?;
-            lpm_source_config::check_template_answers(&template_scan.fields, &inline_config)?;
             let saved = added_sources_state
                 .package(&target.json_name())
                 .map(|record| record.config.clone())
                 .unwrap_or_default();
             let (usable, rejected) =
                 lpm_source_config::usable_saved_answers(config, &saved, &template_scan.fields);
+            let rejected_set: BTreeSet<String> = rejected.iter().cloned().collect();
             for key in rejected {
                 let warning = format!(
                     "{}@{version} no longer accepts the answer saved for '{}', so it is answered again",
@@ -2449,9 +2459,40 @@ async fn run_locked(
                 }
                 swift_traversal.push_warning(warning);
             }
-            usable
+            let applied = lpm_source_config::apply_inline_config(
+                config,
+                &inline_ops,
+                &usable,
+                has_existing_record,
+                &rejected_set,
+            )?;
+            for note in applied.notes {
+                if !json_output {
+                    output::info(&lpm_common::sanitize_terminal_inline(&note));
+                }
+                swift_traversal.push_warning(note);
+            }
+            let mut answers = applied.answers;
+            lpm_source_config::check_answers(config, &mut answers)?;
+            lpm_source_config::check_template_answers(&template_scan.fields, &answers)?;
+            (answers, usable)
         }
-        None => lpm_source_config::Answers::new(),
+        None => {
+            if inline_ops
+                .values()
+                .any(|entry| entry.op != lpm_source_config::ConfigOp::Set)
+            {
+                return Err(LpmError::SourcePackage(
+                    "operators '+=' and '-=' require a declared multiSelect field in lpm.config.json"
+                        .to_string(),
+                ));
+            }
+            let answers = inline_ops
+                .iter()
+                .map(|(k, v)| (k.clone(), v.value.clone()))
+                .collect();
+            (answers, lpm_source_config::Answers::new())
+        }
     };
 
     // Config schema interactive prompts.
@@ -2473,29 +2514,99 @@ async fn run_locked(
                     .map_err(prompt_err)?
                     .to_string(),
                 lpm_source_config::FieldKind::Select if field.multi_select => {
-                    let mut prompt = cliclack::multiselect(label).required(field.required);
-                    for option in &field.options {
-                        prompt = prompt.item(
-                            option.value().to_string(),
-                            crate::prompt::untrusted(option.label()),
-                            "",
-                        );
-                    }
-                    // With nothing saved and no default, start where `--yes`
-                    // ends: every option.
-                    let initial = match initial.as_deref() {
+                    let small_optional = !field.required
+                        && field.options.len() <= lpm_source_config::LARGE_MULTI_SELECT_THRESHOLD;
+                    let saved_direct: Vec<&str> = saved_answers
+                        .get(key)
+                        .map(|s| {
+                            s.split(',')
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let saved_direct_set: HashSet<&str> = saved_direct.iter().copied().collect();
+                    let saved_extra_set: HashSet<&str> =
+                        lpm_source_config::extra_required_options(field, &saved_direct)
+                            .into_iter()
+                            .collect();
+                    let option_hint = |value: &str, reqs: &[String]| -> String {
+                        if saved_direct_set.contains(value) {
+                            if reqs.is_empty() {
+                                "[installed]".to_string()
+                            } else {
+                                format!("[installed] requires: {}", reqs.join(", "))
+                            }
+                        } else if saved_extra_set.contains(value) {
+                            "[installed via requires]".to_string()
+                        } else if !reqs.is_empty() {
+                            format!("requires: {}", reqs.join(", "))
+                        } else {
+                            String::new()
+                        }
+                    };
+                    // Pre-check saved answers, else default, else all options
+                    // for small optional checklists, else empty for required or
+                    // large (>10) kits.
+                    let initial_vals: Vec<String> = match initial.as_deref() {
                         Some(answer) => answer
                             .split(',')
+                            .map(str::trim)
                             .filter(|value| !value.is_empty())
                             .map(str::to_string)
                             .collect(),
-                        None => field.option_values().map(str::to_string).collect(),
+                        None if small_optional => {
+                            field.option_values().map(str::to_string).collect()
+                        }
+                        None => Vec::new(),
                     };
-                    prompt
-                        .initial_values(initial)
-                        .interact()
-                        .map_err(prompt_err)?
-                        .join(",")
+                    let chosen =
+                        if field.options.len() > lpm_source_config::LARGE_MULTI_SELECT_THRESHOLD {
+                            let picker_items: Vec<picker::PickerItem> = field
+                                .options
+                                .iter()
+                                .map(|option| {
+                                    let hint = option_hint(option.value(), option.requires());
+                                    picker::PickerItem {
+                                        value: option.value().to_string(),
+                                        label: crate::prompt::untrusted(option.label()),
+                                        hint: crate::prompt::untrusted(&hint),
+                                    }
+                                })
+                                .collect();
+                            picker::fuzzy_multiselect(
+                                &label,
+                                picker_items,
+                                &initial_vals,
+                                field.required,
+                                15,
+                            )
+                            .map_err(prompt_err)?
+                        } else {
+                            let mut prompt = cliclack::multiselect(label).required(field.required);
+                            for option in &field.options {
+                                let hint = option_hint(option.value(), option.requires());
+                                prompt = prompt.item(
+                                    option.value().to_string(),
+                                    crate::prompt::untrusted(option.label()),
+                                    crate::prompt::untrusted(&hint),
+                                );
+                            }
+                            prompt
+                                .initial_values(initial_vals)
+                                .interact()
+                                .map_err(prompt_err)?
+                        };
+                    let chosen_refs: Vec<&str> = chosen.iter().map(String::as_str).collect();
+                    let extra = lpm_source_config::extra_required_options(field, &chosen_refs);
+                    if !extra.is_empty() {
+                        output::info(&format!(
+                            "Also including required options for '{}': {}",
+                            lpm_common::sanitize_terminal_inline(key),
+                            lpm_common::sanitize_terminal_inline(&extra.join(", "))
+                        ));
+                    }
+                    chosen.join(",")
                 }
                 lpm_source_config::FieldKind::Select => {
                     let mut prompt = cliclack::select(label);
@@ -2556,7 +2667,12 @@ async fn run_locked(
         if prompted_config {
             lpm_source_config::check_answers(config, &mut inline_config)?;
         }
-        lpm_source_config::resolve_unattended(config, &mut inline_config, &saved_answers)?;
+        lpm_source_config::resolve_unattended_with_state(
+            config,
+            &mut inline_config,
+            &saved_answers,
+            has_existing_record,
+        )?;
         lpm_source_config::check_template_answers(&template_scan.fields, &inline_config)?;
     }
     let selection = lpm_config
@@ -2602,47 +2718,28 @@ async fn run_locked(
             }
         });
 
-    let target_dir = if target_path.is_some() || (ecosystem == "swift" && swift_target.is_some()) {
-        resolve_target_dir(project_dir, target_path, ecosystem, framework, swift_target)
-    } else if !yes && !json_output && is_tty && ecosystem != "swift" {
-        let default_dir = remembered_dir
-            .clone()
-            .unwrap_or_else(|| default_dir_without_memory.clone());
-        let default_str = display_install_path(project_dir, &default_dir);
-
-        let target: String = cliclack::input("Install directory")
-            .default_input(&default_str)
-            .placeholder(&default_str)
-            .interact()
-            .map_err(prompt_err)?;
-
-        project_dir.join(target)
-    } else if let Some(dir) = remembered_dir {
-        dir
-    } else {
-        default_dir_without_memory.clone()
-    };
-    validate_target_dir(project_dir, &target_dir)?;
-    let target_root_planned = planned_target_root(&target_dir)?;
-
-    // Build file list (config-based, lpm.source fallback, or all files).
+    // Build file list (config-based, lpm.source fallback, or all files) before
+    // prompting for an install directory so all-slotted packages that don't
+    // fall back to `target_dir` avoid unnecessary directory prompts or state.
     let rules = lpm_config
         .as_ref()
         .and_then(|config| config.files.as_deref());
-    let (files, delivering_rules, template_destinations) = match (rules, &selection) {
+    let (files, file_slots, file_is_template, delivering_rules) = match (rules, &selection) {
         (Some(rules), Some(selection)) => {
             let configured = filter_config_files(&mut source_index, rules, selection)?;
             (
                 configured.files,
+                configured.file_slots,
+                configured.file_is_template,
                 configured.delivering_rules,
-                configured.template_destinations,
             )
         }
-        _ => (
-            collect_source_with_fallback(temp_dir.path(), &mut source_index.left_out)?,
-            Vec::new(),
-            HashSet::new(),
-        ),
+        _ => {
+            let collected =
+                collect_source_with_fallback(temp_dir.path(), &mut source_index.left_out)?;
+            let count = collected.len();
+            (collected, vec![None; count], vec![false; count], Vec::new())
+        }
     };
     let skipped = left_out_warning(&target.display(), &version, &source_index.left_out);
     // With nothing left to copy, the error says why instead.
@@ -2677,16 +2774,145 @@ async fn run_locked(
         }
     }
 
-    ensure_unique_destinations(&files)?;
+    ensure_unique_destinations(&files, &file_slots)?;
     ensure_portable_destinations(&files)?;
+    let dir_exists = |path: &Path| -> bool {
+        if dry_run {
+            swift_traversal.preview.has_directory(path)
+        } else {
+            path.is_dir()
+        }
+    };
+    let has_unslotted_files = file_slots.iter().any(Option::is_none);
+    let uses_slots = file_slots.iter().any(Option::is_some);
+    let components_slot_uses_fallback = file_slots
+        .contains(&Some(lpm_source_config::FileSlot::Components))
+        && project_ctx
+            .add_paths
+            .as_ref()
+            .and_then(|p| p.get("components"))
+            .is_none()
+        && project_ctx
+            .components_json
+            .as_ref()
+            .and_then(|cj| {
+                cj.aliases
+                    .alias_for_slot(slots::DestinationSlot::Components)
+            })
+            .and_then(|alias| {
+                slots::resolve_alias_to_project_path_with_dir_check(
+                    project_dir,
+                    alias,
+                    project_ctx.tsconfig.as_ref(),
+                    dir_exists,
+                )
+            })
+            .is_none()
+        && (target_path.is_some() || !remembered_slot_paths.contains_key("components"));
+    let needs_target_dir = has_unslotted_files || components_slot_uses_fallback;
+
+    let target_dir = if target_path.is_some() || (ecosystem == "swift" && swift_target.is_some()) {
+        resolve_target_dir(project_dir, target_path, ecosystem, framework, swift_target)
+    } else if needs_target_dir && !yes && !json_output && is_tty && ecosystem != "swift" {
+        let default_dir = remembered_dir
+            .clone()
+            .unwrap_or_else(|| default_dir_without_memory.clone());
+        let default_str = display_install_path(project_dir, &default_dir);
+
+        let target: String = cliclack::input("Install directory")
+            .default_input(&default_str)
+            .placeholder(&default_str)
+            .interact()
+            .map_err(prompt_err)?;
+
+        project_dir.join(target)
+    } else if let Some(dir) = remembered_dir {
+        dir
+    } else {
+        default_dir_without_memory.clone()
+    };
     let project_root_canonical = project_dir.canonicalize().map_err(LpmError::Io)?;
+    let target_root_planned = if target_path.is_some()
+        || (ecosystem == "swift" && swift_target.is_some())
+        || needs_target_dir
+    {
+        validate_target_dir(project_dir, &target_dir)?;
+        planned_target_root(&target_dir)?
+    } else {
+        project_root_canonical.clone()
+    };
+    let resolve_slot_dir_for = |slot: lpm_source_config::FileSlot| -> PathBuf {
+        let dst_slot = slots::DestinationSlot::from(slot);
+        if project_ctx
+            .add_paths
+            .as_ref()
+            .and_then(|p| p.get(dst_slot.as_str()))
+            .is_some()
+        {
+            slots::resolve_slot_dir_with_tsconfig_and_dir_check(
+                project_dir,
+                dst_slot,
+                project_ctx.add_paths.as_ref(),
+                project_ctx.components_json.as_ref(),
+                project_ctx.tsconfig.as_ref(),
+                framework,
+                &target_dir,
+                dir_exists,
+            )
+        } else if dst_slot == slots::DestinationSlot::Root {
+            project_dir.to_path_buf()
+        } else if (target_path.is_none() || dst_slot != slots::DestinationSlot::Components)
+            && let Some(remembered) = remembered_slot_paths.get(dst_slot.as_str())
+        {
+            if remembered == Path::new(".") {
+                project_dir.to_path_buf()
+            } else {
+                project_dir.join(remembered)
+            }
+        } else {
+            slots::resolve_slot_dir_with_tsconfig_and_dir_check(
+                project_dir,
+                dst_slot,
+                project_ctx.add_paths.as_ref(),
+                project_ctx.components_json.as_ref(),
+                project_ctx.tsconfig.as_ref(),
+                framework,
+                &target_dir,
+                dir_exists,
+            )
+        }
+    };
+    let mut slot_base_dirs: std::collections::BTreeMap<
+        lpm_source_config::FileSlot,
+        (PathBuf, PathBuf),
+    > = std::collections::BTreeMap::new();
+    if uses_slots {
+        for slot in file_slots.iter().flatten().copied() {
+            if slot_base_dirs.contains_key(&slot) {
+                continue;
+            }
+            let slot_dir = resolve_slot_dir_for(slot);
+            validate_target_dir(project_dir, &slot_dir)?;
+            let planned_slot_root = planned_target_root(&slot_dir)?;
+            slot_base_dirs.insert(slot, (slot_dir, planned_slot_root));
+        }
+    }
+    let planned_file_base_dirs: Vec<(&Path, &Path)> = file_slots
+        .iter()
+        .map(|slot| match slot {
+            Some(s) => {
+                let (dir, root) = &slot_base_dirs[s];
+                (dir.as_path(), root.as_path())
+            }
+            None => (target_dir.as_path(), target_root_planned.as_path()),
+        })
+        .collect();
     let existing_package_record = added_sources_state.package(&target.json_name());
     let planned_destinations = validate_destination_plan(
         project_dir,
         &project_root_canonical,
         project_ctx.workspace_matcher.as_ref(),
-        &target_root_planned,
-        &target_dir,
+        &planned_file_base_dirs,
         &files,
         existing_package_record,
         dry_run.then_some(&swift_traversal.preview),
@@ -2713,18 +2939,27 @@ async fn run_locked(
 
     // Detect buyer alias from tsconfig/jsconfig, then prompt to confirm.
     // --alias flag overrides all detection and prompting.
+    let mut explicit_relative_imports = false;
+    let mut alias_prompted = false;
     let buyer_alias = if ecosystem == "swift" {
         // Swift uses `import ModuleName`, not path aliases
         None
     } else if let Some(explicit) = alias_override {
-        // --alias flag takes precedence
-        lpm_source_config::import_alias_prefix(explicit)
+        // --alias flag takes precedence; empty or `-` explicitly requests relative imports.
+        let trimmed = explicit.trim();
+        if trimmed.is_empty() || trimmed == RELATIVE_IMPORTS_ANSWER {
+            explicit_relative_imports = true;
+            None
+        } else {
+            lpm_source_config::import_alias_prefix(trimmed)
+        }
     } else {
         let detected = project_ctx.tsconfig.as_ref().and_then(|tsconfig| {
             detect_buyer_alias_with_tsconfig(project_dir, &target_dir, tsconfig)
         });
 
-        if !yes && !json_output && is_tty {
+        if needs_target_dir && !yes && !json_output && is_tty {
+            alias_prompted = true;
             // Build a sensible default: detected alias + target relative path
             let default_alias = if let Some(ref alias) = detected {
                 alias.clone()
@@ -2748,7 +2983,11 @@ async fn run_locked(
                 .interact()
                 .map_err(prompt_err)?;
 
-            alias_from_prompt(&input, detected.as_deref())
+            let chosen = alias_from_prompt(&input, detected.as_deref());
+            if chosen.is_none() {
+                explicit_relative_imports = true;
+            }
+            chosen
         } else {
             detected
         }
@@ -2758,22 +2997,361 @@ async fn run_locked(
         print_add_project_structure(project_dir, &target_dir, &buyer_alias, ecosystem, framework);
     }
 
+    let rewrite_dests: Vec<String> = if uses_slots {
+        planned_destinations
+            .iter()
+            .map(|dest| {
+                dest.strip_prefix(&project_root_canonical)
+                    .unwrap_or(dest.as_path())
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    } else {
+        files.iter().map(|(_, dest)| dest.clone()).collect()
+    };
+    let display_dests: Vec<String> = rewrite_dests.clone();
+
+    let canonical_prefix_string = |root: &Path| -> String {
+        let rel = root
+            .strip_prefix(&project_root_canonical)
+            .unwrap_or(Path::new(""))
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.is_empty() || rel == "." {
+            String::new()
+        } else {
+            format!("{}/", rel.trim_end_matches('/'))
+        }
+    };
+    let slot_root_prefixes: std::collections::BTreeMap<lpm_source_config::FileSlot, String> =
+        slot_base_dirs
+            .iter()
+            .map(|(&slot, (_, planned_root))| (slot, canonical_prefix_string(planned_root)))
+            .collect();
+    let target_root_prefix = canonical_prefix_string(&target_root_planned);
+
+    let is_non_relative_alias = |raw: &str| -> bool {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && trimmed != "."
+            && trimmed != ".."
+            && !trimmed.starts_with("./")
+            && !trimmed.starts_with("../")
+    };
+    let mut slot_buyer_aliases: std::collections::BTreeMap<lpm_source_config::FileSlot, String> =
+        std::collections::BTreeMap::new();
+    let fallback_prefix_rewriter = if uses_slots
+        && ecosystem != "swift"
+        && !explicit_relative_imports
+    {
+        let aliasable_slots = [
+            lpm_source_config::FileSlot::Ui,
+            lpm_source_config::FileSlot::Components,
+            lpm_source_config::FileSlot::Hooks,
+            lpm_source_config::FileSlot::Lib,
+            lpm_source_config::FileSlot::Utils,
+        ];
+        let mut all_slot_dirs: std::collections::BTreeMap<lpm_source_config::FileSlot, PathBuf> =
+            slot_base_dirs
+                .iter()
+                .map(|(&slot, (dir, _))| (slot, dir.clone()))
+                .collect();
+        for slot in aliasable_slots {
+            all_slot_dirs
+                .entry(slot)
+                .or_insert_with(|| resolve_slot_dir_for(slot));
+        }
+
+        let mut utils_exact_alias: Option<(String, bool, bool)> = None;
+        let explicit_buyer_alias = alias_override.is_some() || alias_prompted;
+        for (&slot, slot_dir) in &all_slot_dirs {
+            let dst_slot = slots::DestinationSlot::from(slot);
+            let slot_rel_raw = slot_dir
+                .strip_prefix(project_dir)
+                .unwrap_or(slot_dir.as_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            let slot_rel_norm = slots::normalize_relative_path(&slot_rel_raw);
+
+            let from_components_json = project_ctx.components_json.as_ref().and_then(|cj| {
+                if dst_slot == slots::DestinationSlot::Styles
+                    || dst_slot == slots::DestinationSlot::Root
+                {
+                    return None;
+                }
+                if dst_slot == slots::DestinationSlot::Utils {
+                    let raw_alias = cj.aliases.utils.as_deref().map(str::trim)?;
+                    if !is_non_relative_alias(raw_alias) {
+                        return None;
+                    }
+                    let resolved = slots::resolve_alias_to_project_path_with_dir_check(
+                        project_dir,
+                        raw_alias,
+                        project_ctx.tsconfig.as_ref(),
+                        dir_exists,
+                    )?;
+                    let used_parent = !dir_exists(&project_dir.join(&resolved))
+                        && resolved.parent().is_some_and(|p| !p.as_os_str().is_empty());
+                    let resolved_dir = if used_parent {
+                        resolved.parent().unwrap().to_path_buf()
+                    } else {
+                        resolved.clone()
+                    };
+                    if slot_rel_norm.as_deref() == Some(resolved_dir.as_path()) {
+                        let clean_exact = raw_alias.trim_end_matches('/');
+                        let exact_supports_children = !used_parent
+                            && slots::alias_supports_child_paths(
+                                clean_exact,
+                                &resolved_dir,
+                                project_ctx.tsconfig.as_ref(),
+                            );
+                        if slots::alias_resolves_in_tsconfig(
+                            clean_exact,
+                            &resolved,
+                            project_ctx.tsconfig.as_ref(),
+                        ) {
+                            utils_exact_alias = Some((
+                                clean_exact.to_string(),
+                                exact_supports_children,
+                                used_parent,
+                            ));
+                        }
+                        if used_parent {
+                            if let Some((parent_alias, _)) = clean_exact.rsplit_once('/')
+                                && !parent_alias.is_empty()
+                                && is_non_relative_alias(parent_alias)
+                                && slots::alias_supports_child_paths(
+                                    parent_alias,
+                                    &resolved_dir,
+                                    project_ctx.tsconfig.as_ref(),
+                                )
+                            {
+                                return slots::normalize_dir_alias(parent_alias);
+                            }
+                        } else if exact_supports_children {
+                            return slots::normalize_dir_alias(clean_exact);
+                        }
+                    }
+                    return None;
+                }
+                let derived_ui;
+                let raw_alias = if let Some(direct) = cj.aliases.alias_for_slot(dst_slot) {
+                    direct
+                } else if dst_slot == slots::DestinationSlot::Ui
+                    && let Some(components_alias) = cj.aliases.components.as_deref()
+                    && is_non_relative_alias(components_alias)
+                {
+                    derived_ui = format!("{}/ui", components_alias.trim().trim_end_matches('/'));
+                    derived_ui.as_str()
+                } else {
+                    return None;
+                };
+                if !is_non_relative_alias(raw_alias) {
+                    return None;
+                }
+                let resolved = slots::resolve_alias_to_project_path_with_dir_check(
+                    project_dir,
+                    raw_alias,
+                    project_ctx.tsconfig.as_ref(),
+                    dir_exists,
+                )?;
+                (slot_rel_norm.as_deref() == Some(resolved.as_path())
+                    && slots::alias_supports_child_paths(
+                        raw_alias,
+                        &resolved,
+                        project_ctx.tsconfig.as_ref(),
+                    ))
+                .then(|| slots::normalize_dir_alias(raw_alias))
+                .flatten()
+            });
+            let resolved_alias = if slot == lpm_source_config::FileSlot::Components
+                && (components_slot_uses_fallback
+                    || (explicit_buyer_alias && slot_dir == &target_dir))
+            {
+                buyer_alias.clone()
+            } else {
+                from_components_json.or_else(|| {
+                    project_ctx.tsconfig.as_ref().and_then(|tsconfig| {
+                        detect_buyer_alias_with_tsconfig(project_dir, slot_dir, tsconfig)
+                    })
+                })
+            };
+            if let Some(alias) = resolved_alias {
+                slot_buyer_aliases.insert(slot, alias);
+            }
+        }
+
+        // Only rewrite external imports that start with the package's declared
+        // `importAlias`, keeping `lib` (`<author>lib/`) and `utils` (exact
+        // `<author>lib/utils`) separate so neither clobbers the other.
+        author_alias.as_deref().and_then(|author_base| {
+            let mut prefix_rules: Vec<(String, String)> = Vec::new();
+            let mut exact_rules: Vec<(String, String)> = Vec::new();
+            let push_author = |target_vec: &mut Vec<(String, String)>, sub: &str, to: String| {
+                target_vec.push((format!("{author_base}{sub}"), to.clone()));
+                if !author_base.ends_with('/') {
+                    target_vec.push((format!("{author_base}/{sub}"), to));
+                }
+            };
+            for slot in [
+                lpm_source_config::FileSlot::Ui,
+                lpm_source_config::FileSlot::Components,
+                lpm_source_config::FileSlot::Hooks,
+                lpm_source_config::FileSlot::Lib,
+                lpm_source_config::FileSlot::Styles,
+            ] {
+                if let Some(buyer_slot_alias) = slot_buyer_aliases.get(&slot) {
+                    let sub = match slot {
+                        lpm_source_config::FileSlot::Ui => "components/ui/",
+                        lpm_source_config::FileSlot::Components => "components/",
+                        lpm_source_config::FileSlot::Hooks => "hooks/",
+                        lpm_source_config::FileSlot::Lib => "lib/",
+                        lpm_source_config::FileSlot::Styles => "styles/",
+                        lpm_source_config::FileSlot::Utils | lpm_source_config::FileSlot::Root => {
+                            continue;
+                        }
+                    };
+                    push_author(&mut prefix_rules, sub, buyer_slot_alias.clone());
+                }
+            }
+            let lib_same_dir = all_slot_dirs
+                .get(&lpm_source_config::FileSlot::Utils)
+                .is_some_and(|u| all_slot_dirs.get(&lpm_source_config::FileSlot::Lib) == Some(u));
+            let utils_configured = project_ctx
+                .add_paths
+                .as_ref()
+                .and_then(|p| p.get("utils"))
+                .is_some()
+                || project_ctx
+                    .components_json
+                    .as_ref()
+                    .and_then(|cj| cj.aliases.utils.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty());
+            let utils_exact_used_parent = utils_exact_alias
+                .as_ref()
+                .is_some_and(|(_, _, used_parent)| *used_parent);
+            let utils_target: Option<(String, bool)> = if project_ctx
+                .add_paths
+                .as_ref()
+                .and_then(|p| p.get("utils"))
+                .is_some()
+            {
+                slot_buyer_aliases
+                    .get(&lpm_source_config::FileSlot::Utils)
+                    .map(|alias| (format!("{alias}utils"), true))
+            } else if !utils_configured {
+                slot_buyer_aliases
+                    .get(&lpm_source_config::FileSlot::Lib)
+                    .map(|alias| (format!("{alias}utils"), true))
+            } else {
+                utils_exact_alias
+                    .map(|(exact, allow_children, _)| (exact, allow_children))
+                    .or_else(|| {
+                        slot_buyer_aliases
+                            .get(&lpm_source_config::FileSlot::Utils)
+                            .or_else(|| {
+                                lib_same_dir
+                                    .then(|| {
+                                        slot_buyer_aliases.get(&lpm_source_config::FileSlot::Lib)
+                                    })
+                                    .flatten()
+                            })
+                            .map(|alias| (format!("{alias}utils"), true))
+                    })
+            };
+            let push_author_identity = |target_vec: &mut Vec<(String, String)>, sub: &str| {
+                let from = format!("{author_base}{sub}");
+                target_vec.push((from.clone(), from));
+                if !author_base.ends_with('/') {
+                    let slashed = format!("{author_base}/{sub}");
+                    target_vec.push((slashed.clone(), slashed));
+                }
+            };
+            match utils_target {
+                Some((target_utils, true)) => {
+                    push_author(&mut prefix_rules, "lib/utils", target_utils);
+                }
+                Some((target_utils, false)) => {
+                    push_author(&mut exact_rules, "lib/utils", target_utils);
+                    if !utils_exact_used_parent
+                        && let Some(utils_dir_alias) =
+                            slot_buyer_aliases.get(&lpm_source_config::FileSlot::Utils)
+                    {
+                        push_author(&mut prefix_rules, "lib/utils/", utils_dir_alias.clone());
+                    } else if utils_configured
+                        && !lib_same_dir
+                        && slot_buyer_aliases.contains_key(&lpm_source_config::FileSlot::Lib)
+                    {
+                        push_author_identity(&mut prefix_rules, "lib/utils/");
+                    }
+                }
+                None => {
+                    if utils_configured
+                        && !lib_same_dir
+                        && slot_buyer_aliases.contains_key(&lpm_source_config::FileSlot::Lib)
+                    {
+                        push_author_identity(&mut prefix_rules, "lib/utils");
+                    }
+                }
+            }
+            (!prefix_rules.is_empty() || !exact_rules.is_empty()).then(|| {
+                crate::import_rewriter::CompiledPrefixRewriter::new_with_exact(
+                    prefix_rules,
+                    exact_rules,
+                )
+            })
+        })
+    } else {
+        None
+    };
+
+    let dest_buyer_aliases_map: HashMap<&str, (&str, &str)> = if uses_slots {
+        files
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, _)| {
+                let rewrite_dest = rewrite_dests[idx].as_str();
+                match file_slots[idx] {
+                    Some(slot) => {
+                        let slot_alias = slot_buyer_aliases.get(&slot).map(String::as_str)?;
+                        let root_prefix = slot_root_prefixes[&slot].as_str();
+                        Some((rewrite_dest, (slot_alias, root_prefix)))
+                    }
+                    None => {
+                        let alias = buyer_alias.as_deref()?;
+                        Some((rewrite_dest, (alias, target_root_prefix.as_str())))
+                    }
+                }
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     let src_to_dest: HashMap<&str, &str> = files
         .iter()
-        .map(|(source, destination)| (source.as_str(), destination.as_str()))
+        .enumerate()
+        .map(|(idx, (source, _))| (source.as_str(), rewrite_dests[idx].as_str()))
         .collect();
-    let dest_files: HashSet<&str> = files
-        .iter()
-        .map(|(_, destination)| destination.as_str())
-        .collect();
+    let dest_files: HashSet<&str> = rewrite_dests.iter().map(String::as_str).collect();
 
     let source_content = plan::SourceContent {
         configured: lpm_config.is_some(),
         author_alias: author_alias.as_deref(),
-        buyer_alias: buyer_alias.as_deref(),
+        buyer_alias: if uses_slots {
+            None
+        } else {
+            buyer_alias.as_deref()
+        },
         src_to_dest: &src_to_dest,
         dest_files: &dest_files,
-        template_destinations: &template_destinations,
+        dest_buyer_aliases: uses_slots.then_some(&dest_buyer_aliases_map),
+        unslotted_dest_prefix: (uses_slots
+            && has_unslotted_files
+            && !target_root_prefix.is_empty())
+        .then_some(target_root_prefix.as_str()),
+        fallback_prefix_rewriter: fallback_prefix_rewriter.as_ref(),
         selection: selection.as_ref(),
     };
     // Allow re-adding a package that already owns a sensitive root file without
@@ -2846,7 +3424,9 @@ async fn run_locked(
             .unwrap_or(&added_sources_state.packages);
         let check_prev_record = check_packages.get(&this_package);
         let check_prev_by_id = check_prev_record.map(index_record_files_by_id);
-        for ((src_rel, dest_rel), dest_path) in files.iter().zip(planned_destinations.iter()) {
+        for (idx, ((src_rel, _), dest_path)) in
+            files.iter().zip(planned_destinations.iter()).enumerate()
+        {
             if paths::sensitive_root_target_reason_with_workspace(
                 &project_root_canonical,
                 project_ctx.workspace_matcher.as_ref(),
@@ -2856,6 +3436,8 @@ async fn run_locked(
             {
                 continue;
             }
+            let rewrite_dest = rewrite_dests[idx].as_str();
+            let is_template = file_is_template[idx];
             let manifest_path =
                 crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
             let previous_file = check_prev_record
@@ -2923,7 +3505,8 @@ async fn run_locked(
                     let prepared = source_content.prepare(
                         &src_path,
                         src_rel,
-                        dest_rel,
+                        rewrite_dest,
+                        is_template,
                         &mut ignored_imports,
                     )?;
                     let incoming_digest = if let Some(text) = prepared.as_deref() {
@@ -3087,11 +3670,45 @@ async fn run_locked(
         }
     }
     if dry_run {
+        let preview_recorded_install_path = if !needs_target_dir {
+            remembered_install_path.clone()
+        } else if lpm_config.is_none()
+            || target_dir != default_dir_without_memory
+            || remembered_install_path.is_some()
+        {
+            target_root_planned
+                .strip_prefix(&project_root_canonical)
+                .ok()
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        p.to_path_buf()
+                    }
+                })
+        } else {
+            None
+        };
+        let mut preview_recorded_slot_paths: std::collections::BTreeMap<String, PathBuf> =
+            std::collections::BTreeMap::new();
+        for (&slot, (_, planned_root)) in &slot_base_dirs {
+            if let Ok(rel) = planned_root.strip_prefix(&project_root_canonical) {
+                let stored = if rel.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    rel.to_path_buf()
+                };
+                preview_recorded_slot_paths.insert(slot.as_str().to_string(), stored);
+            }
+        }
         preview::plan_package(
             project_dir,
             temp_dir.path(),
             &target_dir,
             &files,
+            &file_is_template,
+            &rewrite_dests,
+            &display_dests,
             &planned_destinations,
             &source_content,
             force,
@@ -3100,6 +3717,8 @@ async fn run_locked(
             no_install_deps,
             &planned_dependency_entries,
             &delivered_answers,
+            preview_recorded_install_path,
+            preview_recorded_slot_paths,
             &mut swift_traversal.preview,
         )?;
         if ecosystem == "swift" {
@@ -3232,7 +3851,11 @@ async fn run_locked(
     crate::install_recovery::enable_source_recovery();
     let destination_directories: HashSet<PathBuf> = files
         .iter()
-        .filter_map(|(_, destination)| target_dir.join(destination).parent().map(Path::to_path_buf))
+        .enumerate()
+        .filter_map(|(idx, (_, destination))| {
+            let base_dir = planned_file_base_dirs[idx].0;
+            base_dir.join(destination).parent().map(Path::to_path_buf)
+        })
         .collect();
     let mut missing_directories: Vec<PathBuf> = destination_directories
         .iter()
@@ -3242,26 +3865,60 @@ async fn run_locked(
     missing_directories.dedup();
     crate::install_recovery::record_source_directories(&missing_directories)?;
     let prepared_destinations = (|| {
-        let target_root_canonical = prepare_safe_dest_parent_tracked(
-            &target_dir,
-            &project_root_canonical,
-            &mut created_directory_rollback,
-            |directory| {
-                created_directories_this_run.insert(
-                    crate::added_sources_state::manifest_path_for_file(project_dir, directory),
-                );
-            },
-        )?;
-        let mut canonical_parents = HashMap::<PathBuf, PathBuf>::new();
-        let validated_destinations = if target_root_canonical == target_root_planned {
+        let target_root_canonical = if has_unslotted_files {
+            prepare_safe_dest_parent_tracked(
+                &target_dir,
+                &project_root_canonical,
+                &mut created_directory_rollback,
+                |directory| {
+                    created_directories_this_run.insert(
+                        crate::added_sources_state::manifest_path_for_file(project_dir, directory),
+                    );
+                },
+            )?
+        } else {
+            target_root_planned.clone()
+        };
+        let mut slot_roots_canonical: std::collections::BTreeMap<
+            lpm_source_config::FileSlot,
+            PathBuf,
+        > = std::collections::BTreeMap::new();
+        let mut any_root_changed = target_root_canonical != target_root_planned;
+        for (&slot, (slot_dir, planned_slot_root)) in &slot_base_dirs {
+            let canonical_slot = prepare_safe_dest_parent_tracked(
+                slot_dir,
+                &project_root_canonical,
+                &mut created_directory_rollback,
+                |directory| {
+                    created_directories_this_run.insert(
+                        crate::added_sources_state::manifest_path_for_file(project_dir, directory),
+                    );
+                },
+            )?;
+            if canonical_slot != *planned_slot_root {
+                any_root_changed = true;
+            }
+            slot_roots_canonical.insert(slot, canonical_slot);
+        }
+        let canonical_file_base_dirs: Vec<(&Path, &Path)> = file_slots
+            .iter()
+            .map(|slot| match slot {
+                Some(s) => (
+                    slot_base_dirs[s].0.as_path(),
+                    slot_roots_canonical[s].as_path(),
+                ),
+                None => (target_dir.as_path(), target_root_canonical.as_path()),
+            })
+            .collect();
+        let mut canonical_parents = HashMap::<(PathBuf, PathBuf), PathBuf>::new();
+        let validated_destinations = if !any_root_changed {
             planned_destinations
         } else {
             validate_destination_plan(
                 project_dir,
                 &project_root_canonical,
                 project_ctx.workspace_matcher.as_ref(),
-                &target_root_canonical,
-                &target_dir,
+                &canonical_file_base_dirs,
                 &files,
                 previous_package_record.as_ref(),
                 None,
@@ -3270,19 +3927,22 @@ async fn run_locked(
         };
         let final_dest_paths = validated_destinations
             .into_iter()
-            .map(|validated| {
+            .enumerate()
+            .map(|(idx, validated)| {
+                let base_root_canonical = canonical_file_base_dirs[idx].1;
                 let parent = validated.parent().ok_or_else(|| {
                     LpmError::SourcePackage(format!(
                         "destination '{}' has no parent",
                         validated.display()
                     ))
                 })?;
-                let parent_canonical = if let Some(canonical) = canonical_parents.get(parent) {
+                let cache_key = (base_root_canonical.to_path_buf(), parent.to_path_buf());
+                let parent_canonical = if let Some(canonical) = canonical_parents.get(&cache_key) {
                     canonical.clone()
                 } else {
                     let canonical = prepare_safe_dest_parent_tracked(
                         parent,
-                        &target_root_canonical,
+                        base_root_canonical,
                         &mut created_directory_rollback,
                         |directory| {
                             created_directories_this_run.insert(
@@ -3293,7 +3953,7 @@ async fn run_locked(
                             );
                         },
                     )?;
-                    canonical_parents.insert(parent.to_path_buf(), canonical.clone());
+                    canonical_parents.insert(cache_key, canonical.clone());
                     canonical
                 };
                 let file_name = validated.file_name().ok_or_else(|| {
@@ -3336,15 +3996,20 @@ async fn run_locked(
                 )));
             }
         }
-        Ok::<_, LpmError>((target_root_canonical, final_dest_paths))
+        Ok::<_, LpmError>((
+            target_root_canonical,
+            slot_roots_canonical,
+            final_dest_paths,
+        ))
     })();
-    let (target_root_canonical, final_dest_paths) = match prepared_destinations {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            created_directory_rollback.rollback_best_effort();
-            return Err(error);
-        }
-    };
+    let (target_root_canonical, slot_roots_canonical, final_dest_paths) =
+        match prepared_destinations {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                created_directory_rollback.rollback_best_effort();
+                return Err(error);
+            }
+        };
     let declared_manifest_paths: HashSet<PathBuf> = final_dest_paths
         .iter()
         .map(|path| crate::added_sources_state::manifest_path_for_file(project_dir, path))
@@ -3436,13 +4101,22 @@ async fn run_locked(
 
     // Writes use the prepared canonical paths. Re-resolving authored paths
     // here would reintroduce package-controlled link traversal.
-    for ((src_rel, dest_rel), dest_path) in files.iter().zip(final_dest_paths.iter()) {
+    for (idx, ((src_rel, _), dest_path)) in files.iter().zip(final_dest_paths.iter()).enumerate() {
+        let rewrite_dest = rewrite_dests[idx].as_str();
+        let display_dest = display_dests[idx].as_str();
+        let is_template = file_is_template[idx];
         let src_path = temp_dir.path().join(src_rel);
 
         // A file kept because of a conflict leaves its imports out of the
         // notice: they never reach the project.
         let mut file_imports = HashSet::new();
-        let content = source_content.prepare(&src_path, src_rel, dest_rel, &mut file_imports)?;
+        let content = source_content.prepare(
+            &src_path,
+            src_rel,
+            rewrite_dest,
+            is_template,
+            &mut file_imports,
+        )?;
         let final_content = content.as_deref();
 
         let dest_existed = dest_path.exists();
@@ -3551,7 +4225,7 @@ async fn run_locked(
                 tracked_files.push((manifest_path, tracked));
                 collected_external_imports.extend(file_imports);
                 skipped += 1;
-                file_actions.push((src_rel.as_str(), dest_rel.as_str(), "skip"));
+                file_actions.push((src_rel.as_str(), display_dest, "skip"));
                 continue;
             }
         }
@@ -3581,7 +4255,7 @@ async fn run_locked(
                     if let Some(previous) = previous_file.as_ref() {
                         tracked_files.push((prev_manifest_path, previous.clone()));
                     }
-                    file_actions.push((src_rel.as_str(), dest_rel.as_str(), "skip"));
+                    file_actions.push((src_rel.as_str(), display_dest, "skip"));
                     continue;
                 }
                 ConflictAction::Overwrite => {
@@ -3781,7 +4455,7 @@ async fn run_locked(
         ));
         file_actions.push((
             src_rel.as_str(),
-            dest_rel.as_str(),
+            display_dest,
             if dest_existed { "overwrite" } else { "create" },
         ));
     }
@@ -4086,11 +4760,12 @@ async fn run_locked(
         tracked_skill_short,
         delivered_answers,
     );
-    // Record `installPath` whenever the package has no `lpm.config.json` (so
-    // non-interactive updates never require `--path` again), when the directory
-    // differs from the computed default, or when a previous record already held
-    // one — keeping configured default-path projects at `schemaVersion` 1/2.
-    let recorded_install_path = if lpm_config.is_none()
+    // Record `installPath` whenever the package uses `target_dir` and either
+    // has no `lpm.config.json`, differs from the computed default, or already
+    // held a remembered `installPath`.
+    let recorded_install_path = if !needs_target_dir {
+        remembered_install_path.clone()
+    } else if lpm_config.is_none()
         || target_dir != default_dir_without_memory
         || remembered_install_path.is_some()
     {
@@ -4107,10 +4782,38 @@ async fn run_locked(
     } else {
         None
     };
+    let mut recorded_slot_paths: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for (slot_name, rel_path) in &remembered_slot_paths {
+        let still_referenced = added_sources_state
+            .package(&package_state_key)
+            .is_some_and(|rec| {
+                rec.files.keys().any(|file_rel| {
+                    if rel_path == Path::new(".") {
+                        true
+                    } else {
+                        file_rel.starts_with(rel_path)
+                    }
+                })
+            });
+        if still_referenced {
+            recorded_slot_paths.insert(slot_name.clone(), rel_path.clone());
+        }
+    }
+    for (&slot, canonical_slot) in &slot_roots_canonical {
+        if let Ok(rel) = canonical_slot.strip_prefix(&project_root_canonical) {
+            let stored = if rel.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                rel.to_path_buf()
+            };
+            recorded_slot_paths.insert(slot.as_str().to_string(), stored);
+        }
+    }
     added_sources_state.record_package_paths(
         &package_state_key,
         recorded_install_path,
-        std::collections::BTreeMap::new(),
+        recorded_slot_paths,
     );
     shadcn::adapter::delete_obsolete_backups(
         &project_root_canonical,

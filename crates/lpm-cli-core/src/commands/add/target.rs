@@ -5,7 +5,7 @@ use super::shadcn::{
 use super::slots::ComponentsJson;
 use lpm_common::{LpmError, PackageName};
 use lpm_registry::RouteTable;
-use lpm_source_config::Answers;
+use lpm_source_config::{ConfigOp, InlineAnswer, InlineConfig};
 
 /// Explicit source disambiguation mode for `lpm add --from <auto|npm|shadcn>` / `--shadcn`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
@@ -83,7 +83,7 @@ pub(super) fn resolve_command_line_target(
     components_json: Option<&ComponentsJson>,
     components_json_error: Option<&str>,
     route_table: Option<&RouteTable>,
-) -> Result<(AddTarget, Option<String>, Answers), LpmError> {
+) -> Result<(AddTarget, Option<String>, InlineConfig), LpmError> {
     let trimmed = argument.trim();
     if trimmed.is_empty() {
         return Err(LpmError::InvalidPackageName(
@@ -126,7 +126,7 @@ pub(super) fn resolve_command_line_target(
                 redacted_url,
             }),
             None,
-            Answers::new(),
+            InlineConfig::new(),
         ));
     }
 
@@ -139,11 +139,11 @@ pub(super) fn resolve_command_line_target(
             });
         }
         return parse_explicit_shadcn_spec(rest)
-            .map(|t| (AddTarget::Shadcn(t), None, Answers::new()));
+            .map(|t| (AddTarget::Shadcn(t), None, InlineConfig::new()));
     }
     if source_origin == AddSourceOrigin::Shadcn {
         return parse_explicit_shadcn_spec(trimmed)
-            .map(|t| (AddTarget::Shadcn(t), None, Answers::new()));
+            .map(|t| (AddTarget::Shadcn(t), None, InlineConfig::new()));
     }
 
     // Step 4: `@namespace/item` declared in `components.json > registries`.
@@ -198,7 +198,7 @@ pub(super) fn resolve_command_line_target(
                     allow_public_index: false,
                 }),
                 None,
-                Answers::new(),
+                InlineConfig::new(),
             ));
         }
     }
@@ -256,29 +256,45 @@ fn parse_explicit_shadcn_spec(raw: &str) -> Result<ShadcnTarget, LpmError> {
 }
 
 /// Splits the `lpm add` argument at its first `?` into the package request
-/// and the `key=value` configuration after it. An entry the error rejects is
-/// left out of it, as text pasted after `?` can be a credential.
-pub(super) fn split_inline_configuration(argument: &str) -> Result<(&str, Answers), LpmError> {
+/// and the `key=value`, `key+=value`, or `key-=value` configuration entries
+/// after it. An entry the error rejects is left out of it, as text pasted
+/// after `?` can be a credential.
+pub(super) fn split_inline_configuration(argument: &str) -> Result<(&str, InlineConfig), LpmError> {
     let Some((requested, query)) = argument.split_once('?') else {
-        return Ok((argument, Answers::new()));
+        return Ok((argument, InlineConfig::new()));
     };
-    let mut inline_config = Answers::new();
+    let mut inline_config = InlineConfig::new();
     for param in query.split('&') {
-        let Some((key, value)) = param.split_once('=') else {
+        let Some((raw_key, value)) = param.split_once('=') else {
             return Err(invalid_inline_configuration(
                 "invalid inline configuration; expected key=value entries joined by '&', as in \
                  pkg?theme=dark&size=sm"
                     .to_string(),
             ));
         };
-        let key = decode_config_component(key)?;
+        // Recognize trailing `+` or `-` on the raw key before URL decoding so
+        // `+` is not decoded as a space.
+        let (op, raw_key_name) = if let Some(stripped) = raw_key.strip_suffix('+') {
+            (ConfigOp::Add, stripped)
+        } else if let Some(stripped) = raw_key.strip_suffix('-') {
+            (ConfigOp::Remove, stripped)
+        } else {
+            (ConfigOp::Set, raw_key)
+        };
+        let key = decode_config_component(raw_key_name)?;
         let value = decode_config_component(value)?;
         if key.is_empty() {
             return Err(invalid_inline_configuration(
                 "inline configuration keys cannot be empty".to_string(),
             ));
         }
-        if inline_config.insert(key.clone(), value).is_some() {
+        if let Some(existing) = inline_config.insert(key.clone(), InlineAnswer { op, value }) {
+            if existing.op != op {
+                return Err(invalid_inline_configuration(
+                    "inline configuration cannot mix '=', '+=' and '-=' operators for the same key"
+                        .to_string(),
+                ));
+            }
             return Err(invalid_inline_configuration(format!(
                 "inline configuration '{key}' was provided more than once"
             )));
@@ -373,7 +389,7 @@ mod tests {
     use super::*;
 
     /// The parsed target, version selector and inline configuration.
-    type ResolvedAddInput = (AddTarget, Option<String>, Answers);
+    type ResolvedAddInput = (AddTarget, Option<String>, InlineConfig);
 
     fn resolve_add_target(argument: &str) -> Result<ResolvedAddInput, LpmError> {
         let (requested, config) = split_inline_configuration(argument)?;
@@ -402,9 +418,9 @@ mod tests {
             "@lpm.dev/owner.source?theme=a%26b%27%24%28value%29&name=caf%C3%A9+space&literal=%2526",
         )
         .unwrap();
-        assert_eq!(config["theme"], "a&b'$(value)");
-        assert_eq!(config["name"], "café space");
-        assert_eq!(config["literal"], "%26");
+        assert_eq!(config["theme"].value, "a&b'$(value)");
+        assert_eq!(config["name"].value, "café space");
+        assert_eq!(config["literal"].value, "%26");
     }
 
     #[test]
@@ -413,6 +429,74 @@ mod tests {
             assert!(
                 resolve_add_target(&format!("pkg?{query}")).is_err(),
                 "accepted {query}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_inline_configuration_parses_add_and_remove_operators_before_url_decoding() {
+        let (req, add_cfg) =
+            split_inline_configuration("@lpm.dev/acme.kit?components+=data-table,dialog").unwrap();
+        assert_eq!(req, "@lpm.dev/acme.kit");
+        assert_eq!(
+            add_cfg.get("components"),
+            Some(&InlineAnswer {
+                op: ConfigOp::Add,
+                value: "data-table,dialog".to_string(),
+            })
+        );
+
+        let (_, rm_cfg) =
+            split_inline_configuration("@lpm.dev/acme.kit?components-=chart").unwrap();
+        assert_eq!(
+            rm_cfg.get("components"),
+            Some(&InlineAnswer {
+                op: ConfigOp::Remove,
+                value: "chart".to_string(),
+            })
+        );
+
+        // Hyphenated key name with `=` stays `Set`, while trailing `-=` is `Remove`.
+        let (_, hyphen_set) =
+            split_inline_configuration("@lpm.dev/acme.kit?ui-parts=button").unwrap();
+        assert_eq!(
+            hyphen_set.get("ui-parts"),
+            Some(&InlineAnswer {
+                op: ConfigOp::Set,
+                value: "button".to_string(),
+            })
+        );
+        let (_, hyphen_rm) =
+            split_inline_configuration("@lpm.dev/acme.kit?ui-parts-=button").unwrap();
+        assert_eq!(
+            hyphen_rm.get("ui-parts"),
+            Some(&InlineAnswer {
+                op: ConfigOp::Remove,
+                value: "button".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn split_inline_configuration_rejects_mixed_operators_and_empty_operator_keys() {
+        let mixed_err = split_inline_configuration(
+            "@lpm.dev/acme.kit?ghp_secretKey=button&ghp_secretKey+=dialog",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(mixed_err.contains("cannot mix"), "{mixed_err}");
+        assert!(!mixed_err.contains("ghp_secretKey"), "{mixed_err}");
+
+        let mixed_add_rm =
+            split_inline_configuration("@lpm.dev/acme.kit?components+=button&components-=dialog")
+                .unwrap_err()
+                .to_string();
+        assert!(mixed_add_rm.contains("cannot mix"), "{mixed_add_rm}");
+
+        for empty_key in ["pkg?+=button", "pkg?-=button"] {
+            assert!(
+                split_inline_configuration(empty_key).is_err(),
+                "accepted {empty_key}"
             );
         }
     }
@@ -440,8 +524,14 @@ mod tests {
             other => panic!("expected Lpm variant, got {other:?}"),
         }
         assert_eq!(version.as_deref(), Some("2.1.0"));
-        assert_eq!(config.get("component").map(String::as_str), Some("dialog"));
-        assert_eq!(config.get("styling").map(String::as_str), Some("panda"));
+        assert_eq!(
+            config.get("component").map(|a| a.value.as_str()),
+            Some("dialog")
+        );
+        assert_eq!(
+            config.get("styling").map(|a| a.value.as_str()),
+            Some("panda")
+        );
     }
 
     #[test]
@@ -508,8 +598,11 @@ mod tests {
             AddTarget::Npm { spec } => assert_eq!(spec, "react"),
             other => panic!("expected Npm, got {other:?}"),
         }
-        assert_eq!(config.get("theme").map(String::as_str), Some("dark"));
-        assert_eq!(config.get("variant").map(String::as_str), Some("primary"));
+        assert_eq!(config.get("theme").map(|a| a.value.as_str()), Some("dark"));
+        assert_eq!(
+            config.get("variant").map(|a| a.value.as_str()),
+            Some("primary")
+        );
     }
 
     #[test]

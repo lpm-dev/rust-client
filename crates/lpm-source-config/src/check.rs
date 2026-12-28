@@ -3,7 +3,9 @@
 //! does.
 
 use crate::answers::{Answers, Selection, canonical_answer};
-use crate::config::{ConfigValue, DependencyMap, Field, FieldKind, Include, SourceConfig};
+use crate::config::{
+    ConfigValue, DependencyMap, Field, FieldKind, FileSlot, Include, SourceConfig,
+};
 use crate::files::{destination, select_sources};
 use crate::template::{MAX_TEMPLATE_FILE_BYTES, is_template_value, tokens};
 use indexmap::IndexMap;
@@ -48,8 +50,8 @@ const LIMITS: Limits = Limits {
 /// them would only meet there.
 const MAX_TEXT: usize = 200;
 const MAX_PATH: usize = 512;
-const MAX_OPTIONS: usize = 64;
-const MAX_RULES: usize = 1_000;
+const MAX_OPTIONS: usize = 1_000;
+const MAX_RULES: usize = 5_000;
 const MAX_SPECS: usize = 200;
 
 /// A template rule's file as the package ships it.
@@ -229,6 +231,93 @@ impl<'a> Checker<'a> {
                     self.error(format!(
                         "configSchema.{key} lists option '{value}' more than once"
                     ));
+                }
+            }
+            for option in &field.options {
+                let value = option.value();
+                if !option.declares_requires() {
+                    continue;
+                }
+                if !field.is_multi_select() {
+                    self.error(format!(
+                        "option '{value}' of configSchema.{key} declares requires, which is only \
+                         supported on multiSelect select fields"
+                    ));
+                    continue;
+                }
+                let mut seen_req = BTreeSet::new();
+                for req in option.requires() {
+                    self.text_limit(
+                        &format!("a requires entry of option '{value}' in configSchema.{key}"),
+                        req,
+                        MAX_TEXT,
+                    );
+                    if req == value {
+                        self.error(format!(
+                            "option '{value}' of configSchema.{key} cannot require itself"
+                        ));
+                    } else if !seen.contains(req.as_str()) {
+                        self.error(format!(
+                            "option '{value}' of configSchema.{key} requires '{req}', which is \
+                             not an option of configSchema.{key}"
+                        ));
+                    }
+                    if !seen_req.insert(req.as_str()) {
+                        self.error(format!(
+                            "option '{value}' of configSchema.{key} lists '{req}' in requires \
+                             more than once"
+                        ));
+                    }
+                }
+            }
+            if field.is_multi_select() && field.has_requires() {
+                // 3-color DFS (0 = unvisited, 1 = visiting, 2 = done) for cycle detection.
+                let opt_index: HashMap<&str, usize> = field
+                    .options
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, opt)| (opt.value(), idx))
+                    .collect();
+                let mut color = vec![0u8; field.options.len()];
+                let mut reported_cycle = false;
+                for start in 0..field.options.len() {
+                    if color[start] != 0 || reported_cycle {
+                        continue;
+                    }
+                    let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
+                    color[start] = 1;
+                    while let Some((node, edge_idx)) = stack.last_mut() {
+                        let reqs = field.options[*node].requires();
+                        if *edge_idx >= reqs.len() {
+                            color[*node] = 2;
+                            stack.pop();
+                            continue;
+                        }
+                        let req_name = reqs[*edge_idx].as_str();
+                        *edge_idx += 1;
+                        let Some(&next) = opt_index.get(req_name) else {
+                            continue;
+                        };
+                        if next == *node {
+                            // Self-require already reported above.
+                            continue;
+                        }
+                        match color[next] {
+                            0 => {
+                                color[next] = 1;
+                                stack.push((next, 0));
+                            }
+                            1 => {
+                                self.error(format!(
+                                    "configSchema.{key} has a circular requires chain involving '{}'",
+                                    field.options[next].value()
+                                ));
+                                reported_cycle = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             if let Some(default) = &field.default
@@ -605,14 +694,24 @@ impl<'a> Checker<'a> {
             used.extend(map_keys(map));
         }
         let needs_current_cli = config.uses_new_rules();
-        if needs_current_cli {
-            self.warning(format!(
-                "this lpm.config.json uses rules LPM CLI before {} refuses (file rules' \
-                 dependencies, the devDependencies map, listed condition values or templates), so \
-                 consumers need {} or newer to add the package",
-                crate::NEW_RULES_MINIMUM_CLI,
-                crate::NEW_RULES_MINIMUM_CLI
-            ));
+        if let Some(min_cli) = config.minimum_cli_version() {
+            if min_cli == crate::V2_RULES_MINIMUM_CLI {
+                self.warning(format!(
+                    "this lpm.config.json uses rules LPM CLI before {} refuses (file rules' slot \
+                     or select options' requires), so consumers need {} or newer to add the \
+                     package",
+                    crate::V2_RULES_MINIMUM_CLI,
+                    crate::V2_RULES_MINIMUM_CLI
+                ));
+            } else {
+                self.warning(format!(
+                    "this lpm.config.json uses rules LPM CLI before {} refuses (file rules' \
+                     dependencies, the devDependencies map, listed condition values or templates), so \
+                     consumers need {} or newer to add the package",
+                    crate::NEW_RULES_MINIMUM_CLI,
+                    crate::NEW_RULES_MINIMUM_CLI
+                ));
+            }
         }
         for (key, field) in config.fields() {
             let has_default = config.default_answer(key).is_some();
@@ -682,7 +781,9 @@ pub fn default_answers(config: &SourceConfig) -> Answers {
             .map(|value| value.into_owned())
             .or_else(|| match field.kind {
                 FieldKind::Boolean if field.required => Some("false".to_string()),
-                FieldKind::Select if field.required && field.options.len() == 1 => {
+                FieldKind::Select
+                    if !field.multi_select && field.required && field.options.len() == 1 =>
+                {
                     Some(field.options[0].value().to_string())
                 }
                 _ => None,
@@ -760,14 +861,26 @@ impl Comparison<'_> {
         if !self.seen.insert((included.clone(), filled)) {
             return;
         }
+        let has_any_slot = self.rules.iter().any(|rule| rule.slot.is_some());
+        let default_slot_dir = |slot: Option<FileSlot>| -> &'static str {
+            match slot {
+                None | Some(FileSlot::Components) => "components",
+                Some(FileSlot::Ui) => "components/ui",
+                Some(FileSlot::Hooks) => "hooks",
+                Some(FileSlot::Lib | FileSlot::Utils) => "lib",
+                Some(FileSlot::Styles) => "styles",
+                Some(FileSlot::Root) => "",
+            }
+        };
         // In rule order, so reports don't depend on hashing.
-        let mut copied: IndexMap<Cow<'_, str>, (usize, Cow<'_, str>)> = IndexMap::new();
+        let mut copied: IndexMap<Cow<'_, str>, (usize, Cow<'_, str>, Option<FileSlot>)> =
+            IndexMap::new();
         for (index, rule) in self.rules.iter().enumerate() {
             if !included[index] {
                 continue;
             }
             for (target, identity) in &self.targets[index] {
-                let (target, identity) = if rule.template {
+                let (target, base_identity) = if rule.template {
                     match selection.fill(target) {
                         Cow::Owned(filled) => {
                             let identity = path_identity(&filled);
@@ -784,37 +897,61 @@ impl Comparison<'_> {
                         Cow::Borrowed(identity.as_str()),
                     )
                 };
-                match copied.get(&identity) {
-                    Some(&(first, _)) => {
-                        if self.reported.insert(identity.clone().into_owned()) {
+                let key: Cow<'_, str> = if has_any_slot {
+                    let prefix = default_slot_dir(rule.slot);
+                    if prefix.is_empty() {
+                        base_identity
+                    } else if base_identity.is_empty() {
+                        Cow::Borrowed(prefix)
+                    } else {
+                        Cow::Owned(format!("{prefix}/{base_identity}"))
+                    }
+                } else {
+                    base_identity
+                };
+                match copied.get(&key) {
+                    Some(&(first, _, first_slot)) => {
+                        if self.reported.insert(key.clone().into_owned()) {
                             let copiers = if first == index {
                                 format!("files[{index}] copies two files")
                             } else {
                                 format!("files[{first}] and files[{index}] both copy")
                             };
+                            let slot_note = match (first_slot, rule.slot) {
+                                (Some(a), Some(b)) if a == b => {
+                                    format!(" in slot '{}'", a.as_str())
+                                }
+                                (a, b) if has_any_slot && a != b => {
+                                    format!(" to default path '{key}'")
+                                }
+                                _ => String::new(),
+                            };
                             checker.error(format!(
-                                "{copiers} to '{target}' with the answers {}, which lpm add \
+                                "{copiers} to '{target}'{slot_note} with the answers {}, which lpm add \
                                  refuses",
                                 describe(answers)
                             ));
                         }
                     }
                     None => {
-                        copied.insert(identity, (index, target));
+                        copied.insert(key, (index, target, rule.slot));
                     }
                 }
             }
         }
-        for (identity, (index, target)) in &copied {
+        for (identity, (index, target, slot)) in &copied {
+            let slot_note = slot
+                .map(|s| format!(" in slot '{}'", s.as_str()))
+                .unwrap_or_default();
             let mut folder: &str = identity;
             while let Some((parent, _)) = folder.rsplit_once('/') {
                 folder = parent;
-                if let Some((file_index, file)) = copied.get(folder)
+                if let Some((file_index, file, _)) = copied.get(folder)
                     && self.reported.insert(format!("{folder}/"))
                 {
                     checker.error(format!(
                         "files[{file_index}] copies the file '{file}' where files[{index}] \
-                         copies '{target}' into it as a folder, with the answers {}, which \
+                         copies '{target}' into it as a folder{slot_note}, with the answers {}, which \
                          lpm add refuses",
                         describe(answers)
                     ));
@@ -1184,7 +1321,7 @@ mod tests {
 
     #[test]
     fn lpm_dev_limits_are_errors_before_publishing() {
-        let options: Vec<String> = (0..65).map(|index| format!("o{index}")).collect();
+        let options: Vec<String> = (0..1_001).map(|index| format!("o{index}")).collect();
         let found = problems(
             json!({
                 "importAlias": "x".repeat(201),
@@ -1198,7 +1335,7 @@ mod tests {
             errors(&found),
             [
                 "importAlias is longer than the 200 characters LPM.dev accepts",
-                "configSchema.many lists more than the 64 options LPM.dev accepts",
+                "configSchema.many lists more than the 1000 options LPM.dev accepts",
                 "files[0].dest is longer than the 512 characters LPM.dev accepts",
             ]
         );
@@ -1491,6 +1628,190 @@ mod tests {
         assert_eq!(
             template_files(&config, &paths),
             BTreeSet::from(["templates/a.ts".to_string(), "templates/b.bin".to_string()])
+        );
+    }
+
+    #[test]
+    fn requires_validation_rejects_non_multiselect_unknown_self_duplicate_and_cycles() {
+        let found = problems(
+            json!({
+                "configSchema": {
+                    "single": {
+                        "type": "select",
+                        "options": [
+                            "a",
+                            {"value": "b", "requires": ["a"]}
+                        ]
+                    },
+                    "parts": {
+                        "type": "select",
+                        "multiSelect": true,
+                        "options": [
+                            {"value": "self-ref", "requires": ["self-ref"]},
+                            {"value": "missing-ref", "requires": ["ghost", "ghost"]},
+                            {"value": "a", "requires": ["b"]},
+                            {"value": "b", "requires": ["c"]},
+                            {"value": "c", "requires": ["a"]}
+                        ]
+                    }
+                }
+            }),
+            &[],
+        );
+
+        let errs = errors(&found);
+        assert!(
+            errs.iter().any(|e| e.contains("configSchema.single")
+                && e.contains("only supported on multiSelect")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("'self-ref'") && e.contains("cannot require itself")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("requires 'ghost'") && e.contains("not an option")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|e| e.contains("lists 'ghost' in requires more than once")),
+            "{errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.contains("circular requires chain")),
+            "{errs:?}"
+        );
+    }
+
+    #[test]
+    fn slot_and_requires_warn_that_consumers_need_v2_minimum_cli() {
+        let found = problems(
+            json!({
+                "files": [{"src": "button.tsx", "slot": "ui"}]
+            }),
+            &["button.tsx"],
+        );
+
+        assert!(errors(&found).is_empty(), "{found:?}");
+        assert!(
+            warnings(&found)
+                .iter()
+                .any(|w| w.contains(crate::V2_RULES_MINIMUM_CLI) && w.contains("slot")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn same_destination_in_different_slots_is_allowed_while_same_slot_collides() {
+        let distinct_slots = problems(
+            json!({
+                "files": [
+                    {"src": "ui/index.ts", "dest": "index.ts", "slot": "ui"},
+                    {"src": "hooks/index.ts", "dest": "index.ts", "slot": "hooks"}
+                ]
+            }),
+            &["ui/index.ts", "hooks/index.ts"],
+        );
+        assert!(errors(&distinct_slots).is_empty(), "{distinct_slots:?}");
+
+        let same_slot = problems(
+            json!({
+                "files": [
+                    {"src": "a.ts", "dest": "index.ts", "slot": "ui"},
+                    {"src": "b.ts", "dest": "index.ts", "slot": "ui"}
+                ]
+            }),
+            &["a.ts", "b.ts"],
+        );
+        assert!(
+            errors(&same_slot)
+                .iter()
+                .any(|e| e.contains("in slot 'ui'") && e.contains("index.ts")),
+            "{same_slot:?}"
+        );
+    }
+
+    #[test]
+    fn one_thousand_options_within_v2_registry_limit_pass_check() {
+        let options: Vec<String> = (0..1_000).map(|i| format!("c{i}")).collect();
+        let found = problems(
+            json!({
+                "configSchema": {
+                    "components": {
+                        "type": "select",
+                        "multiSelect": true,
+                        "options": options,
+                        "default": "c0"
+                    }
+                }
+            }),
+            &[],
+        );
+        assert!(errors(&found).is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn empty_requires_array_triggers_v2_minimum_cli_and_is_rejected_on_single_select() {
+        let found = problems(
+            json!({
+                "configSchema": {
+                    "mode": {
+                        "type": "select",
+                        "options": [{"value": "a", "requires": []}]
+                    }
+                }
+            }),
+            &[],
+        );
+        assert!(
+            errors(&found)
+                .iter()
+                .any(|e| e.contains("only supported on multiSelect")),
+            "{found:?}"
+        );
+        assert!(
+            warnings(&found)
+                .iter()
+                .any(|w| w.contains(crate::V2_RULES_MINIMUM_CLI)),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn default_overlapping_slots_lib_utils_and_components_ui_are_flagged_as_collisions() {
+        let lib_utils = problems(
+            json!({
+                "files": [
+                    {"src": "a.ts", "dest": "index.ts", "slot": "lib"},
+                    {"src": "b.ts", "dest": "index.ts", "slot": "utils"}
+                ]
+            }),
+            &["a.ts", "b.ts"],
+        );
+        assert!(
+            errors(&lib_utils)
+                .iter()
+                .any(|e| e.contains("lib/index.ts")),
+            "{lib_utils:?}"
+        );
+
+        let ui_comp = problems(
+            json!({
+                "files": [
+                    {"src": "a.ts", "dest": "button.tsx", "slot": "ui"},
+                    {"src": "b.ts", "dest": "ui/button.tsx", "slot": "components"}
+                ]
+            }),
+            &["a.ts", "b.ts"],
+        );
+        assert!(
+            errors(&ui_comp)
+                .iter()
+                .any(|e| e.contains("components/ui/button.tsx")),
+            "{ui_comp:?}"
         );
     }
 }

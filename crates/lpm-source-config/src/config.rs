@@ -39,6 +39,10 @@ pub struct SourceConfig {
 /// ones refuse a config that uses them.
 pub const NEW_RULES_MINIMUM_CLI: &str = "0.90.0";
 
+/// The first LPM CLI release that reads file rules' `slot` and select
+/// options' `requires`. Earlier ones refuse a config that uses them.
+pub const V2_RULES_MINIMUM_CLI: &str = "0.92.0";
+
 /// Field name → answer → dependency specifications.
 pub type DependencyMap = IndexMap<String, IndexMap<String, Vec<String>>>;
 
@@ -123,8 +127,22 @@ impl Field {
         self.options.iter().map(SelectOption::value)
     }
 
+    pub fn option(&self, value: &str) -> Option<&SelectOption> {
+        self.options.iter().find(|option| option.value() == value)
+    }
+
     pub fn has_option(&self, value: &str) -> bool {
         self.option_values().any(|option| option == value)
+    }
+
+    pub fn has_requires(&self) -> bool {
+        self.options
+            .iter()
+            .any(|option| !option.requires().is_empty())
+    }
+
+    pub fn declares_requires(&self) -> bool {
+        self.options.iter().any(SelectOption::declares_requires)
     }
 }
 
@@ -141,6 +159,8 @@ pub struct LabeledOption {
     pub value: String,
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub requires: Option<Vec<String>>,
 }
 
 impl SelectOption {
@@ -157,6 +177,44 @@ impl SelectOption {
             Self::Labeled(option) => option.label.as_deref().unwrap_or(&option.value),
         }
     }
+
+    pub fn requires(&self) -> &[String] {
+        match self {
+            Self::Plain(_) => &[],
+            Self::Labeled(option) => option.requires.as_deref().unwrap_or(&[]),
+        }
+    }
+
+    pub fn declares_requires(&self) -> bool {
+        matches!(self, Self::Labeled(option) if option.requires.is_some())
+    }
+}
+
+/// Named destination slot for a [`FileRule`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileSlot {
+    Ui,
+    Components,
+    Hooks,
+    Lib,
+    Utils,
+    Styles,
+    Root,
+}
+
+impl FileSlot {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ui => "ui",
+            Self::Components => "components",
+            Self::Hooks => "hooks",
+            Self::Lib => "lib",
+            Self::Utils => "utils",
+            Self::Styles => "styles",
+            Self::Root => "root",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -165,6 +223,8 @@ pub struct FileRule {
     pub src: String,
     #[serde(default)]
     pub dest: Option<String>,
+    #[serde(default)]
+    pub slot: Option<FileSlot>,
     #[serde(default)]
     pub include: Include,
     #[serde(default)]
@@ -233,10 +293,19 @@ impl SourceConfig {
                 .any(|rule| rule.dependencies.is_some() || rule.dev_dependencies.is_some())
     }
 
+    /// Whether the config uses a v2 rule (`FileRule.slot` or
+    /// `SelectOption.requires`) that LPM CLI before [`V2_RULES_MINIMUM_CLI`]
+    /// refuses.
+    pub fn uses_v2_rules(&self) -> bool {
+        self.files.iter().flatten().any(|rule| rule.slot.is_some())
+            || self.fields().any(|(_, field)| field.declares_requires())
+    }
+
     /// Whether the config uses a rule LPM CLI before
     /// [`NEW_RULES_MINIMUM_CLI`] refuses.
     pub fn uses_new_rules(&self) -> bool {
-        self.dev_dependencies.is_some()
+        self.uses_v2_rules()
+            || self.dev_dependencies.is_some()
             || self.files.iter().flatten().any(|rule| {
                 rule.template
                     || rule.dependencies.is_some()
@@ -247,6 +316,18 @@ impl SourceConfig {
                         .flatten()
                         .any(|(_, expected)| matches!(expected, ConditionValue::AnyOf(_)))
             })
+    }
+
+    /// The minimum LPM CLI release that accepts every rule in this config, or
+    /// `None` when older releases already read it.
+    pub fn minimum_cli_version(&self) -> Option<&'static str> {
+        if self.uses_v2_rules() {
+            Some(V2_RULES_MINIMUM_CLI)
+        } else if self.uses_new_rules() {
+            Some(NEW_RULES_MINIMUM_CLI)
+        } else {
+            None
+        }
     }
 
     pub fn field(&self, key: &str) -> Option<&Field> {
@@ -412,5 +493,42 @@ mod tests {
     #[test]
     fn import_alias_prefix_treats_an_empty_value_as_no_alias() {
         assert_eq!(import_alias_prefix(""), None);
+    }
+
+    #[test]
+    fn file_slot_and_option_requires_deserialize_and_require_v2_minimum_cli() {
+        let with_slot = SourceConfig::from_validated(json!({
+            "files": [{"src": "button.tsx", "slot": "ui"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            with_slot.files.as_ref().unwrap()[0].slot,
+            Some(FileSlot::Ui)
+        );
+        assert!(with_slot.uses_v2_rules());
+        assert!(with_slot.uses_new_rules());
+        assert_eq!(with_slot.minimum_cli_version(), Some(V2_RULES_MINIMUM_CLI));
+
+        let with_requires = SourceConfig::from_validated(json!({
+            "configSchema": {
+                "components": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "options": [
+                        "button",
+                        {"value": "dialog", "label": "Dialog", "requires": ["button"]}
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        let field = with_requires.field("components").unwrap();
+        assert!(field.has_requires());
+        assert_eq!(field.option("dialog").unwrap().requires(), ["button"]);
+        assert!(field.option("button").unwrap().requires().is_empty());
+        assert_eq!(
+            with_requires.minimum_cli_version(),
+            Some(V2_RULES_MINIMUM_CLI)
+        );
     }
 }

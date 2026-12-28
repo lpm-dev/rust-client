@@ -25,6 +25,20 @@ pub enum DestinationSlot {
     Root,
 }
 
+impl From<lpm_source_config::FileSlot> for DestinationSlot {
+    fn from(slot: lpm_source_config::FileSlot) -> Self {
+        match slot {
+            lpm_source_config::FileSlot::Ui => Self::Ui,
+            lpm_source_config::FileSlot::Components => Self::Components,
+            lpm_source_config::FileSlot::Hooks => Self::Hooks,
+            lpm_source_config::FileSlot::Lib => Self::Lib,
+            lpm_source_config::FileSlot::Utils => Self::Utils,
+            lpm_source_config::FileSlot::Styles => Self::Styles,
+            lpm_source_config::FileSlot::Root => Self::Root,
+        }
+    }
+}
+
 impl DestinationSlot {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -801,13 +815,22 @@ pub(crate) fn resolve_alias_to_project_path(
     alias: &str,
     tsconfig: Option<&ResolvedTsconfigPaths>,
 ) -> Option<PathBuf> {
+    resolve_alias_to_project_path_with_dir_check(project_dir, alias, tsconfig, |path| path.is_dir())
+}
+
+pub(crate) fn resolve_alias_to_project_path_with_dir_check(
+    project_dir: &Path,
+    alias: &str,
+    tsconfig: Option<&ResolvedTsconfigPaths>,
+    dir_exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
     let alias = alias.trim().trim_end_matches('/');
     if alias.is_empty() {
         return None;
     }
 
     if let Some(tsconfig) = tsconfig {
-        match match_tsconfig_alias(alias, tsconfig) {
+        match match_tsconfig_alias(alias, tsconfig, true) {
             TsconfigAliasMatch::Safe(resolved) => return sanitize_project_relative(resolved),
             TsconfigAliasMatch::Unsafe => return None,
             TsconfigAliasMatch::NoMatch => {}
@@ -819,12 +842,12 @@ pub(crate) fn resolve_alias_to_project_path(
         .or_else(|| alias.strip_prefix("~/"))
     {
         let rel = normalize_relative_path(rest)?;
-        let base = if project_dir.join("src").is_dir() && rest != "src" && !rest.starts_with("src/")
-        {
-            PathBuf::from("src").join(rel)
-        } else {
-            rel
-        };
+        let base =
+            if dir_exists(&project_dir.join("src")) && rest != "src" && !rest.starts_with("src/") {
+                PathBuf::from("src").join(rel)
+            } else {
+                rel
+            };
         return sanitize_project_relative(base);
     }
 
@@ -843,7 +866,267 @@ pub(crate) fn resolve_alias_to_project_path(
     None
 }
 
-fn match_tsconfig_alias(alias: &str, tsconfig: &ResolvedTsconfigPaths) -> TsconfigAliasMatch {
+/// Returns `true` when `alias` resolves directly to `expected_path` in
+/// `tsconfig` under strict TypeScript matching (without bare-prefix wildcard
+/// stripping or the conventional `@/` / `~/` fallback). When `tsconfig` is
+/// absent or declares neither `paths` nor `baseUrl`, returns `true`.
+pub(crate) fn alias_resolves_in_tsconfig(
+    alias: &str,
+    expected_path: &Path,
+    tsconfig: Option<&ResolvedTsconfigPaths>,
+) -> bool {
+    let clean = alias.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return false;
+    }
+    let Some(tsconfig) = tsconfig else {
+        return true;
+    };
+    if tsconfig.paths.is_empty() && tsconfig.base_url.is_none() && !tsconfig.base_url_invalid {
+        return true;
+    }
+    match match_tsconfig_alias(clean, tsconfig, false) {
+        TsconfigAliasMatch::Safe(resolved) => {
+            sanitize_project_relative(resolved).as_deref() == Some(expected_path)
+        }
+        TsconfigAliasMatch::Unsafe => false,
+        TsconfigAliasMatch::NoMatch => {
+            if !clean.starts_with('@')
+                && !clean.starts_with('#')
+                && !clean.starts_with('~')
+                && !tsconfig.base_url_invalid
+                && let Some(base_url) = tsconfig.base_url.as_deref()
+                && let Some(rel) = normalize_relative_path(clean)
+            {
+                return sanitize_project_relative(base_url.join(rel)).as_deref()
+                    == Some(expected_path);
+            }
+            false
+        }
+    }
+}
+
+fn path_to_forward_slashes(path: &Path) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(segment) => {
+                let s = segment.to_str()?;
+                for piece in s.split(['/', '\\']) {
+                    if piece == ".." {
+                        return None;
+                    }
+                    if !piece.is_empty() && piece != "." {
+                        parts.push(piece);
+                    }
+                }
+            }
+            std::path::Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Whether `resolved` refers to the same JS/TS module as `expected` (exact
+/// match, source extension suffix, or `/index.<ext>` barrel), normalized
+/// across `/` and `\` path separators.
+fn target_matches_module(resolved: &Path, expected: &Path) -> bool {
+    let Some(res_str) = path_to_forward_slashes(resolved) else {
+        return false;
+    };
+    let Some(exp_str) = path_to_forward_slashes(expected) else {
+        return false;
+    };
+    if res_str == exp_str {
+        return true;
+    }
+    let Some(rest) = res_str.strip_prefix(&exp_str) else {
+        return false;
+    };
+    const EXTS: &[&str] = &[".ts", ".tsx", ".js", ".jsx", ".mts", ".cts", ".mjs", ".cjs"];
+    if EXTS.contains(&rest) || rest == "/index" {
+        return true;
+    }
+    if let Some(after_index) = rest.strip_prefix("/index") {
+        return EXTS.contains(&after_index);
+    }
+    false
+}
+
+/// Returns `true` when `dir_alias` can resolve child specifiers
+/// (`<dir_alias>/<child>`) to `<expected_dir>/<child>` in O(N) over
+/// `tsconfig.paths` without being shadowed by a conflicting higher-precedence
+/// mapping. Harmless exact barrel/extension mappings pointing to the same
+/// module under `expected_dir` are allowed; wildcard rules require exact
+/// path-preserving mapping.
+pub(crate) fn alias_supports_child_paths(
+    dir_alias: &str,
+    expected_dir: &Path,
+    tsconfig: Option<&ResolvedTsconfigPaths>,
+) -> bool {
+    let clean = dir_alias.trim().trim_end_matches('/');
+    if clean.is_empty() {
+        return false;
+    }
+    let Some(tsconfig) = tsconfig else {
+        return true;
+    };
+    if tsconfig.paths.is_empty() && tsconfig.base_url.is_none() && !tsconfig.base_url_invalid {
+        return true;
+    }
+    let prefix_slash = format!("{clean}/");
+    let expected_child = expected_dir.join("__lpm_probe__");
+    let Some(expected_child_norm) = path_to_forward_slashes(&expected_child) else {
+        return false;
+    };
+
+    // Select the base wildcard strictly from suffix-free patterns (`prefix*`
+    // where `prefix_slash` starts with `prefix`) so specialized rules like
+    // `@/components/_*` or `@/*_` cannot hijack the base match.
+    let mut best_base: Option<(usize, usize, Option<PathBuf>)> = None;
+    for (idx, (pattern, targets)) in tsconfig.paths.iter().enumerate() {
+        let Some(first_target_slot) = targets.first() else {
+            continue;
+        };
+        let Some((prefix, suffix)) = pattern.split_once('*') else {
+            continue;
+        };
+        if !suffix.is_empty() || prefix.is_empty() {
+            continue;
+        }
+        let Some(overlap) = prefix_slash.strip_prefix(prefix) else {
+            continue;
+        };
+        let score = prefix.len();
+        if best_base
+            .as_ref()
+            .is_none_or(|(_, best_score, _)| score > *best_score)
+        {
+            let matched = format!("{overlap}__lpm_probe__");
+            let norm = first_target_slot
+                .as_deref()
+                .and_then(|first_target| {
+                    let replaced = first_target.replacen('*', &matched, 1);
+                    normalize_relative_path(&replaced)
+                })
+                .and_then(sanitize_project_relative);
+            best_base = Some((idx, score, norm));
+        }
+    }
+
+    let base_rank = match best_base {
+        Some((idx, score, Some(resolved))) => {
+            if path_to_forward_slashes(&resolved).as_deref() != Some(expected_child_norm.as_str()) {
+                return false;
+            }
+            Some((idx, score))
+        }
+        Some((_, _, None)) => return false,
+        None => {
+            let probe = format!("{prefix_slash}__lpm_probe__");
+            if !clean.starts_with('@')
+                && !clean.starts_with('#')
+                && !clean.starts_with('~')
+                && !tsconfig.base_url_invalid
+                && let Some(base_url) = tsconfig.base_url.as_deref()
+                && let Some(rel) = normalize_relative_path(&probe)
+                && let Some(resolved) = sanitize_project_relative(base_url.join(rel))
+                && path_to_forward_slashes(&resolved).as_deref()
+                    == Some(expected_child_norm.as_str())
+            {
+                None
+            } else {
+                return false;
+            }
+        }
+    };
+
+    for (idx, (pattern, targets)) in tsconfig.paths.iter().enumerate() {
+        let Some(first_target_slot) = targets.first() else {
+            continue;
+        };
+        if !pattern.contains('*') {
+            let Some(rest) = pattern.strip_prefix(&prefix_slash) else {
+                continue;
+            };
+            let Some(target_path) = first_target_slot
+                .as_deref()
+                .and_then(normalize_relative_path)
+                .and_then(sanitize_project_relative)
+            else {
+                return false;
+            };
+            let trimmed_rest = rest.trim_end_matches('/');
+            let expected_target = if trimmed_rest.is_empty() {
+                expected_dir.to_path_buf()
+            } else {
+                expected_dir.join(trimmed_rest)
+            };
+            if !target_matches_module(&target_path, &expected_target) {
+                return false;
+            }
+            continue;
+        }
+        let Some((prefix, suffix)) = pattern.split_once('*') else {
+            continue;
+        };
+        if suffix.contains('*') || (prefix.is_empty() && suffix.is_empty()) {
+            continue;
+        }
+        let outranks = match base_rank {
+            Some((base_idx, base_prefix_len)) => {
+                idx != base_idx
+                    && (prefix.len() > base_prefix_len
+                        || (prefix.len() == base_prefix_len && idx < base_idx))
+            }
+            None => true,
+        };
+        if !outranks {
+            continue;
+        }
+        let (matched, expected_sample) =
+            if let Some(after_slash) = prefix.strip_prefix(&prefix_slash) {
+                (
+                    "__lpm_probe__".to_string(),
+                    expected_dir.join(format!("{after_slash}__lpm_probe__{suffix}")),
+                )
+            } else if let Some(overlap) = prefix_slash.strip_prefix(prefix) {
+                (
+                    format!("{overlap}__lpm_probe__"),
+                    expected_dir.join(format!("__lpm_probe__{suffix}")),
+                )
+            } else {
+                continue;
+            };
+        let Some(target_path) = first_target_slot
+            .as_deref()
+            .and_then(|first_target| {
+                let replaced = first_target.replacen('*', &matched, 1);
+                normalize_relative_path(&replaced)
+            })
+            .and_then(sanitize_project_relative)
+        else {
+            return false;
+        };
+        if !matches!(
+            (
+                path_to_forward_slashes(&target_path),
+                path_to_forward_slashes(&expected_sample),
+            ),
+            (Some(actual), Some(expected)) if actual == expected
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn match_tsconfig_alias(
+    alias: &str,
+    tsconfig: &ResolvedTsconfigPaths,
+    allow_bare_prefix: bool,
+) -> TsconfigAliasMatch {
     // Exact match wins; otherwise TypeScript ranks wildcard patterns by longest
     // literal prefix (preserving declaration order on ties) and skips bare `*`.
     let mut best_wildcard: Option<(usize, Option<PathBuf>)> = None;
@@ -875,7 +1158,8 @@ fn match_tsconfig_alias(alias: &str, tsconfig: &ResolvedTsconfigPaths) -> Tsconf
             && let Some(mid) = after_prefix.strip_suffix(suffix)
         {
             Some(mid)
-        } else if suffix.is_empty() && prefix.strip_suffix('/') == Some(alias) {
+        } else if allow_bare_prefix && suffix.is_empty() && prefix.strip_suffix('/') == Some(alias)
+        {
             Some("")
         } else {
             None
@@ -903,7 +1187,7 @@ fn match_tsconfig_alias(alias: &str, tsconfig: &ResolvedTsconfigPaths) -> Tsconf
     }
 }
 
-fn normalize_relative_path(raw: &str) -> Option<PathBuf> {
+pub(crate) fn normalize_relative_path(raw: &str) -> Option<PathBuf> {
     if raw.contains('\\') || lpm_source_config::starts_with_drive(raw) {
         return None;
     }
@@ -977,6 +1261,35 @@ pub(crate) fn resolve_slot_dir_with_tsconfig(
     framework: &str,
     fallback_target_dir: &Path,
 ) -> PathBuf {
+    resolve_slot_dir_with_tsconfig_and_dir_check(
+        project_dir,
+        slot,
+        lpm_toml_paths,
+        components_json,
+        tsconfig,
+        framework,
+        fallback_target_dir,
+        |path| path.is_dir(),
+    )
+}
+
+/// Like [`resolve_slot_dir_with_tsconfig`], accepting a custom directory
+/// existence check so dry-run previews can observe virtual directories planned
+/// by earlier targets in the same batch.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "slot directory resolution carries explicit project, config, tsconfig, framework, fallback, and dir-check inputs"
+)]
+pub(crate) fn resolve_slot_dir_with_tsconfig_and_dir_check(
+    project_dir: &Path,
+    slot: DestinationSlot,
+    lpm_toml_paths: Option<&AddPathsProjectConfig>,
+    components_json: Option<&ComponentsJson>,
+    tsconfig: Option<&ResolvedTsconfigPaths>,
+    framework: &str,
+    fallback_target_dir: &Path,
+    dir_exists: impl Fn(&Path) -> bool,
+) -> PathBuf {
     if let Some(configured) = lpm_toml_paths.and_then(|paths| paths.get(slot.as_str())) {
         let trimmed = configured.trim();
         if trimmed == "." {
@@ -1003,12 +1316,17 @@ pub(crate) fn resolve_slot_dir_with_tsconfig(
                 }
             }
         } else if let Some(alias) = cj.aliases.alias_for_slot(slot) {
-            if let Some(resolved) = resolve_alias_to_project_path(project_dir, alias, tsconfig) {
+            if let Some(resolved) = resolve_alias_to_project_path_with_dir_check(
+                project_dir,
+                alias,
+                tsconfig,
+                &dir_exists,
+            ) {
                 // `aliases.utils` conventionally names a file (e.g. `@/lib/utils`);
                 // when the resolved path is not an existing directory and has a
                 // parent directory, map `DestinationSlot::Utils` to that parent.
                 if slot == DestinationSlot::Utils
-                    && !project_dir.join(&resolved).is_dir()
+                    && !dir_exists(&project_dir.join(&resolved))
                     && let Some(parent) = resolved.parent().filter(|p| !p.as_os_str().is_empty())
                 {
                     return project_dir.join(parent);
@@ -1017,8 +1335,12 @@ pub(crate) fn resolve_slot_dir_with_tsconfig(
             }
         } else if slot == DestinationSlot::Ui
             && let Some(components_alias) = cj.aliases.components.as_deref()
-            && let Some(resolved) =
-                resolve_alias_to_project_path(project_dir, components_alias, tsconfig)
+            && let Some(resolved) = resolve_alias_to_project_path_with_dir_check(
+                project_dir,
+                components_alias,
+                tsconfig,
+                &dir_exists,
+            )
         {
             return project_dir.join(resolved).join("ui");
         }
@@ -1028,7 +1350,8 @@ pub(crate) fn resolve_slot_dir_with_tsconfig(
         return fallback_target_dir.to_path_buf();
     }
 
-    if let Some(default_rel) = default_slot_relative_dir(project_dir, slot, framework) {
+    if let Some(default_rel) = default_slot_relative_dir(project_dir, slot, framework, &dir_exists)
+    {
         return project_dir.join(default_rel);
     }
 
@@ -1039,26 +1362,27 @@ fn default_slot_relative_dir(
     project_dir: &Path,
     slot: DestinationSlot,
     framework: &str,
+    dir_exists: &impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
     let base_prefix = match framework {
         "next-app" => {
-            if project_dir.join("components").is_dir() {
+            if dir_exists(&project_dir.join("components")) {
                 ""
             } else {
                 "src"
             }
         }
         "react-router" => {
-            if project_dir.join("app").is_dir() {
+            if dir_exists(&project_dir.join("app")) {
                 "app"
             } else {
                 "src"
             }
         }
         "tanstack-start" => {
-            if project_dir.join("src").is_dir() {
+            if dir_exists(&project_dir.join("src")) {
                 "src"
-            } else if project_dir.join("app").is_dir() {
+            } else if dir_exists(&project_dir.join("app")) {
                 "app"
             } else {
                 "src"
@@ -1066,11 +1390,11 @@ fn default_slot_relative_dir(
         }
         "next-pages" | "vite" | "remix" | "astro" => "src",
         _ => {
-            if project_dir.join("src/components").is_dir() {
+            if dir_exists(&project_dir.join("src/components")) {
                 "src"
-            } else if project_dir.join("components").is_dir() {
+            } else if dir_exists(&project_dir.join("components")) {
                 ""
-            } else if project_dir.join("src").is_dir() {
+            } else if dir_exists(&project_dir.join("src")) {
                 "src"
             } else {
                 ""
@@ -1149,7 +1473,7 @@ pub fn build_shadcn_alias_rewrites(components_json: &ComponentsJson) -> Vec<(Str
     rules
 }
 
-fn normalize_dir_alias(alias: &str) -> Option<String> {
+pub(crate) fn normalize_dir_alias(alias: &str) -> Option<String> {
     let trimmed = alias.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return None;
@@ -1872,5 +2196,80 @@ mod tests {
         assert!(ui_pos < comp_pos);
         // Blank `lib` alias falls back to `@/lib/`, never `/`.
         assert!(rules.iter().any(|(f, t)| f == "@lib/" && t == "@/lib/"));
+    }
+
+    #[test]
+    fn alias_tsconfig_verification_rejects_bare_wildcards_and_shadowing_while_allowing_same_module_barrels()
+     {
+        let ts = |paths: &[(&str, &str)]| ResolvedTsconfigPaths {
+            base_url: None,
+            base_url_invalid: false,
+            paths: paths
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), vec![Some((*v).to_string())]))
+                .collect(),
+        };
+
+        // Bare `#util` must NOT resolve under `#util/*` (only `#util/*` children resolve).
+        let util_wild = ts(&[("#util/*", "./src/utility/*")]);
+        assert!(!alias_resolves_in_tsconfig(
+            "#util",
+            Path::new("src/utility"),
+            Some(&util_wild)
+        ));
+        assert!(alias_supports_child_paths(
+            "#util",
+            Path::new("src/utility"),
+            Some(&util_wild)
+        ));
+
+        // Harmless exact barrel/extension mappings do NOT shadow `@/components` or `@/lib`.
+        let harmless = ts(&[
+            ("@/*", "./src/*"),
+            ("@/components/ui", "./src/components/ui/index.ts"),
+            ("@/lib/utils", "./src/lib/utils.ts"),
+        ]);
+        assert!(alias_supports_child_paths(
+            "@/components",
+            Path::new("src/components"),
+            Some(&harmless)
+        ));
+        assert!(alias_supports_child_paths(
+            "@/lib",
+            Path::new("src/lib"),
+            Some(&harmless)
+        ));
+
+        // Conflicting exact, shorter-prefix wildcard, suffix-wildcard, fixed-extension/barrel wildcard,
+        // and underscore-prefixed probe-hijack rules DO shadow.
+        for conflicting in [
+            ts(&[("@/*", "./src/*"), ("@/components/card", "./src/old-card")]),
+            ts(&[("@/*", "./src/*"), ("@/comp*/card", "./another/*")]),
+            ts(&[("@/*.css", "./styles/*.css"), ("@/*", "./src/*")]),
+            ts(&[
+                ("@/*", "./src/*"),
+                ("@/components/ui/*", "./src/components/ui/*/index.ts"),
+            ]),
+            ts(&[
+                ("@/*", "./src/*"),
+                ("@/components/ui/*", "./src/components/ui/*.ts"),
+            ]),
+            ts(&[
+                ("@/*", "./src/*"),
+                ("@/components/_*", "./src/components/_*"),
+                ("@/components/c*", "./legacy/c*"),
+            ]),
+            ts(&[("@/*_", "./src/*_"), ("@/*", "./other/*")]),
+        ] {
+            assert!(
+                !alias_supports_child_paths(
+                    "@/components",
+                    Path::new("src/components"),
+                    Some(&conflicting)
+                ),
+                "expected shadowing to be rejected for {:?}",
+                conflicting.paths
+            );
+        }
     }
 }
