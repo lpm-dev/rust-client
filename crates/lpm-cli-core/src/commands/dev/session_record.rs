@@ -409,14 +409,22 @@ impl SingleServiceRecord {
         }
     }
 
-    /// Removes the record.
-    pub(super) fn release(&self) {
-        let lease = self
+    /// Removes the record, recording `exit_code` into recent inactive-session history.
+    pub(super) fn release_with_exit_code(&self, exit_code: Option<i32>) {
+        let mut lease = self
             .lease
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        if let Some(lease) = lease.as_mut() {
+            lease.set_exit_code(exit_code);
+        }
         drop(lease);
+    }
+
+    /// Removes the record.
+    pub(super) fn release(&self) {
+        self.release_with_exit_code(None);
     }
 }
 

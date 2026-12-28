@@ -3268,7 +3268,7 @@ pub async fn run(
         };
     drop(frontends);
     drop(port_leases);
-    session_record.release();
+    session_record.release_with_exit_code(dev_result_exit_code(&script_result));
     let result = release_proxy_lease_after(script_result, &proxy_lease).await;
     let result = release_hosts_file_after(result, hosts_file_lease);
     let result = combine_tunnel_cleanup_results(result, tunnel_shutdown_result);
@@ -4105,20 +4105,32 @@ fn compose_tunnel_runtime_and_cleanup(
     }
 }
 
+fn dev_result_exit_code(result: &Result<(), LpmError>) -> Option<i32> {
+    match result {
+        Ok(()) => Some(0),
+        Err(LpmError::ExitCode(code)) => Some(*code),
+        Err(_) => None,
+    }
+}
+
 fn release_multi_service_runtime(
     result: Result<(), LpmError>,
     frontend_slot: &Arc<Mutex<Option<DevFrontends>>>,
     dev_session_slot: &Arc<Mutex<Option<lpm_runner::dev_session::DevSessionLease>>>,
 ) -> Result<(), LpmError> {
+    let exit_code = dev_result_exit_code(&result);
     let release_result = (|| {
         let frontends = frontend_slot
             .lock()
             .map_err(|_| LpmError::Internal("dev frontend state is poisoned".to_string()))?
             .take();
-        let session = dev_session_slot
+        let mut session = dev_session_slot
             .lock()
             .map_err(|_| LpmError::Internal("dev session state is poisoned".to_string()))?
             .take();
+        if let Some(session) = session.as_mut() {
+            session.set_exit_code(exit_code);
+        }
         drop(frontends);
         drop(session);
         Ok(())

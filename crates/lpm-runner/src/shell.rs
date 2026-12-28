@@ -681,7 +681,9 @@ pub(crate) fn spawn_shell_observed_with_extra_args(
     } else {
         signals.run_with_arg0(&mut prepared.command, prepared.arg0.as_deref())
     };
-    drop(passive_guard);
+    if let Some(guard) = passive_guard {
+        guard.finish(status.as_ref().ok().map(exit_code));
+    }
     status.map_err(|error| match error {
         LpmError::Io(e) => LpmError::Script(format!("failed to execute '{}': {e}", cmd.command)),
         other => other,
@@ -1401,7 +1403,9 @@ fn wait_with_passive_session(
     } else {
         wait.wait(child)
     };
-    drop(passive_guard);
+    if let Some(guard) = passive_guard {
+        guard.finish(status.as_ref().ok().map(exit_code));
+    }
     status
 }
 

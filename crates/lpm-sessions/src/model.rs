@@ -6,17 +6,65 @@ use crate::label::{BranchLabel, LabelCache, ProjectLabel, sanitize_label};
 use lpm_common::{LocalScheme, LpmError, LpmRoot};
 use lpm_runner::dev_session::{
     DevSessionId, DevSessionObservation, DevSessionState, ObservedDevSession, ReadinessEvidence,
-    RemoteTaskCachePolicy, TaskCachePolicy, TunnelAccess,
+    RecentDevSession, RelaunchSpec, RemoteTaskCachePolicy, TaskCachePolicy, TunnelAccess,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Everything one scan found.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub sessions: Vec<SessionView>,
+    pub inactive: Vec<InactiveSessionView>,
     pub discovery: Discovery,
     pub observed_at_ms: u64,
+}
+
+/// One recently stopped `lpm dev` / `lpm run` session shown in the Inactive
+/// sessions section (last 1 hour).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InactiveSessionView {
+    pub project_dir: PathBuf,
+    pub worktree_root: Option<PathBuf>,
+    pub project: ProjectLabel,
+    pub show_folder: bool,
+    pub distinct_folder: Option<String>,
+    pub relaunch: RelaunchSpec,
+    pub stopped_at_ms: u64,
+    pub exit_code: Option<i32>,
+}
+
+impl InactiveSessionView {
+    /// True when the process exited with a non-zero failure exit code (not a
+    /// normal stop via exit 0, SIGINT 130, or SIGTERM 143).
+    pub fn is_failure_exit(&self) -> bool {
+        matches!(self.exit_code, Some(code) if code != 0 && code != 130 && code != 143)
+    }
+
+    /// The secondary status line shown under the project title, e.g.
+    /// `"Stopped 6 min ago"` or `"Exited with code 1 · 38 min ago"`.
+    pub fn status_text(&self, now_ms: u64) -> String {
+        let elapsed = ago(now_ms, self.stopped_at_ms);
+        if let Some(code) = self.exit_code
+            && self.is_failure_exit()
+        {
+            format!("Exited with code {code} · {elapsed}")
+        } else {
+            format!("Stopped {elapsed}")
+        }
+    }
+
+    /// Folder disambiguator shown when two inactive checkouts share a name and branch.
+    pub fn shown_folder(&self) -> Option<&str> {
+        if !self.show_folder {
+            return None;
+        }
+        Some(
+            self.distinct_folder
+                .as_deref()
+                .unwrap_or(&self.project.folder),
+        )
+    }
 }
 
 /// How complete the scan was.
@@ -519,14 +567,91 @@ pub fn snapshot_with_labels(root: &LpmRoot, labels: &mut LabelCache) -> Result<S
 pub fn snapshot_and_prune(root: &LpmRoot, labels: &mut LabelCache) -> Result<Snapshot, LpmError> {
     // Observed after the prune, which may put a set-aside live record back.
     let (observation, stale) = lpm_runner::dev_session::observe_and_prune_sessions(root)?;
+    let now = now_ms();
     let mut snapshot = snapshot_from(
         &observation,
         |project_dir| labels.label(project_dir),
         recorded_checks(root),
-        now_ms(),
+        now,
     );
     snapshot.discovery.stale_records = stale;
+    let recent = lpm_runner::dev_session::read_recent_sessions(root, now);
+    snapshot.inactive = build_inactive_views(&snapshot.sessions, recent, |project_dir| {
+        labels.label(project_dir)
+    });
     Ok(snapshot)
+}
+
+fn build_inactive_views(
+    active_sessions: &[SessionView],
+    recent: Vec<RecentDevSession>,
+    mut label_for: impl FnMut(&std::path::Path) -> ProjectLabel,
+) -> Vec<InactiveSessionView> {
+    let active_keys: HashSet<(PathBuf, bool, Option<String>)> = active_sessions
+        .iter()
+        .map(|s| (s.project_dir.clone(), s.is_passive_script, s.script.clone()))
+        .collect();
+    let active_dirs: HashSet<&std::path::Path> = active_sessions
+        .iter()
+        .filter(|s| !s.is_passive_script)
+        .map(|s| s.project_dir.as_path())
+        .collect();
+
+    let mut views = Vec::new();
+    for entry in recent {
+        let (is_script, script_name) = entry.relaunch.dedup_key();
+        let key = (
+            entry.project_dir.clone(),
+            is_script,
+            script_name.map(str::to_owned),
+        );
+        if active_keys.contains(&key) {
+            continue;
+        }
+        // If native `lpm dev` is currently running in this project, hide its
+        // stopped Dev entry as well.
+        if !is_script && active_dirs.contains(entry.project_dir.as_path()) {
+            continue;
+        }
+        // Hide entries whose project directory (e.g. a temporary worktree) was deleted.
+        if !entry.project_dir.is_dir() {
+            continue;
+        }
+        let project = label_for(&entry.project_dir);
+        views.push(InactiveSessionView {
+            project_dir: entry.project_dir,
+            worktree_root: entry.worktree_root,
+            project,
+            show_folder: false,
+            distinct_folder: None,
+            relaunch: entry.relaunch,
+            stopped_at_ms: entry.stopped_at_ms,
+            exit_code: entry.exit_code,
+        });
+    }
+    mark_ambiguous_inactive_titles(&mut views);
+    views
+}
+
+fn mark_ambiguous_inactive_titles(views: &mut [InactiveSessionView]) {
+    let mut counts: HashMap<(String, Option<String>), usize> = HashMap::new();
+    for view in views.iter() {
+        let branch = view.project.branch.as_ref().map(BranchLabel::display);
+        *counts
+            .entry((view.project.name.clone(), branch))
+            .or_insert(0) += 1;
+    }
+    for view in views.iter_mut() {
+        let branch = view.project.branch.as_ref().map(BranchLabel::display);
+        if counts
+            .get(&(view.project.name.clone(), branch))
+            .copied()
+            .unwrap_or(0)
+            > 1
+        {
+            view.show_folder = true;
+        }
+    }
 }
 
 /// Observes sessions without reading `package.json`/git labels or cache checks
@@ -636,6 +761,7 @@ fn snapshot_from(
     mark_ambiguous_titles(&mut sessions);
     Snapshot {
         sessions,
+        inactive: Vec::new(),
         discovery: Discovery {
             listener_scan_complete: observation.listener_scan_complete(),
             truncated: observation.truncated(),
@@ -1476,6 +1602,7 @@ mod tests {
     fn snapshot_of_rows(sessions: Vec<SessionView>) -> Snapshot {
         Snapshot {
             sessions,
+            inactive: Vec::new(),
             discovery: Discovery::default(),
             observed_at_ms: 0,
         }
@@ -1494,6 +1621,76 @@ mod tests {
             ])
             .summary(),
             "1 running, 1 not listening, 2 not verified"
+        );
+    }
+
+    #[test]
+    fn inactive_session_views_filter_active_and_deleted_dirs_and_format_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let active_dir = dir.path().join("active-app");
+        let stopped_dir = dir.path().join("storefront");
+        let failed_dir = dir.path().join("docs");
+        let deleted_dir = dir.path().join("gone-worktree");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&stopped_dir).unwrap();
+        std::fs::create_dir_all(&failed_dir).unwrap();
+
+        let active = row(active_dir.to_str().unwrap(), SessionState::Ready, None);
+        let now_ms = 10_000_000_u64;
+        let recent = vec![
+            RecentDevSession {
+                project_dir: active_dir,
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                },
+                stopped_at_ms: now_ms - 60_000,
+                exit_code: Some(0),
+            },
+            RecentDevSession {
+                project_dir: deleted_dir,
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                },
+                stopped_at_ms: now_ms - 120_000,
+                exit_code: Some(0),
+            },
+            RecentDevSession {
+                project_dir: stopped_dir.clone(),
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                },
+                stopped_at_ms: now_ms - 6 * 60_000,
+                exit_code: Some(130),
+            },
+            RecentDevSession {
+                project_dir: failed_dir.clone(),
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                },
+                stopped_at_ms: now_ms - 38 * 60_000,
+                exit_code: Some(1),
+            },
+        ];
+
+        let views = build_inactive_views(&[active], recent, ProjectLabel::of_folder);
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].project_dir, stopped_dir);
+        assert!(!views[0].is_failure_exit());
+        assert_eq!(views[0].status_text(now_ms), "Stopped 6 min ago");
+
+        assert_eq!(views[1].project_dir, failed_dir);
+        assert!(views[1].is_failure_exit());
+        assert_eq!(
+            views[1].status_text(now_ms),
+            "Exited with code 1 · 38 min ago"
         );
     }
 

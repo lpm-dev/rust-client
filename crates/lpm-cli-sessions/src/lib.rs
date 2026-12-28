@@ -1509,6 +1509,7 @@ mod tests {
         s2.id = DevSessionId::try_from("aaaa1111222233334444555566667777".to_string()).ok();
         let snap = Snapshot {
             sessions: vec![s1, s2],
+            inactive: Vec::new(),
             discovery: lpm_sessions::Discovery::default(),
             observed_at_ms: 0,
         };
@@ -1526,6 +1527,7 @@ mod tests {
         // Unreadable entries fail fast on short prefixes, matching `open::find`.
         let mut incomplete_snap = Snapshot {
             sessions: vec![snap.sessions[0].clone()],
+            inactive: Vec::new(),
             discovery: lpm_sessions::Discovery {
                 unreadable_entries: 1,
                 ..lpm_sessions::Discovery::default()

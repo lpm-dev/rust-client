@@ -14,7 +14,8 @@ use crate::crons::{
 use crate::favicon::{FaviconCache, project_monogram};
 use crate::label::LabelCache;
 use crate::model::{
-    CacheBadge, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms, snapshot_and_prune,
+    CacheBadge, InactiveSessionView, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms,
+    snapshot_and_prune,
 };
 use crate::profile::{
     ConnectionSeverity, ConnectionVerifyResult, LogoutOutcome, PROFILE_DASHBOARD_URL,
@@ -37,7 +38,7 @@ use crate::update::{
 };
 use lpm_common::LpmRoot;
 use lpm_cron::{JobHealthState, RunStatus, RunTrigger};
-use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
+use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, RelaunchSpec, TunnelAccess};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
@@ -261,6 +262,11 @@ enum MainMessage {
         enabled: bool,
         result: Result<(), String>,
     },
+    SessionRelaunchFinished {
+        project_dir: PathBuf,
+        title: String,
+        result: Result<(), String>,
+    },
     /// Atomically verify zero live managed tunnels on the main thread and
     /// latch handover shutdown only if the control waiter is still waiting.
     PrepareQuitIfIdle(Ticket),
@@ -313,6 +319,13 @@ enum RowAction {
     ConfirmLogout,
     ToggleAutostart {
         enable: bool,
+    },
+    ToggleInactiveSessions,
+    OpenProjectFolder(PathBuf),
+    RelaunchSession {
+        project_dir: PathBuf,
+        relaunch: RelaunchSpec,
+        title: String,
     },
     Resolve {
         id: DevSessionId,
@@ -446,6 +459,8 @@ struct ViewState {
     cron_log_request_id: u64,
     recent_crons_expanded: bool,
     scroll_recent_crons_to_bottom: bool,
+    inactive_sessions_expanded: bool,
+    relaunching_sessions: HashSet<PathBuf>,
     profile: Option<ProfileSnapshot>,
     profile_was_disk_cached: bool,
     profile_error: Option<String>,
@@ -1390,10 +1405,19 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                                     .sessions
                                     .iter()
                                     .map(|session| session.project_dir.as_path())
+                                    .chain(
+                                        snapshot
+                                            .inactive
+                                            .iter()
+                                            .map(|session| session.project_dir.as_path()),
+                                    )
                                     .collect();
                                 // Avoid evicting caches on a partial empty scan whose
                                 // previous rows the UI may preserve.
-                                if snapshot.discovery.complete() || !snapshot.sessions.is_empty() {
+                                if snapshot.discovery.complete()
+                                    || !snapshot.sessions.is_empty()
+                                    || !snapshot.inactive.is_empty()
+                                {
                                     labels.retain(|project| current.contains(project));
                                     favicons.retain(|project| current.contains(project));
                                 }
@@ -2855,6 +2879,32 @@ impl Controller {
                     self.render();
                 }
             }
+            MainMessage::SessionRelaunchFinished {
+                project_dir,
+                title,
+                result,
+            } => {
+                let should_refresh = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.relaunching_sessions.remove(&project_dir);
+                    match result {
+                        Ok(()) => {
+                            state.notice = Some(format!("Starting {title}…"));
+                            true
+                        }
+                        Err(error) => {
+                            state.notice = Some(lpm_common::sanitize_server_text(&error, 200));
+                            false
+                        }
+                    }
+                };
+                if self.popover_shown() {
+                    self.render();
+                }
+                if should_refresh {
+                    self.request_refresh();
+                }
+            }
             MainMessage::PrepareQuitIfIdle(ticket) => {
                 let mut state = self.ivars().state.borrow_mut();
                 apply_prepare_quit_if_idle(&mut state, &ticket);
@@ -2932,6 +2982,19 @@ impl Controller {
                 Some(RowAction::ToggleAutostart { enable }) => {
                     RowAction::ToggleAutostart { enable: *enable }
                 }
+                Some(RowAction::ToggleInactiveSessions) => RowAction::ToggleInactiveSessions,
+                Some(RowAction::OpenProjectFolder(dir)) => {
+                    RowAction::OpenProjectFolder(dir.clone())
+                }
+                Some(RowAction::RelaunchSession {
+                    project_dir,
+                    relaunch,
+                    title,
+                }) => RowAction::RelaunchSession {
+                    project_dir: project_dir.clone(),
+                    relaunch: relaunch.clone(),
+                    title: title.clone(),
+                },
                 Some(RowAction::Resolve {
                     id,
                     generation,
@@ -3323,6 +3386,67 @@ impl Controller {
                         .ivars()
                         .worker
                         .send(WorkerRequest::CheckAutostart { heal_plist: false });
+                    self.render();
+                }
+            }
+            RowAction::ToggleInactiveSessions => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.inactive_sessions_expanded = !state.inactive_sessions_expanded;
+                }
+                self.render();
+            }
+            RowAction::OpenProjectFolder(project_dir) => {
+                let opened = crate::relaunch::validate_relaunch_project_dir(&project_dir)
+                    .ok()
+                    .and_then(|canonical| canonical.to_str().map(str::to_owned))
+                    .is_some_and(|path_str| {
+                        let url = NSURL::fileURLWithPath(&NSString::from_str(&path_str));
+                        NSWorkspace::sharedWorkspace().openURL(&url)
+                    });
+                if !opened {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("Could not open the project folder in Finder.".to_string());
+                    self.render();
+                }
+            }
+            RowAction::RelaunchSession {
+                project_dir,
+                relaunch,
+                title,
+            } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.relaunching_sessions.contains(&project_dir) {
+                        return;
+                    }
+                    state.relaunching_sessions.insert(project_dir.clone());
+                    state.notice = None;
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let dir_for_thread = project_dir.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-relaunch".to_string())
+                    .spawn(move || {
+                        let result = crate::relaunch::spawn_session_detached(
+                            &root,
+                            &dir_for_thread,
+                            &relaunch,
+                            move || post(MainMessage::RecordsChanged),
+                        );
+                        post(MainMessage::SessionRelaunchFinished {
+                            project_dir: dir_for_thread,
+                            title,
+                            result,
+                        });
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.relaunching_sessions.remove(&project_dir);
+                    state.notice =
+                        Some("Could not start background thread to restart session.".to_string());
+                    drop(state);
                     self.render();
                 }
             }
@@ -3737,7 +3861,9 @@ impl ViewBuilder<'_> {
                             Tone::Secondary,
                         ));
                     }
-                    Some(snapshot) if snapshot.sessions.is_empty() => {
+                    Some(snapshot)
+                        if snapshot.sessions.is_empty() && snapshot.inactive.is_empty() =>
+                    {
                         let (headline, hint) = empty_list_text(snapshot.discovery.complete());
                         root.addArrangedSubview(&label(self.mtm, headline, Tone::Primary));
                         if let Some(hint) = hint {
@@ -5000,21 +5126,224 @@ impl ViewBuilder<'_> {
 
     fn rows(&mut self, snapshot: &Snapshot, state: &ViewState) -> Retained<NSStackView> {
         let rows = vertical(self.mtm, 12.0);
-        let cache_badge_rows = snapshot.cache_badge_rows();
-        for (index, (session, shows_cache)) in
-            snapshot.sessions.iter().zip(cache_badge_rows).enumerate()
-        {
-            if index > 0 {
-                rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+        if snapshot.sessions.is_empty() {
+            let (headline, hint) = empty_list_text(snapshot.discovery.complete());
+            let empty_box = vertical(self.mtm, 4.0);
+            empty_box.addArrangedSubview(&label(self.mtm, headline, Tone::Primary));
+            if let Some(hint) = hint {
+                empty_box.addArrangedSubview(&wrapping(self.mtm, hint, Tone::Secondary));
             }
-            rows.addArrangedSubview(&self.row(
-                session,
-                shows_cache,
-                snapshot.observed_at_ms,
-                state,
+            rows.addArrangedSubview(&fixed_width(empty_box, self.row_width));
+        } else {
+            let cache_badge_rows = snapshot.cache_badge_rows();
+            for (index, (session, shows_cache)) in
+                snapshot.sessions.iter().zip(cache_badge_rows).enumerate()
+            {
+                if index > 0 {
+                    rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+                }
+                rows.addArrangedSubview(&self.row(
+                    session,
+                    shows_cache,
+                    snapshot.observed_at_ms,
+                    state,
+                ));
+            }
+        }
+        if !snapshot.inactive.is_empty() {
+            rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+            rows.addArrangedSubview(&self.inactive_sessions_header(
+                snapshot.inactive.len(),
+                state.inactive_sessions_expanded,
             ));
+            if state.inactive_sessions_expanded {
+                let inactive_list = vertical(self.mtm, 10.0);
+                for (index, session) in snapshot.inactive.iter().enumerate() {
+                    if index > 0 {
+                        inactive_list.addArrangedSubview(&separator(self.mtm, self.row_width));
+                    }
+                    inactive_list.addArrangedSubview(&self.inactive_session_row(
+                        session,
+                        snapshot.observed_at_ms,
+                        state,
+                    ));
+                }
+                rows.addArrangedSubview(&inactive_list);
+            }
         }
         rows
+    }
+
+    fn inactive_sessions_header(&mut self, count: usize, expanded: bool) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let tag = self.register(RowAction::ToggleInactiveSessions);
+        let toggle_desc = if expanded {
+            "Hide inactive sessions"
+        } else {
+            "Show inactive sessions"
+        };
+        // SAFETY: the target implements rowAction: and outlives the button.
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Inactive sessions"),
+                Some(self.target),
+                Some(sel!(rowAction:)),
+                mtm,
+            )
+        };
+        button.setBordered(false);
+        button.setFont(Some(&NSFont::boldSystemFontOfSize(12.5)));
+        button.setContentTintColor(Some(&NSColor::labelColor()));
+        if let Some(caret) = icon_image(
+            if expanded {
+                "caret-down"
+            } else {
+                "caret-right"
+            },
+            11.0,
+            toggle_desc,
+        ) {
+            button.setImage(Some(&caret));
+            button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+        }
+        button.setTag(tag);
+        button.setToolTip(Some(&NSString::from_str(toggle_desc)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+            "{toggle_desc} ({count})"
+        ))));
+        holds(&button);
+
+        let count_pill = static_cron_badge(
+            mtm,
+            &count.to_string(),
+            None,
+            NSColor::secondaryLabelColor(),
+            NSColor::quaternaryLabelColor(),
+        );
+        let window_label = label(mtm, "Last hour", Tone::Secondary);
+        holds(&window_label);
+
+        fixed_width(
+            horizontal(
+                mtm,
+                6.0,
+                &[&button, &count_pill, &spacer(mtm), &window_label],
+            ),
+            self.row_width,
+        )
+    }
+
+    fn inactive_session_row(
+        &mut self,
+        session: &InactiveSessionView,
+        observed_at_ms: u64,
+        state: &ViewState,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let is_failure = session.is_failure_exit();
+        let dot_color = if is_failure {
+            NSColor::systemRedColor()
+        } else {
+            NSColor::tertiaryLabelColor()
+        };
+        let status_label = if is_failure { "Exited" } else { "Stopped" };
+        let icon = project_icon_tile_with_dot(
+            mtm,
+            &session.project.name,
+            status_label,
+            dot_color,
+            state.favicons.get(&session.project_dir),
+        );
+
+        let mut heading = session.project.name.clone();
+        if let Some(script) = session.relaunch.script() {
+            heading.push_str(" · ");
+            heading.push_str(script);
+        }
+        let name = label(mtm, &heading, Tone::Strong);
+        gives_way(&name, NAME_GIVES_WAY);
+        let mut line1_views: Vec<Retained<NSView>> = vec![as_view(&name)];
+        if let Some(branch) = &session.project.branch {
+            let branch_text = label(mtm, &branch.display(), Tone::Secondary);
+            gives_way(&branch_text, BRANCH_GIVES_WAY);
+            if let Some(branch_icon) = icon_image("git-branch", 12.0, "Git branch") {
+                let iv = NSImageView::imageViewWithImage(&branch_icon, mtm);
+                iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+                iv.widthAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                iv.heightAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                holds(&iv);
+                line1_views.push(as_view(&horizontal(mtm, 3.0, &[&iv, &branch_text])));
+            } else {
+                line1_views.push(as_view(&branch_text));
+            }
+        }
+        if let Some(folder) = session.shown_folder() {
+            let folder_label = label(mtm, &format!("({folder})"), Tone::Secondary);
+            gives_way(&folder_label, FOLDER_GIVES_WAY);
+            line1_views.push(as_view(&folder_label));
+        }
+        let line1_refs: Vec<&NSView> = line1_views.iter().map(|v| &**v).collect();
+        let line1 = horizontal(mtm, 6.0, &line1_refs);
+
+        let status_text = session.status_text(observed_at_ms);
+        let line2 = NSTextField::labelWithString(&NSString::from_str(&status_text), mtm);
+        line2.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        line2.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        if is_failure {
+            line2.setTextColor(Some(&NSColor::systemRedColor()));
+        } else {
+            line2.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        }
+        gives_way(&line2, ADDRESS_GIVES_WAY);
+
+        let middle = vertical(mtm, 3.0);
+        middle.addArrangedSubview(&line1);
+        middle.addArrangedSubview(&line2);
+
+        let open_folder = self.icon_button(
+            "folder-simple",
+            15.0,
+            24.0,
+            &format!("Open {} in Finder", session.project.name),
+            RowAction::OpenProjectFolder(session.project_dir.clone()),
+        );
+
+        let launching = state.relaunching_sessions.contains(&session.project_dir);
+        let start_btn = self.action_button(
+            if launching { "Starting…" } else { "Start" },
+            RowAction::RelaunchSession {
+                project_dir: session.project_dir.clone(),
+                relaunch: session.relaunch.clone(),
+                title: heading.clone(),
+            },
+            None,
+        );
+        if !launching && let Some(play) = icon_image("play", 10.0, "Start") {
+            start_btn.setImage(Some(&play));
+            start_btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+        }
+        start_btn.setControlSize(NSControlSize::Small);
+        start_btn.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        start_btn.setEnabled(!launching);
+        start_btn.setToolTip(Some(&NSString::from_str(&format!("Start {heading}"))));
+        start_btn.setAccessibilityLabel(Some(&NSString::from_str(&format!("Start {heading}"))));
+
+        let controls = horizontal(mtm, 8.0, &[&open_folder, &start_btn]);
+        holds(&controls);
+
+        fixed_width(
+            horizontal(
+                mtm,
+                PROJECT_TILE_GAP,
+                &[&icon, &middle, &spacer(mtm), &controls],
+            ),
+            self.row_width,
+        )
     }
 
     fn row(
@@ -7427,6 +7756,20 @@ fn project_icon_tile(
     state: SessionState,
     favicon_bytes: Option<&Arc<[u8]>>,
 ) -> Retained<NSView> {
+    let dot_color = match state {
+        SessionState::Ready => NSColor::systemGreenColor(),
+        SessionState::NotListening | SessionState::Unverified => NSColor::systemOrangeColor(),
+    };
+    project_icon_tile_with_dot(mtm, project_name, state.label(), dot_color, favicon_bytes)
+}
+
+fn project_icon_tile_with_dot(
+    mtm: MainThreadMarker,
+    project_name: &str,
+    status_label: &str,
+    dot_color: Retained<NSColor>,
+    favicon_bytes: Option<&Arc<[u8]>>,
+) -> Retained<NSView> {
     let container = NSView::new(mtm);
     container.setTranslatesAutoresizingMaskIntoConstraints(false);
     container
@@ -7445,8 +7788,7 @@ fn project_icon_tile(
         let _: () = msg_send![&*container, setAccessibilityRole: &*NSString::from_str("AXImage")];
     }
     container.setAccessibilityLabel(Some(&NSString::from_str(&format!(
-        "{project_name}, {}",
-        state.label()
+        "{project_name}, {status_label}"
     ))));
 
     let tile = NSBox::new(mtm);
@@ -7533,10 +7875,6 @@ fn project_icon_tile(
     dot.setCornerRadius(4.5);
     dot.setBorderWidth(1.5);
     dot.setBorderColor(&NSColor::windowBackgroundColor());
-    let dot_color = match state {
-        SessionState::Ready => NSColor::systemGreenColor(),
-        SessionState::NotListening | SessionState::Unverified => NSColor::systemOrangeColor(),
-    };
     dot.setFillColor(&dot_color);
     dot.setTranslatesAutoresizingMaskIntoConstraints(false);
     container.addSubview(&dot);
@@ -8025,6 +8363,7 @@ mod tests {
                     plain_row(SessionState::Unverified),
                     plain_row(SessionState::Unverified),
                 ],
+                inactive: Vec::new(),
                 discovery: crate::model::Discovery::default(),
                 observed_at_ms: 0,
             }),
@@ -8485,6 +8824,7 @@ mod tests {
 
         let make_snapshot = |s: SessionView| Snapshot {
             sessions: vec![s],
+            inactive: Vec::new(),
             discovery: crate::model::Discovery::default(),
             observed_at_ms: 0,
         };
@@ -8517,6 +8857,7 @@ mod tests {
 
         let duplicated = Snapshot {
             sessions: vec![session.clone(), session],
+            inactive: Vec::new(),
             discovery: crate::model::Discovery::default(),
             observed_at_ms: 0,
         };
@@ -9018,6 +9359,7 @@ mod tests {
         });
         state.refresh.snapshot = Some(crate::Snapshot {
             sessions: vec![cli_session],
+            inactive: Vec::new(),
             discovery: crate::Discovery::default(),
             observed_at_ms: 0,
         });

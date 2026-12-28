@@ -91,6 +91,7 @@ fn main() {
     stopped.service = Some("api".to_string());
     let snapshot = Snapshot {
         sessions: vec![main, fix, docs, stopped],
+        inactive: Vec::new(),
         discovery: Discovery {
             listener_scan_complete: true,
             ..Discovery::default()
@@ -110,6 +111,7 @@ fn main() {
                 )
             })
             .collect(),
+        inactive: Vec::new(),
         discovery: snapshot.discovery,
         observed_at_ms: now,
     };
@@ -143,6 +145,7 @@ fn main() {
     });
     let crowded = Snapshot {
         sessions: vec![crowded_row],
+        inactive: Vec::new(),
         discovery: snapshot.discovery,
         observed_at_ms: now,
     };
@@ -179,11 +182,13 @@ fn main() {
                 row
             })
             .collect(),
+        inactive: Vec::new(),
         discovery: snapshot.discovery,
         observed_at_ms: now,
     };
     let empty = Snapshot {
         sessions: Vec::new(),
+        inactive: Vec::new(),
         discovery: snapshot.discovery,
         observed_at_ms: now,
     };

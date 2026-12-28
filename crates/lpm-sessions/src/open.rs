@@ -746,6 +746,7 @@ mod tests {
     fn snapshot(sessions: Vec<SessionView>) -> Snapshot {
         Snapshot {
             sessions,
+            inactive: Vec::new(),
             discovery: Discovery::default(),
             observed_at_ms: 0,
         }

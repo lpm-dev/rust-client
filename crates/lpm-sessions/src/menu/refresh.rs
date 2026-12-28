@@ -83,6 +83,15 @@ impl RefreshState {
                 } else {
                     rows_changed = self.snapshot.as_ref().is_none_or(|previous| {
                         previous.sessions != snapshot.sessions
+                            || previous.inactive != snapshot.inactive
+                            || previous
+                                .inactive
+                                .iter()
+                                .zip(&snapshot.inactive)
+                                .any(|(a, b)| {
+                                    a.status_text(previous.observed_at_ms)
+                                        != b.status_text(snapshot.observed_at_ms)
+                                })
                             || previous.discovery != snapshot.discovery
                     });
                     self.snapshot = Some(snapshot);
@@ -158,6 +167,7 @@ mod tests {
         };
         Snapshot {
             sessions: vec![session; sessions],
+            inactive: Vec::new(),
             discovery: Discovery {
                 listener_scan_complete: true,
                 skipped_records: usize::from(!complete),
