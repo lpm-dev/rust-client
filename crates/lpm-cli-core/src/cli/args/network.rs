@@ -290,8 +290,29 @@ pub(crate) enum SessionsAction {
         /// The session's ID, or at least its first 4 characters.
         id: String,
     },
+    /// Start the macOS menu bar item in the background without opening its popover.
+    Start,
+    /// Manage starting the macOS menu bar item automatically at login.
+    Autostart {
+        /// Action: status, on, or off.
+        #[arg(value_enum, default_value_t = SessionsAutostartAction::Status)]
+        action: SessionsAutostartAction,
+        /// Also start the menu bar item quietly when enabling autostart.
+        #[arg(long)]
+        start: bool,
+    },
     /// Close the Sessions menu. Dev servers keep running.
     Quit,
+}
+
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SessionsAutostartAction {
+    /// Show whether Start at login is enabled.
+    Status,
+    /// Enable Start at login for the macOS menu bar item.
+    On,
+    /// Disable Start at login for the macOS menu bar item.
+    Off,
 }
 
 #[derive(Args)]

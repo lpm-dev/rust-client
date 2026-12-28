@@ -24,3 +24,124 @@ pub use model::{
     observe_fast, recompute_titles, snapshot, snapshot_and_prune, snapshot_of,
     snapshot_with_labels,
 };
+
+/// Resolves the live `lpm` executable on disk for subprocesses spawned by a
+/// long-lived menu bar process.
+///
+/// Prefers `std::env::current_exe()` canonicalized, falling back to the
+/// standalone bundle / bin path under `root` when the running binary was
+/// replaced and its previous bundle deleted during an upgrade (e.g. when a
+/// menu with active tunnels stayed open across `lpm self-update`).
+pub fn resolve_live_executable(
+    root: Option<&lpm_common::LpmRoot>,
+) -> std::io::Result<std::path::PathBuf> {
+    let current = std::env::current_exe();
+    if let Ok(ref exe) = current {
+        if let Ok(canonical) = std::fs::canonicalize(exe)
+            && canonical.is_file()
+        {
+            return Ok(canonical);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(stripped) = exe.to_str().and_then(|s| s.strip_suffix(" (deleted)"))
+            && let Ok(canonical) = std::fs::canonicalize(stripped)
+            && canonical.is_file()
+        {
+            return Ok(canonical);
+        }
+    }
+
+    let owned_root = if root.is_none() {
+        lpm_common::LpmRoot::from_env().ok()
+    } else {
+        None
+    };
+    if let Some(home) = root.or(owned_root.as_ref())
+        && let Some(fallback) = fallback_executable_in_home(home.root())
+    {
+        return Ok(fallback);
+    }
+
+    match current {
+        Ok(exe) => std::fs::canonicalize(exe),
+        Err(error) => Err(error),
+    }
+}
+
+/// Checks standard install paths inside `lpm_home` for a live, owner-controlled
+/// executable.
+fn fallback_executable_in_home(lpm_home: &std::path::Path) -> Option<std::path::PathBuf> {
+    let candidates = [
+        #[cfg(target_os = "macos")]
+        lpm_home
+            .join("libexec")
+            .join("LPM CLI.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("lpm-rs"),
+        #[cfg(unix)]
+        lpm_home.join("bin").join("lpm"),
+        #[cfg(windows)]
+        lpm_home.join("bin").join("lpm.exe"),
+    ];
+
+    for candidate in candidates {
+        let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+            continue;
+        };
+        let Ok(metadata) = std::fs::metadata(&canonical) else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+            let euid = unsafe { libc::geteuid() };
+            if metadata.uid() != euid || metadata.mode() & 0o022 != 0 {
+                continue;
+            }
+        }
+        return Some(canonical);
+    }
+    None
+}
+
+#[cfg(test)]
+mod executable_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_executable_prefers_owner_controlled_binary_and_rejects_world_writable() {
+        let temp = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "macos")]
+        let target = temp
+            .path()
+            .join("libexec")
+            .join("LPM CLI.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("lpm-rs");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let target = temp.path().join("bin").join("lpm");
+        #[cfg(windows)]
+        let target = temp.path().join("bin").join("lpm.exe");
+
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, b"#!/bin/sh\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(fallback_executable_in_home(temp.path()), None);
+
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let resolved = fallback_executable_in_home(temp.path()).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&target).unwrap());
+    }
+}

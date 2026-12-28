@@ -165,6 +165,10 @@ pub fn monotonic_now() -> Option<Duration> {
     })
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 /// The menu's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
@@ -178,6 +182,9 @@ pub struct Reply {
     pub pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Number of menubar-managed tunnels currently live in this menu process.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub active_tunnels: u32,
 }
 
 /// What the menu says about itself in every reply.
@@ -185,6 +192,31 @@ pub struct Reply {
 pub struct MenuIdentity {
     pub version: String,
     pub build: Option<String>,
+    pub active_tunnels: Option<std::sync::Arc<std::sync::atomic::AtomicU32>>,
+}
+
+impl MenuIdentity {
+    pub fn new(version: impl Into<String>, build: Option<String>) -> Self {
+        Self {
+            version: version.into(),
+            build,
+            active_tunnels: None,
+        }
+    }
+
+    pub fn with_active_tunnels(
+        mut self,
+        active_tunnels: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    ) -> Self {
+        self.active_tunnels = Some(active_tunnels);
+        self
+    }
+
+    fn active_tunnels_count(&self) -> u32 {
+        self.active_tunnels.as_ref().map_or(0, |counter| {
+            counter.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
 }
 
 /// The menu's end of the socket, holding its lifetime lock.
@@ -535,6 +567,7 @@ fn answer(
             build: identity.build.clone(),
             pid: std::process::id(),
             error: result.err(),
+            active_tunnels: identity.active_tunnels_count(),
         },
         Instant::now() + IO_TIMEOUT,
     );
@@ -765,10 +798,7 @@ mod tests {
     use super::*;
 
     fn identity(version: &str) -> MenuIdentity {
-        MenuIdentity {
-            version: version.to_string(),
-            build: Some("build-a".to_string()),
-        }
+        MenuIdentity::new(version, Some("build-a".to_string()))
     }
 
     fn paths(temp: &Path) -> MenuPaths {

@@ -3,12 +3,16 @@
 //! loads AppKit only in that process.
 
 mod app;
+pub mod autostart;
 mod launch;
 mod main_queue;
 mod refresh;
 mod watch;
 
-pub use launch::{LaunchOutcome, MENU_ARGUMENT, launch_or_reveal, quit};
+pub use launch::{
+    HandOverOutcome, LaunchOutcome, MENU_ARGUMENT, StartOutcome, hand_over_if_running,
+    launch_or_reveal, quit, start_quiet,
+};
 
 use crate::control::{self, ControlServer, MenuPaths, Operation};
 use lpm_common::LpmRoot;
@@ -19,26 +23,33 @@ pub const VERSION: &str = match option_env!("LPM_BUILD_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
+/// What tells `executable` from another build of the same version, such as a
+/// nightly: a digest of its real path, size and modification time.
+pub fn build_identity_for_path(executable: &std::path::Path) -> Option<String> {
+    use sha2::Digest as _;
+
+    let executable = std::fs::canonicalize(executable).ok()?;
+    let metadata = std::fs::metadata(&executable).ok()?;
+    let modified = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    let mut digest = sha2::Sha256::new();
+    digest.update(executable.as_os_str().as_encoded_bytes());
+    digest.update(metadata.len().to_le_bytes());
+    digest.update(modified.as_nanos().to_le_bytes());
+    Some(hex::encode(&digest.finalize()[..8]))
+}
+
 /// What tells this executable from another build of the same version, such
 /// as a nightly: a digest of its real path, size and modification time.
 pub fn build_identity() -> Option<&'static str> {
     static IDENTITY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     IDENTITY
         .get_or_init(|| {
-            use sha2::Digest as _;
-
-            let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
-            let metadata = std::fs::metadata(&executable).ok()?;
-            let modified = metadata
-                .modified()
-                .ok()?
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?;
-            let mut digest = sha2::Sha256::new();
-            digest.update(executable.as_os_str().as_encoded_bytes());
-            digest.update(metadata.len().to_le_bytes());
-            digest.update(modified.as_nanos().to_le_bytes());
-            Some(hex::encode(&digest.finalize()[..8]))
+            let executable = std::env::current_exe().ok()?;
+            build_identity_for_path(&executable)
         })
         .as_deref()
 }
@@ -72,10 +83,15 @@ pub fn run_child() -> i32 {
         return 1;
     }
     let paths = MenuPaths::for_root(&root);
-    match take_over_or_reveal(&paths) {
+    let quiet = launch::is_quiet_start();
+    match take_over_or_reveal(&paths, quiet) {
         Ok(TakeOver::Serving(server)) => app::run(mtm, root, server, ready),
         Ok(TakeOver::Revealed) => {
             ready.revealed();
+            0
+        }
+        Ok(TakeOver::AlreadyRunning) => {
+            ready.running();
             0
         }
         Ok(TakeOver::OtherBuild) => {
@@ -99,6 +115,8 @@ enum TakeOver {
     Serving(ControlServer),
     /// A menu of this build already ran and showed itself.
     Revealed,
+    /// A menu of this build already ran; quiet start left the popover closed.
+    AlreadyRunning,
     /// A menu of another build took the lock first; the launcher hands it
     /// over.
     OtherBuild,
@@ -107,17 +125,28 @@ enum TakeOver {
 /// The lock and socket for a new menu, unless a running menu answers
 /// instead. A running menu that doesn't answer or hangs up may be exiting,
 /// so the lock is tried again until it frees or the menu answers.
-fn take_over_or_reveal(paths: &MenuPaths) -> Result<TakeOver, String> {
+fn take_over_or_reveal(paths: &MenuPaths, quiet: bool) -> Result<TakeOver, String> {
     let deadline = std::time::Instant::now() + WINNER_ANSWER_TIMEOUT;
+    let operation = if quiet {
+        Operation::Hello
+    } else {
+        Operation::Reveal
+    };
     loop {
         if let Some(server) = ControlServer::bind(paths)
             .map_err(|error| format!("could not take the Sessions menu lock: {error}"))?
         {
             return Ok(TakeOver::Serving(server));
         }
-        match control::request(paths, Operation::Reveal) {
+        match control::request(paths, operation) {
             Ok(Some(reply)) if !launch::compatible(&reply) => return Ok(TakeOver::OtherBuild),
-            Ok(Some(reply)) if reply.ok => return Ok(TakeOver::Revealed),
+            Ok(Some(reply)) if reply.ok => {
+                return Ok(if quiet {
+                    TakeOver::AlreadyRunning
+                } else {
+                    TakeOver::Revealed
+                });
+            }
             Ok(Some(reply)) => {
                 return Err(format!(
                     "the running Sessions menu could not show itself: {}",

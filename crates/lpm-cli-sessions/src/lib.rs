@@ -25,6 +25,14 @@ pub struct WaitOptions<'a> {
     pub timeout_secs: u64,
 }
 
+/// Action for `lpm sessions autostart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutostartAction {
+    Status,
+    On,
+    Off,
+}
+
 /// What `lpm sessions` was asked to do.
 pub enum Request<'a> {
     /// `lpm sessions`: the menu on a macOS desktop, the list elsewhere.
@@ -34,6 +42,11 @@ pub enum Request<'a> {
     },
     Wait(WaitOptions<'a>),
     Open(&'a str),
+    Start,
+    Autostart {
+        action: AutostartAction,
+        start: bool,
+    },
     Quit,
 }
 
@@ -45,8 +58,70 @@ pub fn run(request: Request<'_>, json: bool) -> Result<(), LpmError> {
         Request::List { worktree } => list(&root, worktree, json),
         Request::Wait(options) => wait(&root, options, json),
         Request::Open(id) => open(&root, id, json),
+        Request::Start => start(&root, json),
+        Request::Autostart { action, start } => autostart(&root, action, start, json),
         Request::Quit => quit(&root, json),
     }
+}
+
+/// Refreshes the LaunchAgent executable path (if autostart is enabled) and
+/// hands over a running menu bar process to the newly installed binary after a
+/// successful `lpm self-update`.
+///
+/// Best-effort: never fails the already-succeeded self-update.
+#[cfg(target_os = "macos")]
+pub fn refresh_after_self_update(exe_before_update: Option<&Path>, json: bool) {
+    let Ok(root) = LpmRoot::from_env() else {
+        return;
+    };
+    let Some(new_exe) = resolve_post_update_executable(&root, exe_before_update) else {
+        return;
+    };
+    let _ = lpm_sessions::menu::autostart::refresh_if_enabled(&root, Some(&new_exe));
+    if !desktop::graphical_login_session() {
+        return;
+    }
+    if let Ok(lpm_sessions::menu::HandOverOutcome::DeferredActiveTunnels(count)) =
+        lpm_sessions::menu::hand_over_if_running(&root, &new_exe)
+        && !json
+    {
+        let noun = if count == 1 { "tunnel" } else { "tunnels" };
+        eprintln!(
+            "    {}",
+            install_ui::dim(&format!(
+                "Sessions menu kept running ({count} active {noun}); run `lpm sessions` when ready to switch to the new version."
+            ))
+        );
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn refresh_after_self_update(_exe_before_update: Option<&Path>, _json: bool) {}
+
+#[cfg(target_os = "macos")]
+fn resolve_post_update_executable(
+    root: &LpmRoot,
+    exe_before_update: Option<&Path>,
+) -> Option<PathBuf> {
+    let bundle_exe = root
+        .root()
+        .join("libexec")
+        .join("LPM CLI.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("lpm-rs");
+    if let Ok(canonical) = std::fs::canonicalize(&bundle_exe)
+        && canonical.is_file()
+    {
+        return Some(canonical);
+    }
+    if let Some(before) = exe_before_update
+        && let Ok(canonical) = std::fs::canonicalize(before)
+        && canonical.is_file()
+    {
+        return Some(canonical);
+    }
+    lpm_sessions::resolve_live_executable(Some(root)).ok()
 }
 
 /// The menu process `lpm sessions` starts. Returns its exit code.
@@ -551,6 +626,238 @@ fn open(root: &LpmRoot, selector: &str, json: bool) -> Result<(), LpmError> {
         install_ui::done_untrusted(&format!("Opened {url}"));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum StartStatus {
+    Started,
+    AlreadyRunning,
+    Restarted,
+    DeferredActiveTunnels(u32),
+    SkippedNonDesktop,
+    Unsupported,
+}
+
+impl StartStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::AlreadyRunning => "already_running",
+            Self::Restarted => "restarted",
+            Self::DeferredActiveTunnels(_) => "deferred_active_tunnels",
+            Self::SkippedNonDesktop => "skipped_non_desktop",
+            Self::Unsupported => "unsupported",
+        }
+    }
+
+    fn active_tunnels(self) -> Option<u32> {
+        match self {
+            Self::DeferredActiveTunnels(count) => Some(count),
+            _ => None,
+        }
+    }
+}
+
+fn start_menu_quiet(root: &LpmRoot) -> Result<StartStatus, LpmError> {
+    #[cfg(target_os = "macos")]
+    {
+        if !desktop::graphical_login_session() {
+            return Ok(StartStatus::SkippedNonDesktop);
+        }
+        let outcome = lpm_sessions::menu::start_quiet(root)?;
+        Ok(match outcome {
+            lpm_sessions::menu::StartOutcome::Started => StartStatus::Started,
+            lpm_sessions::menu::StartOutcome::AlreadyRunning => StartStatus::AlreadyRunning,
+            lpm_sessions::menu::StartOutcome::Restarted => StartStatus::Restarted,
+            lpm_sessions::menu::StartOutcome::DeferredActiveTunnels(count) => {
+                StartStatus::DeferredActiveTunnels(count)
+            }
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = root;
+        Ok(StartStatus::Unsupported)
+    }
+}
+
+fn start(root: &LpmRoot, json: bool) -> Result<(), LpmError> {
+    let status = start_menu_quiet(root)?;
+    if json {
+        let mut doc = json!({
+            "schema_version": SESSIONS_SCHEMA_VERSION,
+            "success": true,
+            "command": "sessions start",
+            "status": status.as_str(),
+        });
+        if let Some(count) = status.active_tunnels() {
+            doc["active_tunnels"] = json!(count);
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&doc).map_err(LpmError::from)?
+        );
+        return Ok(());
+    }
+    match status {
+        StartStatus::Started => install_ui::done("LPM Sessions is in the menu bar."),
+        StartStatus::AlreadyRunning => {
+            install_ui::done("LPM Sessions is already running in the menu bar.");
+        }
+        StartStatus::Restarted => {
+            install_ui::done("LPM Sessions was updated in the menu bar.");
+        }
+        StartStatus::DeferredActiveTunnels(count) => {
+            let noun = if count == 1 { "tunnel" } else { "tunnels" };
+            install_ui::done_untrusted(&format!(
+                "LPM Sessions kept running ({count} active {noun}). Run `lpm sessions` when ready to switch to the new version."
+            ));
+        }
+        StartStatus::SkippedNonDesktop => {
+            install_ui::done(
+                "Skipped starting the Sessions menu: no macOS graphical login session.",
+            );
+        }
+        StartStatus::Unsupported => {
+            install_ui::done("The Sessions menu runs only on macOS. Run `lpm sessions list`.");
+        }
+    }
+    Ok(())
+}
+
+fn autostart(
+    root: &LpmRoot,
+    action: AutostartAction,
+    also_start: bool,
+    json: bool,
+) -> Result<(), LpmError> {
+    if also_start && action != AutostartAction::On {
+        return Err(LpmError::Sessions(
+            "`--start` can only be used with `lpm sessions autostart on`".to_string(),
+        ));
+    }
+
+    let action_name = match action {
+        AutostartAction::Status => "status",
+        AutostartAction::On => "on",
+        AutostartAction::Off => "off",
+    };
+
+    #[cfg(target_os = "macos")]
+    {
+        let status = match action {
+            AutostartAction::Status => lpm_sessions::menu::autostart::status(root)?,
+            AutostartAction::On => lpm_sessions::menu::autostart::enable(root, None)?,
+            AutostartAction::Off => lpm_sessions::menu::autostart::disable(root)?,
+        };
+        let menu_status = if also_start {
+            Some(start_menu_quiet(root)?)
+        } else {
+            None
+        };
+
+        if json {
+            let mut doc = json!({
+                "schema_version": SESSIONS_SCHEMA_VERSION,
+                "success": true,
+                "command": "sessions autostart",
+                "action": action_name,
+                "supported": true,
+                "enabled": status.enabled,
+                "label": status.label,
+                "plist_path": status.plist_path.display().to_string(),
+                "executable": status.executable.as_ref().map(|p| p.display().to_string()),
+            });
+            if let Some(menu) = menu_status {
+                doc["menu_status"] = json!(menu.as_str());
+                if let Some(count) = menu.active_tunnels() {
+                    doc["active_tunnels"] = json!(count);
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&doc).map_err(LpmError::from)?
+            );
+            return Ok(());
+        }
+
+        match action {
+            AutostartAction::Status => {
+                if status.enabled {
+                    install_ui::done_untrusted(&format!(
+                        "Start at login is enabled ({}).",
+                        status.plist_path.display()
+                    ));
+                } else {
+                    install_ui::done(
+                        "Start at login is disabled. Run `lpm sessions autostart on` to enable it.",
+                    );
+                }
+            }
+            AutostartAction::On => match menu_status {
+                Some(
+                    StartStatus::Started | StartStatus::Restarted | StartStatus::AlreadyRunning,
+                ) => {
+                    install_ui::done(
+                        "LPM Sessions is in the menu bar and set to start at login. Disable anytime with `lpm sessions autostart off`.",
+                    );
+                }
+                Some(StartStatus::DeferredActiveTunnels(count)) => {
+                    let noun = if count == 1 { "tunnel" } else { "tunnels" };
+                    install_ui::done_untrusted(&format!(
+                        "Start at login is enabled. Existing menu kept running ({count} active {noun}); run `lpm sessions` when ready to switch versions."
+                    ));
+                }
+                Some(StartStatus::SkippedNonDesktop) | Some(StartStatus::Unsupported) => {
+                    install_ui::done(
+                        "Start at login is enabled. LPM Sessions will appear in the menu bar at your next desktop login.",
+                    );
+                }
+                None => {
+                    install_ui::done(
+                        "Start at login is enabled for LPM Sessions. Disable anytime with `lpm sessions autostart off`.",
+                    );
+                }
+            },
+            AutostartAction::Off => {
+                install_ui::done(
+                    "Start at login is disabled for LPM Sessions. Re-enable anytime with `lpm sessions autostart on`.",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = root;
+        if action == AutostartAction::On {
+            return Err(LpmError::Sessions(
+                "Start at login is only supported on macOS.".to_string(),
+            ));
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "schema_version": SESSIONS_SCHEMA_VERSION,
+                    "success": true,
+                    "command": "sessions autostart",
+                    "action": action_name,
+                    "supported": false,
+                    "enabled": false,
+                    "label": Value::Null,
+                    "plist_path": Value::Null,
+                    "executable": Value::Null,
+                }))
+                .map_err(LpmError::from)?
+            );
+        } else {
+            install_ui::done("Start at login is only supported on macOS.");
+        }
+        Ok(())
+    }
 }
 
 fn quit(root: &LpmRoot, json: bool) -> Result<(), LpmError> {

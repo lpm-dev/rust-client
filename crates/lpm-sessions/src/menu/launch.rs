@@ -14,6 +14,13 @@ pub const MENU_ARGUMENT: &str = "internal-sessions-menu";
 /// Set by the launcher, so a menu started any other way never writes to a
 /// descriptor 3 it merely inherited.
 const READY_FD_VARIABLE: &str = "LPM_SESSIONS_READY_FD";
+/// Set by quiet launchers (`lpm sessions start`, `install.sh`, `self-update`)
+/// so a concurrent start never reveals an already-running menu's popover.
+const QUIET_START_VARIABLE: &str = "LPM_SESSIONS_QUIET_START";
+
+pub(super) fn is_quiet_start() -> bool {
+    std::env::var_os(QUIET_START_VARIABLE).is_some_and(|value| value == "1")
+}
 
 /// A first launch can wait on Gatekeeper and on AppKit loading.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -31,11 +38,193 @@ pub enum LaunchOutcome {
     Revealed,
 }
 
+/// What `lpm sessions start` (quiet background start) found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartOutcome {
+    /// A new menu started and its icon is in the menu bar.
+    Started,
+    /// This build's menu was already running; the popover was left closed.
+    AlreadyRunning,
+    /// Another build's menu was closed and replaced with this build.
+    Restarted,
+    /// Another build's menu is running with active managed tunnels, so it was
+    /// left running.
+    DeferredActiveTunnels(u32),
+}
+
+/// What a post-upgrade handover (`lpm self-update`) found or did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandOverOutcome {
+    /// No menu was running, so nothing was started.
+    NotRunning,
+    /// The running menu already runs the target executable.
+    AlreadyCurrent,
+    /// The older menu was closed and replaced with the target executable.
+    Restarted,
+    /// The running menu has active managed tunnels, so it was left running.
+    DeferredActiveTunnels(u32),
+}
+
 /// Shows the running menu for `root`, or starts one. A menu from another
 /// CLI version is closed first, so an upgrade takes over; dev sessions are
 /// not affected either way.
 pub fn launch_or_reveal(root: &LpmRoot) -> Result<LaunchOutcome, LpmError> {
-    show_or_start(&MenuPaths::for_root(root), || start(root))
+    show_or_start(&MenuPaths::for_root(root), || start(root, false))
+}
+
+/// Starts the menu for `root` without popping open the popover. If this
+/// build's menu is already running, leaves it untouched. If another build's
+/// menu is running with no active tunnels, hands it over to this build; if it
+/// has active tunnels, leaves it running.
+pub fn start_quiet(root: &LpmRoot) -> Result<StartOutcome, LpmError> {
+    let executable = crate::resolve_live_executable(Some(root))?;
+    start_quiet_with(&MenuPaths::for_root(root), || {
+        start_executable(root, &executable, true)
+    })
+}
+
+/// If a menu is currently running for `root` from a different build than
+/// `new_executable` and has no active managed tunnels, closes it and starts
+/// `new_executable`'s menu quietly. Does nothing if no menu is running.
+pub fn hand_over_if_running(
+    root: &LpmRoot,
+    new_executable: &std::path::Path,
+) -> Result<HandOverOutcome, LpmError> {
+    let new_exe = std::fs::canonicalize(new_executable)?;
+    let target_build = super::build_identity_for_path(&new_exe);
+    hand_over_if_running_with(&MenuPaths::for_root(root), target_build.as_deref(), || {
+        start_executable(root, &new_exe, true)
+    })
+}
+
+fn start_quiet_with(
+    paths: &MenuPaths,
+    mut start_fn: impl FnMut() -> Result<Shown, LpmError>,
+) -> Result<StartOutcome, LpmError> {
+    let mut handovers_left = HANDOVER_ATTEMPTS;
+    let mut replaced_older = false;
+    for _ in 0..=HANDOVER_ATTEMPTS {
+        match control::request(paths, Operation::Hello) {
+            Ok(Some(reply)) if compatible(&reply) => {
+                return Ok(if replaced_older {
+                    StartOutcome::Restarted
+                } else {
+                    StartOutcome::AlreadyRunning
+                });
+            }
+            Ok(Some(reply)) if reply.active_tunnels > 0 => {
+                return Ok(StartOutcome::DeferredActiveTunnels(reply.active_tunnels));
+            }
+            Ok(Some(reply)) => {
+                replaced_older = true;
+                match settle_quiet(paths, reply, &mut handovers_left)? {
+                    QuietSettled::ThisBuild => return Ok(StartOutcome::Restarted),
+                    QuietSettled::DeferredActiveTunnels(count) => {
+                        return Ok(StartOutcome::DeferredActiveTunnels(count));
+                    }
+                    QuietSettled::NoneRunning => {}
+                }
+            }
+            Ok(None) => {}
+            Err(error) if control::hung_up(&error) => {}
+            Err(error) => return Err(error),
+        }
+        match start_fn()? {
+            Shown::Ours(LaunchOutcome::Started) => {
+                return Ok(if replaced_older {
+                    StartOutcome::Restarted
+                } else {
+                    StartOutcome::Started
+                });
+            }
+            Shown::Ours(LaunchOutcome::Revealed) => {
+                return Ok(if replaced_older {
+                    StartOutcome::Restarted
+                } else {
+                    StartOutcome::AlreadyRunning
+                });
+            }
+            Shown::OtherBuild | Shown::Gone => {}
+        }
+    }
+    Err(LpmError::Sessions(
+        "the Sessions menu kept changing while it was being started; run `lpm sessions` again"
+            .to_string(),
+    ))
+}
+
+enum QuietSettled {
+    NoneRunning,
+    ThisBuild,
+    DeferredActiveTunnels(u32),
+}
+
+fn settle_quiet(
+    paths: &MenuPaths,
+    mut incumbent: control::Reply,
+    handovers_left: &mut usize,
+) -> Result<QuietSettled, LpmError> {
+    loop {
+        if compatible(&incumbent) {
+            return Ok(QuietSettled::ThisBuild);
+        }
+        if incumbent.active_tunnels > 0 {
+            return Ok(QuietSettled::DeferredActiveTunnels(
+                incumbent.active_tunnels,
+            ));
+        }
+        if *handovers_left == 0 {
+            return Err(other_version_did_not_close());
+        }
+        *handovers_left -= 1;
+        match hand_over(paths, incumbent.pid)? {
+            HandOver::Closed => return Ok(QuietSettled::NoneRunning),
+            HandOver::Replaced => return Ok(QuietSettled::ThisBuild),
+            HandOver::Superseded(reply) => incumbent = reply,
+        }
+    }
+}
+
+fn hand_over_if_running_with(
+    paths: &MenuPaths,
+    target_build: Option<&str>,
+    mut start_fn: impl FnMut() -> Result<Shown, LpmError>,
+) -> Result<HandOverOutcome, LpmError> {
+    let reply = match control::request(paths, Operation::Hello) {
+        Ok(Some(reply)) => reply,
+        Ok(None) => return Ok(HandOverOutcome::NotRunning),
+        Err(error) if control::hung_up(&error) => return Ok(HandOverOutcome::NotRunning),
+        Err(error) => return Err(error),
+    };
+    if target_build.is_some() && reply.build.as_deref() == target_build {
+        return Ok(HandOverOutcome::AlreadyCurrent);
+    }
+    if reply.active_tunnels > 0 {
+        return Ok(HandOverOutcome::DeferredActiveTunnels(reply.active_tunnels));
+    }
+    match close(paths, Some(reply.pid))? {
+        Closing::NoneOpen | Closing::Closed => {}
+        Closing::Replaced => {
+            if target_build.is_some() && super::build_identity() == target_build {
+                return Ok(HandOverOutcome::AlreadyCurrent);
+            }
+        }
+        Closing::Superseded(next) => {
+            if target_build.is_some() && next.build.as_deref() == target_build {
+                return Ok(HandOverOutcome::AlreadyCurrent);
+            }
+            if next.active_tunnels > 0 {
+                return Ok(HandOverOutcome::DeferredActiveTunnels(next.active_tunnels));
+            }
+            let _ = close(paths, Some(next.pid))?;
+        }
+    }
+    match start_fn()? {
+        Shown::Ours(_) => Ok(HandOverOutcome::Restarted),
+        Shown::OtherBuild | Shown::Gone => Err(LpmError::Sessions(
+            "the Sessions menu did not settle on the updated version".to_string(),
+        )),
+    }
 }
 
 /// How many menus of other builds one launch hands over: the one that
@@ -234,10 +423,19 @@ fn close(paths: &MenuPaths, only: Option<u32>) -> Result<Closing, LpmError> {
     ))
 }
 
-fn start(root: &LpmRoot) -> Result<Shown, LpmError> {
+fn start(root: &LpmRoot, quiet: bool) -> Result<Shown, LpmError> {
     // Through a symlink macOS doesn't treat the process as part of the app
     // bundle, so the menu runs from the executable's real path.
     let executable = std::env::current_exe()?.canonicalize()?;
+    start_executable(root, &executable, quiet)
+}
+
+fn start_executable(
+    root: &LpmRoot,
+    executable: &std::path::Path,
+    quiet: bool,
+) -> Result<Shown, LpmError> {
+    let executable = executable.canonicalize()?;
     let (reader, writer) = pipe()?;
     let mut command = std::process::Command::new(&executable);
     command
@@ -267,6 +465,9 @@ fn start(root: &LpmRoot) -> Result<Shown, LpmError> {
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .env("LPM_HOME", root.root())
         .env(READY_FD_VARIABLE, READY_FD.to_string());
+    if quiet {
+        command.env(QUIET_START_VARIABLE, "1");
+    }
     // Descriptors this process holds without close-on-exec, such as a task
     // runner's pipes, would otherwise stay open in a menu that runs for days.
     detach_with_handshake(
@@ -284,7 +485,7 @@ fn start(root: &LpmRoot) -> Result<Shown, LpmError> {
     let answer = read_answer(reader, HANDSHAKE_TIMEOUT);
     match answer.as_deref() {
         Some("READY") => Ok(Shown::Ours(LaunchOutcome::Started)),
-        Some("REVEALED") => {
+        Some("REVEALED") | Some("RUNNING") => {
             let _ = child.wait();
             Ok(Shown::Ours(LaunchOutcome::Revealed))
         }
@@ -483,6 +684,10 @@ impl ReadySignal {
         self.send("REVEALED");
     }
 
+    pub(super) fn running(&mut self) {
+        self.send("RUNNING");
+    }
+
     /// The running menu that answered is another build's.
     pub(super) fn other_build(&mut self) {
         self.send("OTHER");
@@ -605,10 +810,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .serve(
-                control::MenuIdentity {
-                    version: "1".to_string(),
-                    build: None,
-                },
+                control::MenuIdentity::new("1", None),
                 move |request: control::Asked| {
                     let _ = asked.send(request.operation);
                     Ok(())
@@ -647,10 +849,10 @@ mod tests {
             .unwrap()
             .unwrap()
             .serve(
-                control::MenuIdentity {
-                    version: super::super::VERSION.to_string(),
-                    build: super::super::build_identity().map(str::to_owned),
-                },
+                control::MenuIdentity::new(
+                    super::super::VERSION,
+                    super::super::build_identity().map(str::to_owned),
+                ),
                 move |request: control::Asked| {
                     let _ = asked.send(request.operation);
                     Ok(())
@@ -678,10 +880,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .serve(
-                control::MenuIdentity {
-                    version: version.to_string(),
-                    build: None,
-                },
+                control::MenuIdentity::new(version, None),
                 move |request: control::Asked| {
                     if request.operation == Operation::Quit {
                         let _ = quit.send(());
@@ -753,7 +952,7 @@ mod tests {
         let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
         let exiting = exiting_menu(&paths, Duration::from_millis(300));
 
-        let taken = super::super::take_over_or_reveal(&paths);
+        let taken = super::super::take_over_or_reveal(&paths, false);
 
         assert!(
             matches!(taken, Ok(super::super::TakeOver::Serving(_))),
@@ -775,7 +974,7 @@ mod tests {
         assert!(matches!(reveal(&paths), Ok(Shown::OtherBuild)));
         assert!(
             matches!(
-                super::super::take_over_or_reveal(&paths),
+                super::super::take_over_or_reveal(&paths, false),
                 Ok(super::super::TakeOver::OtherBuild)
             ),
             "a menu starting up took another build's menu for its own"
@@ -826,10 +1025,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .serve(
-                control::MenuIdentity {
-                    version: "0.0.2-third".to_string(),
-                    build: None,
-                },
+                control::MenuIdentity::new("0.0.2-third", None),
                 move |request: control::Asked| {
                     if request.operation == Operation::Quit {
                         let _ = quit.send(());
@@ -849,6 +1045,7 @@ mod tests {
             build: None,
             pid: std::process::id() + 1,
             error: None,
+            active_tunnels: 0,
         };
 
         let mut handovers_left = HANDOVER_ATTEMPTS;
@@ -897,10 +1094,10 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .serve(
-                        control::MenuIdentity {
-                            version: super::super::VERSION.to_string(),
-                            build: super::super::build_identity().map(str::to_owned),
-                        },
+                        control::MenuIdentity::new(
+                            super::super::VERSION,
+                            super::super::build_identity().map(str::to_owned),
+                        ),
                         move |request: control::Asked| {
                             let _ = asked.send(request.operation);
                             Ok(())
@@ -971,5 +1168,228 @@ mod tests {
 
         assert_eq!(read_answer(reader, Duration::from_millis(200)), None);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn start_quiet_leaves_compatible_running_menu_unrevealed() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let (asked, ops) = std::sync::mpsc::channel();
+        let _menu = control::ControlServer::bind(&paths)
+            .unwrap()
+            .unwrap()
+            .serve(
+                control::MenuIdentity::new(
+                    super::super::VERSION,
+                    super::super::build_identity().map(str::to_owned),
+                ),
+                move |request: control::Asked| {
+                    let _ = asked.send(request.operation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let mut starts = 0;
+        let outcome = start_quiet_with(&paths, || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, StartOutcome::AlreadyRunning);
+        assert_eq!(starts, 0);
+        assert!(!ops.try_iter().any(|op| op == Operation::Reveal));
+    }
+
+    #[test]
+    fn start_quiet_defers_handover_when_other_build_has_active_tunnels() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let (asked, ops) = std::sync::mpsc::channel();
+        let tunnels = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(2));
+        let _menu = control::ControlServer::bind(&paths)
+            .unwrap()
+            .unwrap()
+            .serve(
+                control::MenuIdentity::new("0.0.1-old", None).with_active_tunnels(tunnels),
+                move |request: control::Asked| {
+                    let _ = asked.send(request.operation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let mut starts = 0;
+        let outcome = start_quiet_with(&paths, || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, StartOutcome::DeferredActiveTunnels(2));
+        assert_eq!(starts, 0);
+        assert!(!ops.try_iter().any(|op| op == Operation::Quit));
+    }
+
+    #[test]
+    fn start_quiet_hands_over_other_build_without_active_tunnels() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let old = other_build_menu(&paths, "0.0.1-old");
+
+        let mut starts = 0;
+        let outcome = start_quiet_with(&paths, || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, StartOutcome::Restarted);
+        assert_eq!(starts, 1);
+        old.join().unwrap();
+    }
+
+    #[test]
+    fn hand_over_if_running_does_not_start_when_no_menu_is_running() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let mut starts = 0;
+
+        let outcome = hand_over_if_running_with(&paths, Some("new-build"), || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, HandOverOutcome::NotRunning);
+        assert_eq!(starts, 0);
+    }
+
+    #[test]
+    fn hand_over_if_running_skips_restart_when_build_is_already_current() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let (asked, ops) = std::sync::mpsc::channel();
+        let _menu = control::ControlServer::bind(&paths)
+            .unwrap()
+            .unwrap()
+            .serve(
+                control::MenuIdentity::new("0.92.0", Some("same-build".to_string())),
+                move |request: control::Asked| {
+                    let _ = asked.send(request.operation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let mut starts = 0;
+        let outcome = hand_over_if_running_with(&paths, Some("same-build"), || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, HandOverOutcome::AlreadyCurrent);
+        assert_eq!(starts, 0);
+        assert!(!ops.try_iter().any(|op| op == Operation::Quit));
+    }
+
+    #[test]
+    fn hand_over_if_running_defers_when_running_menu_has_active_tunnels() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let (asked, ops) = std::sync::mpsc::channel();
+        let tunnels = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
+        let _menu = control::ControlServer::bind(&paths)
+            .unwrap()
+            .unwrap()
+            .serve(
+                control::MenuIdentity::new("0.91.0", Some("old-build".to_string()))
+                    .with_active_tunnels(tunnels),
+                move |request: control::Asked| {
+                    let _ = asked.send(request.operation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let mut starts = 0;
+        let outcome = hand_over_if_running_with(&paths, Some("new-build"), || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, HandOverOutcome::DeferredActiveTunnels(1));
+        assert_eq!(starts, 0);
+        assert!(!ops.try_iter().any(|op| op == Operation::Quit));
+    }
+
+    #[test]
+    fn hand_over_if_running_replaces_stale_menu_without_active_tunnels() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let old = other_build_menu(&paths, "0.91.0");
+        let mut starts = 0;
+
+        let outcome = hand_over_if_running_with(&paths, Some("new-build"), || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, HandOverOutcome::Restarted);
+        assert_eq!(starts, 1);
+        old.join().unwrap();
+    }
+
+    #[test]
+    fn quiet_take_over_checks_hello_instead_of_revealing_running_menu() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let (asked, ops) = std::sync::mpsc::channel();
+        let _menu = control::ControlServer::bind(&paths)
+            .unwrap()
+            .unwrap()
+            .serve(
+                control::MenuIdentity::new(
+                    super::super::VERSION,
+                    super::super::build_identity().map(str::to_owned),
+                ),
+                move |request: control::Asked| {
+                    let _ = asked.send(request.operation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let taken = super::super::take_over_or_reveal(&paths, true);
+        assert!(matches!(taken, Ok(super::super::TakeOver::AlreadyRunning)));
+        assert!(!ops.try_iter().any(|op| op == Operation::Reveal));
     }
 }

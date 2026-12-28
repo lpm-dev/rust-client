@@ -300,6 +300,50 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
     assert_eq!(service.as_deref(), Some("api"));
     assert_eq!(session.as_deref(), Some("a1b2c3d4"));
     assert_eq!(timeout, 12);
+
+    let start = Cli::try_parse_from(["lpm", "sessions", "start", "--json"]).unwrap();
+    assert!(start.json);
+    assert!(matches!(
+        start.command,
+        Some(Commands::Sessions(network::SessionsArgs {
+            action: Some(network::SessionsAction::Start),
+        }))
+    ));
+
+    let autostart_default = Cli::try_parse_from(["lpm", "sessions", "autostart"]).unwrap();
+    assert!(matches!(
+        autostart_default.command,
+        Some(Commands::Sessions(network::SessionsArgs {
+            action: Some(network::SessionsAction::Autostart {
+                action: network::SessionsAutostartAction::Status,
+                start: false,
+            }),
+        }))
+    ));
+
+    let autostart_on =
+        Cli::try_parse_from(["lpm", "sessions", "autostart", "on", "--start", "--json"]).unwrap();
+    assert!(autostart_on.json);
+    assert!(matches!(
+        autostart_on.command,
+        Some(Commands::Sessions(network::SessionsArgs {
+            action: Some(network::SessionsAction::Autostart {
+                action: network::SessionsAutostartAction::On,
+                start: true,
+            }),
+        }))
+    ));
+
+    let autostart_off = Cli::try_parse_from(["lpm", "sessions", "autostart", "off"]).unwrap();
+    assert!(matches!(
+        autostart_off.command,
+        Some(Commands::Sessions(network::SessionsArgs {
+            action: Some(network::SessionsAction::Autostart {
+                action: network::SessionsAutostartAction::Off,
+                start: false,
+            }),
+        }))
+    ));
 }
 
 #[test]

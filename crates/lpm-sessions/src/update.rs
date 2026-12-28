@@ -138,7 +138,7 @@ fn evaluate_cached_update(
 /// Runs `<lpm> self-update --json` off the UI thread with a bounded timeout and
 /// parses the CLI JSON contract.
 pub fn run_self_update() -> SelfUpdateOutcome {
-    let exe = match std::env::current_exe().and_then(std::fs::canonicalize) {
+    let exe = match crate::resolve_live_executable(None) {
         Ok(exe) => exe,
         Err(error) => {
             return SelfUpdateOutcome::Failed(format!(

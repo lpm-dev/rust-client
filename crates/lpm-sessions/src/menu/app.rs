@@ -253,6 +253,10 @@ enum MainMessage {
     },
     StorePruned(Result<StorePruneResult, String>),
     LogoutFinished(LogoutOutcome),
+    AutostartToggled {
+        enabled: bool,
+        result: Result<(), String>,
+    },
     /// A checked preview URL, with when the check ran.
     Resolved(Result<String, String>, UrlUse, CheckedAt),
     /// Verified phone-reachable destinations, tagged with its presentation
@@ -299,6 +303,9 @@ enum RowAction {
     VerifyConnection(String),
     ToggleLogoutPrompt,
     ConfirmLogout,
+    ToggleAutostart {
+        enable: bool,
+    },
     Resolve {
         id: DevSessionId,
         generation: u64,
@@ -442,6 +449,8 @@ struct ViewState {
     store_pruning: bool,
     logout_prompt_open: bool,
     logging_out: bool,
+    autostart_enabled: bool,
+    autostart_busy: bool,
     verifying_connections: HashSet<String>,
     phone: Option<PhoneViewState>,
     /// Explicit opt-in inside the phone view to encode a menubar-owned
@@ -785,6 +794,7 @@ pub(super) struct Ivars {
     root: LpmRoot,
     worker: mpsc::Sender<WorkerRequest>,
     tunnels: RefCell<ManagedTunnelSupervisor>,
+    active_tunnels_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
     control: RefCell<Option<std::sync::Arc<crate::control::ServedControl>>>,
     ready: RefCell<ReadySignal>,
     ui: RefCell<Option<Ui>>,
@@ -1037,14 +1047,19 @@ pub(super) fn run(
     let tunnel_root = root.clone();
     let worker = spawn_worker(root);
     let _ = worker.send(WorkerRequest::CheckUpdate);
-    let controller = Controller::new(mtm, worker, tunnel_root, ready);
+    let active_tunnels_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let controller = Controller::new(
+        mtm,
+        worker,
+        tunnel_root,
+        std::sync::Arc::clone(&active_tunnels_counter),
+        ready,
+    );
     CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
 
-    let identity = MenuIdentity {
-        version: super::VERSION.to_owned(),
-        build: super::build_identity().map(str::to_owned),
-    };
+    let identity = MenuIdentity::new(super::VERSION, super::build_identity().map(str::to_owned))
+        .with_active_tunnels(active_tunnels_counter);
     let served = server.serve(identity, |asked: crate::control::Asked| {
         match asked.operation {
             Operation::Hello => {}
@@ -1515,19 +1530,36 @@ impl Controller {
         mtm: MainThreadMarker,
         worker: mpsc::Sender<WorkerRequest>,
         tunnel_root: LpmRoot,
+        active_tunnels_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
         ready: ReadySignal,
     ) -> Retained<Self> {
+        let autostart_enabled = super::autostart::is_enabled(&tunnel_root);
+        let initial_state = ViewState {
+            autostart_enabled,
+            ..ViewState::default()
+        };
         let this = Self::alloc(mtm).set_ivars(Ivars {
             root: tunnel_root.clone(),
             worker,
             tunnels: RefCell::new(ManagedTunnelSupervisor::new(tunnel_root)),
+            active_tunnels_counter,
             control: RefCell::new(None),
             ready: RefCell::new(ready),
             ui: RefCell::new(None),
-            state: RefCell::new(ViewState::default()),
+            state: RefCell::new(initial_state),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn sync_active_tunnel_count(&self) {
+        let count = {
+            let state = self.ivars().state.borrow();
+            u32::try_from(active_tunnel_count(&state)).unwrap_or(u32::MAX)
+        };
+        self.ivars()
+            .active_tunnels_counter
+            .store(count, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn install_status_item(&self) {
@@ -1604,6 +1636,18 @@ impl Controller {
             ActiveTab::Sessions => self.request_refresh(),
             ActiveTab::Crons => self.request_refresh_crons(manual),
             ActiveTab::Profile => {
+                let autostart = super::autostart::is_enabled(&self.ivars().root);
+                let autostart_changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let changed = !state.autostart_busy && state.autostart_enabled != autostart;
+                    if !state.autostart_busy {
+                        state.autostart_enabled = autostart;
+                    }
+                    changed
+                };
+                if autostart_changed && self.popover_shown() {
+                    self.render();
+                }
                 self.request_refresh_profile(manual);
                 let _ = self.ivars().worker.send(WorkerRequest::CheckUpdate);
             }
@@ -2146,6 +2190,7 @@ impl Controller {
                 if finished.rescan {
                     self.start_scan();
                 }
+                self.sync_active_tunnel_count();
             }
             MainMessage::WorkerStopped => {
                 {
@@ -2718,6 +2763,20 @@ impl Controller {
                         ),
                     }
                 }
+                self.sync_active_tunnel_count();
+            }
+            MainMessage::AutostartToggled { enabled, result } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.autostart_busy = false;
+                    state.autostart_enabled = enabled;
+                    if let Err(err) = result {
+                        state.notice = Some(err);
+                    }
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
             }
             MainMessage::FolderChecked(Ok(path)) => reveal_in_finder(&path),
             MainMessage::FolderChecked(Err(error)) => {
@@ -2788,6 +2847,9 @@ impl Controller {
                 Some(RowAction::VerifyConnection(id)) => RowAction::VerifyConnection(id.clone()),
                 Some(RowAction::ToggleLogoutPrompt) => RowAction::ToggleLogoutPrompt,
                 Some(RowAction::ConfirmLogout) => RowAction::ConfirmLogout,
+                Some(RowAction::ToggleAutostart { enable }) => {
+                    RowAction::ToggleAutostart { enable: *enable }
+                }
                 Some(RowAction::Resolve {
                     id,
                     generation,
@@ -3134,6 +3196,44 @@ impl Controller {
                     self.render();
                 }
             }
+            RowAction::ToggleAutostart { enable } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.autostart_busy {
+                        return;
+                    }
+                    state.autostart_busy = true;
+                    state.notice = None;
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-autostart".to_string())
+                    .spawn(move || {
+                        let result = super::autostart::set_enabled(&root, enable)
+                            .map(|status| status.enabled)
+                            .map_err(|error| error.to_string());
+                        let actual_enabled = match &result {
+                            Ok(enabled) => *enabled,
+                            Err(_) => super::autostart::is_enabled(&root),
+                        };
+                        post(MainMessage::AutostartToggled {
+                            enabled: actual_enabled,
+                            result: result.map(|_| ()),
+                        });
+                    });
+                if spawned.is_err() {
+                    let actual_enabled = super::autostart::is_enabled(&self.ivars().root);
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.autostart_busy = false;
+                    state.autostart_enabled = actual_enabled;
+                    state.notice = Some(
+                        "Could not start background thread to update Start at login.".to_string(),
+                    );
+                    drop(state);
+                    self.render();
+                }
+            }
             RowAction::Resolve {
                 id,
                 generation,
@@ -3317,6 +3417,7 @@ impl Controller {
                         }
                     }
                 }
+                self.sync_active_tunnel_count();
                 self.render();
             }
             RowAction::StopManagedTunnel(id) => {
@@ -3332,6 +3433,7 @@ impl Controller {
                     state.phone_reveal_token = false;
                     QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
                 }
+                self.sync_active_tunnel_count();
                 self.render();
             }
             RowAction::ToggleTunnelCard(id) => {
@@ -3355,6 +3457,7 @@ impl Controller {
                     }
                     state.expanded_tunnel_cards.remove(&id);
                 }
+                self.sync_active_tunnel_count();
                 self.render();
             }
             RowAction::RevealFolder(path) => {
@@ -4527,7 +4630,47 @@ impl ViewBuilder<'_> {
             }
         }
 
+        // 7. Menu bar preference: Start at login
+        body.addArrangedSubview(&separator(mtm, width));
+        body.addArrangedSubview(&self.autostart_row(state, width));
+
         body
+    }
+
+    fn autostart_row(&mut self, state: &ViewState, width: CGFloat) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let text_col = vertical(mtm, 2.0);
+        text_col.addArrangedSubview(&label(mtm, "Start at login", Tone::Strong));
+        text_col.addArrangedSubview(&wrapping_to(
+            mtm,
+            "Show LPM in the menu bar when you log in.",
+            Tone::Secondary,
+            (width - 52.0).max(180.0),
+        ));
+
+        let tag = self.register(RowAction::ToggleAutostart {
+            enable: !state.autostart_enabled,
+        });
+        let sw = NSSwitch::new(mtm);
+        sw.setControlSize(NSControlSize::Mini);
+        sw.setState(if state.autostart_enabled { 1 } else { 0 });
+        sw.setEnabled(!state.autostart_busy);
+        sw.setTag(tag);
+        // SAFETY: the target implements rowAction: and outlives the switch.
+        unsafe {
+            sw.setTarget(Some(self.target));
+            sw.setAction(Some(sel!(rowAction:)));
+        }
+        let desc = if state.autostart_enabled {
+            "Disable Start at login"
+        } else {
+            "Enable Start at login"
+        };
+        sw.setToolTip(Some(&NSString::from_str(desc)));
+        sw.setAccessibilityLabel(Some(&NSString::from_str(desc)));
+        holds(&sw);
+
+        fixed_width(horizontal(mtm, 8.0, &[&text_col, &spacer(mtm), &sw]), width)
     }
 
     fn profile_connection_row(
@@ -7303,7 +7446,13 @@ pub(super) fn render_png(
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let (worker, _requests) = mpsc::channel();
-    let controller = Controller::new(mtm, worker, LpmRoot::from_dir("/tmp"), ReadySignal::none());
+    let controller = Controller::new(
+        mtm,
+        worker,
+        LpmRoot::from_dir("/tmp"),
+        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ReadySignal::none(),
+    );
     let expanded = expanded
         .iter()
         .filter_map(|index| snapshot.sessions.get(*index))
@@ -7660,13 +7809,7 @@ mod tests {
             crate::control::ControlServer::bind(&paths)
                 .unwrap()
                 .unwrap()
-                .serve(
-                    crate::control::MenuIdentity {
-                        version: "1".to_string(),
-                        build: None,
-                    },
-                    |_| Ok(()),
-                )
+                .serve(crate::control::MenuIdentity::new("1", None), |_| Ok(()))
                 .unwrap(),
         );
         let control = std::sync::Arc::downgrade(&served);

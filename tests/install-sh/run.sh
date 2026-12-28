@@ -320,7 +320,14 @@ run_install_sh() {
     LPM_INSTALL_TEST_OPENSSL="$test_openssl" \
     LPM_INSTALL_TEST_SYSCTL="${LPM_INSTALL_TEST_SYSCTL:-}" \
     LPM_INSTALL_TEST_MACOS_VERSION="${LPM_INSTALL_TEST_MACOS_VERSION:-}" \
+    LPM_INSTALL_TEST_DESKTOP_MENUBAR="${LPM_INSTALL_TEST_DESKTOP_MENUBAR:-}" \
     LPM_INSTALL_TEST_INTERRUPT_AFTER="${LPM_INSTALL_TEST_INTERRUPT_AFTER:-}" \
+    LPM_NO_MENUBAR="${LPM_NO_MENUBAR:-}" \
+    CI="${CI:-}" \
+    GITHUB_ACTIONS="${GITHUB_ACTIONS:-}" \
+    SSH_CONNECTION="${SSH_CONNECTION:-}" \
+    SSH_CLIENT="${SSH_CLIENT:-}" \
+    SSH_TTY="${SSH_TTY:-}" \
     LPM_MV_FAILURE_COUNT_FILE="${LPM_MV_FAILURE_COUNT_FILE:-}" \
     LPM_TEST_TOOL_STATE="${LPM_TEST_TOOL_STATE:-}" \
     LPM_TEST_COSIGN_REFUSES="${LPM_TEST_COSIGN_REFUSES:-}" \
@@ -1683,6 +1690,109 @@ EOF
 
   rm -rf "$rosetta_tools"
   pass "Rosetta on Apple Silicon installs darwin-arm64 while native Intel keeps darwin-x64"
+fi
+
+if [ "$HOST_OS" = "Darwin" ]; then
+  echo
+  echo "Case 21: macOS desktop install enables Start at login and starts the menu bar quietly"
+  build_clean_path
+  menubar_fdir="$(mktemp -d)"
+  menubar_state="$(mktemp -d)"
+  printf '{"tag_name": "%s"}\n' "$FIXTURE_VERSION" > "$menubar_fdir/api.json"
+  menubar_bundle_root="$menubar_fdir/.bundle-fixture"
+  menubar_app="$menubar_bundle_root/LPM CLI.app"
+  mkdir -p "$menubar_app/Contents/MacOS" "$menubar_app/Contents/Resources" "$menubar_app/Contents/_CodeSignature"
+  cat > "$menubar_app/Contents/MacOS/lpm-rs" <<EOF
+#!/bin/sh
+if [ "\$1" = "--version" ]; then
+  echo "lpm ${FIXTURE_VERSION#v}"
+  exit 0
+fi
+printf '%s\n' "\$*" >> "$menubar_state/invocations.log"
+mode="\$(cat "$menubar_state/mode" 2>/dev/null || echo started)"
+if [ "\$mode" = "fail" ]; then
+  exit 2
+fi
+printf '{"schema_version":1,"success":true,"command":"sessions autostart","action":"on","enabled":true,"menu_status":"%s"}\n' "\$mode"
+EOF
+  chmod 755 "$menubar_app/Contents/MacOS/lpm-rs"
+  printf '<plist><dict><key>CFBundleIdentifier</key><string>dev.lpm.cli</string><key>CFBundleIconFile</key><string>LPMCLI.icns</string><key>LSMinimumSystemVersion</key><string>15.0</string></dict></plist>\n' \
+    > "$menubar_app/Contents/Info.plist"
+  printf 'fixture-profile' > "$menubar_app/Contents/embedded.provisionprofile"
+  printf 'fixture-notarization-ticket' > "$menubar_app/Contents/CodeResources"
+  printf 'fixture-icon' > "$menubar_app/Contents/Resources/LPMCLI.icns"
+  printf 'fixture-signature' > "$menubar_app/Contents/_CodeSignature/CodeResources"
+  ditto -c -k --keepParent "$menubar_app" "$menubar_fdir/$RELEASE_ASSET"
+  menubar_sha="$($SHA_TOOL "$menubar_fdir/$RELEASE_ASSET" | awk '{print $1}')"
+  printf '%s  %s\n' "$menubar_sha" "$RELEASE_ASSET" > "$menubar_fdir/SHA256SUMS.txt"
+  printf 'dummy-sigstore-bundle' > "$menubar_fdir/SHA256SUMS.txt.sigstore"
+
+  trap 'stop_server' EXIT
+  start_server "$menubar_fdir"
+
+  # 1) Interactive macOS desktop enables autostart + starts menu bar quietly.
+  printf 'started' > "$menubar_state/mode"
+  : > "$menubar_state/invocations.log"
+  CI="" GITHUB_ACTIONS="" SSH_CONNECTION="" SSH_CLIENT="" SSH_TTY="" LPM_NO_MENUBAR="" \
+    LPM_INSTALL_TEST_DESKTOP_MENUBAR=1 run_install_sh
+  [ "$RUN_RC" -eq 0 ] || fail "macOS desktop install failed: $RUN_OUT"
+  grep -Fqx "sessions autostart on --start --json" "$menubar_state/invocations.log" \
+    || fail "expected install.sh to invoke sessions autostart on --start --json: $(cat "$menubar_state/invocations.log")"
+  echo "$RUN_OUT" | grep -Fq "Menu bar: LPM is running in your menu bar and set to start at login." \
+    || fail "expected clear Menu bar output line: $RUN_OUT"
+  echo "$RUN_OUT" | grep -Fq "lpm sessions autostart off" \
+    || fail "expected disable instructions in install.sh output: $RUN_OUT"
+
+  # 2) Active tunnels defer restart with a clear message.
+  printf 'deferred_active_tunnels' > "$menubar_state/mode"
+  : > "$menubar_state/invocations.log"
+  CI="" GITHUB_ACTIONS="" SSH_CONNECTION="" SSH_CLIENT="" SSH_TTY="" LPM_NO_MENUBAR="" \
+    LPM_INSTALL_TEST_DESKTOP_MENUBAR=1 run_install_sh
+  [ "$RUN_RC" -eq 0 ] || fail "deferred tunnels install failed: $RUN_OUT"
+  echo "$RUN_OUT" | grep -Fq "tunnels are active" \
+    || fail "expected deferred tunnels message: $RUN_OUT"
+
+  # 3) LPM_NO_MENUBAR=1, CI=1, and SSH_CONNECTION skip menubar setup.
+  printf 'started' > "$menubar_state/mode"
+  for skip_case in no-menubar ci ssh; do
+    : > "$menubar_state/invocations.log"
+    case "$skip_case" in
+      no-menubar) CI="" GITHUB_ACTIONS="" SSH_CONNECTION="" SSH_CLIENT="" SSH_TTY="" LPM_INSTALL_TEST_DESKTOP_MENUBAR=1 LPM_NO_MENUBAR=1 run_install_sh ;;
+      ci)         GITHUB_ACTIONS="" SSH_CONNECTION="" SSH_CLIENT="" SSH_TTY="" LPM_NO_MENUBAR="" LPM_INSTALL_TEST_DESKTOP_MENUBAR=1 CI=1 run_install_sh ;;
+      ssh)        CI="" GITHUB_ACTIONS="" SSH_CLIENT="" SSH_TTY="" LPM_NO_MENUBAR="" LPM_INSTALL_TEST_DESKTOP_MENUBAR=1 SSH_CONNECTION="1.2.3.4 1 2 3" run_install_sh ;;
+    esac
+    [ "$RUN_RC" -eq 0 ] || fail "skip case $skip_case failed: $RUN_OUT"
+    [ ! -s "$menubar_state/invocations.log" ] \
+      || fail "skip case $skip_case must not invoke sessions autostart: $(cat "$menubar_state/invocations.log")"
+    if echo "$RUN_OUT" | grep -Fq "Menu bar:"; then
+      fail "skip case $skip_case must not print Menu bar output: $RUN_OUT"
+    fi
+  done
+
+  # 4) Failure (e.g. older pinned version without autostart) is non-fatal.
+  printf 'fail' > "$menubar_state/mode"
+  : > "$menubar_state/invocations.log"
+  CI="" GITHUB_ACTIONS="" SSH_CONNECTION="" SSH_CLIENT="" SSH_TTY="" LPM_NO_MENUBAR="" \
+    LPM_INSTALL_TEST_DESKTOP_MENUBAR=1 run_install_sh
+  [ "$RUN_RC" -eq 0 ] || fail "menubar setup failure must be non-fatal: $RUN_OUT"
+  if echo "$RUN_OUT" | grep -Fq "Menu bar:"; then
+    fail "failed menubar setup must not print Menu bar output: $RUN_OUT"
+  fi
+
+  stop_server
+  trap - EXIT
+
+  # 5) LPM_INSTALL_TEST_DESKTOP_MENUBAR must be rejected outside loopback test runs.
+  set +e
+  ungated_mb_out="$(PATH="$CLEAN_PATH_DIR" LPM_INSTALL_TEST_DESKTOP_MENUBAR=1 sh "$INSTALL_SH" 2>&1)"
+  ungated_mb_rc=$?
+  set -e
+  [ "$ungated_mb_rc" -ne 0 ] || fail "ungated LPM_INSTALL_TEST_DESKTOP_MENUBAR must fail: $ungated_mb_out"
+  echo "$ungated_mb_out" | grep -q "macOS tool overrides require both loopback test endpoints" \
+    || fail "ungated LPM_INSTALL_TEST_DESKTOP_MENUBAR error was unclear: $ungated_mb_out"
+
+  rm -rf "$menubar_fdir" "$menubar_state"
+  pass "macOS desktop install enables Start at login, honors opt-outs, and stays non-fatal"
 fi
 
 echo

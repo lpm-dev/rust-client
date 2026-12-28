@@ -983,6 +983,24 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 Some(network_args::SessionsAction::Open { id }) => {
                     commands::sessions::Request::Open(id)
                 }
+                Some(network_args::SessionsAction::Start) => commands::sessions::Request::Start,
+                Some(network_args::SessionsAction::Autostart { action, start }) => {
+                    let mapped = match action {
+                        network_args::SessionsAutostartAction::Status => {
+                            commands::sessions::AutostartAction::Status
+                        }
+                        network_args::SessionsAutostartAction::On => {
+                            commands::sessions::AutostartAction::On
+                        }
+                        network_args::SessionsAutostartAction::Off => {
+                            commands::sessions::AutostartAction::Off
+                        }
+                    };
+                    commands::sessions::Request::Autostart {
+                        action: mapped,
+                        start: *start,
+                    }
+                }
                 Some(network_args::SessionsAction::Quit) => commands::sessions::Request::Quit,
             };
             Some(commands::sessions::run(request, cli.json))
@@ -4962,7 +4980,14 @@ async fn async_main(
                 .and_then(|root| commands::cron::platform::resolve_stable_exe(root.root()).ok());
             let outcome = commands::self_update::run(cli.json, args.refresh, args.channel).await;
             if outcome.is_ok() {
+                // Flush any JSON output before handing over a running menu bar
+                // process, which may be the parent waiting on this command.
+                let _ = std::io::Write::flush(&mut std::io::stdout());
                 commands::cron::repair_dispatcher_after_self_update(exe_before_update.as_deref());
+                commands::sessions::refresh_after_self_update(
+                    exe_before_update.as_deref(),
+                    cli.json,
+                );
             }
             outcome
         }

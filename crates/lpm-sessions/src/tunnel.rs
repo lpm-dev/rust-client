@@ -682,7 +682,7 @@ pub struct ManagedTunnelSupervisor {
 
 impl ManagedTunnelSupervisor {
     pub fn new(root: LpmRoot) -> Self {
-        let exe = std::env::current_exe().and_then(std::fs::canonicalize).ok();
+        let exe = crate::resolve_live_executable(Some(&root)).ok();
         Self {
             root,
             exe,
@@ -706,8 +706,7 @@ impl ManagedTunnelSupervisor {
         let exe = match &self.exe {
             Some(path) if path.exists() => path.clone(),
             _ => {
-                let resolved = std::env::current_exe()
-                    .and_then(std::fs::canonicalize)
+                let resolved = crate::resolve_live_executable(Some(&self.root))
                     .map_err(|error| format!("could not locate the lpm executable: {error}"))?;
                 self.exe = Some(resolved.clone());
                 resolved

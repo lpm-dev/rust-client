@@ -1,0 +1,28 @@
+---
+source: tests/workflows/tests/harnesses/../sessions.rs
+expression: "serde_json::json!({ \"on\": normalized_on, \"off\": normalized_off })"
+---
+{
+  "on": {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions autostart",
+    "action": "on",
+    "supported": true,
+    "enabled": true,
+    "label": "dev.lpm.sessions",
+    "plist_path": "<PLIST_PATH>",
+    "executable": "<EXECUTABLE>"
+  },
+  "off": {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions autostart",
+    "action": "off",
+    "supported": true,
+    "enabled": false,
+    "label": "dev.lpm.sessions",
+    "plist_path": "<PLIST_PATH>",
+    "executable": null
+  }
+}

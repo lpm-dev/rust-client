@@ -1686,3 +1686,161 @@ setInterval(() => {}, 60000);
         std::thread::sleep(Duration::from_millis(100));
     }
 }
+
+#[test]
+fn sessions_autostart_rejects_start_flag_for_status_and_off() {
+    let project = TempProject::empty(r#"{"name":"autostart-invalid","version":"1.0.0"}"#);
+    for action in ["status", "off"] {
+        let output = lpm(&project)
+            .env("LPM_SESSIONS_SKIP_LAUNCHCTL", "1")
+            .args(["sessions", "autostart", action, "--start", "--json"])
+            .output()
+            .expect("run sessions autostart with invalid --start");
+        assert!(
+            !output.status.success(),
+            "expected `--start` with `{action}` to fail"
+        );
+        let doc: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid error JSON");
+        assert_eq!(doc["success"], false);
+        assert!(
+            doc["error"].as_str().unwrap_or("").contains("--start"),
+            "unexpected error for {action}: {doc:#}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn sessions_autostart_on_status_off_lifecycle_and_json_contract() {
+    let project = TempProject::empty(r#"{"name":"autostart-macos","version":"1.0.0"}"#);
+
+    let initial = lpm(&project)
+        .env("LPM_SESSIONS_SKIP_LAUNCHCTL", "1")
+        .args(["sessions", "autostart", "status", "--json"])
+        .output()
+        .expect("run initial sessions autostart status");
+    assert!(
+        initial.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&initial.stderr)
+    );
+    let initial_json: serde_json::Value =
+        serde_json::from_slice(&initial.stdout).expect("valid status JSON");
+    assert_eq!(initial_json["schema_version"], 1);
+    assert_eq!(initial_json["success"], true);
+    assert_eq!(initial_json["command"], "sessions autostart");
+    assert_eq!(initial_json["action"], "status");
+    assert_eq!(initial_json["supported"], true);
+    assert_eq!(initial_json["enabled"], false);
+    assert!(initial_json["executable"].is_null());
+
+    let enabled = lpm(&project)
+        .env("LPM_SESSIONS_SKIP_LAUNCHCTL", "1")
+        .args(["sessions", "autostart", "on", "--json"])
+        .output()
+        .expect("run sessions autostart on");
+    assert!(
+        enabled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&enabled.stderr)
+    );
+    let enabled_json: serde_json::Value =
+        serde_json::from_slice(&enabled.stdout).expect("valid on JSON");
+    assert_eq!(enabled_json["success"], true);
+    assert_eq!(enabled_json["action"], "on");
+    assert_eq!(enabled_json["supported"], true);
+    assert_eq!(enabled_json["enabled"], true);
+    let plist_path = PathBuf::from(
+        enabled_json["plist_path"]
+            .as_str()
+            .expect("plist_path string"),
+    );
+    assert!(
+        plist_path.starts_with(project.home().join("Library").join("LaunchAgents")),
+        "plist must be written inside isolated HOME: {}",
+        plist_path.display()
+    );
+    let plist_body = std::fs::read_to_string(&plist_path).expect("plist readable");
+    assert!(plist_body.contains("<string>internal-sessions-menu</string>"));
+    assert!(plist_body.contains("<key>LimitLoadToSessionType</key>\n  <string>Aqua</string>"));
+    assert!(plist_body.contains("<key>RunAtLoad</key>\n  <true/>"));
+    assert!(plist_body.contains("<key>KeepAlive</key>\n  <false/>"));
+
+    let status_after_on = lpm(&project)
+        .env("LPM_SESSIONS_SKIP_LAUNCHCTL", "1")
+        .args(["sessions", "autostart", "--json"])
+        .output()
+        .expect("run sessions autostart default status");
+    assert!(status_after_on.status.success());
+    let status_after_on_json: serde_json::Value =
+        serde_json::from_slice(&status_after_on.stdout).expect("valid status JSON");
+    assert_eq!(status_after_on_json["enabled"], true);
+    assert_eq!(
+        status_after_on_json["executable"],
+        enabled_json["executable"]
+    );
+
+    let disabled = lpm(&project)
+        .env("LPM_SESSIONS_SKIP_LAUNCHCTL", "1")
+        .args(["sessions", "autostart", "off", "--json"])
+        .output()
+        .expect("run sessions autostart off");
+    assert!(disabled.status.success());
+    let disabled_json: serde_json::Value =
+        serde_json::from_slice(&disabled.stdout).expect("valid off JSON");
+    assert_eq!(disabled_json["success"], true);
+    assert_eq!(disabled_json["action"], "off");
+    assert_eq!(disabled_json["enabled"], false);
+    assert!(disabled_json["executable"].is_null());
+    assert!(!plist_path.exists(), "plist should be removed on off");
+
+    insta::with_settings!({
+        filters => vec![
+            (r"dev\.lpm\.sessions\.[0-9a-f]{8}", "dev.lpm.sessions.<HASH>"),
+        ]
+    }, {
+        let mut normalized_on = enabled_json.clone();
+        normalized_on["plist_path"] = serde_json::json!("<PLIST_PATH>");
+        normalized_on["executable"] = serde_json::json!("<EXECUTABLE>");
+        let mut normalized_off = disabled_json.clone();
+        normalized_off["plist_path"] = serde_json::json!("<PLIST_PATH>");
+        insta::assert_json_snapshot!(
+            "sessions_autostart_macos_on_and_off_envelopes",
+            serde_json::json!({ "on": normalized_on, "off": normalized_off })
+        );
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn sessions_autostart_and_start_report_unsupported_outside_macos() {
+    let project = TempProject::empty(r#"{"name":"autostart-non-macos","version":"1.0.0"}"#);
+
+    let status = lpm(&project)
+        .args(["sessions", "autostart", "status", "--json"])
+        .output()
+        .expect("run autostart status");
+    assert!(status.status.success());
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&status.stdout).expect("valid status JSON");
+    assert_eq!(status_json["success"], true);
+    assert_eq!(status_json["supported"], false);
+    assert_eq!(status_json["enabled"], false);
+
+    let on = lpm(&project)
+        .args(["sessions", "autostart", "on", "--json"])
+        .output()
+        .expect("run autostart on");
+    assert!(!on.status.success());
+
+    let start = lpm(&project)
+        .args(["sessions", "start", "--json"])
+        .output()
+        .expect("run sessions start");
+    assert!(start.status.success());
+    let start_json: serde_json::Value =
+        serde_json::from_slice(&start.stdout).expect("valid start JSON");
+    assert_eq!(start_json["success"], true);
+    assert_eq!(start_json["status"], "unsupported");
+}
