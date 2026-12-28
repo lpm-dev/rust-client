@@ -15007,12 +15007,18 @@ fn structural_window_rejects_same_length_tamper_extra_removed_symlink_and_invali
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let mut perms = std::fs::metadata(&index_path).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        std::fs::set_permissions(&index_path, perms).unwrap();
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+
+        // The object file's DACL withholds FILE_WRITE_DATA but leaves its owner
+        // WRITE_DAC, so in-place writes need the full-access DACL back first.
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .open(&index_path)
+            .unwrap();
+        lpm_common::owner_only::protect_file(&file).unwrap();
     }
     std::fs::write(&index_path, tampered).unwrap();
     assert!(
@@ -15067,15 +15073,8 @@ fn structural_window_rejects_same_length_tamper_extra_removed_symlink_and_invali
         );
         std::fs::remove_dir(ex2.path.join(".DS_Store")).unwrap();
     }
-    let remove_target = ex2.path.join("lib/index.js");
-    #[cfg(not(unix))]
-    {
-        let mut perms = std::fs::metadata(&remove_target).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        std::fs::set_permissions(&remove_target, perms).unwrap();
-    }
-    std::fs::remove_file(&remove_target).unwrap();
+    // Immutable object files stay deletable on every platform.
+    std::fs::remove_file(ex2.path.join("lib/index.js")).unwrap();
     assert!(
         store2
             .verify_object_dir_deep(&ex2.path, seg2)
