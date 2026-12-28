@@ -23,6 +23,11 @@ pub struct RootDependencies {
     /// and `promoted_source_parents` so `lowest-direct` treats them as
     /// transitive even when no overrides are configured.
     pub(crate) promoted_non_direct_names: HashSet<String>,
+    /// Canonical package names constrained by peer declarations outside the
+    /// registry resolver graph (for example injected workspace members or
+    /// local `file:`/`git:`/`tarball:` packages). Workspace-union version
+    /// reconciliation excludes these families and their ancestors.
+    pub(crate) external_peer_providers: HashSet<String>,
     /// For a workspace union, which importer declared each synthetic root.
     pub(crate) union_declarations: Option<UnionDeclarations>,
     /// The project's own `(name, version)` from `package.json`, when declared.
@@ -101,6 +106,16 @@ impl RootDependencies {
         self
     }
 
+    /// Canonical package names referenced as peers by external (non-registry)
+    /// manifests such as injected workspace members or local source packages.
+    pub fn with_external_peer_providers(
+        mut self,
+        external_peer_providers: HashSet<String>,
+    ) -> Self {
+        self.external_peer_providers = external_peer_providers;
+        self
+    }
+
     #[inline]
     pub(crate) fn is_optional(&self, local_name: &str) -> bool {
         self.optional_names.contains(local_name)
@@ -172,9 +187,10 @@ impl WorkspaceSpecs {
     }
 }
 
-/// A resolved package: name + selected version + its dependencies.
+/// Importer-invariant fields of a [`ResolvedPackage`], shared via [`Arc`]
+/// across all workspace importers projected from the same union resolution.
 #[derive(Debug, Clone)]
-pub struct ResolvedPackage {
+pub struct ResolvedPackageCore {
     /// Exact resolver node represented by this row. This value is transient and
     /// is converted to a stable package-instance identity after sources are known.
     pub resolution_id: lpm_common::ResolutionNodeId,
@@ -203,6 +219,23 @@ pub struct ResolvedPackage {
     /// callers compute `aliases.get(local).unwrap_or(local)` to get
     /// the target.
     pub aliases: HashMap<String, String>,
+    /// Tarball download URL from registry metadata.
+    /// Carried from resolution → download to avoid re-fetching metadata.
+    pub tarball_url: Option<String>,
+    /// SRI integrity hash (e.g. "sha512-...") from registry metadata.
+    pub integrity: Option<String>,
+    /// Platform restrictions declared by the selected package version.
+    pub platform: Option<PlatformMeta>,
+    /// `engines.node` constraint declared by the selected package version.
+    pub node_engine: Option<String>,
+}
+
+/// A resolved package: name + selected version + its dependencies.
+#[derive(Debug, Clone)]
+pub struct ResolvedPackage {
+    /// Importer-invariant node data shared via [`Arc`] across workspace
+    /// importer projections. Exposed transparently via [`std::ops::Deref`].
+    pub shared: Arc<ResolvedPackageCore>,
     /// Resolved peers that ARE in scope for this consumer in the
     /// install set. Shape: `(peer_name, resolved_version)` — same
     /// edge shape as `dependencies`, but read from
@@ -218,22 +251,89 @@ pub struct ResolvedPackage {
     /// same edge graph but different peer pinning produce distinct
     /// keys. Without this field, v2's `links/<key>/` entries silently
     /// shared across peer-divergent installs.
-    pub peers: Vec<lpm_common::PeerEdge>,
+    pub peers: Arc<[lpm_common::PeerEdge]>,
     /// Exact provider node for each resolved peer's manifest-local name.
-    pub peer_targets: HashMap<String, lpm_common::ResolutionNodeId>,
-    /// Tarball download URL from registry metadata.
-    /// Carried from resolution → download to avoid re-fetching metadata.
-    pub tarball_url: Option<String>,
-    /// SRI integrity hash (e.g. "sha512-...") from registry metadata.
-    pub integrity: Option<String>,
-    /// Platform restrictions declared by the selected package version.
-    pub platform: Option<PlatformMeta>,
-    /// `engines.node` constraint declared by the selected package version.
-    pub node_engine: Option<String>,
+    pub peer_targets: Arc<HashMap<String, lpm_common::ResolutionNodeId>>,
     /// True when this package is reachable only through optional dependency
     /// edges. Install-time platform filtering skips incompatible optional
     /// packages while failing required ones.
     pub optional: bool,
+}
+
+impl std::ops::Deref for ResolvedPackage {
+    type Target = ResolvedPackageCore;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
+}
+
+impl ResolvedPackage {
+    /// Process-wide empty peer slice singleton so peer-less packages allocate
+    /// zero bytes when projected across workspace importers.
+    #[inline]
+    pub fn empty_peers() -> Arc<[lpm_common::PeerEdge]> {
+        static EMPTY: std::sync::OnceLock<Arc<[lpm_common::PeerEdge]>> = std::sync::OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+    }
+
+    /// Process-wide empty peer-target map singleton.
+    #[inline]
+    pub fn empty_peer_targets() -> Arc<HashMap<String, lpm_common::ResolutionNodeId>> {
+        static EMPTY: std::sync::OnceLock<Arc<HashMap<String, lpm_common::ResolutionNodeId>>> =
+            std::sync::OnceLock::new();
+        Arc::clone(EMPTY.get_or_init(|| Arc::new(HashMap::new())))
+    }
+
+    /// Construct a [`ResolvedPackage`] from owned fields, sharing empty peer
+    /// singletons automatically.
+    #[expect(clippy::too_many_arguments)]
+    pub fn from_parts(
+        resolution_id: lpm_common::ResolutionNodeId,
+        package: ResolverPackage,
+        version: NpmVersion,
+        dependencies: Vec<(String, String)>,
+        dependency_targets: HashMap<String, lpm_common::ResolutionNodeId>,
+        optional_dependencies: HashSet<String>,
+        aliases: HashMap<String, String>,
+        peers: Vec<lpm_common::PeerEdge>,
+        peer_targets: HashMap<String, lpm_common::ResolutionNodeId>,
+        tarball_url: Option<String>,
+        integrity: Option<String>,
+        platform: Option<PlatformMeta>,
+        node_engine: Option<String>,
+        optional: bool,
+    ) -> Self {
+        let peers = if peers.is_empty() {
+            Self::empty_peers()
+        } else {
+            Arc::from(peers)
+        };
+        let peer_targets = if peer_targets.is_empty() {
+            Self::empty_peer_targets()
+        } else {
+            Arc::new(peer_targets)
+        };
+        Self {
+            shared: Arc::new(ResolvedPackageCore {
+                resolution_id,
+                package,
+                version,
+                dependencies,
+                dependency_targets,
+                optional_dependencies,
+                aliases,
+                tarball_url,
+                integrity,
+                platform,
+                node_engine,
+            }),
+            peers,
+            peer_targets,
+            optional,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -25,7 +25,7 @@ pub use manifest_core::{
     ManifestDependencyRef, ManifestPeerDependency, ManifestPeerDependencyIter,
     ManifestPeerDependencyRef, ManifestVersion, PlatformMeta,
 };
-pub(crate) use manifest_core::{ManifestCore, ManifestProjection};
+pub(crate) use manifest_core::{ManifestCore, ManifestProjection, ProjectionQuery};
 #[allow(unused_imports)]
 pub(crate) use parse::is_valid_dep_name;
 pub(crate) use parse::{

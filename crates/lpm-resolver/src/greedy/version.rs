@@ -322,7 +322,7 @@ pub(super) fn versions_by_npm_preference<'a>(
     } else {
         info.latest_version.as_ref()
     }
-    .filter(|version| info.range_satisfies(range, version));
+    .filter(|version| info.contains_version(version) && info.range_satisfies(range, version));
     let mut tail = range.narrow_descending_with_dist_tag(&info.versions, tagged_version);
     if range.is_latest_tag()
         && let Some(latest) = tagged_version

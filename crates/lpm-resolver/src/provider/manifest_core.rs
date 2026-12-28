@@ -9,7 +9,7 @@ use crate::ranges::NpmRange;
 
 mod codec;
 
-pub(crate) use codec::ManifestProjection;
+pub(crate) use codec::{ManifestProjection, ProjectionQuery};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CachedDistInfo {

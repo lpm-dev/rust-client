@@ -1413,9 +1413,12 @@ async fn stale_partial_preferred_entry_skips_doomed_304_when_range_is_uncovered(
     let cache = tempfile::tempdir().unwrap();
     let client = preferred_test_client(&server, cache.path()).await;
 
-    let partial = parse_preferred(&serde_json::to_vec(&body).unwrap(), "pkg", &|version| {
-        version == "2.0.0"
-    })
+    let partial = parse_preferred(
+        &serde_json::to_vec(&body).unwrap(),
+        "pkg",
+        None,
+        &|version| version == "2.0.0",
+    )
     .unwrap();
     assert!(!partial.versions_complete);
     let preferred_key = client.npm_preferred_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
@@ -1456,6 +1459,7 @@ async fn stale_partial_preferred_entry_skips_doomed_304_when_range_is_uncovered(
         .fetch_npm_preferred_history::<_, true, NoProjection>(
             "pkg",
             PublicNpmAccess::ANONYMOUS,
+            None,
             |version| version == "1.0.0",
             PackageMetadataFetchTimings::default(),
         )
@@ -1496,6 +1500,7 @@ async fn concurrent_complete_and_preferred_history_share_one_abbreviated_flight(
             .fetch_npm_preferred_history::<_, true, NoProjection>(
                 "pkg",
                 PublicNpmAccess::ANONYMOUS,
+                None,
                 |version| version == "2.0.0",
                 PackageMetadataFetchTimings::default(),
             )
@@ -1589,6 +1594,7 @@ async fn stale_resolver_view_reads_an_expired_partial_history_and_yields_to_any_
     let partial = PreferredMetadata {
         metadata: serde_json::from_value(downloadable_history(&server)).unwrap(),
         versions_complete: false,
+        covered_ranges: Vec::new(),
     };
     client.write_metadata_cache_with_directive(
         &preferred_key,

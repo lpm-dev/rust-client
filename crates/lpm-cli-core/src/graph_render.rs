@@ -2330,6 +2330,7 @@ fn removal_hits_for_missing_target<'a>(
                     to_version: "-".to_string(),
                     via_parent: None,
                     via_parent_versions: Vec::new(),
+                    via_root_slots: Vec::new(),
                 });
             }
             crate::overrides_state::SelectorView::Path {
@@ -2361,6 +2362,7 @@ fn removal_hits_for_missing_target<'a>(
                         to_version: "-".to_string(),
                         via_parent: Some(parent.clone()),
                         via_parent_versions: Vec::new(),
+                        via_root_slots: Vec::new(),
                     });
                 }
             }
@@ -5088,6 +5090,7 @@ mod tests {
                 to_version: to.to_string(),
                 via_parent: via_parent.map(str::to_string),
                 via_parent_versions: Vec::new(),
+                via_root_slots: Vec::new(),
             }],
         }
     }

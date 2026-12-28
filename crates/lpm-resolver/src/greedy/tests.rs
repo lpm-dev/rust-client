@@ -1769,63 +1769,63 @@ fn process_edge_counts_rescued_override_attempt() {
 #[test]
 fn selected_package_cardinality_counts_duplicate_canonicals() {
     let packages = vec![
-        ResolvedPackage {
-            resolution_id: lpm_common::ResolutionNodeId::UNASSIGNED,
-            dependency_targets: HashMap::new(),
-            optional_dependencies: HashSet::new(),
-            peer_targets: HashMap::new(),
-            package: ResolverPackage::Npm {
+        ResolvedPackage::from_parts(
+    lpm_common::ResolutionNodeId::UNASSIGNED,
+    ResolverPackage::Npm {
                 name: "debug".to_string(),
                 context: None,
             },
-            version: NpmVersion::parse("2.6.9").unwrap(),
-            dependencies: Vec::new(),
-            aliases: HashMap::new(),
-            peers: Vec::new(),
-            tarball_url: None,
-            integrity: None,
-            platform: None,
-            node_engine: None,
-            optional: false,
-        },
-        ResolvedPackage {
-            resolution_id: lpm_common::ResolutionNodeId::UNASSIGNED,
-            dependency_targets: HashMap::new(),
-            optional_dependencies: HashSet::new(),
-            peer_targets: HashMap::new(),
-            package: ResolverPackage::Npm {
+    NpmVersion::parse("2.6.9").unwrap(),
+    Vec::new(),
+    HashMap::new(),
+    HashSet::new(),
+    HashMap::new(),
+    Vec::new(),
+    HashMap::new(),
+    None,
+    None,
+    None,
+    None,
+    false,
+),
+        ResolvedPackage::from_parts(
+    lpm_common::ResolutionNodeId::UNASSIGNED,
+    ResolverPackage::Npm {
                 name: "debug".to_string(),
                 context: None,
             },
-            version: NpmVersion::parse("4.4.3").unwrap(),
-            dependencies: Vec::new(),
-            aliases: HashMap::new(),
-            peers: Vec::new(),
-            tarball_url: None,
-            integrity: None,
-            platform: None,
-            node_engine: None,
-            optional: false,
-        },
-        ResolvedPackage {
-            resolution_id: lpm_common::ResolutionNodeId::UNASSIGNED,
-            dependency_targets: HashMap::new(),
-            optional_dependencies: HashSet::new(),
-            peer_targets: HashMap::new(),
-            package: ResolverPackage::Npm {
+    NpmVersion::parse("4.4.3").unwrap(),
+    Vec::new(),
+    HashMap::new(),
+    HashSet::new(),
+    HashMap::new(),
+    Vec::new(),
+    HashMap::new(),
+    None,
+    None,
+    None,
+    None,
+    false,
+),
+        ResolvedPackage::from_parts(
+    lpm_common::ResolutionNodeId::UNASSIGNED,
+    ResolverPackage::Npm {
                 name: "ms".to_string(),
                 context: None,
             },
-            version: NpmVersion::parse("2.1.3").unwrap(),
-            dependencies: Vec::new(),
-            aliases: HashMap::new(),
-            peers: Vec::new(),
-            tarball_url: None,
-            integrity: None,
-            platform: None,
-            node_engine: None,
-            optional: false,
-        },
+    NpmVersion::parse("2.1.3").unwrap(),
+    Vec::new(),
+    HashMap::new(),
+    HashSet::new(),
+    HashMap::new(),
+    Vec::new(),
+    HashMap::new(),
+    None,
+    None,
+    None,
+    None,
+    false,
+),
     ];
 
     assert_eq!(selected_package_cardinality(&packages), (3, 2, 1));
@@ -3196,8 +3196,8 @@ fn into_resolved_packages_binds_peer_by_consumer_range() {
         .find(|pkg| pkg.package.canonical_name() == "plugin")
         .expect("plugin package present");
     assert_eq!(
-        plugin.peers,
-        vec![lpm_common::PeerEdge::registry("react", "react", "17.0.2")],
+        plugin.peers.as_ref(),
+        &[lpm_common::PeerEdge::registry("react", "react", "17.0.2")],
         "greedy finalization should preserve the peer selected for this exact consumer"
     );
     assert_eq!(

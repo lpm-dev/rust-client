@@ -650,11 +650,39 @@ pub(super) async fn fetch_preferred_metadata_for_resolver(
     };
     let started = Instant::now();
     let candidate_range = range.clone();
+    let range_raw = range.dist_tag().is_none().then(|| range.raw());
+    let range_allows_prerelease = candidate_range.raw().contains('-')
+        || candidate_range.is_fallback()
+        || candidate_range
+            .exact_version_ref()
+            .is_some_and(NpmVersion::is_prerelease);
+    let projection_query = if range.dist_tag().is_none()
+        && !policy.time_cutoff_applies_to_package(canonical)
+        && !policy.trust_policy_applies_to_package(canonical)
+        && !policy.has_preferred_versions()
+    {
+        crate::provider::ProjectionQuery::Range {
+            range: range.clone(),
+            prefer_lowest: false,
+        }
+    } else {
+        crate::provider::ProjectionQuery::Full
+    };
     let preferred = client
-        .get_npm_preferred_resolution_with_timings::<ManifestProjection, _>(
+        .get_npm_preferred_resolution_for_range_with_query_and_timings::<ManifestProjection, _>(
             name,
             access,
+            range_raw,
+            projection_query,
             move |version| {
+                if !range_allows_prerelease
+                    && version
+                        .split_once('+')
+                        .map_or(version, |(core, _)| core)
+                        .contains('-')
+                {
+                    return false;
+                }
                 NpmVersion::parse(version).is_ok_and(|version| candidate_range.satisfies(&version))
             },
         )
@@ -703,7 +731,21 @@ pub(super) async fn fetch_preferred_metadata_for_resolver(
         .await?;
     }
     if !versions_complete {
-        info.preferred_latest = info.latest_version.clone();
+        if info
+            .latest_version
+            .as_ref()
+            .is_some_and(|latest| info.contains_version(latest) && !info.is_version_deprecated(latest))
+        {
+            info.preferred_latest = info.latest_version.clone();
+        }
+        if range.dist_tag().is_none()
+            && info
+                .versions
+                .iter()
+                .any(|v| range.satisfies(v) && !info.is_version_deprecated(v))
+        {
+            info.covered_ranges.insert(range.raw().to_owned());
+        }
     }
     let info = Arc::new(info);
     if let Some(slot) = projection_slot {
@@ -764,10 +806,12 @@ pub(super) async fn fetch_preferred_prefetch_metadata_for_resolver(
         .and_then(|(name, route)| Some((*name, client.public_npm_access(route)?)));
     if let Some((name, access)) = public_npm {
         let candidate_range = range.clone();
+        let range_raw = range.dist_tag().is_none().then(|| range.raw());
         if let Some(preferred) = client
-            .try_get_npm_latest_resolution_with_timings::<ManifestProjection, _>(
+            .try_get_npm_latest_resolution_for_range_with_timings::<ManifestProjection, _>(
                 name,
                 access,
+                range_raw,
                 move |version| {
                     NpmVersion::parse(version)
                         .is_ok_and(|version| candidate_range.satisfies(&version))
@@ -816,7 +860,19 @@ pub(super) async fn fetch_preferred_prefetch_metadata_for_resolver(
                 .await?;
             }
             if !versions_complete {
-                info.preferred_latest = info.latest_version.clone();
+                if info.latest_version.as_ref().is_some_and(|latest| {
+                    info.contains_version(latest) && !info.is_version_deprecated(latest)
+                }) {
+                    info.preferred_latest = info.latest_version.clone();
+                }
+                if range.dist_tag().is_none()
+                    && info
+                        .versions
+                        .iter()
+                        .any(|v| range.satisfies(v) && !info.is_version_deprecated(v))
+                {
+                    info.covered_ranges.insert(range.raw().to_owned());
+                }
             }
             let info = Arc::new(info);
             if let Some(slot) = projection_slot {
@@ -881,7 +937,11 @@ pub(super) async fn read_stale_seed_view(
                     parse_arc_metadata_to_cache_info(metadata, versions_complete)
                 }
             };
-            if !versions_complete {
+            if !versions_complete
+                && info.latest_version.as_ref().is_some_and(|latest| {
+                    info.contains_version(latest) && !info.is_version_deprecated(latest)
+                })
+            {
                 info.preferred_latest = info.latest_version.clone();
             }
             StaleSeedView::History(Arc::new(info))
@@ -1085,6 +1145,40 @@ async fn fetch_exact_metadata_with_source(
     // The anonymous `time` map can't vouch for a version seen with credentials.
     if release_times_needed && !access.is_anonymous() {
         return Ok(ExactFetched::ReleaseAgeUnproven);
+    }
+    // Fast path: when no release-time check is needed, query the fresh
+    // `<abbreviated>.projection` directly via O(log V) `pread` before touching
+    // zstd MessagePack or issuing a version-doc read.
+    if !release_times_needed
+        && !policy.trust_policy_applies_to_package(canonical)
+        && let Ok(parsed_version) = NpmVersion::parse(version)
+        && let Some((projection, _is_partial)) = client
+            .read_direct_projected_if_fresh::<ManifestProjection>(
+                name,
+                access,
+                crate::provider::ProjectionQuery::Exact {
+                    version: parsed_version.clone(),
+                },
+            )
+            .await
+        && projection.info.version_view(version).is_some()
+        && !projection.info.needs_platform_metadata_for_version(version)
+    {
+        let ManifestProjection {
+            info,
+            dist_tags,
+            version_count,
+        } = projection;
+        let latest_version = info.latest_version.clone();
+        let info = Arc::new(info);
+        let mut fetched =
+            fetched_metadata_from_arc(latest_version, dist_tags, info, include_speculation);
+        fetched.shared_fact = Some(Arc::clone(&fetched.info));
+        timings.cache_hit = true;
+        timings.projection_hit = true;
+        timings.version_count = version_count;
+        timings.total_ms = total_start.elapsed().as_millis();
+        return Ok(ExactFetched::Metadata(fetched, timings));
     }
     let raw_start = Instant::now();
     let version_document = async {
@@ -2858,7 +2952,8 @@ pub(super) fn propagate_fetch_error(
                 .find_match_with_parent_version(&canonical, None, None, None)
             && entry.target.is_remove()
         {
-            let hit = OverrideHit::removed(entry, canonical.into_owned(), None, None);
+            let hit = OverrideHit::removed(entry, canonical.into_owned(), None, None)
+                .with_root_slot((edge.parent == 0).then_some(edge.local_name.as_str()));
             state.overrides.record_hit(hit);
             return Ok(());
         }

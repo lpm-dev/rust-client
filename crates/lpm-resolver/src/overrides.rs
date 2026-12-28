@@ -499,6 +499,13 @@ pub struct OverrideHit {
     /// the current resolution (in-memory only; omitted from serialized JSON).
     #[serde(skip, default)]
     pub via_parent_versions: Vec<String>,
+    /// Exact synthetic root dependency keys (`edge.local_name` when `edge.parent == 0`)
+    /// for which this root-level hit fired during the current resolution
+    /// (in-memory only; omitted from serialized JSON). Used by workspace-union
+    /// projection so a parentless override triggered by Importer A is not
+    /// attributed to Importer B when B naturally requested the forced version.
+    #[serde(skip, default)]
+    pub via_root_slots: Vec<String>,
 }
 
 impl PartialEq for OverrideHit {
@@ -530,6 +537,7 @@ impl OverrideHit {
             to_version: forced.to_string(),
             via_parent: parent.map(str::to_string),
             via_parent_versions: Vec::new(),
+            via_root_slots: Vec::new(),
         })
     }
 
@@ -547,6 +555,7 @@ impl OverrideHit {
             to_version: "-".to_string(),
             via_parent: parent.map(str::to_string),
             via_parent_versions: Vec::new(),
+            via_root_slots: Vec::new(),
         }
     }
 
@@ -564,12 +573,20 @@ impl OverrideHit {
             to_version: entry.target.raw().to_string(),
             via_parent: parent.map(str::to_string),
             via_parent_versions: Vec::new(),
+            via_root_slots: Vec::new(),
         }
     }
 
     pub(crate) fn with_parent_version(mut self, version: Option<&NpmVersion>) -> Self {
         if let Some(v) = version {
             self.via_parent_versions.push(v.to_string());
+        }
+        self
+    }
+
+    pub(crate) fn with_root_slot(mut self, slot: Option<&str>) -> Self {
+        if let Some(slot) = slot {
+            self.via_root_slots.push(slot.to_string());
         }
         self
     }
@@ -1523,6 +1540,12 @@ impl OverrideSet {
                 }
             }
             existing.via_parent_versions.sort();
+            for slot in hit.via_root_slots {
+                if !existing.via_root_slots.contains(&slot) {
+                    existing.via_root_slots.push(slot);
+                }
+            }
+            existing.via_root_slots.sort();
         } else {
             hits.push(hit);
         }
@@ -2517,6 +2540,7 @@ mod tests {
             to_version: "2.0.0".into(),
             via_parent: None,
             via_parent_versions: Vec::new(),
+            via_root_slots: Vec::new(),
         };
         set.record_hit(hit.clone());
         set.record_hit(hit);
@@ -2535,6 +2559,7 @@ mod tests {
             to_version: "2.0.0".into(),
             via_parent: Some("consumer".into()),
             via_parent_versions: Vec::new(),
+            via_root_slots: Vec::new(),
         });
 
         assert!(set.take_hits().is_empty());
@@ -2556,6 +2581,7 @@ mod tests {
             to_version: "2.0.0".into(),
             via_parent: None,
             via_parent_versions: Vec::new(),
+            via_root_slots: Vec::new(),
         });
         set.record_hit(OverrideHit {
             raw_key: "bar".into(),
@@ -2565,6 +2591,7 @@ mod tests {
             to_version: "3.0.0".into(),
             via_parent: None,
             via_parent_versions: Vec::new(),
+            via_root_slots: Vec::new(),
         });
         let hits = set.take_hits();
         assert_eq!(hits[0].package, "bar");

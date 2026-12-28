@@ -850,6 +850,32 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 .ok()
                                 .map(|parsed| (name.to_string(), parsed))
                         });
+                        let mut external_peer_providers: HashSet<String> = HashSet::new();
+                        for (peer_name, raw_spec) in &pkg.peer_dependencies {
+                            external_peer_providers.insert(peer_name.clone());
+                            if let Ok(lpm_resolver::Specifier::NpmAlias { target, .. }) =
+                                lpm_resolver::Specifier::parse(raw_spec)
+                            {
+                                external_peer_providers.insert(target);
+                            }
+                        }
+                        for sdeps in non_registry_source_deps.values().chain(
+                            bound_v2_source_deps
+                                .as_ref()
+                                .unwrap_or(&v2_workspace_root_pre_resolve.source_deps)
+                                .values(),
+                        ) {
+                            for sdep in sdeps {
+                                if sdep.role == SourceDepRole::Peer {
+                                    external_peer_providers.insert(sdep.local_name.clone());
+                                    if let Ok(lpm_resolver::Specifier::NpmAlias { target, .. }) =
+                                        lpm_resolver::Specifier::parse(&sdep.raw_spec)
+                                    {
+                                        external_peer_providers.insert(target);
+                                    }
+                                }
+                            }
+                        }
                         let mut resolver_root_dependencies =
                             lpm_resolver::RootDependencies::with_optional_names(
                                 constrained_deps,
@@ -858,7 +884,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             .with_workspace_specs(workspace_specs)
                             .with_undeclared_names(promoted_workspace_registry_roots.clone())
                             .with_promoted_source_parents(promoted_source_parents)
-                            .with_promoted_non_direct_names(promoted_non_direct_names);
+                            .with_promoted_non_direct_names(promoted_non_direct_names)
+                            .with_external_peer_providers(external_peer_providers);
                         if let Some((ref name, ref version)) = root_package_identity {
                             resolver_root_dependencies = resolver_root_dependencies
                                 .with_root_package(name.clone(), version.clone());

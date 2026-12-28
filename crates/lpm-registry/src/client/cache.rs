@@ -1,5 +1,6 @@
 use super::projection::{
-    MetadataProjection, ProjectionFacts, ProjectionSource, projection_path, read_projection,
+    MetadataProjection, ProjectionFacts, ProjectionSource, projection_path,
+    read_projection_with_query,
 };
 use super::*;
 
@@ -1228,10 +1229,20 @@ impl OpenedMetadataCacheEntry {
 
     /// The stored projection of this document, or else the decoded document.
     pub(super) fn resolve<T: serde::de::DeserializeOwned, P: MetadataProjection>(
+        self,
+        path: &std::path::Path,
+        mutation: Arc<MetadataCacheMutation>,
+        content_revision: u64,
+    ) -> Option<CachedResolution<T, P>> {
+        self.resolve_with_query(path, mutation, content_revision, &P::Query::default())
+    }
+
+    pub(super) fn resolve_with_query<T: serde::de::DeserializeOwned, P: MetadataProjection>(
         mut self,
         path: &std::path::Path,
         mutation: Arc<MetadataCacheMutation>,
         content_revision: u64,
+        query: &P::Query,
     ) -> Option<CachedResolution<T, P>> {
         let source = ProjectionSource {
             entry: path.to_path_buf(),
@@ -1240,11 +1251,13 @@ impl OpenedMetadataCacheEntry {
             content_revision,
             write_revision: None,
         };
-        if let Some((value, facts)) = read_projection::<P>(path, self.header.content_id) {
+        if let Some((value, facts, is_partial)) =
+            read_projection_with_query::<P>(path, self.header.content_id, query)
+        {
             return Some(CachedResolution::Projected {
                 value,
                 facts,
-                source,
+                source: (!is_partial).then_some(source),
             });
         }
         let value = decode_metadata_cache_payload(&mut self.reader)?;
@@ -1265,7 +1278,9 @@ pub(super) enum CachedResolution<T, P> {
     Projected {
         value: P,
         facts: ProjectionFacts,
-        source: ProjectionSource,
+        /// Present only for complete projections; withheld for partial slices
+        /// so a partial view can never overwrite a complete on-disk projection.
+        source: Option<ProjectionSource>,
     },
 }
 
@@ -1990,6 +2005,10 @@ impl RegistryClient {
         let direct_memory_key = self.direct_metadata_memory_cache_key(key);
         self.invalidate_metadata_memory_cache(&direct_memory_key);
         self.invalidate_metadata_memory_cache(&format!("custom:{key}"));
+        self.selective_raw_bodies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .evict(key);
     }
 
     pub(super) fn invalidate_metadata_cache_key(&self, key: &str) {
@@ -2954,6 +2973,13 @@ impl RegistryClient {
         }
         let fresh_for = match directive.local_freshness() {
             Some(fresh_for) => {
+                // Any direct write to `key` supersedes an older stashed selective
+                // raw body (covers `no-cache`, `max-age=0`, shorter TTLs, and
+                // `cache_dir == None`).
+                self.selective_raw_bodies
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .evict(key);
                 let record = || {
                     self.remember_command_cache_policy(
                         key,
@@ -3008,7 +3034,10 @@ impl RegistryClient {
             }
         };
         // Freshness counts from the response, however long the write waits.
+        // Floor to whole seconds so the file mtime never exceeds the whole-second
+        // `fresh_for` header checked by `OpenedMetadataCacheEntry::remaining_freshness`.
         let now = std::time::SystemTime::now();
+        let fresh_for = std::time::Duration::from_secs(fresh_for.as_secs());
         let expires_at = now.checked_add(fresh_for).unwrap_or(now);
         let Some(path) = self.cache_path(key) else {
             return PreparedMetadataCacheAction::Skip;

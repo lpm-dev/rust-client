@@ -555,6 +555,7 @@ impl ResolveState {
             promoted_non_direct_names,
             union_declarations,
             root_package,
+            external_peer_providers: _,
         } = root_dependencies;
         ResolveState {
             root_deps,
@@ -869,7 +870,8 @@ impl ResolveState {
                             .find_unconditional_removal(&canonical_name, None, None)
                     {
                         let hit =
-                            OverrideHit::removed(entry, canonical_name.into_owned(), None, None);
+                            OverrideHit::removed(entry, canonical_name.into_owned(), None, None)
+                                .with_root_slot(Some(name.as_str()));
                         self.overrides.record_hit(hit);
                         continue;
                     }
@@ -1127,10 +1129,10 @@ impl ResolveState {
                     })
                     .collect();
 
-                ResolvedPackage {
+                ResolvedPackage::from_parts(
                     resolution_id,
-                    package: pkg,
-                    version: n.version,
+                    pkg,
+                    n.version,
                     dependencies,
                     dependency_targets,
                     optional_dependencies,
@@ -1141,8 +1143,8 @@ impl ResolveState {
                     integrity,
                     platform,
                     node_engine,
-                    optional: n.optional,
-                }
+                    n.optional,
+                )
             })
             .collect();
 

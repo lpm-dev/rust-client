@@ -238,8 +238,8 @@ pub(super) fn format_solution(
                 .collect();
             let peers = peer_bindings.into_iter().map(|(peer, _)| peer).collect();
 
-            Ok(ResolvedPackage {
-                resolution_id: resolution_ids[&package],
+            Ok(ResolvedPackage::from_parts(
+                resolution_ids[&package],
                 package,
                 version,
                 dependencies,
@@ -252,8 +252,8 @@ pub(super) fn format_solution(
                 integrity,
                 platform,
                 node_engine,
-                optional: false,
-            })
+                false,
+            ))
         })
         .collect::<Result<_, ResolveError>>()?;
     mark_optional_reachability(&mut resolved, root_dependencies, &root_resolutions);
@@ -454,22 +454,22 @@ mod skipped_dependency_tests {
     use super::*;
 
     fn selected(package: &ResolverPackage, version: &str) -> ResolvedPackage {
-        ResolvedPackage {
-            resolution_id: lpm_common::ResolutionNodeId::new(1),
-            dependency_targets: HashMap::new(),
-            optional_dependencies: HashSet::new(),
-            peer_targets: HashMap::new(),
-            package: package.clone(),
-            version: NpmVersion::parse(version).unwrap(),
-            dependencies: Vec::new(),
-            aliases: HashMap::new(),
-            peers: Vec::new(),
-            tarball_url: None,
-            integrity: None,
-            platform: None,
-            node_engine: None,
-            optional: false,
-        }
+        ResolvedPackage::from_parts(
+            lpm_common::ResolutionNodeId::new(1),
+            package.clone(),
+            NpmVersion::parse(version).unwrap(),
+            Vec::new(),
+            HashMap::new(),
+            HashSet::new(),
+            HashMap::new(),
+            Vec::new(),
+            HashMap::new(),
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
     }
 
     #[test]

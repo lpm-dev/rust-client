@@ -4232,6 +4232,11 @@ pub(super) async fn resolve_fused_pass(
                     && prefer_lowest_edge
                     && !preferred_locked_settles
                     && edge.range.exact_version().is_none();
+                let policy_needs_history = !info_arc.versions_complete
+                    && !preferred_locked_settles
+                    && edge.range.exact_version().is_none()
+                    && (policy.time_cutoff_applies_to_package(&edge.canonical)
+                        || policy.trust_policy_applies_to_package(&edge.canonical));
                 let exact_missing_in_partial = !info_arc.versions_complete
                     && edge.range.exact_version_ref().is_some_and(|version| {
                         !info_arc.contains_version(version) && !info_arc.is_version_refused(version)
@@ -4263,7 +4268,8 @@ pub(super) async fn resolve_fused_pass(
                         && !preferred_locked_settles)
                         || override_needs_history
                         || preferred_locked_needs_history
-                        || prefer_lowest_needs_history)
+                        || prefer_lowest_needs_history
+                        || policy_needs_history)
                 {
                     let canonical = edge.canonical.clone();
                     let exact_version = edge
@@ -4329,6 +4335,7 @@ pub(super) async fn resolve_fused_pass(
                                 && !override_needs_history
                                 && !preferred_locked_needs_history
                                 && !prefer_lowest_needs_history
+                                && !policy_needs_history
                                 && !exact_missing_in_partial
                                 && !partial_already_covered
                                 && !info_arc.has_refused_exact_versions()
@@ -4589,6 +4596,9 @@ pub(super) async fn resolve_fused_pass(
                 && exact_metadata_fast_path_eligible(&client, &route_table, &canonical, &policy)
                 && edge.range.dist_tag().is_none_or(|tag| tag == "latest"))
             .then(|| edge.range.clone());
+            if new_fetch && preferred_range.is_some() {
+                preferred_range_attempted.insert(canonical.clone());
+            }
             let seed_range = new_fetch.then(|| edge.range.clone());
             let seed_is_direct = prefer_lowest_edge;
             let defer_foreign_optional = super::edge::edge_is_optional_in_context(&edge, &state)

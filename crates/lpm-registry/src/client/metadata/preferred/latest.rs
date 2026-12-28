@@ -46,10 +46,11 @@ impl<P> Selected<P> {
 fn select_preference<P: MetadataProjection>(
     name: &str,
     preference: Preference<P>,
+    range_raw: Option<&str>,
     accepts: &impl Fn(&str) -> bool,
 ) -> Selection<P> {
     match preference {
-        Preference::History(selected) if selected.covers(accepts) => {
+        Preference::History(selected) if selected.covers(range_raw, accepts) => {
             Selection::Ready(Box::new(Selected {
                 versions_complete: selected.versions_complete(),
                 metadata: selected.metadata,
@@ -149,46 +150,110 @@ impl RegistryClient {
         P: MetadataProjection,
         F: Fn(&str) -> bool + Send + Sync + 'static,
     {
+        self.get_npm_preferred_resolution_for_range_with_timings(name, access, None, accepts)
+            .await
+    }
+
+    /// Range-aware variant of [`Self::get_npm_preferred_resolution_with_timings`]
+    /// that can selectively decode only matching versions from a large packument
+    /// (e.g. `@prisma/client@^5.22.0` when `latest` is `7.x`) without
+    /// deserializing tens of thousands of out-of-range or prerelease versions.
+    #[tracing::instrument(
+        target = "lpm_install_timeline",
+        level = "debug",
+        name = "preferred_metadata",
+        skip_all
+    )]
+    pub async fn get_npm_preferred_resolution_for_range_with_timings<P, F>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+        range_raw: Option<&str>,
+        accepts: F,
+    ) -> Result<TimedPreferredResolution<P>, LpmError>
+    where
+        P: MetadataProjection,
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
+        self.get_npm_preferred_resolution_for_range_with_query_and_timings(
+            name,
+            access,
+            range_raw,
+            P::Query::default(),
+            accepts,
+        )
+        .await
+    }
+
+    /// Query-aware variant of [`Self::get_npm_preferred_resolution_for_range_with_timings`]
+    /// that forwards `query` into indexed binary projections so warm cache hits
+    /// decode only the matching version(s) instead of the entire packument.
+    #[tracing::instrument(
+        target = "lpm_install_timeline",
+        level = "debug",
+        name = "preferred_metadata",
+        skip_all
+    )]
+    pub async fn get_npm_preferred_resolution_for_range_with_query_and_timings<P, F>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+        range_raw: Option<&str>,
+        query: P::Query,
+        accepts: F,
+    ) -> Result<TimedPreferredResolution<P>, LpmError>
+    where
+        P: MetadataProjection,
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
         crate::timing::record_metadata_request(name);
+        let range_owned = range_raw.map(str::to_owned);
         let mut timings = PackageMetadataFetchTimings::default();
         let latest_key = self.npm_latest_metadata_cache_key(name, access);
         let started = std::time::Instant::now();
         let probe = self
-            .probe_preference_cache::<P>(name, access, &latest_key)
+            .probe_preference_cache::<P>(name, access, &latest_key, query)
             .await;
         timings.cache_read_ms += started.elapsed().as_millis();
         match probe {
-            PreferenceProbe::Hit(preference) => match select_preference(name, preference, &accepts)
-            {
-                Selection::Ready(selected) => {
-                    timings.cache_hit = true;
-                    crate::timing::record_metadata_cache_hit();
-                    Ok(selected.with_timings(timings))
-                }
-                Selection::CompleteHistory => {
-                    let mut fetched = self
-                        .get_npm_metadata_direct_inner(name, MetadataCachePolicy::UseFresh, access)
-                        .await?;
-                    self.invalidate_metadata_cache_key(
-                        &self.npm_preferred_metadata_cache_key(name, access),
-                    );
-                    fetched.timings.add_attempt(&timings);
-                    Ok(TimedPreferredResolution {
-                        metadata: ResolutionMetadata::Document {
-                            metadata: std::sync::Arc::new(fetched.metadata),
-                            projection: None,
-                        },
-                        timings: fetched.timings,
-                        versions_complete: true,
-                        platform_metadata_complete: false,
-                    })
-                }
-                Selection::History => {
-                    crate::timing::record_metadata_cache_miss();
-                    self.fetch_npm_preferred_history::<_, true, P>(name, access, accepts, timings)
+            PreferenceProbe::Hit(preference) => {
+                match select_preference(name, preference, range_owned.as_deref(), &accepts) {
+                    Selection::Ready(selected) => {
+                        timings.cache_hit = true;
+                        crate::timing::record_metadata_cache_hit();
+                        Ok(selected.with_timings(timings))
+                    }
+                    Selection::CompleteHistory => {
+                        let mut fetched = self
+                            .get_npm_metadata_direct_inner(name, MetadataCachePolicy::UseFresh, access)
+                            .await?;
+                        self.invalidate_metadata_cache_key(
+                            &self.npm_preferred_metadata_cache_key(name, access),
+                        );
+                        fetched.timings.add_attempt(&timings);
+                        Ok(TimedPreferredResolution {
+                            metadata: ResolutionMetadata::Document {
+                                metadata: std::sync::Arc::new(fetched.metadata),
+                                projection: None,
+                            },
+                            timings: fetched.timings,
+                            versions_complete: true,
+                            platform_metadata_complete: false,
+                        })
+                    }
+                    Selection::History => {
+                        crate::timing::record_metadata_cache_miss();
+                        self.fetch_npm_preferred_history::<_, true, P>(
+                            name,
+                            access,
+                            range_owned,
+                            accepts,
+                            timings,
+                        )
                         .await
+                    }
                 }
-            },
+            }
             PreferenceProbe::Miss {
                 has_stale_complete_validator,
                 stale_preferred_coverage,
@@ -198,30 +263,44 @@ impl RegistryClient {
                 let has_usable_stale_history_validator = has_stale_complete_validator
                     || stale_preferred_coverage
                         .as_ref()
-                        .is_some_and(|coverage| coverage.covers(&accepts));
+                        .is_some_and(|coverage| coverage.covers(range_owned.as_deref(), &accepts));
                 if has_usable_stale_history_validator {
-                    self.fetch_npm_preferred_history::<_, true, P>(name, access, accepts, timings)
-                        .await
+                    self.fetch_npm_preferred_history::<_, true, P>(
+                        name,
+                        access,
+                        range_owned,
+                        accepts,
+                        timings,
+                    )
+                    .await
                 } else if stale_latest_version.as_deref().is_some_and(&accepts) {
                     let (latest_result, mut latest_timings) =
                         self.fetch_latest_leg::<P>(name, access, &latest_key).await;
                     latest_timings.add_attempt(&timings);
                     if let Ok(preference) = latest_result
                         && let Selection::Ready(selected) =
-                            select_preference(name, preference, &accepts)
+                            select_preference(name, preference, range_owned.as_deref(), &accepts)
                     {
                         return Ok(selected.with_timings(latest_timings));
                     }
                     self.fetch_npm_preferred_history::<_, true, P>(
                         name,
                         access,
+                        range_owned,
                         accepts,
                         latest_timings,
                     )
                     .await
                 } else {
-                    self.race_latest_and_history(name, access, &latest_key, accepts, timings)
-                        .await
+                    self.race_latest_and_history(
+                        name,
+                        access,
+                        &latest_key,
+                        range_owned,
+                        accepts,
+                        timings,
+                    )
+                    .await
                 }
             }
         }
@@ -242,16 +321,31 @@ impl RegistryClient {
         P: MetadataProjection,
         F: Fn(&str) -> bool + Send + Sync + 'static,
     {
+        self.try_get_npm_latest_resolution_for_range_with_timings(name, access, None, accepts)
+            .await
+    }
+
+    pub async fn try_get_npm_latest_resolution_for_range_with_timings<P, F>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+        range_raw: Option<&str>,
+        accepts: F,
+    ) -> Result<Option<TimedPreferredResolution<P>>, LpmError>
+    where
+        P: MetadataProjection,
+        F: Fn(&str) -> bool + Send + Sync + 'static,
+    {
         let mut timings = PackageMetadataFetchTimings::default();
         let latest_key = self.npm_latest_metadata_cache_key(name, access);
         let started = std::time::Instant::now();
         let probe = self
-            .probe_preference_cache::<P>(name, access, &latest_key)
+            .probe_preference_cache::<P>(name, access, &latest_key, P::Query::default())
             .await;
         timings.cache_read_ms += started.elapsed().as_millis();
         match probe {
             PreferenceProbe::Hit(preference) => {
-                return Ok(match select_preference(name, preference, &accepts) {
+                return Ok(match select_preference(name, preference, range_raw, &accepts) {
                     Selection::Ready(selected) => {
                         timings.cache_hit = true;
                         Some(selected.with_timings(timings))
@@ -266,7 +360,7 @@ impl RegistryClient {
             } if has_stale_complete_validator
                 || stale_preferred_coverage
                     .as_ref()
-                    .is_some_and(|coverage| coverage.covers(&accepts)) =>
+                    .is_some_and(|coverage| coverage.covers(range_raw, &accepts)) =>
             {
                 return Ok(None);
             }
@@ -276,7 +370,7 @@ impl RegistryClient {
             self.fetch_latest_leg::<P>(name, access, &latest_key).await;
         latest_timings.add_attempt(&timings);
         match latest_result {
-            Ok(preference) => match select_preference(name, preference, &accepts) {
+            Ok(preference) => match select_preference(name, preference, range_raw, &accepts) {
                 Selection::Ready(selected) => Ok(Some(selected.with_timings(latest_timings))),
                 Selection::CompleteHistory | Selection::History => Ok(None),
             },
@@ -295,6 +389,7 @@ impl RegistryClient {
         name: &str,
         access: PublicNpmAccess<'_>,
         latest_key: &str,
+        range_raw: Option<String>,
         accepts: F,
         timings: PackageMetadataFetchTimings,
     ) -> Result<TimedPreferredResolution<P>, LpmError>
@@ -307,6 +402,7 @@ impl RegistryClient {
         let history = self.fetch_npm_preferred_history::<_, true, P>(
             name,
             access,
+            range_raw.clone(),
             move |version: &str| history_accepts(version),
             PackageMetadataFetchTimings::default(),
         );
@@ -329,7 +425,7 @@ impl RegistryClient {
                 let (latest_result, mut latest_timings) = latest.await;
                 latest_timings.add_attempt(&timings);
                 return match latest_result
-                    .map(|preference| select_preference(name, preference, &*accepts))
+                    .map(|preference| select_preference(name, preference, range_raw.as_deref(), &*accepts))
                 {
                     Ok(Selection::Ready(selected)) => Ok(selected.with_timings(latest_timings)),
                     _ => Err(history_error),
@@ -337,7 +433,8 @@ impl RegistryClient {
             }
         };
         if let Ok(preference) = latest_result
-            && let Selection::Ready(selected) = select_preference(name, preference, &*accepts)
+            && let Selection::Ready(selected) =
+                select_preference(name, preference, range_raw.as_deref(), &*accepts)
         {
             let mut answer = latest_timings;
             answer.add_attempt(&timings);
@@ -349,11 +446,43 @@ impl RegistryClient {
         Ok(fetched)
     }
 
+    /// Read a fresh direct abbreviated packument's stored projection using
+    /// `query`, returning `Some((projection, is_partial))` without touching
+    /// zstd MessagePack when the projection answers the query directly.
+    pub async fn read_direct_projected_if_fresh<P: MetadataProjection>(
+        &self,
+        name: &str,
+        access: PublicNpmAccess<'_>,
+        query: P::Query,
+    ) -> Option<(P, bool)> {
+        if self.force_revalidate_metadata || P::FORMAT.is_empty() {
+            return None;
+        }
+        let complete_key = self.npm_direct_metadata_cache_key(name, access);
+        let path = self.cache_path(&complete_key)?;
+        let prefer_offline_max_staleness = self.prefer_offline_max_staleness;
+        tokio::task::spawn_blocking(move || {
+            let entry = crate::client::cache::open_metadata_cache_entry(&path)?;
+            entry.effective_remaining_freshness(prefer_offline_max_staleness)?;
+            let (value, _facts, is_partial) =
+                crate::client::projection::read_projection_with_query::<P>(
+                    &path,
+                    entry.header.content_id,
+                    &query,
+                )?;
+            Some((value, is_partial))
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     async fn probe_preference_cache<P: MetadataProjection>(
         &self,
         name: &str,
         access: PublicNpmAccess<'_>,
         latest_key: &str,
+        query: P::Query,
     ) -> PreferenceProbe<P> {
         let mem_latest_body = self
             .history_cache
@@ -417,9 +546,13 @@ impl RegistryClient {
                             content_revision,
                         ) {
                             match resolution {
-                                CachedResolution::Projected { value, facts, .. } => {
+                                CachedResolution::Projected {
+                                    value,
+                                    facts,
+                                    source,
+                                } => {
                                     return PreferenceProbe::Hit(Preference::History(Box::new(
-                                        CachedHistory::projected(value, facts),
+                                        CachedHistory::projected(value, facts, source.is_none()),
                                     )));
                                 }
                                 CachedResolution::Document { value, source } => {
@@ -429,6 +562,7 @@ impl RegistryClient {
                                             Box::new(CachedHistory::document(
                                                 preferred.metadata,
                                                 preferred.versions_complete,
+                                                preferred.covered_ranges,
                                                 source,
                                             )),
                                         ));
@@ -454,22 +588,32 @@ impl RegistryClient {
                             .effective_remaining_freshness(prefer_offline_max_staleness)
                             .is_some()
                         && let Some(resolution) = entry
-                            .resolve::<resolver_cache::ResolverMetadata, P>(
+                            .resolve_with_query::<resolver_cache::ResolverMetadata, P>(
                                 &path,
                                 Arc::clone(&mutation),
                                 content_revision,
+                                &query,
                             )
                     {
                         match resolution {
-                            CachedResolution::Projected { value, facts, .. } => {
+                            CachedResolution::Projected {
+                                value,
+                                facts,
+                                source,
+                            } => {
                                 return PreferenceProbe::Hit(Preference::History(Box::new(
-                                    CachedHistory::projected(value, facts),
+                                    CachedHistory::projected(value, facts, source.is_none()),
                                 )));
                             }
                             CachedResolution::Document { value, source } => {
                                 if batch_metadata_entry_matches_name(&target_name, &value.0) {
                                     return PreferenceProbe::Hit(Preference::History(Box::new(
-                                        CachedHistory::document(value.0, true, source),
+                                        CachedHistory::document(
+                                            value.0,
+                                            true,
+                                            Vec::new(),
+                                            source,
+                                        ),
                                     )));
                                 }
                             }
@@ -531,7 +675,9 @@ impl RegistryClient {
         let _flight = self.history_cache.flight(key).await;
         let (generation, _) = self.history_cache.lookup(key);
         let started = std::time::Instant::now();
-        let probe = self.probe_preference_cache(name, access, key).await;
+        let probe = self
+            .probe_preference_cache(name, access, key, P::Query::default())
+            .await;
         timings.cache_read_ms += started.elapsed().as_millis();
         if let PreferenceProbe::Hit(cached) = probe {
             timings.cache_hit = true;

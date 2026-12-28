@@ -125,6 +125,7 @@ impl LpmDependencyProvider {
         };
         let pick_pass = |allow_deprecated: bool, relax_age: bool| -> Option<NpmVersion> {
             if let Some(latest) = info.latest_version.as_ref()
+                && info.contains_version(latest)
                 && !preferred_locked.is_some_and(|list| list.contains(latest))
                 && (allow_deprecated || !info.is_version_deprecated(latest))
                 && range.contains(latest)

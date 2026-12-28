@@ -8665,7 +8665,7 @@ fn resolved_to_unfinalized_install_packages(
                 // intersected this package's declared peers against
                 // the install set; carry the resulting
                 // `(peer_name, version)` list straight through.
-                peers: r.peers.clone(),
+                peers: r.peers.to_vec(),
                 peer_targets: HashMap::with_capacity(r.peer_targets.len()),
                 integrity: r.integrity.clone(),
                 unpacked_size,
@@ -8802,7 +8802,7 @@ fn assign_resolved_instance_ids(
                 .dependency_targets
                 .insert(local.clone(), target_instance_id);
         }
-        for (local, target) in &resolved_package.peer_targets {
+        for (local, target) in resolved_package.peer_targets.iter() {
             let Some(&target_index) = by_resolution.get(target) else {
                 return Err(format!(
                     "package {}@{} peer {local:?} references a missing resolver node",
