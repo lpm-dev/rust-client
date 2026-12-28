@@ -1627,6 +1627,14 @@ mod tests {
     /// How long parsing `source`, which is valid, takes on a stack deep
     /// enough for it, with no speculation budget.
     fn time_to_parse(source: String, source_type: SourceType) -> std::time::Duration {
+        time_to_parse_with_options(source, source_type, false)
+    }
+
+    fn time_to_parse_with_options(
+        source: String,
+        source_type: SourceType,
+        build_module_record: bool,
+    ) -> std::time::Duration {
         std::thread::Builder::new()
             .stack_size(512 * 1024 * 1024)
             .spawn(move || {
@@ -1634,6 +1642,7 @@ mod tests {
                 let started = std::time::Instant::now();
                 let parsed = Parser::new(&allocator, &source, source_type)
                     .with_options(ParseOptions {
+                        build_module_record,
                         stack_floor: current_stack_floor().unwrap(),
                         ..ParseOptions::default()
                     })
@@ -1693,8 +1702,8 @@ mod tests {
             "b,".repeat(names)
         );
         let flat = "x;".repeat(source.len() / 2);
-        let resolved = time_to_parse(source, SourceType::mjs());
-        let flat = time_to_parse(flat, SourceType::mjs());
+        let resolved = time_to_parse_with_options(source, SourceType::mjs(), true);
+        let flat = time_to_parse_with_options(flat, SourceType::mjs(), true);
         assert!(
             resolved < flat * 5 + std::time::Duration::from_millis(200),
             "resolved {resolved:?}, flat {flat:?}"
@@ -1758,7 +1767,7 @@ mod tests {
                 "x=/*#__PURE__*/(/*#__PURE__*/(a()).b);",
                 SourceType::cjs(),
                 1,
-                2,
+                1,
             ),
             (
                 "x=/*#__PURE__*/<T>/*#__PURE__*/<T>a();",
@@ -1831,12 +1840,67 @@ mod tests {
     }
 
     #[test]
+    fn no_inline_comments_on_nested_parentheses_parse_in_linear_time() {
+        let depth = 30_000;
+        let source = format!(
+            "{}a(){};",
+            "/*#__NOINLINE__*/(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let flat = "x;".repeat(source.len() / 2);
+        let applied = time_to_parse(source, SourceType::cjs());
+        let flat = time_to_parse(flat, SourceType::cjs());
+        assert!(
+            applied < flat * 5 + std::time::Duration::from_millis(200),
+            "applied {applied:?}, flat {flat:?}"
+        );
+    }
+
+    #[test]
+    fn comment_attachment_stops_at_stack_floor_on_deep_chains_with_comments() {
+        for source in [
+            format!("x=a/*c*/{};", ".b".repeat(200_000)),
+            format!("x=a/*c*/{};", "+b".repeat(200_000)),
+        ] {
+            let parsed = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn(move || {
+                    let allocator = Allocator::default();
+                    let parsed = Parser::new(&allocator, &source, SourceType::cjs())
+                        .with_options(ParseOptions {
+                            stack_floor: current_stack_floor().unwrap(),
+                            ..ParseOptions::default()
+                        })
+                        .parse();
+                    (parsed.stack_exhausted, parsed.fatal_error)
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(parsed, (true, true));
+        }
+    }
+
+    #[test]
     fn a_top_level_await_parsed_again_records_its_dynamic_import_once() {
         let allocator = Allocator::default();
         let source = "await\nimport('x');\nexport {};\n";
-        let parsed = Parser::new(&allocator, source, SourceType::unambiguous()).parse();
+        let parsed = Parser::new(&allocator, source, SourceType::unambiguous())
+            .with_options(ParseOptions {
+                build_module_record: true,
+                ..ParseOptions::default()
+            })
+            .parse();
         assert!(parsed.diagnostics.is_empty());
-        assert_eq!(parsed.module_record.dynamic_imports.len(), 1);
+        assert_eq!(
+            parsed
+                .module_record
+                .as_ref()
+                .expect("build_module_record is enabled")
+                .dynamic_imports
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -1660,6 +1660,7 @@ fn parse_imports_from_source_inner(
     };
     let parsed = Parser::new(allocator, content, source_type)
         .with_options(ParseOptions {
+            build_module_record: true,
             stack_floor,
             speculation_budget: parse_speculation_budget(content),
             ..ParseOptions::default()
@@ -1702,13 +1703,17 @@ fn parse_imports_from_source_inner(
         ));
     }
 
+    let module_record = parsed
+        .module_record
+        .as_ref()
+        .expect("build_module_record is enabled for import scanning");
     // Tuple: (byte_offset, specifier, kind). Non-relative, non-subpath
     // specifiers are kept before alias filtering so cache hits can re-apply
     // alias changes without reparsing.
     let mut found: Vec<(u32, Cow<'_, str>, CachedImportKind)> = Vec::with_capacity(
-        parsed.module_record.requested_modules.len() + parsed.module_record.dynamic_imports.len(),
+        module_record.requested_modules.len() + module_record.dynamic_imports.len(),
     );
-    for (specifier, occurrences) in &parsed.module_record.requested_modules {
+    for (specifier, occurrences) in &module_record.requested_modules {
         let spec = specifier.as_str();
         if !spec.starts_with('.') && !spec.starts_with('/') && !spec.starts_with('#') {
             for occurrence in occurrences {
@@ -1725,7 +1730,7 @@ fn parse_imports_from_source_inner(
     let needs_plugin_hint_walk = include_declarations
         && (memchr::memmem::find(content_bytes, b"view engine").is_some()
             || memchr::memmem::find(content_bytes, b"transport").is_some());
-    if !parsed.module_record.dynamic_imports.is_empty()
+    if !module_record.dynamic_imports.is_empty()
         || needs_runtime_import_ast_walk(content_bytes)
         || needs_plugin_hint_walk
     {
@@ -2687,8 +2692,10 @@ fn collect_binding_pattern_names<'a>(pattern: &BindingPattern<'a>, names: &mut V
             }
         }
         BindingPattern::ArrayPattern(arr) => {
-            for elem in arr.elements.iter().flatten() {
-                collect_binding_pattern_names(elem, names);
+            for elem in &arr.elements {
+                if let Some(binding) = elem.as_binding_pattern() {
+                    collect_binding_pattern_names(binding, names);
+                }
             }
             if let Some(rest) = &arr.rest {
                 collect_binding_pattern_names(&rest.argument, names);
@@ -4685,7 +4692,12 @@ mod tests {
             let path = PathBuf::from(format!("test.{ext}"));
             let source_type = SourceType::from_path(&path).unwrap();
             allocator.reset();
-            let parsed = Parser::new(&allocator, source, source_type).parse();
+            let parsed = Parser::new(&allocator, source, source_type)
+                .with_options(ParseOptions {
+                    build_module_record: true,
+                    ..ParseOptions::default()
+                })
+                .parse();
             if parsed.diagnostics.errors().next().is_some() {
                 continue;
             }
@@ -4703,7 +4715,12 @@ mod tests {
 
             if !always_walk.is_empty() {
                 assert!(
-                    !parsed.module_record.dynamic_imports.is_empty()
+                    !parsed
+                        .module_record
+                        .as_ref()
+                        .expect("build_module_record is enabled")
+                        .dynamic_imports
+                        .is_empty()
                         || needs_runtime_import_ast_walk(source.as_bytes()),
                     "pre-scan missed runtime import in case `{label}`: {source}"
                 );

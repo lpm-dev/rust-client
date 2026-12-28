@@ -4872,6 +4872,7 @@ fn parse_edges_from_source_inner(
     };
     let parsed = Parser::new(allocator, content, source_type)
         .with_options(ParseOptions {
+            build_module_record: true,
             stack_floor,
             speculation_budget: parse_speculation_budget(content),
             ..ParseOptions::default()
@@ -4911,10 +4912,14 @@ fn parse_edges_from_source_inner(
         return Err(io::Error::new(io::ErrorKind::InvalidData, message));
     }
 
+    let module_record = parsed
+        .module_record
+        .as_ref()
+        .expect("build_module_record is enabled for edge extraction");
     let mut found: Vec<(u32, Cow<'_, str>, ModuleEdgeKind)> = Vec::with_capacity(
-        parsed.module_record.requested_modules.len() + parsed.module_record.dynamic_imports.len(),
+        module_record.requested_modules.len() + module_record.dynamic_imports.len(),
     );
-    for (specifier, occurrences) in &parsed.module_record.requested_modules {
+    for (specifier, occurrences) in &module_record.requested_modules {
         let spec = specifier.as_str();
         for occurrence in occurrences {
             let kind = match (occurrence.is_import, occurrence.is_type) {
@@ -4928,7 +4933,7 @@ fn parse_edges_from_source_inner(
     }
 
     let content_bytes = content.as_bytes();
-    if !parsed.module_record.dynamic_imports.is_empty()
+    if !module_record.dynamic_imports.is_empty()
         || needs_edge_runtime_import_ast_walk(content_bytes)
     {
         let mut collector = AllEdgesRuntimeCollector {
@@ -4962,17 +4967,15 @@ fn parse_edges_from_source_inner(
         }
     }
 
-    let mut exported_set: BTreeSet<String> = parsed
-        .module_record
+    let mut exported_set: BTreeSet<String> = module_record
         .exported_bindings
         .keys()
         .map(|name| name.as_str().to_owned())
         .collect();
-    for entry in parsed
-        .module_record
+    for entry in module_record
         .local_export_entries
         .iter()
-        .chain(parsed.module_record.indirect_export_entries.iter())
+        .chain(module_record.indirect_export_entries.iter())
     {
         match &entry.export_name {
             oxc_syntax::module_record::ExportExportName::Name(name_span) => {
@@ -4985,7 +4988,7 @@ fn parse_edges_from_source_inner(
         }
     }
     let exported_bindings: Vec<String> = exported_set.into_iter().collect();
-    let has_star_reexport = !parsed.module_record.star_export_entries.is_empty();
+    let has_star_reexport = !module_record.star_export_entries.is_empty();
 
     found.sort_unstable_by_key(|(offset, _, _)| *offset);
 

@@ -1,7 +1,7 @@
-# oxc_parser 0.161.0, patched
+# oxc_parser 0.164.0, patched
 
-This is `oxc_parser` 0.161.0 from crates.io (oxc commit
-`0601085d91bc88dc2427cac98de5947d074a9ca7`, `crates/oxc_parser`), MIT
+This is `oxc_parser` 0.164.0 from crates.io (oxc commit
+`949033f39bff1314a434fd988df05c039f16fd1a`, `crates/oxc_parser`), MIT
 licensed (see `LICENSE`), with three kinds of change: the parser can stop
 at a stack floor instead of overflowing its thread's stack, it can stop at
 a budget for the work it spends on speculative parses, and the inputs that
@@ -80,16 +80,26 @@ Stack floor:
     (`check_cover_binding` and `check_cover_binding_target`). They borrow
     the parser, so they record the stop in a `Cell` and fail; the parse
     then stops at the next token it reads, and reports the stop even if it
-    reads none.
-- Three recursions over a member chain, which the parser reads in a loop
+    reads none;
+  - `comment_attachment::Walker`, which walks AST nodes containing
+    unassigned comments after list elements and at the end of the program.
+    A left-deep chain read in a loop with a comment inside it (such as
+    `a/*c*/.b.b…` or `a/*c*/+b+b…`) would otherwise recurse once per link;
+    `Walker` stops at `stack_floor` and reports `stack_exhausted` through
+    `stop_at_stack_floor`.
+- Two recursions over a member chain, which the parser reads in a loop
   and so without using stack per member, are loops instead:
-  `set_pure_on_call_or_new_expr`, for `/*#__PURE__*/a.b.c…`;
   `jsx_member_expression_eq`, which compares `<a.b.c…>` with its closing
   tag; and `Expression::is_decorator_member_expression` from `oxc_ast`,
   which the check of a JavaScript decorator `@a.b.c…` calls, replaced by
-  the parser's own `is_decorator_member_expression`. A debug build
+  the parser's own `is_decorator_member_expression`. (Upstream converted
+  `set_pure_on_call_or_new_expr` to a loop in 0.164.0.) A debug build
   overflowed its stack on 200,000 members; a release build relied on the
   optimizer turning the tail calls into loops.
+- The debug-only `check_parser_return` pointer check skips parses that set
+  `stack_floor`, because its generated visitor recurses through left-deep
+  chains (`a.b.c…`, `X[][]…`, `A.B.C…`, `<a.b.c…/>`) that the parser reads
+  in a loop.
 - Once the floor is reached, every later token read records the fatal error
   again. A speculative parse rewinds the fatal error away, and the parser
   then reads the other interpretation. If only reads below the floor
@@ -146,9 +156,15 @@ Linear time:
   an index of the import entries by local name once there are more than 16
   of them and a local export to look up, keeping the first entry for each
   name as the search did.
-- `ParserState::pure_walks` keeps where each walk for a `/*#__PURE__*/`
-  comment started and what it found. A walk that reaches one of those
-  expressions takes its answer, so no node is walked twice.
+- `ParserState::pure_walks` keeps `(address, in_primary)` for where each
+  walk for a `/*#__PURE__*/` comment started and the target call or `new`
+  `NodeId` it found. A walk that reaches a cached `(address, in_primary)`
+  pair takes its answer, so no node is walked twice while preserving the
+  primary-expression boundary for member accesses.
+- `ParserState::no_inline_walks` keeps where each walk for a
+  `/*#__NOINLINE__*/` comment before parentheses started and the target
+  call start offset it found, so nested `/*#__NOINLINE__*/(` takes linear
+  time.
 - `reparse_top_level_awaits` puts back the shorthand initializers of the
   first parse that lie outside the source it parsed again in one pass:
   both are in source order, and the stretches parsed again don't overlap.

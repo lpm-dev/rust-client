@@ -1,3 +1,152 @@
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/check_pointers.rs vendor/oxc_parser/src/check_pointers.rs
+--- a/src/check_pointers.rs
++++ b/src/check_pointers.rs
+@@ -66,6 +66,8 @@
+             tokens: _,
+             fatal_error: _,
+             is_flow_language: _,
++            stack_exhausted: _,
++            speculation_budget_exhausted: _,
+         } = ret;
+ 
+         let checker = self.checker();
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/comment_attachment/mod.rs vendor/oxc_parser/src/comment_attachment/mod.rs
+--- a/src/comment_attachment/mod.rs
++++ b/src/comment_attachment/mod.rs
+@@ -309,14 +309,18 @@
+     #[inline(never)]
+     fn walk_comments(&mut self, range: Range<usize>, visit: impl FnOnce(&mut Walker<'_, 'a>)) {
+         let trivia = &mut self.lexer.trivia_builder;
+-        let assigned = self.comment_attacher.walk(
++        let (assigned, stack_exhausted) = self.comment_attacher.walk(
+             &mut trivia.comments,
+             range,
+             self.source_text,
+             !self.options.preserve_parens,
++            self.options.stack_floor,
+             visit,
+         );
+         trivia.unassigned_comments -= assigned;
++        if stack_exhausted {
++            self.stop_at_stack_floor();
++        }
+     }
+ 
+     /// Assign comments between the last element of a list and the current token, a separator or
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/comment_attachment/walker.rs vendor/oxc_parser/src/comment_attachment/walker.rs
+--- a/src/comment_attachment/walker.rs
++++ b/src/comment_attachment/walker.rs
+@@ -43,8 +43,9 @@
+         range: Range<usize>,
+         source_text: &str,
+         allow_paren_before_comma: bool,
++        stack_floor: usize,
+         visit: impl FnOnce(&mut Walker<'_, 'a>),
+-    ) -> u32 {
++    ) -> (u32, bool) {
+         let mut pending = BufferedVec::<&mut Vec<u32>, INLINE_PENDING>::new(&mut self.pending);
+         for index in range {
+             if comments[index].node_id.get().is_none() {
+@@ -53,14 +54,21 @@
+         }
+         let pending = pending.as_slice();
+         if pending.is_empty() {
+-            return 0;
++            return (0, false);
+         }
+         let assigned = pending.len() as u32;
+-        let mut walker =
+-            Walker::new(comments, pending, &mut self.frames, source_text, allow_paren_before_comma);
++        let mut walker = Walker::new(
++            comments,
++            pending,
++            &mut self.frames,
++            source_text,
++            allow_paren_before_comma,
++            stack_floor,
++        );
+         visit(&mut walker);
++        let stack_exhausted = walker.stack_exhausted;
+         walker.finish();
+-        assigned
++        (assigned, stack_exhausted)
+     }
+ }
+ 
+@@ -94,6 +102,10 @@
+     allow_paren_before_comma: bool,
+     /// Depth of the current node. Only children of the innermost frame's node can own comments.
+     depth: u32,
++    /// Lowest stack address the walker may descend below before stopping.
++    stack_floor: usize,
++    /// Whether the walker stopped because the stack pointer crossed `stack_floor`.
++    stack_exhausted: bool,
+ }
+ 
+ impl<'w> Walker<'w, '_> {
+@@ -104,6 +116,7 @@
+         frames_overflow: &'w mut Vec<Frame>,
+         source_text: &'w str,
+         allow_paren_before_comma: bool,
++        stack_floor: usize,
+     ) -> Self {
+         let next_start =
+             pending.first().map_or(u32::MAX, |&index| comments[index as usize].span.start);
+@@ -126,9 +139,24 @@
+             allow_paren_before_comma,
+             depth: 0,
+             pending_this_param: None,
++            stack_floor,
++            stack_exhausted: false,
+         }
+     }
+ 
++    #[inline]
++    fn below_stack_floor(&mut self) -> bool {
++        if self.stack_exhausted {
++            return true;
++        }
++        let marker = 0u8;
++        if (&raw const marker).addr() < self.stack_floor {
++            self.stack_exhausted = true;
++            return true;
++        }
++        false
++    }
++
+     fn finish(mut self) {
+         self.assign_rest(self.frame);
+         while let Some(frame) = self.frames.pop() {
+@@ -138,6 +166,9 @@
+ 
+     /// Visit a child of the innermost frame's node. Returns whether it contains pending comments.
+     fn child(&mut self, node_id: NodeId, span: Span) -> bool {
++        if self.below_stack_floor() {
++            return false;
++        }
+         if self.frame.cursor == self.frame.end {
+             return false;
+         }
+@@ -255,13 +286,17 @@
+ 
+     #[inline]
+     fn frame_exhausted(&self) -> bool {
+-        self.depth > self.frame.depth
++        self.stack_exhausted
++            || self.depth > self.frame.depth
+             || (self.depth == self.frame.depth && self.frame.cursor == self.frame.end)
+     }
+ 
+     /// Visit a node without walking it unless it contains pending comments.
+     #[inline]
+     fn enter_pruned(&mut self, node_id: NodeId, span: Span) -> bool {
++        if self.below_stack_floor() {
++            return false;
++        }
+         if self.depth == self.frame.depth {
+             self.frame.cursor < self.frame.end && self.child(node_id, span)
+         } else {
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/cursor.rs vendor/oxc_parser/src/cursor.rs
 --- a/src/cursor.rs
 +++ b/src/cursor.rs
 @@ -1,12 +1,14 @@
@@ -16,7 +165,7 @@
      lexer::{Kind, LexerCheckpoint, Token, cold_branch},
  };
  
-@@ -137,13 +139,87 @@
+@@ -140,13 +142,87 @@
          if self.token.escaped() && kind.is_any_keyword() {
              self.report_escaped_keyword(self.token.span());
          }
@@ -68,7 +217,7 @@
 +
 +    #[cold]
 +    #[inline(never)]
-+    fn stop_at_stack_floor(&mut self) {
++    pub(crate) fn stop_at_stack_floor(&mut self) {
 +        self.stack_exhausted.set(true);
 +        self.lexer.stop_before_every_token();
 +        self.set_fatal_error(diagnostics::stack_exhausted(self.token.span()));
@@ -104,7 +253,7 @@
          self.prev_token_end = self.token.end();
          self.token = self.lexer.next_jsx_child();
      }
-@@ -199,6 +275,9 @@
+@@ -202,6 +278,9 @@
          if self.token.escaped() && self.token.kind().is_any_keyword() {
              self.report_escaped_keyword(self.token.span());
          }
@@ -114,7 +263,7 @@
          self.prev_token_end = self.token.end();
          self.token = next;
      }
-@@ -292,6 +371,7 @@
+@@ -285,6 +364,7 @@
  
      /// Move to the next token, lexing it as a JSX attribute value.
      pub(crate) fn advance_for_jsx_attribute_value(&mut self) {
@@ -122,9 +271,10 @@
          self.prev_token_end = self.token.end();
          self.token = self.lexer.next_jsx_attribute_value();
      }
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/diagnostics.rs vendor/oxc_parser/src/diagnostics.rs
 --- a/src/diagnostics.rs
 +++ b/src/diagnostics.rs
-@@ -94,6 +94,16 @@
+@@ -95,6 +95,16 @@
          OxcDiagnostic::error(MAX_LEN_ERROR)
      };
  
@@ -141,6 +291,7 @@
      file_appears_to_be_binary() => {
          ts_error("1490", "File appears to be binary.")
      };
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/js/arrow.rs vendor/oxc_parser/src/js/arrow.rs
 --- a/src/js/arrow.rs
 +++ b/src/js/arrow.rs
 @@ -185,6 +185,7 @@
@@ -162,9 +313,10 @@
              self.deferred_script_errors.truncate(deferred_script_errors_len);
              if !had_module_syntax {
                  self.module_record_builder.unset_module_syntax();
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/js/cover.rs vendor/oxc_parser/src/js/cover.rs
 --- a/src/js/cover.rs
 +++ b/src/js/cover.rs
-@@ -797,15 +797,31 @@
+@@ -795,12 +795,14 @@
          // Record where the innermost expression starts, which is what an enclosing check
          // finds: inner parentheses leave no node without `preserve_parens`, and an assignment
          // target drops them in `((a)) = b`.
@@ -179,6 +331,10 @@
 +            self.state.last_parenthesized = (start, innermost);
              Expression::new_parenthesized_expression(self.end_span(start), expression, self)
          } else {
+             let target_span = match &expression {
+@@ -821,6 +823,20 @@
+                 targets.push((expression_start, span));
+             }
              expression
 +        }
 +    }
@@ -197,26 +353,68 @@
          }
      }
  
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/js/expression.rs vendor/oxc_parser/src/js/expression.rs
 --- a/src/js/expression.rs
 +++ b/src/js/expression.rs
-@@ -1,7 +1,7 @@
- use std::num::NonZeroU32;
- 
- use cow_utils::CowUtils;
--use oxc_allocator::{ArenaBox, ArenaVec, GetAllocator};
-+use oxc_allocator::{Address, ArenaBox, ArenaVec, GetAddress, GetAllocator};
- use oxc_ast::ast::*;
- use oxc_data_structures::buffered_vec::BufferedVec;
- #[cfg(feature = "regular_expression")]
 @@ -9,6 +9,7 @@
  use oxc_span::{GetSpan, Span};
  use oxc_str::{Ident, JSStr, Str};
- use oxc_syntax::precedence::Precedence;
+ use oxc_syntax::{node::NodeId, precedence::Precedence};
 +use rustc_hash::FxHashMap;
  
  use super::{
      grammar::CoverGrammar,
-@@ -414,6 +415,8 @@
+@@ -368,15 +369,41 @@
+         {
+             return;
+         }
+-        let call = match expr.get_inner_expression() {
+-            Expression::CallExpression(call) => call,
+-            Expression::ChainExpression(chain) => {
+-                let ChainElement::CallExpression(call) = &chain.expression else { return };
+-                call
++        let start_addr = expr.address();
++        let target = Self::no_inline_target_call_start(expr, &self.state.no_inline_walks);
++        self.state.no_inline_walks.insert(start_addr, target);
++        if let Some(call_start) = target {
++            self.lexer.trivia_builder.comments[index].attached_to = call_start;
++        }
++    }
++
++    /// Walks down parenthesized and TS wrappers in a loop, stopping at any expression an earlier
++    /// `/*#__NOINLINE__*/` walk already resolved.
++    fn no_inline_target_call_start(
++        mut expr: &Expression<'a>,
++        walked: &FxHashMap<Address, Option<u32>>,
++    ) -> Option<u32> {
++        loop {
++            if let Some(&target) = walked.get(&expr.address()) {
++                return target;
+             }
+-            _ => return,
+-        };
+-        self.lexer.trivia_builder.comments[index].attached_to = call.span.start;
++            expr = match expr {
++                Expression::ParenthesizedExpression(e) => &e.expression,
++                Expression::TSAsExpression(e) => &e.expression,
++                Expression::TSSatisfiesExpression(e) => &e.expression,
++                Expression::TSInstantiationExpression(e) => &e.expression,
++                Expression::TSNonNullExpression(e) => &e.expression,
++                Expression::TSTypeAssertion(e) => &e.expression,
++                Expression::CallExpression(call) => return Some(call.span.start),
++                Expression::ChainExpression(chain) => {
++                    let ChainElement::CallExpression(call) = &chain.expression else {
++                        return None;
++                    };
++                    return Some(call.span.start);
++                }
++                _ => return None,
++            };
++        }
+     }
+ 
+     fn parse_parenthesized_expression(&mut self) -> Expression<'a> {
+@@ -448,6 +475,8 @@
          }
  
          if self.options.preserve_parens {
@@ -225,92 +423,41 @@
              Expression::new_parenthesized_expression(self.end_span(start), expression, self)
          } else {
              expression
-@@ -1948,7 +1951,10 @@
-         comments: (u32, NonZeroU32),
+@@ -1900,7 +1929,10 @@
          expr: &mut Expression<'a>,
+         primary: Address,
      ) {
--        if Self::set_pure_on_call_or_new_expr(expr) {
+-        if let Some(node_id) = Self::set_pure_on_call_or_new_expr(expr, primary) {
 +        let start = expr.address();
-+        let applied = Self::set_pure_on_call_or_new_expr(expr, &self.state.pure_walks);
-+        self.state.pure_walks.insert(start, applied);
-+        if applied {
++        let node_id = Self::set_pure_on_call_or_new_expr(expr, primary, &self.state.pure_walks);
++        self.state.pure_walks.insert((start, start == primary), node_id);
++        if let Some(node_id) = node_id {
              self.lexer.trivia_builder.mark_pure_comments_applied(comments);
+             self.attach_annotation_comments(comments.0, comments.1.get(), node_id);
          }
-     }
-@@ -1965,34 +1971,49 @@
-         }
-     }
- 
--    fn set_pure_on_call_or_new_expr(expr: &mut Expression<'a>) -> bool {
--        match expr.get_inner_expression_mut() {
--            Expression::CallExpression(call_expr) => {
--                call_expr.pure = true;
--                true
-+    /// Walks down wrappers and a member chain in a loop: the parser reads a chain without
-+    /// recursing, so recursing once per member here could overflow the stack. Reaching an
-+    /// expression an earlier walk started at, it takes that walk's answer from `walked`.
+@@ -1936,11 +1968,19 @@
+     /// accesses: `/* #__PURE__ */ (a().b)` must not mark `a()`. Identify the primary by
+     /// address so the same boundary works with `preserve_parens: false`.
+     /// <https://github.com/javascript-compiler-hints/compiler-notations-spec/blob/main/pure-notation/pure-notation-spec.md>
+-    fn set_pure_on_call_or_new_expr(expr: &mut Expression<'a>, primary: Address) -> Option<NodeId> {
 +    fn set_pure_on_call_or_new_expr(
-+        mut expr: &mut Expression<'a>,
-+        walked: &FxHashMap<Address, bool>,
-+    ) -> bool {
-+        loop {
-+            if let Some(&applied) = walked.get(&expr.address()) {
-+                return applied;
-             }
--            Expression::NewExpression(new_expr) => {
--                new_expr.pure = true;
--                true
--            }
--            expr @ match_member_expression!(Expression) => {
--                Self::set_pure_on_call_or_new_expr(expr.to_member_expression_mut().object_mut())
--            }
--            Expression::ChainExpression(chain_expr) => match &mut chain_expr.expression {
--                ChainElement::CallExpression(call_expr) => {
-+            expr = match expr {
-+                Expression::ParenthesizedExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSAsExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSSatisfiesExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSInstantiationExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSNonNullExpression(wrapper) => &mut wrapper.expression,
-+                Expression::TSTypeAssertion(wrapper) => &mut wrapper.expression,
-+                Expression::CallExpression(call_expr) => {
++        expr: &mut Expression<'a>,
++        primary: Address,
++        walked: &FxHashMap<(Address, bool), Option<NodeId>>,
++    ) -> Option<NodeId> {
+         let mut expr = expr;
+         let mut in_primary = false;
+         loop {
+-            in_primary |= expr.address() == primary;
++            let addr = expr.address();
++            in_primary |= addr == primary;
++            if let Some(&target) = walked.get(&(addr, in_primary)) {
++                return target;
++            }
+             expr = match expr {
+                 Expression::CallExpression(call_expr) => {
                      call_expr.pure = true;
--                    true
-+                    return true;
-                 }
--                element @ match_member_expression!(ChainElement) => {
--                    Self::set_pure_on_call_or_new_expr(
--                        element.to_member_expression_mut().object_mut(),
--                    )
-+                Expression::NewExpression(new_expr) => {
-+                    new_expr.pure = true;
-+                    return true;
-                 }
--                ChainElement::TSNonNullExpression(non_null_expr) => {
--                    Self::set_pure_on_call_or_new_expr(&mut non_null_expr.expression)
-+                expr @ match_member_expression!(Expression) => {
-+                    expr.to_member_expression_mut().object_mut()
-                 }
--            },
--            _ => false,
-+                Expression::ChainExpression(chain_expr) => match &mut chain_expr.expression {
-+                    ChainElement::CallExpression(call_expr) => {
-+                        call_expr.pure = true;
-+                        return true;
-+                    }
-+                    element @ match_member_expression!(ChainElement) => {
-+                        element.to_member_expression_mut().object_mut()
-+                    }
-+                    ChainElement::TSNonNullExpression(non_null_expr) => {
-+                        &mut non_null_expr.expression
-+                    }
-+                },
-+                _ => return false,
-+            };
-         }
-     }
- 
-@@ -2260,8 +2281,10 @@
+@@ -2255,8 +2295,10 @@
              }
          } else {
              let is_valid = match expr {
@@ -323,7 +470,7 @@
              };
              if is_valid {
                  return;
-@@ -2269,6 +2292,19 @@
+@@ -2264,6 +2306,19 @@
              diagnostics::decorator_expression_not_parenthesized(expr.span())
          };
          self.error(error);
@@ -342,7 +489,8 @@
 +        }
      }
  
-     fn is_yield_expression(&mut self) -> bool {
+     pub(crate) fn report_decorators_not_valid_here(
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/js/grammar.rs vendor/oxc_parser/src/js/grammar.rs
 --- a/src/js/grammar.rs
 +++ b/src/js/grammar.rs
 @@ -14,6 +14,11 @@
@@ -368,7 +516,7 @@
          match expr {
              Expression::Identifier(ident) => {
                  SimpleAssignmentTarget::AssignmentTargetIdentifier(ident)
-@@ -308,6 +317,12 @@
+@@ -336,6 +345,12 @@
  
      /// Check that `expression` covers a `BindingIdentifier` or a `BindingPattern`.
      pub(super) fn check_cover_binding(&self, expression: &Expression<'a>) -> CoverCheck<'a> {
@@ -381,7 +529,7 @@
          match expression {
              Expression::Identifier(ident) if !self.is_cover_parenthesized(ident.span.start) => {
                  Ok(())
-@@ -381,6 +396,9 @@
+@@ -409,6 +424,9 @@
      /// Check that an assignment target, which an expression was already refined to, covers
      /// a `BindingIdentifier` or a `BindingPattern`.
      fn check_cover_binding_target(&self, target: &AssignmentTarget<'a>) -> CoverCheck<'a> {
@@ -391,7 +539,7 @@
          match target {
              AssignmentTarget::AssignmentTargetIdentifier(ident)
                  if !self.is_cover_parenthesized(ident.span.start) =>
-@@ -457,6 +475,9 @@
+@@ -489,6 +507,9 @@
          &mut self,
          expression: Expression<'a>,
      ) -> BindingPattern<'a> {
@@ -401,7 +549,7 @@
          match expression {
              Expression::Identifier(ident) => {
                  BindingPattern::new_binding_identifier(ident.span, ident.name, self)
-@@ -562,6 +583,9 @@
+@@ -602,6 +623,9 @@
          &mut self,
          target: AssignmentTarget<'a>,
      ) -> BindingPattern<'a> {
@@ -411,6 +559,7 @@
          match target {
              AssignmentTarget::AssignmentTargetIdentifier(ident) => {
                  BindingPattern::new_binding_identifier(ident.span, ident.name, self)
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/jsx/mod.rs vendor/oxc_parser/src/jsx/mod.rs
 --- a/src/jsx/mod.rs
 +++ b/src/jsx/mod.rs
 @@ -664,27 +664,31 @@
@@ -464,6 +613,7 @@
          }
      }
  }
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/lexer/mod.rs vendor/oxc_parser/src/lexer/mod.rs
 --- a/src/lexer/mod.rs
 +++ b/src/lexer/mod.rs
 @@ -5,7 +5,7 @@
@@ -475,7 +625,7 @@
  
  use rustc_hash::FxHashMap;
  
-@@ -142,6 +142,30 @@
+@@ -146,6 +146,30 @@
  
      /// Config
      pub(crate) config: C,
@@ -506,7 +656,7 @@
  }
  
  impl<'a, C: Config> Lexer<'a, C> {
-@@ -188,9 +212,41 @@
+@@ -189,9 +213,41 @@
              escaped_templates: FxHashMap::default(),
              tokens,
              config,
@@ -548,7 +698,7 @@
      /// Create a [`Lexer`], and call `f` with it. Returns what `f` returns.
      ///
      /// The `Lexer` is passed to `f`, not returned, because that's what makes `'brand`
-@@ -251,7 +307,7 @@
+@@ -258,7 +314,7 @@
          self.errors.truncate(checkpoint.errors_len);
  
          self.tokens.truncate(checkpoint.tokens_len);
@@ -557,7 +707,7 @@
          self.trivia_builder.rewind(checkpoint.trivia);
      }
  
-@@ -261,10 +317,62 @@
+@@ -268,10 +324,62 @@
      pub(crate) fn resume(&mut self, checkpoint: &LexerCheckpoint<'a>) {
          debug_assert_eq!(self.pending, PendingToken::NONE);
  
@@ -621,7 +771,7 @@
      pub fn peek_token(&mut self) -> Token {
          let checkpoint = self.checkpoint();
          let token = self.next_token();
-@@ -588,7 +696,9 @@
+@@ -595,7 +703,9 @@
      /// Advance source cursor to end of file.
      #[inline]
      pub fn advance_to_end(&mut self) {
@@ -631,9 +781,10 @@
      }
  
      // ---------- Private Methods ---------- //
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/lib.rs vendor/oxc_parser/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -64,7 +64,7 @@
+@@ -65,7 +65,7 @@
  //!
  //! See [full linter example](https://github.com/Boshen/oxc/blob/ab2ef4f89ba3ca50c68abb2ca43e36b7793f3673/crates/oxc_linter/examples/linter.rs#L38-L39)
  
@@ -641,8 +792,8 @@
 +use std::{any::Any, cell::Cell};
  
  mod ast_builder;
- pub mod config;
-@@ -220,6 +220,17 @@
+ #[cfg(debug_assertions)]
+@@ -247,6 +247,17 @@
  
      /// Whether the file is [flow](https://flow.org).
      pub is_flow_language: bool,
@@ -660,10 +811,10 @@
  }
  
  // `ParserReturn` is the output of `ParserImpl::parse`.
-@@ -290,6 +301,33 @@
+@@ -325,6 +336,33 @@
      ///
-     /// Default: `true`
-     pub enable_ident_hashes: bool,
+     /// Default: `false`
+     pub build_module_record: bool,
 +
 +    /// Lowest address on the parsing thread's stack the parser may use.
 +    ///
@@ -694,16 +845,16 @@
  }
  
  impl Default for ParseOptions {
-@@ -301,6 +339,8 @@
-             preserve_parens: true,
+@@ -337,6 +375,8 @@
              allow_v8_intrinsics: false,
              enable_ident_hashes: true,
+             build_module_record: false,
 +            stack_floor: 0,
 +            speculation_budget: 0,
          }
      }
  }
-@@ -562,6 +602,10 @@
+@@ -846,6 +886,10 @@
  
      /// Precomputed typescript detection
      is_ts: bool,
@@ -714,61 +865,107 @@
  }
  
  impl<'a, C: ParserConfig> ParserImpl<'a, C> {
-@@ -588,7 +632,8 @@
-                 source_type,
-                 config.lexer_config(),
-                 brand_origin,
--            ),
-+            )
-+            .with_parse_limits(options.stack_floor, options.speculation_budget),
+@@ -868,7 +912,8 @@
+ 
+         Self {
+             options,
+-            lexer: Lexer::new(&source, config.lexer_config(), brand_origin),
++            lexer: Lexer::new(&source, config.lexer_config(), brand_origin)
++                .with_parse_limits(options.stack_floor, options.speculation_budget),
              source_type,
              source_text,
              errors: vec![],
-@@ -601,6 +646,7 @@
-             ast: ParserAstBuilder::new(allocator),
-             module_record_builder: ModuleRecordBuilder::new(allocator, source_type),
+@@ -886,6 +931,7 @@
+                 options.build_module_record,
+             ),
              is_ts: source_type.is_typescript(),
 +            stack_exhausted: Cell::new(false),
          }
      }
  
-@@ -637,6 +683,15 @@
-         let mut program = self.parse_program();
+@@ -911,9 +957,14 @@
+             brand_scope.extend_lifetime::<ParserReturn>(ret)
+         });
+ 
+-        // Check every pointer in the output points into the arena or the source text
++        // Check every pointer in the output points into the arena or the source text.
++        // Skip under a bounded `stack_floor`: the generated checker recurses through
++        // left-deep chains (member accesses, `X[][]`, `A.B.C`, `<a.b.c/>`) that the
++        // parser reads in a loop, which overflows a debug build's stack.
+         #[cfg(debug_assertions)]
+-        source_region.check_parser_return(&ret);
++        if options.stack_floor == 0 {
++            source_region.check_parser_return(&ret);
++        }
+ 
+         ret
+     }
+@@ -935,6 +986,15 @@
+         let mut program = parser.parse_program();
          let mut has_fatal_error = false;
  
 +        // A parse that reaches a limit stops with a fatal error at the next token it reads. One
 +        // that reads none after it, as when putting back the first parse of top-level statements
 +        // at its end, stops here, so a reached limit always comes with a fatal error.
-+        if self.fatal_error.is_none()
-+            && (self.stack_exhausted.get() || self.lexer.speculation_budget_exhausted())
++        if parser.fatal_error.is_none()
++            && (parser.stack_exhausted.get() || parser.lexer.speculation_budget_exhausted())
 +        {
-+            self.stop_at_parse_limit();
++            parser.stop_at_parse_limit();
 +        }
 +
-         if let Some(fatal_error) = self.fatal_error.take() {
+         if let Some(fatal_error) = parser.fatal_error.take() {
              has_fatal_error = true;
-             self.errors.truncate(fatal_error.errors_len);
-@@ -718,6 +773,9 @@
+             parser.errors.truncate(fatal_error.errors_len);
+@@ -957,6 +1017,18 @@
+             );
+         } else {
+             parser.attach_remaining_comments(&program);
++            if let Some(fatal_error) = parser.fatal_error.take() {
++                has_fatal_error = true;
++                parser.errors.truncate(fatal_error.errors_len);
++                parser.error(fatal_error.error);
++
++                program = Program::dummy(parser.allocator());
++                program.source_type = parser.source_type;
++                program.source_text = parser.source_text;
++                comment_attachment::attach_comments_to_program(
++                    &mut parser.lexer.trivia_builder.comments,
++                );
++            }
+         }
+ 
+         let mut is_flow_language = false;
+@@ -1024,6 +1096,9 @@
              tokens,
              fatal_error: has_fatal_error,
              is_flow_language,
-+            stack_exhausted: self.stack_exhausted.get(),
-+            speculation_budget_exhausted: self.lexer.speculation_budget_exhausted()
-+                && !self.stack_exhausted.get(),
++            stack_exhausted: parser.stack_exhausted.get(),
++            speculation_budget_exhausted: parser.lexer.speculation_budget_exhausted()
++                && !parser.stack_exhausted.get(),
          }
      }
  
+@@ -1213,6 +1288,8 @@
+         tokens: ArenaVec::new_in(&allocator),
+         fatal_error: true,
+         is_flow_language: false,
++        stack_exhausted: false,
++        speculation_budget_exhausted: false,
+     }
+ }
+ 
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/module_record.rs vendor/oxc_parser/src/module_record.rs
 --- a/src/module_record.rs
 +++ b/src/module_record.rs
-@@ -5,6 +5,7 @@
- use oxc_ecmascript::BoundNames;
+@@ -6,6 +6,7 @@
  use oxc_span::{GetSpan, Span};
+ use oxc_str::Str;
  use oxc_syntax::module_record::*;
 +use rustc_hash::FxHashMap;
  
  use crate::diagnostics;
  
-@@ -248,6 +249,25 @@
+@@ -266,6 +267,25 @@
              }
          }
  
@@ -794,7 +991,7 @@
          // Retain local exports in their original buffer, avoiding a second arena allocation.
          // 10. For each ExportEntry Record ee of exportEntries, do
          export_entries.retain_mut(|entry| {
-@@ -258,11 +278,16 @@
+@@ -276,11 +296,16 @@
                      // 1. Append ee to localExportEntries.
                      return true;
                  };
@@ -816,9 +1013,10 @@
                      // i. If ee.[[LocalName]] is not an element of importedBoundNames, then
                      // 1. Append ee to localExportEntries.
                      return true;
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/state.rs vendor/oxc_parser/src/state.rs
 --- a/src/state.rs
 +++ b/src/state.rs
-@@ -1,6 +1,8 @@
+@@ -1,8 +1,11 @@
 +use std::collections::BTreeMap;
 +
  use rustc_hash::{FxHashMap, FxHashSet};
@@ -827,8 +1025,11 @@
 +use oxc_allocator::{Address, Allocator, ArenaVec};
  use oxc_ast::ast::Expression;
  use oxc_span::Span;
++use oxc_syntax::node::NodeId;
  
-@@ -43,6 +45,21 @@
+ use crate::{js::CoverElement, top_level_await::StatementCheckpoint, ts::TypeArgumentLookahead};
+ 
+@@ -43,6 +46,26 @@
      /// Like `cover_elements`, each cover list owns the entries above its recorded length.
      pub cover_parenthesized: ArenaVec<'a, u32>,
  
@@ -839,18 +1040,23 @@
 +    /// can build another `ParenthesizedExpression` that starts there, and it records its own.
 +    pub last_parenthesized: (u32, u32),
 +
-+    /// Where each walk for a `/*#__PURE__*/` comment started, as the address of the expression
-+    /// after the comment, and whether it found a call. Nested `/*#__PURE__*/(` wraps each level's
-+    /// expression around one a level inside it walked, so a walk stops at the first start it
-+    /// reaches and takes its answer. Each node is then walked at most once. An address can't
-+    /// name another node: the arena never frees or reuses one, and no node on a walked path
-+    /// changes after its walk.
-+    pub pure_walks: FxHashMap<Address, bool>,
++    /// Where each walk for a `/*#__PURE__*/` comment started, as `(address, in_primary)`, and the
++    /// target call or `new` node it found. Nested `/*#__PURE__*/(` wraps each level's expression
++    /// around one a level inside it walked, so a walk stops at the first start it reaches with the
++    /// same `in_primary` state and takes its answer. Each node is then walked at most once. An
++    /// address can't name another node: the arena never frees or reuses one, and no node on a
++    /// walked path changes after its walk.
++    pub pure_walks: FxHashMap<(Address, bool), Option<NodeId>>,
++
++    /// Where each walk for a `/*#__NOINLINE__*/` comment started, as the address of the
++    /// parenthesized expression's inner expression, and the start offset of the call it targets.
++    /// Nested `/*#__NOINLINE__*/(` stops at the first cached expression, keeping the walk linear.
++    pub no_inline_walks: FxHashMap<Address, Option<u32>>,
 +
      /// Zero outside speculative expression type arguments; otherwise their nesting depth.
      pub type_argument_depth: u32,
  
-@@ -51,12 +68,17 @@
+@@ -51,12 +74,17 @@
  
      /// Temporary storage for `CoverInitializedName` `({ foo = bar })`.
      /// Keyed by `ObjectProperty`'s span.start.
@@ -868,26 +1074,28 @@
 -    pub trailing_commas: FxHashMap<u32, Span>,
 +    pub trailing_commas: BTreeMap<u32, Span>,
  
-     /// Checkpoints of the top-level statements from the first with an `await` identifier on,
-     /// when `sourceType` is `unambiguous` and no module syntax has been found yet.
-@@ -78,10 +100,12 @@
+     /// `invalid_assignment` spans of the array, object and assignment expressions directly inside
+     /// parentheses that `preserve_parens: false` omits, keyed by the expression start and sorted
+@@ -88,10 +116,13 @@
              mentions_await: false,
              cover_depth: 0,
              cover_parenthesized: ArenaVec::new_in(&allocator),
 +            last_parenthesized: (u32::MAX, u32::MAX),
 +            pure_walks: FxHashMap::default(),
++            no_inline_walks: FxHashMap::default(),
              type_argument_depth: 0,
              type_argument_lookahead: None,
 -            cover_initialized_name: FxHashMap::default(),
 -            trailing_commas: FxHashMap::default(),
 +            cover_initialized_name: BTreeMap::new(),
 +            trailing_commas: BTreeMap::new(),
+             parenthesized_targets: ArenaVec::new_in(&allocator),
              statement_checkpoints: Vec::new(),
              encountered_await_identifier: false,
-         }
+diff -ruN -x L /tmp/oxc-upgrade-0.165.1/oxc_parser-0.164.0/src/top_level_await.rs vendor/oxc_parser/src/top_level_await.rs
 --- a/src/top_level_await.rs
 +++ b/src/top_level_await.rs
-@@ -291,13 +291,9 @@
+@@ -304,13 +304,9 @@
              self.deferred_script_errors.split_off(first.deferred_script_errors_len);
          // Keyed by source position. Left in, the module parse could find them at the same
          // positions.
@@ -904,7 +1112,7 @@
  
          FirstParse {
              checkpoints,
-@@ -336,6 +332,8 @@
+@@ -349,6 +345,8 @@
          } = first_parse;
          let (first, end) = (&checkpoints[0], &checkpoints[checkpoints.len() - 1]);
  
@@ -913,7 +1121,7 @@
          self.rewind_to_statement(first, statements, first_statement);
          self.set_await_context(false);
          if lexer_error_copied {
-@@ -366,6 +364,7 @@
+@@ -379,6 +377,7 @@
          // Its token is `Eof` or `Undetermined`, which `finalize_tokens` expects to be the last
          // token, unless there is a fatal error, which discards the tokens.
          self.resume_at(end);
@@ -921,7 +1129,7 @@
      }
  
      /// Whether parsing since `checkpoint` had errors other than deferred errors, which depend on
-@@ -379,7 +378,7 @@
+@@ -392,7 +391,7 @@
          self.fatal_error.is_some()
              || self.errors.len() > checkpoint.parser.errors_len()
              || self.lexer.errors.len() > checkpoint.parser.lexer().errors_len()
@@ -930,7 +1138,7 @@
      }
  
      /// Whether parsing since `checkpoint` had errors which a script reports.
-@@ -412,8 +411,8 @@
+@@ -428,8 +427,8 @@
          self.lexer.deferred_module_errors.truncate(checkpoint.deferred_module_errors_len);
          self.deferred_script_errors.truncate(checkpoint.deferred_script_errors_len);
          let start = checkpoint.start();
@@ -941,7 +1149,7 @@
          self.take_module_record(checkpoint);
      }
  
-@@ -428,13 +427,15 @@
+@@ -445,13 +444,15 @@
          // The first parse stopped at the start of the statement after the last checkpoint
          checkpoints.push(self.statement_checkpoint());
          let end_index = checkpoints.len() - 1;
@@ -958,7 +1166,7 @@
  
          // Source which was parsed again
          let mut reparsed = vec![];
-@@ -460,6 +461,8 @@
+@@ -479,6 +480,8 @@
                      break true;
                  };
                  statements.push(statement);
@@ -967,7 +1175,7 @@
                  if self.has_fatal_error() {
                      break true;
                  }
-@@ -507,11 +510,17 @@
+@@ -527,11 +530,17 @@
              self.module_record_builder.append(declarations);
          }
  
