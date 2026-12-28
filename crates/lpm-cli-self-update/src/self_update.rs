@@ -421,6 +421,7 @@ pub fn run(
         }
 
         let mut standalone_update: Option<StandaloneUpdate> = None;
+        let mut verified_manager_executable: Option<PathBuf> = None;
         match method {
             InstallMethod::Npm
             | InstallMethod::Pnpm
@@ -436,14 +437,16 @@ pub fn run(
                     ))
                 })?;
                 command.run()?;
-                version_probe
-                    .as_ref()
-                    .ok_or_else(|| {
-                        LpmError::SelfUpdate(
-                            "package-manager update has no version probe".to_string(),
-                        )
-                    })?
-                    .verify_requested(&latest)?;
+                verified_manager_executable = Some(
+                    version_probe
+                        .as_ref()
+                        .ok_or_else(|| {
+                            LpmError::SelfUpdate(
+                                "package-manager update has no version probe".to_string(),
+                            )
+                        })?
+                        .verify_requested(&latest)?,
+                );
             }
             InstallMethod::Standalone => {
                 standalone_update = Some(
@@ -529,7 +532,7 @@ pub fn run(
                     Some(current_executable.clone())
                 }
             }
-            _ => None,
+            _ => verified_manager_executable,
         };
 
         Ok(SelfUpdateRunOutcome {

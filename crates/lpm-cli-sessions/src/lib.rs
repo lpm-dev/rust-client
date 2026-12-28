@@ -83,8 +83,7 @@ pub fn refresh_after_self_update(
     let Ok(root) = LpmRoot::from_env() else {
         return;
     };
-    let Some(new_exe) =
-        resolve_post_update_executable(&root, installed_executable, exe_before_update)
+    let Some(new_exe) = resolve_post_update_executable(installed_executable, exe_before_update)
     else {
         return;
     };
@@ -111,7 +110,7 @@ pub fn refresh_after_self_update(
             eprintln!(
                 "    {}",
                 install_ui::dim(
-                    "Sessions menu kept running because the older version could not confirm idle tunnels; run `lpm sessions` when ready to switch to the new version."
+                    "Sessions menu kept running because idle tunnels could not be confirmed; run `lpm sessions` when ready to switch to the new version."
                 )
             );
         }
@@ -137,7 +136,6 @@ pub fn refresh_after_self_update(
 
 #[cfg(target_os = "macos")]
 fn resolve_post_update_executable(
-    root: &LpmRoot,
     installed_executable: Option<&Path>,
     exe_before_update: Option<&Path>,
 ) -> Option<PathBuf> {
@@ -148,18 +146,15 @@ fn resolve_post_update_executable(
     {
         return Some(canonical);
     }
-    // 2. For package-manager updates (Homebrew/Cargo/npm), resolve the launcher
-    //    path captured before the upgrade (never hijacking to a leftover
-    //    unrelated standalone bundle).
+    // 2. Fall back only to the launcher path captured before the upgrade
+    //    (never guessing an unrelated standalone bundle under LPM_HOME).
     if let Some(before) = exe_before_update
         && let Ok(canonical) = std::fs::canonicalize(before)
         && lpm_sessions::is_safe_executable_file(&canonical)
     {
         return Some(canonical);
     }
-    lpm_sessions::resolve_live_executable(Some(root))
-        .ok()
-        .filter(|path| lpm_sessions::is_safe_executable_file(path))
+    None
 }
 
 /// The menu process `lpm sessions` starts. Returns its exit code.
@@ -680,8 +675,6 @@ enum StartStatus {
     DeferredUnknownTunnels,
     #[cfg_attr(all(not(target_os = "macos"), not(test)), expect(dead_code))]
     SkippedNonDesktop,
-    #[cfg_attr(all(not(target_os = "macos"), not(test)), expect(dead_code))]
-    StartFailed(String),
     #[cfg_attr(all(target_os = "macos", not(test)), expect(dead_code))]
     Unsupported,
 }
@@ -695,7 +688,6 @@ impl StartStatus {
             Self::DeferredActiveTunnels(_) => "deferred_active_tunnels",
             Self::DeferredUnknownTunnels => "deferred_unknown_tunnels",
             Self::SkippedNonDesktop => "skipped_non_desktop",
-            Self::StartFailed(_) => "start_failed",
             Self::Unsupported => "unsupported",
         }
     }
@@ -703,13 +695,6 @@ impl StartStatus {
     fn active_tunnels(&self) -> Option<u32> {
         match self {
             Self::DeferredActiveTunnels(count) => Some(*count),
-            _ => None,
-        }
-    }
-
-    fn start_error(&self) -> Option<&str> {
-        match self {
-            Self::StartFailed(err) => Some(err.as_str()),
             _ => None,
         }
     }
@@ -724,9 +709,6 @@ fn start_json_envelope(status: &StartStatus) -> Value {
     });
     if let Some(count) = status.active_tunnels() {
         doc["active_tunnels"] = json!(count);
-    }
-    if let Some(err) = status.start_error() {
-        doc["start_error"] = json!(err);
     }
     doc
 }
@@ -782,16 +764,13 @@ fn start(root: &LpmRoot, json: bool) -> Result<(), LpmError> {
         }
         StartStatus::DeferredUnknownTunnels => {
             install_ui::done(
-                "LPM Sessions kept running because the older version could not confirm idle tunnels. Run `lpm sessions` when ready to switch to the new version.",
+                "LPM Sessions kept running because idle tunnels could not be confirmed. Run `lpm sessions` when ready to switch to the new version.",
             );
         }
         StartStatus::SkippedNonDesktop => {
             install_ui::done(
                 "Skipped starting the Sessions menu: no macOS graphical login session.",
             );
-        }
-        StartStatus::StartFailed(err) => {
-            install_ui::done_untrusted(&format!("Could not start the Sessions menu: {err}"));
         }
         StartStatus::Unsupported => {
             install_ui::done("The Sessions menu runs only on macOS. Run `lpm sessions list`.");
@@ -838,17 +817,20 @@ fn autostart(
             AutostartAction::Off => (lpm_sessions::menu::autostart::disable(root)?, false),
         };
         let menu_status: Option<(&'static str, Option<u32>, Option<String>)> = if was_opted_out {
+            // Even when autostart is opted out, quietly hand over a menu the
+            // user already started by hand (never starting a new one).
+            if also_start
+                && desktop::graphical_login_session()
+                && let Ok(exe) = lpm_sessions::resolve_live_executable(Some(root))
+            {
+                let _ = lpm_sessions::menu::hand_over_if_running(root, &exe);
+            }
             Some(("opted_out", None, None))
         } else if also_start {
-            let outcome = match start_menu_quiet(root) {
-                Ok(s) => s,
-                Err(error) => StartStatus::StartFailed(error.to_string()),
-            };
-            Some((
-                outcome.as_str(),
-                outcome.active_tunnels(),
-                outcome.start_error().map(str::to_owned),
-            ))
+            match start_menu_quiet(root) {
+                Ok(s) => Some((s.as_str(), s.active_tunnels(), None)),
+                Err(error) => Some(("start_failed", None, Some(error.to_string()))),
+            }
         } else {
             None
         };
@@ -926,7 +908,7 @@ fn autostart(
                     }
                     Some(("deferred_unknown_tunnels", _, _)) => {
                         install_ui::done(
-                            "Start at login is enabled. Existing menu kept running because the older version could not confirm idle tunnels; run `lpm sessions` when ready to switch versions.",
+                            "Start at login is enabled. Existing menu kept running because idle tunnels could not be confirmed; run `lpm sessions` when ready to switch versions.",
                         );
                     }
                     Some(("start_failed", _, Some(err))) => {
@@ -1565,7 +1547,6 @@ mod tests {
             start_json_envelope(&StartStatus::DeferredActiveTunnels(2)),
             start_json_envelope(&StartStatus::DeferredUnknownTunnels),
             start_json_envelope(&StartStatus::SkippedNonDesktop),
-            start_json_envelope(&StartStatus::StartFailed("handshake timed out".to_string())),
             start_json_envelope(&StartStatus::Unsupported),
         ];
         insta::assert_json_snapshot!("sessions_start_json_envelopes", envelopes);
@@ -1602,19 +1583,23 @@ mod tests {
             std::fs::write(path, b"#!/bin/sh\n").unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let root = LpmRoot::from_dir(&home);
 
         // When updater gives a verified replacement path, use it directly.
         assert_eq!(
-            resolve_post_update_executable(&root, Some(&verified_standalone), Some(&brew_bin)),
+            resolve_post_update_executable(Some(&verified_standalone), Some(&brew_bin)),
             Some(std::fs::canonicalize(&verified_standalone).unwrap())
         );
 
         // For package-manager updates (installed_executable = None), prefer
         // exe_before_update and NEVER hijack to the leftover stale bundle.
         assert_eq!(
-            resolve_post_update_executable(&root, None, Some(&brew_bin)),
+            resolve_post_update_executable(None, Some(&brew_bin)),
             Some(std::fs::canonicalize(&brew_bin).unwrap())
         );
+
+        // If neither verified nor pre-update path exists, skip handover instead
+        // of falling back to an unrelated leftover bundle.
+        std::fs::remove_file(&brew_bin).unwrap();
+        assert_eq!(resolve_post_update_executable(None, Some(&brew_bin)), None);
     }
 }

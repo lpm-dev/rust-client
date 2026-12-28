@@ -262,8 +262,8 @@ enum MainMessage {
         result: Result<(), String>,
     },
     /// Atomically verify zero live managed tunnels on the main thread and
-    /// latch handover shutdown so no tunnel starts concurrently.
-    PrepareQuitIfIdle(std::sync::mpsc::Sender<Result<(), String>>),
+    /// latch handover shutdown only if the control waiter is still waiting.
+    PrepareQuitIfIdle(Ticket),
     /// A checked preview URL, with when the check ran.
     Resolved(Result<String, String>, UrlUse, CheckedAt),
     /// Verified phone-reachable destinations, tagged with its presentation
@@ -1079,12 +1079,10 @@ pub(super) fn run(
                 );
             }
             Operation::QuitIfIdle => {
-                let (tx, rx) = std::sync::mpsc::channel();
-                post(MainMessage::PrepareQuitIfIdle(tx));
-                return match rx.recv_timeout(reveal_wait(asked.reply_by, continuous_clock())) {
-                    Ok(res) => res,
-                    Err(_) => Err("the menu did not respond".to_string()),
-                };
+                return post_and_wait_idle(
+                    |ticket| post(MainMessage::PrepareQuitIfIdle(ticket)),
+                    reveal_wait(asked.reply_by, continuous_clock()),
+                );
             }
             Operation::Quit => quit_or_exit(
                 |ticket| post(MainMessage::Quit(ticket)),
@@ -1149,6 +1147,7 @@ const REVEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 const TICKET_PENDING: u8 = 0;
 const TICKET_TAKEN: u8 = 1;
 const TICKET_GIVEN_UP: u8 = 2;
+const TICKET_REJECTED: u8 = 3;
 
 /// A request handed to the main thread, which either takes it or its
 /// waiter gives up on it, never both.
@@ -1186,6 +1185,23 @@ impl Ticket {
         }
         taken
     }
+
+    /// Rejects the request (e.g. `QuitIfIdle` refused because tunnels are
+    /// live), unless its waiter already gave up on it.
+    fn reject(&self) {
+        if self
+            .state
+            .compare_exchange(
+                TICKET_PENDING,
+                TICKET_REJECTED,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let _ = self.woken.send(());
+        }
+    }
 }
 
 /// Hands a message to the main thread through `post` and waits for it to
@@ -1204,6 +1220,38 @@ fn post_and_wait(post: impl FnOnce(Ticket), wait: std::time::Duration) -> Result
     ) {
         Ok(_) => Err("the menu did not respond".to_string()),
         Err(_) => Ok(()),
+    }
+}
+
+/// Hands a conditional `QuitIfIdle` check to the main thread and waits for
+/// either acceptance (`TICKET_TAKEN`), refusal (`TICKET_REJECTED`), or
+/// timeout (`TICKET_GIVEN_UP`). A late main thread never latches shutdown.
+fn post_and_wait_idle(post: impl FnOnce(Ticket), wait: std::time::Duration) -> Result<(), String> {
+    let (ticket, wakes) = Ticket::new();
+    let state = std::sync::Arc::clone(&ticket.state);
+    post(ticket);
+    let _ = wakes.recv_timeout(wait);
+    match state.compare_exchange(
+        TICKET_PENDING,
+        TICKET_GIVEN_UP,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => Err("the menu did not respond".to_string()),
+        Err(TICKET_TAKEN) => Ok(()),
+        Err(TICKET_REJECTED) => Err("active_tunnels".to_string()),
+        Err(_) => Err("the menu did not respond".to_string()),
+    }
+}
+
+/// Atomically evaluates `QuitIfIdle` on the main thread: refuses when any
+/// menubar-managed tunnel is live, and latches `handover_closing` only if the
+/// control waiter has not timed out.
+fn apply_prepare_quit_if_idle(state: &mut ViewState, ticket: &Ticket) {
+    if live_managed_tunnel_count(state) > 0 {
+        ticket.reject();
+    } else if ticket.take() {
+        state.handover_closing = true;
     }
 }
 
@@ -1368,7 +1416,7 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                         }
                         WorkerRequest::CheckAutostart { heal_plist } => {
                             if heal_plist {
-                                let _ = super::autostart::refresh_if_enabled(&root, None);
+                                let _ = super::autostart::heal_missing_executable(&root);
                             }
                             let enabled = super::autostart::is_enabled(&root);
                             post(MainMessage::AutostartStateLoaded(enabled));
@@ -2814,17 +2862,9 @@ impl Controller {
                     self.render();
                 }
             }
-            MainMessage::PrepareQuitIfIdle(reply_tx) => {
-                let verdict = {
-                    let mut state = self.ivars().state.borrow_mut();
-                    if live_managed_tunnel_count(&state) > 0 {
-                        Err("active_tunnels".to_string())
-                    } else {
-                        state.handover_closing = true;
-                        Ok(())
-                    }
-                };
-                let _ = reply_tx.send(verdict);
+            MainMessage::PrepareQuitIfIdle(ticket) => {
+                let mut state = self.ivars().state.borrow_mut();
+                apply_prepare_quit_if_idle(&mut state, &ticket);
             }
             MainMessage::FolderChecked(Ok(path)) => reveal_in_finder(&path),
             MainMessage::FolderChecked(Err(error)) => {
@@ -8661,5 +8701,50 @@ mod tests {
         );
         assert_eq!(live_managed_tunnel_count(&state), 1);
         assert_eq!(active_tunnel_count(&state), 2);
+    }
+
+    #[test]
+    fn a_timed_out_quit_if_idle_never_latches_handover_closing() {
+        let mut state = ViewState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let err = post_and_wait_idle(
+            |ticket| tx.send(ticket).unwrap(),
+            std::time::Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(err.contains("did not respond"), "{err}");
+
+        // Main thread processes the queued ticket AFTER the control waiter timed out.
+        let late_ticket = rx.recv().unwrap();
+        apply_prepare_quit_if_idle(&mut state, &late_ticket);
+        assert!(
+            !state.handover_closing,
+            "a timed-out QuitIfIdle must not latch handover_closing on a surviving menu"
+        );
+
+        // With an active managed tunnel, QuitIfIdle rejects cleanly without latching.
+        let managed_id = DevSessionId::try_from("c".repeat(32)).unwrap();
+        state.managed_tunnels.insert(
+            managed_id.clone(),
+            (1, ManagedTunnel::starting(managed_id, 1, true)),
+        );
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let ticket = rx2.recv().unwrap();
+            let mut s = ViewState::default();
+            let mid = DevSessionId::try_from("c".repeat(32)).unwrap();
+            s.managed_tunnels
+                .insert(mid.clone(), (1, ManagedTunnel::starting(mid, 1, true)));
+            apply_prepare_quit_if_idle(&mut s, &ticket);
+            assert!(!s.handover_closing);
+        });
+        let err = post_and_wait_idle(
+            |ticket| tx2.send(ticket).unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(err, "active_tunnels");
+        handle.join().unwrap();
     }
 }

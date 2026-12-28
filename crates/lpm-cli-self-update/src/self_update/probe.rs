@@ -1102,7 +1102,7 @@ impl VersionProbe {
         Ok(probe)
     }
 
-    pub(super) fn verify_requested(&self, version: &str) -> Result<(), LpmError> {
+    pub(super) fn verify_requested(&self, version: &str) -> Result<PathBuf, LpmError> {
         let program = self
             .launcher_binding
             .as_ref()
@@ -1114,7 +1114,8 @@ impl VersionProbe {
             version,
             "after the package manager exited successfully",
             false,
-        )
+        )?;
+        Ok(program.path)
     }
 
     fn verify(&self, version: &str, phase: &str, verify_executable: bool) -> Result<(), LpmError> {

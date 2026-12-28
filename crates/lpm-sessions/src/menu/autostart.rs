@@ -17,6 +17,7 @@ pub const MACOS_BUNDLE_ID: &str = "dev.lpm.cli";
 const SKIP_LAUNCHCTL_ENV: &str = "LPM_SESSIONS_SKIP_LAUNCHCTL";
 const PLIST_MAX_BYTES: u64 = 64 * 1024;
 const OPT_OUT_FILE_NAME: &str = "autostart-disabled";
+const AUTOSTART_LOCK_FILE_NAME: &str = "autostart.lock";
 
 /// Current LaunchAgent state for one LPM home.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,7 +35,7 @@ pub struct AutostartStatus {
 }
 
 /// Outcome of `enable_if_unset` (used by `install.sh` so re-running the
-/// installer respects a user's explicit opt-out).
+/// installer respects a user's explicit opt-out or macOS `launchctl disable`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EnableIfUnsetOutcome {
     Enabled(AutostartStatus),
@@ -47,7 +48,7 @@ pub enum EnableIfUnsetOutcome {
 /// derived from `root.identity()` so they never collide with the real login
 /// item in `launchd`.
 pub fn service_label(root: &LpmRoot) -> String {
-    let default_user_home = account_home_dir().or_else(env_home_dir);
+    let default_user_home = crate::update::operating_system_home_dir().or_else(env_home_dir);
     service_label_for_home(root, default_user_home.as_deref())
 }
 
@@ -65,43 +66,6 @@ fn service_label_for_home(root: &LpmRoot, account_home: Option<&Path>) -> String
     format!("{SERVICE_LABEL}.{}", &digest[..8])
 }
 
-/// Returns the OS account home directory from the passwd database (unaffected
-/// by `HOME` overrides in tests or subshells).
-fn account_home_dir() -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStrExt as _;
-    // SAFETY: `geteuid` has no preconditions.
-    let uid = unsafe { libc::geteuid() };
-    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut buf = vec![0u8; 4096];
-    let mut result: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: `getpwuid_r` writes into `pwd` and `buf` with bounded length.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            uid,
-            pwd.as_mut_ptr(),
-            buf.as_mut_ptr().cast(),
-            buf.len(),
-            &mut result,
-        )
-    };
-    if rc != 0 || result.is_null() {
-        return None;
-    }
-    // SAFETY: `result` is non-null so `pwd` was initialized by `getpwuid_r`,
-    // and `pw_dir` points into `buf` which stays live for this scope.
-    let pw_dir = unsafe { (*result).pw_dir };
-    if pw_dir.is_null() {
-        return None;
-    }
-    // SAFETY: `pw_dir` is a valid NUL-terminated C string from `getpwuid_r`.
-    let bytes = unsafe { std::ffi::CStr::from_ptr(pw_dir) }.to_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let path = PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
-    path.is_absolute().then_some(path)
-}
-
 fn env_home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|value| !value.is_empty())
@@ -110,9 +74,11 @@ fn env_home_dir() -> Option<PathBuf> {
 }
 
 fn launch_agents_dir() -> Result<PathBuf, LpmError> {
-    let home = env_home_dir().or_else(account_home_dir).ok_or_else(|| {
-        LpmError::Sessions("could not determine HOME for LaunchAgents".to_string())
-    })?;
+    let home = env_home_dir()
+        .or_else(crate::update::operating_system_home_dir)
+        .ok_or_else(|| {
+            LpmError::Sessions("could not determine HOME for LaunchAgents".to_string())
+        })?;
     Ok(home.join("Library").join("LaunchAgents"))
 }
 
@@ -122,6 +88,12 @@ pub fn plist_path(root: &LpmRoot) -> Result<PathBuf, LpmError> {
 
 fn opt_out_path(root: &LpmRoot) -> PathBuf {
     root.sessions_dir().join(OPT_OUT_FILE_NAME)
+}
+
+fn acquire_autostart_lock(root: &LpmRoot) -> Result<lpm_common::ExclusiveLockHandle, LpmError> {
+    let sessions_dir = root.sessions_dir();
+    ensure_private_directory(&sessions_dir)?;
+    lpm_common::acquire_exclusive_lock(sessions_dir.join(AUTOSTART_LOCK_FILE_NAME))
 }
 
 /// Returns whether the user has explicitly disabled Start at login for `root`.
@@ -182,13 +154,22 @@ fn status_at(
 /// Enables Start at login for `root`, clearing any prior opt-out marker,
 /// writing the LaunchAgent plist, and clearing any launchd disabled override.
 pub fn enable(root: &LpmRoot, preferred_exe: Option<&Path>) -> Result<AutostartStatus, LpmError> {
+    let _lock = acquire_autostart_lock(root)?;
+    enable_locked(root, preferred_exe)
+}
+
+fn enable_locked(
+    root: &LpmRoot,
+    preferred_exe: Option<&Path>,
+) -> Result<AutostartStatus, LpmError> {
     let label = service_label(root);
     let agents_dir = launch_agents_dir()?;
     let path = agents_dir.join(format!("{label}.plist"));
     let exe = resolve_launch_agent_executable(root, preferred_exe)?;
     let canonical_home = root.identity();
+    let no_update_check = std::env::var_os("LPM_NO_UPDATE_CHECK").is_some_and(|v| !v.is_empty());
     clear_opt_out_marker(root)?;
-    let _ = write_plist_at(&label, &path, &exe, &canonical_home)?;
+    let _ = write_plist_at(&label, &path, &exe, &canonical_home, no_update_check)?;
     if !skip_launchctl() {
         enable_in_launchd(&label)?;
     }
@@ -201,34 +182,100 @@ pub fn enable(root: &LpmRoot, preferred_exe: Option<&Path>) -> Result<AutostartS
 }
 
 /// Enables Start at login unless the user previously disabled it explicitly
-/// (used by `install.sh` so upgrades never undo a user's opt-out).
+/// (either via `autostart off` / the popover toggle or via macOS / `launchctl
+/// disable`). Used by `install.sh` so upgrades never undo a user's opt-out.
 pub fn enable_if_unset(
     root: &LpmRoot,
     preferred_exe: Option<&Path>,
 ) -> Result<EnableIfUnsetOutcome, LpmError> {
-    if is_opted_out(root) {
-        return Ok(EnableIfUnsetOutcome::OptedOut(status(root)?));
+    let _lock = acquire_autostart_lock(root)?;
+    let label = service_label(root);
+    let disabled_in_launchd = if skip_launchctl() {
+        false
+    } else {
+        is_disabled_in_launchd(&label)
+    };
+    let opted_out = is_opted_out(root);
+    if opted_out || disabled_in_launchd {
+        let path = launch_agents_dir()?.join(format!("{label}.plist"));
+        return Ok(EnableIfUnsetOutcome::OptedOut(status_at(
+            &label,
+            &path,
+            disabled_in_launchd,
+            opted_out,
+        )?));
     }
-    Ok(EnableIfUnsetOutcome::Enabled(enable(root, preferred_exe)?))
+    Ok(EnableIfUnsetOutcome::Enabled(enable_locked(
+        root,
+        preferred_exe,
+    )?))
 }
 
-/// Refreshes the LaunchAgent plist executable path when a plist is already
-/// installed (e.g. after `lpm self-update` or `brew upgrade`).
+/// Refreshes the LaunchAgent plist executable path after an applied update
+/// when a plist is already installed and the user has not opted out.
 ///
-/// Never calls `launchctl enable` so a user's manual `launchctl disable` or
-/// System Settings override is never undone, and skips rewriting when the
-/// plist content is already identical.
+/// Preserves the existing `LPM_NO_UPDATE_CHECK` setting, never calls
+/// `launchctl enable`, and skips rewriting when the plist content is already
+/// identical.
 pub fn refresh_if_enabled(root: &LpmRoot, preferred_exe: Option<&Path>) -> Result<bool, LpmError> {
+    let _lock = acquire_autostart_lock(root)?;
+    if is_opted_out(root) {
+        return Ok(false);
+    }
     let label = service_label(root);
     let path = launch_agents_dir()?.join(format!("{label}.plist"));
     let plist_present = std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_file());
     if !plist_present {
         return Ok(false);
     }
+    let existing_no_update_check = read_plist_utf8(&path)
+        .ok()
+        .is_some_and(|content| plist_has_no_update_check(&content));
     let exe = resolve_launch_agent_executable(root, preferred_exe)?;
     let canonical_home = root.identity();
-    let changed = write_plist_at(&label, &path, &exe, &canonical_home)?;
-    Ok(changed)
+    write_plist_at(
+        &label,
+        &path,
+        &exe,
+        &canonical_home,
+        existing_no_update_check,
+    )
+}
+
+/// Repairs an existing LaunchAgent plist only when its registered executable
+/// no longer exists on disk (e.g. after a versioned install was removed).
+///
+/// Leaves healthy plists untouched so running a dev build or alternate binary
+/// never hijacks the user's login item.
+pub fn heal_missing_executable(root: &LpmRoot) -> Result<bool, LpmError> {
+    let _lock = acquire_autostart_lock(root)?;
+    if is_opted_out(root) {
+        return Ok(false);
+    }
+    let label = service_label(root);
+    let path = launch_agents_dir()?.join(format!("{label}.plist"));
+    heal_missing_executable_at(&label, &path, root)
+}
+
+fn heal_missing_executable_at(label: &str, path: &Path, root: &LpmRoot) -> Result<bool, LpmError> {
+    let plist_present = std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file());
+    if !plist_present {
+        return Ok(false);
+    }
+    let existing_content = read_plist_utf8(path).ok();
+    let registered_exists = existing_content
+        .as_deref()
+        .and_then(parse_plist_first_arg)
+        .is_some_and(|exe| exe.is_file());
+    if registered_exists {
+        return Ok(false);
+    }
+    let existing_no_update_check = existing_content
+        .as_deref()
+        .is_some_and(plist_has_no_update_check);
+    let exe = resolve_launch_agent_executable(root, None)?;
+    let canonical_home = root.identity();
+    write_plist_at(label, path, &exe, &canonical_home, existing_no_update_check)
 }
 
 /// Disables Start at login for `root` by removing its LaunchAgent plist and
@@ -237,20 +284,18 @@ pub fn refresh_if_enabled(root: &LpmRoot, preferred_exe: Option<&Path>) -> Resul
 ///
 /// Leaves any currently running menu bar process alive so toggling off in the
 /// popover (or CLI) never abruptly drops the UI or active managed tunnels.
-/// Only runs `launchctl bootout` when the menu's lifetime lock is positively
-/// verified to be free.
+/// Only runs `launchctl bootout` while holding the menu's exclusive lifetime
+/// lock so no concurrent menu launch can be killed.
 pub fn disable(root: &LpmRoot) -> Result<AutostartStatus, LpmError> {
+    let _lock = acquire_autostart_lock(root)?;
     let label = service_label(root);
     let path = launch_agents_dir()?.join(format!("{label}.plist"));
     remove_plist_at(&path)?;
     write_opt_out_marker(root)?;
     if !skip_launchctl() {
         let menu_paths = MenuPaths::for_root(root);
-        let lock_free = matches!(
-            lpm_common::try_acquire_exclusive_lock(&menu_paths.lock),
-            Ok(Some(_guard))
-        );
-        if lock_free {
+        if let Ok(Some(_menu_lock_guard)) = lpm_common::try_acquire_exclusive_lock(&menu_paths.lock)
+        {
             bootout_in_launchd(&label);
         }
     }
@@ -407,10 +452,20 @@ fn read_plist_utf8(path: &Path) -> Result<String, LpmError> {
         .map_err(|error| LpmError::Sessions(format!("LaunchAgent plist is not UTF-8: {error}")))
 }
 
+fn plist_has_no_update_check(content: &str) -> bool {
+    content.contains("<key>LPM_NO_UPDATE_CHECK</key>")
+}
+
 /// Writes the rendered plist atomically if it does not exist or its contents
 /// differ. Returns `true` if the file was written, `false` if unchanged.
-fn write_plist_at(label: &str, path: &Path, exe: &Path, lpm_home: &Path) -> Result<bool, LpmError> {
-    let content = render_plist(label, exe, lpm_home)?;
+fn write_plist_at(
+    label: &str,
+    path: &Path,
+    exe: &Path,
+    lpm_home: &Path,
+    no_update_check: bool,
+) -> Result<bool, LpmError> {
+    let content = render_plist_with_env(label, exe, lpm_home, no_update_check)?;
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
             if read_plist_utf8(path).is_ok_and(|existing| existing == content) {
@@ -626,8 +681,16 @@ fn macos_launchctl_target(label: &str) -> String {
 }
 
 fn parse_launchctl_print_disabled(output: &str, label: &str) -> bool {
-    let needle = format!("\"{label}\" => disabled");
-    output.lines().any(|line| line.trim() == needle)
+    let modern = format!("\"{label}\" => disabled");
+    let legacy = format!("\"{label}\" => true");
+    output.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed == modern || trimmed == legacy
+    })
+}
+
+fn is_missing_launchd_domain_error(code: Option<i32>, stderr: &str) -> bool {
+    matches!(code, Some(112 | 113)) || stderr.contains("Could not find domain")
 }
 
 fn is_disabled_in_launchd(label: &str) -> bool {
@@ -657,6 +720,11 @@ fn enable_in_launchd(label: &str) -> Result<(), LpmError> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // In headless/SSH sessions with no active Aqua GUI domain, `launchctl enable
+    // gui/<uid>/<label>` exits 112/113; the plist still loads at next GUI login.
+    if is_missing_launchd_domain_error(output.status.code(), &stderr) {
+        return Ok(());
+    }
     Err(LpmError::Sessions(format!(
         "launchctl enable {target} failed ({}): {}",
         output.status,
@@ -766,7 +834,7 @@ mod tests {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let home = temp.path().join(".lpm");
 
-        assert!(write_plist_at(SERVICE_LABEL, &plist_path, &exe, &home).unwrap());
+        assert!(write_plist_at(SERVICE_LABEL, &plist_path, &exe, &home, false).unwrap());
 
         let healthy = status_at(SERVICE_LABEL, &plist_path, false, false).unwrap();
         assert!(healthy.enabled);
@@ -783,6 +851,54 @@ mod tests {
         assert!(!broken.enabled);
         assert!(broken.plist_present);
         assert!(!broken.executable_exists);
+    }
+
+    #[test]
+    fn heal_missing_executable_preserves_healthy_plist_and_repairs_broken_plist() {
+        let temp = tempfile::tempdir().unwrap();
+        let plist_path = temp
+            .path()
+            .join("LaunchAgents")
+            .join("dev.lpm.sessions.plist");
+        let registered_exe = temp.path().join("installed").join("lpm");
+        std::fs::create_dir_all(registered_exe.parent().unwrap()).unwrap();
+        std::fs::write(&registered_exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&registered_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let root = LpmRoot::from_dir(temp.path().join(".lpm"));
+
+        // Write a healthy plist with LPM_NO_UPDATE_CHECK=1.
+        assert!(
+            write_plist_at(
+                SERVICE_LABEL,
+                &plist_path,
+                &registered_exe,
+                &root.identity(),
+                true
+            )
+            .unwrap()
+        );
+
+        // Startup heal must NOT overwrite a healthy plist with the test runner binary.
+        assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        let after_healthy = read_plist_utf8(&plist_path).unwrap();
+        assert_eq!(
+            parse_plist_first_arg(&after_healthy).as_deref(),
+            Some(registered_exe.as_path())
+        );
+
+        // Once the registered executable disappears, startup heal repairs it and
+        // preserves LPM_NO_UPDATE_CHECK=1.
+        std::fs::remove_file(&registered_exe).unwrap();
+        assert!(heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        let after_repair = read_plist_utf8(&plist_path).unwrap();
+        assert!(
+            plist_has_no_update_check(&after_repair),
+            "repair must preserve existing LPM_NO_UPDATE_CHECK"
+        );
+        assert_ne!(
+            parse_plist_first_arg(&after_repair).as_deref(),
+            Some(registered_exe.as_path())
+        );
     }
 
     #[test]
@@ -808,19 +924,43 @@ mod tests {
     }
 
     #[test]
-    fn parse_launchctl_print_disabled_matches_exact_label_state() {
+    fn parse_launchctl_print_disabled_matches_modern_and_legacy_formats() {
         let sample = r#"
 disabled services = {
     "dev.lpm.sessions" => disabled
+    "dev.lpm.sessions.oldmacos" => true
     "dev.lpm.sessions.12345678" => enabled
+    "dev.lpm.sessions.falseentry" => false
 }
 "#;
         assert!(parse_launchctl_print_disabled(sample, "dev.lpm.sessions"));
+        assert!(parse_launchctl_print_disabled(
+            sample,
+            "dev.lpm.sessions.oldmacos"
+        ));
         assert!(!parse_launchctl_print_disabled(
             sample,
             "dev.lpm.sessions.12345678"
         ));
+        assert!(!parse_launchctl_print_disabled(
+            sample,
+            "dev.lpm.sessions.falseentry"
+        ));
         assert!(!parse_launchctl_print_disabled(sample, "dev.lpm.other"));
+    }
+
+    #[test]
+    fn missing_launchd_domain_error_recognizes_headless_exit_codes_and_message() {
+        assert!(is_missing_launchd_domain_error(Some(112), ""));
+        assert!(is_missing_launchd_domain_error(Some(113), ""));
+        assert!(is_missing_launchd_domain_error(
+            Some(1),
+            "Could not find domain for user gui/501"
+        ));
+        assert!(!is_missing_launchd_domain_error(
+            Some(1),
+            "permission denied"
+        ));
     }
 
     #[test]
@@ -855,11 +995,11 @@ disabled services = {
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let home = temp.path().join(".lpm");
 
-        assert!(write_plist_at(SERVICE_LABEL, &plist_path, &exe, &home).unwrap());
+        assert!(write_plist_at(SERVICE_LABEL, &plist_path, &exe, &home, false).unwrap());
 
         use std::os::unix::fs::MetadataExt as _;
         let ino_before = std::fs::metadata(&plist_path).unwrap().ino();
-        assert!(!write_plist_at(SERVICE_LABEL, &plist_path, &exe, &home).unwrap());
+        assert!(!write_plist_at(SERVICE_LABEL, &plist_path, &exe, &home, false).unwrap());
         let ino_after = std::fs::metadata(&plist_path).unwrap().ino();
         assert_eq!(
             ino_before, ino_after,
@@ -875,7 +1015,7 @@ disabled services = {
         let target = temp.path().join("outside.plist");
         std::fs::write(&target, "keep").unwrap();
         std::os::unix::fs::symlink(&target, &plist_path).unwrap();
-        assert!(write_plist_at(SERVICE_LABEL, &plist_path, &exe, &home).is_err());
+        assert!(write_plist_at(SERVICE_LABEL, &plist_path, &exe, &home, false).is_err());
         assert!(remove_plist_at(&plist_path).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
     }

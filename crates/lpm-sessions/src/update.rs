@@ -309,7 +309,7 @@ pub fn default_update_cache_path() -> Option<&'static Path> {
 }
 
 #[cfg(unix)]
-fn operating_system_home_dir() -> Option<PathBuf> {
+pub(crate) fn operating_system_home_dir() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
 
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();

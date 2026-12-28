@@ -44,13 +44,6 @@ expression: envelopes
     "schema_version": 1,
     "success": true,
     "command": "sessions start",
-    "status": "start_failed",
-    "start_error": "handshake timed out"
-  },
-  {
-    "schema_version": 1,
-    "success": true,
-    "command": "sessions start",
     "status": "unsupported"
   }
 ]

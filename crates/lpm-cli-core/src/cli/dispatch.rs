@@ -4985,14 +4985,11 @@ async fn async_main(
                 .and_then(|root| commands::cron::platform::resolve_stable_exe(root.root()).ok());
             match commands::self_update::run(cli.json, args.refresh, args.channel).await {
                 Ok(run_outcome) => {
+                    commands::cron::repair_dispatcher_after_self_update(
+                        exe_before_update.as_deref(),
+                    );
                     if run_outcome.applied {
                         let _ = std::io::Write::flush(&mut std::io::stdout());
-                        commands::cron::repair_dispatcher_after_self_update(
-                            run_outcome
-                                .installed_executable
-                                .as_deref()
-                                .or(exe_before_update.as_deref()),
-                        );
                         commands::sessions::refresh_after_self_update(
                             run_outcome.installed_executable.as_deref(),
                             exe_before_update.as_deref(),

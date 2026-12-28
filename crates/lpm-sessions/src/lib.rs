@@ -68,9 +68,9 @@ pub fn resolve_live_executable(
     }
 }
 
-/// Checks whether `path` is a regular file owned by the current user, not
-/// world-writable, and executable (on Unix), with an owner-controlled parent
-/// directory when available.
+/// Checks whether `path` is a regular executable file owned by the current
+/// user or root, not group- or world-writable, inside a parent directory owned
+/// by the current user or root and not world-writable.
 pub fn is_safe_executable_file(path: &std::path::Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
@@ -83,12 +83,16 @@ pub fn is_safe_executable_file(path: &std::path::Path) -> bool {
         use std::os::unix::fs::MetadataExt as _;
         // SAFETY: `geteuid` has no preconditions and returns the effective UID.
         let euid = unsafe { libc::geteuid() };
-        if metadata.uid() != euid || metadata.mode() & 0o002 != 0 || metadata.mode() & 0o111 == 0 {
+        let allowed_owner = |uid: u32| uid == euid || uid == 0;
+        if !allowed_owner(metadata.uid())
+            || metadata.mode() & 0o022 != 0
+            || metadata.mode() & 0o111 == 0
+        {
             return false;
         }
         if let Some(parent) = path.parent()
             && let Ok(parent_meta) = std::fs::metadata(parent)
-            && (parent_meta.uid() != euid || parent_meta.mode() & 0o002 != 0)
+            && (!allowed_owner(parent_meta.uid()) || parent_meta.mode() & 0o002 != 0)
         {
             return false;
         }
@@ -142,7 +146,7 @@ mod executable_tests {
     use super::*;
 
     #[test]
-    fn fallback_executable_prefers_owner_controlled_binary_and_rejects_world_writable() {
+    fn fallback_executable_prefers_owner_controlled_binary_and_rejects_writable_or_non_exec() {
         let temp = tempfile::tempdir().unwrap();
         #[cfg(target_os = "macos")]
         let target = temp
@@ -167,13 +171,13 @@ mod executable_tests {
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o777)).unwrap();
             assert_eq!(fallback_executable_in_home(temp.path()), None);
 
+            // Group-writable binary is rejected (macOS `staff` is shared).
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
+            assert_eq!(fallback_executable_in_home(temp.path()), None);
+
             // Non-executable file is rejected.
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert_eq!(fallback_executable_in_home(temp.path()), None);
-
-            // Group-writable under umask 002 (0o775) is allowed when owner-controlled.
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
-            assert!(fallback_executable_in_home(temp.path()).is_some());
 
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
