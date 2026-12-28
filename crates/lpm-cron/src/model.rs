@@ -65,6 +65,27 @@ pub fn build_snapshot(
     build_snapshot_from_registry(store, &registry, current_project, now_utc, local_tz)
 }
 
+/// Build a machine-wide snapshot alongside up to `recent_per_job` most recent
+/// completed runs per job, sharing one history file read per job so job health
+/// and recent-run history stay consistent without reading each JSONL file twice.
+pub fn build_snapshot_with_recent_runs(
+    store: &CronStore,
+    current_project: Option<&Path>,
+    now_utc: i64,
+    local_tz: &TimeZone,
+    recent_per_job: usize,
+) -> Result<(CronSnapshot, Vec<RunRecord>), CronError> {
+    let registry = store.load_registry()?;
+    Ok(build_snapshot_from_registry_with_recent(
+        store,
+        &registry,
+        current_project,
+        now_utc,
+        local_tz,
+        recent_per_job,
+    ))
+}
+
 pub fn build_snapshot_from_registry(
     store: &CronStore,
     registry: &CronRegistry,
@@ -72,12 +93,53 @@ pub fn build_snapshot_from_registry(
     now_utc: i64,
     local_tz: &TimeZone,
 ) -> Result<CronSnapshot, CronError> {
+    let (snapshot, _) = build_snapshot_from_registry_with_recent(
+        store,
+        registry,
+        current_project,
+        now_utc,
+        local_tz,
+        0,
+    );
+    Ok(snapshot)
+}
+
+fn is_completed_run_status(status: crate::RunStatus) -> bool {
+    match status {
+        crate::RunStatus::Succeeded
+        | crate::RunStatus::Failed
+        | crate::RunStatus::TimedOut
+        | crate::RunStatus::Replaced
+        | crate::RunStatus::SecretsLocked
+        | crate::RunStatus::EnvUnresolvable
+        | crate::RunStatus::SpawnFailed => true,
+        crate::RunStatus::SkippedOverlap
+        | crate::RunStatus::SkippedProjectMissing
+        | crate::RunStatus::SkippedNeedsApproval => false,
+    }
+}
+
+fn build_snapshot_from_registry_with_recent(
+    store: &CronStore,
+    registry: &CronRegistry,
+    current_project: Option<&Path>,
+    now_utc: i64,
+    local_tz: &TimeZone,
+    recent_per_job: usize,
+) -> (CronSnapshot, Vec<RunRecord>) {
     let index = store.read_index();
     let hints = compile_wake_hints(&registry.jobs, local_tz);
     let dispatcher_stalled = is_dispatcher_stalled(index, &hints, now_utc);
     let now_ts = Timestamp::from_second(now_utc).unwrap_or(Timestamp::UNIX_EPOCH);
 
     let mut views = Vec::with_capacity(registry.jobs.len());
+    let mut recent_runs = Vec::new();
+    let runs_dir = store.runs_dir();
+    let read_limit = if recent_per_job == 0 {
+        1
+    } else {
+        crate::MAX_RUN_HISTORY
+    };
     for job in &registry.jobs {
         let in_current_project = match (&job.scope, current_project) {
             (JobScope::Project { root, .. }, Some(cur)) => root.as_path() == cur,
@@ -101,9 +163,20 @@ pub fn build_snapshot_from_registry(
             (None, None)
         };
 
-        let last_run = read_recent_runs(&store.runs_dir(), &job.id, 1)
-            .ok()
-            .and_then(|runs| runs.into_iter().last());
+        let history = read_recent_runs(&runs_dir, &job.id, read_limit).unwrap_or_default();
+        let last_run = history.last().cloned();
+        if recent_per_job > 0 {
+            let mut taken = 0usize;
+            for run in history.into_iter().rev() {
+                if is_completed_run_status(run.status) {
+                    recent_runs.push(run);
+                    taken += 1;
+                    if taken >= recent_per_job {
+                        break;
+                    }
+                }
+            }
+        }
 
         let project_missing = match &job.scope {
             JobScope::Global => false,
@@ -157,12 +230,15 @@ pub fn build_snapshot_from_registry(
             .then_with(|| a.job.name.cmp(&b.job.name))
     });
 
-    Ok(CronSnapshot {
-        jobs: views,
-        hints,
-        index,
-        dispatcher_stalled,
-    })
+    (
+        CronSnapshot {
+            jobs: views,
+            hints,
+            index,
+            dispatcher_stalled,
+        },
+        recent_runs,
+    )
 }
 
 /// Detect a stalled OS dispatcher when enabled jobs exist and more than two
