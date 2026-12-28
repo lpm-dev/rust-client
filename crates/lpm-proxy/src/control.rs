@@ -378,24 +378,16 @@ async fn serve_unix_listener(
                 });
             }
             _ = prune_interval.tick() => {
-                // Under the write lock, so a route commit in progress can't
-                // publish a registry that still holds the pruned leases.
-                let _write_guard = state_write_lock.lock().await;
-                let removed = write_registry(&registry).prune_dead_leases();
-                // A failed refresh keeps the daemon serving the routes it
-                // has; stopping it would drop every project's routes.
-                if removed > 0
-                    && let Err(error) = write_current_state_locked(
-                        &registry,
-                        state_path,
-                        &socket_path.display().to_string(),
-                        &listener_addrs,
-                        tls_cert_store.as_ref(),
-                    )
-                    .await
-                {
-                    eprintln!("lpm proxy: could not publish routes after pruning dead leases: {error}");
-                }
+                let endpoint = socket_path.display().to_string();
+                prune_dead_leases_and_publish(
+                    &registry,
+                    &state_write_lock,
+                    state_path,
+                    &endpoint,
+                    &listener_addrs,
+                    tls_cert_store.as_ref(),
+                )
+                .await;
             }
             _ = stop_rx.recv() => break,
         }
@@ -457,10 +449,15 @@ async fn serve_named_pipe_listener(
                 });
             }
             _ = prune_interval.tick() => {
-                let removed = write_registry(&registry).prune_dead_leases();
-                if removed > 0 {
-                    write_current_state(&registry, &state_write_lock, state_path, pipe_name.to_string(), listener_addrs.clone(), tls_cert_store.as_ref()).await?;
-                }
+                prune_dead_leases_and_publish(
+                    &registry,
+                    &state_write_lock,
+                    state_path,
+                    pipe_name,
+                    &listener_addrs,
+                    tls_cert_store.as_ref(),
+                )
+                .await;
             }
             _ = stop_rx.recv() => break,
         }
@@ -667,15 +664,8 @@ where
         return Ok(false);
     }
 
-    let registration = {
-        let mut registry = write_registry(&context.registry);
-        registry.prune_dead_leases();
-        match initial_routes {
-            Some(routes) => registry.register_routes(owner_pid, routes),
-            None => Ok(registry.register_lease(owner_pid)),
-        }
-    };
-    let lease_id = match registration {
+    let lease_id = match register_connection_backed_lease(&context, owner_pid, initial_routes).await
+    {
         Ok(lease_id) => lease_id,
         Err(err) => {
             write_response(
@@ -689,15 +679,6 @@ where
         }
     };
     let result = async {
-        write_current_state(
-        &context.registry,
-        &context.state_write_lock,
-        &context.state_path,
-        context.endpoint.clone(),
-        context.listener_addrs.clone(),
-        context.tls_cert_store.as_ref(),
-    )
-        .await?;
         write_response(stream, &ProxyResponse::Registered { lease_id }).await?;
 
         let mut staged_routes = None::<(u64, Vec<Route>)>;
@@ -744,9 +725,9 @@ where
                     continue;
                 }
                 let validation = {
-                    let mut registry = write_registry(&context.registry);
-                    registry.prune_dead_leases();
-                    registry.validate_replacement(lease_id, &routes)
+                    let mut candidate = read_registry(&context.registry).clone();
+                    candidate.prune_dead_leases();
+                    candidate.validate_replacement(lease_id, &routes)
                 };
                 match validation {
                     Ok(()) => {
@@ -903,26 +884,28 @@ where
                 .await?;
             }
             ProxyRequest::Stop => {
-                write_registry(&context.registry).release(lease_id);
+                {
+                    let _write_guard = context.state_write_lock.lock().await;
+                    write_registry(&context.registry).release(lease_id);
+                }
                 write_response(stream, &ProxyResponse::Stopped).await?;
                 return Ok(true);
             }
             request => {
-                let (response, should_stop) = handle_request(
+                let (response, _) = handle_request(
                     &context.registry,
                     request,
                     context.listener_addrs.clone(),
                 );
                 write_response(stream, &response).await?;
-                if should_stop {
-                    write_registry(&context.registry).release(lease_id);
-                    return Ok(true);
-                }
             }
         }
     }
     }
     .await;
+    if matches!(result, Ok(true)) {
+        return Ok(true);
+    }
     let cleanup = release_connection_backed_lease(&context, lease_id).await;
     match (result, cleanup) {
         (Ok(should_stop), Ok(())) => Ok(should_stop),
@@ -934,23 +917,68 @@ where
     }
 }
 
+async fn register_connection_backed_lease(
+    context: &ControlStreamContext,
+    owner_pid: u32,
+    initial_routes: Option<Vec<Route>>,
+) -> Result<RouteLeaseId, ProxyError> {
+    let _write_guard = context.state_write_lock.lock().await;
+    let previous = read_registry(&context.registry).clone();
+    let mut candidate = previous.clone();
+    candidate.prune_dead_leases();
+    let lease_id = match initial_routes {
+        Some(routes) => candidate.register_routes(owner_pid, routes)?,
+        None => candidate.register_lease(owner_pid),
+    };
+    publish_registry(context, previous, candidate).await?;
+    Ok(lease_id)
+}
+
 async fn commit_connection_backed_routes(
     context: &ControlStreamContext,
     lease_id: RouteLeaseId,
     routes: Vec<Route>,
 ) -> Result<(), ProxyError> {
     let _write_guard = context.state_write_lock.lock().await;
-    let (previous, mut candidate) = {
-        let mut registry = write_registry(&context.registry);
-        registry.prune_dead_leases();
-        (registry.clone(), registry.clone())
-    };
+    let previous = read_registry(&context.registry).clone();
+    let mut candidate = previous.clone();
+    candidate.prune_dead_leases();
     if routes.is_empty() {
         candidate.restore_routes_for_lease(lease_id, routes)?;
     } else {
         candidate.replace_routes(lease_id, routes)?;
     }
     publish_registry(context, previous, candidate).await
+}
+
+async fn prune_dead_leases_and_publish(
+    registry: &RwLock<RouteRegistry>,
+    state_write_lock: &tokio::sync::Mutex<()>,
+    state_path: &Path,
+    endpoint: &str,
+    listener_addrs: &ProxyListenerAddrs,
+    tls_cert_store: Option<&TlsCertificateStore>,
+) {
+    // Skip the tick if a publish holds the write lock: waiting here would stall
+    // the accept loop, and registration/commit already prune dead leases.
+    let Ok(_write_guard) = state_write_lock.try_lock() else {
+        return;
+    };
+    let removed = write_registry(registry).prune_dead_leases();
+    // A failed refresh keeps the daemon serving the routes it
+    // has; stopping it would drop every project's routes.
+    if removed > 0
+        && let Err(error) = write_current_state_locked(
+            registry,
+            state_path,
+            endpoint,
+            listener_addrs,
+            tls_cert_store,
+        )
+        .await
+    {
+        eprintln!("lpm proxy: could not publish routes after pruning dead leases: {error}");
+    }
 }
 
 async fn commit_connection_backed_release(
@@ -1002,9 +1030,13 @@ async fn publish_registry(
         routes: published_routes,
     };
     let state_path = context.state_path.clone();
-    let write_result = tokio::task::spawn_blocking(move || write_state_file(&state_path, &state))
-        .await
-        .map_err(|error| ProxyError::StateWrite(format!("state write task failed: {error}")))?;
+    let write_result =
+        match tokio::task::spawn_blocking(move || write_state_file(&state_path, &state)).await {
+            Ok(result) => result,
+            Err(error) => Err(ProxyError::StateWrite(format!(
+                "state write task failed: {error}"
+            ))),
+        };
     if let Err(write_error) = write_result {
         *write_registry(&context.registry) = previous;
         if let (Some(cert_store), Some(previous_certificates)) =
@@ -1039,40 +1071,6 @@ pub(crate) async fn release_connection_backed_lease(
     commit_connection_backed_release(context, lease_id)
         .await
         .map(|_| ())
-}
-
-pub(crate) async fn write_current_state(
-    registry: &RwLock<RouteRegistry>,
-    state_write_lock: &tokio::sync::Mutex<()>,
-    state_path: &Path,
-    endpoint: String,
-    listener_addrs: ProxyListenerAddrs,
-    tls_cert_store: Option<&TlsCertificateStore>,
-) -> Result<(), ProxyError> {
-    let _write_guard = state_write_lock.lock().await;
-    let previous_certificates = tls_cert_store
-        .map(TlsCertificateStore::snapshot)
-        .transpose()?;
-    let write_result = write_current_state_locked(
-        registry,
-        state_path,
-        &endpoint,
-        &listener_addrs,
-        tls_cert_store,
-    )
-    .await;
-    if let Err(write_error) = write_result {
-        if let (Some(cert_store), Some(previous_certificates)) =
-            (tls_cert_store, previous_certificates)
-            && let Err(restore_error) = cert_store.replace(previous_certificates)
-        {
-            return Err(ProxyError::StateWrite(format!(
-                "{write_error}; restoring the previous TLS certificate store also failed: {restore_error}"
-            )));
-        }
-        return Err(write_error);
-    }
-    Ok(())
 }
 
 async fn write_current_state_locked(
@@ -1560,5 +1558,569 @@ mod connection_cleanup_tests {
         assert_eq!(routes[0].upstream_port, 3000);
         assert!(tls_cert_store.get("app.localhost").is_some());
         assert!(tls_cert_store.get("api.localhost").is_none());
+    }
+
+    #[cfg(all(unix, debug_assertions))]
+    #[tokio::test]
+    async fn failed_state_write_restores_the_previous_tls_certificate_store() {
+        let (_home, _guard) = crate::tests::setup_cert_home_async().await;
+        let previous_project = tempfile::tempdir().unwrap();
+        crate::tests::prepare_project_cert(previous_project.path(), &["app.localhost"]);
+        let next_project = tempfile::tempdir().unwrap();
+        crate::tests::prepare_project_cert(next_project.path(), &["api.localhost"]);
+        let mut initial = RouteRegistry::new();
+        initial
+            .register_routes(
+                std::process::id(),
+                vec![Route {
+                    host: "app.localhost".to_string(),
+                    upstream_port: 3000,
+                    project_dir: previous_project.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            )
+            .unwrap();
+        let store = TlsCertificateStore::default();
+        refresh_tls_cert_store(&store, &initial.statuses()).unwrap();
+        let registry = Arc::new(RwLock::new(initial));
+        let state_path_parent = tempfile::tempdir().unwrap();
+        let state_path = state_path_parent.path().join("proxy.json");
+        std::fs::create_dir(&state_path).unwrap();
+        let context = ControlStreamContext {
+            registry: Arc::clone(&registry),
+            state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            state_path,
+            endpoint: "test-endpoint".to_string(),
+            listener_addrs: ProxyListenerAddrs::default(),
+            tls_cert_store: Some(store.clone()),
+        };
+
+        register_connection_backed_lease(
+            &context,
+            std::process::id(),
+            Some(vec![Route {
+                host: "api.localhost".to_string(),
+                upstream_port: 4000,
+                project_dir: next_project.path().to_path_buf(),
+                service: Some("api".to_string()),
+            }]),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(store.get("app.localhost").is_some());
+        assert!(store.get("api.localhost").is_none());
+        let routes = read_registry(&registry).statuses();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].host, "app.localhost");
+    }
+
+    #[tokio::test]
+    async fn staged_lease_registration_survives_concurrent_route_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_path = temp.path().join("proxy.json");
+        let mut initial = RouteRegistry::new();
+        let lease_a = initial.register_lease(std::process::id());
+        let registry = Arc::new(RwLock::new(initial));
+        let context = ControlStreamContext {
+            registry: Arc::clone(&registry),
+            state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            state_path: state_path.clone(),
+            endpoint: "test-endpoint".to_string(),
+            listener_addrs: ProxyListenerAddrs::default(),
+            tls_cert_store: None,
+        };
+
+        let hold_publish = context.state_write_lock.lock().await;
+        let mut candidate = read_registry(&registry).clone();
+        candidate
+            .replace_routes(
+                lease_a,
+                vec![Route {
+                    host: "alpha.localhost".to_string(),
+                    upstream_port: 3001,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            )
+            .unwrap();
+
+        let (server_b, mut client_b) = tokio::io::duplex(4096);
+        let handler_b = tokio::spawn(handle_control_stream(server_b, context.clone()));
+        let register_b = tokio::spawn(async move {
+            let response = send_request_on_stream_ref(
+                &mut client_b,
+                ProxyRequest::RegisterStagedLease {
+                    owner_pid: std::process::id(),
+                },
+            )
+            .await;
+            (client_b, response)
+        });
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !register_b.is_finished(),
+            "registration must wait for state_write_lock"
+        );
+        *write_registry(&registry) = candidate;
+        drop(hold_publish);
+
+        let (mut client_b, registered_b) = register_b.await.unwrap();
+        let ProxyResponse::Registered { lease_id: lease_b } = registered_b.unwrap() else {
+            panic!("expected registered response for concurrent staged lease");
+        };
+
+        let staged = send_request_on_stream_ref(
+            &mut client_b,
+            ProxyRequest::Stage {
+                lease_id: lease_b,
+                publication_id: 1,
+                routes: vec![Route {
+                    host: "beta.localhost".to_string(),
+                    upstream_port: 3002,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged, ProxyResponse::Staged { publication_id: 1 });
+
+        let committed = send_request_on_stream_ref(
+            &mut client_b,
+            ProxyRequest::Commit {
+                lease_id: lease_b,
+                publication_id: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(committed, ProxyResponse::Committed { publication_id: 1 });
+
+        assert_eq!(
+            read_registry(&registry)
+                .lookup_host("alpha.localhost")
+                .map(|route| route.upstream_port),
+            Some(3001)
+        );
+        assert_eq!(
+            read_registry(&registry)
+                .lookup_host("beta.localhost")
+                .map(|route| route.upstream_port),
+            Some(3002)
+        );
+        let persisted: ProxyDaemonState =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(persisted.routes.len(), 2);
+
+        drop(client_b);
+        let _ = handler_b.await;
+    }
+
+    #[tokio::test]
+    async fn direct_lease_registration_survives_concurrent_route_publish() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_path = temp.path().join("proxy.json");
+        let mut initial = RouteRegistry::new();
+        let lease_a = initial.register_lease(std::process::id());
+        let registry = Arc::new(RwLock::new(initial));
+        let context = ControlStreamContext {
+            registry: Arc::clone(&registry),
+            state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            state_path: state_path.clone(),
+            endpoint: "test-endpoint".to_string(),
+            listener_addrs: ProxyListenerAddrs::default(),
+            tls_cert_store: None,
+        };
+
+        let hold_publish = context.state_write_lock.lock().await;
+        let mut candidate = read_registry(&registry).clone();
+        candidate
+            .replace_routes(
+                lease_a,
+                vec![Route {
+                    host: "alpha.localhost".to_string(),
+                    upstream_port: 3001,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            )
+            .unwrap();
+
+        let (server_b, mut client_b) = tokio::io::duplex(4096);
+        let handler_b = tokio::spawn(handle_control_stream(server_b, context.clone()));
+        let project_dir = temp.path().to_path_buf();
+        let register_b = tokio::spawn(async move {
+            let response = send_request_on_stream_ref(
+                &mut client_b,
+                ProxyRequest::RegisterLease {
+                    owner_pid: std::process::id(),
+                    routes: vec![Route {
+                        host: "beta.localhost".to_string(),
+                        upstream_port: 3002,
+                        project_dir,
+                        service: Some("web".to_string()),
+                    }],
+                },
+            )
+            .await;
+            (client_b, response)
+        });
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !register_b.is_finished(),
+            "registration must wait for state_write_lock"
+        );
+        *write_registry(&registry) = candidate;
+        drop(hold_publish);
+
+        let (client_b, registered_b) = register_b.await.unwrap();
+        assert!(matches!(
+            registered_b.unwrap(),
+            ProxyResponse::Registered { .. }
+        ));
+        assert_eq!(
+            read_registry(&registry)
+                .lookup_host("alpha.localhost")
+                .map(|route| route.upstream_port),
+            Some(3001)
+        );
+        assert_eq!(
+            read_registry(&registry)
+                .lookup_host("beta.localhost")
+                .map(|route| route.upstream_port),
+            Some(3002)
+        );
+        let persisted: ProxyDaemonState =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(persisted.routes.len(), 2);
+
+        drop(client_b);
+        let _ = handler_b.await;
+    }
+
+    #[tokio::test]
+    async fn staging_routes_ignores_dead_owner_without_mutating_registry_before_commit() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_path = temp.path().join("proxy.json");
+        let registry = Arc::new(RwLock::new(RouteRegistry::new()));
+        let context = ControlStreamContext {
+            registry: Arc::clone(&registry),
+            state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            state_path: state_path.clone(),
+            endpoint: "test-endpoint".to_string(),
+            listener_addrs: ProxyListenerAddrs::default(),
+            tls_cert_store: None,
+        };
+
+        let (server, mut client) = tokio::io::duplex(4096);
+        let handler = tokio::spawn(handle_control_stream(server, context.clone()));
+        let registered = send_request_on_stream_ref(
+            &mut client,
+            ProxyRequest::RegisterStagedLease {
+                owner_pid: std::process::id(),
+            },
+        )
+        .await
+        .unwrap();
+        let ProxyResponse::Registered { lease_id } = registered else {
+            panic!("expected registered response, got {registered:?}");
+        };
+
+        write_registry(&registry)
+            .register_routes(
+                0,
+                vec![Route {
+                    host: "app.localhost".to_string(),
+                    upstream_port: 3000,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            )
+            .unwrap();
+
+        let hold_publish = context.state_write_lock.lock().await;
+        let staged = send_request_on_stream_ref(
+            &mut client,
+            ProxyRequest::Stage {
+                lease_id,
+                publication_id: 1,
+                routes: vec![Route {
+                    host: "app.localhost".to_string(),
+                    upstream_port: 4000,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged, ProxyResponse::Staged { publication_id: 1 });
+        assert_eq!(
+            read_registry(&registry)
+                .lookup_host("app.localhost")
+                .map(|route| route.upstream_port),
+            Some(3000),
+            "staging must not mutate the live registry before commit"
+        );
+
+        let rolled_back = send_request_on_stream_ref(
+            &mut client,
+            ProxyRequest::Rollback {
+                lease_id,
+                publication_id: 1,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rolled_back, ProxyResponse::RolledBack { publication_id: 1 });
+        assert_eq!(
+            read_registry(&registry)
+                .lookup_host("app.localhost")
+                .map(|route| route.upstream_port),
+            Some(3000)
+        );
+        drop(hold_publish);
+
+        let staged_again = send_request_on_stream_ref(
+            &mut client,
+            ProxyRequest::Stage {
+                lease_id,
+                publication_id: 2,
+                routes: vec![Route {
+                    host: "app.localhost".to_string(),
+                    upstream_port: 4000,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged_again, ProxyResponse::Staged { publication_id: 2 });
+        let committed = send_request_on_stream_ref(
+            &mut client,
+            ProxyRequest::Commit {
+                lease_id,
+                publication_id: 2,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(committed, ProxyResponse::Committed { publication_id: 2 });
+        assert_eq!(
+            read_registry(&registry)
+                .lookup_host("app.localhost")
+                .map(|route| route.upstream_port),
+            Some(4000)
+        );
+
+        drop(client);
+        let _ = handler.await;
+    }
+
+    #[tokio::test]
+    async fn dead_lease_prune_skips_while_publish_holds_write_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_path = temp.path().join("proxy.json");
+        let mut initial = RouteRegistry::new();
+        let live_lease = initial.register_lease(std::process::id());
+        initial
+            .register_routes(
+                0,
+                vec![Route {
+                    host: "stale.localhost".to_string(),
+                    upstream_port: 3000,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("stale".to_string()),
+                }],
+            )
+            .unwrap();
+        let registry = Arc::new(RwLock::new(initial));
+        let state_write_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        let hold_publish = state_write_lock.lock().await;
+        let mut candidate = read_registry(&registry).clone();
+        candidate
+            .replace_routes(
+                live_lease,
+                vec![Route {
+                    host: "live.localhost".to_string(),
+                    upstream_port: 3001,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            )
+            .unwrap();
+
+        prune_dead_leases_and_publish(
+            &registry,
+            &state_write_lock,
+            &state_path,
+            "test-endpoint",
+            &ProxyListenerAddrs::default(),
+            None,
+        )
+        .await;
+        assert!(
+            read_registry(&registry)
+                .lookup_host("stale.localhost")
+                .is_some(),
+            "prune must skip instead of mutating or stalling while state_write_lock is held"
+        );
+
+        *write_registry(&registry) = candidate;
+        drop(hold_publish);
+
+        prune_dead_leases_and_publish(
+            &registry,
+            &state_write_lock,
+            &state_path,
+            "test-endpoint",
+            &ProxyListenerAddrs::default(),
+            None,
+        )
+        .await;
+        assert!(
+            read_registry(&registry)
+                .lookup_host("stale.localhost")
+                .is_none()
+        );
+        assert_eq!(
+            read_registry(&registry)
+                .lookup_host("live.localhost")
+                .map(|route| route.upstream_port),
+            Some(3001)
+        );
+        let persisted: ProxyDaemonState =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(persisted.routes.len(), 1);
+        assert_eq!(persisted.routes[0].host, "live.localhost");
+    }
+
+    #[tokio::test]
+    async fn dead_lease_prune_succeeds_even_when_state_file_cannot_be_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_path = temp.path().join("proxy.json");
+        std::fs::create_dir(&state_path).unwrap();
+        let mut initial = RouteRegistry::new();
+        initial
+            .register_routes(
+                0,
+                vec![Route {
+                    host: "stale.localhost".to_string(),
+                    upstream_port: 3000,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("stale".to_string()),
+                }],
+            )
+            .unwrap();
+        let registry = Arc::new(RwLock::new(initial));
+        let state_write_lock = Arc::new(tokio::sync::Mutex::new(()));
+
+        prune_dead_leases_and_publish(
+            &registry,
+            &state_write_lock,
+            &state_path,
+            "test-endpoint",
+            &ProxyListenerAddrs::default(),
+            None,
+        )
+        .await;
+
+        assert!(
+            read_registry(&registry)
+                .lookup_host("stale.localhost")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_connection_lease_registration_state_write_restores_the_registry() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_path = temp.path().join("proxy.json");
+        std::fs::create_dir(&state_path).unwrap();
+        let registry = Arc::new(RwLock::new(RouteRegistry::new()));
+        let context = ControlStreamContext {
+            registry: Arc::clone(&registry),
+            state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            state_path,
+            endpoint: "test-endpoint".to_string(),
+            listener_addrs: ProxyListenerAddrs::default(),
+            tls_cert_store: None,
+        };
+        let (server, mut client) = tokio::io::duplex(4096);
+        let handler = tokio::spawn(handle_control_stream(server, context));
+
+        let response = send_request_on_stream_ref(
+            &mut client,
+            ProxyRequest::RegisterLease {
+                owner_pid: std::process::id(),
+                routes: vec![Route {
+                    host: "app.localhost".to_string(),
+                    upstream_port: 3000,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(response, ProxyResponse::Error { .. }));
+        assert!(read_registry(&registry).statuses().is_empty());
+        assert!(!handler.await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn stop_on_lease_stream_still_signals_shutdown_when_state_write_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_path = temp.path().join("proxy.json");
+        let registry = Arc::new(RwLock::new(RouteRegistry::new()));
+        let context = ControlStreamContext {
+            registry: Arc::clone(&registry),
+            state_write_lock: Arc::new(tokio::sync::Mutex::new(())),
+            state_path: state_path.clone(),
+            endpoint: "test-endpoint".to_string(),
+            listener_addrs: ProxyListenerAddrs::default(),
+            tls_cert_store: None,
+        };
+        let (server, mut client) = tokio::io::duplex(4096);
+        let handler = tokio::spawn(handle_control_stream(server, context));
+        let registered = send_request_on_stream_ref(
+            &mut client,
+            ProxyRequest::RegisterLease {
+                owner_pid: std::process::id(),
+                routes: vec![Route {
+                    host: "app.localhost".to_string(),
+                    upstream_port: 3000,
+                    project_dir: temp.path().to_path_buf(),
+                    service: Some("web".to_string()),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(registered, ProxyResponse::Registered { .. }));
+
+        std::fs::remove_file(&state_path).unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+
+        let stopped = send_request_on_stream_ref(&mut client, ProxyRequest::Stop)
+            .await
+            .unwrap();
+        assert_eq!(stopped, ProxyResponse::Stopped);
+        assert!(
+            handler.await.unwrap().unwrap(),
+            "Stop must still signal daemon shutdown even if state persistence fails"
+        );
+        assert!(read_registry(&registry).statuses().is_empty());
     }
 }

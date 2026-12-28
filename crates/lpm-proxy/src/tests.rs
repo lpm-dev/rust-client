@@ -1020,60 +1020,6 @@ fn published_tls_key_retains_its_certificate_generation_until_the_last_clone_dro
 
 #[cfg(all(unix, debug_assertions))]
 #[tokio::test]
-async fn failed_state_write_restores_the_previous_tls_certificate_store() {
-    let (_home, _guard) = setup_cert_home_async().await;
-    let previous_project = tempfile::tempdir().unwrap();
-    prepare_project_cert(previous_project.path(), &["app.localhost"]);
-    let next_project = tempfile::tempdir().unwrap();
-    prepare_project_cert(next_project.path(), &["api.localhost"]);
-    let store = TlsCertificateStore::default();
-    refresh_tls_cert_store(
-        &store,
-        &[RouteStatus {
-            host: "app.localhost".to_string(),
-            upstream_port: 3000,
-            project_dir: previous_project.path().to_path_buf(),
-            service: Some("web".to_string()),
-            lease_id: RouteLeaseId(1),
-            owner_pid: 123,
-        }],
-    )
-    .unwrap();
-    let mut registry = RouteRegistry::new();
-    registry
-        .register_routes(
-            123,
-            vec![Route {
-                host: "api.localhost".to_string(),
-                upstream_port: 4000,
-                project_dir: next_project.path().to_path_buf(),
-                service: Some("api".to_string()),
-            }],
-        )
-        .unwrap();
-    let registry = RwLock::new(registry);
-    let state_write_lock = tokio::sync::Mutex::new(());
-    let state_path_parent = tempfile::tempdir().unwrap();
-    let state_path = state_path_parent.path().join("proxy.json");
-    std::fs::create_dir(&state_path).unwrap();
-
-    crate::control::write_current_state(
-        &registry,
-        &state_write_lock,
-        &state_path,
-        "test-endpoint".to_string(),
-        crate::control::ProxyListenerAddrs::default(),
-        Some(&store),
-    )
-    .await
-    .unwrap_err();
-
-    assert!(store.get("app.localhost").is_some());
-    assert!(store.get("api.localhost").is_none());
-}
-
-#[cfg(all(unix, debug_assertions))]
-#[tokio::test]
 async fn tls_control_daemon_prepares_project_leaf_when_route_registers() {
     let (_home, _guard) = setup_cert_home_async().await;
     let dir = tempfile::tempdir().unwrap();
