@@ -44,6 +44,14 @@ const SENSITIVE_ROOT_EXACT_FILES: &[&str] = &[
     "tsconfig.json",
     "jsconfig.json",
     "components.json",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".cursorrules",
+    ".windsurfrules",
+    ".babelrc",
+    ".swcrc",
+    "Makefile",
 ];
 
 const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
@@ -52,6 +60,9 @@ const SENSITIVE_ROOT_PREFIXES: &[&str] = &[
     ".lefthook.",
     "lefthook-local.",
     ".lefthook-local.",
+    ".lintstagedrc",
+    "lint-staged.config.",
+    ".babelrc.",
     ".prettierrc.",
     "prettier.config.",
     "next.config.",
@@ -83,9 +94,17 @@ const SENSITIVE_ROOT_DIRS: &[&str] = &[
     ".devcontainer",
     ".claude",
     ".cursor",
+    ".codex",
+    ".gemini",
+    ".idea",
+    ".windsurf",
+    ".zed",
+    ".kiro",
+    ".agents",
+    "node_modules",
 ];
 
-const SENSITIVE_GITHUB_SUBDIRS: &[&str] = &["workflows", "actions"];
+const SENSITIVE_GITHUB_SUBDIRS: &[&str] = &["workflows", "actions", "copilot-instructions.md"];
 
 fn matches_folded_name(folded: &str, candidates: &[&str]) -> bool {
     candidates
@@ -413,13 +432,10 @@ pub(super) fn portable_destination_identity(path: &Path) -> String {
         if !identity.is_empty() {
             identity.push('/');
         }
-        identity.extend(
-            component
-                .as_os_str()
-                .to_string_lossy()
-                .chars()
-                .flat_map(char::to_lowercase),
-        );
+        let raw = component.as_os_str().to_string_lossy();
+        identity.push_str(&lpm_common::project_git::folded_path_key(Path::new(
+            raw.as_ref(),
+        )));
     }
     identity
 }
@@ -2407,6 +2423,10 @@ mod tests {
             .is_err()
         );
         assert!(
+            !nm_matcher.matches_lexical_path(&nm_inside),
+            "workspace matcher must ignore directories inside node_modules"
+        );
+        assert!(
             check_sensitive_root_action(
                 &nm_ws_canon,
                 Some(&nm_matcher),
@@ -2414,7 +2434,8 @@ mod tests {
                 "write",
                 false
             )
-            .is_ok()
+            .is_err(),
+            "writes into node_modules under a workspace member must be refused without --force"
         );
         assert!(
             check_sensitive_root_action(

@@ -70,24 +70,71 @@ fn volume_type(path: &std::path::Path) -> Option<String> {
     Some(name.to_string_lossy().into_owned())
 }
 
-/// Whether the directory at `path` folds the names in it. `None` when
-/// `path` isn't a directory that opens; a filesystem without inode flags
-/// folds none.
 #[cfg(target_os = "linux")]
-fn casefolds(path: &std::path::Path) -> Option<bool> {
+fn open_dir_casefold_state(path: &std::path::Path, nofollow: bool) -> Option<Option<bool>> {
     use std::os::fd::AsRawFd as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     const FS_CASEFOLD_FL: libc::c_int = 0x4000_0000;
+    const EXT4_SUPER_MAGIC: u64 = 0xEF53;
+    const F2FS_SUPER_MAGIC: u64 = 0xF2F5_2010;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
+    const BCACHEFS_SUPER_MAGIC: u64 = 0xCA45_1A4E;
+
+    let mut open_flags = libc::O_DIRECTORY | libc::O_NONBLOCK;
+    if nofollow {
+        open_flags |= libc::O_NOFOLLOW;
+    }
     let directory = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .custom_flags(open_flags)
         .open(path)
         .ok()?;
     let mut flags: libc::c_int = 0;
     // SAFETY: `directory` is an open descriptor and `flags` is the writable
     // `int` `FS_IOC_GETFLAGS` fills.
     let read = unsafe { libc::ioctl(directory.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) };
-    Some(read == 0 && flags & FS_CASEFOLD_FL != 0)
+    if read != 0 {
+        return Some(None);
+    }
+    if flags & FS_CASEFOLD_FL != 0 {
+        return Some(Some(true));
+    }
+    // Only trust `FS_CASEFOLD_FL == 0` as proving case-sensitivity on
+    // filesystems whose casefolding is strictly governed by that flag;
+    // filesystems like XFS `-n version=ci`, ZFS, NTFS3, and CIFS/SMB3 can
+    // support `FS_IOC_GETFLAGS` while folding case independently.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `directory` is a valid open descriptor and `stat` is writable.
+    if unsafe { libc::fstatfs(directory.as_raw_fd(), &mut stat) } == 0 {
+        let magic = (stat.f_type as u64) & 0xFFFF_FFFF;
+        if matches!(
+            magic,
+            EXT4_SUPER_MAGIC
+                | F2FS_SUPER_MAGIC
+                | TMPFS_MAGIC
+                | BTRFS_SUPER_MAGIC
+                | BCACHEFS_SUPER_MAGIC
+        ) {
+            return Some(Some(false));
+        }
+    }
+    Some(None)
+}
+
+/// Whether the directory at `path` folds the names in it. `None` when
+/// `path` isn't a non-symlink directory that opens or the filesystem cannot
+/// be definitively classified via `FS_IOC_GETFLAGS`.
+#[cfg(target_os = "linux")]
+pub(crate) fn dir_casefolds(path: &std::path::Path) -> Option<bool> {
+    open_dir_casefold_state(path, true).flatten()
+}
+
+#[cfg(target_os = "linux")]
+fn casefolds(path: &std::path::Path) -> Option<bool> {
+    // Ancestor walk for `names_ignore_marks`: a directory that opens on a
+    // filesystem without `FS_CASEFOLD_FL` folds none.
+    open_dir_casefold_state(path, false).map(|state| state.unwrap_or(false))
 }
 
 /// `name` as a filesystem that sets case aside compares it, `ſ` for `s` and
@@ -98,12 +145,17 @@ pub fn fold_name(name: &str) -> Cow<'_, str> {
     if name.is_ascii() {
         return Cow::Borrowed(name);
     }
-    // Lowercasing first takes `ẞ` to `ß`, which uppercases to `SS`.
-    let kept: String = name
+    // Lowercasing first takes `ẞ` to `ß`, which uppercases to `SS`; a
+    // second lowercase turns it back into the same letters `fold_name`
+    // puts in for ASCII.
+    let folded: String = name
         .chars()
         .filter(|character| !is_ignored_in_names(*character))
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
         .collect();
-    Cow::Owned(kept.to_lowercase().to_uppercase().to_lowercase())
+    Cow::Owned(folded)
 }
 
 /// Whether a path component names a git directory as git reads one on every

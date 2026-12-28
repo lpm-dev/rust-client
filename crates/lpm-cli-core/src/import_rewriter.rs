@@ -309,6 +309,120 @@ pub fn collect_bare_specifiers(content: &str, author_alias: Option<&str>) -> Has
     bare
 }
 
+/// Pre-compiled prefix rewriter for multi-file batches, avoiding per-file
+/// sorting and enabling `O(1)` exact-specifier lookup via a custom resolver.
+pub struct CompiledPrefixRewriter {
+    exact: HashMap<String, String>,
+    prefixes: Vec<(String, String)>,
+}
+
+impl CompiledPrefixRewriter {
+    pub fn new(prefix_map: Vec<(String, String)>) -> Self {
+        let mut exact = HashMap::new();
+        let mut prefixes = Vec::new();
+        for (from, to) in prefix_map {
+            if from.is_empty() {
+                continue;
+            }
+            if !from.ends_with('/') {
+                exact.entry(from.clone()).or_insert_with(|| to.clone());
+            }
+            prefixes.push((from, to));
+        }
+        prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        prefixes.dedup_by(|a, b| a.0 == b.0);
+        Self { exact, prefixes }
+    }
+
+    pub fn rewrite_with_exact_resolver(
+        &self,
+        content: &str,
+        mut resolve_exact: impl FnMut(&str) -> Option<String>,
+    ) -> Option<String> {
+        let mut replacements = Vec::new();
+        visit_code_specifier_ranges(content, |range| {
+            let specifier = &content[range.clone()];
+            if specifier.starts_with("//") {
+                return;
+            }
+            if let Some(resolved) = resolve_exact(specifier) {
+                let target = resolved.trim_end_matches('/');
+                if !target.is_empty() && target != specifier {
+                    replacements.push((range, target.to_string()));
+                }
+                return;
+            }
+            if specifier.starts_with("./")
+                || specifier.starts_with("../")
+                || specifier == "."
+                || specifier == ".."
+            {
+                return;
+            }
+            if let Some(to) = self.exact.get(specifier) {
+                let target = to.trim_end_matches('/');
+                if !target.is_empty() && target != specifier {
+                    replacements.push((range, target.to_string()));
+                }
+                return;
+            }
+            for (from, to) in &self.prefixes {
+                if let Some(from_barrel) = from.strip_suffix('/') {
+                    if !from_barrel.is_empty() && specifier == from_barrel {
+                        let target = to.trim_end_matches('/');
+                        if !target.is_empty() && target != specifier {
+                            replacements.push((range, target.to_string()));
+                        }
+                        break;
+                    }
+                    if let Some(rest) = specifier.strip_prefix(from.as_str()) {
+                        let rewritten = if to.ends_with('/') {
+                            format!("{to}{rest}")
+                        } else {
+                            format!("{to}/{rest}")
+                        };
+                        if rewritten != specifier {
+                            replacements.push((range, rewritten));
+                        }
+                        break;
+                    }
+                } else if let Some(rest) = specifier
+                    .strip_prefix(from.as_str())
+                    .and_then(|s| s.strip_prefix('/'))
+                {
+                    let target = to.trim_end_matches('/');
+                    let rewritten = format!("{target}/{rest}");
+                    if rewritten != specifier {
+                        replacements.push((range, rewritten));
+                    }
+                    break;
+                }
+            }
+        });
+
+        if replacements.is_empty() {
+            return None;
+        }
+
+        let extra: usize = replacements
+            .iter()
+            .map(|(range, replacement)| replacement.len().saturating_sub(range.len()))
+            .sum();
+        let mut result = String::with_capacity(content.len() + extra);
+        let mut copied = 0;
+        for (range, replacement) in replacements {
+            if range.start < copied {
+                continue;
+            }
+            result.push_str(&content[copied..range.start]);
+            result.push_str(&replacement);
+            copied = range.end;
+        }
+        result.push_str(&content[copied..]);
+        Some(result)
+    }
+}
+
 /// Rewrites import/require specifiers using an explicit list of
 /// `(author_prefix, buyer_prefix)` rules, evaluated longest-prefix-first.
 ///
@@ -320,13 +434,7 @@ pub fn collect_bare_specifiers(content: &str, author_alias: Option<&str>) -> Has
 ///
 /// Relative specifiers (`./`, `../`, `.`, `..`) and protocol-relative URLs
 /// (`//`) are left unchanged.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "multi-prefix rewriting helper consumed by shadcn registry and multi-slot delivery"
-    )
-)]
+#[cfg(test)]
 pub fn rewrite_imports_with_prefix_map(
     content: &str,
     prefix_map: &[(String, String)],
@@ -334,95 +442,7 @@ pub fn rewrite_imports_with_prefix_map(
     if prefix_map.is_empty() {
         return None;
     }
-    // Keep identity (`from == to`) rules so a more-specific unchanged prefix
-    // stops matching before a shorter parent rule can clobber it.
-    let mut ordered: Vec<(&str, &str)> = prefix_map
-        .iter()
-        .filter(|(from, _)| !from.is_empty())
-        .map(|(from, to)| (from.as_str(), to.as_str()))
-        .collect();
-    if ordered.is_empty() {
-        return None;
-    }
-    ordered.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
-
-    let mut replacements = Vec::new();
-    visit_code_specifier_ranges(content, |range| {
-        let specifier = &content[range.clone()];
-        if specifier.starts_with("./")
-            || specifier.starts_with("../")
-            || specifier == "."
-            || specifier == ".."
-            || specifier.starts_with("//")
-        {
-            return;
-        }
-        // Exact non-slash rules take precedence over trailing-slash barrel
-        // matches of the same base (e.g. `@/foo` vs `@/foo/`).
-        if let Some(&(_, to)) = ordered
-            .iter()
-            .find(|&&(from, _)| !from.ends_with('/') && specifier == from)
-        {
-            let target = to.trim_end_matches('/');
-            if !target.is_empty() && target != specifier {
-                replacements.push((range, target.to_string()));
-            }
-            return;
-        }
-        for &(from, to) in &ordered {
-            if let Some(from_barrel) = from.strip_suffix('/') {
-                if !from_barrel.is_empty() && specifier == from_barrel {
-                    let target = to.trim_end_matches('/');
-                    if !target.is_empty() && target != specifier {
-                        replacements.push((range, target.to_string()));
-                    }
-                    break;
-                }
-                if let Some(rest) = specifier.strip_prefix(from) {
-                    let rewritten = if to.ends_with('/') {
-                        format!("{to}{rest}")
-                    } else {
-                        format!("{to}/{rest}")
-                    };
-                    if rewritten != specifier {
-                        replacements.push((range, rewritten));
-                    }
-                    break;
-                }
-            } else if let Some(rest) = specifier
-                .strip_prefix(from)
-                .and_then(|s| s.strip_prefix('/'))
-            {
-                let target = to.trim_end_matches('/');
-                let rewritten = format!("{target}/{rest}");
-                if rewritten != specifier {
-                    replacements.push((range, rewritten));
-                }
-                break;
-            }
-        }
-    });
-
-    if replacements.is_empty() {
-        return None;
-    }
-
-    let extra: usize = replacements
-        .iter()
-        .map(|(range, replacement)| replacement.len().saturating_sub(range.len()))
-        .sum();
-    let mut result = String::with_capacity(content.len() + extra);
-    let mut copied = 0;
-    for (range, replacement) in replacements {
-        if range.start < copied {
-            continue;
-        }
-        result.push_str(&content[copied..range.start]);
-        result.push_str(&replacement);
-        copied = range.end;
-    }
-    result.push_str(&content[copied..]);
-    Some(result)
+    CompiledPrefixRewriter::new(prefix_map.to_vec()).rewrite_with_exact_resolver(content, |_| None)
 }
 
 fn visit_code_specifier_ranges(content: &str, mut visit: impl FnMut(std::ops::Range<usize>)) {
