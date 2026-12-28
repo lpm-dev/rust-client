@@ -2554,6 +2554,15 @@ fn automatic_workspace_replay_concurrency(target_count: usize) -> usize {
     const ONE_GIB: u64 = 1024 * 1024 * 1024;
     const FOUR_GIB: u64 = 4 * ONE_GIB;
     let cpus = std::thread::available_parallelism().map_or(4, usize::from);
+    // On macOS, APFS metadata locks and the >=128 KiB mmap allocator regress
+    // when 12+ workspace members run concurrently on 3-4 CPUs; bound macOS
+    // replay lanes to `cpus.clamp(2, 4)` while keeping Linux/Windows 4x scaling.
+    #[cfg(target_os = "macos")]
+    let max_lanes = {
+        let _ = (ONE_GIB, FOUR_GIB);
+        cpus.clamp(2, 4)
+    };
+    #[cfg(not(target_os = "macos"))]
     let max_lanes = match lpm_common::resources::effective_memory_limit_bytes() {
         Some(bytes) if bytes < ONE_GIB => cpus.clamp(2, 4),
         Some(bytes) if bytes < FOUR_GIB => cpus.clamp(2, 8),
@@ -2784,7 +2793,18 @@ fn finalize_workspace_virtual_stores_after_commit(
             continue;
         }
         let local_store = lpm_linker::v2::project_virtual_store_root(&member.path);
-        if local_store.symlink_metadata().is_err() {
+        let Ok(local_meta) = local_store.symlink_metadata() else {
+            continue;
+        };
+        // On a fresh shared-store install, each member's `<member>/node_modules/.lpm`
+        // only contains its newly written `.manifest.json`; skip per-member config
+        // reloads, `find_workspace_location`, and `.store-index.lock` orphan pruning
+        // when `local_store` is a real directory with no other entries inside.
+        if shared_store_created_fresh
+            && local_meta.file_type().is_dir()
+            && !lpm_common::is_symlink_or_junction(&local_meta)
+            && local_store_has_only_manifest(&local_store)
+        {
             continue;
         }
         let member_strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
@@ -2812,6 +2832,21 @@ fn finalize_workspace_virtual_stores_after_commit(
             );
         }
     }
+}
+
+fn local_store_has_only_manifest(local_store: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(local_store) else {
+        return false;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_name() != ".manifest.json" {
+            return false;
+        }
+    }
+    true
 }
 
 fn workspace_targets_need_materialization(targets: &[WorkspaceInstallTarget]) -> bool {

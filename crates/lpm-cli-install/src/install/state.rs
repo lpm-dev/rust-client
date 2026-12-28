@@ -37,7 +37,7 @@ pub(super) fn write_post_install_hash_with_proof(
                     || workspace_has_member_node_engines(project_dir)),
         );
         let node_runtime_fingerprint = match dependency_engine_key.as_str() {
-            "none" | "legacy" => None,
+            "none" | "legacy" | "0:disabled" => None,
             _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
         };
         if let Err(e) = write_post_install_hash_for_workspace_projection(
@@ -64,7 +64,7 @@ pub(super) fn write_post_install_hash_with_proof(
         workspace_has_member_node_engines(project_dir),
     );
     let node_runtime_fingerprint = match dependency_engine_key.as_str() {
-        "none" | "legacy" => None,
+        "none" | "legacy" | "0:disabled" => None,
         _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
     };
     if let Err(e) = write_post_install_hash_with_context_and_proof(
@@ -256,7 +256,7 @@ impl RecordedInstall {
         let lock = workspace_lockfile::active_lockfile_snapshot(project_dir);
         let dependency_engine_key = dependency_engine_policy.freshness_key(&lock.content);
         let node_runtime_fingerprint = match dependency_engine_key.as_str() {
-            "none" | "legacy" => None,
+            "none" | "legacy" | "0:disabled" => None,
             _ => dependency_engine_policy.resolved_node_runtime_fingerprint(),
         };
         write_post_install_hash_with_context_and_proof(
@@ -746,8 +746,10 @@ pub(super) async fn run_install_freshness_phase(
         .flatten();
     let fast_path_packages = if fast_path_base_eligible {
         std::thread::scope(|scope| -> Result<_, LpmError> {
-            let _runtime_probe = if !matches!(dependency_engine_key.as_str(), "none" | "legacy")
-                && !input.dependency_engine_policy.node_resolution_is_ready()
+            let _runtime_probe = if !matches!(
+                dependency_engine_key.as_str(),
+                "none" | "legacy" | "0:disabled"
+            ) && !input.dependency_engine_policy.node_resolution_is_ready()
             {
                 std::thread::Builder::new()
                     .name("lpm-node-probe".to_owned())
@@ -1358,6 +1360,9 @@ pub fn dev_dependency_engine_key(
         true,
         crate::engine_check::NodeVersionReuse::recorded(cached.observed_node()),
     )?;
+    if !cached.key.starts_with(policy.freshness_prefix()) {
+        return Ok(Cow::Owned(format!("{}stale", policy.freshness_prefix())));
+    }
     // Dev has already resolved Node for the script. Reuse the command's
     // version cache and leave the install record untouched.
     Ok(Cow::Owned(policy.constrained_freshness_key()))
@@ -1371,6 +1376,16 @@ fn revalidate_dependency_engine_key(
         return DependencyEngineFreshnessDecision {
             key: format!("{}stale", policy.freshness_prefix()),
             runtime_fingerprint_update: RuntimeFingerprintUpdate::Keep,
+        };
+    }
+    if policy.is_engine_checks_disabled() {
+        return DependencyEngineFreshnessDecision {
+            key: "0:disabled".to_string(),
+            runtime_fingerprint_update: if cached.runtime_fingerprint.is_some() {
+                RuntimeFingerprintUpdate::Replace(None)
+            } else {
+                RuntimeFingerprintUpdate::Keep
+            },
         };
     }
     let reusable = cached.runtime_fingerprint.is_some()
@@ -1571,6 +1586,55 @@ mod dependency_engine_freshness_tests {
                 expected
             );
         }
+
+        // A recorded `0:disabled` key must NOT be echoed when the active
+        // project policy has engine checks enabled (default `w:` or strict `1:`).
+        let strict_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            strict_dir.path().join("package.json"),
+            r#"{"name":"strict-dev","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(strict_dir.path().join(".npmrc"), "engine-strict=true\n").unwrap();
+        let strict_key =
+            dev_dependency_engine_key(strict_dir.path(), Some("hash\ne:0:disabled\nn:none\n"))
+                .unwrap();
+        assert_ne!(strict_key, "0:disabled");
+        assert!(strict_key.starts_with("1:"), "got {strict_key}");
+
+        // Under an actually disabled policy, `0:disabled` is preserved without
+        // spawning Node and legacy `0:<ver>` migrates to `0:disabled`.
+        let disabled_policy = crate::engine_check::prepare_dependency_policy_reusing(
+            strict_dir.path(),
+            true,
+            true,
+            crate::engine_check::NodeVersionReuse::default(),
+        )
+        .unwrap();
+        let migrated = revalidate_dependency_engine_key(
+            CachedDependencyEngineState {
+                key: "0:22.11.0",
+                runtime_fingerprint: Some(FINGERPRINT_A),
+            },
+            &disabled_policy,
+        );
+        assert_eq!(migrated.key, "0:disabled");
+        assert_eq!(
+            migrated.runtime_fingerprint_update,
+            RuntimeFingerprintUpdate::Replace(None)
+        );
+        let reused = revalidate_dependency_engine_key(
+            CachedDependencyEngineState {
+                key: "0:disabled",
+                runtime_fingerprint: None,
+            },
+            &disabled_policy,
+        );
+        assert_eq!(reused.key, "0:disabled");
+        assert_eq!(
+            reused.runtime_fingerprint_update,
+            RuntimeFingerprintUpdate::Keep
+        );
     }
 
     #[test]

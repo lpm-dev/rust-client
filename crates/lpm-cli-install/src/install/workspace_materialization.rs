@@ -602,6 +602,9 @@ impl WorkspaceMaterializationCoordinator {
             v2_link_task_semaphore: Arc::new(Semaphore::new(super::v2_link_task_concurrency(
                 Semaphore::MAX_PERMITS,
             ))),
+            #[cfg(target_os = "macos")]
+            link_finalize_semaphore: Arc::new(Semaphore::new(2)),
+            #[cfg(not(target_os = "macos"))]
             link_finalize_semaphore: Arc::new(Semaphore::new(
                 lpm_common::resources::effective_cpu_count().clamp(2, 4),
             )),
@@ -722,6 +725,7 @@ impl WorkspaceMaterializationCoordinator {
             && target.target.materialization == lpm_linker::Materialization::CasBacked
             && (target
                 .warm_object_hints
+                .as_ref()
                 .is_some_and(|hints| hints.no_optional_peers)
                 || target
                     .fresh_object

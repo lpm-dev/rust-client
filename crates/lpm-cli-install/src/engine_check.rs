@@ -276,6 +276,9 @@ impl DependencyEnginePolicy {
         required: &str,
         optional: bool,
     ) -> Result<bool, LpmError> {
+        if self.is_engine_checks_disabled() && self.json_output {
+            return Ok(true);
+        }
         match self.decide_dependency(package_name, package_version, required, optional)? {
             DependencyEngineDecision::Keep => Ok(true),
             DependencyEngineDecision::KeepWithWarning(warning) => {
@@ -304,6 +307,9 @@ impl DependencyEnginePolicy {
         is_direct: bool,
         optional: bool,
     ) -> Result<(), LpmError> {
+        if self.is_engine_checks_disabled() && self.json_output {
+            return Ok(());
+        }
         if !is_direct && !optional {
             let _ = self.enforce_dependency(package_name, package_version, required, false)?;
             return Ok(());
@@ -478,6 +484,14 @@ impl DependencyEnginePolicy {
         self.constrained_freshness_key()
     }
 
+    pub fn is_engine_checks_disabled(&self) -> bool {
+        !self.engine_strict.root && !self.engine_strict.dependencies
+    }
+
+    pub fn is_json_output(&self) -> bool {
+        self.json_output
+    }
+
     pub fn freshness_prefix(&self) -> &'static str {
         if self.engine_strict.dependencies {
             "1:"
@@ -489,6 +503,9 @@ impl DependencyEnginePolicy {
     }
 
     pub fn constrained_freshness_key(&self) -> String {
+        if !self.engine_strict.dependencies && !self.engine_strict.root {
+            return "0:disabled".to_string();
+        }
         let version = self.effective_node_version().unwrap_or("unknown");
         format!("{}{version}", self.freshness_prefix())
     }
@@ -512,6 +529,9 @@ impl DependencyEnginePolicy {
         let Some(version) = key.strip_prefix(self.freshness_prefix()) else {
             return false;
         };
+        if !self.engine_strict.dependencies && !self.engine_strict.root && version == "disabled" {
+            return true;
+        }
         lpm_semver::Version::parse(version).is_ok()
     }
 }
@@ -938,6 +958,10 @@ fn enforce_root_with_policy(
     }
 
     if root_pkg.engines.is_empty() {
+        return Ok(());
+    }
+
+    if !policy.engine_strict.root && policy.json_output {
         return Ok(());
     }
 

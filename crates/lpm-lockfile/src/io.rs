@@ -622,7 +622,13 @@ pub fn lockfile_version_from_header(text: &str) -> Option<u32> {
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'));
-    if lines.next()? != "[metadata]" {
+    // Workspace lockfiles written by LPM place `packages = []` right before
+    // `[metadata]`; allow that single leading empty-array declaration.
+    let mut first = lines.next()?;
+    if first == "packages = []" {
+        first = lines.next()?;
+    }
+    if first != "[metadata]" {
         return None;
     }
     for line in lines {
@@ -865,4 +871,21 @@ fn importer_path(relative: &Path) -> Option<String> {
         importer.push_str(value);
     }
     (!importer.is_empty()).then_some(importer)
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::lockfile_version_from_header;
+
+    #[test]
+    fn lockfile_version_from_header_handles_workspace_packages_empty_prefix() {
+        let workspace = "# comment\npackages = []\n\n[metadata]\nlockfile-version = 11\n";
+        assert_eq!(lockfile_version_from_header(workspace), Some(11));
+
+        let standalone = "[metadata]\nlockfile-version = 11\n";
+        assert_eq!(lockfile_version_from_header(standalone), Some(11));
+
+        let non_empty = "packages = [\"foo\"]\n[metadata]\nlockfile-version = 11\n";
+        assert_eq!(lockfile_version_from_header(non_empty), None);
+    }
 }

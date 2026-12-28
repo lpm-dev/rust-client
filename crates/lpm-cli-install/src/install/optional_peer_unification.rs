@@ -237,22 +237,88 @@ impl WorkspaceOptionalPeerIndex {
             }
         }
 
-        // Fast pre-scan over raw lockfile peer edges: if no eligible importer
-        // carries a single optional `@types/*` peer edge, skip building all
-        // `InstallPackage`s and SCC digests (saves ~24 ms CPU / ~250k allocs
-        // on monorepos with zero unifiable type-only optional peers).
-        let has_candidate_type_optional_peer = eligible_importers.iter().any(|&(importer, _)| {
-            lockfile.importers.get(importer).is_some_and(|snapshot| {
-                snapshot.locked_packages.iter().any(|id| {
-                    lockfile.workspace_packages.get(id).is_some_and(|lp| {
-                        lp.peer_edges.iter().any(|edge| {
+        // Fast pre-scan over raw lockfile peer edges: unification can only
+        // inject optional `@types/*` peers into a consumer package that appears
+        // across >= 2 eligible importers with *differing* `@types/*` optional
+        // peer sets (where at least one copy carries an optional `@types/*` peer).
+        // Checking this directly on the raw lockfile avoids building all
+        // importer `InstallPackage` vectors and 2× Tarjan SCC SHA-256 passes
+        // when every shared package already has identical type-only optional peers.
+        let has_divergent_type_optional_peer = {
+            type ArtifactKey<'a> = (&'a str, &'a str, &'a str);
+            type TypePeerList<'a> = Vec<(&'a str, &'a str, &'a str)>;
+            let mut seen_by_artifact: HashMap<ArtifactKey<'_>, (bool, TypePeerList<'_>)> =
+                HashMap::new();
+            let mut any_divergent = false;
+            let mut any_type_peer = false;
+            let mut any_filterable_optional = false;
+            let engine_can_prune_optional = dependency_engine_policy.skips_optional_mismatches();
+            'scan: for &(importer, _) in &eligible_importers {
+                let Some(snapshot) = lockfile.importers.get(importer) else {
+                    continue;
+                };
+                for id in &snapshot.locked_packages {
+                    let Some(lp) = lockfile.workspace_packages.get(id) else {
+                        continue;
+                    };
+                    if lp.optional
+                        && !any_filterable_optional
+                        && (is_type_only_optional_peer_provider(&lp.name)
+                            || !lp.dependencies.is_empty()
+                            || !lp.dependency_targets.is_empty()
+                            || !lp.peer_edges.is_empty())
+                    {
+                        let platform_incompatible =
+                            super::lockfile::platform_meta_from_lockfile(lp)
+                                .is_some_and(|meta| !lpm_resolver::is_platform_compatible(&meta));
+                        let engine_filterable =
+                            engine_can_prune_optional && lp.node_engine.is_some();
+                        if platform_incompatible || engine_filterable {
+                            any_filterable_optional = true;
+                        }
+                    }
+                    let mut type_peers: Vec<(&str, &str, &str)> = lp
+                        .peer_edges
+                        .iter()
+                        .filter(|edge| {
                             edge.optional && is_type_only_optional_peer_provider(&edge.target_name)
                         })
-                    })
-                })
-            })
-        });
-        if !has_candidate_type_optional_peer {
+                        .map(|edge| {
+                            (
+                                edge.local_name.as_str(),
+                                edge.target_name.as_str(),
+                                edge.target_version.as_str(),
+                            )
+                        })
+                        .collect();
+                    type_peers.sort_unstable();
+                    let has_type = !type_peers.is_empty();
+                    any_type_peer |= has_type;
+                    if any_type_peer && any_filterable_optional {
+                        any_divergent = true;
+                        break 'scan;
+                    }
+                    let artifact_key = (
+                        lp.name.as_str(),
+                        lp.version.as_str(),
+                        lp.integrity.as_deref().unwrap_or(""),
+                    );
+                    match seen_by_artifact.get(&artifact_key) {
+                        None => {
+                            seen_by_artifact.insert(artifact_key, (has_type, type_peers));
+                        }
+                        Some((prev_has_type, prev_peers)) => {
+                            if (has_type || *prev_has_type) && prev_peers != &type_peers {
+                                any_divergent = true;
+                                break 'scan;
+                            }
+                        }
+                    }
+                }
+            }
+            any_divergent || (any_type_peer && any_filterable_optional)
+        };
+        if !has_divergent_type_optional_peer {
             return None;
         }
 

@@ -772,7 +772,7 @@ impl ProjectOwnershipManifest {
             ensure_real_dir(&store_root, "project virtual store")?;
         }
         let path = project_manifest_path(project_dir);
-        let bytes = serde_json::to_vec_pretty(self).map_err(|e| {
+        let bytes = serde_json::to_vec(self).map_err(|e| {
             LpmError::Store(format!(
                 "project-local virtual store: failed to serialize ownership manifest: {e}"
             ))
@@ -1001,6 +1001,7 @@ pub(super) fn populate_project_link_entry(
                 .is_ok_and(|expected| expected == source_dir);
         let warm_has_published_identity = v2t
             .warm_object_hints
+            .as_ref()
             .and_then(|h| h.published_record_identity);
         let warm_published_by_this_process = is_canonical_object_dir
             && warm_has_published_identity.is_some_and(|id| id.matches_object_dir(&source_dir));
@@ -1015,7 +1016,7 @@ pub(super) fn populate_project_link_entry(
                 fresh_flags
                     .or_else(|| {
                         warm_hints_trustworthy
-                            .then_some(v2t.warm_object_hints)
+                            .then_some(v2t.warm_object_hints.as_ref())
                             .flatten()
                             .map(|h| (h.readonly_files, h.clean_package_root))
                     })
@@ -1539,6 +1540,17 @@ fn resolve_package_source_dir(store: &Store, v2t: &V2Target) -> Result<PathBuf, 
     {
         return Ok(fresh.path().to_path_buf());
     }
+    if v2t.target.materialization == crate::types::Materialization::CasBacked
+        && let Some(source_dir) = v2t
+            .warm_object_hints
+            .as_ref()
+            .and_then(|h| h.source_dir.as_ref())
+        && source_dir
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_dir() && !is_symlink_or_junction(&meta))
+    {
+        return Ok(source_dir.clone());
+    }
     if let Ok(resolved) = store.resolved_object_dir(&v2t.source_sri)
         && resolved.is_dir()
     {
@@ -1897,7 +1909,10 @@ pub(super) fn collect_hidden_fallback_entries(
         };
         let skip_optional_peer_scan = v2t.target.patch_fingerprint.is_none()
             && v2t.target.materialization == Materialization::CasBacked
-            && (v2t.warm_object_hints.is_some_and(|h| h.no_optional_peers)
+            && (v2t
+                .warm_object_hints
+                .as_ref()
+                .is_some_and(|h| h.no_optional_peers)
                 || observed_no_optional_peers.is_some_and(|set| set.contains(key.dir_name()))
                 || v2t
                     .fresh_object

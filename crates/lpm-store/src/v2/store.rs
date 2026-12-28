@@ -1509,12 +1509,12 @@ impl Store {
     ) -> (bool, u64) {
         #[cfg(unix)]
         {
-            if has_local_source_sentinel(object_dir) {
-                return (false, 0);
-            }
             let Some(preclones) = self.link_preclones() else {
                 return (false, 0);
             };
+            if has_local_source_sentinel(object_dir) {
+                return (false, 0);
+            }
             let (Some(taken), wait_ns) = preclones.take(object_dir) else {
                 return (false, 0);
             };
@@ -12800,18 +12800,19 @@ fn strip_root_os_junk_files(dir: &Path) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn acquire_volume_populate_permit() -> VolumePopulatePermit {
-    // APFS metadata/clonefile benchmarks scale through 4 concurrent writers
-    // (-23% at 3T, -36% at 4T on Apple Silicon) before volume lock contention
-    // flattens gains; Linux btrfs still peaks at 2 concurrent writers.
+    // On macOS APFS, cap concurrent mutating link populates to the host CPU
+    // count in [2, 4] (3 on 3-vCPU runners to avoid oversubscribing APFS volume
+    // metadata locks alongside extractors, 4 on 4+ CPU Apple Silicon). Linux
+    // btrfs peaks at 2 concurrent writers.
     #[cfg(target_os = "macos")]
-    const MAX_SERIALIZED_VOLUME_POPULATE_WRITERS: usize = 4;
+    let max_writers: usize = lpm_common::resources::effective_cpu_count().clamp(2, 4);
     #[cfg(target_os = "linux")]
-    const MAX_SERIALIZED_VOLUME_POPULATE_WRITERS: usize = 2;
+    let max_writers: usize = 2;
     let (lock, cvar) = volume_populate_gate();
     let mut active = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    while *active >= MAX_SERIALIZED_VOLUME_POPULATE_WRITERS {
+    while *active >= max_writers {
         active = cvar
             .wait(active)
             .unwrap_or_else(std::sync::PoisonError::into_inner);

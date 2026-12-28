@@ -229,6 +229,9 @@ pub(super) fn create_root_symlinks(
     }
 
     const PARALLEL_ROOT_SYMLINKS_MIN: usize = 16;
+    #[cfg(target_os = "macos")]
+    const PARALLEL_ROOT_SYMLINKS_MAX_WORKERS: usize = 2;
+    #[cfg(not(target_os = "macos"))]
     const PARALLEL_ROOT_SYMLINKS_MAX_WORKERS: usize = 8;
     let workers = if !has_duplicates && items.len() >= PARALLEL_ROOT_SYMLINKS_MIN {
         lpm_common::resources::effective_cpu_count()

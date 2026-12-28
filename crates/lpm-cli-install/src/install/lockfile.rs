@@ -6738,7 +6738,10 @@ pub(super) fn dependency_engine_check_timing(
         constrained = true;
         optional_constrained |= package.optional;
     }
-    if !constrained || policy.node_resolution_is_ready() {
+    if !constrained
+        || policy.node_resolution_is_ready()
+        || (policy.is_engine_checks_disabled() && policy.is_json_output())
+    {
         EngineCheckTiming::Now
     } else if fetch_leaves_project_untouched
         && !(optional_constrained && policy.skips_optional_mismatches())
@@ -6805,6 +6808,9 @@ pub(super) fn filter_dependency_engine_packages_for_install(
     policy: &crate::engine_check::DependencyEnginePolicy,
     ambient_peer_installs: &[String],
 ) -> Result<usize, LpmError> {
+    if policy.is_engine_checks_disabled() && policy.is_json_output() {
+        return Ok(0);
+    }
     let mut skipped: Option<Vec<bool>> = None;
     let mut skipped_count = 0usize;
     for (index, package) in packages.iter().enumerate() {
@@ -6835,6 +6841,9 @@ pub(super) fn filter_dependency_engine_packages_silent(
     policy: &crate::engine_check::DependencyEnginePolicy,
     ambient_peer_installs: &[String],
 ) -> Result<usize, LpmError> {
+    if policy.is_engine_checks_disabled() {
+        return Ok(0);
+    }
     let mut skipped: Option<Vec<bool>> = None;
     let mut skipped_count = 0usize;
     for (index, package) in packages.iter().enumerate() {
