@@ -76,6 +76,10 @@ const WAKE_NOTIFICATION: &str = "NSWorkspaceDidWakeNotification";
 /// Safety unlock ceiling if a menu-started child stays alive without ever
 /// publishing a session record (e.g. a hung script or non-listening task).
 const RELAUNCH_SAFETY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Safety unlock ceiling for an in-flight stop request if the session process
+/// ignores `SIGTERM` and stays alive.
+const STOP_SAFETY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_RELAUNCH_LOGS: usize = 32;
 
 type RelaunchKey = (PathBuf, bool, Option<String>);
 
@@ -142,6 +146,14 @@ enum WorkerRequest {
         job_id: String,
         log_file: String,
     },
+    OpenSessionLog {
+        title: String,
+        log_file: String,
+        request_id: u64,
+    },
+    RevealSessionLog {
+        log_file: String,
+    },
 }
 
 struct SnapshotWithIcons {
@@ -162,6 +174,13 @@ struct CronLogViewState {
     name: String,
     content: String,
     log_file: Option<String>,
+    scroll_to_bottom: bool,
+}
+
+struct SessionLogViewState {
+    title: String,
+    content: String,
+    log_file: String,
     scroll_to_bottom: bool,
 }
 
@@ -304,6 +323,20 @@ enum MainMessage {
         key: RelaunchKey,
         attempt_id: u64,
     },
+    SessionStopFinished {
+        id: DevSessionId,
+        generation: u64,
+        title: String,
+        result: Result<lpm_runner::dev_session::StopSessionOutcome, String>,
+    },
+    SessionStopFollowUp {
+        id: DevSessionId,
+        generation: u64,
+    },
+    SessionLogLoaded {
+        request_id: u64,
+        result: Result<SessionLogViewState, String>,
+    },
     /// Atomically verify zero live managed tunnels on the main thread and
     /// latch handover shutdown only if the control waiter is still waiting.
     PrepareQuitIfIdle(Ticket),
@@ -362,6 +395,20 @@ enum RowAction {
         project_dir: PathBuf,
         relaunch: RelaunchSpec,
         title: String,
+    },
+    StopSession {
+        id: DevSessionId,
+        generation: u64,
+        title: String,
+    },
+    OpenSessionLog {
+        title: String,
+        log_file: String,
+    },
+    RefreshSessionLog,
+    CloseSessionLog,
+    RevealSessionLog {
+        log_file: String,
     },
     Resolve {
         id: DevSessionId,
@@ -499,6 +546,10 @@ struct ViewState {
     scroll_inactive_sessions_to_bottom: bool,
     relaunching_sessions: HashMap<RelaunchKey, PendingRelaunch>,
     active_relaunch_attempts: HashMap<u64, ActiveRelaunchAttempt>,
+    relaunch_logs: HashMap<RelaunchKey, (String, std::time::Instant)>,
+    stopping_sessions: HashMap<(DevSessionId, u64), std::time::Instant>,
+    session_log: Option<SessionLogViewState>,
+    session_log_request_id: u64,
     starting_notice: Option<(u64, String)>,
     relaunch_attempt_seq: u64,
     profile: Option<ProfileSnapshot>,
@@ -572,6 +623,79 @@ impl ViewState {
             self.saved_scroll_origin = None;
         }
         had_log
+    }
+
+    fn close_session_log(&mut self, preserve_saved_scroll: bool) -> bool {
+        let had_log = self.session_log.take().is_some();
+        self.session_log_request_id = self.session_log_request_id.wrapping_add(1);
+        if !preserve_saved_scroll {
+            self.saved_scroll_origin = None;
+        }
+        had_log
+    }
+
+    fn is_stopping_session(&self, id: &DevSessionId, generation: u64) -> bool {
+        self.stopping_sessions
+            .get(&(id.clone(), generation))
+            .is_some_and(|started| started.elapsed() < STOP_SAFETY_TIMEOUT)
+    }
+
+    fn record_relaunch_log(&mut self, key: &RelaunchKey, log_path: Option<&std::path::Path>) {
+        let Some(name) = log_path
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .filter(|name| lpm_runner::dev_session::is_safe_session_log_filename(name))
+        else {
+            return;
+        };
+        self.relaunch_logs
+            .insert(key.clone(), (name.to_string(), std::time::Instant::now()));
+        while self.relaunch_logs.len() > MAX_RELAUNCH_LOGS {
+            let oldest = self
+                .relaunch_logs
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k.clone());
+            let Some(oldest) = oldest else {
+                break;
+            };
+            self.relaunch_logs.remove(&oldest);
+        }
+    }
+
+    fn relaunch_log_for(&self, key: &RelaunchKey) -> Option<&str> {
+        self.relaunch_logs.get(key).map(|(name, _)| name.as_str())
+    }
+
+    fn apply_session_stop_finished(
+        &mut self,
+        id: &DevSessionId,
+        generation: u64,
+        title: &str,
+        result: Result<lpm_runner::dev_session::StopSessionOutcome, String>,
+    ) -> (bool, bool, bool) {
+        let stop_key = (id.clone(), generation);
+        let popover_shown = self.phase == PopoverPhase::Shown;
+        match result {
+            Ok(lpm_runner::dev_session::StopSessionOutcome::Stopped) => (false, true, false),
+            Ok(lpm_runner::dev_session::StopSessionOutcome::AlreadyStopped) => {
+                let removed = self.stopping_sessions.remove(&stop_key).is_some();
+                (removed, true, false)
+            }
+            Ok(lpm_runner::dev_session::StopSessionOutcome::Signaled) => (false, true, true),
+            Err(error) => {
+                self.stopping_sessions.remove(&stop_key);
+                let clean = lpm_common::sanitize_server_text(&error, 180);
+                let msg = format!("Could not stop {title}: {clean}");
+                let msg = lpm_common::sanitize_server_text(&msg, 200);
+                if popover_shown {
+                    self.notice = Some(msg);
+                } else {
+                    self.pending_closed_notice = Some(msg);
+                }
+                (true, true, false)
+            }
+        }
     }
 
     fn begin_profile_refresh(&mut self, force: bool, now_utc: i64) -> ProfileRefreshPlan {
@@ -829,7 +953,11 @@ impl ViewState {
             .get(key)
             .is_some_and(|pending| pending.attempt_id == attempt_id);
         match result {
-            Ok(crate::relaunch::RelaunchSpawnOutcome::Running { child_pid, .. }) => {
+            Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
+                child_pid,
+                log_path,
+            }) => {
+                self.record_relaunch_log(key, log_path.as_deref());
                 if let Some(attempt) = self.active_relaunch_attempts.get_mut(&attempt_id) {
                     attempt.child_pid = Some(child_pid);
                 }
@@ -838,13 +966,29 @@ impl ViewState {
                 }
                 (is_current_pending, true)
             }
-            Ok(crate::relaunch::RelaunchSpawnOutcome::ExitedCleanly { .. }) => {
+            Ok(crate::relaunch::RelaunchSpawnOutcome::ExitedCleanly { log_path }) => {
+                self.record_relaunch_log(key, log_path.as_deref());
                 self.active_relaunch_attempts.remove(&attempt_id);
                 if is_current_pending {
                     self.relaunching_sessions.remove(key);
                 }
                 let cleared_notice = self.clear_starting_notice_for(attempt_id);
                 (is_current_pending || cleared_notice, true)
+            }
+            Ok(crate::relaunch::RelaunchSpawnOutcome::FailedImmediate {
+                log_path,
+                message,
+                ..
+            }) => {
+                self.record_relaunch_log(key, log_path.as_deref());
+                self.active_relaunch_attempts.remove(&attempt_id);
+                if is_current_pending {
+                    self.relaunching_sessions.remove(key);
+                }
+                let _ = self.clear_starting_notice_for(attempt_id);
+                let msg = lpm_common::sanitize_server_text(&message, 200);
+                self.set_relaunch_notice(popover_shown, msg);
+                (true, false)
             }
             Err(error) => {
                 self.active_relaunch_attempts.remove(&attempt_id);
@@ -867,6 +1011,7 @@ impl ViewState {
         exit_code: Option<i32>,
         log_path: Option<&std::path::Path>,
     ) -> bool {
+        self.record_relaunch_log(key, log_path);
         let attempt = self.active_relaunch_attempts.remove(&attempt_id);
         let removed_pending = if self
             .relaunching_sessions
@@ -1053,11 +1198,12 @@ define_class!(
                 state.phase = PopoverPhase::Closing;
                 state.closed_at = Some(std::time::Instant::now());
                 state.close_phone(false);
-                let had_log = state.close_cron_log(false);
+                let had_cron_log = state.close_cron_log(false);
+                let had_session_log = state.close_session_log(false);
                 state.tunnel_prompt_for = None;
                 state.store_manage_open = false;
                 state.logout_prompt_open = false;
-                had_log
+                had_cron_log || had_session_log
             };
             if had_log && let Some(ui) = self.ivars().ui.borrow().as_ref() {
                 *ui.scroll.borrow_mut() = None;
@@ -1123,8 +1269,9 @@ define_class!(
             let had_drilldown = {
                 let mut state = self.ivars().state.borrow_mut();
                 let had_phone = state.close_phone(false);
-                let had_log = state.close_cron_log(false);
-                had_phone || had_log
+                let had_cron_log = state.close_cron_log(false);
+                let had_session_log = state.close_session_log(false);
+                had_phone || had_cron_log || had_session_log
             };
             if had_drilldown && self.popover_shown() {
                 self.render();
@@ -1763,6 +1910,27 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             let checked = verify_cron_log_for_reveal(&root, &job_id, &log_file);
                             post(MainMessage::FolderChecked(checked));
                         }
+                        WorkerRequest::OpenSessionLog {
+                            title,
+                            log_file,
+                            request_id,
+                        } => {
+                            let result = crate::relaunch::read_session_log_content(
+                                &root, &log_file,
+                            )
+                            .map(|(content, _)| SessionLogViewState {
+                                title: title.clone(),
+                                content,
+                                log_file: log_file.clone(),
+                                scroll_to_bottom: true,
+                            });
+                            post(MainMessage::SessionLogLoaded { request_id, result });
+                        }
+                        WorkerRequest::RevealSessionLog { log_file } => {
+                            let checked =
+                                crate::relaunch::verify_session_log_for_reveal(&root, &log_file);
+                            post(MainMessage::FolderChecked(checked));
+                        }
                     }
                 }
             });
@@ -2303,6 +2471,7 @@ impl Controller {
                             expanded,
                             relaunching_sessions,
                             active_relaunch_attempts,
+                            stopping_sessions,
                             managed_tunnels,
                             stopping_tunnels,
                             expanded_tunnel_cards,
@@ -2333,6 +2502,19 @@ impl Controller {
                                         && pending.started_at.elapsed() < RELAUNCH_SAFETY_TIMEOUT
                                 });
                                 if relaunching_sessions.len() != before {
+                                    tunnels_pruned = true;
+                                }
+                            }
+                            if !stopping_sessions.is_empty() {
+                                let before = stopping_sessions.len();
+                                stopping_sessions.retain(|(sid, generation), started| {
+                                    let still_live = snapshot.sessions.iter().any(|s| {
+                                        s.id.as_ref() == Some(sid)
+                                            && s.generation == Some(*generation)
+                                    });
+                                    still_live && started.elapsed() < STOP_SAFETY_TIMEOUT
+                                });
+                                if stopping_sessions.len() != before {
                                     tunnels_pruned = true;
                                 }
                             }
@@ -2462,11 +2644,12 @@ impl Controller {
                 }
                 // A closed popover is built when it next opens.
                 if self.popover_shown() {
-                    let (expanded, showing_phone, is_sessions_tab) = {
+                    let (expanded, showing_phone, showing_session_log, is_sessions_tab) = {
                         let state = self.ivars().state.borrow();
                         (
                             !state.expanded.is_empty(),
                             state.phone.is_some(),
+                            state.session_log.is_some(),
                             state.active_tab == ActiveTab::Sessions,
                         )
                     };
@@ -2474,6 +2657,7 @@ impl Controller {
                         || (is_sessions_tab
                             && (phone_invalidated
                                 || (!showing_phone
+                                    && !showing_session_log
                                     && (favicons_changed
                                         || rebuilds_after_scan(finished, expanded)))))
                     {
@@ -3148,6 +3332,73 @@ impl Controller {
                     self.render();
                 }
             }
+            MainMessage::SessionStopFinished {
+                id,
+                generation,
+                title,
+                result,
+            } => {
+                let (should_render, should_refresh, schedule_followup) = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_session_stop_finished(&id, generation, &title, result);
+                if should_render && self.popover_shown() {
+                    self.render();
+                }
+                if should_refresh {
+                    self.request_refresh();
+                }
+                if schedule_followup {
+                    let _ = std::thread::Builder::new()
+                        .name("lpm-sessions-stop-followup".to_string())
+                        .spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                            post(MainMessage::SessionStopFollowUp { id, generation });
+                        });
+                }
+            }
+            MainMessage::SessionStopFollowUp { id, generation } => {
+                let still_stopping = self
+                    .ivars()
+                    .state
+                    .borrow()
+                    .stopping_sessions
+                    .contains_key(&(id, generation));
+                if still_stopping {
+                    self.request_refresh();
+                }
+            }
+            MainMessage::SessionLogLoaded { request_id, result } => {
+                if !self.popover_shown() {
+                    return;
+                }
+                let mut opened_log = false;
+                let mut state = self.ivars().state.borrow_mut();
+                if state.session_log_request_id != request_id
+                    || state.active_tab != ActiveTab::Sessions
+                {
+                    return;
+                }
+                match result {
+                    Ok(view) => {
+                        state.notice = None;
+                        state.session_log = Some(view);
+                        opened_log = true;
+                    }
+                    Err(error) => {
+                        if state.session_log.is_none() {
+                            state.saved_scroll_origin = None;
+                        }
+                        state.notice = Some(lpm_common::sanitize_server_text(&error, 200));
+                    }
+                }
+                drop(state);
+                if opened_log && let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                    *ui.scroll.borrow_mut() = None;
+                }
+                self.render();
+            }
             MainMessage::PrepareQuitIfIdle(ticket) => {
                 let mut state = self.ivars().state.borrow_mut();
                 apply_prepare_quit_if_idle(&mut state, &ticket);
@@ -3235,6 +3486,24 @@ impl Controller {
                     relaunch: relaunch.clone(),
                     title: title.clone(),
                 },
+                Some(RowAction::StopSession {
+                    id,
+                    generation,
+                    title,
+                }) => RowAction::StopSession {
+                    id: id.clone(),
+                    generation: *generation,
+                    title: title.clone(),
+                },
+                Some(RowAction::OpenSessionLog { title, log_file }) => RowAction::OpenSessionLog {
+                    title: title.clone(),
+                    log_file: log_file.clone(),
+                },
+                Some(RowAction::RefreshSessionLog) => RowAction::RefreshSessionLog,
+                Some(RowAction::CloseSessionLog) => RowAction::CloseSessionLog,
+                Some(RowAction::RevealSessionLog { log_file }) => RowAction::RevealSessionLog {
+                    log_file: log_file.clone(),
+                },
                 Some(RowAction::Resolve {
                     id,
                     generation,
@@ -3307,13 +3576,19 @@ impl Controller {
                     let changed = state.active_tab != tab;
                     state.active_tab = tab;
                     let had_phone = state.close_phone(false);
-                    let had_log = state.close_cron_log(false);
+                    let had_cron_log = state.close_cron_log(false);
+                    let had_session_log = state.close_session_log(false);
                     let had_prompt = state.tunnel_prompt_for.take().is_some();
                     let had_store = std::mem::take(&mut state.store_manage_open);
                     let had_logout = std::mem::take(&mut state.logout_prompt_open);
                     let had_notice = state.notice.take().is_some();
-                    let had_drilldown =
-                        had_phone || had_log || had_prompt || had_store || had_logout || had_notice;
+                    let had_drilldown = had_phone
+                        || had_cron_log
+                        || had_session_log
+                        || had_prompt
+                        || had_store
+                        || had_logout
+                        || had_notice;
                     (changed, had_drilldown)
                 };
                 if changed || had_drilldown {
@@ -3735,6 +4010,159 @@ impl Controller {
                     self.render();
                 }
             }
+            RowAction::StopSession {
+                id,
+                generation,
+                title,
+            } => {
+                let stop_key = (id.clone(), generation);
+                let stop_managed_tunnel = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.is_stopping_session(&id, generation) {
+                        return;
+                    }
+                    state
+                        .stopping_sessions
+                        .insert(stop_key.clone(), std::time::Instant::now());
+                    if state
+                        .tunnel_prompt_for
+                        .as_ref()
+                        .is_some_and(|(pid, _)| pid == &id)
+                    {
+                        state.tunnel_prompt_for = None;
+                    }
+                    if state
+                        .phone
+                        .as_ref()
+                        .is_some_and(|phone| phone.plan.session_id == id)
+                    {
+                        state.close_phone(false);
+                    }
+                    let had_tunnel = if let Some((run_id, _)) = state.managed_tunnels.remove(&id) {
+                        if run_id != 0 {
+                            state.stopping_tunnels.insert((id.clone(), run_id));
+                        }
+                        state.expanded_tunnel_cards.remove(&id);
+                        true
+                    } else {
+                        false
+                    };
+                    state.notice = None;
+                    had_tunnel
+                };
+                if stop_managed_tunnel {
+                    self.ivars().tunnels.borrow_mut().stop(&id);
+                    self.sync_active_tunnel_count();
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let id_for_thread = id;
+                let title_for_thread = title;
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-stop".to_string())
+                    .spawn(move || {
+                        let result = lpm_runner::dev_session::stop_dev_session(
+                            &root,
+                            &id_for_thread,
+                            generation,
+                        );
+                        post(MainMessage::SessionStopFinished {
+                            id: id_for_thread,
+                            generation,
+                            title: title_for_thread,
+                            result,
+                        });
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.stopping_sessions.remove(&stop_key);
+                    state.notice =
+                        Some("Could not start background thread to stop session.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::OpenSessionLog { title, log_file } => {
+                let request_id = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.close_phone(false);
+                    if state.session_log.is_none()
+                        && let Some(ui) = self.ivars().ui.borrow().as_ref()
+                        && let Some(scroll) = ui.scroll.borrow().as_ref()
+                    {
+                        state.saved_scroll_origin = Some(scroll.contentView().bounds().origin);
+                    }
+                    state.session_log_request_id = state.session_log_request_id.wrapping_add(1);
+                    state.session_log_request_id
+                };
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::OpenSessionLog {
+                        title,
+                        log_file,
+                        request_id,
+                    })
+                    .is_err()
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.session_log.is_none() {
+                        state.saved_scroll_origin = None;
+                    }
+                    state.notice = Some("The background scan stopped.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
+            RowAction::RefreshSessionLog => {
+                let next = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let Some(log) = state.session_log.as_ref() else {
+                        return;
+                    };
+                    let title = log.title.clone();
+                    let log_file = log.log_file.clone();
+                    state.session_log_request_id = state.session_log_request_id.wrapping_add(1);
+                    (title, log_file, state.session_log_request_id)
+                };
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::OpenSessionLog {
+                        title: next.0,
+                        log_file: next.1,
+                        request_id: next.2,
+                    })
+                    .is_err()
+                {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("The background scan stopped.".to_string());
+                    self.render();
+                }
+            }
+            RowAction::CloseSessionLog => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.close_session_log(true);
+                    state.notice = None;
+                }
+                if let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                    *ui.scroll.borrow_mut() = None;
+                }
+                self.render();
+            }
+            RowAction::RevealSessionLog { log_file } => {
+                if self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::RevealSessionLog { log_file })
+                    .is_err()
+                {
+                    self.ivars().state.borrow_mut().notice =
+                        Some("The background scan stopped.".to_string());
+                    self.render();
+                }
+            }
             RowAction::Resolve {
                 id,
                 generation,
@@ -3758,6 +4186,7 @@ impl Controller {
             } => {
                 let request_id = {
                     let mut state = self.ivars().state.borrow_mut();
+                    state.close_session_log(false);
                     if let Some(ui) = self.ivars().ui.borrow().as_ref()
                         && let Some(scroll) = ui.scroll.borrow().as_ref()
                     {
@@ -4012,14 +4441,18 @@ impl Controller {
             .as_ref()
             .map(|scroll| scroll.contentView().bounds().origin)
             .or_else(|| {
-                (state.phone.is_none() && state.cron_log.is_none())
+                (state.phone.is_none() && state.cron_log.is_none() && state.session_log.is_none())
                     .then(|| state.saved_scroll_origin.take())
                     .flatten()
             });
         let scroll_log_to_bottom = state
             .cron_log
             .as_mut()
-            .is_some_and(|log| std::mem::take(&mut log.scroll_to_bottom));
+            .is_some_and(|log| std::mem::take(&mut log.scroll_to_bottom))
+            || state
+                .session_log
+                .as_mut()
+                .is_some_and(|log| std::mem::take(&mut log.scroll_to_bottom));
         let scroll_to_bottom = scroll_log_to_bottom
             || std::mem::take(&mut state.scroll_recent_crons_to_bottom)
             || std::mem::take(&mut state.scroll_inactive_sessions_to_bottom);
@@ -4127,6 +4560,12 @@ impl ViewBuilder<'_> {
             ActiveTab::Sessions => {
                 if let Some(phone) = state.phone.as_ref() {
                     root.addArrangedSubview(&self.phone_view(phone, state));
+                    root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
+                    root.addArrangedSubview(&self.footer(state));
+                    return root;
+                }
+                if let Some(log) = state.session_log.as_ref() {
+                    root.addArrangedSubview(&self.session_log_view(log));
                     root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
                     root.addArrangedSubview(&self.footer(state));
                     return root;
@@ -4886,6 +5325,129 @@ impl ViewBuilder<'_> {
         container
     }
 
+    fn session_log_view(&mut self, log: &SessionLogViewState) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let container = vertical(mtm, 10.0);
+
+        let back = self.action_button("← Back", RowAction::CloseSessionLog, Some("\u{1b}"));
+        back.setAccessibilityLabel(Some(&NSString::from_str("Back to sessions")));
+        let heading = label(mtm, &format!("{} · Log", log.title), Tone::Strong);
+        gives_way(&heading, NAME_GIVES_WAY);
+        let reload = self.symbol_or_icon_button(
+            "arrow.clockwise",
+            "arrows-clockwise",
+            13.0,
+            22.0,
+            "Refresh session log",
+            RowAction::RefreshSessionLog,
+        );
+        container.addArrangedSubview(&full_width(horizontal(
+            mtm,
+            8.0,
+            &[&back, &heading, &spacer(mtm), &reload],
+        )));
+
+        let scroller_w = if self.scroller_style == NSScrollerStyle::Legacy {
+            NSScroller::scrollerWidthForControlSize_scrollerStyle(
+                NSControlSize::Regular,
+                NSScrollerStyle::Legacy,
+                mtm,
+            )
+        } else {
+            0.0
+        };
+        let log_width = (LINE_WIDTH - 28.0 - scroller_w).max(200.0);
+        let text_field =
+            NSTextField::wrappingLabelWithString(&NSString::from_str(&log.content), mtm);
+        let mono_font = NSFont::userFixedPitchFontOfSize(11.0)
+            .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
+        text_field.setFont(Some(&mono_font));
+        text_field.setTextColor(Some(&NSColor::labelColor()));
+        text_field.setSelectable(true);
+        text_field.setPreferredMaxLayoutWidth(log_width);
+
+        let log_stack = vertical(mtm, 0.0);
+        log_stack.addArrangedSubview(&text_field);
+        log_stack.layoutSubtreeIfNeeded();
+        let scroll_height = log_stack.fittingSize().height.clamp(80.0, 260.0);
+
+        let scroll = NSScrollView::new(mtm);
+        scroll.setScrollerStyle(self.scroller_style);
+        scroll.setHasVerticalScroller(true);
+        scroll.setDrawsBackground(false);
+        scroll.setTranslatesAutoresizingMaskIntoConstraints(false);
+        let document = FlippedView::new(mtm);
+        document.setTranslatesAutoresizingMaskIntoConstraints(false);
+        log_stack.setTranslatesAutoresizingMaskIntoConstraints(false);
+        document.addSubview(&log_stack);
+        log_stack
+            .leadingAnchor()
+            .constraintEqualToAnchor(&document.leadingAnchor())
+            .setActive(true);
+        log_stack
+            .trailingAnchor()
+            .constraintEqualToAnchor(&document.trailingAnchor())
+            .setActive(true);
+        log_stack
+            .topAnchor()
+            .constraintEqualToAnchor(&document.topAnchor())
+            .setActive(true);
+        log_stack
+            .bottomAnchor()
+            .constraintEqualToAnchor(&document.bottomAnchor())
+            .setActive(true);
+        scroll.setDocumentView(Some(&document));
+        let clip = scroll.contentView();
+        document
+            .leadingAnchor()
+            .constraintEqualToAnchor(&clip.leadingAnchor())
+            .setActive(true);
+        document
+            .trailingAnchor()
+            .constraintEqualToAnchor(&clip.trailingAnchor())
+            .setActive(true);
+        document
+            .topAnchor()
+            .constraintEqualToAnchor(&clip.topAnchor())
+            .setActive(true);
+        scroll
+            .heightAnchor()
+            .constraintEqualToConstant(scroll_height)
+            .setActive(true);
+        scroll
+            .widthAnchor()
+            .constraintEqualToConstant(LINE_WIDTH - 26.0)
+            .setActive(true);
+        self.scroll = Some(scroll.clone());
+
+        let box_stack = vertical(mtm, 0.0);
+        box_stack.addArrangedSubview(&scroll);
+        container.addArrangedSubview(&card_box(mtm, &box_stack, LINE_WIDTH));
+
+        let copy = self.action_button(
+            "Copy log",
+            RowAction::CopyDirect {
+                text: log.content.clone(),
+                notice: Some("Copied session log".to_string()),
+                secret: true,
+            },
+            None,
+        );
+        let reveal = self.action_button(
+            "Reveal in Finder",
+            RowAction::RevealSessionLog {
+                log_file: log.log_file.clone(),
+            },
+            None,
+        );
+        container.addArrangedSubview(&full_width(horizontal(
+            mtm,
+            8.0,
+            &[&copy, &reveal, &spacer(mtm)],
+        )));
+        container
+    }
+
     fn append_profile_tab(&mut self, root: &NSStackView, state: &ViewState) {
         if let Some(error) = state.profile_error.as_deref() {
             let text = if state.profile.is_some() {
@@ -5629,7 +6191,29 @@ impl ViewBuilder<'_> {
         start_btn.setToolTip(Some(&NSString::from_str(&start_tip)));
         start_btn.setAccessibilityLabel(Some(&NSString::from_str(&start_tip)));
 
-        let controls = horizontal(mtm, 8.0, &[&open_folder, &start_btn]);
+        let mut control_views: Vec<Retained<NSView>> = Vec::with_capacity(3);
+        if let Some(log_file) = session
+            .log_file
+            .as_deref()
+            .or_else(|| state.relaunch_log_for(&key))
+        {
+            let log_btn = self.symbol_or_icon_button(
+                "doc.text",
+                "clock",
+                14.0,
+                22.0,
+                &format!("View log for {heading}"),
+                RowAction::OpenSessionLog {
+                    title: heading.clone(),
+                    log_file: log_file.to_string(),
+                },
+            );
+            control_views.push(as_view(&log_btn));
+        }
+        control_views.push(as_view(&open_folder));
+        control_views.push(as_view(&start_btn));
+        let control_refs: Vec<&NSView> = control_views.iter().map(|v| &**v).collect();
+        let controls = horizontal(mtm, 8.0, &control_refs);
         holds(&controls);
 
         fixed_width(
@@ -5782,6 +6366,21 @@ impl ViewBuilder<'_> {
         );
         first.push(as_view(&reveal));
 
+        if let Some(log_file) = session.log_file.as_deref() {
+            let log_btn = self.symbol_or_icon_button(
+                "doc.text",
+                "clock",
+                14.0,
+                22.0,
+                &format!("View log for {title}"),
+                RowAction::OpenSessionLog {
+                    title: title.clone(),
+                    log_file: log_file.to_string(),
+                },
+            );
+            first.push(as_view(&log_btn));
+        }
+
         if let Some(managed_tunnel) = managed {
             let sid = managed_tunnel.session_id.clone();
             let (text, symbol_name, description, accent) = match &managed_tunnel.phase {
@@ -5863,6 +6462,34 @@ impl ViewBuilder<'_> {
                 pill.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
             }
             first.push(as_view(&pill));
+        }
+        if let (Some(id), Some(generation)) = (session.id.clone(), session.generation) {
+            let is_stopping = state.is_stopping_session(&id, generation);
+            let stop_desc = if is_stopping {
+                format!("Stopping {title}…")
+            } else {
+                format!("Stop {title}")
+            };
+            let stop = self.symbol_or_icon_button(
+                "stop.fill",
+                "x-circle",
+                12.0,
+                22.0,
+                &stop_desc,
+                RowAction::StopSession {
+                    id,
+                    generation,
+                    title: title.clone(),
+                },
+            );
+            let stop_tint = if is_stopping {
+                NSColor::tertiaryLabelColor()
+            } else {
+                NSColor::systemRedColor()
+            };
+            stop.setContentTintColor(Some(&stop_tint));
+            stop.setEnabled(!is_stopping);
+            first.push(as_view(&stop));
         }
         let first_refs: Vec<&NSView> = first.iter().map(|view| &**view).collect();
 
@@ -6888,7 +7515,7 @@ fn session_detail_rows(session: &SessionView, observed_at_ms: u64) -> Vec<Sessio
             DetailValueStyle::Ready,
         ),
         (SessionState::NotListening, _, _) => (
-            format!("Not listening · process running, port closed ({scanned})"),
+            format!("Port closed · dev process running ({scanned})"),
             DetailValueStyle::Warning,
         ),
         (SessionState::Unverified, _, _) => (
@@ -7168,7 +7795,7 @@ fn detail_lines(session: &SessionView, observed_at_ms: u64) -> Vec<String> {
             ago(now, at)
         )),
         (SessionState::NotListening, _, _) => lines.push(format!(
-            "Not listening: the dev process runs, but its server exited or closed its port (checked {scanned})"
+            "Port closed: the dev process runs, but its server exited or closed its port (checked {scanned})"
         )),
         (SessionState::Unverified, _, _) => lines.push(format!(
             "Unverified: the process or listener table could not be checked (checked {scanned})"
@@ -8645,6 +9272,7 @@ mod tests {
             cache: Some(crate::model::CacheBadge::LocalOnly {
                 provider: "LPM.dev".to_string(),
             }),
+            log_file: None,
         }
     }
 
@@ -8668,7 +9296,7 @@ mod tests {
 
         assert_eq!(
             summary_text(&state),
-            "0 running, 1 not listening, 2 not verified"
+            "0 running, 1 port closed, 2 not verified"
         );
     }
 
@@ -8712,6 +9340,7 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
         };
 
         assert_ne!(
@@ -9857,5 +10486,117 @@ mod tests {
         assert_eq!(s5.notice.as_deref(), Some("Starting Other…"));
         assert!(s5.mark_active_relaunch_pids(&pids));
         assert_eq!(s5.notice, None);
+    }
+
+    #[test]
+    fn relaunch_log_tracking_records_valid_logs_on_immediate_failure_and_ignores_unsafe_names() {
+        let key: RelaunchKey = (std::path::PathBuf::from("/tmp/project-fail"), false, None);
+        let mut state = ViewState {
+            phase: PopoverPhase::Shown,
+            ..ViewState::default()
+        };
+        state.relaunching_sessions.insert(
+            key.clone(),
+            PendingRelaunch {
+                attempt_id: 1,
+                started_at: std::time::Instant::now(),
+            },
+        );
+        state.active_relaunch_attempts.insert(
+            1,
+            ActiveRelaunchAttempt {
+                child_pid: None,
+                ever_became_active: false,
+            },
+        );
+
+        let (should_render, should_refresh) = state.apply_relaunch_finished(
+            &key,
+            1,
+            "MyApp",
+            Ok(crate::relaunch::RelaunchSpawnOutcome::FailedImmediate {
+                exit_code: Some(1),
+                log_path: Some(std::path::PathBuf::from(
+                    "/tmp/home/sessions/logs/relaunch-1798488384-abcd1234.log",
+                )),
+                message: "Session exited immediately with code 1.".to_string(),
+            }),
+        );
+        assert!(should_render);
+        assert!(!should_refresh);
+        assert!(state.relaunching_sessions.is_empty());
+        assert_eq!(
+            state.relaunch_log_for(&key),
+            Some("relaunch-1798488384-abcd1234.log")
+        );
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Session exited immediately with code 1.")
+        );
+
+        let other_key: RelaunchKey = (std::path::PathBuf::from("/tmp/project-bad"), false, None);
+        state.record_relaunch_log(
+            &other_key,
+            Some(std::path::Path::new(
+                "/tmp/home/sessions/logs/not-relaunch.log",
+            )),
+        );
+        assert_eq!(state.relaunch_log_for(&other_key), None);
+    }
+
+    #[test]
+    fn session_stop_state_tracks_in_flight_stop_and_surfaces_errors() {
+        let id = DevSessionId::try_from("b".repeat(32)).unwrap();
+        let mut state = ViewState {
+            phase: PopoverPhase::Shown,
+            ..ViewState::default()
+        };
+        state
+            .stopping_sessions
+            .insert((id.clone(), 1), std::time::Instant::now());
+        assert!(state.is_stopping_session(&id, 1));
+        assert!(!state.is_stopping_session(&id, 2));
+
+        let (render, refresh, followup) = state.apply_session_stop_finished(
+            &id,
+            1,
+            "Shop",
+            Ok(lpm_runner::dev_session::StopSessionOutcome::Signaled),
+        );
+        assert!(!render);
+        assert!(refresh);
+        assert!(followup);
+        assert!(state.is_stopping_session(&id, 1));
+
+        let (render, refresh, followup) = state.apply_session_stop_finished(
+            &id,
+            1,
+            "Shop",
+            Err("Permission denied stopping the session.".to_string()),
+        );
+        assert!(render);
+        assert!(refresh);
+        assert!(!followup);
+        assert!(!state.is_stopping_session(&id, 1));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Could not stop Shop: Permission denied stopping the session.")
+        );
+    }
+
+    #[test]
+    fn closing_session_log_advances_request_id_to_invalidate_in_flight_loads() {
+        let mut state = ViewState::default();
+        let initial_id = state.session_log_request_id;
+        state.session_log = Some(SessionLogViewState {
+            title: "Shop".to_string(),
+            content: "ready".to_string(),
+            log_file: "relaunch-1798488384-abcd1234.log".to_string(),
+            scroll_to_bottom: true,
+        });
+        assert!(state.close_session_log(false));
+        assert!(state.session_log.is_none());
+        assert_ne!(state.session_log_request_id, initial_id);
+        assert!(!state.close_session_log(false));
     }
 }

@@ -164,6 +164,7 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
         };
         Snapshot {
             sessions: vec![session; sessions],
@@ -285,6 +286,7 @@ mod tests {
                 },
                 stopped_at_ms,
                 exit_code: Some(0),
+                log_file: None,
             });
             snap
         };

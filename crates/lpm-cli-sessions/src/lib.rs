@@ -1422,6 +1422,7 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
         }
     }
 

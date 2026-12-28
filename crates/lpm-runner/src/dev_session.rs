@@ -318,6 +318,39 @@ pub struct DevSessionLaunch {
         deserialize_with = "deserialize_lenient"
     )]
     pub relaunch_flags: Option<DevRelaunchFlags>,
+    /// Validated basename of the detached relaunch log file under
+    /// `<LPM_HOME>/sessions/logs/`, populated only for menu-bar-launched
+    /// sessions.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub log_file: Option<String>,
+}
+
+pub use lpm_common::child_env::LPM_SESSION_LOG_FILE_ENV as SESSION_LOG_FILE_ENV;
+
+/// Returns whether `name` is a safe single-component relaunch log basename
+/// (`relaunch-<alnum|-|_>.log`, up to 64 ASCII bytes).
+pub fn is_safe_session_log_filename(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix("relaunch-")
+        .and_then(|rest| rest.strip_suffix(".log"))
+    else {
+        return false;
+    };
+    !stem.is_empty()
+        && name.len() <= 64
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn current_session_log_file() -> Option<String> {
+    std::env::var(SESSION_LOG_FILE_ENV)
+        .ok()
+        .filter(|name| is_safe_session_log_filename(name))
 }
 
 fn deserialize_lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -560,6 +593,7 @@ impl DevLaunchIdentity {
             no_primary: details.no_primary,
             worktree_root: None,
             relaunch_flags: details.relaunch_flags,
+            log_file: current_session_log_file(),
         }
     }
 }
@@ -936,6 +970,8 @@ pub struct RecentDevSession {
     pub exit_code: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<String>,
 }
 
 /// RAII lease that removes its active-session record when dropped.
@@ -1027,9 +1063,20 @@ impl DevSessionLease {
 
     fn republish_with_directory_sync(
         &mut self,
-        launch: DevSessionLaunch,
+        mut launch: DevSessionLaunch,
         sync_directory: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<(), LpmError> {
+        launch.log_file = launch
+            .log_file
+            .filter(|name| is_safe_session_log_filename(name))
+            .or_else(|| {
+                self.record
+                    .launch
+                    .as_ref()
+                    .and_then(|prev| prev.log_file.clone())
+                    .filter(|name| is_safe_session_log_filename(name))
+            })
+            .or_else(current_session_log_file);
         let mut record = self.record.clone();
         record.launch = Some(launch);
         let bytes = serde_json::to_vec(&record)?;
@@ -1097,8 +1144,15 @@ impl PreparedDevSession {
     pub fn prepare_in(
         root: &LpmRoot,
         endpoint: DevSessionEndpoint<'_>,
-        launch: Option<DevSessionLaunch>,
+        mut launch: Option<DevSessionLaunch>,
     ) -> Result<Self, LpmError> {
+        if let Some(launch) = launch.as_mut() {
+            launch.log_file = launch
+                .log_file
+                .take()
+                .filter(|name| is_safe_session_log_filename(name))
+                .or_else(current_session_log_file);
+        }
         let DevSessionEndpoint {
             project_dir,
             target,
@@ -1350,6 +1404,10 @@ fn recent_session_from_persisted(
             .host
             .clone()
             .or_else(|| host_marker().map(str::to_owned)),
+        log_file: launch
+            .and_then(|l| l.log_file.as_deref())
+            .filter(|name| is_safe_session_log_filename(name))
+            .map(str::to_owned),
     })
 }
 
@@ -1408,9 +1466,12 @@ fn parse_recent_sessions_bytes(
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<RecentDevSession>(trimmed) else {
+        let Ok(mut entry) = serde_json::from_str::<RecentDevSession>(trimmed) else {
             continue;
         };
+        entry.log_file = entry
+            .log_file
+            .filter(|name| is_safe_session_log_filename(name));
         if entry.stopped_at_ms > max_future_ms
             || now_ms.saturating_sub(entry.stopped_at_ms) > RECENT_SESSION_RETENTION_MS
         {
@@ -2293,6 +2354,147 @@ pub fn observe_sessions_with_id(
             .as_ref()
             .is_some_and(|launch| launch.session_id.as_str().starts_with(id_prefix))
     })
+}
+
+/// Outcome of requesting a running `lpm dev` / `lpm run` session to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopSessionOutcome {
+    /// The session process exited during the brief confirmation poll.
+    Stopped,
+    /// `SIGTERM` was delivered to the verified `lpm` process and it is still shutting down.
+    Signaled,
+    /// The session record or verified process had already exited before signaling.
+    AlreadyStopped,
+}
+
+#[cfg(target_os = "macos")]
+fn pid_owned_by_current_user(pid: u32) -> Result<bool, String> {
+    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+        return Ok(false);
+    };
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let expected = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
+        .map_err(|_| "Could not verify the session process owner.".to_string())?;
+    // SAFETY: `info` points to writable memory of exactly `expected` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    if written != expected {
+        return Ok(false);
+    }
+    // SAFETY: `proc_pidinfo` initialized the full `proc_bsdinfo` struct.
+    let info = unsafe { info.assume_init() };
+    // SAFETY: `geteuid` has no preconditions.
+    let current_uid = unsafe { libc::geteuid() };
+    Ok(info.pbi_uid == current_uid)
+}
+
+#[cfg(target_os = "linux")]
+fn pid_owned_by_current_user(pid: u32) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = std::fs::metadata(format!("/proc/{pid}")) else {
+        return Ok(false);
+    };
+    // SAFETY: `geteuid` has no preconditions.
+    let current_uid = unsafe { libc::geteuid() };
+    Ok(meta.uid() == current_uid)
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn pid_owned_by_current_user(_pid: u32) -> Result<bool, String> {
+    Ok(true)
+}
+
+/// Gracefully stops a verified local `lpm dev` / `lpm run` session by sending
+/// `SIGTERM` to its `lpm` controller process after re-verifying its record
+/// origin, PID, owner UID, and kernel process identity.
+#[cfg(unix)]
+pub fn stop_dev_session(
+    root: &LpmRoot,
+    id: &DevSessionId,
+    generation: u64,
+) -> Result<StopSessionOutcome, String> {
+    const STOP_CONFIRM_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
+    const STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+    let observation = observe_sessions_with_id(root, id.as_str())
+        .map_err(|error| format!("Could not read session records: {error}"))?;
+    let mut matches = observation.sessions().iter().filter(|observed| {
+        observed
+            .launch()
+            .is_some_and(|launch| launch.session_id == *id && launch.generation == generation)
+    });
+    let Some(observed) = matches.next() else {
+        return Ok(StopSessionOutcome::AlreadyStopped);
+    };
+    if matches.next().is_some() {
+        return Err("Multiple session records match this launch.".to_string());
+    }
+    if observed.record.origin() != RecordOrigin::Here {
+        return Err("Cannot stop a session running on another host.".to_string());
+    }
+    let pid = observed.session().lpm_pid;
+    if pid <= 1 || pid == std::process::id() {
+        return Err("Refusing to stop this session process.".to_string());
+    }
+    let raw_pid = i32::try_from(pid)
+        .ok()
+        .filter(|&raw| raw > 1)
+        .ok_or_else(|| "Refusing to stop this session process.".to_string())?;
+    let Some(expected_identity) = observed.lpm_identity() else {
+        return Err("Cannot verify the session process identity.".to_string());
+    };
+    match ports::process_identity_for_pid(pid) {
+        None => return Ok(StopSessionOutcome::AlreadyStopped),
+        Some(current) if &current != expected_identity => {
+            return Ok(StopSessionOutcome::AlreadyStopped);
+        }
+        Some(_) => {}
+    }
+    if !pid_owned_by_current_user(pid)? {
+        return Err("Refusing to stop a session owned by another user.".to_string());
+    }
+
+    // Signal `lpm` directly (never `-raw_pid`) so an interactive terminal shell
+    // sharing a process group is unaffected; `lpm` itself tears down its server
+    // children and writes the stopped session to recent history.
+    // SAFETY: `raw_pid > 1` was verified against `expected_identity` and current euid.
+    let rc = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ESRCH) => Ok(StopSessionOutcome::AlreadyStopped),
+            Some(libc::EPERM) => Err("Permission denied stopping the session.".to_string()),
+            _ => Err(format!("Could not stop session: {err}")),
+        };
+    }
+
+    let deadline = std::time::Instant::now() + STOP_CONFIRM_WAIT;
+    while std::time::Instant::now() < deadline {
+        match ports::process_identity_for_pid(pid) {
+            None => return Ok(StopSessionOutcome::Stopped),
+            Some(current) if &current != expected_identity => {
+                return Ok(StopSessionOutcome::Stopped);
+            }
+            Some(_) => std::thread::sleep(STOP_POLL_INTERVAL),
+        }
+    }
+    Ok(StopSessionOutcome::Signaled)
+}
+
+#[cfg(not(unix))]
+pub fn stop_dev_session(
+    _root: &LpmRoot,
+    _id: &DevSessionId,
+    _generation: u64,
+) -> Result<StopSessionOutcome, String> {
+    Err("Stopping sessions from the menu is not supported on this platform.".to_string())
 }
 
 /// Process and listener facts a scan depends on.
@@ -6433,6 +6635,7 @@ mod tests {
                 stopped_at_ms: now_ms - RECENT_SESSION_RETENTION_MS - 1_000,
                 exit_code: Some(0),
                 host: local_host.clone(),
+                log_file: None,
             },
             now_ms,
         );
@@ -6450,6 +6653,7 @@ mod tests {
                 stopped_at_ms: now_ms + 120_000,
                 exit_code: Some(0),
                 host: local_host.clone(),
+                log_file: None,
             },
             now_ms,
         );
@@ -6467,6 +6671,7 @@ mod tests {
                 stopped_at_ms: now_ms - 10_000,
                 exit_code: Some(0),
                 host: Some("foreign-host-never-matches".to_string()),
+                log_file: None,
             },
             now_ms,
         );
@@ -6484,6 +6689,7 @@ mod tests {
                 stopped_at_ms: now_ms - 600_000,
                 exit_code: Some(0),
                 host: local_host.clone(),
+                log_file: None,
             },
             now_ms,
         );
@@ -6500,6 +6706,7 @@ mod tests {
                 stopped_at_ms: now_ms - 120_000,
                 exit_code: Some(1),
                 host: local_host.clone(),
+                log_file: None,
             },
             now_ms,
         );
@@ -6521,6 +6728,7 @@ mod tests {
                 stopped_at_ms: now_ms - 300_000,
                 exit_code: Some(0),
                 host: local_host,
+                log_file: None,
             },
             now_ms,
         );
@@ -6557,6 +6765,7 @@ mod tests {
                     stopped_at_ms: 10_000_000,
                     exit_code: Some(0),
                     host: host_marker().map(str::to_owned),
+                    log_file: None,
                 },
                 10_000_000,
             );
@@ -6585,6 +6794,7 @@ mod tests {
                 stopped_at_ms: 10_000_000,
                 exit_code: Some(0),
                 host: host_marker().map(str::to_owned),
+                log_file: None,
             },
             10_000_000,
         );
@@ -6621,5 +6831,171 @@ mod tests {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].project_dir, project);
         assert_eq!(recent[0].exit_code, None);
+    }
+
+    #[test]
+    fn session_log_filename_validator_accepts_relaunch_logs_and_rejects_traversal() {
+        assert!(is_safe_session_log_filename(
+            "relaunch-1798488384-a1b2c3d4.log"
+        ));
+        assert!(is_safe_session_log_filename("relaunch-0-deadbeef.log"));
+        for bad in [
+            "",
+            "relaunch-.log",
+            "other-123.log",
+            "relaunch-123.txt",
+            "../relaunch-123.log",
+            "relaunch-../secret.log",
+            "relaunch-a/b.log",
+            "relaunch-a\\b.log",
+            "relaunch-a..b.log",
+            "relaunch-123\n.log",
+            "relaunch-123\0.log",
+            &format!("relaunch-{}.log", "a".repeat(60)),
+        ] {
+            assert!(
+                !is_safe_session_log_filename(bad),
+                "expected invalid session log filename: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn recent_session_propagates_valid_log_file_and_drops_unsafe_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        let project = dir.path().join("logged-app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let mut persisted = persisted_session();
+        persisted.session.project_dir = project.clone();
+        persisted.host = host_marker().map(str::to_owned);
+        let mut launch = sample_launch();
+        launch.log_file = Some("relaunch-1798488384-cafebabe.log".to_string());
+        persisted.launch = Some(launch.clone());
+
+        let valid = recent_session_from_persisted(&persisted, unix_time_ms(), Some(143)).unwrap();
+        assert_eq!(
+            valid.log_file.as_deref(),
+            Some("relaunch-1798488384-cafebabe.log")
+        );
+
+        let mut tampered_launch = launch;
+        tampered_launch.log_file = Some("../secret.log".to_string());
+        persisted.launch = Some(tampered_launch);
+        let stripped =
+            recent_session_from_persisted(&persisted, unix_time_ms(), Some(143)).unwrap();
+        assert_eq!(stripped.log_file, None);
+
+        // Tampered recent-sessions.jsonl on disk must also drop unsafe log_file values.
+        let now_ms = unix_time_ms();
+        record_recent_session_in(
+            &root.dev_sessions_dir(),
+            RecentDevSession {
+                project_dir: project,
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: DevRelaunchFlags::default(),
+                },
+                stopped_at_ms: now_ms,
+                exit_code: Some(0),
+                host: host_marker().map(str::to_owned),
+                log_file: Some("../escape.log".to_string()),
+            },
+            now_ms,
+        );
+        let loaded = read_recent_sessions(&root, now_ms);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].log_file, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_dev_session_rejects_foreign_self_and_missing_identity_and_stops_verified_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        let project = dir.path().join("stoppable-app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        // Missing record returns AlreadyStopped.
+        let missing_id = DevSessionId::generate();
+        assert_eq!(
+            stop_dev_session(&root, &missing_id, 1).unwrap(),
+            StopSessionOutcome::AlreadyStopped
+        );
+
+        // Foreign host record must be rejected.
+        let foreign_launch = sample_launch();
+        let foreign_id = foreign_launch.session_id.clone();
+        let mut foreign = persisted_session();
+        foreign.session.lpm_pid = std::process::id();
+        foreign.session.project_dir = project.clone();
+        foreign.host = Some("other-host-never-local".to_string());
+        foreign.lpm_identity = ports::process_identity_for_pid(std::process::id());
+        foreign.launch = Some(foreign_launch.clone());
+        let foreign_path = root.dev_sessions_dir().join("foreign.json");
+        std::fs::write(&foreign_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
+        let err = stop_dev_session(&root, &foreign_id, foreign_launch.generation).unwrap_err();
+        assert!(err.contains("another host"), "unexpected error: {err}");
+        let _ = std::fs::remove_file(&foreign_path);
+
+        // Record pointing at our own PID must be rejected before signaling.
+        let self_launch = sample_launch();
+        let self_id = self_launch.session_id.clone();
+        let mut self_rec = persisted_session();
+        self_rec.session.lpm_pid = std::process::id();
+        self_rec.session.project_dir = project.clone();
+        self_rec.host = host_marker().map(str::to_owned);
+        self_rec.lpm_identity = ports::process_identity_for_pid(std::process::id());
+        self_rec.launch = Some(self_launch.clone());
+        let self_path = root.dev_sessions_dir().join("self.json");
+        std::fs::write(&self_path, serde_json::to_vec(&self_rec).unwrap()).unwrap();
+        assert!(stop_dev_session(&root, &self_id, self_launch.generation).is_err());
+        let _ = std::fs::remove_file(&self_path);
+
+        // Spawn a real child process, verify missing-identity rejection, then verify graceful SIGTERM stop.
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        let child_pid = child.id();
+        let child_identity = ports::process_identity_for_pid(child_pid);
+
+        let child_launch = sample_launch();
+        let child_id = child_launch.session_id.clone();
+        let mut child_rec = persisted_session();
+        child_rec.session.lpm_pid = child_pid;
+        child_rec.session.project_dir = project;
+        child_rec.host = host_marker().map(str::to_owned);
+        child_rec.lpm_identity = None;
+        child_rec.launch = Some(child_launch.clone());
+        let child_path = root.dev_sessions_dir().join("child.json");
+        std::fs::write(&child_path, serde_json::to_vec(&child_rec).unwrap()).unwrap();
+        let no_id_err = stop_dev_session(&root, &child_id, child_launch.generation).unwrap_err();
+        assert!(
+            no_id_err.contains("identity"),
+            "missing identity should be rejected: {no_id_err}"
+        );
+
+        // Now set the real kernel identity and stop it cleanly.
+        child_rec.lpm_identity = child_identity;
+        std::fs::write(&child_path, serde_json::to_vec(&child_rec).unwrap()).unwrap();
+        let outcome = stop_dev_session(&root, &child_id, child_launch.generation).unwrap();
+        let status = child.wait().expect("wait stopped child");
+        assert!(
+            matches!(
+                outcome,
+                StopSessionOutcome::Stopped | StopSessionOutcome::Signaled
+            ),
+            "expected stopped or signaled, got {outcome:?}"
+        );
+        assert!(
+            !status.success(),
+            "child should have terminated from SIGTERM"
+        );
     }
 }

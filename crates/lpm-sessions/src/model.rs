@@ -34,6 +34,7 @@ pub struct InactiveSessionView {
     pub relaunch: RelaunchSpec,
     pub stopped_at_ms: u64,
     pub exit_code: Option<i32>,
+    pub log_file: Option<String>,
 }
 
 impl InactiveSessionView {
@@ -85,7 +86,7 @@ pub struct Discovery {
 
 impl Snapshot {
     /// How many sessions are in each state: the running ones, then those
-    /// not listening and not verified when there are any.
+    /// with a closed port and not verified when there are any.
     pub fn summary(&self) -> String {
         let count = |state| {
             self.sessions
@@ -95,7 +96,7 @@ impl Snapshot {
         };
         let mut summary = format!("{} running", count(SessionState::Ready));
         for (state, label) in [
-            (SessionState::NotListening, "not listening"),
+            (SessionState::NotListening, "port closed"),
             (SessionState::Unverified, "not verified"),
         ] {
             let sessions = count(state);
@@ -165,7 +166,7 @@ impl SessionState {
     pub fn label(self) -> &'static str {
         match self {
             Self::Ready => "Ready",
-            Self::NotListening => "Not listening",
+            Self::NotListening => "Port closed",
             Self::Unverified => "Unverified",
         }
     }
@@ -213,6 +214,9 @@ pub struct SessionView {
     pub lan: Option<LanAccess>,
     pub tunnel: Option<Tunnel>,
     pub cache: Option<CacheBadge>,
+    /// Validated basename of the detached relaunch log under `sessions/logs/`,
+    /// present when launched from the menu bar.
+    pub log_file: Option<String>,
 }
 
 /// The browser-facing local URL.
@@ -500,7 +504,7 @@ impl SessionView {
         match &self.preview {
             None => "Preview unavailable".to_owned(),
             Some(preview) if self.state == SessionState::Ready && !preview.listening => {
-                format!("{} (not listening)", preview.url)
+                format!("{} (port closed)", preview.url)
             }
             Some(preview) => preview.url.clone(),
         }
@@ -665,6 +669,9 @@ fn build_inactive_views(
             relaunch: entry.relaunch,
             stopped_at_ms: entry.stopped_at_ms,
             exit_code: entry.exit_code,
+            log_file: entry
+                .log_file
+                .filter(|name| lpm_runner::dev_session::is_safe_session_log_filename(name)),
         });
     }
     mark_ambiguous_inactive_titles(&mut views);
@@ -1009,6 +1016,10 @@ fn session_view(
         cache: launch
             .and_then(|launch| launch.task_cache.as_ref())
             .and_then(|policy| cache_badge(policy, &mut check_for, now)),
+        log_file: launch
+            .and_then(|launch| launch.log_file.as_deref())
+            .filter(|name| lpm_runner::dev_session::is_safe_session_log_filename(name))
+            .map(str::to_owned),
     }
 }
 
@@ -1661,6 +1672,7 @@ mod tests {
             lan: None,
             tunnel: None,
             cache,
+            log_file: None,
         }
     }
 
@@ -1685,7 +1697,7 @@ mod tests {
                 row("/d", SessionState::Unverified, None),
             ])
             .summary(),
-            "1 running, 1 not listening, 2 not verified"
+            "1 running, 1 port closed, 2 not verified"
         );
     }
 
@@ -1718,6 +1730,7 @@ mod tests {
                 stopped_at_ms: now_ms - 60_000,
                 exit_code: Some(0),
                 host: None,
+                log_file: None,
             },
             RecentDevSession {
                 project_dir: deleted_dir,
@@ -1730,6 +1743,7 @@ mod tests {
                 stopped_at_ms: now_ms - 120_000,
                 exit_code: Some(0),
                 host: None,
+                log_file: None,
             },
             RecentDevSession {
                 project_dir: stopped_dir.clone(),
@@ -1742,6 +1756,7 @@ mod tests {
                 stopped_at_ms: now_ms - 6 * 60_000,
                 exit_code: Some(129),
                 host: None,
+                log_file: Some("relaunch-1798488384-abcd1234.log".to_string()),
             },
             RecentDevSession {
                 project_dir: failed_dir.clone(),
@@ -1758,6 +1773,7 @@ mod tests {
                 stopped_at_ms: now_ms - 38 * 60_000,
                 exit_code: Some(1),
                 host: None,
+                log_file: Some("../unsafe.log".to_string()),
             },
             RecentDevSession {
                 project_dir: dup_a,
@@ -1770,6 +1786,7 @@ mod tests {
                 stopped_at_ms: now_ms - 40 * 60_000,
                 exit_code: Some(0),
                 host: None,
+                log_file: None,
             },
             RecentDevSession {
                 project_dir: dup_b,
@@ -1782,6 +1799,7 @@ mod tests {
                 stopped_at_ms: now_ms - 41 * 60_000,
                 exit_code: Some(0),
                 host: None,
+                log_file: None,
             },
         ];
 
@@ -1790,10 +1808,15 @@ mod tests {
         assert_eq!(views[0].project_dir, stopped_dir);
         assert!(!views[0].is_failure_exit());
         assert_eq!(views[0].status_text(now_ms), "Stopped 6 min ago");
+        assert_eq!(
+            views[0].log_file.as_deref(),
+            Some("relaunch-1798488384-abcd1234.log")
+        );
 
         assert_eq!(views[1].project_dir, failed_dir);
         assert!(views[1].is_failure_exit());
         assert_eq!(views[1].script.as_deref(), Some("dev"));
+        assert_eq!(views[1].log_file, None);
         assert_eq!(
             views[1].status_text(now_ms),
             "Exited with code 1 · 38 min ago"
@@ -1868,6 +1891,7 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
         };
 
         assert_eq!(session("0.0.0.0").actions(), vec![Action::RevealFolder]);
@@ -1879,7 +1903,7 @@ mod tests {
         frontend_gone.preview.as_mut().unwrap().listening = false;
         assert_eq!(
             frontend_gone.address_line(),
-            "http://127.0.0.1:3000/ (not listening)",
+            "http://127.0.0.1:3000/ (port closed)",
             "a ready row showed a preview that doesn't answer as its address"
         );
         frontend_gone.preview = None;
@@ -1920,6 +1944,7 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
         };
 
         assert_eq!(session("demo", "demo").shown_folder(), None);
@@ -1957,6 +1982,7 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
         };
         let mut web = session("/code/web");
         web.project.name = "web".to_string();
@@ -2004,6 +2030,7 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
         };
         let mut sessions = vec![
             session(format!("/code/{long}-0/apps/shop"), 'a'),
@@ -2048,6 +2075,7 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
         };
         let deep = "d/".repeat(1_000);
         let mut sessions: Vec<SessionView> = (0..256)
@@ -2211,7 +2239,7 @@ mod tests {
         session.preview.as_mut().unwrap().listening = false;
         assert_eq!(
             session.display_address(),
-            "http://localhost:4321/ (not listening)"
+            "http://localhost:4321/ (port closed)"
         );
 
         session.preview.as_mut().unwrap().listening = true;
