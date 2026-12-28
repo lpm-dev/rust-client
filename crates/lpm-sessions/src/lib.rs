@@ -68,9 +68,50 @@ pub fn resolve_live_executable(
     }
 }
 
+/// Checks whether `path` is a regular file owned by the current user, not
+/// world-writable, and executable (on Unix), with an owner-controlled parent
+/// directory when available.
+pub fn is_safe_executable_file(path: &std::path::Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+        let euid = unsafe { libc::geteuid() };
+        if metadata.uid() != euid || metadata.mode() & 0o002 != 0 || metadata.mode() & 0o111 == 0 {
+            return false;
+        }
+        if let Some(parent) = path.parent()
+            && let Ok(parent_meta) = std::fs::metadata(parent)
+            && (parent_meta.uid() != euid || parent_meta.mode() & 0o002 != 0)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// Checks standard install paths inside `lpm_home` for a live, owner-controlled
 /// executable.
 fn fallback_executable_in_home(lpm_home: &std::path::Path) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let Ok(home_meta) = std::fs::metadata(lpm_home) else {
+            return None;
+        };
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+        let euid = unsafe { libc::geteuid() };
+        if !home_meta.is_dir() || home_meta.uid() != euid || home_meta.mode() & 0o002 != 0 {
+            return None;
+        }
+    }
+
     let candidates = [
         #[cfg(target_os = "macos")]
         lpm_home
@@ -89,22 +130,9 @@ fn fallback_executable_in_home(lpm_home: &std::path::Path) -> Option<std::path::
         let Ok(canonical) = std::fs::canonicalize(&candidate) else {
             continue;
         };
-        let Ok(metadata) = std::fs::metadata(&canonical) else {
-            continue;
-        };
-        if !metadata.is_file() {
-            continue;
+        if is_safe_executable_file(&canonical) {
+            return Some(canonical);
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            // SAFETY: `geteuid` has no preconditions and returns the effective UID.
-            let euid = unsafe { libc::geteuid() };
-            if metadata.uid() != euid || metadata.mode() & 0o022 != 0 {
-                continue;
-            }
-        }
-        return Some(canonical);
     }
     None
 }
@@ -135,8 +163,17 @@ mod executable_tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
+            // World-writable binary is rejected.
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o777)).unwrap();
             assert_eq!(fallback_executable_in_home(temp.path()), None);
+
+            // Non-executable file is rejected.
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(fallback_executable_in_home(temp.path()), None);
+
+            // Group-writable under umask 002 (0o775) is allowed when owner-controlled.
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o775)).unwrap();
+            assert!(fallback_executable_in_home(temp.path()).is_some());
 
             std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
         }

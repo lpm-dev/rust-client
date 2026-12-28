@@ -317,12 +317,21 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
             action: Some(network::SessionsAction::Autostart {
                 action: network::SessionsAutostartAction::Status,
                 start: false,
+                if_unset: false,
             }),
         }))
     ));
 
-    let autostart_on =
-        Cli::try_parse_from(["lpm", "sessions", "autostart", "on", "--start", "--json"]).unwrap();
+    let autostart_on = Cli::try_parse_from([
+        "lpm",
+        "sessions",
+        "autostart",
+        "on",
+        "--if-unset",
+        "--start",
+        "--json",
+    ])
+    .unwrap();
     assert!(autostart_on.json);
     assert!(matches!(
         autostart_on.command,
@@ -330,6 +339,7 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
             action: Some(network::SessionsAction::Autostart {
                 action: network::SessionsAutostartAction::On,
                 start: true,
+                if_unset: true,
             }),
         }))
     ));
@@ -341,6 +351,7 @@ fn sessions_parses_its_actions_and_the_global_json_flag() {
             action: Some(network::SessionsAction::Autostart {
                 action: network::SessionsAutostartAction::Off,
                 start: false,
+                if_unset: false,
             }),
         }))
     ));

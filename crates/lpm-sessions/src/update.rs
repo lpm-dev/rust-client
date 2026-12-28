@@ -12,6 +12,11 @@ use std::time::Duration;
 const UPDATE_CACHE_SIZE_CAP_BYTES: u64 = 64 * 1024;
 const SELF_UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Set on `lpm self-update --json` spawned by the macOS menu bar's Update
+/// button so post-upgrade handover does not kill the parent menu before it
+/// receives the JSON result.
+pub const SELF_UPDATE_FROM_MENU_ENV: &str = "LPM_SELF_UPDATE_FROM_MENU";
+
 static CACHED_UPDATE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +158,7 @@ pub fn run_self_update() -> SelfUpdateOutcome {
         .arg("--json")
         .current_dir("/")
         .env("PATH", crate::crons::package_manager_launcher_path(None))
+        .env(SELF_UPDATE_FROM_MENU_ENV, "1")
         .env_remove("LPM_SESSIONS_READY_FD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

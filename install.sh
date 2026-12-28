@@ -11,6 +11,7 @@
 # recommended; emergency-recovery only).
 # Set LPM_INSTALL_CHANNEL=nightly to install the latest nightly.
 # Set LPM_INSTALL_VERSION=vX.Y.Z to install a specific release tag.
+# Set LPM_NO_MENUBAR=1 on macOS to skip starting the menu bar icon and setting Start at login.
 
 set -e
 
@@ -1114,20 +1115,32 @@ setup_macos_menubar() {
     return 0
   fi
 
-  _menubar_json="$("$INSTALL_DIR/$BINARY_NAME" sessions autostart on --start --json 2>/dev/null)" || return 0
+  _menubar_json="$("$INSTALL_DIR/$BINARY_NAME" sessions autostart on --if-unset --start --json </dev/null 2>/dev/null)" || return 0
   _menu_status="$(printf '%s\n' "$_menubar_json" | sed -n '/"menu_status"/{s/.*"menu_status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p;q;}')"
   case "$_menu_status" in
     started|restarted|already_running)
       echo "Menu bar: LPM is running in your menu bar and set to start at login."
       echo "          Disable anytime: lpm sessions autostart off (or in the menu bar Profile tab)"
       ;;
-    deferred_active_tunnels)
-      echo "Menu bar: Set to start at login. Existing menu kept running because tunnels are active; run 'lpm sessions' when ready to switch versions."
+    deferred_active_tunnels|deferred_unknown_tunnels)
+      echo "Menu bar: Set to start at login. Existing menu kept running to preserve active tunnels; run 'lpm sessions' when ready to switch versions."
       echo "          Disable anytime: lpm sessions autostart off (or in the menu bar Profile tab)"
       ;;
     skipped_non_desktop)
       echo "Menu bar: Set to start at login for your next desktop login."
       echo "          Disable anytime: lpm sessions autostart off"
+      ;;
+    start_failed)
+      echo "Menu bar: Set to start at login, but could not launch right now; run 'lpm sessions' to open it."
+      echo "          Disable anytime: lpm sessions autostart off"
+      ;;
+    opted_out)
+      ;;
+    *)
+      if printf '%s\n' "$_menubar_json" | grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true'; then
+        echo "Menu bar: Set to start at login."
+        echo "          Disable anytime: lpm sessions autostart off"
+      fi
       ;;
   esac
 }

@@ -86,6 +86,9 @@ enum ActiveTab {
 enum WorkerRequest {
     Refresh,
     CheckUpdate,
+    CheckAutostart {
+        heal_plist: bool,
+    },
     RefreshCrons,
     OpenCronLog {
         job_id: String,
@@ -253,10 +256,14 @@ enum MainMessage {
     },
     StorePruned(Result<StorePruneResult, String>),
     LogoutFinished(LogoutOutcome),
+    AutostartStateLoaded(bool),
     AutostartToggled {
         enabled: bool,
         result: Result<(), String>,
     },
+    /// Atomically verify zero live managed tunnels on the main thread and
+    /// latch handover shutdown so no tunnel starts concurrently.
+    PrepareQuitIfIdle(std::sync::mpsc::Sender<Result<(), String>>),
     /// A checked preview URL, with when the check ran.
     Resolved(Result<String, String>, UrlUse, CheckedAt),
     /// Verified phone-reachable destinations, tagged with its presentation
@@ -451,6 +458,7 @@ struct ViewState {
     logging_out: bool,
     autostart_enabled: bool,
     autostart_busy: bool,
+    handover_closing: bool,
     verifying_connections: HashSet<String>,
     phone: Option<PhoneViewState>,
     /// Explicit opt-in inside the phone view to encode a menubar-owned
@@ -1047,6 +1055,7 @@ pub(super) fn run(
     let tunnel_root = root.clone();
     let worker = spawn_worker(root);
     let _ = worker.send(WorkerRequest::CheckUpdate);
+    let _ = worker.send(WorkerRequest::CheckAutostart { heal_plist: true });
     let active_tunnels_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let controller = Controller::new(
         mtm,
@@ -1068,6 +1077,14 @@ pub(super) fn run(
                     |ticket| post(MainMessage::Reveal(ticket, asked.reply_by)),
                     reveal_wait(asked.reply_by, continuous_clock()),
                 );
+            }
+            Operation::QuitIfIdle => {
+                let (tx, rx) = std::sync::mpsc::channel();
+                post(MainMessage::PrepareQuitIfIdle(tx));
+                return match rx.recv_timeout(reveal_wait(asked.reply_by, continuous_clock())) {
+                    Ok(res) => res,
+                    Err(_) => Err("the menu did not respond".to_string()),
+                };
             }
             Operation::Quit => quit_or_exit(
                 |ticket| post(MainMessage::Quit(ticket)),
@@ -1349,6 +1366,13 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             let update = cached_update_for_current_version(super::VERSION);
                             post(MainMessage::UpdateChecked(update));
                         }
+                        WorkerRequest::CheckAutostart { heal_plist } => {
+                            if heal_plist {
+                                let _ = super::autostart::refresh_if_enabled(&root, None);
+                            }
+                            let enabled = super::autostart::is_enabled(&root);
+                            post(MainMessage::AutostartStateLoaded(enabled));
+                        }
                         WorkerRequest::RefreshCrons => {
                             while let Ok(next) = receiver.try_recv() {
                                 if !matches!(next, WorkerRequest::RefreshCrons) {
@@ -1533,11 +1557,6 @@ impl Controller {
         active_tunnels_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
         ready: ReadySignal,
     ) -> Retained<Self> {
-        let autostart_enabled = super::autostart::is_enabled(&tunnel_root);
-        let initial_state = ViewState {
-            autostart_enabled,
-            ..ViewState::default()
-        };
         let this = Self::alloc(mtm).set_ivars(Ivars {
             root: tunnel_root.clone(),
             worker,
@@ -1546,7 +1565,7 @@ impl Controller {
             control: RefCell::new(None),
             ready: RefCell::new(ready),
             ui: RefCell::new(None),
-            state: RefCell::new(initial_state),
+            state: RefCell::new(ViewState::default()),
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -1555,7 +1574,7 @@ impl Controller {
     fn sync_active_tunnel_count(&self) {
         let count = {
             let state = self.ivars().state.borrow();
-            u32::try_from(active_tunnel_count(&state)).unwrap_or(u32::MAX)
+            u32::try_from(live_managed_tunnel_count(&state)).unwrap_or(u32::MAX)
         };
         self.ivars()
             .active_tunnels_counter
@@ -1636,18 +1655,10 @@ impl Controller {
             ActiveTab::Sessions => self.request_refresh(),
             ActiveTab::Crons => self.request_refresh_crons(manual),
             ActiveTab::Profile => {
-                let autostart = super::autostart::is_enabled(&self.ivars().root);
-                let autostart_changed = {
-                    let mut state = self.ivars().state.borrow_mut();
-                    let changed = !state.autostart_busy && state.autostart_enabled != autostart;
-                    if !state.autostart_busy {
-                        state.autostart_enabled = autostart;
-                    }
-                    changed
-                };
-                if autostart_changed && self.popover_shown() {
-                    self.render();
-                }
+                let _ = self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::CheckAutostart { heal_plist: false });
                 self.request_refresh_profile(manual);
                 let _ = self.ivars().worker.send(WorkerRequest::CheckUpdate);
             }
@@ -2220,6 +2231,7 @@ impl Controller {
                 }
             }
             MainMessage::SelfUpdateFinished(outcome, updated_cache) => {
+                let mut should_relaunch_menu = false;
                 {
                     let mut state = self.ivars().state.borrow_mut();
                     state.updating = false;
@@ -2232,6 +2244,9 @@ impl Controller {
                                 state.installed_update_version = Some(ver);
                             }
                             apply_update_candidate(&mut state, updated_cache);
+                            if live_managed_tunnel_count(&state) == 0 {
+                                should_relaunch_menu = true;
+                            }
                             message
                         }
                         SelfUpdateOutcome::UpToDate { current, message } => {
@@ -2269,6 +2284,9 @@ impl Controller {
                     }
                 }
                 self.update_status_dot();
+                if should_relaunch_menu {
+                    spawn_detached_menu_handover(&self.ivars().root);
+                }
                 if self.popover_shown() {
                     self.render();
                 }
@@ -2765,6 +2783,24 @@ impl Controller {
                 }
                 self.sync_active_tunnel_count();
             }
+            MainMessage::AutostartStateLoaded(enabled) => {
+                let changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.autostart_busy {
+                        false
+                    } else {
+                        let changed = state.autostart_enabled != enabled;
+                        state.autostart_enabled = enabled;
+                        changed
+                    }
+                };
+                if changed
+                    && self.popover_shown()
+                    && self.ivars().state.borrow().active_tab == ActiveTab::Profile
+                {
+                    self.render();
+                }
+            }
             MainMessage::AutostartToggled { enabled, result } => {
                 {
                     let mut state = self.ivars().state.borrow_mut();
@@ -2777,6 +2813,18 @@ impl Controller {
                 if self.popover_shown() {
                     self.render();
                 }
+            }
+            MainMessage::PrepareQuitIfIdle(reply_tx) => {
+                let verdict = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if live_managed_tunnel_count(&state) > 0 {
+                        Err("active_tunnels".to_string())
+                    } else {
+                        state.handover_closing = true;
+                        Ok(())
+                    }
+                };
+                let _ = reply_tx.send(verdict);
             }
             MainMessage::FolderChecked(Ok(path)) => reveal_in_finder(&path),
             MainMessage::FolderChecked(Err(error)) => {
@@ -3223,14 +3271,16 @@ impl Controller {
                         });
                     });
                 if spawned.is_err() {
-                    let actual_enabled = super::autostart::is_enabled(&self.ivars().root);
                     let mut state = self.ivars().state.borrow_mut();
                     state.autostart_busy = false;
-                    state.autostart_enabled = actual_enabled;
                     state.notice = Some(
                         "Could not start background thread to update Start at login.".to_string(),
                     );
                     drop(state);
+                    let _ = self
+                        .ivars()
+                        .worker
+                        .send(WorkerRequest::CheckAutostart { heal_plist: false });
                     self.render();
                 }
             }
@@ -3383,6 +3433,9 @@ impl Controller {
                 generation,
                 public,
             } => {
+                if self.ivars().state.borrow().handover_closing {
+                    return;
+                }
                 let started = self.ivars().tunnels.borrow_mut().start(
                     id.clone(),
                     generation,
@@ -4225,6 +4278,8 @@ impl ViewBuilder<'_> {
             if state.profile_loading {
                 root.addArrangedSubview(&label(self.mtm, "Loading profile…", Tone::Secondary));
             }
+            root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
+            root.addArrangedSubview(&self.autostart_row(state, LINE_WIDTH));
             return;
         };
         let actions_before = self.actions.len();
@@ -6339,12 +6394,19 @@ fn profile_summary_text(state: &ViewState) -> String {
     text
 }
 
-fn active_tunnel_count(state: &ViewState) -> usize {
-    let managed = state
+/// Live tunnels owned by this menu bar process (killed if this menu quits).
+fn live_managed_tunnel_count(state: &ViewState) -> usize {
+    state
         .managed_tunnels
         .values()
         .filter(|(_, t)| t.is_live())
-        .count();
+        .count()
+}
+
+/// Combined live tunnel count for the Profile tab display (menubar-managed plus
+/// independent CLI-started tunnels).
+fn active_tunnel_count(state: &ViewState) -> usize {
+    let managed = live_managed_tunnel_count(state);
     let cli_tunnels = state.refresh.snapshot.as_ref().map_or(0, |snap| {
         snap.sessions
             .iter()
@@ -6357,6 +6419,41 @@ fn active_tunnel_count(state: &ViewState) -> usize {
             .count()
     });
     managed + cli_tunnels
+}
+
+/// Spawns `<live_exe> sessions start --json` detached in its own session so an
+/// in-menu self-update hands over cleanly to the newly installed binary without
+/// killing this menu before the new binary is validated and ready.
+fn spawn_detached_menu_handover(root: &LpmRoot) {
+    use std::os::unix::process::CommandExt as _;
+    let Ok(exe) = crate::resolve_live_executable(Some(root)) else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["sessions", "start", "--json"])
+        .current_dir("/")
+        .env("LPM_HOME", root.root())
+        .env_remove("LPM_SESSIONS_READY_FD")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe and detaches the handover process
+    // from this menu's session so it survives when `QuitIfIdle` exits this menu.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("lpm-sessions-handover-reap".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 fn crons_summary_text(state: &ViewState) -> String {
@@ -8534,5 +8631,35 @@ mod tests {
                 "invalid PDF header for {name}"
             );
         }
+    }
+
+    #[test]
+    fn live_managed_tunnel_count_excludes_independent_cli_tunnels() {
+        let mut state = ViewState::default();
+        let mut cli_session = plain_row(SessionState::Ready);
+        cli_session.tunnel = Some(crate::Tunnel {
+            domain: Some("cli.lpm.fyi".to_string()),
+            access: lpm_runner::dev_session::TunnelAccess::Protected,
+        });
+        state.refresh.snapshot = Some(crate::Snapshot {
+            sessions: vec![cli_session],
+            discovery: crate::Discovery::default(),
+            observed_at_ms: 0,
+        });
+
+        assert_eq!(active_tunnel_count(&state), 1);
+        assert_eq!(
+            live_managed_tunnel_count(&state),
+            0,
+            "independent CLI tunnels must not block menubar upgrade handover"
+        );
+
+        let managed_id = DevSessionId::try_from("b".repeat(32)).unwrap();
+        state.managed_tunnels.insert(
+            managed_id.clone(),
+            (1, ManagedTunnel::starting(managed_id, 1, true)),
+        );
+        assert_eq!(live_managed_tunnel_count(&state), 1);
+        assert_eq!(active_tunnel_count(&state), 2);
     }
 }

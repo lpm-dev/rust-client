@@ -50,6 +50,9 @@ pub enum StartOutcome {
     /// Another build's menu is running with active managed tunnels, so it was
     /// left running.
     DeferredActiveTunnels(u32),
+    /// Another build's menu predates tunnel-count reporting, so it was left
+    /// running rather than risking active tunnels.
+    DeferredUnknownTunnels,
 }
 
 /// What a post-upgrade handover (`lpm self-update`) found or did.
@@ -63,6 +66,9 @@ pub enum HandOverOutcome {
     Restarted,
     /// The running menu has active managed tunnels, so it was left running.
     DeferredActiveTunnels(u32),
+    /// The running menu predates tunnel-count reporting, so it was left
+    /// running rather than risking active tunnels.
+    DeferredUnknownTunnels,
 }
 
 /// Shows the running menu for `root`, or starts one. A menu from another
@@ -74,8 +80,9 @@ pub fn launch_or_reveal(root: &LpmRoot) -> Result<LaunchOutcome, LpmError> {
 
 /// Starts the menu for `root` without popping open the popover. If this
 /// build's menu is already running, leaves it untouched. If another build's
-/// menu is running with no active tunnels, hands it over to this build; if it
-/// has active tunnels, leaves it running.
+/// menu is running with zero active managed tunnels, hands it over atomically
+/// to this build; if it has active tunnels or cannot confirm zero tunnels,
+/// leaves it running.
 pub fn start_quiet(root: &LpmRoot) -> Result<StartOutcome, LpmError> {
     let executable = crate::resolve_live_executable(Some(root))?;
     start_quiet_with(&MenuPaths::for_root(root), || {
@@ -84,8 +91,9 @@ pub fn start_quiet(root: &LpmRoot) -> Result<StartOutcome, LpmError> {
 }
 
 /// If a menu is currently running for `root` from a different build than
-/// `new_executable` and has no active managed tunnels, closes it and starts
-/// `new_executable`'s menu quietly. Does nothing if no menu is running.
+/// `new_executable` and confirms zero active managed tunnels, closes it
+/// atomically and starts `new_executable`'s menu quietly. Does nothing if no
+/// menu is running.
 pub fn hand_over_if_running(
     root: &LpmRoot,
     new_executable: &std::path::Path,
@@ -112,19 +120,23 @@ fn start_quiet_with(
                     StartOutcome::AlreadyRunning
                 });
             }
-            Ok(Some(reply)) if reply.active_tunnels > 0 => {
-                return Ok(StartOutcome::DeferredActiveTunnels(reply.active_tunnels));
-            }
-            Ok(Some(reply)) => {
-                replaced_older = true;
-                match settle_quiet(paths, reply, &mut handovers_left)? {
-                    QuietSettled::ThisBuild => return Ok(StartOutcome::Restarted),
-                    QuietSettled::DeferredActiveTunnels(count) => {
-                        return Ok(StartOutcome::DeferredActiveTunnels(count));
+            Ok(Some(reply)) => match reply.active_tunnels {
+                None => return Ok(StartOutcome::DeferredUnknownTunnels),
+                Some(0) => {
+                    replaced_older = true;
+                    match settle_quiet(paths, reply, &mut handovers_left, compatible)? {
+                        QuietSettled::TargetRunning => return Ok(StartOutcome::Restarted),
+                        QuietSettled::DeferredActiveTunnels(count) => {
+                            return Ok(StartOutcome::DeferredActiveTunnels(count));
+                        }
+                        QuietSettled::DeferredUnknownTunnels => {
+                            return Ok(StartOutcome::DeferredUnknownTunnels);
+                        }
+                        QuietSettled::NoneRunning => {}
                     }
-                    QuietSettled::NoneRunning => {}
                 }
-            }
+                Some(n) => return Ok(StartOutcome::DeferredActiveTunnels(n)),
+            },
             Ok(None) => {}
             Err(error) if control::hung_up(&error) => {}
             Err(error) => return Err(error),
@@ -155,32 +167,38 @@ fn start_quiet_with(
 
 enum QuietSettled {
     NoneRunning,
-    ThisBuild,
+    TargetRunning,
     DeferredActiveTunnels(u32),
+    DeferredUnknownTunnels,
 }
 
 fn settle_quiet(
     paths: &MenuPaths,
     mut incumbent: control::Reply,
     handovers_left: &mut usize,
+    is_target: impl Fn(&control::Reply) -> bool,
 ) -> Result<QuietSettled, LpmError> {
     loop {
-        if compatible(&incumbent) {
-            return Ok(QuietSettled::ThisBuild);
+        if is_target(&incumbent) {
+            return Ok(QuietSettled::TargetRunning);
         }
-        if incumbent.active_tunnels > 0 {
-            return Ok(QuietSettled::DeferredActiveTunnels(
-                incumbent.active_tunnels,
-            ));
+        match incumbent.active_tunnels {
+            None => return Ok(QuietSettled::DeferredUnknownTunnels),
+            Some(0) => {}
+            Some(n) => return Ok(QuietSettled::DeferredActiveTunnels(n)),
         }
         if *handovers_left == 0 {
             return Err(other_version_did_not_close());
         }
         *handovers_left -= 1;
-        match hand_over(paths, incumbent.pid)? {
-            HandOver::Closed => return Ok(QuietSettled::NoneRunning),
-            HandOver::Replaced => return Ok(QuietSettled::ThisBuild),
-            HandOver::Superseded(reply) => incumbent = reply,
+        match close_matching(paths, Some(incumbent.pid), true, &is_target)? {
+            Closing::NoneOpen | Closing::Closed => return Ok(QuietSettled::NoneRunning),
+            Closing::Replaced => return Ok(QuietSettled::TargetRunning),
+            Closing::Superseded(reply) => incumbent = reply,
+            Closing::RefusedIdle(Some(n)) if n > 0 => {
+                return Ok(QuietSettled::DeferredActiveTunnels(n));
+            }
+            Closing::RefusedIdle(_) => return Ok(QuietSettled::DeferredUnknownTunnels),
         }
     }
 }
@@ -190,41 +208,54 @@ fn hand_over_if_running_with(
     target_build: Option<&str>,
     mut start_fn: impl FnMut() -> Result<Shown, LpmError>,
 ) -> Result<HandOverOutcome, LpmError> {
-    let reply = match control::request(paths, Operation::Hello) {
-        Ok(Some(reply)) => reply,
-        Ok(None) => return Ok(HandOverOutcome::NotRunning),
-        Err(error) if control::hung_up(&error) => return Ok(HandOverOutcome::NotRunning),
-        Err(error) => return Err(error),
-    };
-    if target_build.is_some() && reply.build.as_deref() == target_build {
-        return Ok(HandOverOutcome::AlreadyCurrent);
-    }
-    if reply.active_tunnels > 0 {
-        return Ok(HandOverOutcome::DeferredActiveTunnels(reply.active_tunnels));
-    }
-    match close(paths, Some(reply.pid))? {
-        Closing::NoneOpen | Closing::Closed => {}
-        Closing::Replaced => {
-            if target_build.is_some() && super::build_identity() == target_build {
-                return Ok(HandOverOutcome::AlreadyCurrent);
+    let is_target =
+        |reply: &control::Reply| target_build.is_some() && reply.build.as_deref() == target_build;
+    let mut handovers_left = HANDOVER_ATTEMPTS;
+    let mut saw_running = false;
+    for _ in 0..=HANDOVER_ATTEMPTS {
+        let reply = match control::request(paths, Operation::Hello) {
+            Ok(Some(reply)) => reply,
+            Ok(None) => {
+                if !saw_running {
+                    return Ok(HandOverOutcome::NotRunning);
+                }
+                match start_fn()? {
+                    Shown::Ours(_) => return Ok(HandOverOutcome::Restarted),
+                    Shown::OtherBuild | Shown::Gone => continue,
+                }
             }
+            Err(error) if control::hung_up(&error) => {
+                if !saw_running {
+                    return Ok(HandOverOutcome::NotRunning);
+                }
+                match start_fn()? {
+                    Shown::Ours(_) => return Ok(HandOverOutcome::Restarted),
+                    Shown::OtherBuild | Shown::Gone => continue,
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        saw_running = true;
+        if is_target(&reply) {
+            return Ok(HandOverOutcome::AlreadyCurrent);
         }
-        Closing::Superseded(next) => {
-            if target_build.is_some() && next.build.as_deref() == target_build {
-                return Ok(HandOverOutcome::AlreadyCurrent);
+        match settle_quiet(paths, reply, &mut handovers_left, is_target)? {
+            QuietSettled::TargetRunning => return Ok(HandOverOutcome::AlreadyCurrent),
+            QuietSettled::DeferredActiveTunnels(count) => {
+                return Ok(HandOverOutcome::DeferredActiveTunnels(count));
             }
-            if next.active_tunnels > 0 {
-                return Ok(HandOverOutcome::DeferredActiveTunnels(next.active_tunnels));
+            QuietSettled::DeferredUnknownTunnels => {
+                return Ok(HandOverOutcome::DeferredUnknownTunnels);
             }
-            let _ = close(paths, Some(next.pid))?;
+            QuietSettled::NoneRunning => match start_fn()? {
+                Shown::Ours(_) => return Ok(HandOverOutcome::Restarted),
+                Shown::OtherBuild | Shown::Gone => {}
+            },
         }
     }
-    match start_fn()? {
-        Shown::Ours(_) => Ok(HandOverOutcome::Restarted),
-        Shown::OtherBuild | Shown::Gone => Err(LpmError::Sessions(
-            "the Sessions menu did not settle on the updated version".to_string(),
-        )),
-    }
+    Err(LpmError::Sessions(
+        "the Sessions menu did not settle on the updated version".to_string(),
+    ))
 }
 
 /// How many menus of other builds one launch hands over: the one that
@@ -336,10 +367,10 @@ fn reveal(paths: &MenuPaths) -> Result<Shown, LpmError> {
 /// doesn't say it's gone. Another client may have replaced it meanwhile, as
 /// two upgraded commands at once do; that menu stays.
 fn hand_over(paths: &MenuPaths, incumbent: u32) -> Result<HandOver, LpmError> {
-    match close(paths, Some(incumbent)) {
+    match close_matching(paths, Some(incumbent), false, &compatible) {
         Ok(Closing::Replaced) => Ok(HandOver::Replaced),
         Ok(Closing::Superseded(reply)) => Ok(HandOver::Superseded(reply)),
-        Ok(Closing::NoneOpen | Closing::Closed) => Ok(HandOver::Closed),
+        Ok(Closing::NoneOpen | Closing::Closed | Closing::RefusedIdle(_)) => Ok(HandOver::Closed),
         Err(LpmError::Sessions(_)) => Err(other_version_did_not_close()),
         Err(error) => Err(error),
     }
@@ -359,10 +390,13 @@ enum HandOver {
 enum Closing {
     NoneOpen,
     Closed,
-    /// A menu of this build runs instead of the one meant.
+    /// A menu of the target build runs instead of the one meant.
     Replaced,
     /// A menu of another build runs instead of the one meant.
     Superseded(control::Reply),
+    /// A conditional `QuitIfIdle` was refused (e.g. a tunnel started
+    /// concurrently, or a legacy menu rejected the operation).
+    RefusedIdle(Option<u32>),
 }
 
 /// Closes the menu for `root`, if one runs, and returns once it has let go
@@ -370,21 +404,34 @@ enum Closing {
 /// whether one was open.
 pub fn quit(root: &LpmRoot) -> Result<bool, LpmError> {
     Ok(!matches!(
-        close(&MenuPaths::for_root(root), None)?,
+        close_matching(&MenuPaths::for_root(root), None, false, &compatible)?,
         Closing::NoneOpen
     ))
 }
 
 /// Closes the menu, or with `only`, the menu that process runs.
-fn close(paths: &MenuPaths, only: Option<u32>) -> Result<Closing, LpmError> {
-    match control::request_quit(paths, only) {
+fn close_matching(
+    paths: &MenuPaths,
+    only: Option<u32>,
+    quit_if_idle: bool,
+    is_target: &dyn Fn(&control::Reply) -> bool,
+) -> Result<Closing, LpmError> {
+    let response = if quit_if_idle {
+        control::request_quit_if_idle(paths, only)
+    } else {
+        control::request_quit(paths, only)
+    };
+    match response {
         Ok(None) => return Ok(Closing::NoneOpen),
         Ok(Some(reply)) if !reply.ok && only.is_some_and(|pid| pid != reply.pid) => {
-            return Ok(if compatible(&reply) {
+            return Ok(if is_target(&reply) {
                 Closing::Replaced
             } else {
                 Closing::Superseded(reply)
             });
+        }
+        Ok(Some(reply)) if !reply.ok && quit_if_idle => {
+            return Ok(Closing::RefusedIdle(reply.active_tunnels));
         }
         Ok(Some(reply)) if !reply.ok => {
             return Err(LpmError::Sessions(format!(
@@ -403,18 +450,19 @@ fn close(paths: &MenuPaths, only: Option<u32>) -> Result<Closing, LpmError> {
         if lpm_common::try_acquire_exclusive_lock(&paths.lock)?.is_some() {
             return Ok(Closing::Closed);
         }
-        // Another client may have started its own menu in its place.
+        // Another client may have started its own menu in its place; check
+        // `reply.pid != meant` first so a dying menu matching the caller's
+        // build identity is never mistaken for a replacement.
         if let Some(meant) = only
             && let Some(reply) = control::hello_within(paths, HANDOVER_HELLO_WAIT)
                 .ok()
                 .flatten()
+            && reply.pid != meant
         {
-            if compatible(&reply) {
+            if is_target(&reply) {
                 return Ok(Closing::Replaced);
             }
-            if reply.pid != meant {
-                return Ok(Closing::Superseded(reply));
-            }
+            return Ok(Closing::Superseded(reply));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -1045,7 +1093,7 @@ mod tests {
             build: None,
             pid: std::process::id() + 1,
             error: None,
-            active_tunnels: 0,
+            active_tunnels: Some(0),
         };
 
         let mut handovers_left = HANDOVER_ATTEMPTS;
@@ -1391,5 +1439,134 @@ mod tests {
         let taken = super::super::take_over_or_reveal(&paths, true);
         assert!(matches!(taken, Ok(super::super::TakeOver::AlreadyRunning)));
         assert!(!ops.try_iter().any(|op| op == Operation::Reveal));
+    }
+
+    #[test]
+    fn start_quiet_and_hand_over_defer_when_legacy_menu_omits_active_tunnels() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let (asked, ops) = std::sync::mpsc::channel();
+        let _legacy = control::ControlServer::bind(&paths)
+            .unwrap()
+            .unwrap()
+            .serve(
+                control::MenuIdentity::legacy("0.91.0", Some("legacy-build".to_string())),
+                move |request: control::Asked| {
+                    let _ = asked.send(request.operation);
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let mut starts = 0;
+        let quiet = start_quiet_with(&paths, || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+        assert_eq!(quiet, StartOutcome::DeferredUnknownTunnels);
+
+        let handed = hand_over_if_running_with(&paths, Some("new-build"), || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+        assert_eq!(handed, HandOverOutcome::DeferredUnknownTunnels);
+        assert_eq!(starts, 0);
+        assert!(
+            !ops.try_iter()
+                .any(|op| matches!(op, Operation::Quit | Operation::QuitIfIdle))
+        );
+    }
+
+    #[test]
+    fn hand_over_if_running_waits_for_dying_menu_matching_caller_build_identity() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let (quit, quit_asked) = std::sync::mpsc::channel();
+        // Simulate self-update running from the OLD binary while the old menu
+        // (same build identity as caller!) takes 150ms to exit after QuitIfIdle.
+        let served = control::ControlServer::bind(&paths)
+            .unwrap()
+            .unwrap()
+            .serve(
+                control::MenuIdentity::new(
+                    super::super::VERSION,
+                    super::super::build_identity().map(str::to_owned),
+                ),
+                move |request: control::Asked| {
+                    if request.operation == Operation::Quit {
+                        let _ = quit.send(());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        let old_menu = std::thread::spawn(move || {
+            quit_asked.recv_timeout(Duration::from_secs(5)).unwrap();
+            std::thread::sleep(Duration::from_millis(150));
+            drop(served);
+        });
+
+        let mut starts = 0;
+        let outcome = hand_over_if_running_with(&paths, Some("newly-installed-build"), || {
+            // Lock must already be free when start_fn runs.
+            assert!(
+                lpm_common::try_acquire_exclusive_lock(&paths.lock)
+                    .unwrap()
+                    .is_some(),
+                "start_fn ran while the dying old menu still held its lock"
+            );
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, HandOverOutcome::Restarted);
+        assert_eq!(starts, 1);
+        old_menu.join().unwrap();
+    }
+
+    #[test]
+    fn hand_over_if_running_defers_when_quit_if_idle_detects_concurrent_tunnel() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = MenuPaths::for_root(&LpmRoot::from_dir(temp.path().join("h")));
+        let tunnels = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let tunnels_for_handler = std::sync::Arc::clone(&tunnels);
+        let _menu = control::ControlServer::bind(&paths)
+            .unwrap()
+            .unwrap()
+            .serve(
+                control::MenuIdentity::new("0.91.0", Some("old-build".to_string()))
+                    .with_active_tunnels(tunnels),
+                move |request: control::Asked| {
+                    if request.operation == Operation::QuitIfIdle {
+                        // Simulate a tunnel starting between Hello and QuitIfIdle.
+                        tunnels_for_handler.store(1, std::sync::atomic::Ordering::Relaxed);
+                        return Err("active_tunnels".to_string());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let mut starts = 0;
+        let outcome = hand_over_if_running_with(&paths, Some("new-build"), || {
+            starts += 1;
+            Ok(Shown::Ours(LaunchOutcome::Started))
+        })
+        .unwrap();
+
+        assert_eq!(outcome, HandOverOutcome::DeferredActiveTunnels(1));
+        assert_eq!(starts, 0);
     }
 }

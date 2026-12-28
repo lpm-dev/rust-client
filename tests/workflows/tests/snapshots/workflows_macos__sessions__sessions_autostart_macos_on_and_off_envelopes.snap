@@ -1,6 +1,6 @@
 ---
 source: tests/workflows/tests/harnesses/../sessions.rs
-expression: "serde_json::json!({ \"on\": normalized_on, \"off\": normalized_off })"
+expression: "serde_json::json!({\n    \"on\": normalized_on, \"off\": normalized_off, \"if_unset_opted_out\":\n    normalized_opted_out,\n})"
 ---
 {
   "on": {
@@ -10,7 +10,11 @@ expression: "serde_json::json!({ \"on\": normalized_on, \"off\": normalized_off 
     "action": "on",
     "supported": true,
     "enabled": true,
-    "label": "dev.lpm.sessions",
+    "plist_present": true,
+    "executable_exists": true,
+    "disabled_in_launchd": false,
+    "opted_out": false,
+    "label": "dev.lpm.sessions.<HASH>",
     "plist_path": "<PLIST_PATH>",
     "executable": "<EXECUTABLE>"
   },
@@ -21,8 +25,28 @@ expression: "serde_json::json!({ \"on\": normalized_on, \"off\": normalized_off 
     "action": "off",
     "supported": true,
     "enabled": false,
-    "label": "dev.lpm.sessions",
+    "plist_present": false,
+    "executable_exists": false,
+    "disabled_in_launchd": false,
+    "opted_out": true,
+    "label": "dev.lpm.sessions.<HASH>",
     "plist_path": "<PLIST_PATH>",
     "executable": null
+  },
+  "if_unset_opted_out": {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions autostart",
+    "action": "on",
+    "supported": true,
+    "enabled": false,
+    "plist_present": false,
+    "executable_exists": false,
+    "disabled_in_launchd": false,
+    "opted_out": true,
+    "label": "dev.lpm.sessions.<HASH>",
+    "plist_path": "<PLIST_PATH>",
+    "executable": null,
+    "menu_status": "opted_out"
   }
 }

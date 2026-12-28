@@ -300,6 +300,9 @@ pub(crate) enum SessionsAction {
         /// Also start the menu bar item quietly when enabling autostart.
         #[arg(long)]
         start: bool,
+        /// Respect a previous explicit opt-out (do not re-enable after `autostart off`).
+        #[arg(long)]
+        if_unset: bool,
     },
     /// Close the Sessions menu. Dev servers keep running.
     Quit,

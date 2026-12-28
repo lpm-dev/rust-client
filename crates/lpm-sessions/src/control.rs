@@ -116,6 +116,8 @@ pub enum Operation {
     Reveal,
     /// Close the menu. Dev sessions keep running.
     Quit,
+    /// Close the menu atomically only if no menubar-managed tunnels are live.
+    QuitIfIdle,
     /// An operation a newer CLI sent.
     #[serde(other)]
     Unknown,
@@ -165,10 +167,6 @@ pub fn monotonic_now() -> Option<Duration> {
     })
 }
 
-fn is_zero(value: &u32) -> bool {
-    *value == 0
-}
-
 /// The menu's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
@@ -183,8 +181,9 @@ pub struct Reply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     /// Number of menubar-managed tunnels currently live in this menu process.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub active_tunnels: u32,
+    /// `None` when the running menu predates tunnel-count reporting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tunnels: Option<u32>,
 }
 
 /// What the menu says about itself in every reply.
@@ -196,7 +195,21 @@ pub struct MenuIdentity {
 }
 
 impl MenuIdentity {
+    /// Identity for a menu that reports its live managed tunnel count
+    /// (initially zero, serialized explicitly so callers distinguish 0 from a
+    /// legacy menu that omits the field).
     pub fn new(version: impl Into<String>, build: Option<String>) -> Self {
+        Self {
+            version: version.into(),
+            build,
+            active_tunnels: Some(std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0))),
+        }
+    }
+
+    /// Identity for a simulated pre-tunnel-count menu that omits
+    /// `active_tunnels` on the wire.
+    #[cfg(test)]
+    pub fn legacy(version: impl Into<String>, build: Option<String>) -> Self {
         Self {
             version: version.into(),
             build,
@@ -212,10 +225,10 @@ impl MenuIdentity {
         self
     }
 
-    fn active_tunnels_count(&self) -> u32 {
-        self.active_tunnels.as_ref().map_or(0, |counter| {
-            counter.load(std::sync::atomic::Ordering::Relaxed)
-        })
+    fn active_tunnels_count(&self) -> Option<u32> {
+        self.active_tunnels
+            .as_ref()
+            .map(|counter| counter.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -546,10 +559,15 @@ fn answer(
     let result = match request.op {
         // Acted on once the reply is written: the menu can exit as soon as
         // it acts, which would cut the reply off.
-        Operation::Quit if request.for_pid.is_some_and(|pid| pid != std::process::id()) => {
+        Operation::Quit | Operation::QuitIfIdle
+            if request.for_pid.is_some_and(|pid| pid != std::process::id()) =>
+        {
             Err("this is another Sessions menu than the one asked to close".to_string())
         }
         Operation::Quit => Ok(()),
+        // Checked atomically before writing the reply so a tunnel started
+        // concurrently cannot be killed after the check passes.
+        Operation::QuitIfIdle => handle(asked(Operation::QuitIfIdle)),
         Operation::Hello => handle(asked(request.op)),
         Operation::Unknown => Err("unsupported operation".to_string()),
         _ if request.v != PROTOCOL_VERSION => {
@@ -557,7 +575,7 @@ fn answer(
         }
         operation => handle(asked(operation)),
     };
-    let quits = request.op == Operation::Quit && result.is_ok();
+    let quits = matches!(request.op, Operation::Quit | Operation::QuitIfIdle) && result.is_ok();
     let written = write_message(
         &stream,
         &Reply {
@@ -587,6 +605,15 @@ pub fn request(paths: &MenuPaths, operation: Operation) -> Result<Option<Reply>,
 /// process runs. `None` when no menu listens.
 pub fn request_quit(paths: &MenuPaths, for_pid: Option<u32>) -> Result<Option<Reply>, LpmError> {
     request_within(paths, Operation::Quit, for_pid, IO_TIMEOUT)
+}
+
+/// Asks the menu for `paths` to quit only if no menubar-managed tunnels are
+/// live; with `for_pid`, only the menu that process runs.
+pub fn request_quit_if_idle(
+    paths: &MenuPaths,
+    for_pid: Option<u32>,
+) -> Result<Option<Reply>, LpmError> {
+    request_within(paths, Operation::QuitIfIdle, for_pid, IO_TIMEOUT)
 }
 
 /// Asks who runs, waiting no longer than `wait` for the answer.
@@ -1327,5 +1354,84 @@ mod tests {
             received.try_recv().is_err(),
             "a refused request reached the handler"
         );
+    }
+
+    #[test]
+    fn reply_explicitly_serializes_zero_active_tunnels_and_deserializes_legacy_reply_as_none() {
+        let current = Reply {
+            v: PROTOCOL_VERSION,
+            ok: true,
+            version: "0.92.0".to_string(),
+            build: Some("build-b".to_string()),
+            pid: 42,
+            error: None,
+            active_tunnels: Some(0),
+        };
+        let encoded = serde_json::to_string(&current).unwrap();
+        assert!(
+            encoded.contains(r#""active_tunnels":0"#),
+            "zero active_tunnels must be serialized explicitly: {encoded}"
+        );
+        let decoded: Reply = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.active_tunnels, Some(0));
+
+        // Raw 0.91.0 reply omits `active_tunnels`.
+        let legacy_raw = r#"{"v":1,"ok":true,"version":"0.91.0","build":"old","pid":12}"#;
+        let legacy: Reply = serde_json::from_str(legacy_raw).unwrap();
+        assert_eq!(legacy.active_tunnels, None);
+    }
+
+    #[test]
+    fn quit_if_idle_refuses_when_handler_rejects_and_quits_when_accepted() {
+        let temp = tempfile::Builder::new()
+            .prefix("lpm")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let paths = paths(temp.path());
+        let allow_quit = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let allow_for_handler = std::sync::Arc::clone(&allow_quit);
+        let tunnels = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _served = ControlServer::bind(&paths)
+            .unwrap()
+            .unwrap()
+            .serve(
+                MenuIdentity::new("0.92.0", Some("b".to_string()))
+                    .with_active_tunnels(std::sync::Arc::clone(&tunnels)),
+                move |asked: Asked| {
+                    let _ = tx.send(asked.operation);
+                    if asked.operation == Operation::QuitIfIdle
+                        && !allow_for_handler.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err("active_tunnels".to_string());
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+
+        let refused = request_quit_if_idle(&paths, Some(std::process::id()))
+            .unwrap()
+            .unwrap();
+        assert!(!refused.ok);
+        assert_eq!(refused.active_tunnels, Some(1));
+        assert_eq!(rx.try_recv(), Ok(Operation::QuitIfIdle));
+        assert!(
+            rx.try_recv().is_err(),
+            "refused QuitIfIdle must not send Quit"
+        );
+
+        tunnels.store(0, std::sync::atomic::Ordering::Relaxed);
+        allow_quit.store(true, std::sync::atomic::Ordering::Relaxed);
+        let accepted = request_quit_if_idle(&paths, Some(std::process::id()))
+            .unwrap()
+            .unwrap();
+        assert!(accepted.ok);
+        assert_eq!(accepted.active_tunnels, Some(0));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(Operation::QuitIfIdle)
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok(Operation::Quit));
     }
 }
