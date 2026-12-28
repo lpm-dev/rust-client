@@ -1671,7 +1671,8 @@ fn build_tool_binary_command(
         .args(args)
         .current_dir(cwd)
         .env_remove(lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV)
-        .env_remove(lpm_common::child_env::LPM_PM_SWITCHED_ENV);
+        .env_remove(lpm_common::child_env::LPM_PM_SWITCHED_ENV)
+        .env_remove(lpm_common::child_env::LPM_SESSION_LOG_FILE_ENV);
     for (key, value) in extra_env {
         command.env(key, value);
     }

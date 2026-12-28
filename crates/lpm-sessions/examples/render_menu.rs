@@ -54,6 +54,10 @@ fn main() {
         tunnel: None,
         cache: None,
         log_file: None,
+        lpm_pid: std::process::id(),
+        lpm_identity: None,
+        local_origin: true,
+        shared_controller_sessions: 1,
     };
     let mut main = session("a1", "storefront", "main", "shop", 9443);
     main.cache = Some(CacheBadge::Remote {

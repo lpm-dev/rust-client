@@ -578,6 +578,108 @@ fn terminate_unix_pid_if_process_identity(
     signal_unix_pid_if_process_identity(pid, expected, 15)
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentitySignalOutcome {
+    Signaled,
+    Gone,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn signal_unix_pid_with_identity(
+    pid: u32,
+    expected: &ProcessIdentity,
+    signal: i32,
+) -> Result<IdentitySignalOutcome, String> {
+    if protected_pid(pid) || pid == std::process::id() {
+        return Err("Refusing to stop this session process.".to_string());
+    }
+    let platform_pid =
+        libc::pid_t::try_from(pid).map_err(|_| "Refusing to stop this session process.")?;
+    let pidfd = match open_linux_pidfd(platform_pid) {
+        Ok(fd) => fd,
+        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+            return Ok(IdentitySignalOutcome::Gone);
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ENOSYS) => {
+            return Err(
+                "identity-bound process termination requires Linux pidfd support".to_string(),
+            );
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EPERM) => {
+            return Err("Permission denied stopping the session.".to_string());
+        }
+        Err(error) => return Err(format!("Could not stop session: {error}")),
+    };
+    if process_identity_for_pid(pid).as_ref() != Some(expected) {
+        return Ok(IdentitySignalOutcome::Gone);
+    }
+    use std::os::fd::AsRawFd as _;
+    // SAFETY: `pidfd` remains open for the syscall; the signal needs no
+    // siginfo pointer, and the flags argument must be zero.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            signal,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    } == 0
+    {
+        Ok(IdentitySignalOutcome::Signaled)
+    } else {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::ESRCH) => Ok(IdentitySignalOutcome::Gone),
+            Some(libc::EPERM) => Err("Permission denied stopping the session.".to_string()),
+            _ => Err(format!("Could not stop session: {error}")),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn signal_unix_pid_with_identity(
+    pid: u32,
+    expected: &ProcessIdentity,
+    signal: i32,
+) -> Result<IdentitySignalOutcome, String> {
+    if protected_pid(pid) || pid == std::process::id() {
+        return Err("Refusing to stop this session process.".to_string());
+    }
+    let Some(signal_by_audit_token) = macos_signal_by_audit_token() else {
+        return Err(
+            "identity-bound process termination is unavailable on this macOS release".to_string(),
+        );
+    };
+    let mut audit_token = macos_audit_token(pid, expected)
+        .ok_or_else(|| "Cannot verify the session process identity.".to_string())?;
+    // SAFETY: the symbol has the public libproc signature and the token points
+    // to eight initialized 32-bit words for the duration of the call.
+    let error = unsafe { signal_by_audit_token(&raw mut audit_token, signal) };
+    match error {
+        0 => Ok(IdentitySignalOutcome::Signaled),
+        libc::ESRCH => Ok(IdentitySignalOutcome::Gone),
+        libc::EPERM => Err("Permission denied stopping the session.".to_string()),
+        other => Err(format!(
+            "Could not stop session: {}",
+            std::io::Error::from_raw_os_error(other)
+        )),
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+pub(crate) fn signal_unix_pid_with_identity(
+    pid: u32,
+    _expected: &ProcessIdentity,
+    _signal: i32,
+) -> Result<IdentitySignalOutcome, String> {
+    if protected_pid(pid) || pid == std::process::id() {
+        return Err("Refusing to stop this session process.".to_string());
+    }
+    Err("identity-bound process termination is unavailable on this Unix platform".to_string())
+}
+
 #[cfg(target_os = "linux")]
 fn signal_unix_pid_if_process_identity(
     pid: u32,

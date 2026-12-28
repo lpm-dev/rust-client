@@ -165,6 +165,10 @@ mod tests {
             tunnel: None,
             cache: None,
             log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         };
         Snapshot {
             sessions: vec![session; sessions],

@@ -8,6 +8,7 @@ use lpm_runner::dev_session::{
     DevSessionId, DevSessionObservation, DevSessionState, ObservedDevSession, ReadinessEvidence,
     RecentDevSession, RelaunchSpec, RemoteTaskCachePolicy, TaskCachePolicy, TunnelAccess,
 };
+use lpm_runner::ports::ProcessIdentity;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -217,6 +218,16 @@ pub struct SessionView {
     /// Validated basename of the detached relaunch log under `sessions/logs/`,
     /// present when launched from the menu bar.
     pub log_file: Option<String>,
+    /// PID of the `lpm` controller process that published this session.
+    pub lpm_pid: u32,
+    /// Kernel process identity of the `lpm` controller process, used to bind
+    /// stop actions to the exact observed process.
+    pub lpm_identity: Option<ProcessIdentity>,
+    /// True when the record originated on this host (not a shared home on another machine).
+    pub local_origin: bool,
+    /// Number of live sessions in this snapshot that share this session's local
+    /// `lpm` controller process (`> 1` for parallel multi-script commands).
+    pub shared_controller_sessions: usize,
 }
 
 /// The browser-facing local URL.
@@ -875,6 +886,24 @@ fn snapshot_from(
             session_view(observed, project, &mut check_for, now)
         })
         .collect();
+    let mut controller_counts: HashMap<(u32, ProcessIdentity), usize> = HashMap::new();
+    for session in &sessions {
+        if session.local_origin
+            && let Some(identity) = session.lpm_identity.as_ref()
+        {
+            *controller_counts
+                .entry((session.lpm_pid, identity.clone()))
+                .or_insert(0) += 1;
+        }
+    }
+    for session in &mut sessions {
+        if session.local_origin
+            && let Some(identity) = session.lpm_identity.as_ref()
+            && let Some(&count) = controller_counts.get(&(session.lpm_pid, identity.clone()))
+        {
+            session.shared_controller_sessions = count;
+        }
+    }
     mark_ambiguous_titles(&mut sessions);
     Snapshot {
         sessions,
@@ -1020,6 +1049,10 @@ fn session_view(
             .and_then(|launch| launch.log_file.as_deref())
             .filter(|name| lpm_runner::dev_session::is_safe_session_log_filename(name))
             .map(str::to_owned),
+        lpm_pid: session.lpm_pid,
+        lpm_identity: observed.lpm_identity().cloned(),
+        local_origin: observed.is_local(),
+        shared_controller_sessions: 1,
     }
 }
 
@@ -1673,6 +1706,10 @@ mod tests {
             tunnel: None,
             cache,
             log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         }
     }
 
@@ -1892,6 +1929,10 @@ mod tests {
             tunnel: None,
             cache: None,
             log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         };
 
         assert_eq!(session("0.0.0.0").actions(), vec![Action::RevealFolder]);
@@ -1945,6 +1986,10 @@ mod tests {
             tunnel: None,
             cache: None,
             log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         };
 
         assert_eq!(session("demo", "demo").shown_folder(), None);
@@ -1983,6 +2028,10 @@ mod tests {
             tunnel: None,
             cache: None,
             log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         };
         let mut web = session("/code/web");
         web.project.name = "web".to_string();
@@ -2031,6 +2080,10 @@ mod tests {
             tunnel: None,
             cache: None,
             log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         };
         let mut sessions = vec![
             session(format!("/code/{long}-0/apps/shop"), 'a'),
@@ -2076,6 +2129,10 @@ mod tests {
             tunnel: None,
             cache: None,
             log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         };
         let deep = "d/".repeat(1_000);
         let mut sessions: Vec<SessionView> = (0..256)

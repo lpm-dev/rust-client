@@ -457,7 +457,7 @@ fn open_relaunch_log_stdio(root: &LpmRoot) -> (Stdio, Stdio, Option<PathBuf>) {
     if ensure_private_directory(&logs_dir).is_err() {
         return (Stdio::null(), Stdio::null(), None);
     }
-    prune_old_logs(&logs_dir);
+    prune_old_logs(root, &logs_dir);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -473,16 +473,20 @@ fn open_relaunch_log_stdio(root: &LpmRoot) -> (Stdio, Stdio, Option<PathBuf>) {
     }
 }
 
-fn prune_old_logs(logs_dir: &Path) {
+fn prune_old_logs(root: &LpmRoot, logs_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(logs_dir) else {
         return;
     };
+    let protected = lpm_runner::dev_session::active_session_log_files(root);
     let mut files: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name();
             let name_str = name.to_str()?;
             if !name_str.starts_with("relaunch-") || !name_str.ends_with(".log") {
+                return None;
+            }
+            if protected.contains(name_str) {
                 return None;
             }
             let meta = entry.metadata().ok()?;
@@ -493,11 +497,13 @@ fn prune_old_logs(logs_dir: &Path) {
             Some((modified, entry.path()))
         })
         .collect();
-    if files.len() < MAX_RELAUNCH_LOG_FILES {
+    let unprotected_limit =
+        MAX_RELAUNCH_LOG_FILES.saturating_sub(protected.len().min(MAX_RELAUNCH_LOG_FILES - 1));
+    if files.len() < unprotected_limit {
         return;
     }
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, path) in files.into_iter().skip(MAX_RELAUNCH_LOG_FILES - 1) {
+    for (_, path) in files.into_iter().skip(unprotected_limit.saturating_sub(1)) {
         let _ = std::fs::remove_file(path);
     }
 }
@@ -1279,16 +1285,53 @@ mod tests {
     fn open_relaunch_log_stdio_creates_owner_only_files_and_prunes_oldest() {
         let dir = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(dir.path().join("home"));
+        let project = dir.path().join("live-app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let (_out, _err, protected_path) = open_relaunch_log_stdio(&root);
+        let protected_path = protected_path.expect("protected log file");
+        let protected_name = protected_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .to_string();
+
+        let identity = lpm_runner::dev_session::DevLaunchIdentity::new();
+        let mut launch = identity.next(lpm_runner::dev_session::DevLaunchDetails::new(
+            lpm_runner::dev_session::ReadinessEvidence::Listener,
+        ));
+        launch.log_file = Some(protected_name);
+        let mut lease = lpm_runner::dev_session::PreparedDevSession::prepare_in(
+            &root,
+            lpm_runner::dev_session::DevSessionEndpoint {
+                project_dir: &project,
+                target: lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, 4321),
+                owner_pid: None,
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(launch),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+
         for _ in 0..23 {
             let (_out, _err, path) = open_relaunch_log_stdio(&root);
             let path = path.expect("log file should be created");
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        assert!(
+            protected_path.exists(),
+            "log referenced by a live session must never be pruned"
+        );
         let count = std::fs::read_dir(root.sessions_dir().join("logs"))
             .unwrap()
             .count();
         assert!(count <= MAX_RELAUNCH_LOG_FILES);
+        lease.suppress_recent_history();
     }
 
     #[test]

@@ -2085,6 +2085,12 @@ impl ObservedDevSession {
         self.record.is_no_primary()
     }
 
+    /// Whether this record originated on this host (not a shared home on another machine).
+    #[inline]
+    pub fn is_local(&self) -> bool {
+        self.record.origin() == RecordOrigin::Here
+    }
+
     /// The process identity the LPM owner had when it published the record.
     #[inline]
     pub fn lpm_identity(&self) -> Option<&ProcessIdentity> {
@@ -2356,6 +2362,20 @@ pub fn observe_sessions_with_id(
     })
 }
 
+/// Target identity captured when a user initiates a stop action from a
+/// rendered session list, so a replacement record written between render and
+/// click cannot redirect `SIGTERM` to a different PID or process identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopSessionTarget {
+    pub id: DevSessionId,
+    pub generation: u64,
+    pub expected_pid: u32,
+    pub expected_identity: ProcessIdentity,
+    /// Must be `true` when multiple live session records share this `lpm`
+    /// controller process (for example `lpm run --parallel --stream`).
+    pub allow_shared_controller: bool,
+}
+
 /// Outcome of requesting a running `lpm dev` / `lpm run` session to stop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopSessionOutcome {
@@ -2367,14 +2387,54 @@ pub enum StopSessionOutcome {
     AlreadyStopped,
 }
 
+/// Returns the set of validated relaunch log basenames currently referenced by
+/// active session record files under `root`, without running a listener scan.
+pub fn active_session_log_files(root: &LpmRoot) -> HashSet<String> {
+    let directory = root.dev_sessions_dir();
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return HashSet::new();
+    };
+    let mut active = HashSet::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = read_record_bytes(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<PersistedDevSession>(&bytes) else {
+            continue;
+        };
+        if let Some(log_file) = record
+            .launch
+            .as_ref()
+            .and_then(|launch| launch.log_file.as_deref())
+            .filter(|name| is_safe_session_log_filename(name))
+        {
+            active.insert(log_file.to_string());
+        }
+    }
+    active
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidOwnership {
+    CurrentUser,
+    OtherUser,
+    NotFound,
+}
+
 #[cfg(target_os = "macos")]
-fn pid_owned_by_current_user(pid: u32) -> Result<bool, String> {
+fn pid_ownership(pid: u32) -> PidOwnership {
     let Ok(raw_pid) = libc::c_int::try_from(pid) else {
-        return Ok(false);
+        return PidOwnership::OtherUser;
     };
     let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
-    let expected = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>())
-        .map_err(|_| "Could not verify the session process owner.".to_string())?;
+    let Ok(expected) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+        return PidOwnership::OtherUser;
+    };
     // SAFETY: `info` points to writable memory of exactly `expected` bytes.
     let written = unsafe {
         libc::proc_pidinfo(
@@ -2386,100 +2446,275 @@ fn pid_owned_by_current_user(pid: u32) -> Result<bool, String> {
         )
     };
     if written != expected {
-        return Ok(false);
+        let err = std::io::Error::last_os_error().raw_os_error();
+        return match err {
+            Some(libc::ESRCH) => PidOwnership::NotFound,
+            Some(libc::EPERM) => PidOwnership::OtherUser,
+            _ if ports::process_identity_for_pid(pid).is_none() => PidOwnership::NotFound,
+            _ => PidOwnership::OtherUser,
+        };
     }
     // SAFETY: `proc_pidinfo` initialized the full `proc_bsdinfo` struct.
     let info = unsafe { info.assume_init() };
     // SAFETY: `geteuid` has no preconditions.
     let current_uid = unsafe { libc::geteuid() };
-    Ok(info.pbi_uid == current_uid)
+    if info.pbi_uid == current_uid {
+        PidOwnership::CurrentUser
+    } else {
+        PidOwnership::OtherUser
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn pid_owned_by_current_user(pid: u32) -> Result<bool, String> {
+fn pid_ownership(pid: u32) -> PidOwnership {
     use std::os::unix::fs::MetadataExt as _;
-    let Ok(meta) = std::fs::metadata(format!("/proc/{pid}")) else {
-        return Ok(false);
-    };
-    // SAFETY: `geteuid` has no preconditions.
-    let current_uid = unsafe { libc::geteuid() };
-    Ok(meta.uid() == current_uid)
+    match std::fs::metadata(format!("/proc/{pid}")) {
+        Ok(meta) => {
+            // SAFETY: `geteuid` has no preconditions.
+            let current_uid = unsafe { libc::geteuid() };
+            if meta.uid() == current_uid {
+                PidOwnership::CurrentUser
+            } else {
+                PidOwnership::OtherUser
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => PidOwnership::NotFound,
+        Err(_) => PidOwnership::OtherUser,
+    }
 }
 
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
-fn pid_owned_by_current_user(_pid: u32) -> Result<bool, String> {
+fn pid_ownership(_pid: u32) -> PidOwnership {
+    // SAFETY: `geteuid` has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        PidOwnership::OtherUser
+    } else {
+        PidOwnership::CurrentUser
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControllerCheck {
+    Verified,
+    NotLpm,
+    NotFound,
+}
+
+#[cfg(unix)]
+fn is_lpm_controller_executable_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let normalized = name.strip_suffix(" (deleted)").unwrap_or(name);
+    matches!(normalized, "lpm" | "lpm-rs")
+}
+
+#[cfg(target_os = "macos")]
+fn verify_lpm_controller_executable(pid: u32) -> ControllerCheck {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+        return ControllerCheck::NotLpm;
+    };
+    let mut buf = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    let Ok(buf_len) = u32::try_from(buf.len()) else {
+        return ControllerCheck::NotLpm;
+    };
+    // SAFETY: `buf` is writable for `buf_len` bytes.
+    let written = unsafe { libc::proc_pidpath(raw_pid, buf.as_mut_ptr().cast(), buf_len) };
+    if written <= 0 {
+        let err = std::io::Error::last_os_error().raw_os_error();
+        return match err {
+            Some(libc::ESRCH) => ControllerCheck::NotFound,
+            _ if ports::process_identity_for_pid(pid).is_none() => ControllerCheck::NotFound,
+            _ => ControllerCheck::NotLpm,
+        };
+    }
+    let path = Path::new(std::ffi::OsStr::from_bytes(&buf[..written as usize]));
+    if is_lpm_controller_executable_path(path) {
+        ControllerCheck::Verified
+    } else {
+        ControllerCheck::NotLpm
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn verify_lpm_controller_executable(pid: u32) -> ControllerCheck {
+    match std::fs::read_link(format!("/proc/{pid}/exe")) {
+        Ok(path) if is_lpm_controller_executable_path(&path) => ControllerCheck::Verified,
+        Ok(_) => ControllerCheck::NotLpm,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => ControllerCheck::NotFound,
+        Err(_) => ControllerCheck::NotLpm,
+    }
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn verify_lpm_controller_executable(_pid: u32) -> ControllerCheck {
+    ControllerCheck::NotLpm
+}
+
+#[cfg(unix)]
+fn verify_dev_sessions_dir_owned(directory: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let meta = match std::fs::symlink_metadata(directory) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "Could not verify session records directory: {error}"
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("Refusing to read session records through a non-directory path.".to_string());
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err("Refusing to trust session records owned by another user.".to_string());
+    }
+    if (meta.permissions().mode() & 0o002) != 0 {
+        return Err("Refusing to trust session records in a world-writable folder.".to_string());
+    }
     Ok(true)
 }
 
+#[cfg(unix)]
+fn count_local_sessions_for_controller(
+    root: &LpmRoot,
+    pid: u32,
+    expected_identity: &ProcessIdentity,
+) -> Result<usize, String> {
+    let directory = root.dev_sessions_dir();
+    let entries = std::fs::read_dir(&directory)
+        .map_err(|error| format!("Could not read session records: {error}"))?;
+    let mut count = 0usize;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Err("Could not read all session records. Try again.".to_string());
+        };
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(bytes) = read_record_bytes(&path) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_slice::<PersistedDevSession>(&bytes) else {
+            continue;
+        };
+        if record.origin() == RecordOrigin::Here
+            && record.session.lpm_pid == pid
+            && record.lpm_identity.as_ref() == Some(expected_identity)
+        {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
 /// Gracefully stops a verified local `lpm dev` / `lpm run` session by sending
-/// `SIGTERM` to its `lpm` controller process after re-verifying its record
-/// origin, PID, owner UID, and kernel process identity.
+/// `SIGTERM` through an identity-bound kernel syscall (`proc_signal_with_audittoken`
+/// on macOS, `pidfd_send_signal` on Linux) after re-verifying the sessions
+/// directory owner, target record identity, owner UID, and `lpm` controller
+/// executable.
 #[cfg(unix)]
 pub fn stop_dev_session(
     root: &LpmRoot,
-    id: &DevSessionId,
-    generation: u64,
+    target: &StopSessionTarget,
+) -> Result<StopSessionOutcome, String> {
+    stop_dev_session_with(root, target, verify_lpm_controller_executable)
+}
+
+#[cfg(unix)]
+fn stop_dev_session_with(
+    root: &LpmRoot,
+    target: &StopSessionTarget,
+    verify_controller: impl FnOnce(u32) -> ControllerCheck,
 ) -> Result<StopSessionOutcome, String> {
     const STOP_CONFIRM_WAIT: std::time::Duration = std::time::Duration::from_millis(800);
     const STOP_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 
-    let observation = observe_sessions_with_id(root, id.as_str())
+    if !verify_dev_sessions_dir_owned(&root.dev_sessions_dir())? {
+        return Ok(StopSessionOutcome::AlreadyStopped);
+    }
+
+    let observation = observe_sessions_with_id(root, target.id.as_str())
         .map_err(|error| format!("Could not read session records: {error}"))?;
-    let mut matches = observation.sessions().iter().filter(|observed| {
+    let mut id_matches = observation.sessions().iter().filter(|observed| {
         observed
             .launch()
-            .is_some_and(|launch| launch.session_id == *id && launch.generation == generation)
+            .is_some_and(|launch| launch.session_id == target.id)
     });
-    let Some(observed) = matches.next() else {
+    let Some(observed) = id_matches.next() else {
+        if observation.truncated()
+            || !observation.skipped().is_empty()
+            || observation.unreadable_entries() > 0
+        {
+            return Err("Could not verify session records. Try again.".to_string());
+        }
         return Ok(StopSessionOutcome::AlreadyStopped);
     };
-    if matches.next().is_some() {
-        return Err("Multiple session records match this launch.".to_string());
+    if id_matches.next().is_some() {
+        return Err("Multiple session records match this session.".to_string());
     }
-    if observed.record.origin() != RecordOrigin::Here {
+    if observed
+        .launch()
+        .is_none_or(|launch| launch.generation != target.generation)
+    {
+        return Err("The session changed. Try again.".to_string());
+    }
+    if !observed.is_local() {
         return Err("Cannot stop a session running on another host.".to_string());
     }
-    let pid = observed.session().lpm_pid;
+    if observed.session().lpm_pid != target.expected_pid
+        || observed.lpm_identity() != Some(&target.expected_identity)
+    {
+        return Err("The session changed. Try again.".to_string());
+    }
+
+    let pid = target.expected_pid;
     if pid <= 1 || pid == std::process::id() {
         return Err("Refusing to stop this session process.".to_string());
     }
-    let raw_pid = i32::try_from(pid)
-        .ok()
-        .filter(|&raw| raw > 1)
-        .ok_or_else(|| "Refusing to stop this session process.".to_string())?;
-    let Some(expected_identity) = observed.lpm_identity() else {
-        return Err("Cannot verify the session process identity.".to_string());
-    };
-    match ports::process_identity_for_pid(pid) {
-        None => return Ok(StopSessionOutcome::AlreadyStopped),
-        Some(current) if &current != expected_identity => {
-            return Ok(StopSessionOutcome::AlreadyStopped);
-        }
-        Some(_) => {}
-    }
-    if !pid_owned_by_current_user(pid)? {
-        return Err("Refusing to stop a session owned by another user.".to_string());
+    if !target.allow_shared_controller
+        && count_local_sessions_for_controller(root, pid, &target.expected_identity)? > 1
+    {
+        return Err("Another session shares this command. Refresh and try again.".to_string());
     }
 
-    // Signal `lpm` directly (never `-raw_pid`) so an interactive terminal shell
-    // sharing a process group is unaffected; `lpm` itself tears down its server
-    // children and writes the stopped session to recent history.
-    // SAFETY: `raw_pid > 1` was verified against `expected_identity` and current euid.
-    let rc = unsafe { libc::kill(raw_pid, libc::SIGTERM) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
-        return match err.raw_os_error() {
-            Some(libc::ESRCH) => Ok(StopSessionOutcome::AlreadyStopped),
-            Some(libc::EPERM) => Err("Permission denied stopping the session.".to_string()),
-            _ => Err(format!("Could not stop session: {err}")),
-        };
+    match pid_ownership(pid) {
+        PidOwnership::CurrentUser => {}
+        PidOwnership::NotFound => return Ok(StopSessionOutcome::AlreadyStopped),
+        PidOwnership::OtherUser => {
+            return Err("Refusing to stop a session owned by another user.".to_string());
+        }
+    }
+    match verify_controller(pid) {
+        ControllerCheck::Verified => {}
+        ControllerCheck::NotFound => return Ok(StopSessionOutcome::AlreadyStopped),
+        ControllerCheck::NotLpm => {
+            return Err(
+                "Refusing to stop a process that is not an LPM session controller.".to_string(),
+            );
+        }
+    }
+
+    // Signal `lpm` directly through an identity-bound kernel handle (never `-pid`)
+    // so PID reuse cannot hit an unrelated process and an interactive shell sharing
+    // a process group is unaffected; `lpm` tears down its own server children.
+    match ports::signal_unix_pid_with_identity(pid, &target.expected_identity, libc::SIGTERM)? {
+        ports::IdentitySignalOutcome::Gone => return Ok(StopSessionOutcome::AlreadyStopped),
+        ports::IdentitySignalOutcome::Signaled => {}
     }
 
     let deadline = std::time::Instant::now() + STOP_CONFIRM_WAIT;
     while std::time::Instant::now() < deadline {
         match ports::process_identity_for_pid(pid) {
             None => return Ok(StopSessionOutcome::Stopped),
-            Some(current) if &current != expected_identity => {
+            Some(current) if current != target.expected_identity => {
                 return Ok(StopSessionOutcome::Stopped);
             }
             Some(_) => std::thread::sleep(STOP_POLL_INTERVAL),
@@ -2491,8 +2726,7 @@ pub fn stop_dev_session(
 #[cfg(not(unix))]
 pub fn stop_dev_session(
     _root: &LpmRoot,
-    _id: &DevSessionId,
-    _generation: u64,
+    _target: &StopSessionTarget,
 ) -> Result<StopSessionOutcome, String> {
     Err("Stopping sessions from the menu is not supported on this platform.".to_string())
 }
@@ -6914,88 +7148,276 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn stop_dev_session_rejects_foreign_self_and_missing_identity_and_stops_verified_child() {
+    fn stop_dev_session_returns_already_stopped_when_record_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        let target = StopSessionTarget {
+            id: DevSessionId::generate(),
+            generation: 1,
+            expected_pid: 999_999,
+            expected_identity: serde_json::from_str("\"macos:1:1\"").unwrap(),
+            allow_shared_controller: false,
+        };
+        assert_eq!(
+            stop_dev_session(&root, &target).unwrap(),
+            StopSessionOutcome::AlreadyStopped
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_dev_session_rejects_foreign_host_self_pid_generation_mismatch_and_duplicate_ids() {
         let dir = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(dir.path().join("home"));
         std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
         let project = dir.path().join("stoppable-app");
         std::fs::create_dir_all(&project).unwrap();
-
-        // Missing record returns AlreadyStopped.
-        let missing_id = DevSessionId::generate();
-        assert_eq!(
-            stop_dev_session(&root, &missing_id, 1).unwrap(),
-            StopSessionOutcome::AlreadyStopped
-        );
+        let my_pid = std::process::id();
+        let my_identity = ports::process_identity_for_pid(my_pid).expect("self process identity");
 
         // Foreign host record must be rejected.
         let foreign_launch = sample_launch();
-        let foreign_id = foreign_launch.session_id.clone();
         let mut foreign = persisted_session();
-        foreign.session.lpm_pid = std::process::id();
+        foreign.session.lpm_pid = my_pid;
         foreign.session.project_dir = project.clone();
         foreign.host = Some("other-host-never-local".to_string());
-        foreign.lpm_identity = ports::process_identity_for_pid(std::process::id());
+        foreign.lpm_identity = Some(my_identity.clone());
         foreign.launch = Some(foreign_launch.clone());
         let foreign_path = root.dev_sessions_dir().join("foreign.json");
         std::fs::write(&foreign_path, serde_json::to_vec(&foreign).unwrap()).unwrap();
-        let err = stop_dev_session(&root, &foreign_id, foreign_launch.generation).unwrap_err();
+        let err = stop_dev_session(
+            &root,
+            &StopSessionTarget {
+                id: foreign_launch.session_id.clone(),
+                generation: foreign_launch.generation,
+                expected_pid: my_pid,
+                expected_identity: my_identity.clone(),
+                allow_shared_controller: false,
+            },
+        )
+        .unwrap_err();
         assert!(err.contains("another host"), "unexpected error: {err}");
         let _ = std::fs::remove_file(&foreign_path);
 
-        // Record pointing at our own PID must be rejected before signaling.
+        // Self PID must be rejected by the protected-PID guard specifically.
         let self_launch = sample_launch();
-        let self_id = self_launch.session_id.clone();
         let mut self_rec = persisted_session();
-        self_rec.session.lpm_pid = std::process::id();
-        self_rec.session.project_dir = project.clone();
+        self_rec.session.lpm_pid = my_pid;
+        self_rec.session.project_dir = project;
         self_rec.host = host_marker().map(str::to_owned);
-        self_rec.lpm_identity = ports::process_identity_for_pid(std::process::id());
+        self_rec.lpm_identity = Some(my_identity.clone());
         self_rec.launch = Some(self_launch.clone());
         let self_path = root.dev_sessions_dir().join("self.json");
         std::fs::write(&self_path, serde_json::to_vec(&self_rec).unwrap()).unwrap();
-        assert!(stop_dev_session(&root, &self_id, self_launch.generation).is_err());
-        let _ = std::fs::remove_file(&self_path);
+        let self_err = stop_dev_session(
+            &root,
+            &StopSessionTarget {
+                id: self_launch.session_id.clone(),
+                generation: self_launch.generation,
+                expected_pid: my_pid,
+                expected_identity: my_identity.clone(),
+                allow_shared_controller: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            self_err.contains("Refusing to stop this session process"),
+            "unexpected self-PID error: {self_err}"
+        );
 
-        // Spawn a real child process, verify missing-identity rejection, then verify graceful SIGTERM stop.
+        // Generation mismatch must report session changed rather than AlreadyStopped.
+        let gen_err = stop_dev_session(
+            &root,
+            &StopSessionTarget {
+                id: self_launch.session_id.clone(),
+                generation: self_launch.generation + 1,
+                expected_pid: my_pid,
+                expected_identity: my_identity.clone(),
+                allow_shared_controller: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            gen_err.contains("changed"),
+            "unexpected generation-mismatch error: {gen_err}"
+        );
+
+        // Duplicate IDs across two records must be rejected even when generations differ.
+        let dup_path = root.dev_sessions_dir().join("self-dup.json");
+        let mut dup_rec = self_rec;
+        dup_rec.launch.as_mut().unwrap().generation += 1;
+        std::fs::write(&dup_path, serde_json::to_vec(&dup_rec).unwrap()).unwrap();
+        let dup_err = stop_dev_session(
+            &root,
+            &StopSessionTarget {
+                id: self_launch.session_id,
+                generation: self_launch.generation,
+                expected_pid: my_pid,
+                expected_identity: my_identity,
+                allow_shared_controller: false,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            dup_err.contains("Multiple session records"),
+            "unexpected duplicate-id error: {dup_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_dev_session_rejects_non_lpm_executable_identity_drift_and_shared_controllers() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        let project = dir.path().join("child-app");
+        std::fs::create_dir_all(&project).unwrap();
+
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
             .spawn()
             .expect("spawn sleep");
         let child_pid = child.id();
-        let child_identity = ports::process_identity_for_pid(child_pid);
+        let child_identity =
+            ports::process_identity_for_pid(child_pid).expect("child process identity");
 
         let child_launch = sample_launch();
-        let child_id = child_launch.session_id.clone();
         let mut child_rec = persisted_session();
         child_rec.session.lpm_pid = child_pid;
         child_rec.session.project_dir = project;
         child_rec.host = host_marker().map(str::to_owned);
-        child_rec.lpm_identity = None;
+        child_rec.lpm_identity = Some(child_identity.clone());
         child_rec.launch = Some(child_launch.clone());
-        let child_path = root.dev_sessions_dir().join("child.json");
+        let child_path = root.dev_sessions_dir().join("child-a.json");
         std::fs::write(&child_path, serde_json::to_vec(&child_rec).unwrap()).unwrap();
-        let no_id_err = stop_dev_session(&root, &child_id, child_launch.generation).unwrap_err();
+
+        // Public stop_dev_session refuses non-lpm executables like /bin/sleep.
+        let non_lpm_err = stop_dev_session(
+            &root,
+            &StopSessionTarget {
+                id: child_launch.session_id.clone(),
+                generation: child_launch.generation,
+                expected_pid: child_pid,
+                expected_identity: child_identity.clone(),
+                allow_shared_controller: false,
+            },
+        )
+        .unwrap_err();
         assert!(
-            no_id_err.contains("identity"),
-            "missing identity should be rejected: {no_id_err}"
+            non_lpm_err.contains("not an LPM session controller"),
+            "expected non-lpm rejection, got: {non_lpm_err}"
         );
 
-        // Now set the real kernel identity and stop it cleanly.
-        child_rec.lpm_identity = child_identity;
-        std::fs::write(&child_path, serde_json::to_vec(&child_rec).unwrap()).unwrap();
-        let outcome = stop_dev_session(&root, &child_id, child_launch.generation).unwrap();
-        let status = child.wait().expect("wait stopped child");
+        // Mismatched expected_identity (record replaced after render) is rejected without signaling.
+        let drift_err = stop_dev_session_with(
+            &root,
+            &StopSessionTarget {
+                id: child_launch.session_id.clone(),
+                generation: child_launch.generation,
+                expected_pid: child_pid,
+                expected_identity: serde_json::from_str("\"macos:0:0\"").unwrap(),
+                allow_shared_controller: false,
+            },
+            |_| ControllerCheck::Verified,
+        )
+        .unwrap_err();
         assert!(
-            matches!(
-                outcome,
-                StopSessionOutcome::Stopped | StopSessionOutcome::Signaled
-            ),
-            "expected stopped or signaled, got {outcome:?}"
+            drift_err.contains("changed"),
+            "expected identity drift error, got: {drift_err}"
         );
+
+        // Second record sharing the same controller PID blocks stop unless allow_shared_controller is true.
+        let sibling_launch = sample_launch();
+        let mut sibling_rec = child_rec;
+        sibling_rec.launch = Some(sibling_launch);
+        let sibling_path = root.dev_sessions_dir().join("child-b.json");
+        std::fs::write(&sibling_path, serde_json::to_vec(&sibling_rec).unwrap()).unwrap();
+        let shared_err = stop_dev_session_with(
+            &root,
+            &StopSessionTarget {
+                id: child_launch.session_id.clone(),
+                generation: child_launch.generation,
+                expected_pid: child_pid,
+                expected_identity: child_identity.clone(),
+                allow_shared_controller: false,
+            },
+            |_| ControllerCheck::Verified,
+        )
+        .unwrap_err();
         assert!(
-            !status.success(),
-            "child should have terminated from SIGTERM"
+            shared_err.contains("shares this command"),
+            "expected shared-controller error, got: {shared_err}"
         );
+
+        // With allow_shared_controller = true and a reaper thread, identity-bound SIGTERM cleanly stops the child.
+        let reaper = std::thread::spawn(move || child.wait().expect("wait child"));
+        let outcome = stop_dev_session_with(
+            &root,
+            &StopSessionTarget {
+                id: child_launch.session_id,
+                generation: child_launch.generation,
+                expected_pid: child_pid,
+                expected_identity: child_identity,
+                allow_shared_controller: true,
+            },
+            |_| ControllerCheck::Verified,
+        )
+        .unwrap();
+        let status = reaper.join().expect("join reaper");
+        assert_eq!(outcome, StopSessionOutcome::Stopped);
+        assert!(!status.success(), "child should have exited from SIGTERM");
+
+        assert!(is_lpm_controller_executable_path(Path::new(
+            "/usr/local/bin/lpm"
+        )));
+        assert!(is_lpm_controller_executable_path(Path::new(
+            "/tmp/target/debug/lpm-rs"
+        )));
+        assert!(is_lpm_controller_executable_path(Path::new(
+            "/usr/local/bin/lpm (deleted)"
+        )));
+        assert!(!is_lpm_controller_executable_path(Path::new("/bin/sleep")));
+    }
+
+    #[test]
+    fn dev_session_lease_republish_preserves_validated_log_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        let project = dir.path().join("republish-app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let identity = DevLaunchIdentity::new();
+        let mut initial = identity.next(DevLaunchDetails::new(ReadinessEvidence::Listener));
+        initial.log_file = Some("relaunch-1798488384-11223344.log".to_string());
+
+        let mut lease = PreparedDevSession::prepare_in(
+            &root,
+            DevSessionEndpoint {
+                project_dir: &project,
+                target: LocalTarget::loopback(LocalScheme::Http, 4321),
+                owner_pid: None,
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(initial),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+
+        assert_eq!(
+            active_session_log_files(&root),
+            HashSet::from(["relaunch-1798488384-11223344.log".to_string()])
+        );
+
+        let mut replacement = identity.next(DevLaunchDetails::new(ReadinessEvidence::Listener));
+        replacement.log_file = None;
+        lease.republish(replacement).unwrap();
+        assert_eq!(
+            lease.launch().and_then(|l| l.log_file.as_deref()),
+            Some("relaunch-1798488384-11223344.log")
+        );
+        lease.suppress_recent_history();
     }
 }

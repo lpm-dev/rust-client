@@ -37,7 +37,11 @@ use crate::update::{
 };
 use lpm_common::LpmRoot;
 use lpm_cron::{JobHealthState, RunStatus, RunTrigger};
-use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, RelaunchSpec, TunnelAccess};
+use lpm_runner::dev_session::{
+    DevSessionId, ReadinessEvidence, RelaunchSpec, StopSessionOutcome, StopSessionTarget,
+    TunnelAccess,
+};
+use lpm_runner::ports::ProcessIdentity;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
@@ -82,6 +86,46 @@ const STOP_SAFETY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 const MAX_RELAUNCH_LOGS: usize = 32;
 
 type RelaunchKey = (PathBuf, bool, Option<String>);
+type StopControllerKey = (u32, ProcessIdentity);
+
+#[derive(Clone)]
+struct PendingStop {
+    attempt_id: u64,
+    started_at: std::time::Instant,
+    title: String,
+}
+
+#[derive(Clone)]
+struct RecordedRelaunchLog {
+    attempt_id: u64,
+    log_file: String,
+    recorded_at_ms: u64,
+    inserted_at: std::time::Instant,
+}
+
+/// Picks the log file shown for an inactive session row. A menu relaunch log
+/// captured after the inactive entry stopped (for example an immediate startup
+/// failure that never wrote a new session record) takes precedence over the
+/// older stopped record's `log_file`; conversely, an older menu relaunch log is
+/// never attached to a newer stopped run (such as a terminal run with no log).
+fn select_inactive_session_log<'a>(
+    session: &'a InactiveSessionView,
+    relaunch_log: Option<&'a RecordedRelaunchLog>,
+) -> Option<&'a str> {
+    if let Some(recorded) = relaunch_log
+        && recorded.recorded_at_ms >= session.stopped_at_ms
+    {
+        return Some(recorded.log_file.as_str());
+    }
+    session.log_file.as_deref()
+}
+
+struct StopFinishedUiAction {
+    should_render: bool,
+    should_refresh: bool,
+    schedule_followup: bool,
+    stop_managed_tunnel_ids: Vec<DevSessionId>,
+}
 
 fn relaunch_key(project_dir: &std::path::Path, relaunch: &RelaunchSpec) -> RelaunchKey {
     let (is_script, script) = relaunch.dedup_key();
@@ -324,14 +368,18 @@ enum MainMessage {
         attempt_id: u64,
     },
     SessionStopFinished {
-        id: DevSessionId,
-        generation: u64,
+        target: StopSessionTarget,
+        attempt_id: u64,
         title: String,
-        result: Result<lpm_runner::dev_session::StopSessionOutcome, String>,
+        result: Result<StopSessionOutcome, String>,
     },
     SessionStopFollowUp {
-        id: DevSessionId,
-        generation: u64,
+        controller_key: StopControllerKey,
+        attempt_id: u64,
+    },
+    SessionStopTimeout {
+        controller_key: StopControllerKey,
+        attempt_id: u64,
     },
     SessionLogLoaded {
         request_id: u64,
@@ -397,8 +445,7 @@ enum RowAction {
         title: String,
     },
     StopSession {
-        id: DevSessionId,
-        generation: u64,
+        target: StopSessionTarget,
         title: String,
     },
     OpenSessionLog {
@@ -546,8 +593,9 @@ struct ViewState {
     scroll_inactive_sessions_to_bottom: bool,
     relaunching_sessions: HashMap<RelaunchKey, PendingRelaunch>,
     active_relaunch_attempts: HashMap<u64, ActiveRelaunchAttempt>,
-    relaunch_logs: HashMap<RelaunchKey, (String, std::time::Instant)>,
-    stopping_sessions: HashMap<(DevSessionId, u64), std::time::Instant>,
+    relaunch_logs: HashMap<RelaunchKey, RecordedRelaunchLog>,
+    stopping_sessions: HashMap<StopControllerKey, PendingStop>,
+    stop_attempt_seq: u64,
     session_log: Option<SessionLogViewState>,
     session_log_request_id: u64,
     starting_notice: Option<(u64, String)>,
@@ -634,13 +682,19 @@ impl ViewState {
         had_log
     }
 
-    fn is_stopping_session(&self, id: &DevSessionId, generation: u64) -> bool {
+    fn is_stopping_controller(&self, pid: u32, identity: &ProcessIdentity) -> bool {
         self.stopping_sessions
-            .get(&(id.clone(), generation))
-            .is_some_and(|started| started.elapsed() < STOP_SAFETY_TIMEOUT)
+            .get(&(pid, identity.clone()))
+            .is_some_and(|pending| pending.started_at.elapsed() < STOP_SAFETY_TIMEOUT)
     }
 
-    fn record_relaunch_log(&mut self, key: &RelaunchKey, log_path: Option<&std::path::Path>) {
+    fn record_relaunch_log(
+        &mut self,
+        key: &RelaunchKey,
+        attempt_id: u64,
+        log_path: Option<&std::path::Path>,
+        recorded_at_ms: u64,
+    ) {
         let Some(name) = log_path
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
@@ -648,13 +702,27 @@ impl ViewState {
         else {
             return;
         };
-        self.relaunch_logs
-            .insert(key.clone(), (name.to_string(), std::time::Instant::now()));
+        if self
+            .relaunch_logs
+            .get(key)
+            .is_some_and(|existing| existing.attempt_id > attempt_id)
+        {
+            return;
+        }
+        self.relaunch_logs.insert(
+            key.clone(),
+            RecordedRelaunchLog {
+                attempt_id,
+                log_file: name.to_string(),
+                recorded_at_ms,
+                inserted_at: std::time::Instant::now(),
+            },
+        );
         while self.relaunch_logs.len() > MAX_RELAUNCH_LOGS {
             let oldest = self
                 .relaunch_logs
                 .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
+                .min_by_key(|(_, entry)| entry.inserted_at)
                 .map(|(k, _)| k.clone());
             let Some(oldest) = oldest else {
                 break;
@@ -663,28 +731,102 @@ impl ViewState {
         }
     }
 
-    fn relaunch_log_for(&self, key: &RelaunchKey) -> Option<&str> {
-        self.relaunch_logs.get(key).map(|(name, _)| name.as_str())
-    }
-
     fn apply_session_stop_finished(
         &mut self,
-        id: &DevSessionId,
-        generation: u64,
+        target: &StopSessionTarget,
+        attempt_id: u64,
         title: &str,
-        result: Result<lpm_runner::dev_session::StopSessionOutcome, String>,
-    ) -> (bool, bool, bool) {
-        let stop_key = (id.clone(), generation);
+        result: Result<StopSessionOutcome, String>,
+    ) -> StopFinishedUiAction {
+        let controller_key = (target.expected_pid, target.expected_identity.clone());
+        let matches_attempt = self
+            .stopping_sessions
+            .get(&controller_key)
+            .is_some_and(|pending| pending.attempt_id == attempt_id);
         let popover_shown = self.phase == PopoverPhase::Shown;
-        match result {
-            Ok(lpm_runner::dev_session::StopSessionOutcome::Stopped) => (false, true, false),
-            Ok(lpm_runner::dev_session::StopSessionOutcome::AlreadyStopped) => {
-                let removed = self.stopping_sessions.remove(&stop_key).is_some();
-                (removed, true, false)
+
+        let teardown_controller_ui = |state: &mut ViewState| -> Vec<DevSessionId> {
+            let mut affected: Vec<(DevSessionId, Option<u64>)> =
+                vec![(target.id.clone(), Some(target.generation))];
+            if let Some(snapshot) = state.refresh.snapshot.as_ref() {
+                for session in &snapshot.sessions {
+                    if session.local_origin
+                        && session.lpm_pid == target.expected_pid
+                        && session.lpm_identity.as_ref() == Some(&target.expected_identity)
+                        && let Some(sid) = session.id.as_ref()
+                        && !affected.iter().any(|(existing, _)| existing == sid)
+                    {
+                        affected.push((sid.clone(), session.generation));
+                    }
+                }
             }
-            Ok(lpm_runner::dev_session::StopSessionOutcome::Signaled) => (false, true, true),
+            let mut stopped_tunnels = Vec::new();
+            for (sid, gen_opt) in affected {
+                if state
+                    .tunnel_prompt_for
+                    .as_ref()
+                    .is_some_and(|(pid, pgen)| pid == &sid && gen_opt.is_none_or(|g| *pgen == g))
+                {
+                    state.tunnel_prompt_for = None;
+                }
+                if state.phone.as_ref().is_some_and(|phone| {
+                    phone.plan.session_id == sid
+                        && gen_opt.is_none_or(|g| phone.plan.generation == g)
+                }) {
+                    state.close_phone(false);
+                }
+                let matches_tunnel = state
+                    .managed_tunnels
+                    .get(&sid)
+                    .is_some_and(|(_, managed)| gen_opt.is_none_or(|g| managed.generation == g));
+                if matches_tunnel && let Some((run_id, _)) = state.managed_tunnels.remove(&sid) {
+                    if run_id != 0 {
+                        state.stopping_tunnels.insert((sid.clone(), run_id));
+                    }
+                    state.expanded_tunnel_cards.remove(&sid);
+                    stopped_tunnels.push(sid);
+                }
+            }
+            stopped_tunnels
+        };
+
+        match result {
+            Ok(StopSessionOutcome::Stopped) => {
+                let stop_managed_tunnel_ids = teardown_controller_ui(self);
+                StopFinishedUiAction {
+                    should_render: !stop_managed_tunnel_ids.is_empty(),
+                    should_refresh: true,
+                    schedule_followup: false,
+                    stop_managed_tunnel_ids,
+                }
+            }
+            Ok(StopSessionOutcome::AlreadyStopped) => {
+                let removed = if matches_attempt {
+                    self.stopping_sessions.remove(&controller_key).is_some()
+                } else {
+                    false
+                };
+                let stop_managed_tunnel_ids = teardown_controller_ui(self);
+                StopFinishedUiAction {
+                    should_render: removed || !stop_managed_tunnel_ids.is_empty(),
+                    should_refresh: true,
+                    schedule_followup: false,
+                    stop_managed_tunnel_ids,
+                }
+            }
+            Ok(StopSessionOutcome::Signaled) => {
+                let stop_managed_tunnel_ids = teardown_controller_ui(self);
+                StopFinishedUiAction {
+                    should_render: !stop_managed_tunnel_ids.is_empty(),
+                    should_refresh: true,
+                    schedule_followup: matches_attempt,
+                    stop_managed_tunnel_ids,
+                }
+            }
             Err(error) => {
-                self.stopping_sessions.remove(&stop_key);
+                if matches_attempt {
+                    self.stopping_sessions.remove(&controller_key);
+                }
                 let clean = lpm_common::sanitize_server_text(&error, 180);
                 let msg = format!("Could not stop {title}: {clean}");
                 let msg = lpm_common::sanitize_server_text(&msg, 200);
@@ -693,9 +835,41 @@ impl ViewState {
                 } else {
                     self.pending_closed_notice = Some(msg);
                 }
-                (true, true, false)
+                StopFinishedUiAction {
+                    should_render: true,
+                    should_refresh: true,
+                    schedule_followup: false,
+                    stop_managed_tunnel_ids: Vec::new(),
+                }
             }
         }
+    }
+
+    fn apply_session_stop_timeout(
+        &mut self,
+        controller_key: &StopControllerKey,
+        attempt_id: u64,
+    ) -> bool {
+        let matches = self
+            .stopping_sessions
+            .get(controller_key)
+            .is_some_and(|pending| pending.attempt_id == attempt_id);
+        if !matches {
+            return false;
+        }
+        let Some(pending) = self.stopping_sessions.remove(controller_key) else {
+            return false;
+        };
+        let msg = lpm_common::sanitize_server_text(
+            &format!("{} is still running after SIGTERM.", pending.title),
+            200,
+        );
+        if self.phase == PopoverPhase::Shown {
+            self.notice = Some(msg);
+        } else {
+            self.pending_closed_notice = Some(msg);
+        }
+        true
     }
 
     fn begin_profile_refresh(&mut self, force: bool, now_utc: i64) -> ProfileRefreshPlan {
@@ -952,12 +1126,13 @@ impl ViewState {
             .relaunching_sessions
             .get(key)
             .is_some_and(|pending| pending.attempt_id == attempt_id);
+        let recorded_at_ms = now_ms();
         match result {
             Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
                 child_pid,
                 log_path,
             }) => {
-                self.record_relaunch_log(key, log_path.as_deref());
+                self.record_relaunch_log(key, attempt_id, log_path.as_deref(), recorded_at_ms);
                 if let Some(attempt) = self.active_relaunch_attempts.get_mut(&attempt_id) {
                     attempt.child_pid = Some(child_pid);
                 }
@@ -967,7 +1142,7 @@ impl ViewState {
                 (is_current_pending, true)
             }
             Ok(crate::relaunch::RelaunchSpawnOutcome::ExitedCleanly { log_path }) => {
-                self.record_relaunch_log(key, log_path.as_deref());
+                self.record_relaunch_log(key, attempt_id, log_path.as_deref(), recorded_at_ms);
                 self.active_relaunch_attempts.remove(&attempt_id);
                 if is_current_pending {
                     self.relaunching_sessions.remove(key);
@@ -980,7 +1155,7 @@ impl ViewState {
                 message,
                 ..
             }) => {
-                self.record_relaunch_log(key, log_path.as_deref());
+                self.record_relaunch_log(key, attempt_id, log_path.as_deref(), recorded_at_ms);
                 self.active_relaunch_attempts.remove(&attempt_id);
                 if is_current_pending {
                     self.relaunching_sessions.remove(key);
@@ -1011,7 +1186,7 @@ impl ViewState {
         exit_code: Option<i32>,
         log_path: Option<&std::path::Path>,
     ) -> bool {
-        self.record_relaunch_log(key, log_path);
+        self.record_relaunch_log(key, attempt_id, log_path, now_ms());
         let attempt = self.active_relaunch_attempts.remove(&attempt_id);
         let removed_pending = if self
             .relaunching_sessions
@@ -1266,13 +1441,17 @@ define_class!(
 
         #[unsafe(method(workspaceDidWake:))]
         fn workspace_did_wake(&self, _notification: &NSNotification) {
-            let had_drilldown = {
+            let (had_drilldown, had_log) = {
                 let mut state = self.ivars().state.borrow_mut();
                 let had_phone = state.close_phone(false);
                 let had_cron_log = state.close_cron_log(false);
                 let had_session_log = state.close_session_log(false);
-                had_phone || had_cron_log || had_session_log
+                let had_log = had_cron_log || had_session_log;
+                (had_phone || had_log, had_log)
             };
+            if had_log && let Some(ui) = self.ivars().ui.borrow().as_ref() {
+                *ui.scroll.borrow_mut() = None;
+            }
             if had_drilldown && self.popover_shown() {
                 self.render();
             }
@@ -2507,12 +2686,13 @@ impl Controller {
                             }
                             if !stopping_sessions.is_empty() {
                                 let before = stopping_sessions.len();
-                                stopping_sessions.retain(|(sid, generation), started| {
+                                stopping_sessions.retain(|(pid, identity), pending| {
                                     let still_live = snapshot.sessions.iter().any(|s| {
-                                        s.id.as_ref() == Some(sid)
-                                            && s.generation == Some(*generation)
+                                        s.local_origin
+                                            && s.lpm_pid == *pid
+                                            && s.lpm_identity.as_ref() == Some(identity)
                                     });
-                                    still_live && started.elapsed() < STOP_SAFETY_TIMEOUT
+                                    still_live && pending.started_at.elapsed() < STOP_SAFETY_TIMEOUT
                                 });
                                 if stopping_sessions.len() != before {
                                     tunnels_pruned = true;
@@ -3333,39 +3513,71 @@ impl Controller {
                 }
             }
             MainMessage::SessionStopFinished {
-                id,
-                generation,
+                target,
+                attempt_id,
                 title,
                 result,
             } => {
-                let (should_render, should_refresh, schedule_followup) = self
+                let controller_key = (target.expected_pid, target.expected_identity.clone());
+                let action = self
                     .ivars()
                     .state
                     .borrow_mut()
-                    .apply_session_stop_finished(&id, generation, &title, result);
-                if should_render && self.popover_shown() {
+                    .apply_session_stop_finished(&target, attempt_id, &title, result);
+                if !action.stop_managed_tunnel_ids.is_empty() {
+                    let mut supervisor = self.ivars().tunnels.borrow_mut();
+                    for sid in &action.stop_managed_tunnel_ids {
+                        supervisor.stop(sid);
+                    }
+                    drop(supervisor);
+                    self.sync_active_tunnel_count();
+                }
+                if action.should_render && self.popover_shown() {
                     self.render();
                 }
-                if should_refresh {
+                if action.should_refresh {
                     self.request_refresh();
                 }
-                if schedule_followup {
+                if action.schedule_followup {
                     let _ = std::thread::Builder::new()
                         .name("lpm-sessions-stop-followup".to_string())
                         .spawn(move || {
                             std::thread::sleep(std::time::Duration::from_millis(1500));
-                            post(MainMessage::SessionStopFollowUp { id, generation });
+                            post(MainMessage::SessionStopFollowUp {
+                                controller_key,
+                                attempt_id,
+                            });
                         });
                 }
             }
-            MainMessage::SessionStopFollowUp { id, generation } => {
-                let still_stopping = self
+            MainMessage::SessionStopFollowUp {
+                controller_key,
+                attempt_id,
+            } => {
+                let (still_stopping, has_live_tunnel) = {
+                    let state = self.ivars().state.borrow();
+                    let stopping = state
+                        .stopping_sessions
+                        .get(&controller_key)
+                        .is_some_and(|pending| pending.attempt_id == attempt_id);
+                    let live_tunnel = state.managed_tunnels.values().any(|(_, m)| m.is_live());
+                    (stopping, live_tunnel)
+                };
+                if still_stopping && (self.popover_shown() || has_live_tunnel) {
+                    self.request_refresh();
+                }
+            }
+            MainMessage::SessionStopTimeout {
+                controller_key,
+                attempt_id,
+            } => {
+                let changed = self
                     .ivars()
                     .state
-                    .borrow()
-                    .stopping_sessions
-                    .contains_key(&(id, generation));
-                if still_stopping {
+                    .borrow_mut()
+                    .apply_session_stop_timeout(&controller_key, attempt_id);
+                if changed && self.popover_shown() {
+                    self.render();
                     self.request_refresh();
                 }
             }
@@ -3486,13 +3698,8 @@ impl Controller {
                     relaunch: relaunch.clone(),
                     title: title.clone(),
                 },
-                Some(RowAction::StopSession {
-                    id,
-                    generation,
-                    title,
-                }) => RowAction::StopSession {
-                    id: id.clone(),
-                    generation: *generation,
+                Some(RowAction::StopSession { target, title }) => RowAction::StopSession {
+                    target: target.clone(),
                     title: title.clone(),
                 },
                 Some(RowAction::OpenSessionLog { title, log_file }) => RowAction::OpenSessionLog {
@@ -4010,72 +4217,63 @@ impl Controller {
                     self.render();
                 }
             }
-            RowAction::StopSession {
-                id,
-                generation,
-                title,
-            } => {
-                let stop_key = (id.clone(), generation);
-                let stop_managed_tunnel = {
+            RowAction::StopSession { target, title } => {
+                let controller_key = (target.expected_pid, target.expected_identity.clone());
+                let attempt_id = {
                     let mut state = self.ivars().state.borrow_mut();
-                    if state.is_stopping_session(&id, generation) {
+                    if state.is_stopping_controller(target.expected_pid, &target.expected_identity)
+                    {
                         return;
                     }
-                    state
-                        .stopping_sessions
-                        .insert(stop_key.clone(), std::time::Instant::now());
-                    if state
-                        .tunnel_prompt_for
-                        .as_ref()
-                        .is_some_and(|(pid, _)| pid == &id)
-                    {
-                        state.tunnel_prompt_for = None;
-                    }
-                    if state
-                        .phone
-                        .as_ref()
-                        .is_some_and(|phone| phone.plan.session_id == id)
-                    {
-                        state.close_phone(false);
-                    }
-                    let had_tunnel = if let Some((run_id, _)) = state.managed_tunnels.remove(&id) {
-                        if run_id != 0 {
-                            state.stopping_tunnels.insert((id.clone(), run_id));
-                        }
-                        state.expanded_tunnel_cards.remove(&id);
-                        true
-                    } else {
-                        false
-                    };
+                    state.stop_attempt_seq = state.stop_attempt_seq.wrapping_add(1);
+                    let attempt_id = state.stop_attempt_seq;
+                    state.stopping_sessions.insert(
+                        controller_key.clone(),
+                        PendingStop {
+                            attempt_id,
+                            started_at: std::time::Instant::now(),
+                            title: title.clone(),
+                        },
+                    );
                     state.notice = None;
-                    had_tunnel
+                    attempt_id
                 };
-                if stop_managed_tunnel {
-                    self.ivars().tunnels.borrow_mut().stop(&id);
-                    self.sync_active_tunnel_count();
-                }
                 self.render();
                 let root = self.ivars().root.clone();
-                let id_for_thread = id;
+                let target_for_thread = target;
                 let title_for_thread = title;
+                let timeout_key = controller_key.clone();
                 let spawned = std::thread::Builder::new()
                     .name("lpm-sessions-stop".to_string())
                     .spawn(move || {
-                        let result = lpm_runner::dev_session::stop_dev_session(
-                            &root,
-                            &id_for_thread,
-                            generation,
-                        );
+                        let result =
+                            lpm_runner::dev_session::stop_dev_session(&root, &target_for_thread);
                         post(MainMessage::SessionStopFinished {
-                            id: id_for_thread,
-                            generation,
+                            target: target_for_thread,
+                            attempt_id,
                             title: title_for_thread,
                             result,
                         });
                     });
-                if spawned.is_err() {
+                if spawned.is_ok() {
+                    let _ = std::thread::Builder::new()
+                        .name("lpm-sessions-stop-timeout".to_string())
+                        .spawn(move || {
+                            std::thread::sleep(STOP_SAFETY_TIMEOUT);
+                            post(MainMessage::SessionStopTimeout {
+                                controller_key: timeout_key,
+                                attempt_id,
+                            });
+                        });
+                } else {
                     let mut state = self.ivars().state.borrow_mut();
-                    state.stopping_sessions.remove(&stop_key);
+                    if state
+                        .stopping_sessions
+                        .get(&controller_key)
+                        .is_some_and(|pending| pending.attempt_id == attempt_id)
+                    {
+                        state.stopping_sessions.remove(&controller_key);
+                    }
                     state.notice =
                         Some("Could not start background thread to stop session.".to_string());
                     drop(state);
@@ -5237,7 +5435,9 @@ impl ViewBuilder<'_> {
             .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
         text_field.setFont(Some(&mono_font));
         text_field.setTextColor(Some(&NSColor::labelColor()));
-        text_field.setSelectable(true);
+        // Keep selection off so copying always goes through `Copy log`
+        // (`copy_secret_text` with CurrentHostOnly / Concealed / Transient flags).
+        text_field.setSelectable(false);
         text_field.setPreferredMaxLayoutWidth(log_width);
 
         let log_stack = vertical(mtm, 0.0);
@@ -5363,7 +5563,9 @@ impl ViewBuilder<'_> {
             .unwrap_or_else(|| NSFont::systemFontOfSize(11.0));
         text_field.setFont(Some(&mono_font));
         text_field.setTextColor(Some(&NSColor::labelColor()));
-        text_field.setSelectable(true);
+        // Keep selection off so copying always goes through `Copy log`
+        // (`copy_secret_text` with CurrentHostOnly / Concealed / Transient flags).
+        text_field.setSelectable(false);
         text_field.setPreferredMaxLayoutWidth(log_width);
 
         let log_stack = vertical(mtm, 0.0);
@@ -6192,10 +6394,7 @@ impl ViewBuilder<'_> {
         start_btn.setAccessibilityLabel(Some(&NSString::from_str(&start_tip)));
 
         let mut control_views: Vec<Retained<NSView>> = Vec::with_capacity(3);
-        if let Some(log_file) = session
-            .log_file
-            .as_deref()
-            .or_else(|| state.relaunch_log_for(&key))
+        if let Some(log_file) = select_inactive_session_log(session, state.relaunch_logs.get(&key))
         {
             let log_btn = self.symbol_or_icon_button(
                 "doc.text",
@@ -6463,12 +6662,28 @@ impl ViewBuilder<'_> {
             }
             first.push(as_view(&pill));
         }
-        if let (Some(id), Some(generation)) = (session.id.clone(), session.generation) {
-            let is_stopping = state.is_stopping_session(&id, generation);
-            let stop_desc = if is_stopping {
-                format!("Stopping {title}…")
-            } else {
-                format!("Stop {title}")
+        if session.local_origin
+            && let (Some(id), Some(generation), Some(identity)) = (
+                session.id.clone(),
+                session.generation,
+                session.lpm_identity.clone(),
+            )
+        {
+            let is_stopping = state.is_stopping_controller(session.lpm_pid, &identity);
+            let shared = session.shared_controller_sessions > 1;
+            let stop_desc = match (is_stopping, shared) {
+                (true, true) => {
+                    format!(
+                        "Stopping all {} sessions…",
+                        session.shared_controller_sessions
+                    )
+                }
+                (true, false) => format!("Stopping {title}…"),
+                (false, true) => format!(
+                    "Stop all {} sessions from this command",
+                    session.shared_controller_sessions
+                ),
+                (false, false) => format!("Stop {title}"),
             };
             let stop = self.symbol_or_icon_button(
                 "stop.fill",
@@ -6477,8 +6692,13 @@ impl ViewBuilder<'_> {
                 22.0,
                 &stop_desc,
                 RowAction::StopSession {
-                    id,
-                    generation,
+                    target: StopSessionTarget {
+                        id,
+                        generation,
+                        expected_pid: session.lpm_pid,
+                        expected_identity: identity,
+                        allow_shared_controller: shared,
+                    },
                     title: title.clone(),
                 },
             );
@@ -9273,6 +9493,10 @@ mod tests {
                 provider: "LPM.dev".to_string(),
             }),
             log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         }
     }
 
@@ -9341,6 +9565,10 @@ mod tests {
             tunnel: None,
             cache: None,
             log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         };
 
         assert_ne!(
@@ -10489,7 +10717,7 @@ mod tests {
     }
 
     #[test]
-    fn relaunch_log_tracking_records_valid_logs_on_immediate_failure_and_ignores_unsafe_names() {
+    fn inactive_session_log_prefers_newer_failed_relaunch_and_ignores_stale_or_out_of_order_logs() {
         let key: RelaunchKey = (std::path::PathBuf::from("/tmp/project-fail"), false, None);
         let mut state = ViewState {
             phase: PopoverPhase::Shown,
@@ -10498,12 +10726,12 @@ mod tests {
         state.relaunching_sessions.insert(
             key.clone(),
             PendingRelaunch {
-                attempt_id: 1,
+                attempt_id: 2,
                 started_at: std::time::Instant::now(),
             },
         );
         state.active_relaunch_attempts.insert(
-            1,
+            2,
             ActiveRelaunchAttempt {
                 child_pid: None,
                 ever_became_active: false,
@@ -10512,12 +10740,12 @@ mod tests {
 
         let (should_render, should_refresh) = state.apply_relaunch_finished(
             &key,
-            1,
+            2,
             "MyApp",
             Ok(crate::relaunch::RelaunchSpawnOutcome::FailedImmediate {
                 exit_code: Some(1),
                 log_path: Some(std::path::PathBuf::from(
-                    "/tmp/home/sessions/logs/relaunch-1798488384-abcd1234.log",
+                    "/tmp/home/sessions/logs/relaunch-2000-bbbbbbbb.log",
                 )),
                 message: "Session exited immediately with code 1.".to_string(),
             }),
@@ -10526,61 +10754,150 @@ mod tests {
         assert!(!should_refresh);
         assert!(state.relaunching_sessions.is_empty());
         assert_eq!(
-            state.relaunch_log_for(&key),
-            Some("relaunch-1798488384-abcd1234.log")
-        );
-        assert_eq!(
             state.notice.as_deref(),
             Some("Session exited immediately with code 1.")
         );
 
+        // Out-of-order late exit from attempt 1 must not overwrite attempt 2's log.
+        state.record_relaunch_log(
+            &key,
+            1,
+            Some(std::path::Path::new(
+                "/tmp/home/sessions/logs/relaunch-1000-aaaaaaaa.log",
+            )),
+            now_ms() + 10_000,
+        );
+        assert_eq!(
+            state.relaunch_logs.get(&key).map(|e| e.log_file.as_str()),
+            Some("relaunch-2000-bbbbbbbb.log")
+        );
+
+        // Case 1: Recent entry still has older log A -> newer failed relaunch log B wins.
+        let older_recent = InactiveSessionView {
+            project_dir: std::path::PathBuf::from("/tmp/project-fail"),
+            worktree_root: None,
+            project: crate::label::ProjectLabel {
+                name: "MyApp".to_string(),
+                branch: None,
+                folder: "project-fail".to_string(),
+                worktree: false,
+            },
+            show_folder: false,
+            distinct_folder: None,
+            script: None,
+            relaunch: RelaunchSpec::Dev {
+                environment: None,
+                services: Vec::new(),
+                flags: lpm_runner::dev_session::DevRelaunchFlags::default(),
+            },
+            stopped_at_ms: 1_000,
+            exit_code: Some(143),
+            log_file: Some("relaunch-1000-aaaaaaaa.log".to_string()),
+        };
+        assert_eq!(
+            select_inactive_session_log(&older_recent, state.relaunch_logs.get(&key)),
+            Some("relaunch-2000-bbbbbbbb.log")
+        );
+
+        // Case 2: Later terminal run (no log_file, newer stopped_at_ms) must NOT reuse old menu log B.
+        let newer_terminal = InactiveSessionView {
+            stopped_at_ms: now_ms() + 60_000,
+            log_file: None,
+            ..older_recent
+        };
+        assert_eq!(
+            select_inactive_session_log(&newer_terminal, state.relaunch_logs.get(&key)),
+            None
+        );
+
+        // Unsafe log filenames are ignored.
         let other_key: RelaunchKey = (std::path::PathBuf::from("/tmp/project-bad"), false, None);
         state.record_relaunch_log(
             &other_key,
+            1,
             Some(std::path::Path::new(
                 "/tmp/home/sessions/logs/not-relaunch.log",
             )),
+            now_ms(),
         );
-        assert_eq!(state.relaunch_log_for(&other_key), None);
+        assert!(!state.relaunch_logs.contains_key(&other_key));
     }
 
     #[test]
-    fn session_stop_state_tracks_in_flight_stop_and_surfaces_errors() {
+    fn session_stop_defers_tunnel_teardown_until_success_and_timeout_unlocks_row() {
         let id = DevSessionId::try_from("b".repeat(32)).unwrap();
+        let identity: ProcessIdentity = serde_json::from_str("\"macos:42:7\"").unwrap();
+        let controller_key = (4242, identity.clone());
+        let target = StopSessionTarget {
+            id: id.clone(),
+            generation: 1,
+            expected_pid: 4242,
+            expected_identity: identity.clone(),
+            allow_shared_controller: false,
+        };
         let mut state = ViewState {
             phase: PopoverPhase::Shown,
             ..ViewState::default()
         };
-        state
-            .stopping_sessions
-            .insert((id.clone(), 1), std::time::Instant::now());
-        assert!(state.is_stopping_session(&id, 1));
-        assert!(!state.is_stopping_session(&id, 2));
-
-        let (render, refresh, followup) = state.apply_session_stop_finished(
-            &id,
-            1,
-            "Shop",
-            Ok(lpm_runner::dev_session::StopSessionOutcome::Signaled),
+        state.managed_tunnels.insert(
+            id.clone(),
+            (9, ManagedTunnel::starting(id.clone(), 1, true)),
         );
-        assert!(!render);
-        assert!(refresh);
-        assert!(followup);
-        assert!(state.is_stopping_session(&id, 1));
+        state.stopping_sessions.insert(
+            controller_key.clone(),
+            PendingStop {
+                attempt_id: 1,
+                started_at: std::time::Instant::now(),
+                title: "Shop".to_string(),
+            },
+        );
+        assert!(state.is_stopping_controller(4242, &identity));
 
-        let (render, refresh, followup) = state.apply_session_stop_finished(
-            &id,
+        // Failed stop must unlock the button and preserve the live managed tunnel.
+        let err_action = state.apply_session_stop_finished(
+            &target,
             1,
             "Shop",
             Err("Permission denied stopping the session.".to_string()),
         );
-        assert!(render);
-        assert!(refresh);
-        assert!(!followup);
-        assert!(!state.is_stopping_session(&id, 1));
+        assert!(err_action.should_render);
+        assert!(err_action.should_refresh);
+        assert!(!err_action.schedule_followup);
+        assert!(err_action.stop_managed_tunnel_ids.is_empty());
+        assert!(state.managed_tunnels.contains_key(&id));
+        assert!(!state.is_stopping_controller(4242, &identity));
         assert_eq!(
             state.notice.as_deref(),
             Some("Could not stop Shop: Permission denied stopping the session.")
+        );
+
+        // Signaled stop tears down the matching managed tunnel and keeps the row stopping until timeout/exit.
+        state.stopping_sessions.insert(
+            controller_key.clone(),
+            PendingStop {
+                attempt_id: 2,
+                started_at: std::time::Instant::now(),
+                title: "Shop".to_string(),
+            },
+        );
+        let signaled =
+            state.apply_session_stop_finished(&target, 2, "Shop", Ok(StopSessionOutcome::Signaled));
+        assert!(signaled.should_render);
+        assert!(signaled.should_refresh);
+        assert!(signaled.schedule_followup);
+        assert_eq!(signaled.stop_managed_tunnel_ids, vec![id.clone()]);
+        assert!(!state.managed_tunnels.contains_key(&id));
+        assert!(state.stopping_tunnels.contains(&(id, 9)));
+        assert!(state.is_stopping_controller(4242, &identity));
+
+        // Stale timeout for attempt 1 is ignored; timeout for attempt 2 unlocks and surfaces notice.
+        assert!(!state.apply_session_stop_timeout(&controller_key, 1));
+        assert!(state.is_stopping_controller(4242, &identity));
+        assert!(state.apply_session_stop_timeout(&controller_key, 2));
+        assert!(!state.is_stopping_controller(4242, &identity));
+        assert_eq!(
+            state.notice.as_deref(),
+            Some("Shop is still running after SIGTERM.")
         );
     }
 
