@@ -3,9 +3,9 @@
 
 use crate::control::MenuPaths;
 use crate::private_dir::ensure_private_directory;
+use lpm_common::atomic_write::{AtomicWriteOptions, write_file_atomic_with_options};
 use lpm_common::{LpmError, LpmRoot};
 use std::io::{Read as _, Write as _};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -410,30 +410,12 @@ fn write_opt_out_marker(root: &LpmRoot) -> Result<(), LpmError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(LpmError::Io(error)),
     }
-    let parent = path.parent().ok_or_else(|| {
-        LpmError::Sessions(format!("invalid opt-out marker path: {}", path.display()))
-    })?;
-    let temp = parent.join(format!(
-        ".{OPT_OUT_FILE_NAME}.tmp.{}.{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        file.write_all(b"disabled\n")?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, &path)?;
-        Ok(())
-    })();
-    if let Err(error) = write_res {
-        let _ = std::fs::remove_file(&temp);
-        return Err(LpmError::Io(error));
-    }
+    write_file_atomic_with_options(
+        &path,
+        b"disabled\n",
+        AtomicWriteOptions::new().owner_only().sync_file(),
+    )
+    .map_err(LpmError::Io)?;
     Ok(())
 }
 
@@ -500,28 +482,12 @@ fn write_plist_at(
     })?;
     std::fs::create_dir_all(parent).map_err(LpmError::Io)?;
 
-    let temp_name = format!(
-        ".{label}.plist.tmp.{}.{:016x}",
-        std::process::id(),
-        rand::random::<u64>()
-    );
-    let temp_path = parent.join(temp_name);
-    let write_result = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o644))?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp_path, path)?;
-        Ok(())
-    })();
-    if let Err(error) = write_result {
-        let _ = std::fs::remove_file(&temp_path);
-        return Err(LpmError::Io(error));
-    }
+    write_file_atomic_with_options(
+        path,
+        content.as_bytes(),
+        AtomicWriteOptions::new().unix_mode(0o644).sync_file(),
+    )
+    .map_err(LpmError::Io)?;
 
     Ok(true)
 }
@@ -1146,6 +1112,7 @@ fn bootout_in_launchd(label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn default_lpm_home_uses_unsuffixed_label_and_custom_home_is_stable_before_and_after_creation()
