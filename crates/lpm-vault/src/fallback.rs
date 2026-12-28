@@ -66,7 +66,7 @@ struct KeyringNativeDataKeyStore;
 
 impl NativeDataKeyStore for KeyringNativeDataKeyStore {
     fn read_hex_key(&self) -> Result<Option<String>, String> {
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(result) = debug_native_read_override() {
             return result;
         }
@@ -92,7 +92,7 @@ impl NativeDataKeyStore for KeyringNativeDataKeyStore {
     }
 
     fn write_hex_key(&self, hex_key: &str) -> Result<(), String> {
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(error) = debug_native_write_error() {
             return Err(error);
         }
@@ -117,7 +117,7 @@ impl NativeDataKeyStore for KeyringNativeDataKeyStore {
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 fn debug_native_read_override() -> Option<Result<Option<String>, String>> {
     if let Ok(error) = std::env::var("LPM_TEST_VAULT_NATIVE_KEY_READ_ERROR") {
         return Some(Err(error));
@@ -134,7 +134,7 @@ fn debug_native_read_override() -> Option<Result<Option<String>, String>> {
     None
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 fn debug_native_write_error() -> Option<String> {
     std::env::var("LPM_TEST_VAULT_NATIVE_KEY_WRITE_ERROR").ok()
 }
@@ -2371,11 +2371,29 @@ pub(crate) mod tests {
 
     #[test]
     fn decrypt_invalid_format() {
+        let err = decrypt_encoded_with_key("test-vault", "not-valid-format", &[0x5a; 32])
+            .expect_err("malformed ciphertext must fail");
+        assert!(err.contains("invalid encrypted format"), "{err}");
+    }
+
+    #[test]
+    fn keyring_native_data_key_store_panics_in_unit_tests_without_override() {
         with_temp_vault_home(|_| {
-            let store = FakeNativeDataKeyStore::default();
-            let err = decrypt_with_store("test-vault", "not-valid-format", &store)
-                .expect_err("malformed ciphertext must fail");
-            assert!(err.contains("invalid encrypted format"), "{err}");
+            let read_panic = std::panic::catch_unwind(|| {
+                let _ = KeyringNativeDataKeyStore.read_hex_key();
+            });
+            assert!(
+                read_panic.is_err(),
+                "read_hex_key must fail fast in unit tests instead of calling the real OS keyring"
+            );
+
+            let write_panic = std::panic::catch_unwind(|| {
+                let _ = KeyringNativeDataKeyStore.write_hex_key(&hex::encode([0x11u8; 32]));
+            });
+            assert!(
+                write_panic.is_err(),
+                "write_hex_key must fail fast in unit tests instead of calling the real OS keyring"
+            );
         });
     }
 

@@ -1,10 +1,7 @@
 //! **Tier placement: cli-binary.** Justification class:
-//! **parser/schema corpus**. This file walks up the workspace tree from
-//! `CARGO_MANIFEST_DIR` to find public schema directories and diffs them
-//! against the binary's current schema output. Direct schema-source
-//! comparison anchors on `lpm-cli`'s manifest dir; the workflow tier's
-//! project-isolated `TempProject` would obscure the schema location instead
-//! of using it.
+//! **parser/schema corpus**. This file invokes the shipped `lpm-rs` binary's
+//! `schema` subcommand, validates the emitted JSON Schemas, and optionally
+//! diffs them against an explicit public schema directory (`LPM_SCHEMAS_PUBLIC_DIR`).
 //!
 //! Drift guard between the rust-client schema source-of-truth and the
 //! static copies served from public schema URLs.
@@ -14,6 +11,7 @@
 //! ```bash
 //! lpm schema lpm.json        -o public/schemas/lpm.json
 //! lpm schema lpm.config.json -o public/schemas/lpm.config.json
+//! lpm schema lpm.toml        -o public/schemas/lpm.toml.json
 //! ```
 //!
 //! and commit the diff alongside the rust-client change. Done in lockstep so
@@ -29,15 +27,17 @@
 //! Resolution order:
 //!
 //! 1. `LPM_SCHEMAS_PUBLIC_DIR=<path>` — explicit path. **Hard-fails**
-//!    when the path doesn't exist, and enforces byte-for-byte sync against
-//!    the public copies in `<path>`.
+//!    when the path is empty or doesn't exist, and enforces exact line-by-line
+//!    sync (ignoring trailing whitespace) against the public copies in `<path>`.
 //! 2. `LPM_SCHEMAS_PUBLIC_DIR=skip` — explicit opt-out, with a stderr
 //!    note.
 //! 3. Unset — validates that `lpm schema <kind>` emits valid, compiling
 //!    JSON Schema and skips cross-repo comparison with a stderr note.
 
+mod common;
+
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use jsonschema::Validator;
 
@@ -51,25 +51,25 @@ enum Located {
     /// Skip cross-repo comparison with a stderr note. Test still validates
     /// that `lpm schema <kind>` emits a valid JSON Schema.
     Skipped(String),
-    /// Path was set explicitly but doesn't exist on disk.
+    /// Path was set explicitly but is empty or doesn't exist on disk.
     /// Hard fail; the user asked for enforcement and we can't deliver.
     ExplicitMissing(PathBuf),
 }
 
-fn locate_public_schemas_dir_from(explicit: Option<String>) -> Located {
+fn locate_public_schemas_dir_from(explicit: Option<OsString>) -> Located {
     match explicit {
         Some(value) if value == SKIP_SENTINEL => Located::Skipped(format!(
             "LPM_SCHEMAS_PUBLIC_DIR={SKIP_SENTINEL} (explicit opt-out)"
         )),
-        Some(value) if !value.is_empty() => {
+        Some(value) => {
             let path = PathBuf::from(value);
-            if path.is_dir() {
+            if !path.as_os_str().is_empty() && path.is_dir() {
                 Located::Found(path)
             } else {
                 Located::ExplicitMissing(path)
             }
         }
-        _ => Located::Skipped(
+        None => Located::Skipped(
             "LPM_SCHEMAS_PUBLIC_DIR is not set; skipping cross-repo public schema sync. \
              Set LPM_SCHEMAS_PUBLIC_DIR=<path> to enforce."
                 .into(),
@@ -78,15 +78,14 @@ fn locate_public_schemas_dir_from(explicit: Option<String>) -> Located {
 }
 
 fn locate_public_schemas_dir() -> Located {
-    locate_public_schemas_dir_from(std::env::var("LPM_SCHEMAS_PUBLIC_DIR").ok())
+    locate_public_schemas_dir_from(std::env::var_os("LPM_SCHEMAS_PUBLIC_DIR"))
 }
 
 fn render_canonical(kind: &str) -> String {
-    // Build the binary on demand (assert_cmd's pattern). Cheap when the
-    // workspace is already built; correct when it isn't.
-    let bin = env!("CARGO_BIN_EXE_lpm-rs");
-    let output = Command::new(bin)
-        .args(["schema", kind])
+    let temp = tempfile::tempdir().expect("create isolated schema tempdir");
+    let lpm_home = temp.path().join("lpm-home");
+    std::fs::create_dir_all(&lpm_home).expect("create isolated LPM_HOME");
+    let output = common::lpm_command(temp.path(), &lpm_home, None, &["schema", kind])
         .output()
         .unwrap_or_else(|e| panic!("could not invoke `lpm schema {kind}`: {e}"));
     assert!(
@@ -161,23 +160,23 @@ fn public_schema_sync_requires_explicit_env_var_and_checks_exact_match() {
         locate_public_schemas_dir_from(None),
         Located::Skipped(_)
     ));
+    assert_eq!(
+        locate_public_schemas_dir_from(Some(OsString::new())),
+        Located::ExplicitMissing(PathBuf::new())
+    );
     assert!(matches!(
-        locate_public_schemas_dir_from(Some(String::new())),
-        Located::Skipped(_)
-    ));
-    assert!(matches!(
-        locate_public_schemas_dir_from(Some(SKIP_SENTINEL.to_owned())),
+        locate_public_schemas_dir_from(Some(OsString::from(SKIP_SENTINEL))),
         Located::Skipped(_)
     ));
 
     let temp = tempfile::tempdir().expect("tempdir");
     let missing = temp.path().join("does-not-exist");
     assert_eq!(
-        locate_public_schemas_dir_from(Some(missing.display().to_string())),
+        locate_public_schemas_dir_from(Some(missing.as_os_str().to_os_string())),
         Located::ExplicitMissing(missing)
     );
     assert_eq!(
-        locate_public_schemas_dir_from(Some(temp.path().display().to_string())),
+        locate_public_schemas_dir_from(Some(temp.path().as_os_str().to_os_string())),
         Located::Found(temp.path().to_path_buf())
     );
 

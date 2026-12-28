@@ -15,9 +15,9 @@
 //! Both schemas are served canonically at
 //! `https://cli.lpm.dev/schemas/<name>.json` for editor auto-discovery.
 //! `https://lpm.dev/schemas/<name>.json` remains a compatibility alias.
-//! The drift-guard test in `tests/schema_drift.rs` diffs the emitted
-//! bytes against checked-in public copies so the repos cannot silently
-//! diverge.
+//! The drift-guard test in `tests/schema_drift.rs` validates the emitted
+//! JSON Schemas on every run and diffs them against checked-in public copies
+//! when `LPM_SCHEMAS_PUBLIC_DIR=<path>` is set.
 //!
 //! Output format:
 //! - `--out <path>` writes pretty-printed JSON to the file.
