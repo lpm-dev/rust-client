@@ -62,6 +62,13 @@ const AUDITED_NON_PIPED_OUTPUT_STDIO_EXCEPTIONS: &[(&str, &str)] = &[
         "crates/lpm-cli-core/src/swift_manifest/tool_output.rs",
         "run_forwarding_output_to",
     ),
+    // Detached menubar session relaunch clears env (no Vault env) and redirects
+    // `lpm`'s own outer stdout/stderr to an owner-only `0o600` log file; the
+    // spawned `lpm` CLI handles Vault env loading and child output masking.
+    (
+        "crates/lpm-sessions/src/relaunch.rs",
+        "spawn_session_detached",
+    ),
 ];
 
 const AUDITED_SANDBOX_STDIN_INHERIT_EXCEPTIONS: &[(&str, &str)] = &[
