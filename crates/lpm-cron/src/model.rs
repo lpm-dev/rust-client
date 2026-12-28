@@ -402,10 +402,23 @@ mod tests {
         };
 
         // Append two tied older records in reverse rank order (10608-1000 before 10608-999),
-        // followed by 9 newer records, plus one foreign-job_id record that must be ignored.
+        // followed by 9 newer records, plus a foreign-job_id record written directly into
+        // `<job_id>.jsonl` that must be ignored by the per-job filter.
         crate::append_run_record(&store.runs_dir(), &mk("10608-1000", 10_608, &job_id)).unwrap();
         crate::append_run_record(&store.runs_dir(), &mk("10608-999", 10_608, &job_id)).unwrap();
-        crate::append_run_record(&store.runs_dir(), &mk("19999-1", 19_999, "wrong-job")).unwrap();
+        {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(store.runs_dir().join(format!("{job_id}.jsonl")))
+                .unwrap();
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&mk("19999-1", 19_999, "wrong-job")).unwrap()
+            )
+            .unwrap();
+        }
         for idx in 1..=9_i64 {
             crate::append_run_record(
                 &store.runs_dir(),
