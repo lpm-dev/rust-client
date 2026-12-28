@@ -119,29 +119,7 @@ impl CronTabSnapshot {
 /// Returns `true` for statuses that represent an executed/attempted run rather
 /// than a skipped scheduling slot.
 pub fn is_completed_run_status(status: RunStatus) -> bool {
-    match status {
-        RunStatus::Succeeded
-        | RunStatus::Failed
-        | RunStatus::TimedOut
-        | RunStatus::Replaced
-        | RunStatus::SecretsLocked
-        | RunStatus::EnvUnresolvable
-        | RunStatus::SpawnFailed => true,
-        RunStatus::SkippedOverlap
-        | RunStatus::SkippedProjectMissing
-        | RunStatus::SkippedNeedsApproval => false,
-    }
-}
-
-/// Parses `<timestamp>-<pid>` run IDs numerically for deterministic tie-breaking
-/// when two runs finish in the same second, falling back to lexicographic order.
-fn run_id_sort_key(run_id: &str) -> (u64, u64, &str) {
-    if let Some((a, b)) = run_id.split_once('-')
-        && let (Ok(ts), Ok(seq)) = (a.parse::<u64>(), b.parse::<u64>())
-    {
-        return (ts, seq, run_id);
-    }
-    (0, 0, run_id)
+    status.is_completed()
 }
 
 fn job_relative_status_text(job: &CronJobItem, observed_at_utc: i64) -> Option<String> {
@@ -236,19 +214,8 @@ pub fn load_crons_snapshot(
         });
     }
 
-    raw_recent
-        .retain(|run| is_completed_run_status(run.status) && job_meta.contains_key(&run.job_id));
-    raw_recent.sort_by(|a, b| {
-        b.ended_at_utc
-            .min(now_utc)
-            .cmp(&a.ended_at_utc.min(now_utc))
-            .then_with(|| {
-                b.started_at_utc
-                    .min(now_utc)
-                    .cmp(&a.started_at_utc.min(now_utc))
-            })
-            .then_with(|| run_id_sort_key(&b.run_id).cmp(&run_id_sort_key(&a.run_id)))
-    });
+    raw_recent.retain(|run| run.status.is_completed() && job_meta.contains_key(&run.job_id));
+    raw_recent.sort_by(|a, b| a.cmp_recent_desc(b, now_utc));
     raw_recent.truncate(MAX_RECENT_COMPLETED_CRONS);
 
     let recent_runs = raw_recent
@@ -1549,5 +1516,62 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(3))
             .expect("reaper thread must notify after child exits");
+    }
+
+    #[test]
+    fn recent_cron_ordering_clamps_future_timestamps_to_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path());
+        let store = CronStore::new(root.root());
+        let now_utc = 20_000_i64;
+        let job = lpm_cron::CronJob::new(
+            "sync".to_string(),
+            JobScope::Global,
+            "@hourly".to_string(),
+            None,
+            lpm_cron::CronTarget::Script {
+                name: "sync".into(),
+                args: vec![],
+            },
+            now_utc,
+        )
+        .unwrap();
+        let job_id = job.id.clone();
+        store
+            .update_registry(now_utc, |reg| {
+                reg.jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+
+        let mk = |run_id: &str, started_at_utc: i64, ended_at_utc: i64| lpm_cron::RunRecord {
+            run_id: run_id.to_string(),
+            job_id: job_id.clone(),
+            slot_utc: started_at_utc,
+            started_at_utc,
+            ended_at_utc,
+            duration_ms: 0,
+            exit_code: Some(0),
+            signal: None,
+            status: RunStatus::Succeeded,
+            trigger: RunTrigger::Schedule,
+            log_file: None,
+            message: None,
+            lpm_version: "0.91.0".to_string(),
+        };
+
+        // Far-future timestamp clamps to now_utc, so a current-time run with a
+        // higher numeric run_id ranks ahead of it instead of being permanently buried.
+        lpm_cron::append_run_record(
+            &store.runs_dir(),
+            &mk("20000-1", now_utc + 86_400, now_utc + 86_400),
+        )
+        .unwrap();
+        lpm_cron::append_run_record(&store.runs_dir(), &mk("20000-2", now_utc, now_utc)).unwrap();
+
+        let mut labels = LabelCache::default();
+        let snap = load_crons_snapshot(&root, &mut labels, now_utc).unwrap();
+        let ids: Vec<&str> = snap.recent_runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["20000-2", "20000-1"]);
     }
 }

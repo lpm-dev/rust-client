@@ -445,6 +445,7 @@ struct ViewState {
     cron_log: Option<CronLogViewState>,
     cron_log_request_id: u64,
     recent_crons_expanded: bool,
+    scroll_recent_crons_to_bottom: bool,
     profile: Option<ProfileSnapshot>,
     profile_was_disk_cached: bool,
     profile_error: Option<String>,
@@ -3162,27 +3163,12 @@ impl Controller {
                 self.render();
             }
             RowAction::ToggleRecentCrons => {
-                let expanded = {
+                {
                     let mut state = self.ivars().state.borrow_mut();
                     state.recent_crons_expanded = !state.recent_crons_expanded;
-                    state.recent_crons_expanded
-                };
-                self.render();
-                if expanded
-                    && let Some(ui) = self.ivars().ui.borrow().as_ref()
-                    && let Some(scroll) = ui.scroll.borrow().as_ref()
-                    && let Some(doc) = scroll.documentView()
-                {
-                    let doc_height = doc.frame().size.height;
-                    let visible_height = scroll.contentView().bounds().size.height;
-                    if doc_height > visible_height {
-                        let target_y = (doc_height - visible_height).max(0.0);
-                        scroll
-                            .contentView()
-                            .scrollToPoint(NSPoint::new(0.0, target_y));
-                        scroll.reflectScrolledClipView(&scroll.contentView());
-                    }
+                    state.scroll_recent_crons_to_bottom = state.recent_crons_expanded;
                 }
+                self.render();
             }
             RowAction::RevealCronLog { job_id, log_file } => {
                 if self
@@ -3625,6 +3611,8 @@ impl Controller {
             .cron_log
             .as_mut()
             .is_some_and(|log| std::mem::take(&mut log.scroll_to_bottom));
+        let scroll_to_bottom =
+            scroll_log_to_bottom || std::mem::take(&mut state.scroll_recent_crons_to_bottom);
         let mut builder = ViewBuilder {
             mtm,
             target: self,
@@ -3633,7 +3621,7 @@ impl Controller {
             summary: None,
             refresh_button: None,
             scroll: None,
-            scroll_to_bottom: scroll_log_to_bottom,
+            scroll_to_bottom,
             live_tunnels: HashMap::new(),
             scroller_style: NSScroller::preferredScrollerStyle(mtm),
             row_width: LINE_WIDTH,
@@ -6115,7 +6103,7 @@ impl ViewBuilder<'_> {
         action: RowAction,
     ) -> Retained<NSButton> {
         let tag = self.register(action);
-        let image = cached_system_symbol(sf_symbol, description)
+        let image = cached_system_symbol(sf_symbol)
             .or_else(|| icon_image(fallback_icon, icon_size, description));
         let button = match image {
             // SAFETY: the target implements rowAction: and outlives the button.
@@ -7095,7 +7083,7 @@ fn cron_icon_tile(
     as_view(&tile)
 }
 
-fn cached_system_symbol(sf_symbol: &str, description: &str) -> Option<Retained<NSImage>> {
+fn cached_system_symbol(sf_symbol: &str) -> Option<Retained<NSImage>> {
     let key = (format!("sf:{sf_symbol}"), 0u16);
     SYMBOLS.with(|symbols| {
         symbols
@@ -7104,7 +7092,7 @@ fn cached_system_symbol(sf_symbol: &str, description: &str) -> Option<Retained<N
             .or_insert_with(|| {
                 let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
                     &NSString::from_str(sf_symbol),
-                    Some(&NSString::from_str(description)),
+                    None,
                 )?;
                 image.setTemplate(true);
                 Some(image)
@@ -8909,21 +8897,39 @@ mod tests {
             ("check-circle", "Succeeded", true, false, false)
         );
         assert_eq!(
+            recent_run_icon_spec(RunStatus::Failed),
+            ("x-circle", "Failed", false, false, true)
+        );
+        assert_eq!(
             recent_run_icon_spec(RunStatus::TimedOut),
             ("warning-circle", "Timed out", false, true, false)
         );
         assert_eq!(
-            recent_run_icon_spec(RunStatus::SpawnFailed),
-            ("x-circle", "Failed to start", false, false, true)
+            recent_run_icon_spec(RunStatus::Replaced),
+            ("arrows-clockwise", "Replaced", false, false, false)
         );
         assert_eq!(
             recent_run_icon_spec(RunStatus::SecretsLocked),
             ("x-circle", "Secrets locked", false, false, true)
         );
         assert_eq!(
-            recent_run_icon_spec(RunStatus::Replaced),
-            ("arrows-clockwise", "Replaced", false, false, false)
+            recent_run_icon_spec(RunStatus::EnvUnresolvable),
+            ("x-circle", "Environment error", false, false, true)
         );
+        assert_eq!(
+            recent_run_icon_spec(RunStatus::SpawnFailed),
+            ("x-circle", "Failed to start", false, false, true)
+        );
+        for skipped in [
+            RunStatus::SkippedOverlap,
+            RunStatus::SkippedProjectMissing,
+            RunStatus::SkippedNeedsApproval,
+        ] {
+            assert_eq!(
+                recent_run_icon_spec(skipped),
+                ("clock", "Skipped", false, false, false)
+            );
+        }
 
         let base_run = RecentCronRun {
             run_id: "r1".to_string(),

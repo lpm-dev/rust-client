@@ -104,21 +104,6 @@ pub fn build_snapshot_from_registry(
     Ok(snapshot)
 }
 
-fn is_completed_run_status(status: crate::RunStatus) -> bool {
-    match status {
-        crate::RunStatus::Succeeded
-        | crate::RunStatus::Failed
-        | crate::RunStatus::TimedOut
-        | crate::RunStatus::Replaced
-        | crate::RunStatus::SecretsLocked
-        | crate::RunStatus::EnvUnresolvable
-        | crate::RunStatus::SpawnFailed => true,
-        crate::RunStatus::SkippedOverlap
-        | crate::RunStatus::SkippedProjectMissing
-        | crate::RunStatus::SkippedNeedsApproval => false,
-    }
-}
-
 fn build_snapshot_from_registry_with_recent(
     store: &CronStore,
     registry: &CronRegistry,
@@ -166,16 +151,13 @@ fn build_snapshot_from_registry_with_recent(
         let history = read_recent_runs(&runs_dir, &job.id, read_limit).unwrap_or_default();
         let last_run = history.last().cloned();
         if recent_per_job > 0 {
-            let mut taken = 0usize;
-            for run in history.into_iter().rev() {
-                if is_completed_run_status(run.status) {
-                    recent_runs.push(run);
-                    taken += 1;
-                    if taken >= recent_per_job {
-                        break;
-                    }
-                }
-            }
+            let mut job_recent: Vec<RunRecord> = history
+                .into_iter()
+                .filter(|run| run.status.is_completed() && run.job_id == job.id)
+                .collect();
+            job_recent.sort_by(|a, b| a.cmp_recent_desc(b, now_utc));
+            job_recent.truncate(recent_per_job);
+            recent_runs.extend(job_recent);
         }
 
         let project_missing = match &job.scope {
@@ -376,5 +358,69 @@ mod tests {
             .unwrap();
         let snap = build_snapshot(&store, None, 1000, &TimeZone::UTC).unwrap();
         assert_eq!(snap.jobs[0].state, JobHealthState::ProjectMissing);
+    }
+
+    #[test]
+    fn per_job_recent_cutoff_applies_global_timestamp_and_numeric_pid_ordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CronStore::new(dir.path());
+        let now = 20_000_i64;
+        let job = CronJob::new(
+            "sync".to_string(),
+            JobScope::Global,
+            "@hourly".to_string(),
+            None,
+            CronTarget::Script {
+                name: "sync".into(),
+                args: vec![],
+            },
+            now,
+        )
+        .unwrap();
+        let job_id = job.id.clone();
+        store
+            .update_registry(now, |reg| {
+                reg.jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+
+        let mk = |run_id: &str, ended_at: i64, record_job_id: &str| RunRecord {
+            run_id: run_id.to_string(),
+            job_id: record_job_id.to_string(),
+            slot_utc: ended_at - 5,
+            started_at_utc: ended_at - 5,
+            ended_at_utc: ended_at,
+            duration_ms: 5_000,
+            exit_code: Some(0),
+            signal: None,
+            status: crate::RunStatus::Succeeded,
+            trigger: crate::RunTrigger::Schedule,
+            log_file: None,
+            message: None,
+            lpm_version: "0.91.0".to_string(),
+        };
+
+        // Append two tied older records in reverse rank order (10608-1000 before 10608-999),
+        // followed by 9 newer records, plus one foreign-job_id record that must be ignored.
+        crate::append_run_record(&store.runs_dir(), &mk("10608-1000", 10_608, &job_id)).unwrap();
+        crate::append_run_record(&store.runs_dir(), &mk("10608-999", 10_608, &job_id)).unwrap();
+        crate::append_run_record(&store.runs_dir(), &mk("19999-1", 19_999, "wrong-job")).unwrap();
+        for idx in 1..=9_i64 {
+            crate::append_run_record(
+                &store.runs_dir(),
+                &mk(&format!("{}-1", 11_000 + idx), 11_000 + idx, &job_id),
+            )
+            .unwrap();
+        }
+
+        let (_, recent) =
+            build_snapshot_with_recent_runs(&store, None, now, &TimeZone::UTC, 10).unwrap();
+        let ids: Vec<&str> = recent.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids.len(), 10);
+        assert!(ids.contains(&"10608-1000"));
+        assert!(!ids.contains(&"10608-999"));
+        assert!(!ids.contains(&"19999-1"));
+        assert_eq!(ids[9], "10608-1000");
     }
 }
