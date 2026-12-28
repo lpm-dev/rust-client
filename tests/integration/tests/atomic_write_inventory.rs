@@ -287,8 +287,16 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "restores directories owned by the skill removal transaction",
     ),
     (
+        "crates/lpm-cli-core/src/commands/add/shadcn/adapter.rs::rename_case_only_with_rollback",
+        "renames an existing regular file in place only after verifying both paths alias the exact same inode, with fingerprint-guarded rollback",
+    ),
+    (
         "crates/lpm-cli-core/src/commands/skills/package.rs::materialize",
         "writes are inside an exclusively created temporary directory that is published as a directory transaction",
+    ),
+    (
+        "crates/lpm-cli-core/src/commands/skills/package.rs::restore_locked",
+        "stages previous skill files inside an exclusively created temporary directory before swapping the package skill directory back under lock",
     ),
     (
         "crates/lpm-cli-approval/src/security_approval/signed_store.rs::quarantine_security_state_file",

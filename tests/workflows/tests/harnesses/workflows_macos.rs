@@ -1,6 +1,8 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+#[path = "../add_shadcn.rs"]
+mod add_shadcn;
 #[path = "../check_typescript.rs"]
 mod check_typescript;
 #[path = "../config.rs"]

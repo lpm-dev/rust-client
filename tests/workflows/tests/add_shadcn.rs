@@ -4254,6 +4254,7 @@ async fn shadcn_unicode_case_only_rename_deleted_backup_migration_and_failed_ins
         .success();
     std::fs::remove_file(project_del.path().join("src/components/ui/Button.tsx")).unwrap();
 
+    let case_insensitive_del = lpm_common::project_git::directory_ignores_case(project_del.path());
     let dry_out = lpm(&project_del)
         .args([
             "add",
@@ -4268,10 +4269,18 @@ async fn shadcn_unicode_case_only_rename_deleted_backup_migration_and_failed_ins
         .unwrap();
     assert!(dry_out.status.success());
     let dry_json: serde_json::Value = serde_json::from_slice(&dry_out.stdout).unwrap();
-    assert!(
-        dry_json["stale_files"].as_array().is_none_or(Vec::is_empty),
-        "dry-run must not report deleted pre-rename Button.tsx as stale: {dry_json}"
-    );
+    if case_insensitive_del {
+        assert!(
+            dry_json["stale_files"].as_array().is_none_or(Vec::is_empty),
+            "dry-run must not report deleted pre-rename Button.tsx as stale: {dry_json}"
+        );
+    } else {
+        assert_eq!(
+            dry_json["stale_files"],
+            json!([{"path": "src/components/ui/Button.tsx", "action": "restore"}]),
+            "on case-sensitive filesystems, Button.tsx and button.tsx are distinct files: {dry_json}"
+        );
+    }
 
     lpm(&project_del)
         .args(["add", &del_url, "--yes", "--no-install-deps", "--no-skills"])
@@ -4281,15 +4290,25 @@ async fn shadcn_unicode_case_only_rename_deleted_backup_migration_and_failed_ins
         project_del.read_file("src/components/ui/button.tsx"),
         "export const B = 2;\n"
     );
-    // Removing must restore the original pre-`--force` user file from the migrated backup.
+    // Removing must restore the original pre-`--force` user file (at button.tsx
+    // on case-insensitive FS after backup migration, or already restored at
+    // Button.tsx on case-sensitive FS).
     lpm(&project_del)
         .args(["remove", &del_url])
         .assert()
         .success();
-    assert_eq!(
-        project_del.read_file("src/components/ui/button.tsx"),
-        "export const UserOrig = 1;\n"
-    );
+    if case_insensitive_del {
+        assert_eq!(
+            project_del.read_file("src/components/ui/button.tsx"),
+            "export const UserOrig = 1;\n"
+        );
+    } else {
+        assert!(!project_del.file_exists("src/components/ui/button.tsx"));
+        assert_eq!(
+            project_del.read_file("src/components/ui/Button.tsx"),
+            "export const UserOrig = 1;\n"
+        );
+    }
 
     // 3. Failed dependency install during case-only rename rolls back BOTH bytes AND filename casing.
     let npm_server = MockServer::start().await;
@@ -4720,11 +4739,23 @@ async fn shadcn_locally_renamed_case_alias_hard_links_and_nfc_nfd_renames_behave
         .args(["remove", &nfc_url])
         .assert()
         .success();
-    assert_eq!(
-        project_nfc.read_file("src/components/ui/cafe\u{0301}.tsx"),
-        "export const OriginalUser = 1;\n",
-        "removing NFC->NFD migrated overwrite must restore user original"
-    );
+    if cfg!(target_os = "macos") {
+        assert_eq!(
+            project_nfc.read_file("src/components/ui/cafe\u{0301}.tsx"),
+            "export const OriginalUser = 1;\n",
+            "removing NFC->NFD migrated overwrite must restore user original"
+        );
+    } else {
+        // On byte-exact filesystems (Linux/Windows), NFC and NFD are distinct
+        // filenames: updating restores the overwritten NFC original while
+        // creating the NFD file, and removing deletes the NFD file.
+        assert!(!project_nfc.file_exists("src/components/ui/cafe\u{0301}.tsx"));
+        assert_eq!(
+            project_nfc.read_file("src/components/ui/caf\u{00e9}.tsx"),
+            "export const OriginalUser = 1;\n",
+            "user original NFC file must remain restored after removing NFD item"
+        );
+    }
 
     // Case 4: Intra-item NFC + NFD collision is rejected before writing.
     let collide_out = lpm(&project_nfc)

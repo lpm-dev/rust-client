@@ -1781,8 +1781,12 @@ mod tests {
     #[test]
     fn skill_versions_reject_an_unknown_schema_or_field() {
         let dir = tempdir().unwrap();
+        let future_schema = format!(
+            r#"{{"schemaVersion":{},"packages":{{}}}}"#,
+            SCHEMA_VERSION + 1
+        );
         for record in [
-            r#"{"schemaVersion":5,"packages":{}}"#,
+            future_schema.as_str(),
             r#"{"schemaVersion":1,"packages":{"p":{"version":"1.0.0","skils":"o.p"}}}"#,
         ] {
             std::fs::write(dir.path().join(FILENAME), record).unwrap();
