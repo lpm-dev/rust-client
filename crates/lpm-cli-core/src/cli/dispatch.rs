@@ -1052,6 +1052,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 active_registry,
                 || {
                     lpm_runner::script::set_skip_env_validation(args.no_env_check);
+                    lpm_runner::script::set_skip_verify_deps(args.no_verify_deps);
                     if cwd != invocation_dir && !cli.json {
                         crate::install_ui::phase_untrusted(&format!(
                             "Using the project at {} (nearest package.json or lpm.json).",
@@ -3565,6 +3566,7 @@ async fn async_main(
                 announce_stripped_inherited_env_once(cli.json);
             }
             lpm_runner::script::set_skip_env_validation(no_env_check);
+            lpm_runner::script::set_skip_verify_deps(no_verify_deps);
             let invocation_dir = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let workspace_mode = all || !filter.is_empty() || !filter_prod.is_empty() || affected;
             // Scripts run in their package's directory, as npm runs them; a
@@ -3707,6 +3709,7 @@ async fn async_main(
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
             announce_stripped_inherited_env_once(cli.json);
             lpm_runner::script::set_skip_env_validation(no_env_check);
+            lpm_runner::script::set_skip_verify_deps(no_verify_deps);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             commands::run::check_file_target_within_focus(&cwd, &file)?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
@@ -4689,6 +4692,7 @@ async fn async_main(
             // Auto-detect tunnel from lpm.json if not explicitly set.
             // Track the source for the startup banner.
             let domain_from_cli = domain.is_some();
+            let tunnel_explicit = (tunnel || domain_from_cli) && !no_tunnel;
             let tunnel_domain = domain.clone().or_else(|| {
                 lpm_config
                     .as_ref()
@@ -4706,6 +4710,7 @@ async fn async_main(
             };
             let tunnel = (tunnel || tunnel_domain.is_some()) && !no_tunnel;
             // Auto-detect HTTPS from lpm.json if not explicitly set via --https flag
+            let https_explicit = https && !no_https;
             let https_from_config = lpm_config.as_ref().and_then(|c| c.https).unwrap_or(false);
             let https = (https || https_from_config) && !no_https;
 
@@ -4745,6 +4750,8 @@ async fn async_main(
                     no_https,
                     no_env_check,
                     scrub_env,
+                    tunnel_explicit,
+                    https_explicit,
                     json_output: cli.json,
                 },
                 quiet,

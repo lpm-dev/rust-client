@@ -571,8 +571,37 @@ pub fn snapshot_with_labels(root: &LpmRoot, labels: &mut LabelCache) -> Result<S
 /// `labels` keeps checkout labels between snapshots, so a long-lived viewer
 /// rereads only the checkouts that changed.
 pub fn snapshot_and_prune(root: &LpmRoot, labels: &mut LabelCache) -> Result<Snapshot, LpmError> {
+    let (snapshot, _) = snapshot_and_prune_with_pids(root, labels)?;
+    Ok(snapshot)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn snapshot_and_prune_with_pids(
+    root: &LpmRoot,
+    labels: &mut LabelCache,
+) -> Result<(Snapshot, HashSet<u32>), LpmError> {
+    snapshot_and_prune_with_pids_inner(root, labels)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn snapshot_and_prune_with_pids(
+    root: &LpmRoot,
+    labels: &mut LabelCache,
+) -> Result<(Snapshot, HashSet<u32>), LpmError> {
+    snapshot_and_prune_with_pids_inner(root, labels)
+}
+
+fn snapshot_and_prune_with_pids_inner(
+    root: &LpmRoot,
+    labels: &mut LabelCache,
+) -> Result<(Snapshot, HashSet<u32>), LpmError> {
     // Observed after the prune, which may put a set-aside live record back.
     let (observation, stale) = lpm_runner::dev_session::observe_and_prune_sessions(root)?;
+    let active_lpm_pids: HashSet<u32> = observation
+        .sessions()
+        .iter()
+        .map(|observed| observed.session().lpm_pid)
+        .collect();
     let now = now_ms();
     let mut snapshot = snapshot_from(
         &observation,
@@ -585,7 +614,7 @@ pub fn snapshot_and_prune(root: &LpmRoot, labels: &mut LabelCache) -> Result<Sna
     snapshot.inactive = build_inactive_views(&snapshot.sessions, recent, |project_dir| {
         labels.label(project_dir)
     });
-    Ok(snapshot)
+    Ok((snapshot, active_lpm_pids))
 }
 
 fn build_inactive_views(
@@ -1721,6 +1750,7 @@ mod tests {
                     environment: None,
                     scrub_env: false,
                     no_env_check: false,
+                    no_verify_deps: false,
                     has_extra_args: false,
                     launch_path: None,
                 },

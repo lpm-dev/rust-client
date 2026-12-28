@@ -1404,6 +1404,8 @@ pub struct DevDepsCheckFlags {
     pub no_https: bool,
     pub no_env_check: bool,
     pub scrub_env: bool,
+    pub tunnel_explicit: bool,
+    pub https_explicit: bool,
     pub json_output: bool,
 }
 
@@ -1501,12 +1503,12 @@ pub async fn run(
         }
     }
     let has_services = lpm_config.as_ref().is_some_and(|c| !c.services.is_empty());
-    let tunnel_explicit = tunnel && matches!(tunnel_source, Some("--tunnel") | Some("--domain"));
     let relaunch_flags = lpm_runner::dev_session::DevRelaunchFlags {
         tunnel,
-        tunnel_explicit,
+        tunnel_explicit: tunnel && deps_flags.tunnel_explicit,
         tunnel_auth: tunnel && tunnel_auth,
         https,
+        https_explicit: https && deps_flags.https_explicit,
         no_https: deps_flags.no_https,
         network,
         scrub_env: deps_flags.scrub_env,

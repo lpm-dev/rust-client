@@ -27,8 +27,15 @@ const PATH_END_MARKER: &str = "__LPM_PATH_END__";
 const DEFAULT_SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
 
 enum CachedPathProbe {
-    Resolved { value: String, probed_at: Instant },
-    Fallback { value: String, failed_at: Instant },
+    Resolved {
+        value: String,
+        probed_at: Instant,
+        retry_after: Option<Instant>,
+    },
+    Fallback {
+        value: String,
+        failed_at: Instant,
+    },
 }
 
 static CACHED_LOGIN_PATH: Mutex<Option<CachedPathProbe>> = Mutex::new(None);
@@ -38,7 +45,10 @@ static CACHED_LOGIN_PATH: Mutex<Option<CachedPathProbe>> = Mutex::new(None);
 pub enum RelaunchSpawnOutcome {
     /// The child is still running; the background reaper thread will invoke
     /// `on_exit` when it terminates.
-    Running { log_path: Option<PathBuf> },
+    Running {
+        child_pid: u32,
+        log_path: Option<PathBuf>,
+    },
     /// The child exited cleanly during the early probe window (`on_exit` is
     /// not invoked).
     ExitedCleanly { log_path: Option<PathBuf> },
@@ -140,7 +150,7 @@ pub fn build_relaunch_args(spec: &RelaunchSpec) -> Result<Vec<String>, String> {
             }
             if flags.no_https {
                 args.push("--no-https".to_string());
-            } else if flags.https {
+            } else if flags.https_explicit {
                 args.push("--https".to_string());
             }
             if flags.network {
@@ -180,6 +190,7 @@ pub fn build_relaunch_args(spec: &RelaunchSpec) -> Result<Vec<String>, String> {
             environment,
             scrub_env,
             no_env_check,
+            no_verify_deps,
             ..
         } => {
             let mut args = vec!["run".to_string()];
@@ -192,6 +203,9 @@ pub fn build_relaunch_args(spec: &RelaunchSpec) -> Result<Vec<String>, String> {
             }
             if *no_env_check {
                 args.push("--no-env-check".to_string());
+            }
+            if *no_verify_deps {
+                args.push("--no-verify-deps".to_string());
             }
             args.push(script.clone());
             Ok(args)
@@ -282,25 +296,21 @@ fn open_validated_project_dir(project_dir: &Path) -> Result<(PathBuf, OwnedFd), 
 }
 
 fn dir_fd_contains_regular_manifest(dir_fd: RawFd, name: &std::ffi::CStr) -> bool {
-    // SAFETY: `dir_fd` is an open directory fd and `name` is a static C string.
-    let raw = unsafe {
-        libc::openat(
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `dir_fd` is an open directory fd, `name` is a static C string, and
+    // `fstatat(..., AT_SYMLINK_NOFOLLOW)` inspects metadata without opening FIFOs.
+    if unsafe {
+        libc::fstatat(
             dir_fd,
             name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            st.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
         )
-    };
-    if raw < 0 {
+    } != 0
+    {
         return false;
     }
-    // SAFETY: `raw` is a valid newly opened fd.
-    let file_fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `file_fd` is open and `st` is writable.
-    if unsafe { libc::fstat(file_fd.as_raw_fd(), st.as_mut_ptr()) } != 0 {
-        return false;
-    }
-    // SAFETY: `fstat` succeeded and initialized `st`.
+    // SAFETY: `fstatat` succeeded and initialized `st`.
     let st = unsafe { st.assume_init() };
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
@@ -404,6 +414,7 @@ pub fn spawn_session_detached(
         });
     }
 
+    let child_pid = child.id();
     let log_for_reaper = log_path.clone();
     let _ = std::thread::Builder::new()
         .name("lpm-sessions-relaunch-reap".to_string())
@@ -411,7 +422,10 @@ pub fn spawn_session_detached(
             let code = child.wait().ok().and_then(unix_exit_code);
             on_exit(code, log_for_reaper);
         });
-    Ok(RelaunchSpawnOutcome::Running { log_path })
+    Ok(RelaunchSpawnOutcome::Running {
+        child_pid,
+        log_path,
+    })
 }
 
 fn open_relaunch_log_stdio(root: &LpmRoot) -> (Stdio, Stdio, Option<PathBuf>) {
@@ -479,9 +493,13 @@ fn sanitized_captured_path(raw: &str) -> Option<String> {
         }
     }
     if kept.is_empty() {
+        return None;
+    }
+    let joined = kept.join(":");
+    if is_minimal_system_path(&joined) {
         None
     } else {
-        Some(kept.join(":"))
+        Some(joined)
     }
 }
 
@@ -512,9 +530,14 @@ pub fn resolve_relaunch_path() -> String {
         let cache = CACHED_LOGIN_PATH
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
         match cache.as_ref() {
-            Some(CachedPathProbe::Resolved { value, probed_at })
-                if probed_at.elapsed() < LOGIN_PATH_RESOLVED_TTL =>
+            Some(CachedPathProbe::Resolved {
+                value,
+                probed_at,
+                retry_after,
+            }) if probed_at.elapsed() < LOGIN_PATH_RESOLVED_TTL
+                || retry_after.is_some_and(|deadline| now < deadline) =>
             {
                 return value.clone();
             }
@@ -539,13 +562,21 @@ pub fn resolve_relaunch_path() -> String {
         *cache = Some(CachedPathProbe::Resolved {
             value: merged.clone(),
             probed_at: Instant::now(),
+            retry_after: None,
         });
-    } else if !matches!(cache.as_ref(), Some(CachedPathProbe::Resolved { .. })) {
-        *cache = Some(CachedPathProbe::Fallback {
-            value: merged.clone(),
-            failed_at: Instant::now(),
-        });
+        return merged;
     }
+    if let Some(CachedPathProbe::Resolved {
+        value, retry_after, ..
+    }) = cache.as_mut()
+    {
+        *retry_after = Some(Instant::now() + LOGIN_PATH_RETRY_COOLDOWN);
+        return value.clone();
+    }
+    *cache = Some(CachedPathProbe::Fallback {
+        value: merged.clone(),
+        failed_at: Instant::now(),
+    });
     merged
 }
 
@@ -856,6 +887,7 @@ mod tests {
                     tunnel_explicit: true,
                     tunnel_auth: true,
                     https: true,
+                    https_explicit: true,
                     no_https: false,
                     network: true,
                     scrub_env: true,
@@ -906,6 +938,7 @@ mod tests {
                 environment: Some("development".to_string()),
                 scrub_env: true,
                 no_env_check: true,
+                no_verify_deps: true,
                 has_extra_args: false,
                 launch_path: None,
             })
@@ -916,6 +949,7 @@ mod tests {
                 "development",
                 "--scrub-env",
                 "--no-env-check",
+                "--no-verify-deps",
                 "dev"
             ]
         );
@@ -929,6 +963,7 @@ mod tests {
                 environment: None,
                 scrub_env: false,
                 no_env_check: false,
+                no_verify_deps: false,
                 has_extra_args: true,
                 launch_path: None,
             })
@@ -951,6 +986,7 @@ mod tests {
                 environment: None,
                 scrub_env: false,
                 no_env_check: false,
+                no_verify_deps: false,
                 has_extra_args: false,
                 launch_path: None,
             })
@@ -989,6 +1025,7 @@ mod tests {
                 environment: None,
                 scrub_env: false,
                 no_env_check: false,
+                no_verify_deps: false,
                 has_extra_args: false,
                 launch_path: None,
             })
@@ -1002,11 +1039,19 @@ mod tests {
         let valid = dir.path().join("project");
         std::fs::create_dir(&valid).unwrap();
         std::fs::set_permissions(&valid, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_relaunch_project_dir(&valid).is_ok());
         let (_, fd) = open_validated_project_dir(&valid).unwrap();
         assert!(
             verify_project_root_in_dir_fd(fd.as_raw_fd()).is_err(),
             "directory without package.json or lpm.json must be rejected"
         );
+        // A FIFO named package.json must be rejected immediately without blocking.
+        let fifo = CString::new(valid.join("package.json").as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo` is NUL-terminated and inside our temp dir.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        assert!(verify_project_root_in_dir_fd(fd.as_raw_fd()).is_err());
+        std::fs::remove_file(valid.join("package.json")).unwrap();
+
         std::fs::write(valid.join("package.json"), "{}").unwrap();
         assert!(verify_project_root_in_dir_fd(fd.as_raw_fd()).is_ok());
 
@@ -1094,15 +1139,22 @@ mod tests {
         let usr_bin_pos = parts.iter().position(|p| *p == "/usr/bin").unwrap();
         assert!(n_pos < usr_bin_pos);
         assert!(nvm_pos < usr_bin_pos);
+
+        let custom = merge_fallback_paths("/custom/bin:/usr/bin", Some(dir.path()));
+        let custom_parts: Vec<&str> = custom.split(':').collect();
+        assert_eq!(custom_parts[0], "/custom/bin");
+        assert_eq!(custom_parts[1], "/usr/bin");
+        assert_eq!(custom_parts.iter().filter(|p| **p == "/usr/bin").count(), 1);
     }
 
     #[test]
-    fn sanitized_captured_path_drops_relative_entries_and_deduplicates() {
+    fn sanitized_captured_path_drops_relative_entries_minimal_paths_and_duplicates() {
         assert_eq!(
             sanitized_captured_path(".:/Users/me/.n/bin:relative:/Users/me/.n/bin:/usr/bin")
                 .as_deref(),
             Some("/Users/me/.n/bin:/usr/bin")
         );
+        assert_eq!(sanitized_captured_path(".:/usr/bin:/bin"), None);
         assert_eq!(sanitized_captured_path(".\n/usr/bin"), None);
     }
 

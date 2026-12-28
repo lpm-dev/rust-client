@@ -685,60 +685,72 @@ fn run_observer_loop(
         let scan_deadline = Instant::now() + timing.listener_scan_budget;
         if let TreeScan::Unique(first) =
             scan_tree_candidate(root_pid, root_identity, scan_deadline, cancel, None)
-            && !should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &first))
         {
-            // Confirm on a second poll so staggered multi-port startups (e.g.
-            // `concurrently "vite" "node api.js"`) do not race publication.
-            let confirmed = if timing.confirm_delay.is_zero() {
-                Some(first)
-            } else if wait_for_stop(wake, timing.confirm_delay) || cancel.load(Ordering::Acquire) {
-                break;
+            if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &first)) {
+                deferred_exit = None;
             } else {
-                let first_owner = first
-                    .endpoint
-                    .owner_pid
-                    .zip(first.endpoint.owner_identity.as_ref());
-                let confirm_deadline = Instant::now() + timing.listener_scan_budget;
-                match scan_tree_candidate(
-                    root_pid,
-                    root_identity,
-                    confirm_deadline,
-                    cancel,
-                    first_owner,
-                ) {
-                    TreeScan::Unique(second) if first.same_binding(&second) => Some(second),
-                    _ => None,
-                }
-            };
-            if let Some(candidate) = confirmed
-                && !cancel.load(Ordering::Acquire)
-                && !should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &candidate))
-            {
-                let identity = launch_identity
-                    .get_or_insert_with(|| DevLaunchIdentity::new_with_start(started_at_ms));
-                let task_cache = resolve_cached_task_cache(&mut cached_task_cache, home, &config);
-                if let Some(mut lease) = publish_passive_endpoint(
-                    home,
-                    &config,
-                    &worktree_root,
-                    identity,
-                    task_cache,
-                    &candidate,
-                ) {
+                // Confirm on a second poll so staggered multi-port startups (e.g.
+                // `concurrently "vite" "node api.js"`) do not race publication.
+                let confirmed = if timing.confirm_delay.is_zero() {
+                    Some(first)
+                } else if wait_for_stop(wake, timing.confirm_delay)
+                    || cancel.load(Ordering::Acquire)
+                {
+                    break;
+                } else {
+                    let first_owner = first
+                        .endpoint
+                        .owner_pid
+                        .zip(first.endpoint.owner_identity.as_ref());
+                    let confirm_deadline = Instant::now() + timing.listener_scan_budget;
+                    match scan_tree_candidate(
+                        root_pid,
+                        root_identity,
+                        confirm_deadline,
+                        cancel,
+                        first_owner,
+                    ) {
+                        TreeScan::Unique(second) if first.same_binding(&second) => Some(second),
+                        _ => None,
+                    }
+                };
+                if let Some(candidate) = confirmed
+                    && !cancel.load(Ordering::Acquire)
+                {
                     if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &candidate)) {
-                        lease.suppress_recent_history();
-                        drop(lease);
                         deferred_exit = None;
                     } else {
-                        deferred_exit = None;
-                        active = Some(ActiveLease {
-                            lease,
-                            candidate,
-                            last_full_check: Instant::now(),
-                            early_claim_rechecks_remaining: EARLY_CLAIM_RECHECK_COUNT,
+                        let identity = launch_identity.get_or_insert_with(|| {
+                            DevLaunchIdentity::new_with_start(started_at_ms)
                         });
-                        poll_interval = timing.initial_poll_interval;
-                        continue;
+                        let task_cache =
+                            resolve_cached_task_cache(&mut cached_task_cache, home, &config);
+                        if let Some(mut lease) = publish_passive_endpoint(
+                            home,
+                            &config,
+                            &worktree_root,
+                            identity,
+                            task_cache,
+                            &candidate,
+                        ) {
+                            if should_yield_to_claim(claim_for_candidate(
+                                home, my_lpm_pid, &candidate,
+                            )) {
+                                lease.suppress_recent_history();
+                                drop(lease);
+                                deferred_exit = None;
+                            } else {
+                                deferred_exit = None;
+                                active = Some(ActiveLease {
+                                    lease,
+                                    candidate,
+                                    last_full_check: Instant::now(),
+                                    early_claim_rechecks_remaining: EARLY_CLAIM_RECHECK_COUNT,
+                                });
+                                poll_interval = timing.initial_poll_interval;
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -821,10 +833,12 @@ fn publish_passive_endpoint(
     let relaunch_flags = {
         let scrub_env = crate::shell::explicit_strict_scrub_requested();
         let no_env_check = crate::script::should_skip_env_validation();
+        let no_verify_deps = crate::script::should_skip_verify_deps();
         let launch_path = crate::dev_session::capture_launch_path();
         Some(crate::dev_session::DevRelaunchFlags {
             scrub_env,
             no_env_check,
+            no_verify_deps,
             requested_environment: config.requested_environment.clone(),
             has_extra_args: config.has_extra_args,
             launch_path,

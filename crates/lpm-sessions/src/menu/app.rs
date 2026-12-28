@@ -15,7 +15,6 @@ use crate::favicon::{FaviconCache, project_monogram};
 use crate::label::LabelCache;
 use crate::model::{
     CacheBadge, InactiveSessionView, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms,
-    snapshot_and_prune,
 };
 use crate::profile::{
     ConnectionSeverity, ConnectionVerifyResult, LogoutOutcome, PROFILE_DASHBOARD_URL,
@@ -96,6 +95,8 @@ struct PendingRelaunch {
 }
 
 struct ActiveRelaunchAttempt {
+    child_pid: Option<u32>,
+    title: String,
     ever_became_active: bool,
 }
 
@@ -146,6 +147,7 @@ enum WorkerRequest {
 
 struct SnapshotWithIcons {
     snapshot: Snapshot,
+    active_lpm_pids: HashSet<u32>,
     favicons: HashMap<PathBuf, Arc<[u8]>>,
     update_available: Option<UpdateAvailable>,
 }
@@ -1435,10 +1437,11 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             // Records of exited LPM processes go, so they can't
                             // pile up toward the scan's limit when only the menu
                             // looks; a replaced record is never removed.
-                            let scanned = snapshot_and_prune(&root, &mut labels);
+                            let scanned =
+                                crate::model::snapshot_and_prune_with_pids(&root, &mut labels);
                             let update_available =
                                 cached_update_for_current_version(super::VERSION);
-                            let loaded = scanned.map(|snapshot| {
+                            let loaded = scanned.map(|(snapshot, active_lpm_pids)| {
                                 let current: HashSet<&std::path::Path> = snapshot
                                     .sessions
                                     .iter()
@@ -1467,6 +1470,7 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                                 }
                                 SnapshotWithIcons {
                                     snapshot,
+                                    active_lpm_pids,
                                     favicons: icon_map,
                                     update_available,
                                 }
@@ -2103,13 +2107,14 @@ impl Controller {
             MainMessage::Snapshot(result) => {
                 let (finished, favicons_changed, update_changed, phone_invalidated, phone_refresh) = {
                     let mut state = self.ivars().state.borrow_mut();
-                    let (snapshot_result, new_favicons, new_update) = match result {
+                    let (snapshot_result, new_lpm_pids, new_favicons, new_update) = match result {
                         Ok(loaded) => (
                             Ok(loaded.snapshot),
+                            Some(loaded.active_lpm_pids),
                             Some(loaded.favicons),
                             Some(loaded.update_available),
                         ),
-                        Err(error) => (Err(error), None, None),
+                        Err(error) => (Err(error), None, None, None),
                     };
                     let mut update_changed = false;
                     if let Some(new_update) = new_update {
@@ -2154,9 +2159,27 @@ impl Controller {
                             ..
                         } = &mut *state;
                         if let Some(snapshot) = refresh.snapshot.as_ref() {
+                            if let Some(pids) = new_lpm_pids.as_ref() {
+                                for attempt in active_relaunch_attempts.values_mut() {
+                                    if attempt.child_pid.is_some_and(|pid| pids.contains(&pid)) {
+                                        attempt.ever_became_active = true;
+                                        if notice.as_deref()
+                                            == Some(format!("Starting {}…", attempt.title).as_str())
+                                        {
+                                            *notice = None;
+                                        }
+                                    }
+                                }
+                            }
                             if !relaunching_sessions.is_empty() {
                                 let before = relaunching_sessions.len();
                                 relaunching_sessions.retain(|(dir, is_script, script), pending| {
+                                    let own_child_active = active_relaunch_attempts
+                                        .get(&pending.attempt_id)
+                                        .is_some_and(|a| a.ever_became_active);
+                                    if own_child_active {
+                                        return false;
+                                    }
                                     let active_now = snapshot.sessions.iter().any(|s| {
                                         s.project_dir == *dir
                                             && if *is_script {
@@ -2165,15 +2188,8 @@ impl Controller {
                                                 !s.is_passive_script
                                             }
                                     });
-                                    if active_now {
-                                        if let Some(attempt) =
-                                            active_relaunch_attempts.get_mut(&pending.attempt_id)
-                                        {
-                                            attempt.ever_became_active = true;
-                                        }
-                                        return false;
-                                    }
-                                    pending.started_at.elapsed() < RELAUNCH_SAFETY_TIMEOUT
+                                    !active_now
+                                        && pending.started_at.elapsed() < RELAUNCH_SAFETY_TIMEOUT
                                 });
                                 if relaunching_sessions.len() != before {
                                     tunnels_pruned = true;
@@ -2958,7 +2974,14 @@ impl Controller {
                         .get(&key)
                         .is_some_and(|pending| pending.attempt_id == attempt_id);
                     match result {
-                        Ok(crate::relaunch::RelaunchSpawnOutcome::Running { .. }) => {
+                        Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
+                            child_pid, ..
+                        }) => {
+                            if let Some(attempt) =
+                                state.active_relaunch_attempts.get_mut(&attempt_id)
+                            {
+                                attempt.child_pid = Some(child_pid);
+                            }
                             if is_current_pending && popover_shown {
                                 state.notice = Some(format!("Starting {title}…"));
                             }
@@ -3585,6 +3608,8 @@ impl Controller {
                     state.active_relaunch_attempts.insert(
                         id,
                         ActiveRelaunchAttempt {
+                            child_pid: None,
+                            title: title.clone(),
                             ever_became_active: false,
                         },
                     );

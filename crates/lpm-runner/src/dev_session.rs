@@ -785,6 +785,9 @@ pub struct DevRelaunchFlags {
     pub tunnel_auth: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub https: bool,
+    /// True only when the user explicitly passed `--https`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub https_explicit: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_https: bool,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -836,7 +839,7 @@ pub fn capture_launch_path() -> Option<String> {
     }
     let minimal = raw
         .split(':')
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && s.starts_with('/'))
         .all(|entry| matches!(entry, "/usr/bin" | "/bin" | "/usr/sbin" | "/sbin"));
     if minimal { None } else { Some(raw) }
 }
@@ -868,6 +871,8 @@ pub enum RelaunchSpec {
         scrub_env: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         no_env_check: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        no_verify_deps: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         has_extra_args: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1297,7 +1302,7 @@ fn recent_session_from_persisted(
     }
     let launch = record.launch.as_ref();
     let relaunch = if let Some(script) = launch.and_then(|l| l.script.as_ref()) {
-        if script.is_empty() || script.trim().is_empty() {
+        if script.trim().is_empty() {
             return None;
         }
         let flags = launch.and_then(|l| l.relaunch_flags.as_ref());
@@ -1306,6 +1311,7 @@ fn recent_session_from_persisted(
             environment: flags.and_then(|f| f.requested_environment.clone()),
             scrub_env: flags.is_some_and(|f| f.scrub_env),
             no_env_check: flags.is_some_and(|f| f.no_env_check),
+            no_verify_deps: flags.is_some_and(|f| f.no_verify_deps),
             has_extra_args: flags.is_some_and(|f| f.has_extra_args),
             launch_path: flags.and_then(|f| f.launch_path.clone()),
         }
@@ -6508,6 +6514,7 @@ mod tests {
                     environment: None,
                     scrub_env: false,
                     no_env_check: false,
+                    no_verify_deps: false,
                     has_extra_args: false,
                     launch_path: None,
                 },

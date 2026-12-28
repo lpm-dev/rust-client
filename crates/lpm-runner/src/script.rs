@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Global flag to skip env schema validation (set by `--no-env-check`).
 static SKIP_ENV_VALIDATION: AtomicBool = AtomicBool::new(false);
+static SKIP_VERIFY_DEPS: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const LPM_SCRIPT_CHILD_ENV: &str = "LPM_SCRIPT_CHILD";
 pub const LPM_VERIFY_ACTIVE_ENV: &str = "LPM_VERIFY_ACTIVE";
@@ -114,6 +115,15 @@ pub fn set_skip_env_validation(skip: bool) {
 
 pub(crate) fn should_skip_env_validation() -> bool {
     SKIP_ENV_VALIDATION.load(Ordering::Relaxed)
+}
+
+/// Set the global flag recording `--no-verify-deps` for passive session capture.
+pub fn set_skip_verify_deps(skip: bool) {
+    SKIP_VERIFY_DEPS.store(skip, Ordering::Relaxed);
+}
+
+pub(crate) fn should_skip_verify_deps() -> bool {
+    SKIP_VERIFY_DEPS.load(Ordering::Relaxed)
 }
 
 pub fn is_hidden_script_name(name: &str) -> bool {
