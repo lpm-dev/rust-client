@@ -4,10 +4,10 @@
 use crate::control::MenuPaths;
 use crate::private_dir::ensure_private_directory;
 use lpm_common::{LpmError, LpmRoot};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// LaunchAgent label for the default `~/.lpm` home.
 pub const SERVICE_LABEL: &str = "dev.lpm.sessions";
@@ -16,6 +16,7 @@ pub const MACOS_BUNDLE_ID: &str = "dev.lpm.cli";
 /// When set to `"1"`, skips `launchctl` calls (used by isolated tests).
 const SKIP_LAUNCHCTL_ENV: &str = "LPM_SESSIONS_SKIP_LAUNCHCTL";
 const PLIST_MAX_BYTES: u64 = 64 * 1024;
+const PLIST_XML_MAX_BYTES: usize = 512 * 1024;
 const OPT_OUT_FILE_NAME: &str = "autostart-disabled";
 const AUTOSTART_LOCK_FILE_NAME: &str = "autostart.lock";
 
@@ -131,9 +132,10 @@ fn status_at(
         Err(error) => return Err(LpmError::Io(error)),
     };
     let executable = if plist_present {
-        read_plist_utf8(path)
+        read_plist_bytes(path)
             .ok()
-            .and_then(|content| parse_plist_first_arg(&content))
+            .and_then(|bytes| parse_plist_bytes(&bytes))
+            .and_then(|parsed| parsed.first_program_arg)
     } else {
         None
     };
@@ -228,9 +230,10 @@ pub fn refresh_if_enabled(root: &LpmRoot, preferred_exe: Option<&Path>) -> Resul
     if !plist_present {
         return Ok(false);
     }
-    let existing_no_update_check = read_plist_utf8(&path)
+    let existing_no_update_check = read_plist_bytes(&path)
         .ok()
-        .is_some_and(|content| plist_has_no_update_check(&content));
+        .and_then(|bytes| parse_plist_bytes(&bytes))
+        .is_some_and(|parsed| parsed.no_update_check);
     let exe = resolve_launch_agent_executable(root, preferred_exe)?;
     let canonical_home = root.identity();
     write_plist_at(
@@ -262,11 +265,11 @@ fn heal_missing_executable_at(label: &str, path: &Path, root: &LpmRoot) -> Resul
     if !plist_present {
         return Ok(false);
     }
-    // Never overwrite a binary, transiently unreadable, or unparseable plist.
-    let Ok(existing_content) = read_plist_utf8(path) else {
+    // Never overwrite an unreadable or malformed plist.
+    let Ok(existing_bytes) = read_plist_bytes(path) else {
         return Ok(false);
     };
-    let Some(parsed) = parse_plist(&existing_content) else {
+    let Some(parsed) = parse_plist_bytes(&existing_bytes) else {
         return Ok(false);
     };
     let Some(registered_exe) = parsed.first_program_arg else {
@@ -447,17 +450,23 @@ fn clear_opt_out_marker(root: &LpmRoot) -> Result<(), LpmError> {
     }
 }
 
-fn read_plist_utf8(path: &Path) -> Result<String, LpmError> {
+fn read_plist_bytes(path: &Path) -> Result<Vec<u8>, LpmError> {
     let (bytes, _) =
         lpm_common::read_file_capped_unlinked(path, PLIST_MAX_BYTES).map_err(|error| {
             LpmError::Sessions(format!("could not read LaunchAgent plist: {error}"))
         })?;
-    String::from_utf8(bytes)
+    Ok(bytes)
+}
+
+#[cfg(test)]
+fn read_plist_utf8(path: &Path) -> Result<String, LpmError> {
+    String::from_utf8(read_plist_bytes(path)?)
         .map_err(|error| LpmError::Sessions(format!("LaunchAgent plist is not UTF-8: {error}")))
 }
 
+#[cfg(test)]
 fn plist_has_no_update_check(content: &str) -> bool {
-    parse_plist(content).is_some_and(|parsed| parsed.no_update_check)
+    parse_plist_bytes(content.as_bytes()).is_some_and(|parsed| parsed.no_update_check)
 }
 
 /// Writes the rendered plist atomically if it does not exist or its contents
@@ -472,7 +481,7 @@ fn write_plist_at(
     let content = render_plist_with_env(label, exe, lpm_home, no_update_check)?;
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_file() => {
-            if read_plist_utf8(path).is_ok_and(|existing| existing == content) {
+            if read_plist_bytes(path).is_ok_and(|existing| existing == content.as_bytes()) {
                 return Ok(false);
             }
         }
@@ -912,7 +921,54 @@ fn xml_unescape(raw: &str) -> Option<String> {
     Some(out)
 }
 
-fn parse_plist(plist: &str) -> Option<ParsedPlist> {
+/// Validates and normalizes any plist format accepted by macOS (`xml1`,
+/// `binary1`, CDATA, paired `<true></true>`, etc.) into canonical Apple XML1
+/// via `/usr/bin/plutil`, reading only the already-bounded bytes from stdin so
+/// `plutil` never opens untrusted paths.
+fn normalize_plist_to_xml1(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut child = Command::new("/usr/bin/plutil")
+        .env_clear()
+        .args(["-convert", "xml1", "-o", "-", "--", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let stdout = child.stdout.take()?;
+
+    let mut stdout_buf = Vec::new();
+    let read_ok = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            let _ = stdin.write_all(bytes);
+        });
+        let read_res = stdout
+            .take((PLIST_XML_MAX_BYTES + 1) as u64)
+            .read_to_end(&mut stdout_buf);
+        let _ = writer.join();
+        read_res.is_ok()
+    });
+    if !read_ok || stdout_buf.len() > PLIST_XML_MAX_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    String::from_utf8(stdout_buf).ok()
+}
+
+fn parse_plist_bytes(bytes: &[u8]) -> Option<ParsedPlist> {
+    let canonical_xml = normalize_plist_to_xml1(bytes)?;
+    parse_canonical_xml1_plist(&canonical_xml)
+}
+
+fn parse_canonical_xml1_plist(plist: &str) -> Option<ParsedPlist> {
     let mut cursor = XmlCursor::new(plist);
     cursor.skip_prolog()?;
     if cursor.read_tag()? != XmlTag::Open("plist") {
@@ -1007,8 +1063,9 @@ fn parse_plist(plist: &str) -> Option<ParsedPlist> {
     })
 }
 
+#[cfg(test)]
 fn parse_plist_first_arg(plist: &str) -> Option<PathBuf> {
-    parse_plist(plist).and_then(|parsed| parsed.first_program_arg)
+    parse_plist_bytes(plist.as_bytes()).and_then(|parsed| parsed.first_program_arg)
 }
 
 fn skip_launchctl() -> bool {
@@ -1332,6 +1389,76 @@ mod tests {
             parse_plist_first_arg(&escaped).as_deref(),
             Some(Path::new("/tmp/a&lt;b/lpm"))
         );
+
+        // Valid plists with <true></true> and CDATA strings must parse and
+        // preserve LPM_NO_UPDATE_CHECK=1 (matching macOS plutil).
+        let cdata_and_paired_bool = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "https://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.lpm.sessions</string>
+  <key>RunAtLoad</key>
+  <true></true>
+  <key>ProgramArguments</key>
+  <array>
+    <string><![CDATA[{}]]></string>
+    <string>internal-sessions-menu</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>LPM_NO_UPDATE_CHECK</key>
+    <string>1</string>
+  </dict>
+</dict>
+</plist>
+"#,
+            real_exe.to_str().unwrap(),
+        );
+        assert_eq!(
+            parse_plist_first_arg(&cdata_and_paired_bool).as_deref(),
+            Some(real_exe.as_path())
+        );
+        assert!(plist_has_no_update_check(&cdata_and_paired_bool));
+
+        // Malformed XML rejected by plutil (entity split across comment or
+        // invalid integer) must return None and never trigger startup heal.
+        let split_entity = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>ProgramArguments</key><array><string>/gone/&amp<!-- -->;lpm</string></array></dict></plist>"#;
+        assert_eq!(parse_plist_first_arg(split_entity), None);
+        std::fs::write(&plist_path, split_entity).unwrap();
+        assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        assert_eq!(read_plist_utf8(&plist_path).unwrap(), split_entity);
+
+        let bad_integer = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>ThrottleInterval</key><integer>oops</integer><key>ProgramArguments</key><array><string>/gone/lpm</string></array></dict></plist>"#;
+        assert_eq!(parse_plist_first_arg(bad_integer), None);
+        std::fs::write(&plist_path, bad_integer).unwrap();
+        assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        assert_eq!(read_plist_utf8(&plist_path).unwrap(), bad_integer);
+
+        // A valid binary plist accepted by plutil is parsed accurately for
+        // status, left untouched when healthy, and preserves LPM_NO_UPDATE_CHECK
+        // if healed.
+        std::fs::write(&plist_path, &cdata_and_paired_bool).unwrap();
+        let convert_status = Command::new("/usr/bin/plutil")
+            .args(["-convert", "binary1"])
+            .arg(&plist_path)
+            .status()
+            .unwrap();
+        assert!(convert_status.success());
+        let binary_bytes = std::fs::read(&plist_path).unwrap();
+        assert!(binary_bytes.starts_with(b"bplist00"));
+
+        let binary_status = status_at(SERVICE_LABEL, &plist_path, false, false).unwrap();
+        assert!(binary_status.enabled);
+        assert_eq!(
+            binary_status.executable.as_deref(),
+            Some(real_exe.as_path())
+        );
+        assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        assert_eq!(std::fs::read(&plist_path).unwrap(), binary_bytes);
     }
 
     #[test]
