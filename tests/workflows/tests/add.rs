@@ -3427,8 +3427,14 @@ async fn add_rejects_absolute_dest_and_creates_no_external_directory() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    // The portable-name check refuses a drive letter's `:` first.
+    let refusal = if cfg!(windows) {
+        "Windows can't create"
+    } else {
+        "absolute"
+    };
     assert!(
-        combined.contains("absolute"),
+        combined.contains(refusal),
         "expected lexical absolute-path reject; got:\n{combined}"
     );
 
@@ -4806,10 +4812,7 @@ async fn add_records_installed_digest_and_original_backup_for_forced_overwrite()
 
     let state: serde_json::Value =
         serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
-    let file = &state["packages"][package]["files"][std::path::Path::new("components")
-        .join("Source.ts")
-        .to_str()
-        .unwrap()];
+    let file = &state["packages"][package]["files"]["components/Source.ts"];
     assert_eq!(state["schemaVersion"], 1);
     assert!(state["packages"][package].get("installPath").is_none());
     assert_eq!(file["action"], "overwrite");
@@ -4861,10 +4864,7 @@ async fn add_repeat_after_installed_file_deletion_preserves_original_backup() {
 
     let state: serde_json::Value =
         serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
-    let file = &state["packages"][package]["files"][std::path::Path::new("components")
-        .join("Source.ts")
-        .to_str()
-        .unwrap()];
+    let file = &state["packages"][package]["files"]["components/Source.ts"];
     assert_eq!(file["action"], "overwrite");
     let backup_path = source_backup_path(package, "components/Source.ts");
     assert_eq!(project.read_file(&backup_path), "original project bytes\n");
@@ -4950,11 +4950,7 @@ async fn add_new_version_replaces_unchanged_created_and_overwritten_outputs() {
 
     let overwritten_state: serde_json::Value =
         serde_json::from_str(&overwritten_project.read_file("lpm-sources.json")).unwrap();
-    let overwritten_file =
-        &overwritten_state["packages"][package]["files"][std::path::Path::new("components")
-            .join("Source.ts")
-            .to_str()
-            .unwrap()];
+    let overwritten_file = &overwritten_state["packages"][package]["files"]["components/Source.ts"];
     assert_eq!(overwritten_file["action"], "overwrite");
     #[cfg(unix)]
     assert_eq!(overwritten_file["originalMode"], 0o751);
@@ -5028,12 +5024,7 @@ async fn add_new_version_restores_original_when_a_dropped_overwrite_is_missing()
         serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
     assert!(
         final_state["packages"][package]["files"]
-            .get(
-                std::path::Path::new("components")
-                    .join("Old.ts")
-                    .to_str()
-                    .unwrap()
-            )
+            .get("components/Old.ts")
             .is_none()
     );
 }
