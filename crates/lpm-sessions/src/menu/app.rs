@@ -7,9 +7,10 @@ use super::main_queue::run_on_main;
 use super::refresh::RefreshState;
 use crate::control::{ControlServer, MenuIdentity, Operation};
 use crate::crons::{
-    CronJobItem, CronTabSnapshot, format_failed_relative, format_future_relative,
-    load_crons_snapshot, now_utc_secs, read_cron_log_content, toggle_cron_enabled,
-    trigger_cron_run_detached, verify_cron_log_for_reveal,
+    CronJobItem, CronTabSnapshot, RecentCronRun, format_duration_compact, format_failed_relative,
+    format_future_relative, format_past_relative, load_crons_snapshot, now_utc_secs,
+    read_cron_log_content, toggle_cron_enabled, trigger_cron_run_detached,
+    verify_cron_log_for_reveal,
 };
 use crate::favicon::{FaviconCache, project_monogram};
 use crate::label::LabelCache;
@@ -36,7 +37,7 @@ use crate::update::{
     is_version_newer, run_self_update,
 };
 use lpm_common::LpmRoot;
-use lpm_cron::{JobHealthState, RunStatus};
+use lpm_cron::{JobHealthState, RunStatus, RunTrigger};
 use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -301,6 +302,7 @@ enum RowAction {
         fallback_message: Option<String>,
     },
     CloseCronLog,
+    ToggleRecentCrons,
     RevealCronLog {
         job_id: String,
         log_file: String,
@@ -443,6 +445,7 @@ struct ViewState {
     cron_busy_ids: HashSet<String>,
     cron_log: Option<CronLogViewState>,
     cron_log_request_id: u64,
+    recent_crons_expanded: bool,
     profile: Option<ProfileSnapshot>,
     profile_was_disk_cached: bool,
     profile_error: Option<String>,
@@ -2926,6 +2929,7 @@ impl Controller {
                     fallback_message: fallback_message.clone(),
                 },
                 Some(RowAction::CloseCronLog) => RowAction::CloseCronLog,
+                Some(RowAction::ToggleRecentCrons) => RowAction::ToggleRecentCrons,
                 Some(RowAction::RevealCronLog { job_id, log_file }) => RowAction::RevealCronLog {
                     job_id: job_id.clone(),
                     log_file: log_file.clone(),
@@ -3165,6 +3169,13 @@ impl Controller {
                 }
                 if let Some(ui) = self.ivars().ui.borrow().as_ref() {
                     *ui.scroll.borrow_mut() = None;
+                }
+                self.render();
+            }
+            RowAction::ToggleRecentCrons => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.recent_crons_expanded = !state.recent_crons_expanded;
                 }
                 self.render();
             }
@@ -4004,7 +4015,168 @@ impl ViewBuilder<'_> {
             }
             rows.addArrangedSubview(&self.cron_row(job, snapshot.observed_at_utc, state));
         }
+        if !snapshot.recent_runs.is_empty() {
+            rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+            rows.addArrangedSubview(
+                &self.recent_crons_header(snapshot.recent_runs.len(), state.recent_crons_expanded),
+            );
+            if state.recent_crons_expanded {
+                let recent_list = vertical(self.mtm, 8.0);
+                for run in &snapshot.recent_runs {
+                    recent_list
+                        .addArrangedSubview(&self.recent_cron_row(run, snapshot.observed_at_utc));
+                }
+                rows.addArrangedSubview(&recent_list);
+            }
+        }
         rows
+    }
+
+    fn recent_crons_header(&mut self, count: usize, expanded: bool) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let tag = self.register(RowAction::ToggleRecentCrons);
+        let toggle_desc = if expanded {
+            "Hide recent completed crons"
+        } else {
+            "Show recent completed crons"
+        };
+        // SAFETY: the target implements rowAction: and outlives the button.
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Recent completed crons"),
+                Some(self.target),
+                Some(sel!(rowAction:)),
+                mtm,
+            )
+        };
+        button.setBordered(false);
+        button.setFont(Some(&NSFont::boldSystemFontOfSize(12.5)));
+        button.setContentTintColor(Some(&NSColor::labelColor()));
+        if let Some(caret) = icon_image(
+            if expanded {
+                "caret-down"
+            } else {
+                "caret-right"
+            },
+            11.0,
+            toggle_desc,
+        ) {
+            button.setImage(Some(&caret));
+            button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+        }
+        button.setTag(tag);
+        button.setToolTip(Some(&NSString::from_str(toggle_desc)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+            "{toggle_desc} ({count})"
+        ))));
+        holds(&button);
+
+        let count_pill = static_cron_badge(
+            mtm,
+            &count.to_string(),
+            None,
+            NSColor::secondaryLabelColor(),
+            NSColor::quaternaryLabelColor(),
+        );
+        fixed_width(
+            horizontal(mtm, 6.0, &[&button, &count_pill, &spacer(mtm)]),
+            self.row_width,
+        )
+    }
+
+    fn recent_cron_row(
+        &mut self,
+        run: &RecentCronRun,
+        observed_at_utc: i64,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let (icon_name, icon_color, status_desc) = match run.status {
+            RunStatus::Succeeded => ("check-circle", NSColor::systemGreenColor(), "Succeeded"),
+            RunStatus::TimedOut => ("warning-circle", NSColor::systemOrangeColor(), "Timed out"),
+            RunStatus::Replaced => (
+                "arrows-clockwise",
+                NSColor::secondaryLabelColor(),
+                "Replaced",
+            ),
+            _ => ("x-circle", NSColor::systemRedColor(), "Failed"),
+        };
+
+        let mut items: Vec<Retained<NSView>> = Vec::with_capacity(8);
+        if let Some(sym) = icon_image(icon_name, 15.0, status_desc) {
+            let iv = NSImageView::imageViewWithImage(&sym, mtm);
+            iv.setContentTintColor(Some(&icon_color));
+            iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
+            holds(&iv);
+            items.push(as_view(&iv));
+        }
+
+        let name = label(mtm, &run.job_name, Tone::Strong);
+        gives_way(&name, NAME_GIVES_WAY);
+        items.push(as_view(&name));
+
+        let project = label(mtm, &run.project_label, Tone::Secondary);
+        gives_way(&project, FOLDER_GIVES_WAY);
+        items.push(as_view(&project));
+
+        if run.trigger == RunTrigger::Manual {
+            items.push(static_cron_badge(
+                mtm,
+                "Run manually",
+                None,
+                NSColor::secondaryLabelColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        } else if run.trigger == RunTrigger::CatchUp {
+            items.push(static_cron_badge(
+                mtm,
+                "Catch-up",
+                None,
+                NSColor::secondaryLabelColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+
+        items.push(spacer(mtm));
+
+        let duration_text = format_duration_compact(run.duration_ms);
+        let duration = tabular_secondary_label(mtm, &duration_text);
+        holds(&duration);
+        items.push(as_view(&duration));
+
+        let age_text = format_past_relative(run.ended_at_utc, observed_at_utc);
+        let age = tabular_secondary_label(mtm, &age_text);
+        holds(&age);
+        items.push(as_view(&age));
+
+        let has_log = run.log_file.is_some() || run.message.is_some();
+        let log_desc = format!("View log for {}", run.job_name);
+        let log_btn = self.symbol_or_icon_button(
+            "doc.text",
+            "arrow-square-out",
+            14.0,
+            20.0,
+            &log_desc,
+            RowAction::OpenCronLog {
+                job_id: run.job_id.clone(),
+                name: run.job_name.clone(),
+                log_file: run.log_file.clone(),
+                fallback_message: run.message.clone(),
+            },
+        );
+        log_btn.setEnabled(has_log);
+        if !has_log {
+            log_btn.setToolTip(Some(&NSString::from_str("No log saved for this run")));
+        }
+        items.push(as_view(&log_btn));
+
+        let refs: Vec<&NSView> = items.iter().map(|v| &**v).collect();
+        fixed_width(horizontal(mtm, 8.0, &refs), self.row_width)
     }
 
     fn cron_row(
@@ -4193,7 +4365,7 @@ impl ViewBuilder<'_> {
 
         let back = self.action_button("← Back", RowAction::CloseCronLog, Some("\u{1b}"));
         back.setAccessibilityLabel(Some(&NSString::from_str("Back to cron jobs")));
-        let heading = label(mtm, &format!("{} · Last run log", log.name), Tone::Strong);
+        let heading = label(mtm, &format!("{} · Run log", log.name), Tone::Strong);
         gives_way(&heading, NAME_GIVES_WAY);
         container.addArrangedSubview(&full_width(horizontal(
             mtm,
@@ -5924,6 +6096,64 @@ impl ViewBuilder<'_> {
         button
     }
 
+    fn symbol_or_icon_button(
+        &mut self,
+        sf_symbol: &str,
+        fallback_icon: &str,
+        icon_size: CGFloat,
+        button_size: CGFloat,
+        description: &str,
+        action: RowAction,
+    ) -> Retained<NSButton> {
+        let tag = self.register(action);
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(sf_symbol),
+            Some(&NSString::from_str(description)),
+        )
+        .inspect(|img| {
+            img.setTemplate(true);
+            img.setSize(NSSize::new(icon_size, icon_size));
+        })
+        .or_else(|| icon_image(fallback_icon, icon_size, description));
+        let button = match image {
+            // SAFETY: the target implements rowAction: and outlives the button.
+            Some(img) => unsafe {
+                NSButton::buttonWithImage_target_action(
+                    &img,
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+            // SAFETY: as above.
+            None => unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(description),
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+        };
+        button.setBordered(false);
+        button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        button.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        button.setTranslatesAutoresizingMaskIntoConstraints(false);
+        button
+            .widthAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
+        button
+            .heightAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
+        button.setTag(tag);
+        button.setToolTip(Some(&NSString::from_str(description)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(description)));
+        holds(&button);
+        button
+    }
+
     fn pill(&mut self, text: &str, description: &str, action: RowAction) -> Retained<NSButton> {
         let tag = self.register(action);
         // SAFETY: the target implements rowAction: and outlives the button.
@@ -6861,6 +7091,14 @@ fn cron_icon_tile(
         tile.setContentView(Some(&tile_content));
     }
     as_view(&tile)
+}
+
+fn tabular_secondary_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    field.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+    field.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    field
 }
 
 fn static_cron_badge(
@@ -8330,6 +8568,7 @@ mod tests {
                         last_run: None,
                     },
                 ],
+                recent_runs: Vec::new(),
                 dispatcher_stalled: false,
                 observed_at_utc: 1000,
             }),
@@ -8606,6 +8845,7 @@ mod tests {
                     next_fire_utc: Some(2000),
                     last_run: None,
                 }],
+                recent_runs: Vec::new(),
                 dispatcher_stalled: false,
                 observed_at_utc: 1000,
             }),
