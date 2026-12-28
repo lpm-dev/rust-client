@@ -28,7 +28,7 @@ This project uses lpm.
 ";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum InitPackageTarget {
+pub(crate) enum InitPackageTarget {
     Lpm,
     Npm,
 }
@@ -43,7 +43,7 @@ impl InitPackageTarget {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FileWriteStatus {
+pub(crate) enum FileWriteStatus {
     Created,
     Updated,
     Unchanged,
@@ -51,7 +51,7 @@ enum FileWriteStatus {
 }
 
 impl FileWriteStatus {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Created => "created",
             Self::Updated => "updated",
@@ -60,7 +60,7 @@ impl FileWriteStatus {
         }
     }
 
-    const fn human_verb(self) -> &'static str {
+    pub(crate) const fn human_verb(self) -> &'static str {
         match self {
             Self::Created => "Wrote",
             Self::Updated => "Updated",
@@ -70,28 +70,35 @@ impl FileWriteStatus {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct InitOptions<'a> {
     pub(crate) yes: bool,
     pub(crate) target: Option<InitPackageTargetCli>,
     pub(crate) name: Option<&'a str>,
+    pub(crate) default_name: Option<&'a str>,
     pub(crate) owner: Option<&'a str>,
     pub(crate) write_agents: bool,
     pub(crate) json_output: bool,
+    pub(crate) from_shadcn: Option<&'a Path>,
+    pub(crate) force: bool,
 }
 
-struct InitAnswers {
-    target: InitPackageTarget,
-    name: String,
-    version: String,
-    description: String,
+pub(crate) struct InitAnswers {
+    pub(crate) target: InitPackageTarget,
+    pub(crate) name: String,
+    pub(crate) version: String,
+    pub(crate) description: String,
 }
 
-/// Initialize a new package.json.
+/// Initialize a new package.json (or import an existing shadcn registry.json).
 pub(crate) async fn run(
     client: &RegistryClient,
     project_dir: &Path,
     options: InitOptions<'_>,
 ) -> Result<(), LpmError> {
+    if let Some(registry_path) = options.from_shadcn {
+        return super::init_shadcn::run(client, project_dir, registry_path, options).await;
+    }
     let pkg_json_path = project_dir.join("package.json");
     require_missing_manifest(&pkg_json_path)?;
     if !options.yes && (options.json_output || !std::io::stdin().is_terminal()) {
@@ -177,7 +184,7 @@ pub(crate) async fn run(
     Ok(())
 }
 
-fn collect_init_answers(
+pub(crate) fn collect_init_answers(
     options: &InitOptions<'_>,
     target: InitPackageTarget,
     resolved_owner: Option<&str>,
@@ -240,7 +247,9 @@ fn collect_init_answers(
     })
 }
 
-fn resolve_init_target(options: &InitOptions<'_>) -> Result<InitPackageTarget, LpmError> {
+pub(crate) fn resolve_init_target(
+    options: &InitOptions<'_>,
+) -> Result<InitPackageTarget, LpmError> {
     match options.target {
         Some(InitPackageTargetCli::Lpm) => return Ok(InitPackageTarget::Lpm),
         Some(InitPackageTargetCli::Npm) => return Ok(InitPackageTarget::Npm),
@@ -303,15 +312,13 @@ fn resolve_lpm_name_inputs(
     };
     validate_lpm_owner(&owner)?;
 
+    let default_name = options.default_name.unwrap_or(DEFAULT_PACKAGE_NAME);
     let package_name = match (options.yes, options.name) {
         (_, Some(name)) => name.trim().to_string(),
-        (true, None) => DEFAULT_PACKAGE_NAME.to_string(),
-        (false, None) => prompt_string(
-            "Package name",
-            Some(DEFAULT_PACKAGE_NAME),
-            Some(DEFAULT_PACKAGE_NAME),
-            true,
-        )?,
+        (true, None) => default_name.to_string(),
+        (false, None) => {
+            prompt_string("Package name", Some(default_name), Some(default_name), true)?
+        }
     };
     if package_name.contains(['@', '?']) {
         return Err(LpmError::InvalidPackageName(
@@ -322,7 +329,7 @@ fn resolve_lpm_name_inputs(
     Ok((owner, package_name))
 }
 
-fn lpm_target_needs_owner_default(options: &InitOptions<'_>) -> bool {
+pub(crate) fn lpm_target_needs_owner_default(options: &InitOptions<'_>) -> bool {
     if options.owner.is_some() {
         return false;
     }
@@ -335,15 +342,13 @@ fn lpm_target_needs_owner_default(options: &InitOptions<'_>) -> bool {
 }
 
 fn resolve_npm_name_input(options: &InitOptions<'_>) -> Result<String, LpmError> {
+    let default_name = options.default_name.unwrap_or(DEFAULT_PACKAGE_NAME);
     match (options.yes, options.name) {
         (_, Some(name)) => Ok(name.trim().to_string()),
-        (true, None) => Ok(DEFAULT_PACKAGE_NAME.to_string()),
-        (false, None) => prompt_string(
-            "Package name",
-            Some(DEFAULT_PACKAGE_NAME),
-            Some(DEFAULT_PACKAGE_NAME),
-            true,
-        ),
+        (true, None) => Ok(default_name.to_string()),
+        (false, None) => {
+            prompt_string("Package name", Some(default_name), Some(default_name), true)
+        }
     }
 }
 
@@ -387,7 +392,7 @@ fn validate_npm_init_name(name: &str) -> Result<(), LpmError> {
     super::publish_npm::validate_npm_name(name)
 }
 
-fn ensure_npm_publish_config(
+pub(crate) fn ensure_npm_publish_config(
     project_dir: &Path,
     mut transaction: Option<&mut ManifestTransaction>,
 ) -> Result<FileWriteStatus, LpmError> {
@@ -504,7 +509,7 @@ fn require_missing_manifest(path: &Path) -> Result<(), LpmError> {
     }
 }
 
-fn create_manifest(
+pub(crate) fn create_manifest(
     path: &Path,
     content: &str,
     transaction: &mut ManifestTransaction,
@@ -528,7 +533,7 @@ fn create_manifest(
     Ok(())
 }
 
-struct AgentsUpdate {
+pub(crate) struct AgentsUpdate {
     original: Option<String>,
     updated: String,
 }
@@ -549,7 +554,7 @@ fn read_agents(path: &Path) -> Result<Option<String>, LpmError> {
         .map_err(LpmError::from)
 }
 
-fn prepare_agents_snippet(
+pub(crate) fn prepare_agents_snippet(
     project_dir: &Path,
 ) -> Result<(FileWriteStatus, Option<AgentsUpdate>), LpmError> {
     let original = read_agents(&project_dir.join("AGENTS.md"))?;
@@ -580,7 +585,7 @@ fn prepare_agents_snippet(
     ))
 }
 
-fn apply_agents_update(
+pub(crate) fn apply_agents_update(
     project_dir: &Path,
     update: AgentsUpdate,
     transaction: &mut ManifestTransaction,
@@ -634,11 +639,14 @@ fn has_unmanaged_lpm_agents_guidance(current: &str) -> bool {
         && current.contains("lpm add")
 }
 
-fn agents_path_for_json(project_dir: &Path, status: FileWriteStatus) -> Option<String> {
+pub(crate) fn agents_path_for_json(project_dir: &Path, status: FileWriteStatus) -> Option<String> {
     (status != FileWriteStatus::Skipped).then(|| display_path(project_dir.join("AGENTS.md")))
 }
 
-fn lpm_json_path_for_json(project_dir: &Path, status: FileWriteStatus) -> Option<String> {
+pub(crate) fn lpm_json_path_for_json(
+    project_dir: &Path,
+    status: FileWriteStatus,
+) -> Option<String> {
     (status != FileWriteStatus::Skipped).then(|| display_path(project_dir.join("lpm.json")))
 }
 
@@ -655,7 +663,7 @@ fn display_path(path: PathBuf) -> String {
 /// before the request and one after a rejected token, that is at most about
 /// half a minute, plus any wait for another lpm process refreshing the same
 /// session, and usually three seconds.
-async fn resolve_owner_default(client: &RegistryClient) -> String {
+pub(crate) async fn resolve_owner_default(client: &RegistryClient) -> String {
     const TIMEOUT: Duration = Duration::from_secs(3);
 
     client

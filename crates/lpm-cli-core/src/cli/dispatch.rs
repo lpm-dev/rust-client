@@ -3014,6 +3014,8 @@ async fn async_main(
                 name,
                 owner,
                 no_agents,
+                from_shadcn,
+                force,
             } = args;
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             let target = if lpm {
@@ -3030,9 +3032,12 @@ async fn async_main(
                     yes,
                     target,
                     name: name.as_deref(),
+                    default_name: None,
                     owner: owner.as_deref(),
                     write_agents: !no_agents,
                     json_output: cli.json,
+                    from_shadcn: from_shadcn.as_deref(),
+                    force,
                 },
             )
             .await

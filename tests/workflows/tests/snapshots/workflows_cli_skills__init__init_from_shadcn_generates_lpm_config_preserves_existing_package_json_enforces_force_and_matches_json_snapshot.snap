@@ -1,0 +1,24 @@
+---
+source: tests/workflows/tests/harnesses/../init.rs
+expression: envelope
+---
+{
+  "success": true,
+  "mode": "from_shadcn",
+  "source_registry": "<PROJECT>/registry.json",
+  "lpm_config_path": "<PROJECT>/lpm.config.json",
+  "lpm_config_status": "created",
+  "package_json_path": "<PROJECT>/package.json",
+  "package_json_status": "created",
+  "agents_path": null,
+  "agents_status": "skipped",
+  "lpm_json_path": null,
+  "lpm_json_status": "skipped",
+  "items_imported": 2,
+  "items_skipped": 1,
+  "file_rules_generated": 2,
+  "warnings": [
+    "skipped item 'brand-theme' (type 'registry:theme' requires `shadcn init` and is not imported into lpm.config.json)",
+    "this lpm.config.json uses rules LPM CLI before 0.92.0 refuses (file rules' slot or select options' requires), so consumers need 0.92.0 or newer to add the package"
+  ]
+}

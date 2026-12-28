@@ -838,6 +838,18 @@ pub(crate) struct InitArgs {
     /// Do not create or update AGENTS.md.
     #[arg(long)]
     pub(crate) no_agents: bool,
+    /// Generate lpm.config.json (and package.json if missing) from an existing
+    /// shadcn registry.json manifest (defaults to `registry.json`).
+    #[arg(
+        long = "from-shadcn",
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "registry.json"
+    )]
+    pub(crate) from_shadcn: Option<std::path::PathBuf>,
+    /// Overwrite an existing lpm.config.json when importing with `--from-shadcn`.
+    #[arg(long, requires = "from_shadcn")]
+    pub(crate) force: bool,
 }
 
 #[derive(Args)]

@@ -444,3 +444,154 @@ async fn init_appends_agents_hint_without_removing_existing_agent_guidance() {
         "AGENTS.md must not duplicate the lpm block"
     );
 }
+
+#[tokio::test]
+async fn init_from_shadcn_generates_lpm_config_preserves_existing_package_json_enforces_force_and_matches_json_snapshot()
+ {
+    let project = blank_project_dir();
+    let mock = MockRegistry::start().await;
+
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./*"]}}}"#,
+    );
+    project.write_file(
+        "registry/new-york/lib/utils.ts",
+        "export const cn = (...parts: string[]) => parts.join(' ');\n",
+    );
+    project.write_file(
+        "registry/new-york/ui/button.tsx",
+        "import { cn } from '@/registry/new-york/lib/utils';\nexport const Button = () => cn('btn');\n",
+    );
+    project.write_file(
+        "registry.json",
+        r#"{
+  "name": "Acme UI",
+  "items": [
+    {
+      "name": "brand-theme",
+      "type": "registry:theme",
+      "files": []
+    },
+    {
+      "name": "utils",
+      "type": "registry:lib",
+      "dependencies": ["clsx"],
+      "files": [
+        { "path": "registry/new-york/lib/utils.ts", "type": "registry:lib" }
+      ]
+    },
+    {
+      "name": "button",
+      "title": "Button",
+      "type": "registry:ui",
+      "dependencies": ["@radix-ui/react-slot@^1.1.0"],
+      "devDependencies": ["vitest"],
+      "registryDependencies": ["utils"],
+      "files": [
+        { "path": "registry/new-york/ui/button.tsx", "type": "registry:ui" },
+        { "path": "registry/new-york/lib/utils.ts", "type": "registry:lib" }
+      ]
+    }
+  ]
+}
+"#,
+    );
+
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "init",
+            "--from-shadcn",
+            "--yes",
+            "--owner",
+            "acme",
+            "--no-agents",
+            "--json",
+        ])
+        .output()
+        .expect("failed to run lpm init --from-shadcn --json");
+
+    assert!(
+        output.status.success(),
+        "lpm init --from-shadcn failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout must be valid JSON");
+    assert_eq!(envelope["success"], true);
+    assert_eq!(envelope["mode"], "from_shadcn");
+    assert_eq!(envelope["lpm_config_status"], "created");
+    assert_eq!(envelope["package_json_status"], "created");
+    assert_eq!(envelope["items_imported"], 2);
+    assert_eq!(envelope["items_skipped"], 1);
+    assert_eq!(envelope["file_rules_generated"], 2);
+
+    let root_str = project.path().display().to_string();
+    let canon_str = std::fs::canonicalize(project.path())
+        .map_or_else(|_| root_str.clone(), |p| p.display().to_string());
+    for key in ["source_registry", "lpm_config_path", "package_json_path"] {
+        if let Some(s) = envelope[key].as_str() {
+            let normalized = s
+                .replace(&canon_str, "<PROJECT>")
+                .replace(&root_str, "<PROJECT>")
+                .replace('\\', "/");
+            envelope[key] = serde_json::Value::String(normalized);
+        }
+    }
+    insta::assert_json_snapshot!(envelope);
+
+    let package_json: serde_json::Value = serde_json::from_str(&project.read_file("package.json"))
+        .expect("created package.json must be valid JSON");
+    assert_eq!(package_json["name"], "@lpm.dev/acme.acme-ui");
+    assert_eq!(
+        package_json["files"],
+        serde_json::json!([
+            "lpm.config.json",
+            "registry/new-york/lib/utils.ts",
+            "registry/new-york/ui/button.tsx"
+        ])
+    );
+
+    let lpm_config: serde_json::Value = serde_json::from_str(&project.read_file("lpm.config.json"))
+        .expect("created lpm.config.json must be valid JSON");
+    assert_eq!(lpm_config["type"], "source");
+    assert_eq!(lpm_config["ecosystem"], "js");
+    assert_eq!(lpm_config["importAlias"], "@/");
+    assert_eq!(lpm_config["files"].as_array().unwrap().len(), 2);
+
+    let refused = lpm_with_registry(&project, &mock.url())
+        .args(["init", "--from-shadcn", "--yes", "--no-agents", "--json"])
+        .output()
+        .expect("failed to re-run lpm init --from-shadcn without --force");
+    assert!(
+        !refused.status.success(),
+        "re-running without --force must fail"
+    );
+
+    std::fs::write(project.path().join("lpm.config.json"), [0xff, 0xfe, 0x00]).unwrap();
+    let custom_pkg = r#"{"name":"@lpm.dev/acme.custom-existing","version":"2.3.4"}"#;
+    project.write_file("package.json", custom_pkg);
+    let updated = lpm_with_registry(&project, &mock.url())
+        .args([
+            "init",
+            "--from-shadcn",
+            "--force",
+            "--yes",
+            "--no-agents",
+            "--json",
+        ])
+        .output()
+        .expect("failed to re-run lpm init --from-shadcn --force");
+    assert!(
+        updated.status.success(),
+        "re-running with --force failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&updated.stdout),
+        String::from_utf8_lossy(&updated.stderr),
+    );
+    let updated_json: serde_json::Value = serde_json::from_slice(&updated.stdout).unwrap();
+    assert_eq!(updated_json["lpm_config_status"], "updated");
+    assert_eq!(updated_json["package_json_status"], "unchanged");
+    assert_eq!(project.read_file("package.json"), custom_pkg);
+}
