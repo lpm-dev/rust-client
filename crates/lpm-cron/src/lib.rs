@@ -26,7 +26,7 @@ pub use job::{
 };
 pub use model::{
     CronSnapshot, JobHealthState, JobView, build_snapshot, build_snapshot_from_registry,
-    is_dispatcher_stalled,
+    build_snapshot_with_recent_runs, is_dispatcher_stalled,
 };
 pub use private_dir::{ensure_private_directory, verify_safe_project_dir};
 pub use registry::{

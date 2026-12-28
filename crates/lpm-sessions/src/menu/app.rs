@@ -7,9 +7,9 @@ use super::main_queue::run_on_main;
 use super::refresh::RefreshState;
 use crate::control::{ControlServer, MenuIdentity, Operation};
 use crate::crons::{
-    CronJobItem, CronTabSnapshot, format_failed_relative, format_future_relative,
-    load_crons_snapshot, now_utc_secs, read_cron_log_content, toggle_cron_enabled,
-    trigger_cron_run_detached, verify_cron_log_for_reveal,
+    CronJobItem, CronTabSnapshot, RecentCronRun, format_duration_compact, format_failed_relative,
+    format_future_relative, format_past_relative, load_cron_log_view_content, load_crons_snapshot,
+    now_utc_secs, toggle_cron_enabled, trigger_cron_run_detached, verify_cron_log_for_reveal,
 };
 use crate::favicon::{FaviconCache, project_monogram};
 use crate::label::LabelCache;
@@ -36,7 +36,7 @@ use crate::update::{
     is_version_newer, run_self_update,
 };
 use lpm_common::LpmRoot;
-use lpm_cron::{JobHealthState, RunStatus};
+use lpm_cron::{JobHealthState, RunStatus, RunTrigger};
 use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
@@ -301,6 +301,7 @@ enum RowAction {
         fallback_message: Option<String>,
     },
     CloseCronLog,
+    ToggleRecentCrons,
     RevealCronLog {
         job_id: String,
         log_file: String,
@@ -443,6 +444,8 @@ struct ViewState {
     cron_busy_ids: HashSet<String>,
     cron_log: Option<CronLogViewState>,
     cron_log_request_id: u64,
+    recent_crons_expanded: bool,
+    scroll_recent_crons_to_bottom: bool,
     profile: Option<ProfileSnapshot>,
     profile_was_disk_cached: bool,
     profile_error: Option<String>,
@@ -1427,11 +1430,8 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                                     pending.push_back(next);
                                 }
                             }
-                            let loaded = load_crons_with_icons(
-                                &root,
-                                &mut cron_labels,
-                                &mut cron_favicons,
-                            );
+                            let loaded =
+                                load_crons_with_icons(&root, &mut cron_labels, &mut cron_favicons);
                             post(MainMessage::CronsLoaded(loaded));
                         }
                         WorkerRequest::OpenCronLog {
@@ -1441,29 +1441,19 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             fallback_message,
                             request_id,
                         } => {
-                            let result = match log_file {
-                                Some(file) => {
-                                    read_cron_log_content(&root, &job_id, &file).map(
-                                        |(content, _)| CronLogViewState {
-                                            job_id: job_id.clone(),
-                                            name: name.clone(),
-                                            content,
-                                            log_file: Some(file),
-                                            scroll_to_bottom: true,
-                                        },
-                                    )
-                                }
-                                None => Ok(CronLogViewState {
-                                    job_id: job_id.clone(),
-                                    name: name.clone(),
-                                    content: fallback_message.unwrap_or_else(|| {
-                                        "No log file was saved for the last run (log policy may be metadata_only)."
-                                            .to_string()
-                                    }),
-                                    log_file: None,
-                                    scroll_to_bottom: true,
-                                }),
-                            };
+                            let result = load_cron_log_view_content(
+                                &root,
+                                &job_id,
+                                log_file.as_deref(),
+                                fallback_message.as_deref(),
+                            )
+                            .map(|(content, verified_log_file)| CronLogViewState {
+                                job_id: job_id.clone(),
+                                name: name.clone(),
+                                content,
+                                log_file: verified_log_file,
+                                scroll_to_bottom: true,
+                            });
                             post(MainMessage::CronLogLoaded { request_id, result });
                         }
                         WorkerRequest::Resolve {
@@ -2353,10 +2343,13 @@ impl Controller {
                             if state.crons_error.take().is_some() {
                                 changed = true;
                             }
-                            let content_changed = state
-                                .crons
-                                .as_ref()
-                                .is_none_or(|prev| !prev.same_visible_content(&loaded.snapshot));
+                            let recent_expanded = state.recent_crons_expanded;
+                            let content_changed = state.crons.as_ref().is_none_or(|prev| {
+                                !prev.same_visible_content_with_recent(
+                                    &loaded.snapshot,
+                                    recent_expanded,
+                                )
+                            });
                             state.crons = Some(loaded.snapshot);
                             if content_changed {
                                 changed = true;
@@ -2926,6 +2919,7 @@ impl Controller {
                     fallback_message: fallback_message.clone(),
                 },
                 Some(RowAction::CloseCronLog) => RowAction::CloseCronLog,
+                Some(RowAction::ToggleRecentCrons) => RowAction::ToggleRecentCrons,
                 Some(RowAction::RevealCronLog { job_id, log_file }) => RowAction::RevealCronLog {
                     job_id: job_id.clone(),
                     log_file: log_file.clone(),
@@ -3165,6 +3159,14 @@ impl Controller {
                 }
                 if let Some(ui) = self.ivars().ui.borrow().as_ref() {
                     *ui.scroll.borrow_mut() = None;
+                }
+                self.render();
+            }
+            RowAction::ToggleRecentCrons => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.recent_crons_expanded = !state.recent_crons_expanded;
+                    state.scroll_recent_crons_to_bottom = state.recent_crons_expanded;
                 }
                 self.render();
             }
@@ -3609,6 +3611,8 @@ impl Controller {
             .cron_log
             .as_mut()
             .is_some_and(|log| std::mem::take(&mut log.scroll_to_bottom));
+        let scroll_to_bottom =
+            scroll_log_to_bottom || std::mem::take(&mut state.scroll_recent_crons_to_bottom);
         let mut builder = ViewBuilder {
             mtm,
             target: self,
@@ -3617,7 +3621,7 @@ impl Controller {
             summary: None,
             refresh_button: None,
             scroll: None,
-            scroll_to_bottom: scroll_log_to_bottom,
+            scroll_to_bottom,
             live_tunnels: HashMap::new(),
             scroller_style: NSScroller::preferredScrollerStyle(mtm),
             row_width: LINE_WIDTH,
@@ -4004,7 +4008,172 @@ impl ViewBuilder<'_> {
             }
             rows.addArrangedSubview(&self.cron_row(job, snapshot.observed_at_utc, state));
         }
+        if !snapshot.recent_runs.is_empty() {
+            rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+            rows.addArrangedSubview(
+                &self.recent_crons_header(snapshot.recent_runs.len(), state.recent_crons_expanded),
+            );
+            if state.recent_crons_expanded {
+                let recent_list = vertical(self.mtm, 8.0);
+                for run in &snapshot.recent_runs {
+                    recent_list
+                        .addArrangedSubview(&self.recent_cron_row(run, snapshot.observed_at_utc));
+                }
+                rows.addArrangedSubview(&recent_list);
+            }
+        }
         rows
+    }
+
+    fn recent_crons_header(&mut self, count: usize, expanded: bool) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let tag = self.register(RowAction::ToggleRecentCrons);
+        let toggle_desc = if expanded {
+            "Hide recent completed crons"
+        } else {
+            "Show recent completed crons"
+        };
+        // SAFETY: the target implements rowAction: and outlives the button.
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Recent completed crons"),
+                Some(self.target),
+                Some(sel!(rowAction:)),
+                mtm,
+            )
+        };
+        button.setBordered(false);
+        button.setFont(Some(&NSFont::boldSystemFontOfSize(12.5)));
+        button.setContentTintColor(Some(&NSColor::labelColor()));
+        if let Some(caret) = icon_image(
+            if expanded {
+                "caret-down"
+            } else {
+                "caret-right"
+            },
+            11.0,
+            toggle_desc,
+        ) {
+            button.setImage(Some(&caret));
+            button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+        }
+        button.setTag(tag);
+        button.setToolTip(Some(&NSString::from_str(toggle_desc)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+            "{toggle_desc} ({count})"
+        ))));
+        holds(&button);
+
+        let count_pill = static_cron_badge(
+            mtm,
+            &count.to_string(),
+            None,
+            NSColor::secondaryLabelColor(),
+            NSColor::quaternaryLabelColor(),
+        );
+        fixed_width(
+            horizontal(mtm, 6.0, &[&button, &count_pill, &spacer(mtm)]),
+            self.row_width,
+        )
+    }
+
+    fn recent_cron_row(
+        &mut self,
+        run: &RecentCronRun,
+        observed_at_utc: i64,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let (icon_name, status_desc, is_green, is_orange, is_red) =
+            recent_run_icon_spec(run.status);
+        let icon_color = if is_green {
+            NSColor::systemGreenColor()
+        } else if is_orange {
+            NSColor::systemOrangeColor()
+        } else if is_red {
+            NSColor::systemRedColor()
+        } else {
+            NSColor::secondaryLabelColor()
+        };
+
+        let mut items: Vec<Retained<NSView>> = Vec::with_capacity(8);
+        if let Some(sym) = icon_image(icon_name, 15.0, status_desc) {
+            let iv = NSImageView::imageViewWithImage(&sym, mtm);
+            iv.setContentTintColor(Some(&icon_color));
+            iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+            iv.widthAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
+            iv.heightAnchor()
+                .constraintEqualToConstant(15.0)
+                .setActive(true);
+            holds(&iv);
+            items.push(as_view(&iv));
+        }
+
+        let name = label(mtm, &run.job_name, Tone::Strong);
+        gives_way(&name, NAME_GIVES_WAY);
+        items.push(as_view(&name));
+
+        let project = label(mtm, &run.project_label, Tone::Secondary);
+        gives_way(&project, FOLDER_GIVES_WAY);
+        items.push(as_view(&project));
+
+        if run.trigger == RunTrigger::Manual {
+            items.push(static_cron_badge(
+                mtm,
+                "Run manually",
+                None,
+                NSColor::secondaryLabelColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        } else if run.trigger == RunTrigger::CatchUp {
+            items.push(static_cron_badge(
+                mtm,
+                "Catch-up",
+                None,
+                NSColor::secondaryLabelColor(),
+                NSColor::quaternaryLabelColor(),
+            ));
+        }
+
+        items.push(spacer(mtm));
+
+        let duration_text = format_duration_compact(run.duration_ms);
+        let duration = tabular_secondary_label(mtm, &duration_text);
+        duration.setAlignment(NSTextAlignment::Right);
+        holds(&duration);
+        items.push(as_view(&duration));
+
+        let age_text = format_past_relative(run.ended_at_utc, observed_at_utc);
+        let age = tabular_secondary_label(mtm, &age_text);
+        age.setAlignment(NSTextAlignment::Right);
+        holds(&age);
+        items.push(as_view(&age));
+
+        let has_log = recent_run_has_log(run);
+        let log_desc = if has_log {
+            format!("View log for {} ({age_text}, {status_desc})", run.job_name)
+        } else {
+            format!("No log saved for {} ({age_text})", run.job_name)
+        };
+        let log_btn = self.symbol_or_icon_button(
+            "doc.text",
+            "clock",
+            14.0,
+            20.0,
+            &log_desc,
+            RowAction::OpenCronLog {
+                job_id: run.job_id.clone(),
+                name: format!("{} ({age_text})", run.job_name),
+                log_file: run.log_file.clone(),
+                fallback_message: run.message.clone(),
+            },
+        );
+        log_btn.setEnabled(has_log);
+        items.push(as_view(&log_btn));
+
+        let refs: Vec<&NSView> = items.iter().map(|v| &**v).collect();
+        fixed_width(horizontal(mtm, 8.0, &refs), self.row_width)
     }
 
     fn cron_row(
@@ -4193,7 +4362,7 @@ impl ViewBuilder<'_> {
 
         let back = self.action_button("← Back", RowAction::CloseCronLog, Some("\u{1b}"));
         back.setAccessibilityLabel(Some(&NSString::from_str("Back to cron jobs")));
-        let heading = label(mtm, &format!("{} · Last run log", log.name), Tone::Strong);
+        let heading = label(mtm, &format!("{} · Run log", log.name), Tone::Strong);
         gives_way(&heading, NAME_GIVES_WAY);
         container.addArrangedSubview(&full_width(horizontal(
             mtm,
@@ -5924,6 +6093,57 @@ impl ViewBuilder<'_> {
         button
     }
 
+    fn symbol_or_icon_button(
+        &mut self,
+        sf_symbol: &str,
+        fallback_icon: &str,
+        icon_size: CGFloat,
+        button_size: CGFloat,
+        description: &str,
+        action: RowAction,
+    ) -> Retained<NSButton> {
+        let tag = self.register(action);
+        let image = cached_system_symbol(sf_symbol)
+            .or_else(|| icon_image(fallback_icon, icon_size, description));
+        let button = match image {
+            // SAFETY: the target implements rowAction: and outlives the button.
+            Some(img) => unsafe {
+                NSButton::buttonWithImage_target_action(
+                    &img,
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+            // SAFETY: as above.
+            None => unsafe {
+                NSButton::buttonWithTitle_target_action(
+                    &NSString::from_str(description),
+                    Some(self.target),
+                    Some(sel!(rowAction:)),
+                    self.mtm,
+                )
+            },
+        };
+        button.setBordered(false);
+        button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        button.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+        button.setTranslatesAutoresizingMaskIntoConstraints(false);
+        button
+            .widthAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
+        button
+            .heightAnchor()
+            .constraintEqualToConstant(button_size)
+            .setActive(true);
+        button.setTag(tag);
+        button.setToolTip(Some(&NSString::from_str(description)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(description)));
+        holds(&button);
+        button
+    }
+
     fn pill(&mut self, text: &str, description: &str, action: RowAction) -> Retained<NSButton> {
         let tag = self.register(action);
         // SAFETY: the target implements rowAction: and outlives the button.
@@ -6861,6 +7081,55 @@ fn cron_icon_tile(
         tile.setContentView(Some(&tile_content));
     }
     as_view(&tile)
+}
+
+fn cached_system_symbol(sf_symbol: &str) -> Option<Retained<NSImage>> {
+    let key = (format!("sf:{sf_symbol}"), 0u16);
+    SYMBOLS.with(|symbols| {
+        symbols
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    &NSString::from_str(sf_symbol),
+                    None,
+                )?;
+                image.setTemplate(true);
+                Some(image)
+            })
+            .clone()
+    })
+}
+
+fn recent_run_icon_spec(status: RunStatus) -> (&'static str, &'static str, bool, bool, bool) {
+    match status {
+        RunStatus::Succeeded => ("check-circle", "Succeeded", true, false, false),
+        RunStatus::TimedOut => ("warning-circle", "Timed out", false, true, false),
+        RunStatus::Replaced => ("arrows-clockwise", "Replaced", false, false, false),
+        RunStatus::SecretsLocked => ("x-circle", "Secrets locked", false, false, true),
+        RunStatus::EnvUnresolvable => ("x-circle", "Environment error", false, false, true),
+        RunStatus::SpawnFailed => ("x-circle", "Failed to start", false, false, true),
+        RunStatus::Failed => ("x-circle", "Failed", false, false, true),
+        RunStatus::SkippedOverlap
+        | RunStatus::SkippedProjectMissing
+        | RunStatus::SkippedNeedsApproval => ("clock", "Skipped", false, false, false),
+    }
+}
+
+fn recent_run_has_log(run: &RecentCronRun) -> bool {
+    run.log_file.is_some() || run.message.is_some()
+}
+
+fn tabular_secondary_label(mtm: MainThreadMarker, text: &str) -> Retained<NSTextField> {
+    let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    // Numeric weight `0.0` equals `NSFontWeightRegular` without linking an
+    // extern AppKit symbol, preserving `-dead_strip_dylibs`.
+    field.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+        12.0, 0.0,
+    )));
+    field.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    field
 }
 
 fn static_cron_badge(
@@ -8330,6 +8599,7 @@ mod tests {
                         last_run: None,
                     },
                 ],
+                recent_runs: Vec::new(),
                 dispatcher_stalled: false,
                 observed_at_utc: 1000,
             }),
@@ -8606,6 +8876,7 @@ mod tests {
                     next_fire_utc: Some(2000),
                     last_run: None,
                 }],
+                recent_runs: Vec::new(),
                 dispatcher_stalled: false,
                 observed_at_utc: 1000,
             }),
@@ -8617,6 +8888,70 @@ mod tests {
         state.crons_show_loading = true;
         assert_eq!(tab_refresh_title(&state), "Refreshing…");
         assert_eq!(tab_summary_text(&state), "1 job · 1 active · refreshing");
+    }
+
+    #[test]
+    fn recent_cron_run_icon_and_log_availability_cover_all_statuses() {
+        assert_eq!(
+            recent_run_icon_spec(RunStatus::Succeeded),
+            ("check-circle", "Succeeded", true, false, false)
+        );
+        assert_eq!(
+            recent_run_icon_spec(RunStatus::Failed),
+            ("x-circle", "Failed", false, false, true)
+        );
+        assert_eq!(
+            recent_run_icon_spec(RunStatus::TimedOut),
+            ("warning-circle", "Timed out", false, true, false)
+        );
+        assert_eq!(
+            recent_run_icon_spec(RunStatus::Replaced),
+            ("arrows-clockwise", "Replaced", false, false, false)
+        );
+        assert_eq!(
+            recent_run_icon_spec(RunStatus::SecretsLocked),
+            ("x-circle", "Secrets locked", false, false, true)
+        );
+        assert_eq!(
+            recent_run_icon_spec(RunStatus::EnvUnresolvable),
+            ("x-circle", "Environment error", false, false, true)
+        );
+        assert_eq!(
+            recent_run_icon_spec(RunStatus::SpawnFailed),
+            ("x-circle", "Failed to start", false, false, true)
+        );
+        for skipped in [
+            RunStatus::SkippedOverlap,
+            RunStatus::SkippedProjectMissing,
+            RunStatus::SkippedNeedsApproval,
+        ] {
+            assert_eq!(
+                recent_run_icon_spec(skipped),
+                ("clock", "Skipped", false, false, false)
+            );
+        }
+
+        let base_run = RecentCronRun {
+            run_id: "r1".to_string(),
+            job_id: "j1".to_string(),
+            job_name: "sync".to_string(),
+            project_label: "App".to_string(),
+            status: RunStatus::Succeeded,
+            trigger: RunTrigger::Schedule,
+            started_at_utc: 100,
+            ended_at_utc: 108,
+            duration_ms: 8_000,
+            exit_code: Some(0),
+            log_file: None,
+            message: None,
+        };
+        assert!(!recent_run_has_log(&base_run));
+        let mut with_log = base_run.clone();
+        with_log.log_file = Some("r1.log".to_string());
+        assert!(recent_run_has_log(&with_log));
+        let mut with_msg = base_run;
+        with_msg.message = Some("spawn failed".to_string());
+        assert!(recent_run_has_log(&with_msg));
     }
 
     #[test]

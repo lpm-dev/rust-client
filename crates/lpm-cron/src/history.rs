@@ -69,6 +69,34 @@ impl RunStatus {
                 | Self::SpawnFailed
         )
     }
+
+    /// Returns `true` for statuses that represent an executed or attempted run
+    /// rather than a skipped scheduling slot.
+    pub fn is_completed(self) -> bool {
+        match self {
+            Self::Succeeded
+            | Self::Failed
+            | Self::TimedOut
+            | Self::Replaced
+            | Self::SecretsLocked
+            | Self::EnvUnresolvable
+            | Self::SpawnFailed => true,
+            Self::SkippedOverlap | Self::SkippedProjectMissing | Self::SkippedNeedsApproval => {
+                false
+            }
+        }
+    }
+}
+
+/// Parses `<timestamp>-<pid>` run IDs numerically for deterministic tie-breaking
+/// when two runs finish in the same second, falling back to lexicographic order.
+fn run_id_sort_key(run_id: &str) -> (u64, u64, &str) {
+    if let Some((a, b)) = run_id.split_once('-')
+        && let (Ok(ts), Ok(seq)) = (a.parse::<u64>(), b.parse::<u64>())
+    {
+        return (ts, seq, run_id);
+    }
+    (0, 0, run_id)
 }
 
 /// One execution outcome appended to `$LPM_HOME/cron/runs/<job-id>.jsonl`.
@@ -92,6 +120,25 @@ pub struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_file: Option<String>,
     pub lpm_version: String,
+}
+
+impl RunRecord {
+    /// Orders two records newest-first for the recent completed crons list,
+    /// clamping future timestamps to `now_utc` and breaking same-second ties
+    /// numerically on `<ts>-<pid>` run IDs.
+    pub fn cmp_recent_desc(&self, other: &Self, now_utc: i64) -> std::cmp::Ordering {
+        other
+            .ended_at_utc
+            .min(now_utc)
+            .cmp(&self.ended_at_utc.min(now_utc))
+            .then_with(|| {
+                other
+                    .started_at_utc
+                    .min(now_utc)
+                    .cmp(&self.started_at_utc.min(now_utc))
+            })
+            .then_with(|| run_id_sort_key(&other.run_id).cmp(&run_id_sort_key(&self.run_id)))
+    }
 }
 
 /// Append a run record to `runs_dir/<job_id>.jsonl`, pruning to [`MAX_RUN_HISTORY`],

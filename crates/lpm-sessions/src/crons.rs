@@ -4,7 +4,8 @@
 use crate::label::LabelCache;
 use jiff::tz::TimeZone;
 use lpm_common::LpmRoot;
-use lpm_cron::{CronStore, JobHealthState, JobScope, RunStatus};
+use lpm_cron::{CronStore, JobHealthState, JobScope, RunStatus, RunTrigger};
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -20,9 +21,29 @@ const PIPE_DRAIN_AFTER_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(target_os = "macos")]
 const PID_START_MTIME_TOLERANCE_SECS: u64 = 2;
 
+/// Maximum number of recent completed cron executions shown across all jobs
+/// in the Crons tab disclosure section.
+pub const MAX_RECENT_COMPLETED_CRONS: usize = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronLastRun {
     pub status: RunStatus,
+    pub ended_at_utc: i64,
+    pub duration_ms: u64,
+    pub exit_code: Option<i32>,
+    pub log_file: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentCronRun {
+    pub run_id: String,
+    pub job_id: String,
+    pub job_name: String,
+    pub project_label: String,
+    pub status: RunStatus,
+    pub trigger: RunTrigger,
+    pub started_at_utc: i64,
     pub ended_at_utc: i64,
     pub duration_ms: u64,
     pub exit_code: Option<i32>,
@@ -47,6 +68,7 @@ pub struct CronJobItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CronTabSnapshot {
     pub jobs: Vec<CronJobItem>,
+    pub recent_runs: Vec<RecentCronRun>,
     pub dispatcher_stalled: bool,
     pub observed_at_utc: i64,
 }
@@ -56,22 +78,48 @@ impl CronTabSnapshot {
         self.jobs.iter().filter(|job| job.enabled).count()
     }
 
-    /// Compares visible job state AND each job's rendered relative-time label,
-    /// so routine heartbeat ticks do not rebuild the UI while countdowns and
-    /// failure ages stay unchanged, yet refreshes still update when a visible
-    /// relative timestamp rolls over.
+    /// Compares visible job state, recent completed runs, and each rendered
+    /// relative-time label, so routine heartbeat ticks do not rebuild the UI
+    /// while countdowns and relative ages stay unchanged, yet refreshes still
+    /// update when a visible relative timestamp rolls over.
     pub fn same_visible_content(&self, other: &Self) -> bool {
+        self.same_visible_content_with_recent(other, true)
+    }
+
+    /// Like [`same_visible_content`](Self::same_visible_content), skipping
+    /// per-row recent-run relative-age comparisons while the disclosure section
+    /// is collapsed so hidden minute rollovers never trigger unnecessary UI
+    /// rebuilds.
+    pub fn same_visible_content_with_recent(&self, other: &Self, recent_expanded: bool) -> bool {
         if self.dispatcher_stalled != other.dispatcher_stalled
             || self.jobs.len() != other.jobs.len()
+            || self.recent_runs.len() != other.recent_runs.len()
         {
             return false;
         }
-        self.jobs.iter().zip(&other.jobs).all(|(a, b)| {
+        let jobs_match = self.jobs.iter().zip(&other.jobs).all(|(a, b)| {
             a == b
                 && job_relative_status_text(a, self.observed_at_utc)
                     == job_relative_status_text(b, other.observed_at_utc)
-        })
+        });
+        if !jobs_match || !recent_expanded {
+            return jobs_match;
+        }
+        self.recent_runs
+            .iter()
+            .zip(&other.recent_runs)
+            .all(|(a, b)| {
+                a == b
+                    && format_past_relative(a.ended_at_utc, self.observed_at_utc)
+                        == format_past_relative(b.ended_at_utc, other.observed_at_utc)
+            })
     }
+}
+
+/// Returns `true` for statuses that represent an executed/attempted run rather
+/// than a skipped scheduling slot.
+pub fn is_completed_run_status(status: RunStatus) -> bool {
+    status.is_completed()
 }
 
 fn job_relative_status_text(job: &CronJobItem, observed_at_utc: i64) -> Option<String> {
@@ -114,11 +162,19 @@ pub fn load_crons_snapshot(
     now_utc: i64,
 ) -> Result<CronTabSnapshot, String> {
     let store = CronStore::new(root.root());
-    let snapshot = lpm_cron::build_snapshot(&store, None, now_utc, &TimeZone::system())
-        .map_err(|error| lpm_common::sanitize_server_text(&error.to_string(), 200))?;
+    let (snapshot, mut raw_recent) = lpm_cron::build_snapshot_with_recent_runs(
+        &store,
+        None,
+        now_utc,
+        &TimeZone::system(),
+        MAX_RECENT_COMPLETED_CRONS,
+    )
+    .map_err(|error| lpm_common::sanitize_server_text(&error.to_string(), 200))?;
 
     let locks_dir = store.locks_dir();
     let mut jobs = Vec::with_capacity(snapshot.jobs.len());
+    let mut job_meta: HashMap<String, (String, String)> =
+        HashMap::with_capacity(snapshot.jobs.len());
     for view in snapshot.jobs {
         let (project_label, project_dir) = match &view.job.scope {
             JobScope::Global => ("Global".to_string(), None),
@@ -127,6 +183,11 @@ pub fn load_crons_snapshot(
                 (label.name, Some(root.clone()))
             }
         };
+        let sanitized_name = lpm_common::sanitize_server_text(&view.job.name, 80);
+        job_meta.insert(
+            view.job.id.clone(),
+            (sanitized_name.clone(), project_label.clone()),
+        );
         let is_running = is_job_running(&locks_dir, &view.job.id);
         let last_run = view.last_run.map(|run| CronLastRun {
             status: run.status,
@@ -141,7 +202,7 @@ pub fn load_crons_snapshot(
         });
         jobs.push(CronJobItem {
             id: view.job.id,
-            name: lpm_common::sanitize_server_text(&view.job.name, 80),
+            name: sanitized_name,
             project_label,
             project_dir,
             schedule_description: lpm_common::sanitize_server_text(&view.schedule_description, 80),
@@ -153,8 +214,37 @@ pub fn load_crons_snapshot(
         });
     }
 
+    raw_recent.retain(|run| run.status.is_completed() && job_meta.contains_key(&run.job_id));
+    raw_recent.sort_by(|a, b| a.cmp_recent_desc(b, now_utc));
+    raw_recent.truncate(MAX_RECENT_COMPLETED_CRONS);
+
+    let recent_runs = raw_recent
+        .into_iter()
+        .filter_map(|run| {
+            let (job_name, project_label) = job_meta.get(&run.job_id)?;
+            Some(RecentCronRun {
+                run_id: lpm_common::sanitize_server_text(&run.run_id, 80),
+                job_id: run.job_id,
+                job_name: job_name.clone(),
+                project_label: project_label.clone(),
+                status: run.status,
+                trigger: run.trigger,
+                started_at_utc: run.started_at_utc,
+                ended_at_utc: run.ended_at_utc,
+                duration_ms: run.duration_ms,
+                exit_code: run.exit_code,
+                log_file: run.log_file.filter(|f| is_safe_single_component(f)),
+                message: run
+                    .message
+                    .map(|m| lpm_common::sanitize_server_text(&m, 400))
+                    .filter(|m| !m.is_empty()),
+            })
+        })
+        .collect();
+
     Ok(CronTabSnapshot {
         jobs,
+        recent_runs,
         dispatcher_stalled: snapshot.dispatcher_stalled,
         observed_at_utc: now_utc,
     })
@@ -296,6 +386,47 @@ pub fn read_cron_log_content(
         cleaned = format!("…\n{cleaned}");
     }
     Ok((cleaned, verified_path))
+}
+
+/// Loads log viewer text for a cron run, falling back to the sanitized
+/// `fallback_message` when the log file is empty, absent, or was pruned
+/// (e.g. `SpawnFailed` creates an empty log file before exec fails).
+pub fn load_cron_log_view_content(
+    root: &LpmRoot,
+    job_id: &str,
+    log_file: Option<&str>,
+    fallback_message: Option<&str>,
+) -> Result<(String, Option<String>), String> {
+    let clean_fallback = fallback_message
+        .map(|m| lpm_common::sanitize_server_text(m, 400))
+        .filter(|m| !m.is_empty());
+
+    match log_file {
+        Some(file) => match read_cron_log_content(root, job_id, file) {
+            Ok((content, _)) => {
+                if content.trim().is_empty()
+                    && let Some(msg) = clean_fallback
+                {
+                    Ok((msg, Some(file.to_string())))
+                } else {
+                    Ok((content, Some(file.to_string())))
+                }
+            }
+            Err(error) => {
+                if let Some(msg) = clean_fallback {
+                    Ok((format!("{msg}\n\n({error})"), None))
+                } else {
+                    Err(error)
+                }
+            }
+        },
+        None => Ok((
+            clean_fallback.unwrap_or_else(|| {
+                "No log file was saved for this run (log policy may be metadata_only).".to_string()
+            }),
+            None,
+        )),
+    }
 }
 
 /// Verifies that `cron/logs/<job_id>/<log_file>` is a non-symlink regular file
@@ -796,22 +927,57 @@ pub fn format_future_relative(target_utc: i64, now_utc: i64) -> String {
     format!("Next in {days} d")
 }
 
-/// Formats a past failure timestamp as `"Failed 16 h ago"`, `"Failed 5 min ago"`, etc.
-pub fn format_failed_relative(ended_utc: i64, now_utc: i64) -> String {
+/// Formats a past timestamp as `"just now"`, `"4 min ago"`, `"16 h ago"`, or `"3 d ago"`.
+pub fn format_past_relative(ended_utc: i64, now_utc: i64) -> String {
     let diff = now_utc.saturating_sub(ended_utc).max(0);
     if diff < 60 {
-        return "Failed just now".to_string();
+        return "just now".to_string();
     }
     let mins = diff / 60;
     if mins < 60 {
-        return format!("Failed {mins} min ago");
+        return format!("{mins} min ago");
     }
     let hours = diff / 3600;
     if hours < 48 {
-        return format!("Failed {hours} h ago");
+        return format!("{hours} h ago");
     }
     let days = diff / 86_400;
-    format!("Failed {days} d ago")
+    format!("{days} d ago")
+}
+
+/// Formats a run duration compactly as `"<1 s"`, `"8 s"`, `"1 min 12 s"`, or `"2 h 5 min"`.
+pub fn format_duration_compact(duration_ms: u64) -> String {
+    let secs = duration_ms / 1000;
+    if secs == 0 {
+        return "<1 s".to_string();
+    }
+    if secs < 60 {
+        return format!("{secs} s");
+    }
+    let mins = secs / 60;
+    let rem_secs = secs % 60;
+    if mins < 60 {
+        return if rem_secs == 0 {
+            format!("{mins} min")
+        } else {
+            format!("{mins} min {rem_secs} s")
+        };
+    }
+    let hours = mins / 60;
+    if hours > 999 {
+        return ">999 h".to_string();
+    }
+    let rem_mins = mins % 60;
+    if rem_mins == 0 {
+        format!("{hours} h")
+    } else {
+        format!("{hours} h {rem_mins} min")
+    }
+}
+
+/// Formats a past failure timestamp as `"Failed 16 h ago"`, `"Failed 5 min ago"`, etc.
+pub fn format_failed_relative(ended_utc: i64, now_utc: i64) -> String {
+    format!("Failed {}", format_past_relative(ended_utc, now_utc))
 }
 
 #[cfg(test)]
@@ -976,21 +1142,276 @@ mod tests {
         };
         let a = CronTabSnapshot {
             jobs: vec![job.clone()],
+            recent_runs: Vec::new(),
             dispatcher_stalled: false,
             observed_at_utc: 1000, // Next in 17 min
         };
         let b = CronTabSnapshot {
             jobs: vec![job.clone()],
+            recent_runs: Vec::new(),
             dispatcher_stalled: false,
             observed_at_utc: 1005, // Still Next in 17 min
         };
         let c = CronTabSnapshot {
             jobs: vec![job],
+            recent_runs: Vec::new(),
             dispatcher_stalled: false,
             observed_at_utc: 1120, // Now Next in 15 min
         };
         assert!(a.same_visible_content(&b));
         assert!(!a.same_visible_content(&c));
+
+        let recent = RecentCronRun {
+            run_id: "r1".to_string(),
+            job_id: "job1".to_string(),
+            job_name: "sync".to_string(),
+            project_label: "App".to_string(),
+            status: RunStatus::Succeeded,
+            trigger: RunTrigger::Manual,
+            started_at_utc: 950,
+            ended_at_utc: 960,
+            duration_ms: 8_000,
+            exit_code: Some(0),
+            log_file: Some("r1.log".to_string()),
+            message: None,
+        };
+        let r_a = CronTabSnapshot {
+            jobs: Vec::new(),
+            recent_runs: vec![recent.clone()],
+            dispatcher_stalled: false,
+            observed_at_utc: 1000, // "just now" (40s)
+        };
+        let r_b = CronTabSnapshot {
+            jobs: Vec::new(),
+            recent_runs: vec![recent.clone()],
+            dispatcher_stalled: false,
+            observed_at_utc: 1010, // still "just now" (50s)
+        };
+        let r_c = CronTabSnapshot {
+            jobs: Vec::new(),
+            recent_runs: vec![recent],
+            dispatcher_stalled: false,
+            observed_at_utc: 1025, // now "1 min ago" (65s)
+        };
+        assert!(r_a.same_visible_content(&r_b));
+        assert!(!r_a.same_visible_content(&r_c));
+        // When the disclosure section is collapsed, hidden relative-age rollovers
+        // must not force a popover rebuild while the count stays the same.
+        assert!(r_a.same_visible_content_with_recent(&r_c, false));
+    }
+
+    #[test]
+    fn format_duration_compact_formats_subsecond_seconds_minutes_and_hours() {
+        assert_eq!(format_duration_compact(0), "<1 s");
+        assert_eq!(format_duration_compact(999), "<1 s");
+        assert_eq!(format_duration_compact(8_000), "8 s");
+        assert_eq!(format_duration_compact(60_000), "1 min");
+        assert_eq!(format_duration_compact(72_000), "1 min 12 s");
+        assert_eq!(format_duration_compact(3_600_000), "1 h");
+        assert_eq!(format_duration_compact(7_500_000), "2 h 5 min");
+        assert_eq!(format_duration_compact(u64::MAX), ">999 h");
+    }
+
+    #[test]
+    fn load_cron_log_view_content_falls_back_to_message_when_log_empty_or_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().to_path_buf());
+        let job_logs = CronStore::new(root.root()).job_logs_dir("job1");
+        std::fs::create_dir_all(&job_logs).unwrap();
+
+        // Empty log file (e.g. SpawnFailed created log before exec failed) uses fallback_message.
+        std::fs::write(job_logs.join("empty.log"), b"").unwrap();
+        let (content, file) = load_cron_log_view_content(
+            &root,
+            "job1",
+            Some("empty.log"),
+            Some("spawn failed: binary not found"),
+        )
+        .unwrap();
+        assert_eq!(content, "spawn failed: binary not found");
+        assert_eq!(file.as_deref(), Some("empty.log"));
+
+        // Pruned/missing log file still shows the saved failure message instead of failing.
+        let (content, file) = load_cron_log_view_content(
+            &root,
+            "job1",
+            Some("pruned.log"),
+            Some("timed out after 60s"),
+        )
+        .unwrap();
+        assert!(content.contains("timed out after 60s"));
+        assert_eq!(file, None);
+
+        // Non-empty log file is returned directly.
+        std::fs::write(job_logs.join("ok.log"), b"hello cron\n").unwrap();
+        let (content, file) =
+            load_cron_log_view_content(&root, "job1", Some("ok.log"), Some("fallback")).unwrap();
+        assert_eq!(content, "hello cron\n");
+        assert_eq!(file.as_deref(), Some("ok.log"));
+    }
+
+    #[test]
+    fn load_crons_snapshot_merges_and_caps_recent_completed_runs_excluding_skips() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().to_path_buf());
+        let store = CronStore::new(root.root());
+
+        let job_a = lpm_cron::CronJob::new(
+            "sync-inventory".to_string(),
+            JobScope::Global,
+            "*/15 * * * *".to_string(),
+            None,
+            lpm_cron::CronTarget::Exec {
+                program: "/bin/echo".to_string(),
+                args: vec!["ok".to_string()],
+            },
+            1_000,
+        )
+        .unwrap();
+        let job_b = lpm_cron::CronJob::new(
+            "rebuild-search".to_string(),
+            JobScope::Global,
+            "0 3 * * *".to_string(),
+            None,
+            lpm_cron::CronTarget::Exec {
+                program: "/bin/echo".to_string(),
+                args: vec!["ok".to_string()],
+            },
+            1_000,
+        )
+        .unwrap();
+        let job_a_id = job_a.id.clone();
+        let job_b_id = job_b.id.clone();
+        store
+            .update_registry(1_000, |registry| {
+                registry.jobs.push(job_a);
+                registry.jobs.push(job_b);
+                Ok(())
+            })
+            .unwrap();
+
+        // Append 7 completed runs on job-a (including equal-timestamp numeric PID tie-break
+        // between 10608-999 and 10608-1000) and 5 on job-b.
+        for i in 0..7_i64 {
+            let (ended, started, run_id) = match i {
+                5 => (10_608, 10_600, "10608-999".to_string()),
+                6 => (10_608, 10_600, "10608-1000".to_string()),
+                _ => (10_008 + i * 100, 10_000 + i * 100, format!("a-{i}")),
+            };
+            let record = lpm_cron::RunRecord {
+                run_id,
+                job_id: job_a_id.clone(),
+                slot_utc: started,
+                started_at_utc: started,
+                ended_at_utc: ended,
+                duration_ms: 8_000,
+                exit_code: Some(0),
+                signal: None,
+                status: RunStatus::Succeeded,
+                trigger: RunTrigger::Schedule,
+                message: None,
+                log_file: Some(format!("a-{i}.log")),
+                lpm_version: "0.91.0".to_string(),
+            };
+            lpm_cron::append_run_record(&store.runs_dir(), &record).unwrap();
+        }
+        for i in 0..5_i64 {
+            let record = lpm_cron::RunRecord {
+                run_id: format!("b-{i}"),
+                job_id: job_b_id.clone(),
+                slot_utc: 10_050 + i * 100,
+                started_at_utc: 10_050 + i * 100,
+                ended_at_utc: 10_122 + i * 100,
+                duration_ms: 72_000,
+                exit_code: Some(if i == 4 { 1 } else { 0 }),
+                signal: None,
+                status: if i == 4 {
+                    RunStatus::Failed
+                } else {
+                    RunStatus::Succeeded
+                },
+                trigger: if i == 3 {
+                    RunTrigger::Manual
+                } else {
+                    RunTrigger::Schedule
+                },
+                message: (i == 4).then(|| "boom".to_string()),
+                log_file: Some(if i == 4 {
+                    "../escape.log".to_string()
+                } else {
+                    format!("b-{i}.log")
+                }),
+                lpm_version: "0.91.0".to_string(),
+            };
+            lpm_cron::append_run_record(&store.runs_dir(), &record).unwrap();
+        }
+        // All three skipped statuses at the very newest timestamps must be excluded.
+        for (idx, skip_status) in [
+            RunStatus::SkippedOverlap,
+            RunStatus::SkippedProjectMissing,
+            RunStatus::SkippedNeedsApproval,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let skipped = lpm_cron::RunRecord {
+                run_id: format!("skip-{idx}"),
+                job_id: job_a_id.clone(),
+                slot_utc: 20_000 + idx as i64,
+                started_at_utc: 20_000 + idx as i64,
+                ended_at_utc: 20_000 + idx as i64,
+                duration_ms: 0,
+                exit_code: None,
+                signal: None,
+                status: skip_status,
+                trigger: RunTrigger::Schedule,
+                message: None,
+                log_file: None,
+                lpm_version: "0.91.0".to_string(),
+            };
+            lpm_cron::append_run_record(&store.runs_dir(), &skipped).unwrap();
+        }
+
+        let mut labels = LabelCache::default();
+        let snap = load_crons_snapshot(&root, &mut labels, 12_000).unwrap();
+        let ordered_ids: Vec<&str> = snap.recent_runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(
+            ordered_ids,
+            vec![
+                "10608-1000",
+                "10608-999",
+                "b-4",
+                "b-3",
+                "a-4",
+                "b-2",
+                "a-3",
+                "b-1",
+                "a-2",
+                "b-0",
+            ]
+        );
+        assert!(
+            snap.recent_runs
+                .iter()
+                .all(|run| is_completed_run_status(run.status))
+        );
+        let b4 = snap
+            .recent_runs
+            .iter()
+            .find(|r| r.run_id == "b-4")
+            .expect("b-4 must be in top 10");
+        assert_eq!(b4.status, RunStatus::Failed);
+        assert_eq!(b4.message.as_deref(), Some("boom"));
+        assert_eq!(
+            b4.log_file, None,
+            "path-traversal log_file must be stripped unconditionally"
+        );
+        let b3 = snap
+            .recent_runs
+            .iter()
+            .find(|r| r.run_id == "b-3")
+            .expect("b-3 must be in top 10");
+        assert_eq!(b3.trigger, RunTrigger::Manual);
     }
 
     #[cfg(unix)]
@@ -1095,5 +1516,62 @@ mod tests {
         });
         rx.recv_timeout(Duration::from_secs(3))
             .expect("reaper thread must notify after child exits");
+    }
+
+    #[test]
+    fn recent_cron_ordering_clamps_future_timestamps_to_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path());
+        let store = CronStore::new(root.root());
+        let now_utc = 20_000_i64;
+        let job = lpm_cron::CronJob::new(
+            "sync".to_string(),
+            JobScope::Global,
+            "@hourly".to_string(),
+            None,
+            lpm_cron::CronTarget::Script {
+                name: "sync".into(),
+                args: vec![],
+            },
+            now_utc,
+        )
+        .unwrap();
+        let job_id = job.id.clone();
+        store
+            .update_registry(now_utc, |reg| {
+                reg.jobs.push(job);
+                Ok(())
+            })
+            .unwrap();
+
+        let mk = |run_id: &str, started_at_utc: i64, ended_at_utc: i64| lpm_cron::RunRecord {
+            run_id: run_id.to_string(),
+            job_id: job_id.clone(),
+            slot_utc: started_at_utc,
+            started_at_utc,
+            ended_at_utc,
+            duration_ms: 0,
+            exit_code: Some(0),
+            signal: None,
+            status: RunStatus::Succeeded,
+            trigger: RunTrigger::Schedule,
+            log_file: None,
+            message: None,
+            lpm_version: "0.91.0".to_string(),
+        };
+
+        // Far-future timestamp clamps to now_utc, so a current-time run with a
+        // higher numeric run_id ranks ahead of it instead of being permanently buried.
+        lpm_cron::append_run_record(
+            &store.runs_dir(),
+            &mk("20000-1", now_utc + 86_400, now_utc + 86_400),
+        )
+        .unwrap();
+        lpm_cron::append_run_record(&store.runs_dir(), &mk("20000-2", now_utc, now_utc)).unwrap();
+
+        let mut labels = LabelCache::default();
+        let snap = load_crons_snapshot(&root, &mut labels, now_utc).unwrap();
+        let ids: Vec<&str> = snap.recent_runs.iter().map(|r| r.run_id.as_str()).collect();
+        assert_eq!(ids, vec!["20000-2", "20000-1"]);
     }
 }
