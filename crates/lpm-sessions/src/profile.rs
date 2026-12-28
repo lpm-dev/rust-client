@@ -197,8 +197,7 @@ pub fn clear_cached_profile(root: &LpmRoot) {
 /// Refreshes the full profile snapshot off-thread by spawning
 /// `<lpm> internal-profile-snapshot --json`.
 pub fn fetch_profile_snapshot(root: &LpmRoot, skip_store: bool) -> Result<ProfileSnapshot, String> {
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
+    let exe = crate::resolve_live_executable(Some(root))
         .map_err(|error| format!("Could not locate the lpm executable: {error}"))?;
 
     let mut command = Command::new(&exe);
@@ -263,8 +262,7 @@ pub fn verify_connection(
     {
         return Err("Invalid connection identifier.".to_string());
     }
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
+    let exe = crate::resolve_live_executable(Some(root))
         .map_err(|error| format!("Could not locate the lpm executable: {error}"))?;
 
     let mut command = Command::new(&exe);
@@ -315,8 +313,7 @@ pub fn parse_verify_connection_output(
 /// (which emits a bounded summary without unbounded per-file path arrays) and
 /// clears the cached profile snapshot.
 pub fn run_store_prune(root: &LpmRoot) -> Result<StorePruneResult, String> {
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
+    let exe = crate::resolve_live_executable(Some(root))
         .map_err(|error| format!("Could not locate the lpm executable: {error}"))?;
 
     let mut command = Command::new(&exe);
@@ -394,7 +391,7 @@ pub fn parse_store_prune_output(
 /// Logs out the active `lpm.dev` session via `lpm logout --json` and removes
 /// the cached profile snapshot immediately.
 pub fn run_logout(root: &LpmRoot) -> LogoutOutcome {
-    let exe = match std::env::current_exe().and_then(std::fs::canonicalize) {
+    let exe = match crate::resolve_live_executable(Some(root)) {
         Ok(exe) => exe,
         Err(error) => {
             return LogoutOutcome {

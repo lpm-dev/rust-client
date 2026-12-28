@@ -1,0 +1,52 @@
+---
+source: tests/workflows/tests/harnesses/../sessions.rs
+expression: "serde_json::json!({\n    \"on\": normalized_on, \"off\": normalized_off, \"if_unset_opted_out\":\n    normalized_opted_out,\n})"
+---
+{
+  "on": {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions autostart",
+    "action": "on",
+    "supported": true,
+    "enabled": true,
+    "plist_present": true,
+    "executable_exists": true,
+    "disabled_in_launchd": false,
+    "opted_out": false,
+    "label": "dev.lpm.sessions.<HASH>",
+    "plist_path": "<PLIST_PATH>",
+    "executable": "<EXECUTABLE>"
+  },
+  "off": {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions autostart",
+    "action": "off",
+    "supported": true,
+    "enabled": false,
+    "plist_present": false,
+    "executable_exists": false,
+    "disabled_in_launchd": false,
+    "opted_out": true,
+    "label": "dev.lpm.sessions.<HASH>",
+    "plist_path": "<PLIST_PATH>",
+    "executable": null
+  },
+  "if_unset_opted_out": {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions autostart",
+    "action": "on",
+    "supported": true,
+    "enabled": false,
+    "plist_present": false,
+    "executable_exists": false,
+    "disabled_in_launchd": false,
+    "opted_out": true,
+    "label": "dev.lpm.sessions.<HASH>",
+    "plist_path": "<PLIST_PATH>",
+    "executable": null,
+    "menu_status": "opted_out"
+  }
+}

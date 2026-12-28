@@ -510,8 +510,7 @@ pub fn toggle_cron_enabled(root: &LpmRoot, job_id: &str, enable: bool) -> Result
     if !is_safe_single_component(job_id) {
         return Err("Invalid cron job ID.".to_string());
     }
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
+    let exe = crate::resolve_live_executable(Some(root))
         .map_err(|error| format!("Could not locate the lpm executable: {error}"))?;
 
     let mut command = Command::new(&exe);
@@ -724,8 +723,7 @@ pub fn trigger_cron_run_detached(
     if !is_safe_single_component(job_id) {
         return Err("Invalid cron job ID.".to_string());
     }
-    let exe = std::env::current_exe()
-        .and_then(std::fs::canonicalize)
+    let exe = crate::resolve_live_executable(Some(root))
         .map_err(|error| format!("Could not locate the lpm executable: {error}"))?;
 
     let mut command = Command::new(&exe);

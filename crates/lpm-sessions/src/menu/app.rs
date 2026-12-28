@@ -86,6 +86,9 @@ enum ActiveTab {
 enum WorkerRequest {
     Refresh,
     CheckUpdate,
+    CheckAutostart {
+        heal_plist: bool,
+    },
     RefreshCrons,
     OpenCronLog {
         job_id: String,
@@ -253,6 +256,14 @@ enum MainMessage {
     },
     StorePruned(Result<StorePruneResult, String>),
     LogoutFinished(LogoutOutcome),
+    AutostartStateLoaded(bool),
+    AutostartToggled {
+        enabled: bool,
+        result: Result<(), String>,
+    },
+    /// Atomically verify zero live managed tunnels on the main thread and
+    /// latch handover shutdown only if the control waiter is still waiting.
+    PrepareQuitIfIdle(Ticket),
     /// A checked preview URL, with when the check ran.
     Resolved(Result<String, String>, UrlUse, CheckedAt),
     /// Verified phone-reachable destinations, tagged with its presentation
@@ -299,6 +310,9 @@ enum RowAction {
     VerifyConnection(String),
     ToggleLogoutPrompt,
     ConfirmLogout,
+    ToggleAutostart {
+        enable: bool,
+    },
     Resolve {
         id: DevSessionId,
         generation: u64,
@@ -442,6 +456,9 @@ struct ViewState {
     store_pruning: bool,
     logout_prompt_open: bool,
     logging_out: bool,
+    autostart_enabled: bool,
+    autostart_busy: bool,
+    handover_closing: bool,
     verifying_connections: HashSet<String>,
     phone: Option<PhoneViewState>,
     /// Explicit opt-in inside the phone view to encode a menubar-owned
@@ -785,6 +802,7 @@ pub(super) struct Ivars {
     root: LpmRoot,
     worker: mpsc::Sender<WorkerRequest>,
     tunnels: RefCell<ManagedTunnelSupervisor>,
+    active_tunnels_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
     control: RefCell<Option<std::sync::Arc<crate::control::ServedControl>>>,
     ready: RefCell<ReadySignal>,
     ui: RefCell<Option<Ui>>,
@@ -1037,20 +1055,32 @@ pub(super) fn run(
     let tunnel_root = root.clone();
     let worker = spawn_worker(root);
     let _ = worker.send(WorkerRequest::CheckUpdate);
-    let controller = Controller::new(mtm, worker, tunnel_root, ready);
+    let _ = worker.send(WorkerRequest::CheckAutostart { heal_plist: true });
+    let active_tunnels_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let controller = Controller::new(
+        mtm,
+        worker,
+        tunnel_root,
+        std::sync::Arc::clone(&active_tunnels_counter),
+        ready,
+    );
     CONTROLLER.with(|slot| *slot.borrow_mut() = Some(controller.clone()));
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
 
-    let identity = MenuIdentity {
-        version: super::VERSION.to_owned(),
-        build: super::build_identity().map(str::to_owned),
-    };
+    let identity = MenuIdentity::new(super::VERSION, super::build_identity().map(str::to_owned))
+        .with_active_tunnels(active_tunnels_counter);
     let served = server.serve(identity, |asked: crate::control::Asked| {
         match asked.operation {
             Operation::Hello => {}
             Operation::Reveal => {
                 return post_and_wait(
                     |ticket| post(MainMessage::Reveal(ticket, asked.reply_by)),
+                    reveal_wait(asked.reply_by, continuous_clock()),
+                );
+            }
+            Operation::QuitIfIdle => {
+                return post_and_wait_idle(
+                    |ticket| post(MainMessage::PrepareQuitIfIdle(ticket)),
                     reveal_wait(asked.reply_by, continuous_clock()),
                 );
             }
@@ -1117,6 +1147,7 @@ const REVEAL_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 const TICKET_PENDING: u8 = 0;
 const TICKET_TAKEN: u8 = 1;
 const TICKET_GIVEN_UP: u8 = 2;
+const TICKET_REJECTED: u8 = 3;
 
 /// A request handed to the main thread, which either takes it or its
 /// waiter gives up on it, never both.
@@ -1154,6 +1185,23 @@ impl Ticket {
         }
         taken
     }
+
+    /// Rejects the request (e.g. `QuitIfIdle` refused because tunnels are
+    /// live), unless its waiter already gave up on it.
+    fn reject(&self) {
+        if self
+            .state
+            .compare_exchange(
+                TICKET_PENDING,
+                TICKET_REJECTED,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            let _ = self.woken.send(());
+        }
+    }
 }
 
 /// Hands a message to the main thread through `post` and waits for it to
@@ -1172,6 +1220,38 @@ fn post_and_wait(post: impl FnOnce(Ticket), wait: std::time::Duration) -> Result
     ) {
         Ok(_) => Err("the menu did not respond".to_string()),
         Err(_) => Ok(()),
+    }
+}
+
+/// Hands a conditional `QuitIfIdle` check to the main thread and waits for
+/// either acceptance (`TICKET_TAKEN`), refusal (`TICKET_REJECTED`), or
+/// timeout (`TICKET_GIVEN_UP`). A late main thread never latches shutdown.
+fn post_and_wait_idle(post: impl FnOnce(Ticket), wait: std::time::Duration) -> Result<(), String> {
+    let (ticket, wakes) = Ticket::new();
+    let state = std::sync::Arc::clone(&ticket.state);
+    post(ticket);
+    let _ = wakes.recv_timeout(wait);
+    match state.compare_exchange(
+        TICKET_PENDING,
+        TICKET_GIVEN_UP,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    ) {
+        Ok(_) => Err("the menu did not respond".to_string()),
+        Err(TICKET_TAKEN) => Ok(()),
+        Err(TICKET_REJECTED) => Err("active_tunnels".to_string()),
+        Err(_) => Err("the menu did not respond".to_string()),
+    }
+}
+
+/// Atomically evaluates `QuitIfIdle` on the main thread: refuses when any
+/// menubar-managed tunnel is live, and latches `handover_closing` only if the
+/// control waiter has not timed out.
+fn apply_prepare_quit_if_idle(state: &mut ViewState, ticket: &Ticket) {
+    if live_managed_tunnel_count(state) > 0 {
+        ticket.reject();
+    } else if ticket.take() {
+        state.handover_closing = true;
     }
 }
 
@@ -1333,6 +1413,13 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                         WorkerRequest::CheckUpdate => {
                             let update = cached_update_for_current_version(super::VERSION);
                             post(MainMessage::UpdateChecked(update));
+                        }
+                        WorkerRequest::CheckAutostart { heal_plist } => {
+                            if heal_plist {
+                                let _ = super::autostart::heal_missing_executable(&root);
+                            }
+                            let enabled = super::autostart::is_enabled(&root);
+                            post(MainMessage::AutostartStateLoaded(enabled));
                         }
                         WorkerRequest::RefreshCrons => {
                             while let Ok(next) = receiver.try_recv() {
@@ -1515,12 +1602,14 @@ impl Controller {
         mtm: MainThreadMarker,
         worker: mpsc::Sender<WorkerRequest>,
         tunnel_root: LpmRoot,
+        active_tunnels_counter: std::sync::Arc<std::sync::atomic::AtomicU32>,
         ready: ReadySignal,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(Ivars {
             root: tunnel_root.clone(),
             worker,
             tunnels: RefCell::new(ManagedTunnelSupervisor::new(tunnel_root)),
+            active_tunnels_counter,
             control: RefCell::new(None),
             ready: RefCell::new(ready),
             ui: RefCell::new(None),
@@ -1528,6 +1617,16 @@ impl Controller {
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
+    }
+
+    fn sync_active_tunnel_count(&self) {
+        let count = {
+            let state = self.ivars().state.borrow();
+            u32::try_from(live_managed_tunnel_count(&state)).unwrap_or(u32::MAX)
+        };
+        self.ivars()
+            .active_tunnels_counter
+            .store(count, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn install_status_item(&self) {
@@ -1604,6 +1703,10 @@ impl Controller {
             ActiveTab::Sessions => self.request_refresh(),
             ActiveTab::Crons => self.request_refresh_crons(manual),
             ActiveTab::Profile => {
+                let _ = self
+                    .ivars()
+                    .worker
+                    .send(WorkerRequest::CheckAutostart { heal_plist: false });
                 self.request_refresh_profile(manual);
                 let _ = self.ivars().worker.send(WorkerRequest::CheckUpdate);
             }
@@ -2146,6 +2249,7 @@ impl Controller {
                 if finished.rescan {
                     self.start_scan();
                 }
+                self.sync_active_tunnel_count();
             }
             MainMessage::WorkerStopped => {
                 {
@@ -2175,6 +2279,7 @@ impl Controller {
                 }
             }
             MainMessage::SelfUpdateFinished(outcome, updated_cache) => {
+                let mut should_relaunch_menu = false;
                 {
                     let mut state = self.ivars().state.borrow_mut();
                     state.updating = false;
@@ -2187,6 +2292,9 @@ impl Controller {
                                 state.installed_update_version = Some(ver);
                             }
                             apply_update_candidate(&mut state, updated_cache);
+                            if live_managed_tunnel_count(&state) == 0 {
+                                should_relaunch_menu = true;
+                            }
                             message
                         }
                         SelfUpdateOutcome::UpToDate { current, message } => {
@@ -2224,6 +2332,9 @@ impl Controller {
                     }
                 }
                 self.update_status_dot();
+                if should_relaunch_menu {
+                    spawn_detached_menu_handover(&self.ivars().root);
+                }
                 if self.popover_shown() {
                     self.render();
                 }
@@ -2718,6 +2829,42 @@ impl Controller {
                         ),
                     }
                 }
+                self.sync_active_tunnel_count();
+            }
+            MainMessage::AutostartStateLoaded(enabled) => {
+                let changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.autostart_busy {
+                        false
+                    } else {
+                        let changed = state.autostart_enabled != enabled;
+                        state.autostart_enabled = enabled;
+                        changed
+                    }
+                };
+                if changed
+                    && self.popover_shown()
+                    && self.ivars().state.borrow().active_tab == ActiveTab::Profile
+                {
+                    self.render();
+                }
+            }
+            MainMessage::AutostartToggled { enabled, result } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.autostart_busy = false;
+                    state.autostart_enabled = enabled;
+                    if let Err(err) = result {
+                        state.notice = Some(err);
+                    }
+                }
+                if self.popover_shown() {
+                    self.render();
+                }
+            }
+            MainMessage::PrepareQuitIfIdle(ticket) => {
+                let mut state = self.ivars().state.borrow_mut();
+                apply_prepare_quit_if_idle(&mut state, &ticket);
             }
             MainMessage::FolderChecked(Ok(path)) => reveal_in_finder(&path),
             MainMessage::FolderChecked(Err(error)) => {
@@ -2788,6 +2935,9 @@ impl Controller {
                 Some(RowAction::VerifyConnection(id)) => RowAction::VerifyConnection(id.clone()),
                 Some(RowAction::ToggleLogoutPrompt) => RowAction::ToggleLogoutPrompt,
                 Some(RowAction::ConfirmLogout) => RowAction::ConfirmLogout,
+                Some(RowAction::ToggleAutostart { enable }) => {
+                    RowAction::ToggleAutostart { enable: *enable }
+                }
                 Some(RowAction::Resolve {
                     id,
                     generation,
@@ -3134,6 +3284,46 @@ impl Controller {
                     self.render();
                 }
             }
+            RowAction::ToggleAutostart { enable } => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state.autostart_busy {
+                        return;
+                    }
+                    state.autostart_busy = true;
+                    state.notice = None;
+                }
+                self.render();
+                let root = self.ivars().root.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-autostart".to_string())
+                    .spawn(move || {
+                        let result = super::autostart::set_enabled(&root, enable)
+                            .map(|status| status.enabled)
+                            .map_err(|error| error.to_string());
+                        let actual_enabled = match &result {
+                            Ok(enabled) => *enabled,
+                            Err(_) => super::autostart::is_enabled(&root),
+                        };
+                        post(MainMessage::AutostartToggled {
+                            enabled: actual_enabled,
+                            result: result.map(|_| ()),
+                        });
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.autostart_busy = false;
+                    state.notice = Some(
+                        "Could not start background thread to update Start at login.".to_string(),
+                    );
+                    drop(state);
+                    let _ = self
+                        .ivars()
+                        .worker
+                        .send(WorkerRequest::CheckAutostart { heal_plist: false });
+                    self.render();
+                }
+            }
             RowAction::Resolve {
                 id,
                 generation,
@@ -3283,6 +3473,9 @@ impl Controller {
                 generation,
                 public,
             } => {
+                if self.ivars().state.borrow().handover_closing {
+                    return;
+                }
                 let started = self.ivars().tunnels.borrow_mut().start(
                     id.clone(),
                     generation,
@@ -3317,6 +3510,7 @@ impl Controller {
                         }
                     }
                 }
+                self.sync_active_tunnel_count();
                 self.render();
             }
             RowAction::StopManagedTunnel(id) => {
@@ -3332,6 +3526,7 @@ impl Controller {
                     state.phone_reveal_token = false;
                     QR_IMAGE_CACHE.with(|cache| *cache.borrow_mut() = None);
                 }
+                self.sync_active_tunnel_count();
                 self.render();
             }
             RowAction::ToggleTunnelCard(id) => {
@@ -3355,6 +3550,7 @@ impl Controller {
                     }
                     state.expanded_tunnel_cards.remove(&id);
                 }
+                self.sync_active_tunnel_count();
                 self.render();
             }
             RowAction::RevealFolder(path) => {
@@ -4122,6 +4318,8 @@ impl ViewBuilder<'_> {
             if state.profile_loading {
                 root.addArrangedSubview(&label(self.mtm, "Loading profile…", Tone::Secondary));
             }
+            root.addArrangedSubview(&separator(self.mtm, LINE_WIDTH));
+            root.addArrangedSubview(&self.autostart_row(state, LINE_WIDTH));
             return;
         };
         let actions_before = self.actions.len();
@@ -4527,7 +4725,47 @@ impl ViewBuilder<'_> {
             }
         }
 
+        // 7. Menu bar preference: Start at login
+        body.addArrangedSubview(&separator(mtm, width));
+        body.addArrangedSubview(&self.autostart_row(state, width));
+
         body
+    }
+
+    fn autostart_row(&mut self, state: &ViewState, width: CGFloat) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let text_col = vertical(mtm, 2.0);
+        text_col.addArrangedSubview(&label(mtm, "Start at login", Tone::Strong));
+        text_col.addArrangedSubview(&wrapping_to(
+            mtm,
+            "Show LPM in the menu bar when you log in.",
+            Tone::Secondary,
+            (width - 52.0).max(180.0),
+        ));
+
+        let tag = self.register(RowAction::ToggleAutostart {
+            enable: !state.autostart_enabled,
+        });
+        let sw = NSSwitch::new(mtm);
+        sw.setControlSize(NSControlSize::Mini);
+        sw.setState(if state.autostart_enabled { 1 } else { 0 });
+        sw.setEnabled(!state.autostart_busy);
+        sw.setTag(tag);
+        // SAFETY: the target implements rowAction: and outlives the switch.
+        unsafe {
+            sw.setTarget(Some(self.target));
+            sw.setAction(Some(sel!(rowAction:)));
+        }
+        let desc = if state.autostart_enabled {
+            "Disable Start at login"
+        } else {
+            "Enable Start at login"
+        };
+        sw.setToolTip(Some(&NSString::from_str(desc)));
+        sw.setAccessibilityLabel(Some(&NSString::from_str(desc)));
+        holds(&sw);
+
+        fixed_width(horizontal(mtm, 8.0, &[&text_col, &spacer(mtm), &sw]), width)
     }
 
     fn profile_connection_row(
@@ -6196,12 +6434,19 @@ fn profile_summary_text(state: &ViewState) -> String {
     text
 }
 
-fn active_tunnel_count(state: &ViewState) -> usize {
-    let managed = state
+/// Live tunnels owned by this menu bar process (killed if this menu quits).
+fn live_managed_tunnel_count(state: &ViewState) -> usize {
+    state
         .managed_tunnels
         .values()
         .filter(|(_, t)| t.is_live())
-        .count();
+        .count()
+}
+
+/// Combined live tunnel count for the Profile tab display (menubar-managed plus
+/// independent CLI-started tunnels).
+fn active_tunnel_count(state: &ViewState) -> usize {
+    let managed = live_managed_tunnel_count(state);
     let cli_tunnels = state.refresh.snapshot.as_ref().map_or(0, |snap| {
         snap.sessions
             .iter()
@@ -6214,6 +6459,41 @@ fn active_tunnel_count(state: &ViewState) -> usize {
             .count()
     });
     managed + cli_tunnels
+}
+
+/// Spawns `<live_exe> sessions start --json` detached in its own session so an
+/// in-menu self-update hands over cleanly to the newly installed binary without
+/// killing this menu before the new binary is validated and ready.
+fn spawn_detached_menu_handover(root: &LpmRoot) {
+    use std::os::unix::process::CommandExt as _;
+    let Ok(exe) = crate::resolve_live_executable(Some(root)) else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["sessions", "start", "--json"])
+        .current_dir("/")
+        .env("LPM_HOME", root.root())
+        .env_remove("LPM_SESSIONS_READY_FD")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: `setsid` is async-signal-safe and detaches the handover process
+    // from this menu's session so it survives when `QuitIfIdle` exits this menu.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    if let Ok(mut child) = cmd.spawn() {
+        let _ = std::thread::Builder::new()
+            .name("lpm-sessions-handover-reap".to_string())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
 }
 
 fn crons_summary_text(state: &ViewState) -> String {
@@ -7303,7 +7583,13 @@ pub(super) fn render_png(
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
     let (worker, _requests) = mpsc::channel();
-    let controller = Controller::new(mtm, worker, LpmRoot::from_dir("/tmp"), ReadySignal::none());
+    let controller = Controller::new(
+        mtm,
+        worker,
+        LpmRoot::from_dir("/tmp"),
+        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ReadySignal::none(),
+    );
     let expanded = expanded
         .iter()
         .filter_map(|index| snapshot.sessions.get(*index))
@@ -7660,13 +7946,7 @@ mod tests {
             crate::control::ControlServer::bind(&paths)
                 .unwrap()
                 .unwrap()
-                .serve(
-                    crate::control::MenuIdentity {
-                        version: "1".to_string(),
-                        build: None,
-                    },
-                    |_| Ok(()),
-                )
+                .serve(crate::control::MenuIdentity::new("1", None), |_| Ok(()))
                 .unwrap(),
         );
         let control = std::sync::Arc::downgrade(&served);
@@ -8391,5 +8671,75 @@ mod tests {
                 "invalid PDF header for {name}"
             );
         }
+    }
+
+    #[test]
+    fn live_managed_tunnel_count_excludes_independent_cli_tunnels() {
+        let mut state = ViewState::default();
+        let mut cli_session = plain_row(SessionState::Ready);
+        cli_session.tunnel = Some(crate::Tunnel {
+            domain: Some("cli.lpm.fyi".to_string()),
+            access: lpm_runner::dev_session::TunnelAccess::Protected,
+        });
+        state.refresh.snapshot = Some(crate::Snapshot {
+            sessions: vec![cli_session],
+            discovery: crate::Discovery::default(),
+            observed_at_ms: 0,
+        });
+
+        assert_eq!(active_tunnel_count(&state), 1);
+        assert_eq!(
+            live_managed_tunnel_count(&state),
+            0,
+            "independent CLI tunnels must not block menubar upgrade handover"
+        );
+
+        let managed_id = DevSessionId::try_from("b".repeat(32)).unwrap();
+        state.managed_tunnels.insert(
+            managed_id.clone(),
+            (1, ManagedTunnel::starting(managed_id, 1, true)),
+        );
+        assert_eq!(live_managed_tunnel_count(&state), 1);
+        assert_eq!(active_tunnel_count(&state), 2);
+    }
+
+    #[test]
+    fn a_timed_out_quit_if_idle_never_latches_handover_closing() {
+        let mut state = ViewState::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        let err = post_and_wait_idle(
+            |ticket| tx.send(ticket).unwrap(),
+            std::time::Duration::from_millis(10),
+        )
+        .unwrap_err();
+        assert!(err.contains("did not respond"), "{err}");
+
+        // Main thread processes the queued ticket AFTER the control waiter timed out.
+        let late_ticket = rx.recv().unwrap();
+        apply_prepare_quit_if_idle(&mut state, &late_ticket);
+        assert!(
+            !state.handover_closing,
+            "a timed-out QuitIfIdle must not latch handover_closing on a surviving menu"
+        );
+
+        // With an active managed tunnel, QuitIfIdle rejects cleanly without latching.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let ticket = rx2.recv().unwrap();
+            let mut s = ViewState::default();
+            let mid = DevSessionId::try_from("c".repeat(32)).unwrap();
+            s.managed_tunnels
+                .insert(mid.clone(), (1, ManagedTunnel::starting(mid, 1, true)));
+            apply_prepare_quit_if_idle(&mut s, &ticket);
+            assert!(!s.handover_closing);
+        });
+        let err = post_and_wait_idle(
+            |ticket| tx2.send(ticket).unwrap(),
+            std::time::Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert_eq!(err, "active_tunnels");
+        handle.join().unwrap();
     }
 }

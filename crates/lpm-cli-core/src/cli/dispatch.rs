@@ -983,6 +983,29 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 Some(network_args::SessionsAction::Open { id }) => {
                     commands::sessions::Request::Open(id)
                 }
+                Some(network_args::SessionsAction::Start) => commands::sessions::Request::Start,
+                Some(network_args::SessionsAction::Autostart {
+                    action,
+                    start,
+                    if_unset,
+                }) => {
+                    let mapped = match action {
+                        network_args::SessionsAutostartAction::Status => {
+                            commands::sessions::AutostartAction::Status
+                        }
+                        network_args::SessionsAutostartAction::On => {
+                            commands::sessions::AutostartAction::On
+                        }
+                        network_args::SessionsAutostartAction::Off => {
+                            commands::sessions::AutostartAction::Off
+                        }
+                    };
+                    commands::sessions::Request::Autostart {
+                        action: mapped,
+                        start: *start,
+                        if_unset: *if_unset,
+                    }
+                }
                 Some(network_args::SessionsAction::Quit) => commands::sessions::Request::Quit,
             };
             Some(commands::sessions::run(request, cli.json))
@@ -5011,11 +5034,23 @@ async fn async_main(
             let exe_before_update = lpm_common::LpmRoot::from_env()
                 .ok()
                 .and_then(|root| commands::cron::platform::resolve_stable_exe(root.root()).ok());
-            let outcome = commands::self_update::run(cli.json, args.refresh, args.channel).await;
-            if outcome.is_ok() {
-                commands::cron::repair_dispatcher_after_self_update(exe_before_update.as_deref());
+            match commands::self_update::run(cli.json, args.refresh, args.channel).await {
+                Ok(run_outcome) => {
+                    commands::cron::repair_dispatcher_after_self_update(
+                        exe_before_update.as_deref(),
+                    );
+                    if run_outcome.applied {
+                        let _ = std::io::Write::flush(&mut std::io::stdout());
+                        commands::sessions::refresh_after_self_update(
+                            run_outcome.installed_executable.as_deref(),
+                            exe_before_update.as_deref(),
+                            cli.json,
+                        );
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
             }
-            outcome
         }
         Commands::Completions(_) => unreachable!("completions returned before startup"),
         Commands::Schema(args) => commands::schema::run(args.kind, args.out.as_deref()),

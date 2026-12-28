@@ -61,6 +61,16 @@ const LOOKUP_TTL: Duration = Duration::from_secs(10 * 60);
 /// `last_failure_check`. `--refresh` bypasses this gate.
 const FAILURE_BACKOFF: Duration = Duration::from_secs(60 * 60);
 
+/// Outcome reported to CLI dispatch after `lpm self-update` finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfUpdateRunOutcome {
+    /// True only when an update was actually installed (false for up-to-date
+    /// checks and plan-only package-manager JSON runs).
+    pub applied: bool,
+    /// Verified replacement executable path when known (standalone installs).
+    pub installed_executable: Option<PathBuf>,
+}
+
 /// Update LPM to the latest version.
 ///
 /// Detects the installation method from the executable path and runs
@@ -73,7 +83,7 @@ pub fn run(
     json_output: bool,
     refresh: bool,
     requested_channel: Option<ReleaseChannel>,
-) -> lpm_common::LocalBoxFuture<'static, Result<(), LpmError>> {
+) -> lpm_common::LocalBoxFuture<'static, Result<SelfUpdateRunOutcome, LpmError>> {
     Box::pin(async move {
         let started = Instant::now();
         let account_home = canonical_account_home()?;
@@ -244,7 +254,10 @@ pub fn run(
                 ));
                 print_rosetta_stay_x64_note(rosetta_status, None);
             }
-            return Ok(());
+            return Ok(SelfUpdateRunOutcome {
+                applied: false,
+                installed_executable: None,
+            });
         }
 
         let UpdateSite {
@@ -357,7 +370,10 @@ pub fn run(
                 "duration_ms": started.elapsed().as_millis() as u64,
             });
             println!("{}", serde_json::to_string_pretty(&json)?);
-            return Ok(());
+            return Ok(SelfUpdateRunOutcome {
+                applied: false,
+                installed_executable: None,
+            });
         }
 
         if !json_output {
@@ -405,6 +421,7 @@ pub fn run(
         }
 
         let mut standalone_update: Option<StandaloneUpdate> = None;
+        let mut verified_manager_executable: Option<PathBuf> = None;
         match method {
             InstallMethod::Npm
             | InstallMethod::Pnpm
@@ -420,14 +437,16 @@ pub fn run(
                     ))
                 })?;
                 command.run()?;
-                version_probe
-                    .as_ref()
-                    .ok_or_else(|| {
-                        LpmError::SelfUpdate(
-                            "package-manager update has no version probe".to_string(),
-                        )
-                    })?
-                    .verify_requested(&latest)?;
+                verified_manager_executable = Some(
+                    version_probe
+                        .as_ref()
+                        .ok_or_else(|| {
+                            LpmError::SelfUpdate(
+                                "package-manager update has no version probe".to_string(),
+                            )
+                        })?
+                        .verify_requested(&latest)?,
+                );
             }
             InstallMethod::Standalone => {
                 standalone_update = Some(
@@ -496,7 +515,30 @@ pub fn run(
             ));
         }
 
-        Ok(())
+        let installed_executable = match method {
+            InstallMethod::Standalone => {
+                #[cfg(target_os = "macos")]
+                {
+                    Some(
+                        account_home
+                            .join(".lpm")
+                            .join("libexec")
+                            .join(MACOS_APP_NAME)
+                            .join(MACOS_INTERNAL_EXECUTABLE),
+                    )
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Some(current_executable.clone())
+                }
+            }
+            _ => verified_manager_executable,
+        };
+
+        Ok(SelfUpdateRunOutcome {
+            applied: true,
+            installed_executable,
+        })
     })
 }
 

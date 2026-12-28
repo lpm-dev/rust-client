@@ -12,6 +12,11 @@ use std::time::Duration;
 const UPDATE_CACHE_SIZE_CAP_BYTES: u64 = 64 * 1024;
 const SELF_UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
 
+/// Set on `lpm self-update --json` spawned by the macOS menu bar's Update
+/// button so post-upgrade handover does not kill the parent menu before it
+/// receives the JSON result.
+pub const SELF_UPDATE_FROM_MENU_ENV: &str = "LPM_SELF_UPDATE_FROM_MENU";
+
 static CACHED_UPDATE_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,7 +143,7 @@ fn evaluate_cached_update(
 /// Runs `<lpm> self-update --json` off the UI thread with a bounded timeout and
 /// parses the CLI JSON contract.
 pub fn run_self_update() -> SelfUpdateOutcome {
-    let exe = match std::env::current_exe().and_then(std::fs::canonicalize) {
+    let exe = match crate::resolve_live_executable(None) {
         Ok(exe) => exe,
         Err(error) => {
             return SelfUpdateOutcome::Failed(format!(
@@ -153,6 +158,7 @@ pub fn run_self_update() -> SelfUpdateOutcome {
         .arg("--json")
         .current_dir("/")
         .env("PATH", crate::crons::package_manager_launcher_path(None))
+        .env(SELF_UPDATE_FROM_MENU_ENV, "1")
         .env_remove("LPM_SESSIONS_READY_FD")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -303,7 +309,7 @@ pub fn default_update_cache_path() -> Option<&'static Path> {
 }
 
 #[cfg(unix)]
-fn operating_system_home_dir() -> Option<PathBuf> {
+pub(crate) fn operating_system_home_dir() -> Option<PathBuf> {
     use std::os::unix::ffi::OsStringExt;
 
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();

@@ -1,0 +1,49 @@
+---
+source: crates/lpm-cli-sessions/src/lib.rs
+expression: envelopes
+---
+[
+  {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions start",
+    "status": "started"
+  },
+  {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions start",
+    "status": "already_running"
+  },
+  {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions start",
+    "status": "restarted"
+  },
+  {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions start",
+    "status": "deferred_active_tunnels",
+    "active_tunnels": 2
+  },
+  {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions start",
+    "status": "deferred_unknown_tunnels"
+  },
+  {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions start",
+    "status": "skipped_non_desktop"
+  },
+  {
+    "schema_version": 1,
+    "success": true,
+    "command": "sessions start",
+    "status": "unsupported"
+  }
+]
