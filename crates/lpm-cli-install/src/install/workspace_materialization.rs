@@ -1936,28 +1936,13 @@ impl WorkspaceMaterializationCoordinator {
                                     continue;
                                 }
                                 let started = std::time::Instant::now();
-                                let waits = if is_first {
-                                    is_first = false;
-                                    super::timing::LinkTaskWaits {
-                                        permit_ns: super::timing::nanos_between(
-                                            item.dispatched_at,
-                                            admitted,
-                                        ),
-                                        blocking_queue_ns: super::timing::nanos_between(
-                                            admitted,
-                                            worker_started,
-                                        ),
-                                        batch_queue_ns: 0,
-                                    }
-                                } else {
-                                    super::timing::LinkTaskWaits {
-                                        batch_queue_ns: super::timing::nanos_between(
-                                            item.dispatched_at,
-                                            started,
-                                        ),
-                                        ..super::timing::LinkTaskWaits::default()
-                                    }
-                                };
+                                let waits = shared_link_waits(
+                                    std::mem::take(&mut is_first),
+                                    item.dispatched_at,
+                                    admitted,
+                                    worker_started,
+                                    started,
+                                );
                                 struct CompleteOnPanicGuard(
                                     Option<Arc<RetainedOperation<LinkMaterialization>>>,
                                 );
@@ -2020,6 +2005,33 @@ impl WorkspaceMaterializationCoordinator {
             }
         }
         Ok(handles)
+    }
+}
+
+fn shared_link_waits(
+    is_first: bool,
+    dispatched_at: std::time::Instant,
+    admitted: std::time::Instant,
+    worker_started: std::time::Instant,
+    started: std::time::Instant,
+) -> super::timing::LinkTaskWaits {
+    if is_first {
+        super::timing::LinkTaskWaits {
+            permit_ns: super::timing::nanos_between(dispatched_at, admitted),
+            blocking_queue_ns: super::timing::nanos_between(
+                admitted.max(dispatched_at),
+                worker_started,
+            ),
+            batch_queue_ns: 0,
+        }
+    } else {
+        super::timing::LinkTaskWaits {
+            batch_queue_ns: super::timing::nanos_between(
+                worker_started.max(dispatched_at),
+                started,
+            ),
+            ..super::timing::LinkTaskWaits::default()
+        }
     }
 }
 
@@ -2647,11 +2659,13 @@ mod tests {
         );
         let coordinator = WorkspaceMaterializationCoordinator::new(Vec::new());
         let semaphore = Arc::clone(&coordinator.v2_link_task_semaphore);
-        let held = semaphore
+        let total_permits = u32::try_from(semaphore.available_permits()).unwrap();
+        let held_rest = semaphore
             .clone()
-            .acquire_many_owned(u32::try_from(semaphore.available_permits()).unwrap())
+            .acquire_many_owned(total_permits.saturating_sub(1))
             .await
             .unwrap();
+        let held_one = semaphore.clone().acquire_owned().await.unwrap();
 
         let handles = coordinator
             .dispatch_links_batched(
@@ -2661,7 +2675,7 @@ mod tests {
             )
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
-        drop(held);
+        drop(held_one);
         let mut results = Vec::new();
         for handle in handles {
             results.push(
@@ -2671,14 +2685,25 @@ mod tests {
                     .unwrap(),
             );
         }
+        drop(held_rest);
 
         let first_entries: Vec<_> = results
             .iter()
             .filter(|result| result.waits.permit_ns > 0)
             .collect();
-        assert!(
-            !first_entries.is_empty(),
-            "each worker's permit wait belongs to its first entry"
+        let later_entries: Vec<_> = results
+            .iter()
+            .filter(|result| result.waits.permit_ns == 0)
+            .collect();
+        assert_eq!(
+            first_entries.len(),
+            1,
+            "the single admitted worker's permit wait belongs to its first entry"
+        );
+        assert_eq!(
+            later_entries.len(),
+            1,
+            "the remaining entry should be drained as a later entry on the same worker"
         );
         for result in &first_entries {
             assert!(
@@ -2688,13 +2713,52 @@ mod tests {
             );
             assert_eq!(result.waits.batch_queue_ns, 0);
         }
-        for result in results.iter().filter(|result| result.waits.permit_ns == 0) {
+        for result in &later_entries {
             assert!(
                 result.waits.batch_queue_ns < 100_000_000,
                 "a later entry's batch wait excludes its worker's permit wait: {} ns",
                 result.waits.batch_queue_ns
             );
         }
+    }
+
+    #[test]
+    fn shared_link_waits_attributes_batch_and_blocking_wait_across_dispatch_orderings() {
+        let t0 = std::time::Instant::now();
+        let ms = std::time::Duration::from_millis;
+
+        let admitted = t0 + ms(120);
+        let worker_started = t0 + ms(135);
+        let started_later = t0 + ms(150);
+
+        // First entry dispatched before admission gets permit + blocking-queue wait.
+        let first_before = shared_link_waits(true, t0, admitted, worker_started, worker_started);
+        assert_eq!(first_before.permit_ns, 120_000_000);
+        assert_eq!(first_before.blocking_queue_ns, 15_000_000);
+        assert_eq!(first_before.batch_queue_ns, 0);
+
+        // First entry dispatched after admission only counts blocking-queue wait from dispatch.
+        let first_after_admit =
+            shared_link_waits(true, t0 + ms(125), admitted, worker_started, worker_started);
+        assert_eq!(first_after_admit.permit_ns, 0);
+        assert_eq!(first_after_admit.blocking_queue_ns, 10_000_000);
+        assert_eq!(first_after_admit.batch_queue_ns, 0);
+
+        // Later entry dispatched before worker_started measures batch wait from worker_started,
+        // excluding the worker's permit and blocking-queue wait.
+        let later_dispatched_before_worker =
+            shared_link_waits(false, t0, admitted, worker_started, started_later);
+        assert_eq!(later_dispatched_before_worker.permit_ns, 0);
+        assert_eq!(later_dispatched_before_worker.blocking_queue_ns, 0);
+        assert_eq!(later_dispatched_before_worker.batch_queue_ns, 15_000_000);
+
+        // Later entry dispatched after worker_started measures batch wait from its own dispatch,
+        // excluding work the worker ran before this entry existed.
+        let later_dispatched_after_worker =
+            shared_link_waits(false, t0 + ms(142), admitted, worker_started, started_later);
+        assert_eq!(later_dispatched_after_worker.permit_ns, 0);
+        assert_eq!(later_dispatched_after_worker.blocking_queue_ns, 0);
+        assert_eq!(later_dispatched_after_worker.batch_queue_ns, 8_000_000);
     }
 
     #[tokio::test]
