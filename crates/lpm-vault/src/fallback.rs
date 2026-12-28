@@ -66,35 +66,58 @@ struct KeyringNativeDataKeyStore;
 
 impl NativeDataKeyStore for KeyringNativeDataKeyStore {
     fn read_hex_key(&self) -> Result<Option<String>, String> {
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(result) = debug_native_read_override() {
             return result;
         }
 
-        let entry = lpm_keyring::entry(&native_data_key_service(), NATIVE_DATA_KEY_ACCOUNT)
-            .map_err(|e| format!("native vault data-key entry error: {e}"))?;
-        match entry.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(lpm_keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(format!("native vault data-key read error: {e}")),
+        #[cfg(test)]
+        {
+            panic!(
+                "lpm-vault unit tests must not touch the real OS keyring for {NATIVE_DATA_KEY_SERVICE}; \
+                 use FakeNativeDataKeyStore, force_file_vault(), or LPM_TEST_VAULT_NATIVE_KEY_* overrides"
+            );
+        }
+
+        #[cfg(not(test))]
+        {
+            let entry = lpm_keyring::entry(&native_data_key_service(), NATIVE_DATA_KEY_ACCOUNT)
+                .map_err(|e| format!("native vault data-key entry error: {e}"))?;
+            match entry.get_password() {
+                Ok(value) => Ok(Some(value)),
+                Err(lpm_keyring::Error::NoEntry) => Ok(None),
+                Err(e) => Err(format!("native vault data-key read error: {e}")),
+            }
         }
     }
 
     fn write_hex_key(&self, hex_key: &str) -> Result<(), String> {
-        #[cfg(debug_assertions)]
+        #[cfg(any(test, debug_assertions))]
         if let Some(error) = debug_native_write_error() {
             return Err(error);
         }
 
-        let entry = lpm_keyring::entry(&native_data_key_service(), NATIVE_DATA_KEY_ACCOUNT)
-            .map_err(|e| format!("native vault data-key entry error: {e}"))?;
-        entry
-            .set_password(hex_key)
-            .map_err(|e| format!("native vault data-key write error: {e}"))
+        #[cfg(test)]
+        {
+            let _ = hex_key;
+            panic!(
+                "lpm-vault unit tests must not touch the real OS keyring for {NATIVE_DATA_KEY_SERVICE}; \
+                 use FakeNativeDataKeyStore, force_file_vault(), or LPM_TEST_VAULT_NATIVE_KEY_* overrides"
+            );
+        }
+
+        #[cfg(not(test))]
+        {
+            let entry = lpm_keyring::entry(&native_data_key_service(), NATIVE_DATA_KEY_ACCOUNT)
+                .map_err(|e| format!("native vault data-key entry error: {e}"))?;
+            entry
+                .set_password(hex_key)
+                .map_err(|e| format!("native vault data-key write error: {e}"))
+        }
     }
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 fn debug_native_read_override() -> Option<Result<Option<String>, String>> {
     if let Ok(error) = std::env::var("LPM_TEST_VAULT_NATIVE_KEY_READ_ERROR") {
         return Some(Err(error));
@@ -111,7 +134,7 @@ fn debug_native_read_override() -> Option<Result<Option<String>, String>> {
     None
 }
 
-#[cfg(debug_assertions)]
+#[cfg(any(test, debug_assertions))]
 fn debug_native_write_error() -> Option<String> {
     std::env::var("LPM_TEST_VAULT_NATIVE_KEY_WRITE_ERROR").ok()
 }
@@ -976,11 +999,6 @@ fn encrypt_with_store_unlocked(
 
 fn padded_base64_len(input_len: usize) -> Option<usize> {
     input_len.checked_add(2)?.checked_div(3)?.checked_mul(4)
-}
-
-#[cfg(test)]
-fn decrypt(encoded: &str) -> Result<String, String> {
-    decrypt_with_store("test-vault", encoded, &KeyringNativeDataKeyStore)
 }
 
 #[cfg(test)]
@@ -2353,7 +2371,30 @@ pub(crate) mod tests {
 
     #[test]
     fn decrypt_invalid_format() {
-        assert!(decrypt("not-valid-format").is_err());
+        let err = decrypt_encoded_with_key("test-vault", "not-valid-format", &[0x5a; 32])
+            .expect_err("malformed ciphertext must fail");
+        assert!(err.contains("invalid encrypted format"), "{err}");
+    }
+
+    #[test]
+    fn keyring_native_data_key_store_panics_in_unit_tests_without_override() {
+        with_temp_vault_home(|_| {
+            let read_panic = std::panic::catch_unwind(|| {
+                let _ = KeyringNativeDataKeyStore.read_hex_key();
+            });
+            assert!(
+                read_panic.is_err(),
+                "read_hex_key must fail fast in unit tests instead of calling the real OS keyring"
+            );
+
+            let write_panic = std::panic::catch_unwind(|| {
+                let _ = KeyringNativeDataKeyStore.write_hex_key(&hex::encode([0x11u8; 32]));
+            });
+            assert!(
+                write_panic.is_err(),
+                "write_hex_key must fail fast in unit tests instead of calling the real OS keyring"
+            );
+        });
     }
 
     #[test]
@@ -2441,6 +2482,7 @@ pub(crate) mod tests {
                 std::env::set_var("LPM_KEY_STORAGE", "file");
                 std::env::set_var("LPM_VAULT_KEY_FILE", &right_key_path);
                 std::env::remove_var("LPM_FORCE_FILE_VAULT");
+                std::env::set_var("LPM_TEST_VAULT_NATIVE_KEY_MISSING", "1");
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 std::env::set_var("LPM_SECURITY_POLICY_PATH", &policy_path);
             }
@@ -2564,6 +2606,7 @@ pub(crate) mod tests {
                 std::env::set_var("LPM_KEY_STORAGE", "file");
                 std::env::set_var("LPM_VAULT_KEY_FILE", &right_key_path);
                 std::env::remove_var("LPM_FORCE_FILE_VAULT");
+                std::env::set_var("LPM_TEST_VAULT_NATIVE_KEY_MISSING", "1");
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
                 std::env::set_var("LPM_SECURITY_POLICY_PATH", &policy_path);
             }
