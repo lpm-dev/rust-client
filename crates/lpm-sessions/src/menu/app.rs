@@ -499,7 +499,7 @@ struct ViewState {
     scroll_inactive_sessions_to_bottom: bool,
     relaunching_sessions: HashMap<RelaunchKey, PendingRelaunch>,
     active_relaunch_attempts: HashMap<u64, ActiveRelaunchAttempt>,
-    starting_notice_attempt: Option<u64>,
+    starting_notice: Option<(u64, String)>,
     relaunch_attempt_seq: u64,
     profile: Option<ProfileSnapshot>,
     profile_was_disk_cached: bool,
@@ -768,6 +768,153 @@ impl ViewState {
         (cleared || outcome.should_refresh)
             && self.phase == PopoverPhase::Shown
             && self.active_tab == ActiveTab::Profile
+    }
+
+    fn set_starting_notice(&mut self, attempt_id: u64, title: &str) {
+        let msg = format!("Starting {title}…");
+        self.notice = Some(msg.clone());
+        self.starting_notice = Some((attempt_id, msg));
+    }
+
+    fn set_relaunch_notice(&mut self, popover_shown: bool, msg: String) {
+        if popover_shown {
+            self.starting_notice = None;
+            self.notice = Some(msg);
+        } else {
+            self.pending_closed_notice = Some(msg);
+        }
+    }
+
+    fn clear_starting_notice_for(&mut self, attempt_id: u64) -> bool {
+        if let Some((owner, expected)) = self.starting_notice.as_ref()
+            && *owner == attempt_id
+        {
+            let matches = self.notice.as_deref() == Some(expected.as_str());
+            self.starting_notice = None;
+            if matches {
+                self.notice = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn mark_active_relaunch_pids(&mut self, pids: &HashSet<u32>) -> bool {
+        let mut cleared_notice = false;
+        let mut newly_active = Vec::new();
+        for (&attempt_id, attempt) in self.active_relaunch_attempts.iter_mut() {
+            if !attempt.ever_became_active
+                && attempt.child_pid.is_some_and(|pid| pids.contains(&pid))
+            {
+                attempt.ever_became_active = true;
+                newly_active.push(attempt_id);
+            }
+        }
+        for attempt_id in newly_active {
+            cleared_notice |= self.clear_starting_notice_for(attempt_id);
+        }
+        cleared_notice
+    }
+
+    fn apply_relaunch_finished(
+        &mut self,
+        key: &RelaunchKey,
+        attempt_id: u64,
+        title: &str,
+        result: Result<crate::relaunch::RelaunchSpawnOutcome, String>,
+    ) -> (bool, bool) {
+        let popover_shown = self.phase == PopoverPhase::Shown;
+        let is_current_pending = self
+            .relaunching_sessions
+            .get(key)
+            .is_some_and(|pending| pending.attempt_id == attempt_id);
+        match result {
+            Ok(crate::relaunch::RelaunchSpawnOutcome::Running { child_pid, .. }) => {
+                if let Some(attempt) = self.active_relaunch_attempts.get_mut(&attempt_id) {
+                    attempt.child_pid = Some(child_pid);
+                }
+                if is_current_pending && popover_shown {
+                    self.set_starting_notice(attempt_id, title);
+                }
+                (is_current_pending, true)
+            }
+            Ok(crate::relaunch::RelaunchSpawnOutcome::ExitedCleanly { .. }) => {
+                self.active_relaunch_attempts.remove(&attempt_id);
+                if is_current_pending {
+                    self.relaunching_sessions.remove(key);
+                }
+                let cleared_notice = self.clear_starting_notice_for(attempt_id);
+                (is_current_pending || cleared_notice, true)
+            }
+            Err(error) => {
+                self.active_relaunch_attempts.remove(&attempt_id);
+                if is_current_pending {
+                    self.relaunching_sessions.remove(key);
+                }
+                let _ = self.clear_starting_notice_for(attempt_id);
+                let msg = lpm_common::sanitize_server_text(&error, 200);
+                self.set_relaunch_notice(popover_shown, msg);
+                (true, false)
+            }
+        }
+    }
+
+    fn apply_relaunch_exited(
+        &mut self,
+        key: &RelaunchKey,
+        attempt_id: u64,
+        title: &str,
+        exit_code: Option<i32>,
+        log_path: Option<&std::path::Path>,
+    ) -> bool {
+        let attempt = self.active_relaunch_attempts.remove(&attempt_id);
+        let removed_pending = if self
+            .relaunching_sessions
+            .get(key)
+            .is_some_and(|pending| pending.attempt_id == attempt_id)
+        {
+            self.relaunching_sessions.remove(key);
+            true
+        } else {
+            false
+        };
+        let cleared_notice = self.clear_starting_notice_for(attempt_id);
+        let ever_became_active = attempt.as_ref().is_some_and(|a| a.ever_became_active);
+        let is_failure = match exit_code {
+            Some(code) => code != 0 && code != 129 && code != 130 && code != 143,
+            None => true,
+        };
+        if attempt.is_some() && !ever_became_active && is_failure {
+            let suffix = log_path
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|name| format!(" (see sessions/logs/{name})"))
+                .unwrap_or_default();
+            let msg = match exit_code {
+                Some(code) => format!("{title} exited with code {code}{suffix}."),
+                None => format!("{title} exited unexpectedly{suffix}."),
+            };
+            let msg = lpm_common::sanitize_server_text(&msg, 200);
+            self.set_relaunch_notice(self.phase == PopoverPhase::Shown, msg);
+        }
+        removed_pending
+            || cleared_notice
+            || (attempt.is_some() && !ever_became_active && is_failure)
+    }
+
+    fn apply_relaunch_timeout(&mut self, key: &RelaunchKey, attempt_id: u64) -> bool {
+        let removed_pending = if self
+            .relaunching_sessions
+            .get(key)
+            .is_some_and(|pending| pending.attempt_id == attempt_id)
+        {
+            self.relaunching_sessions.remove(key);
+            true
+        } else {
+            false
+        };
+        let cleared_notice = self.clear_starting_notice_for(attempt_id);
+        removed_pending || cleared_notice
     }
 }
 
@@ -1962,6 +2109,7 @@ impl Controller {
         {
             let mut state = self.ivars().state.borrow_mut();
             state.notice = state.pending_closed_notice.take();
+            state.starting_notice = None;
         }
         self.rebuild();
         let ui = self.ivars().ui.borrow();
@@ -2144,13 +2292,17 @@ impl Controller {
                         );
                         phone_invalidated = true;
                     } else if state.refresh.snapshot.is_some() {
+                        if let Some(pids) = new_lpm_pids.as_ref()
+                            && state.mark_active_relaunch_pids(pids)
+                        {
+                            tunnels_pruned = true;
+                        }
                         let popover_shown = state.phase == PopoverPhase::Shown;
                         let ViewState {
                             refresh,
                             expanded,
                             relaunching_sessions,
                             active_relaunch_attempts,
-                            starting_notice_attempt,
                             managed_tunnels,
                             stopping_tunnels,
                             expanded_tunnel_cards,
@@ -2160,22 +2312,6 @@ impl Controller {
                             ..
                         } = &mut *state;
                         if let Some(snapshot) = refresh.snapshot.as_ref() {
-                            if let Some(pids) = new_lpm_pids.as_ref() {
-                                for (&attempt_id, attempt) in active_relaunch_attempts.iter_mut() {
-                                    if attempt.child_pid.is_some_and(|pid| pids.contains(&pid)) {
-                                        attempt.ever_became_active = true;
-                                        if *starting_notice_attempt == Some(attempt_id) {
-                                            *starting_notice_attempt = None;
-                                            if notice
-                                                .as_deref()
-                                                .is_some_and(|n| n.starts_with("Starting "))
-                                            {
-                                                *notice = None;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             if !relaunching_sessions.is_empty() {
                                 let before = relaunching_sessions.len();
                                 relaunching_sessions.retain(|(dir, is_script, script), pending| {
@@ -2971,63 +3107,11 @@ impl Controller {
                 title,
                 result,
             } => {
-                let (should_render, should_refresh) = {
-                    let mut state = self.ivars().state.borrow_mut();
-                    let popover_shown = state.phase == PopoverPhase::Shown;
-                    let is_current_pending = state
-                        .relaunching_sessions
-                        .get(&key)
-                        .is_some_and(|pending| pending.attempt_id == attempt_id);
-                    match result {
-                        Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
-                            child_pid, ..
-                        }) => {
-                            if let Some(attempt) =
-                                state.active_relaunch_attempts.get_mut(&attempt_id)
-                            {
-                                attempt.child_pid = Some(child_pid);
-                            }
-                            if is_current_pending && popover_shown {
-                                state.notice = Some(format!("Starting {title}…"));
-                                state.starting_notice_attempt = Some(attempt_id);
-                            }
-                            (is_current_pending, true)
-                        }
-                        Ok(crate::relaunch::RelaunchSpawnOutcome::ExitedCleanly { .. }) => {
-                            state.active_relaunch_attempts.remove(&attempt_id);
-                            if is_current_pending {
-                                state.relaunching_sessions.remove(&key);
-                            }
-                            if state.starting_notice_attempt == Some(attempt_id) {
-                                state.starting_notice_attempt = None;
-                                if state
-                                    .notice
-                                    .as_deref()
-                                    .is_some_and(|n| n.starts_with("Starting "))
-                                {
-                                    state.notice = None;
-                                }
-                            }
-                            (is_current_pending, true)
-                        }
-                        Err(error) => {
-                            state.active_relaunch_attempts.remove(&attempt_id);
-                            if is_current_pending {
-                                state.relaunching_sessions.remove(&key);
-                            }
-                            if state.starting_notice_attempt == Some(attempt_id) {
-                                state.starting_notice_attempt = None;
-                            }
-                            let msg = lpm_common::sanitize_server_text(&error, 200);
-                            if popover_shown {
-                                state.notice = Some(msg);
-                            } else {
-                                state.pending_closed_notice = Some(msg);
-                            }
-                            (true, false)
-                        }
-                    }
-                };
+                let (should_render, should_refresh) = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_relaunch_finished(&key, attempt_id, &title, result);
                 if should_render && self.popover_shown() {
                     self.render();
                 }
@@ -3042,96 +3126,24 @@ impl Controller {
                 exit_code,
                 log_path,
             } => {
-                let changed = {
-                    let mut state = self.ivars().state.borrow_mut();
-                    let attempt = state.active_relaunch_attempts.remove(&attempt_id);
-                    let removed_pending = if state
-                        .relaunching_sessions
-                        .get(&key)
-                        .is_some_and(|pending| pending.attempt_id == attempt_id)
-                    {
-                        state.relaunching_sessions.remove(&key);
-                        true
-                    } else {
-                        false
-                    };
-                    let cleared_notice = if state.starting_notice_attempt == Some(attempt_id) {
-                        state.starting_notice_attempt = None;
-                        if state
-                            .notice
-                            .as_deref()
-                            .is_some_and(|n| n.starts_with("Starting "))
-                        {
-                            state.notice = None;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    let ever_became_active = attempt.as_ref().is_some_and(|a| a.ever_became_active);
-                    let is_failure = match exit_code {
-                        Some(code) => code != 0 && code != 129 && code != 130 && code != 143,
-                        None => true,
-                    };
-                    if attempt.is_some() && !ever_became_active && is_failure {
-                        let suffix = log_path
-                            .as_ref()
-                            .and_then(|p| p.file_name())
-                            .and_then(|n| n.to_str())
-                            .map(|name| format!(" (see sessions/logs/{name})"))
-                            .unwrap_or_default();
-                        let msg = match exit_code {
-                            Some(code) => format!("{title} exited with code {code}{suffix}."),
-                            None => format!("{title} exited unexpectedly{suffix}."),
-                        };
-                        let msg = lpm_common::sanitize_server_text(&msg, 200);
-                        if state.phase == PopoverPhase::Shown {
-                            state.notice = Some(msg);
-                        } else {
-                            state.pending_closed_notice = Some(msg);
-                        }
-                    }
-                    removed_pending
-                        || cleared_notice
-                        || (attempt.is_some() && !ever_became_active && is_failure)
-                };
+                let changed = self.ivars().state.borrow_mut().apply_relaunch_exited(
+                    &key,
+                    attempt_id,
+                    &title,
+                    exit_code,
+                    log_path.as_deref(),
+                );
                 if changed && self.popover_shown() {
                     self.render();
                 }
                 self.request_refresh();
             }
             MainMessage::SessionRelaunchTimeout { key, attempt_id } => {
-                let changed = {
-                    let mut state = self.ivars().state.borrow_mut();
-                    let removed_pending = if state
-                        .relaunching_sessions
-                        .get(&key)
-                        .is_some_and(|pending| pending.attempt_id == attempt_id)
-                    {
-                        state.relaunching_sessions.remove(&key);
-                        true
-                    } else {
-                        false
-                    };
-                    let cleared_notice = if state.starting_notice_attempt == Some(attempt_id) {
-                        state.starting_notice_attempt = None;
-                        if state
-                            .notice
-                            .as_deref()
-                            .is_some_and(|n| n.starts_with("Starting "))
-                        {
-                            state.notice = None;
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    removed_pending || cleared_notice
-                };
+                let changed = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_relaunch_timeout(&key, attempt_id);
                 if changed && self.popover_shown() {
                     self.render();
                 }
@@ -3665,7 +3677,7 @@ impl Controller {
                         },
                     );
                     state.notice = None;
-                    state.starting_notice_attempt = None;
+                    state.starting_notice = None;
                     id
                 };
                 self.render();
@@ -9702,5 +9714,148 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "active_tunnels");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn relaunch_starting_notice_never_erases_another_attempts_failure_notice() {
+        let key_a: RelaunchKey = (
+            std::path::PathBuf::from("/tmp/project-starting"),
+            false,
+            None,
+        );
+        let key_b: RelaunchKey = (std::path::PathBuf::from("/tmp/project-other"), false, None);
+
+        let setup = || {
+            let mut state = ViewState {
+                phase: PopoverPhase::Shown,
+                ..ViewState::default()
+            };
+            state.relaunching_sessions.insert(
+                key_a.clone(),
+                PendingRelaunch {
+                    attempt_id: 1,
+                    started_at: std::time::Instant::now(),
+                },
+            );
+            state.active_relaunch_attempts.insert(
+                1,
+                ActiveRelaunchAttempt {
+                    child_pid: Some(1001),
+                    ever_became_active: false,
+                },
+            );
+            state.relaunching_sessions.insert(
+                key_b.clone(),
+                PendingRelaunch {
+                    attempt_id: 2,
+                    started_at: std::time::Instant::now(),
+                },
+            );
+            state.active_relaunch_attempts.insert(
+                2,
+                ActiveRelaunchAttempt {
+                    child_pid: None,
+                    ever_became_active: false,
+                },
+            );
+            let _ = state.apply_relaunch_finished(
+                &key_b,
+                2,
+                "Other",
+                Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
+                    child_pid: 2002,
+                    log_path: Some(std::path::PathBuf::from("/tmp/b.log")),
+                }),
+            );
+            assert_eq!(state.notice.as_deref(), Some("Starting Other…"));
+
+            // Attempt A (project named "Starting") fails while attempt B owns the starting notice.
+            let changed = state.apply_relaunch_exited(
+                &key_a,
+                1,
+                "Starting",
+                Some(1),
+                Some(std::path::Path::new("/tmp/a.log")),
+            );
+            assert!(changed);
+            assert_eq!(
+                state.notice.as_deref(),
+                Some("Starting exited with code 1 (see sessions/logs/a.log).")
+            );
+            state
+        };
+
+        // Case 1: Attempt B activates — must preserve Attempt A's failure notice.
+        let mut s1 = setup();
+        let mut pids = HashSet::new();
+        pids.insert(2002);
+        assert!(!s1.mark_active_relaunch_pids(&pids));
+        assert_eq!(
+            s1.notice.as_deref(),
+            Some("Starting exited with code 1 (see sessions/logs/a.log).")
+        );
+
+        // Case 2: Attempt B exits cleanly — must preserve Attempt A's failure notice.
+        let mut s2 = setup();
+        let _ = s2.apply_relaunch_exited(&key_b, 2, "Other", Some(0), None);
+        assert_eq!(
+            s2.notice.as_deref(),
+            Some("Starting exited with code 1 (see sessions/logs/a.log).")
+        );
+
+        // Case 3: Attempt B times out — must preserve Attempt A's failure notice.
+        let mut s3 = setup();
+        let _ = s3.apply_relaunch_timeout(&key_b, 2);
+        assert_eq!(
+            s3.notice.as_deref(),
+            Some("Starting exited with code 1 (see sessions/logs/a.log).")
+        );
+
+        // Case 4: Unrelated handler directly overwrites `state.notice` with a
+        // `"Starting "` prefix without touching `starting_notice` — B's clear
+        // must still leave the unrelated notice intact.
+        let mut s4 = ViewState {
+            phase: PopoverPhase::Shown,
+            ..ViewState::default()
+        };
+        s4.set_starting_notice(2, "Other");
+        s4.notice = Some("Starting unrelated task failed.".to_string());
+        assert!(!s4.clear_starting_notice_for(2));
+        assert_eq!(
+            s4.notice.as_deref(),
+            Some("Starting unrelated task failed.")
+        );
+
+        // Case 5: Normal path — B's own notice IS cleared when B activates.
+        let mut s5 = ViewState {
+            phase: PopoverPhase::Shown,
+            ..ViewState::default()
+        };
+        s5.relaunching_sessions.insert(
+            key_b.clone(),
+            PendingRelaunch {
+                attempt_id: 2,
+                started_at: std::time::Instant::now(),
+            },
+        );
+        s5.active_relaunch_attempts.insert(
+            2,
+            ActiveRelaunchAttempt {
+                child_pid: None,
+                ever_became_active: false,
+            },
+        );
+        let _ = s5.apply_relaunch_finished(
+            &key_b,
+            2,
+            "Other",
+            Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
+                child_pid: 2002,
+                log_path: Some(std::path::PathBuf::from("/tmp/b.log")),
+            }),
+        );
+        assert_eq!(s5.notice.as_deref(), Some("Starting Other…"));
+        assert!(s5.mark_active_relaunch_pids(&pids));
+        assert_eq!(s5.notice, None);
     }
 }
