@@ -4742,6 +4742,9 @@ async fn async_main(
                 commands::dev::DevDepsCheckFlags {
                     no_install,
                     no_verify_deps,
+                    no_https,
+                    no_env_check,
+                    scrub_env,
                     json_output: cli.json,
                 },
                 quiet,

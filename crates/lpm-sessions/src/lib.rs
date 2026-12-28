@@ -14,6 +14,7 @@ pub mod open;
 mod private_dir;
 pub mod profile;
 pub mod qr;
+#[cfg(target_os = "macos")]
 pub mod relaunch;
 pub mod tunnel;
 pub mod update;

@@ -257,4 +257,48 @@ mod tests {
         assert_eq!(state.snapshot.as_ref().unwrap().sessions.len(), 1);
         assert_eq!(state.error.as_deref(), Some("disk error"));
     }
+
+    #[test]
+    fn a_scan_whose_inactive_session_list_or_relative_age_changes_asks_for_a_rebuild() {
+        use crate::model::InactiveSessionView;
+        use lpm_runner::dev_session::{DevRelaunchFlags, RelaunchSpec};
+
+        let make_snap = |observed_at_ms: u64, stopped_at_ms: u64| {
+            let mut snap = snapshot(0, true);
+            snap.observed_at_ms = observed_at_ms;
+            snap.inactive.push(InactiveSessionView {
+                project_dir: PathBuf::from("/code/shop"),
+                worktree_root: None,
+                project: ProjectLabel {
+                    name: "shop".to_string(),
+                    branch: None,
+                    folder: "shop".to_string(),
+                    worktree: false,
+                },
+                show_folder: false,
+                distinct_folder: None,
+                script: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: DevRelaunchFlags::default(),
+                },
+                stopped_at_ms,
+                exit_code: Some(0),
+            });
+            snap
+        };
+
+        let mut state = RefreshState::default();
+        state.request();
+        assert!(state.finished(Ok(make_snap(100_000, 90_000))).changed);
+
+        // Same relative age ("just now") -> no rebuild needed.
+        state.request();
+        assert!(!state.finished(Ok(make_snap(110_000, 90_000))).changed);
+
+        // Relative age ticks to "1 min ago" -> rebuild needed.
+        state.request();
+        assert!(state.finished(Ok(make_snap(155_000, 90_000))).changed);
+    }
 }

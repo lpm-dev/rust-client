@@ -696,7 +696,7 @@ fn publish_initial_runtime(
         None
     };
 
-    let published_session = match prepared_session.commit() {
+    let published_session = match prepared_session.commit_reversible() {
         Ok(session) => session,
         Err(error) => {
             let error = rollback_inspector_session_after(error, published_inspector_session);
@@ -710,6 +710,7 @@ fn publish_initial_runtime(
     if let Some(publication) = published_inspector_session.as_mut()
         && let Err(finalize_error) = publication.finalize()
     {
+        drop(published_session);
         let error = rollback_inspector_session_after(
             crate::commands::tunnel::inspector_write_error(
                 "publish the inspector session",
@@ -723,6 +724,7 @@ fn publish_initial_runtime(
             published_proxy,
         ));
     }
+    let published_session = published_session.finalize();
     if let Some(state) = inspector_state {
         state.set_local_target(endpoint.target.clone());
     }
@@ -731,6 +733,9 @@ fn publish_initial_runtime(
     }
     if let Some(proxy) = published_proxy {
         proxy.finalize();
+    }
+    if let Some(previous) = session.as_mut() {
+        previous.suppress_recent_history();
     }
     *frontends = Some(active_frontends);
     *session = Some(published_session);
@@ -958,6 +963,9 @@ fn publish_primary_endpoint(
         **target = endpoint.target.clone();
     }
     endpoints.insert(service, endpoint);
+    if let Some(previous) = session_slot.as_mut() {
+        previous.suppress_recent_history();
+    }
     *session_slot = Some(session_lease);
     if let Some(proxy) = published_proxy {
         proxy.finalize();
@@ -1393,6 +1401,9 @@ fn single_service_managed_port_args_with(
 pub struct DevDepsCheckFlags {
     pub no_install: bool,
     pub no_verify_deps: bool,
+    pub no_https: bool,
+    pub no_env_check: bool,
+    pub scrub_env: bool,
     pub json_output: bool,
 }
 
@@ -1489,8 +1500,32 @@ pub async fn run(
             crate::workspace_focus::check_project_dirs_within_focus(&service_dirs)?;
         }
     }
-    let launch_recorder = session_record::LaunchRecorder::new(lpm_config.clone(), env_mode);
     let has_services = lpm_config.as_ref().is_some_and(|c| !c.services.is_empty());
+    let relaunch_flags = lpm_runner::dev_session::DevRelaunchFlags {
+        tunnel,
+        tunnel_auth: tunnel && tunnel_auth,
+        https,
+        no_https: deps_flags.no_https,
+        network,
+        scrub_env: deps_flags.scrub_env,
+        no_install: deps_flags.no_install,
+        no_env_check: deps_flags.no_env_check,
+        port,
+        host: host.map(str::to_owned),
+        tunnel_domain: (tunnel && tunnel_source == Some("--domain"))
+            .then(|| tunnel_domain.map(str::to_owned))
+            .flatten(),
+        selected_services: if has_services {
+            extra_args.to_vec()
+        } else {
+            Vec::new()
+        },
+    };
+    let launch_recorder = session_record::LaunchRecorder::new_with_relaunch_flags(
+        lpm_config.clone(),
+        env_mode,
+        Some(relaunch_flags),
+    );
     let orchestrator_command_controller = lpm_config.as_ref().and_then(|config| {
         (has_services && (dashboard || tunnel)).then(|| {
             lpm_runner::orchestrator::OrchestratorCommandController::new(config.services.len())
@@ -3213,7 +3248,7 @@ pub async fn run(
     let frontends = match setup_result {
         Ok(runtime) => runtime,
         Err(error) => {
-            session_record.release();
+            session_record.release_suppressed();
             let (tunnel_shutdown_result, tunnel_task_left) =
                 shutdown_spawned_tunnel(tunnel_handle.take(), tunnel_shutdown_boundary.as_ref())
                     .await;
@@ -4108,7 +4143,10 @@ fn compose_tunnel_runtime_and_cleanup(
 fn dev_result_exit_code(result: &Result<(), LpmError>) -> Option<i32> {
     match result {
         Ok(()) => Some(0),
-        Err(LpmError::ExitCode(code)) => Some(*code),
+        Err(LpmError::ExitCode(code))
+        | Err(LpmError::ScriptWithOutput { code, .. })
+        | Err(LpmError::ScriptPhase { code, .. }) => Some(*code),
+        Err(LpmError::Script(_)) => Some(1),
         Err(_) => None,
     }
 }

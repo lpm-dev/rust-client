@@ -310,6 +310,14 @@ pub struct DevSessionLaunch {
         deserialize_with = "deserialize_lenient"
     )]
     pub worktree_root: Option<PathBuf>,
+    /// Typed launch flags captured so detached menu relaunch reproduces the
+    /// original security and runtime posture.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_lenient"
+    )]
+    pub relaunch_flags: Option<DevRelaunchFlags>,
 }
 
 fn deserialize_lenient_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
@@ -551,6 +559,7 @@ impl DevLaunchIdentity {
             services: details.services,
             no_primary: details.no_primary,
             worktree_root: None,
+            relaunch_flags: details.relaunch_flags,
         }
     }
 }
@@ -610,6 +619,7 @@ pub struct DevLaunchDetails {
     pub script: Option<String>,
     pub services: Vec<DevServiceEndpoint>,
     pub no_primary: bool,
+    pub relaunch_flags: Option<DevRelaunchFlags>,
 }
 
 impl DevLaunchDetails {
@@ -627,6 +637,7 @@ impl DevLaunchDetails {
             script: None,
             services: Vec::new(),
             no_primary: false,
+            relaunch_flags: None,
         }
     }
 }
@@ -758,6 +769,44 @@ const RECENT_SESSIONS_FILE: &str = ".recent.jsonl";
 const RECENT_LOCK_NAME: &str = ".recent.lock";
 const RECENT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// Typed launch flags preserved so detached menu relaunch reproduces the
+/// original `lpm dev` security and runtime posture without opening unexpected
+/// tunnels or running unfiltered services.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevRelaunchFlags {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tunnel: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub tunnel_auth: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub https: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_https: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub network: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scrub_env: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_install: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_env_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_domain: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_services: Vec<String>,
+}
+
+impl DevRelaunchFlags {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Structured, validated intent for restarting a recently stopped session.
 /// Never stores arbitrary shell commands.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -768,11 +817,17 @@ pub enum RelaunchSpec {
         environment: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         services: Vec<String>,
+        #[serde(default, skip_serializing_if = "DevRelaunchFlags::is_default")]
+        flags: DevRelaunchFlags,
     },
     RunScript {
         script: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         environment: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        scrub_env: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        no_env_check: bool,
     },
 }
 
@@ -813,6 +868,8 @@ pub struct RecentDevSession {
     pub stopped_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
 }
 
 /// RAII lease that removes its active-session record when dropped.
@@ -1175,12 +1232,22 @@ fn recent_session_from_persisted(
         if trimmed.is_empty() {
             return None;
         }
+        let flags = launch.and_then(|l| l.relaunch_flags.as_ref());
         RelaunchSpec::RunScript {
             script: trimmed.to_string(),
             environment,
+            scrub_env: flags.is_some_and(|f| f.scrub_env),
+            no_env_check: flags.is_some_and(|f| f.no_env_check),
         }
     } else if record.has_non_null_script {
         return None;
+    } else if let Some(mut flags) = launch.and_then(|l| l.relaunch_flags.clone()) {
+        let services = std::mem::take(&mut flags.selected_services);
+        RelaunchSpec::Dev {
+            environment,
+            services,
+            flags,
+        }
     } else {
         let mut services: Vec<String> = launch
             .map(|l| l.services.iter().map(|s| s.name.clone()).collect())
@@ -1193,6 +1260,7 @@ fn recent_session_from_persisted(
         RelaunchSpec::Dev {
             environment,
             services,
+            flags: DevRelaunchFlags::default(),
         }
     };
     Some(RecentDevSession {
@@ -1201,6 +1269,10 @@ fn recent_session_from_persisted(
         relaunch,
         stopped_at_ms,
         exit_code,
+        host: record
+            .host
+            .clone()
+            .or_else(|| host_marker().map(str::to_owned)),
     })
 }
 
@@ -1216,13 +1288,44 @@ fn record_recent_from_persisted(
     record_recent_session_in(directory, entry, unix_time_ms());
 }
 
-fn parse_recent_sessions_bytes(bytes: &[u8], now_ms: u64) -> Vec<RecentDevSession> {
+fn recent_matches_local_host(entry_host: Option<&str>, ours: Option<&str>) -> bool {
+    match (entry_host, ours) {
+        (Some(host), Some(local)) => host == local,
+        (Some(_), None) => false,
+        (None, _) => true,
+    }
+}
+
+fn recent_file_owned_by_current_user(path: &Path) -> Result<bool, std::io::Error> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: `geteuid` has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn parse_recent_sessions_bytes(
+    bytes: &[u8],
+    now_ms: u64,
+    local_host_only: Option<Option<&str>>,
+) -> Vec<RecentDevSession> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
     };
     let max_future_ms = now_ms.saturating_add(60_000);
-    let mut latest_by_key: HashMap<(PathBuf, bool, Option<String>), RecentDevSession> =
-        HashMap::new();
+    let mut latest_by_key: HashMap<
+        (Option<String>, PathBuf, bool, Option<String>),
+        RecentDevSession,
+    > = HashMap::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -1236,14 +1339,25 @@ fn parse_recent_sessions_bytes(bytes: &[u8], now_ms: u64) -> Vec<RecentDevSessio
         {
             continue;
         }
+        if let Some(ours) = local_host_only
+            && !recent_matches_local_host(entry.host.as_deref(), ours)
+        {
+            continue;
+        }
         let (is_script, script_name) = entry.relaunch.dedup_key();
+        let host_key = if local_host_only.is_some() {
+            None
+        } else {
+            entry.host.clone()
+        };
         let key = (
+            host_key,
             entry.project_dir.clone(),
             is_script,
             script_name.map(str::to_owned),
         );
         match latest_by_key.get(&key) {
-            Some(existing) if existing.stopped_at_ms >= entry.stopped_at_ms => {}
+            Some(existing) if existing.stopped_at_ms > entry.stopped_at_ms => {}
             _ => {
                 latest_by_key.insert(key, entry);
             }
@@ -1266,7 +1380,7 @@ pub fn record_recent_session_in(directory: &Path, entry: RecentDevSession, now_m
     else {
         return;
     };
-    let Ok(_guard) = lpm_common::acquire_single_file_exclusive_lock_from_file_within(
+    let Ok(Some(_guard)) = lpm_common::acquire_single_file_exclusive_lock_from_file_within(
         lock_file,
         RECENT_LOCK_TIMEOUT,
     ) else {
@@ -1274,26 +1388,36 @@ pub fn record_recent_session_in(directory: &Path, entry: RecentDevSession, now_m
     };
 
     let path = directory.join(RECENT_SESSIONS_FILE);
-    let mut entries = match std::fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() => {
-            lpm_common::read_file_capped_unlinked(&path, MAX_RECENT_FILE_BYTES)
-                .map(|(bytes, _)| parse_recent_sessions_bytes(&bytes, now_ms))
-                .unwrap_or_default()
-        }
-        Ok(_) => return,
+    let mut entries = match recent_file_owned_by_current_user(&path) {
+        Ok(true) => match lpm_common::read_file_capped_unlinked(&path, MAX_RECENT_FILE_BYTES) {
+            Ok((bytes, _)) => parse_recent_sessions_bytes(&bytes, now_ms, None),
+            Err(
+                lpm_common::BoundedReadError::NotFound { .. }
+                | lpm_common::BoundedReadError::TooLarge { .. }
+                | lpm_common::BoundedReadError::InvalidUtf8 { .. },
+            ) => Vec::new(),
+            Err(lpm_common::BoundedReadError::Io { .. }) => return,
+        },
+        Ok(false) => return,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(_) => return,
     };
 
-    if now_ms.saturating_sub(entry.stopped_at_ms) <= RECENT_SESSION_RETENTION_MS {
+    let max_future_ms = now_ms.saturating_add(60_000);
+    if entry.stopped_at_ms <= max_future_ms
+        && now_ms.saturating_sub(entry.stopped_at_ms) <= RECENT_SESSION_RETENTION_MS
+    {
         entries.push(entry);
     }
 
-    let mut latest_by_key: HashMap<(PathBuf, bool, Option<String>), RecentDevSession> =
-        HashMap::new();
+    let mut latest_by_key: HashMap<
+        (Option<String>, PathBuf, bool, Option<String>),
+        RecentDevSession,
+    > = HashMap::new();
     for item in entries {
         let (is_script, script_name) = item.relaunch.dedup_key();
         let key = (
+            item.host.clone(),
             item.project_dir.clone(),
             is_script,
             script_name.map(str::to_owned),
@@ -1313,9 +1437,14 @@ pub fn record_recent_session_in(directory: &Path, entry: RecentDevSession, now_m
     });
     merged.truncate(MAX_RECENT_SESSIONS);
 
+    let max_bytes = usize::try_from(MAX_RECENT_FILE_BYTES).unwrap_or(usize::MAX);
     let mut encoded = Vec::new();
     for item in &merged {
         if let Ok(line) = serde_json::to_string(item) {
+            let needed = line.len().saturating_add(1);
+            if encoded.len().saturating_add(needed) > max_bytes {
+                break;
+            }
             encoded.extend_from_slice(line.as_bytes());
             encoded.push(b'\n');
         }
@@ -1329,13 +1458,17 @@ pub fn record_recent_session_in(directory: &Path, entry: RecentDevSession, now_m
 }
 
 /// Reads recent inactive sessions within [`RECENT_SESSION_RETENTION_MS`] for `root`,
-/// deduplicated by `(project_dir, relaunch kind/script)` and sorted newest-first.
+/// scoped to this host, deduplicated by `(project_dir, relaunch kind/script)`, and
+/// sorted newest-first.
 pub fn read_recent_sessions(root: &LpmRoot, now_ms: u64) -> Vec<RecentDevSession> {
     let path = root.dev_sessions_dir().join(RECENT_SESSIONS_FILE);
+    if !recent_file_owned_by_current_user(&path).unwrap_or(false) {
+        return Vec::new();
+    }
     let Ok((bytes, _)) = lpm_common::read_file_capped_unlinked(&path, MAX_RECENT_FILE_BYTES) else {
         return Vec::new();
     };
-    parse_recent_sessions_bytes(&bytes, now_ms)
+    parse_recent_sessions_bytes(&bytes, now_ms, Some(host_marker()))
 }
 
 /// Sets the file's modification time to now.
@@ -6185,6 +6318,7 @@ mod tests {
         std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
         let project = dir.path().join("app");
         let now_ms = 10_000_000_u64;
+        let local_host = host_marker().map(str::to_owned);
 
         // Expired entry (older than 1 hour) must be pruned.
         record_recent_session_in(
@@ -6195,9 +6329,45 @@ mod tests {
                 relaunch: RelaunchSpec::Dev {
                     environment: None,
                     services: Vec::new(),
+                    flags: DevRelaunchFlags::default(),
                 },
                 stopped_at_ms: now_ms - RECENT_SESSION_RETENTION_MS - 1_000,
                 exit_code: Some(0),
+                host: local_host.clone(),
+            },
+            now_ms,
+        );
+        // Far-future timestamp (>60s ahead) must be dropped on write too.
+        record_recent_session_in(
+            &root.dev_sessions_dir(),
+            RecentDevSession {
+                project_dir: dir.path().join("future"),
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: DevRelaunchFlags::default(),
+                },
+                stopped_at_ms: now_ms + 120_000,
+                exit_code: Some(0),
+                host: local_host.clone(),
+            },
+            now_ms,
+        );
+        // Foreign host record must be filtered out on read.
+        record_recent_session_in(
+            &root.dev_sessions_dir(),
+            RecentDevSession {
+                project_dir: dir.path().join("other-machine"),
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: DevRelaunchFlags::default(),
+                },
+                stopped_at_ms: now_ms - 10_000,
+                exit_code: Some(0),
+                host: Some("foreign-host-never-matches".to_string()),
             },
             now_ms,
         );
@@ -6210,9 +6380,11 @@ mod tests {
                 relaunch: RelaunchSpec::Dev {
                     environment: Some("development".to_string()),
                     services: Vec::new(),
+                    flags: DevRelaunchFlags::default(),
                 },
                 stopped_at_ms: now_ms - 600_000,
                 exit_code: Some(0),
+                host: local_host.clone(),
             },
             now_ms,
         );
@@ -6224,9 +6396,11 @@ mod tests {
                 relaunch: RelaunchSpec::Dev {
                     environment: Some("staging".to_string()),
                     services: Vec::new(),
+                    flags: DevRelaunchFlags::default(),
                 },
                 stopped_at_ms: now_ms - 120_000,
                 exit_code: Some(1),
+                host: local_host.clone(),
             },
             now_ms,
         );
@@ -6239,9 +6413,12 @@ mod tests {
                 relaunch: RelaunchSpec::RunScript {
                     script: "storybook".to_string(),
                     environment: None,
+                    scrub_env: false,
+                    no_env_check: false,
                 },
                 stopped_at_ms: now_ms - 300_000,
                 exit_code: Some(0),
+                host: local_host,
             },
             now_ms,
         );
@@ -6251,5 +6428,96 @@ mod tests {
         assert_eq!(recent[0].exit_code, Some(1));
         assert_eq!(recent[0].relaunch.environment(), Some("staging"));
         assert_eq!(recent[1].relaunch.script(), Some("storybook"));
+    }
+
+    #[test]
+    fn recent_sessions_reject_symlink_and_oversized_files_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        let recent_path = root.dev_sessions_dir().join(RECENT_SESSIONS_FILE);
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("outside.txt");
+            std::fs::write(&target, "secret").unwrap();
+            std::os::unix::fs::symlink(&target, &recent_path).unwrap();
+            record_recent_session_in(
+                &root.dev_sessions_dir(),
+                RecentDevSession {
+                    project_dir: dir.path().join("app"),
+                    worktree_root: None,
+                    relaunch: RelaunchSpec::Dev {
+                        environment: None,
+                        services: Vec::new(),
+                        flags: DevRelaunchFlags::default(),
+                    },
+                    stopped_at_ms: 10_000_000,
+                    exit_code: Some(0),
+                    host: host_marker().map(str::to_owned),
+                },
+                10_000_000,
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "secret");
+            assert!(read_recent_sessions(&root, 10_000_000).is_empty());
+            std::fs::remove_file(&recent_path).unwrap();
+        }
+
+        // Oversized recent file is safely reset on the next write and returns empty on read.
+        std::fs::write(
+            &recent_path,
+            vec![b'x'; (MAX_RECENT_FILE_BYTES + 16) as usize],
+        )
+        .unwrap();
+        assert!(read_recent_sessions(&root, 10_000_000).is_empty());
+        record_recent_session_in(
+            &root.dev_sessions_dir(),
+            RecentDevSession {
+                project_dir: dir.path().join("app"),
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: DevRelaunchFlags::default(),
+                },
+                stopped_at_ms: 10_000_000,
+                exit_code: Some(0),
+                host: host_marker().map(str::to_owned),
+            },
+            10_000_000,
+        );
+        assert_eq!(read_recent_sessions(&root, 10_000_000).len(), 1);
+    }
+
+    #[test]
+    fn prune_stale_records_writes_tombstone_only_for_local_records_within_retention() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+        let project = dir.path().join("killed-app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let record_path = root.dev_sessions_dir().join(format!(
+            "999999-{}.json",
+            session_key(&project, None, None, host_marker())
+        ));
+        let mut persisted = persisted_session();
+        persisted.session.lpm_pid = 999_999;
+        persisted.session.project_dir = project.clone();
+        persisted.host = host_marker().map(str::to_owned);
+        persisted.launch = Some(sample_launch());
+        let bytes = serde_json::to_vec(&persisted).unwrap();
+        std::fs::write(&record_path, &bytes).unwrap();
+
+        let system = FakeSystem::healthy();
+        let (observation, remaining_stale) = observe_and_prune_with(&root, &system).unwrap();
+        assert_eq!(observation.stale_records(), 1);
+        assert_eq!(remaining_stale, 0);
+        assert!(observation.sessions().is_empty());
+
+        let recent = read_recent_sessions(&root, unix_time_ms());
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].project_dir, project);
+        assert_eq!(recent[0].exit_code, None);
     }
 }

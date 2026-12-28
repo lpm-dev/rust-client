@@ -74,6 +74,18 @@ const PROJECT_TILE_GAP: CGFloat = 10.0;
 const QR_IMAGE_SIZE: CGFloat = 176.0;
 const PASTEBOARD_STRING_TYPE: &str = "public.utf8-plain-text";
 const WAKE_NOTIFICATION: &str = "NSWorkspaceDidWakeNotification";
+const RELAUNCH_PENDING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+type RelaunchKey = (PathBuf, bool, Option<String>);
+
+fn relaunch_key(project_dir: &std::path::Path, relaunch: &RelaunchSpec) -> RelaunchKey {
+    let (is_script, script) = relaunch.dedup_key();
+    (
+        project_dir.to_path_buf(),
+        is_script,
+        script.map(crate::sanitize_label).filter(|s| !s.is_empty()),
+    )
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ActiveTab {
@@ -263,9 +275,15 @@ enum MainMessage {
         result: Result<(), String>,
     },
     SessionRelaunchFinished {
-        project_dir: PathBuf,
+        key: RelaunchKey,
         title: String,
-        result: Result<(), String>,
+        result: Result<Option<PathBuf>, String>,
+    },
+    SessionRelaunchExited {
+        key: RelaunchKey,
+        title: String,
+        exit_code: Option<i32>,
+        log_path: Option<PathBuf>,
     },
     /// Atomically verify zero live managed tunnels on the main thread and
     /// latch handover shutdown only if the control waiter is still waiting.
@@ -321,7 +339,6 @@ enum RowAction {
         enable: bool,
     },
     ToggleInactiveSessions,
-    OpenProjectFolder(PathBuf),
     RelaunchSession {
         project_dir: PathBuf,
         relaunch: RelaunchSpec,
@@ -460,7 +477,8 @@ struct ViewState {
     recent_crons_expanded: bool,
     scroll_recent_crons_to_bottom: bool,
     inactive_sessions_expanded: bool,
-    relaunching_sessions: HashSet<PathBuf>,
+    scroll_inactive_sessions_to_bottom: bool,
+    relaunching_sessions: HashMap<RelaunchKey, std::time::Instant>,
     profile: Option<ProfileSnapshot>,
     profile_was_disk_cached: bool,
     profile_error: Option<String>,
@@ -2105,6 +2123,7 @@ impl Controller {
                         let ViewState {
                             refresh,
                             expanded,
+                            relaunching_sessions,
                             managed_tunnels,
                             stopping_tunnels,
                             expanded_tunnel_cards,
@@ -2114,6 +2133,28 @@ impl Controller {
                             ..
                         } = &mut *state;
                         if let Some(snapshot) = refresh.snapshot.as_ref() {
+                            if !relaunching_sessions.is_empty() {
+                                let before = relaunching_sessions.len();
+                                relaunching_sessions.retain(
+                                    |(dir, is_script, script), started_at| {
+                                        if started_at.elapsed() >= RELAUNCH_PENDING_TIMEOUT {
+                                            return false;
+                                        }
+                                        let active_now = snapshot.sessions.iter().any(|s| {
+                                            s.project_dir == *dir
+                                                && if *is_script {
+                                                    s.is_passive_script && s.script == *script
+                                                } else {
+                                                    !s.is_passive_script
+                                                }
+                                        });
+                                        !active_now
+                                    },
+                                );
+                                if relaunching_sessions.len() != before {
+                                    tunnels_pruned = true;
+                                }
+                            }
                             if !expanded.is_empty() {
                                 let current: HashSet<String> =
                                     snapshot.sessions.iter().map(session_key).collect();
@@ -2879,21 +2920,28 @@ impl Controller {
                     self.render();
                 }
             }
-            MainMessage::SessionRelaunchFinished {
-                project_dir,
-                title,
-                result,
-            } => {
+            MainMessage::SessionRelaunchFinished { key, title, result } => {
                 let should_refresh = {
                     let mut state = self.ivars().state.borrow_mut();
-                    state.relaunching_sessions.remove(&project_dir);
+                    let popover_shown = state.phase == PopoverPhase::Shown;
                     match result {
-                        Ok(()) => {
-                            state.notice = Some(format!("Starting {title}…"));
+                        Ok(_) => {
+                            let msg = format!("Starting {title}…");
+                            if popover_shown {
+                                state.notice = Some(msg);
+                            } else {
+                                state.pending_closed_notice = Some(msg);
+                            }
                             true
                         }
                         Err(error) => {
-                            state.notice = Some(lpm_common::sanitize_server_text(&error, 200));
+                            state.relaunching_sessions.remove(&key);
+                            let msg = lpm_common::sanitize_server_text(&error, 200);
+                            if popover_shown {
+                                state.notice = Some(msg);
+                            } else {
+                                state.pending_closed_notice = Some(msg);
+                            }
                             false
                         }
                     }
@@ -2904,6 +2952,44 @@ impl Controller {
                 if should_refresh {
                     self.request_refresh();
                 }
+            }
+            MainMessage::SessionRelaunchExited {
+                key,
+                title,
+                exit_code,
+                log_path,
+            } => {
+                let changed = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let was_pending = state.relaunching_sessions.remove(&key).is_some();
+                    let is_failure = match exit_code {
+                        Some(code) => code != 0 && code != 129 && code != 130 && code != 143,
+                        None => true,
+                    };
+                    if was_pending && is_failure {
+                        let suffix = log_path
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|n| n.to_str())
+                            .map(|name| format!(" (see sessions/logs/{name})"))
+                            .unwrap_or_default();
+                        let msg = match exit_code {
+                            Some(code) => format!("{title} exited with code {code}{suffix}."),
+                            None => format!("{title} exited unexpectedly{suffix}."),
+                        };
+                        let msg = lpm_common::sanitize_server_text(&msg, 200);
+                        if state.phase == PopoverPhase::Shown {
+                            state.notice = Some(msg);
+                        } else {
+                            state.pending_closed_notice = Some(msg);
+                        }
+                    }
+                    was_pending
+                };
+                if changed && self.popover_shown() {
+                    self.render();
+                }
+                self.request_refresh();
             }
             MainMessage::PrepareQuitIfIdle(ticket) => {
                 let mut state = self.ivars().state.borrow_mut();
@@ -2983,9 +3069,6 @@ impl Controller {
                     RowAction::ToggleAutostart { enable: *enable }
                 }
                 Some(RowAction::ToggleInactiveSessions) => RowAction::ToggleInactiveSessions,
-                Some(RowAction::OpenProjectFolder(dir)) => {
-                    RowAction::OpenProjectFolder(dir.clone())
-                }
                 Some(RowAction::RelaunchSession {
                     project_dir,
                     relaunch,
@@ -3393,39 +3476,32 @@ impl Controller {
                 {
                     let mut state = self.ivars().state.borrow_mut();
                     state.inactive_sessions_expanded = !state.inactive_sessions_expanded;
+                    state.scroll_inactive_sessions_to_bottom = state.inactive_sessions_expanded;
                 }
                 self.render();
-            }
-            RowAction::OpenProjectFolder(project_dir) => {
-                let opened = crate::relaunch::validate_relaunch_project_dir(&project_dir)
-                    .ok()
-                    .and_then(|canonical| canonical.to_str().map(str::to_owned))
-                    .is_some_and(|path_str| {
-                        let url = NSURL::fileURLWithPath(&NSString::from_str(&path_str));
-                        NSWorkspace::sharedWorkspace().openURL(&url)
-                    });
-                if !opened {
-                    self.ivars().state.borrow_mut().notice =
-                        Some("Could not open the project folder in Finder.".to_string());
-                    self.render();
-                }
             }
             RowAction::RelaunchSession {
                 project_dir,
                 relaunch,
                 title,
             } => {
+                let key = relaunch_key(&project_dir, &relaunch);
                 {
                     let mut state = self.ivars().state.borrow_mut();
-                    if state.relaunching_sessions.contains(&project_dir) {
+                    if state.relaunching_sessions.contains_key(&key) {
                         return;
                     }
-                    state.relaunching_sessions.insert(project_dir.clone());
+                    state
+                        .relaunching_sessions
+                        .insert(key.clone(), std::time::Instant::now());
                     state.notice = None;
                 }
                 self.render();
                 let root = self.ivars().root.clone();
-                let dir_for_thread = project_dir.clone();
+                let dir_for_thread = project_dir;
+                let key_for_thread = key.clone();
+                let title_for_reaper = title.clone();
+                let key_for_reaper = key.clone();
                 let spawned = std::thread::Builder::new()
                     .name("lpm-sessions-relaunch".to_string())
                     .spawn(move || {
@@ -3433,17 +3509,24 @@ impl Controller {
                             &root,
                             &dir_for_thread,
                             &relaunch,
-                            move || post(MainMessage::RecordsChanged),
+                            move |exit_code, log_path| {
+                                post(MainMessage::SessionRelaunchExited {
+                                    key: key_for_reaper,
+                                    title: title_for_reaper,
+                                    exit_code,
+                                    log_path,
+                                });
+                            },
                         );
                         post(MainMessage::SessionRelaunchFinished {
-                            project_dir: dir_for_thread,
+                            key: key_for_thread,
                             title,
                             result,
                         });
                     });
                 if spawned.is_err() {
                     let mut state = self.ivars().state.borrow_mut();
-                    state.relaunching_sessions.remove(&project_dir);
+                    state.relaunching_sessions.remove(&key);
                     state.notice =
                         Some("Could not start background thread to restart session.".to_string());
                     drop(state);
@@ -3735,8 +3818,9 @@ impl Controller {
             .cron_log
             .as_mut()
             .is_some_and(|log| std::mem::take(&mut log.scroll_to_bottom));
-        let scroll_to_bottom =
-            scroll_log_to_bottom || std::mem::take(&mut state.scroll_recent_crons_to_bottom);
+        let scroll_to_bottom = scroll_log_to_bottom
+            || std::mem::take(&mut state.scroll_recent_crons_to_bottom)
+            || std::mem::take(&mut state.scroll_inactive_sessions_to_bottom);
         let mut builder = ViewBuilder {
             mtm,
             target: self,
@@ -5256,7 +5340,7 @@ impl ViewBuilder<'_> {
         );
 
         let mut heading = session.project.name.clone();
-        if let Some(script) = session.relaunch.script() {
+        if let Some(script) = session.script.as_deref() {
             heading.push_str(" · ");
             heading.push_str(script);
         }
@@ -5310,10 +5394,11 @@ impl ViewBuilder<'_> {
             15.0,
             24.0,
             &format!("Open {} in Finder", session.project.name),
-            RowAction::OpenProjectFolder(session.project_dir.clone()),
+            RowAction::RevealFolder(session.project_dir.clone()),
         );
 
-        let launching = state.relaunching_sessions.contains(&session.project_dir);
+        let key = relaunch_key(&session.project_dir, &session.relaunch);
+        let launching = state.relaunching_sessions.contains_key(&key);
         let start_btn = self.action_button(
             if launching { "Starting…" } else { "Start" },
             RowAction::RelaunchSession {

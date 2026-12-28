@@ -220,20 +220,31 @@ pub(crate) fn is_excluded_passive_port(port: u16) -> bool {
 /// published session record as soon as the observed child exits or is stopped.
 pub(crate) struct PassiveSessionGuard {
     cancel: Arc<AtomicBool>,
-    exit_code: Arc<Mutex<Option<i32>>>,
     wake: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<std::thread::JoinHandle<Option<DevSessionLease>>>,
 }
 
 impl PassiveSessionGuard {
-    /// Records the child's exit code before stopping the observer and dropping
-    /// any active session lease.
-    pub(crate) fn finish(self, code: Option<i32>) {
-        *self
-            .exit_code
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = code;
-        drop(self);
+    fn stop_and_take_lease(&mut self) -> Option<DevSessionLease> {
+        self.cancel.store(true, Ordering::Release);
+        {
+            let mut stopped = self.wake.0.lock().unwrap_or_else(PoisonError::into_inner);
+            *stopped = true;
+        }
+        self.wake.1.notify_all();
+        self.handle
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .flatten()
+    }
+
+    /// Records the child's exit code synchronously after joining the observer
+    /// thread and before dropping any active session lease.
+    pub(crate) fn finish(mut self, code: Option<i32>) {
+        if let Some(mut lease) = self.stop_and_take_lease() {
+            lease.set_exit_code(code);
+            drop(lease);
+        }
     }
     /// Start passive observation after [`INITIAL_DELAY`] (used by interposer
     /// paths that cannot hook `ChildWait`).
@@ -276,10 +287,8 @@ impl PassiveSessionGuard {
         timing: ObserverTiming,
     ) -> Option<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
-        let exit_code = Arc::new(Mutex::new(None));
         let wake = Arc::new((Mutex::new(false), Condvar::new()));
         let thread_cancel = Arc::clone(&cancel);
-        let thread_exit_code = Arc::clone(&exit_code);
         let thread_wake = Arc::clone(&wake);
         let spawned = std::thread::Builder::new()
             .name("lpm-passive-session".to_string())
@@ -291,14 +300,12 @@ impl PassiveSessionGuard {
                     config,
                     timing,
                     &thread_cancel,
-                    &thread_exit_code,
                     &thread_wake,
-                );
+                )
             });
         match spawned {
             Ok(handle) => Some(Self {
                 cancel,
-                exit_code,
                 wake,
                 handle: Some(handle),
             }),
@@ -312,14 +319,8 @@ impl PassiveSessionGuard {
 
 impl Drop for PassiveSessionGuard {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        {
-            let mut stopped = self.wake.0.lock().unwrap_or_else(PoisonError::into_inner);
-            *stopped = true;
-        }
-        self.wake.1.notify_all();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(lease) = self.stop_and_take_lease() {
+            drop(lease);
         }
     }
 }
@@ -385,10 +386,12 @@ fn should_yield_to_claim(claim: OwnerClaim) -> bool {
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal observer shares cancellation, exit code, identity, and timing state"
-)]
+fn withdraw_active(active: &mut Option<ActiveLease>) {
+    if let Some(mut withdrawn) = active.take() {
+        withdrawn.lease.suppress_recent_history();
+    }
+}
+
 fn run_observer(
     root_pid: u32,
     root_identity: ProcessIdentity,
@@ -396,20 +399,19 @@ fn run_observer(
     config: PassiveSessionConfig,
     timing: ObserverTiming,
     cancel: &AtomicBool,
-    exit_code: &Mutex<Option<i32>>,
     wake: &(Mutex<bool>, Condvar),
-) {
+) -> Option<DevSessionLease> {
     if !timing.initial_delay.is_zero()
         && (wait_for_stop(wake, timing.initial_delay) || cancel.load(Ordering::Acquire))
     {
-        return;
+        return None;
     }
     if cancel.load(Ordering::Acquire) || !root_matches_identity(root_pid, &root_identity) {
-        return;
+        return None;
     }
 
     let Ok(home) = LpmRoot::from_env().map(|root| resolved_home(&root)) else {
-        return;
+        return None;
     };
     run_observer_loop(
         &home,
@@ -419,14 +421,13 @@ fn run_observer(
         config,
         timing,
         cancel,
-        exit_code,
         wake,
-    );
+    )
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal observer loop shares cancellation, exit code, identity, and timing state"
+    reason = "internal observer loop shares cancellation, identity, and timing state"
 )]
 fn run_observer_loop(
     home: &LpmRoot,
@@ -436,9 +437,8 @@ fn run_observer_loop(
     config: PassiveSessionConfig,
     timing: ObserverTiming,
     cancel: &AtomicBool,
-    exit_code: &Mutex<Option<i32>>,
     wake: &(Mutex<bool>, Condvar),
-) {
+) -> Option<DevSessionLease> {
     let my_lpm_pid = std::process::id();
     let mut launch_identity: Option<DevLaunchIdentity> = None;
     let mut cached_task_cache: Option<Option<TaskCachePolicy>> = None;
@@ -485,7 +485,7 @@ fn run_observer_loop(
                         my_lpm_pid,
                         &current.candidate,
                     )) {
-                        active = None;
+                        withdraw_active(&mut active);
                         poll_interval = timing.initial_poll_interval;
                     }
                 }
@@ -524,14 +524,12 @@ fn run_observer_loop(
 
             match scan_result {
                 TreeScan::Ambiguous | TreeScan::None => {
-                    active = None;
+                    withdraw_active(&mut active);
                     poll_interval = timing.initial_poll_interval;
                 }
                 TreeScan::Unique(next) => {
                     if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &next)) {
-                        if let Some(mut yielded) = active.take() {
-                            yielded.lease.suppress_recent_history();
-                        }
+                        withdraw_active(&mut active);
                         poll_interval = timing.initial_poll_interval;
                         continue;
                     }
@@ -559,13 +557,13 @@ fn run_observer_loop(
                                     Some(second)
                                 }
                                 TreeScan::Ambiguous | TreeScan::None => {
-                                    active = None;
+                                    withdraw_active(&mut active);
                                     poll_interval = timing.initial_poll_interval;
                                     continue;
                                 }
                                 _ => {
                                     if owner_changed {
-                                        active = None;
+                                        withdraw_active(&mut active);
                                         poll_interval = timing.initial_poll_interval;
                                     }
                                     continue;
@@ -580,9 +578,7 @@ fn run_observer_loop(
                         }
                         if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &confirmed))
                         {
-                            if let Some(mut yielded) = active.take() {
-                                yielded.lease.suppress_recent_history();
-                            }
+                            withdraw_active(&mut active);
                             poll_interval = timing.initial_poll_interval;
                             continue;
                         }
@@ -604,9 +600,7 @@ fn run_observer_loop(
                             )) {
                                 replacement.suppress_recent_history();
                                 drop(replacement);
-                                if let Some(mut yielded) = active.take() {
-                                    yielded.lease.suppress_recent_history();
-                                }
+                                withdraw_active(&mut active);
                                 poll_interval = timing.initial_poll_interval;
                                 continue;
                             }
@@ -616,7 +610,7 @@ fn run_observer_loop(
                             current.last_full_check = Instant::now();
                             current.early_claim_rechecks_remaining = EARLY_CLAIM_RECHECK_COUNT;
                         } else {
-                            active = None;
+                            withdraw_active(&mut active);
                             poll_interval = timing.initial_poll_interval;
                         }
                         continue;
@@ -707,11 +701,7 @@ fn run_observer_loop(
         poll_interval = (poll_interval * 2).min(timing.max_poll_interval);
     }
 
-    if let Some(mut active) = active {
-        let code = *exit_code.lock().unwrap_or_else(PoisonError::into_inner);
-        active.lease.set_exit_code(code);
-        drop(active);
-    }
+    active.map(|active| active.lease)
 }
 
 fn claim_for_candidate(
@@ -769,6 +759,15 @@ fn publish_passive_endpoint(
         address: Some(endpoint.target.address),
         any_loopback_family: endpoint.target.any_loopback_family,
     };
+    let relaunch_flags = {
+        let scrub_env = crate::shell::explicit_strict_scrub_requested();
+        let no_env_check = crate::script::should_skip_env_validation();
+        (scrub_env || no_env_check).then_some(crate::dev_session::DevRelaunchFlags {
+            scrub_env,
+            no_env_check,
+            ..Default::default()
+        })
+    };
     let mut launch = identity.next(DevLaunchDetails {
         readiness: ReadinessEvidence::Listener,
         ready_at: Some(SystemTime::now()),
@@ -781,6 +780,7 @@ fn publish_passive_endpoint(
         script: Some(config.script_name.clone()),
         services: Vec::new(),
         no_primary: false,
+        relaunch_flags,
     });
     launch.worktree_root = Some(worktree_root.to_path_buf());
     let prepared = match PreparedDevSession::prepare_in(
@@ -1600,8 +1600,7 @@ rl.on("line", (line) => {
         if cancel.load(Ordering::Acquire) || !root_matches_identity(root_pid, &root_identity) {
             return;
         }
-        let exit_code = Mutex::new(None);
-        run_observer_loop(
+        let lease = run_observer_loop(
             home,
             root_pid,
             &root_identity,
@@ -1609,8 +1608,81 @@ rl.on("line", (line) => {
             config,
             timing,
             cancel,
-            &exit_code,
             wake,
         );
+        drop(lease);
+    }
+
+    #[test]
+    fn passive_session_withdraw_suppresses_recent_history_while_finish_records_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        let project = dir.path().join("web");
+        std::fs::create_dir_all(&project).unwrap();
+        let canonical_project = std::fs::canonicalize(&project).unwrap();
+        let identity = DevLaunchIdentity::new();
+        let config = PassiveSessionConfig {
+            project_dir: project,
+            script_name: "dev".to_string(),
+            environment: Some("development".to_string()),
+            personal_overrides: false,
+            task_cache_config: None,
+        };
+        let candidate = PassiveCandidate {
+            endpoint: DevEndpoint {
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: None,
+                owner_identity: None,
+                service: None,
+            },
+            preview_host: "localhost".to_string(),
+            descendant_pids: HashSet::new(),
+        };
+
+        // Mid-loop withdrawal must suppress recent history.
+        let lease = publish_passive_endpoint(
+            &root,
+            &config,
+            &canonical_project,
+            &identity,
+            None,
+            &candidate,
+        )
+        .expect("passive lease should publish");
+        let mut active = Some(ActiveLease {
+            lease,
+            candidate: candidate.clone(),
+            last_full_check: Instant::now(),
+            early_claim_rechecks_remaining: 0,
+        });
+        withdraw_active(&mut active);
+        assert!(active.is_none());
+        assert!(
+            crate::dev_session::read_recent_sessions(&root, unix_time_ms()).is_empty(),
+            "withdrawn passive lease must not publish a stopped entry"
+        );
+
+        // Final exit via PassiveSessionGuard::finish records the exact exit code synchronously.
+        let lease = publish_passive_endpoint(
+            &root,
+            &config,
+            &canonical_project,
+            &identity,
+            None,
+            &candidate,
+        )
+        .expect("passive lease should publish");
+        let guard = PassiveSessionGuard {
+            cancel: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new((Mutex::new(false), Condvar::new())),
+            handle: Some(std::thread::spawn(move || Some(lease))),
+        };
+        guard.finish(Some(2));
+
+        let recent = crate::dev_session::read_recent_sessions(&root, unix_time_ms());
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].project_dir, canonical_project);
+        assert_eq!(recent[0].exit_code, Some(2));
+        assert_eq!(recent[0].relaunch.script(), Some("dev"));
     }
 }
