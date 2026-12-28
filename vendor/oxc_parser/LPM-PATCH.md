@@ -135,6 +135,16 @@ Speculation budget:
   at each move forward to the next one, at rewinds, and when the first
   parse resumes and the frontier is cleared, so the parse goes past the
   budget by at most one statement before it stops.
+- Discarded error-recovery subtrees that unassign inner comments
+  (`discard_comments` and `unassign_discarded_comments`, such as invalid
+  `extends` / `implements` clauses, invalid `this` parameters, and invalid
+  decorators) charge their byte span against `speculation_budget` via
+  `Lexer::charge_speculation_budget`. That bounds nested error-recovery
+  discards that would otherwise repeatedly unassign and re-walk inner
+  bodies. Once `fatal_error`, `stack_exhausted`, or
+  `speculation_budget_exhausted` is set, comment attachment and discard
+  hooks return early so unwinding frames do not repeat comment work before
+  `attach_comments_to_program` takes over.
 - A parse that reaches either limit stops at the next token it reads.
   `parse_impl` stops one that reads no token after, as when the first
   parse of top-level statements is put back at its end, so
@@ -174,15 +184,23 @@ Linear time:
   `/*#__NOINLINE__*/` comment before parentheses started and the target
   call start offset it found, so nested `/*#__NOINLINE__*/(` takes linear
   time.
-- `TriviaBuilder` keeps ordered index sets (`unassigned_indices`,
-  `assigned_indices`, `assigned_annotation_indices`) and
-  `attach_list_element_comments` / `leading_comments_start` find range
-  bounds with `partition_point`. Comment-attachment walks, cover-grammar
-  `unassign_comments_keeping_annotations`, and `rewind_comments` /
-  `discard_comments` touch only comments whose state actually changes in
-  the target range, avoiding quadratic rescans across nested statements,
-  class bodies, switch cases, destructuring conversions, and discarded
-  heritage/parameter parses.
+- `TriviaBuilder` keeps a lazy two-level bitset index (`CommentIndex`:
+  `unassigned`, `assigned_ordinary`, `assigned_annotations` using inline
+  `[u64; 2]` + heap words + 64-way summary) that is only allocated once
+  linear range scans skip more than `COMMENT_INDEX_WASTED_SCAN_LIMIT`
+  (256) non-matching comments, keeping flat real-world files at zero
+  per-comment bitset overhead while keeping nested statements, class
+  bodies, and switch cases linear. `attach_list_element_comments` and
+  `leading_comments_start` find range bounds via backward-gallop search
+  (`rfind_comment_start`) for L1 locality on short spans and O(log N)
+  worst-case bounds.
+- Cover-grammar conversions in `js/grammar.rs` (`ArrayAssignmentTarget`,
+  `ObjectAssignmentTarget`, `cover_expression_to_binding_pattern`, and
+  `cover_expression_to_binding_element`) unassign only the direct gaps
+  around replaced wrapper nodes (brackets, commas, `=`, `:`, `...`, and
+  unwrapped parentheses), preserving comment ownership inside unchanged
+  default initializers, computed property keys, and kept targets so nested
+  destructuring defaults with commented bodies stay linear.
 - `reparse_top_level_awaits` puts back the shorthand initializers of the
   first parse that lie outside the source it parsed again in one pass:
   both are in source order, and the stretches parsed again don't overlap.
@@ -198,11 +216,10 @@ Linear time:
 thread has left, retries a source that runs out on a 64 MiB stack, and
 reads one that runs out of that too without parsing it. It gives each
 parse a speculation budget of twice the source's length, and at least
-64 KiB, and reads a source that exceeds it without parsing it. Across the
-370,776 JavaScript and TypeScript files of a local package store, the most
-any file read beyond its position was 0.75 bytes per byte, and no file used
-more than 30% of its budget. On 300 MB of those files, a release build
-parses about 2% slower than the published crate.
+64 KiB, and reads a source that exceeds it without parsing it. Across
+real-world JavaScript and TypeScript files (`lib.dom.d.ts`, `_tsc.js`,
+`lib.es5.d.ts`, `lodash.js`, `react-dom-client.development.js`, `fs.d.ts`),
+release parse times are within ~0.5–3% of the published 0.164.0 crate.
 
 ## Upgrading oxc
 

@@ -1,6 +1,5 @@
 use std::{
     array,
-    collections::BTreeSet,
     num::NonZeroU32,
     ops::{Deref, DerefMut},
 };
@@ -102,6 +101,316 @@ impl DerefMut for Comments<'_> {
     }
 }
 
+/// Cumulative number of non-matching comments scanned linearly before building
+/// the lazy bitset index. Keeps flat real-world files at zero bitset overhead
+/// while switching adversarial nested inputs to O(1)/O(log C) bitset queries.
+pub(crate) const COMMENT_INDEX_WASTED_SCAN_LIMIT: u32 = 256;
+
+/// Two-level bitset over comment indices (`0..comments.len()`).
+///
+/// Stores the first 128 indices inline so typical files avoid heap allocation,
+/// and maintains a 64-way summary bit per 4,096 indices once spilled so range
+/// queries skip empty spans without scanning every comment.
+#[derive(Debug, Default)]
+pub(crate) struct CommentBitSet {
+    inline: [u64; 2],
+    words: Vec<u64>,
+    summary: Vec<u64>,
+}
+
+impl CommentBitSet {
+    #[inline]
+    pub(crate) fn insert(&mut self, index: u32) {
+        let word_idx = (index >> 6) as usize;
+        let bit = 1u64 << (index & 63);
+        if self.words.is_empty() {
+            if word_idx < 2 {
+                self.inline[word_idx] |= bit;
+                return;
+            }
+            self.spill_to_heap(word_idx + 1);
+        } else if word_idx >= self.words.len() {
+            self.grow(word_idx + 1);
+        }
+        self.words[word_idx] |= bit;
+        self.summary[word_idx >> 6] |= 1u64 << (word_idx & 63);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_to_heap(&mut self, min_words: usize) {
+        let new_words = min_words.max(4);
+        self.words.resize(new_words, 0);
+        self.words[0] = self.inline[0];
+        self.words[1] = self.inline[1];
+        self.inline = [0; 2];
+        self.summary.resize(new_words.div_ceil(64), 0);
+        let mut s0 = 0u64;
+        if self.words[0] != 0 {
+            s0 |= 1;
+        }
+        if self.words[1] != 0 {
+            s0 |= 2;
+        }
+        self.summary[0] = s0;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, min_words: usize) {
+        self.words.resize(min_words, 0);
+        let summary_len = min_words.div_ceil(64);
+        if self.summary.len() < summary_len {
+            self.summary.resize(summary_len, 0);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove(&mut self, index: u32) -> bool {
+        let word_idx = (index >> 6) as usize;
+        let bit = 1u64 << (index & 63);
+        if self.words.is_empty() {
+            if word_idx < 2 {
+                let word = &mut self.inline[word_idx];
+                let present = (*word & bit) != 0;
+                *word &= !bit;
+                return present;
+            }
+            return false;
+        }
+        if word_idx >= self.words.len() {
+            return false;
+        }
+        let word = &mut self.words[word_idx];
+        let present = (*word & bit) != 0;
+        *word &= !bit;
+        if *word == 0 {
+            self.summary[word_idx >> 6] &= !(1u64 << (word_idx & 63));
+        }
+        present
+    }
+
+    pub(crate) fn truncate(&mut self, len: u32) -> u32 {
+        let word_idx = (len >> 6) as usize;
+        let bit_idx = len & 63;
+        if self.words.is_empty() {
+            if word_idx >= 2 {
+                return 0;
+            }
+            let mut removed = 0u32;
+            if bit_idx != 0 {
+                let keep_mask = (1u64 << bit_idx) - 1;
+                removed += (self.inline[word_idx] & !keep_mask).count_ones();
+                self.inline[word_idx] &= keep_mask;
+                if word_idx == 0 {
+                    removed += self.inline[1].count_ones();
+                    self.inline[1] = 0;
+                }
+            } else {
+                for slot in &mut self.inline[word_idx..] {
+                    removed += slot.count_ones();
+                    *slot = 0;
+                }
+            }
+            return removed;
+        }
+        if word_idx >= self.words.len() {
+            return 0;
+        }
+        let mut removed = 0u32;
+        let new_words_len = if bit_idx != 0 {
+            let keep_mask = (1u64 << bit_idx) - 1;
+            let word = &mut self.words[word_idx];
+            removed += (*word & !keep_mask).count_ones();
+            *word &= keep_mask;
+            if *word == 0 {
+                self.summary[word_idx >> 6] &= !(1u64 << (word_idx & 63));
+            }
+            word_idx + 1
+        } else {
+            word_idx
+        };
+        for &word in &self.words[new_words_len..] {
+            removed += word.count_ones();
+        }
+        self.words.truncate(new_words_len);
+        let new_summary_len = new_words_len.div_ceil(64);
+        self.summary.truncate(new_summary_len);
+        if new_summary_len > 0 {
+            let rem = new_words_len & 63;
+            if rem != 0 {
+                let keep_mask = (1u64 << rem) - 1;
+                self.summary[new_summary_len - 1] &= keep_mask;
+            }
+        }
+        if new_words_len == 0 {
+            self.inline = [0; 2];
+        }
+        removed
+    }
+
+    #[inline]
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn first_in_range(&self, start: u32, end: u32) -> Option<u32> {
+        if start >= end {
+            return None;
+        }
+        if self.words.is_empty() {
+            let limit = end.min(128);
+            if start >= limit {
+                return None;
+            }
+            let start_word = (start >> 6) as usize;
+            let first = self.inline[start_word] & (!0u64 << (start & 63));
+            if first != 0 {
+                let idx = ((start_word as u32) << 6) + first.trailing_zeros();
+                return (idx < limit).then_some(idx);
+            }
+            if start_word == 0 && limit > 64 && self.inline[1] != 0 {
+                let idx = 64 + self.inline[1].trailing_zeros();
+                return (idx < limit).then_some(idx);
+            }
+            return None;
+        }
+        let limit = (end as usize).min(self.words.len() * 64);
+        if (start as usize) >= limit {
+            return None;
+        }
+        let start_word = (start >> 6) as usize;
+        let first = self.words[start_word] & (!0u64 << (start & 63));
+        if first != 0 {
+            let idx = (start_word << 6) + first.trailing_zeros() as usize;
+            return (idx < limit).then_some(idx as u32);
+        }
+        let next_word = start_word + 1;
+        let end_word = (limit - 1) >> 6;
+        if next_word > end_word {
+            return None;
+        }
+        let mut s_idx = next_word >> 6;
+        let end_s_idx = end_word >> 6;
+        let mut s_word = self.summary[s_idx] & (!0u64 << (next_word & 63));
+        loop {
+            if s_word != 0 {
+                let w = (s_idx << 6) + s_word.trailing_zeros() as usize;
+                if w > end_word {
+                    return None;
+                }
+                let idx = (w << 6) + self.words[w].trailing_zeros() as usize;
+                return (idx < limit).then_some(idx as u32);
+            }
+            s_idx += 1;
+            if s_idx > end_s_idx {
+                return None;
+            }
+            s_word = self.summary[s_idx];
+        }
+    }
+
+    #[inline]
+    pub(crate) fn any_in_range(&self, start: u32, end: u32) -> bool {
+        self.first_in_range(start, end).is_some()
+    }
+
+    #[inline]
+    fn for_each_word_in_range(&self, start: u32, end: u32, mut f: impl FnMut(usize, u64)) {
+        if start >= end {
+            return;
+        }
+        let words: &[u64] = if self.words.is_empty() { &self.inline } else { &self.words };
+        let limit = (end as usize).min(words.len() * 64);
+        if (start as usize) >= limit {
+            return;
+        }
+        let start_word = (start >> 6) as usize;
+        let end_word = (limit - 1) >> 6;
+        let start_mask = !0u64 << (start & 63);
+        let end_rem = limit & 63;
+        let end_mask = if end_rem == 0 { !0u64 } else { (1u64 << end_rem) - 1 };
+
+        if start_word == end_word {
+            let masked = words[start_word] & start_mask & end_mask;
+            if masked != 0 {
+                f(start_word, masked);
+            }
+            return;
+        }
+
+        let first = words[start_word] & start_mask;
+        if first != 0 {
+            f(start_word, first);
+        }
+
+        if self.words.is_empty() {
+            let last = words[1] & end_mask;
+            if last != 0 {
+                f(1, last);
+            }
+            return;
+        }
+
+        let mid_start = start_word + 1;
+        if mid_start < end_word {
+            let mut s_idx = mid_start >> 6;
+            let last_mid = end_word - 1;
+            let end_s_idx = last_mid >> 6;
+            let mut s_mask = !0u64 << (mid_start & 63);
+            while s_idx <= end_s_idx {
+                if s_idx == end_s_idx {
+                    let rem = (last_mid & 63) + 1;
+                    if rem < 64 {
+                        s_mask &= (1u64 << rem) - 1;
+                    }
+                }
+                let mut s_word = self.summary[s_idx] & s_mask;
+                while s_word != 0 {
+                    let tz = s_word.trailing_zeros() as usize;
+                    let w = (s_idx << 6) + tz;
+                    f(w, self.words[w]);
+                    s_word &= s_word - 1;
+                }
+                s_idx += 1;
+                s_mask = !0u64;
+            }
+        }
+
+        let last = words[end_word] & end_mask;
+        if last != 0 {
+            f(end_word, last);
+        }
+    }
+
+    pub(crate) fn count_in_range(&self, start: u32, end: u32) -> usize {
+        let mut count = 0usize;
+        self.for_each_word_in_range(start, end, |_, word| {
+            count += word.count_ones() as usize;
+        });
+        count
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn for_each_in_range(&self, start: u32, end: u32, mut f: impl FnMut(u32)) {
+        self.for_each_word_in_range(start, end, |word_idx, mut word| {
+            let base = (word_idx as u32) << 6;
+            while word != 0 {
+                let tz = word.trailing_zeros();
+                f(base + tz);
+                word &= word - 1;
+            }
+        });
+    }
+}
+
+/// Lazily initialized bitset index over comment assignment states, built only
+/// when a wide range scan would otherwise inspect more than
+/// [`COMMENT_INDEX_THRESHOLD`] comments.
+#[derive(Debug, Default)]
+pub(crate) struct CommentIndex {
+    pub(crate) unassigned: CommentBitSet,
+    assigned_ordinary: CommentBitSet,
+    assigned_annotations: CommentBitSet,
+}
+
 #[derive(Debug)]
 #[repr(C)]
 pub struct TriviaBuilder<'a> {
@@ -127,14 +436,13 @@ pub struct TriviaBuilder<'a> {
     /// Number of comments not yet assigned to an AST node.
     pub(crate) unassigned_comments: u32,
 
-    /// Sorted indices of comments with `node_id == None`.
-    pub(crate) unassigned_indices: BTreeSet<u32>,
+    /// Cumulative non-matching comments skipped by linear range scans before
+    /// promoting to `comment_index`.
+    pub(crate) wasted_comment_scans: u32,
 
-    /// Sorted indices of assigned comments that are not applied annotations.
-    pub(crate) assigned_indices: BTreeSet<u32>,
-
-    /// Sorted indices of assigned comments that are applied `Pure` or `NoSideEffects` annotations.
-    pub(crate) assigned_annotation_indices: BTreeSet<u32>,
+    /// Lazy bitset index over comment states, built once linear scans skip
+    /// more than [`COMMENT_INDEX_WASTED_SCAN_LIMIT`] non-matching comments.
+    pub(crate) comment_index: Option<Box<CommentIndex>>,
 }
 
 /// Trivia state saved by lexer checkpoints.
@@ -167,9 +475,8 @@ impl<'a> TriviaBuilder<'a> {
             token_comments_start: 0,
             processed: 0,
             unassigned_comments: 0,
-            unassigned_indices: BTreeSet::new(),
-            assigned_indices: BTreeSet::new(),
-            assigned_annotation_indices: BTreeSet::new(),
+            wasted_comment_scans: 0,
+            comment_index: None,
             previous_token,
             annotation_comments: AnnotationComments::default(),
         }
@@ -259,14 +566,16 @@ impl<'a> TriviaBuilder<'a> {
                     let comment = &mut self.comments[idx];
                     if comment.content == applied {
                         comment.content = not_applied;
-                        if comment.node_id.get().is_some() {
+                        if comment.node_id.get().is_some()
+                            && let Some(index) = self.comment_index.as_deref_mut()
+                        {
                             #[expect(
                                 clippy::cast_possible_truncation,
                                 reason = "Comment counts fit within u32"
                             )]
                             let idx_u32 = idx as u32;
-                            self.assigned_annotation_indices.remove(&idx_u32);
-                            self.assigned_indices.insert(idx_u32);
+                            index.assigned_annotations.remove(idx_u32);
+                            index.assigned_ordinary.insert(idx_u32);
                         }
                     }
                 }
@@ -291,14 +600,16 @@ impl<'a> TriviaBuilder<'a> {
             let comment = &mut self.comments[idx];
             if comment.content == CommentContent::PureNotApplied {
                 comment.content = CommentContent::Pure;
-                if comment.node_id.get().is_some() {
+                if comment.node_id.get().is_some()
+                    && let Some(index) = self.comment_index.as_deref_mut()
+                {
                     #[expect(
                         clippy::cast_possible_truncation,
                         reason = "Comment counts fit within u32"
                     )]
                     let idx_u32 = idx as u32;
-                    self.assigned_indices.remove(&idx_u32);
-                    self.assigned_annotation_indices.insert(idx_u32);
+                    index.assigned_ordinary.remove(idx_u32);
+                    index.assigned_annotations.insert(idx_u32);
                 }
             }
         }
@@ -309,19 +620,43 @@ impl<'a> TriviaBuilder<'a> {
             let comment = &mut self.comments[idx];
             if comment.content == CommentContent::NoSideEffectsNotApplied {
                 comment.content = CommentContent::NoSideEffects;
-                if comment.node_id.get().is_some() {
+                if comment.node_id.get().is_some()
+                    && let Some(index) = self.comment_index.as_deref_mut()
+                {
                     #[expect(
                         clippy::cast_possible_truncation,
                         reason = "Comment counts fit within u32"
                     )]
                     let idx_u32 = idx as u32;
-                    self.assigned_indices.remove(&idx_u32);
-                    self.assigned_annotation_indices.insert(idx_u32);
+                    index.assigned_ordinary.remove(idx_u32);
+                    index.assigned_annotations.insert(idx_u32);
                 }
             }
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn ensure_comment_index(&mut self) -> &CommentIndex {
+        if self.comment_index.is_none() {
+            let mut index = Box::new(CommentIndex::default());
+            for (idx, comment) in self.comments.iter().enumerate() {
+                let idx = idx as u32;
+                if comment.node_id.get().is_none() {
+                    index.unassigned.insert(idx);
+                } else if comment.is_pure() || comment.is_no_side_effects() {
+                    index.assigned_annotations.insert(idx);
+                } else {
+                    index.assigned_ordinary.insert(idx);
+                }
+            }
+            self.comment_index = Some(index);
+        }
+        self.comment_index.as_deref().unwrap()
+    }
+
+    #[inline]
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     pub(crate) fn mark_assigned(
         &mut self,
@@ -333,42 +668,222 @@ impl<'a> TriviaBuilder<'a> {
         debug_assert_eq!(comment.node_id.get(), None);
         comment.node_id.set(Some(node_id));
         comment.placement = placement;
-        let idx = index as u32;
-        let removed = self.unassigned_indices.remove(&idx);
-        debug_assert!(removed);
-        if comment.is_pure() || comment.is_no_side_effects() {
-            self.assigned_annotation_indices.insert(idx);
-        } else {
-            self.assigned_indices.insert(idx);
+        if let Some(comment_index) = self.comment_index.as_deref_mut() {
+            let idx = index as u32;
+            let removed = comment_index.unassigned.remove(idx);
+            debug_assert!(removed);
+            if comment.is_pure() || comment.is_no_side_effects() {
+                comment_index.assigned_annotations.insert(idx);
+            } else {
+                comment_index.assigned_ordinary.insert(idx);
+            }
         }
         self.unassigned_comments -= 1;
     }
 
+    #[inline]
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     pub(crate) fn mark_unassigned(&mut self, index: usize) {
         let comment = &mut self.comments[index];
         debug_assert!(comment.node_id.get().is_some());
         comment.node_id.set(None);
-        let idx = index as u32;
-        if !self.assigned_indices.remove(&idx) {
-            let removed = self.assigned_annotation_indices.remove(&idx);
-            debug_assert!(removed);
+        if let Some(comment_index) = self.comment_index.as_deref_mut() {
+            let idx = index as u32;
+            if !comment_index.assigned_ordinary.remove(idx) {
+                let removed = comment_index.assigned_annotations.remove(idx);
+                debug_assert!(removed);
+            }
+            comment_index.unassigned.insert(idx);
         }
-        self.unassigned_indices.insert(idx);
         self.unassigned_comments += 1;
+    }
+
+    pub(crate) fn count_unassigned_in_range(&mut self, start: usize, end: usize) -> usize {
+        if start >= end {
+            return 0;
+        }
+        if self.comment_index.is_none() {
+            let mut count = 0usize;
+            for (offset, comment) in self.comments[start..end].iter().enumerate() {
+                if comment.node_id.get().is_none() {
+                    count += 1;
+                } else {
+                    self.wasted_comment_scans = self.wasted_comment_scans.saturating_add(1);
+                    if self.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "Comment counts fit within u32"
+                        )]
+                        let (next, end_u32) = ((start + offset + 1) as u32, end as u32);
+                        return count
+                            + self.ensure_comment_index().unassigned.count_in_range(next, end_u32);
+                    }
+                }
+            }
+            return count;
+        }
+        #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+        let (start, end) = (start as u32, end as u32);
+        self.comment_index.as_deref().unwrap().unassigned.count_in_range(start, end)
+    }
+
+    pub(crate) fn unassign_range(&mut self, start: u32, end: u32, keep_annotations: bool) -> u32 {
+        if start >= end {
+            return 0;
+        }
+        if self.comment_index.is_none() {
+            let mut count = 0u32;
+            let mut next_idx = start;
+            let mut promote = false;
+            for (offset, comment) in
+                self.comments[start as usize..end as usize].iter_mut().enumerate()
+            {
+                if comment.node_id.get().is_some()
+                    && !(keep_annotations && (comment.is_pure() || comment.is_no_side_effects()))
+                {
+                    comment.node_id.set(None);
+                    count += 1;
+                } else {
+                    self.wasted_comment_scans = self.wasted_comment_scans.saturating_add(1);
+                    if self.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            reason = "Comment counts fit within u32"
+                        )]
+                        {
+                            next_idx = start + offset as u32 + 1;
+                        }
+                        promote = true;
+                        break;
+                    }
+                }
+            }
+            self.unassigned_comments += count;
+            if !promote {
+                return count;
+            }
+            return count + self.unassign_range_indexed(next_idx, end, keep_annotations);
+        }
+        self.unassign_range_indexed(start, end, keep_annotations)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unassign_range_indexed(&mut self, start: u32, end: u32, keep_annotations: bool) -> u32 {
+        self.ensure_comment_index();
+        let mut count = 0u32;
+        let mut cursor = start;
+        while let Some(idx) =
+            self.comment_index.as_deref().unwrap().assigned_ordinary.first_in_range(cursor, end)
+        {
+            self.mark_unassigned(idx as usize);
+            count += 1;
+            cursor = idx + 1;
+        }
+        if !keep_annotations {
+            let mut cursor = start;
+            while let Some(idx) = self
+                .comment_index
+                .as_deref()
+                .unwrap()
+                .assigned_annotations
+                .first_in_range(cursor, end)
+            {
+                self.mark_unassigned(idx as usize);
+                count += 1;
+                cursor = idx + 1;
+            }
+        }
+        count
+    }
+
+    #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+    pub(crate) fn rewind_assigned_comments(&mut self, start: u32, token_start: u32) -> u32 {
+        let end = self.comments.len() as u32;
+        if start >= end {
+            return 0;
+        }
+        if self.comment_index.is_none() {
+            let mut count = 0u32;
+            let mut next_idx = start;
+            let mut promote = false;
+            for (offset, comment) in
+                self.comments[start as usize..end as usize].iter_mut().enumerate()
+            {
+                if comment.node_id.get().is_some()
+                    && (comment.span.start >= token_start
+                        || comment.placement != CommentPlacement::Trailing)
+                {
+                    comment.node_id.set(None);
+                    count += 1;
+                } else {
+                    self.wasted_comment_scans = self.wasted_comment_scans.saturating_add(1);
+                    if self.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
+                        next_idx = start + offset as u32 + 1;
+                        promote = true;
+                        break;
+                    }
+                }
+            }
+            self.unassigned_comments += count;
+            if !promote {
+                return count;
+            }
+            return count + self.rewind_assigned_comments_indexed(next_idx, end, token_start);
+        }
+        self.rewind_assigned_comments_indexed(start, end, token_start)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rewind_assigned_comments_indexed(
+        &mut self,
+        start: u32,
+        end: u32,
+        token_start: u32,
+    ) -> u32 {
+        self.ensure_comment_index();
+        let mut count = 0u32;
+        let mut cursor = start;
+        while let Some(idx) =
+            self.comment_index.as_deref().unwrap().assigned_ordinary.first_in_range(cursor, end)
+        {
+            let comment = &self.comments[idx as usize];
+            if comment.span.start >= token_start || comment.placement != CommentPlacement::Trailing
+            {
+                self.mark_unassigned(idx as usize);
+                count += 1;
+            }
+            cursor = idx + 1;
+        }
+        let mut cursor = start;
+        while let Some(idx) =
+            self.comment_index.as_deref().unwrap().assigned_annotations.first_in_range(cursor, end)
+        {
+            let comment = &self.comments[idx as usize];
+            if comment.span.start >= token_start || comment.placement != CommentPlacement::Trailing
+            {
+                self.mark_unassigned(idx as usize);
+                count += 1;
+            }
+            cursor = idx + 1;
+        }
+        count
     }
 
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     pub(crate) fn mark_assigned_after_walk(&mut self, pending: &[u32]) {
-        for &idx in pending {
-            let comment = &self.comments[idx as usize];
-            debug_assert!(comment.node_id.get().is_some());
-            let removed = self.unassigned_indices.remove(&idx);
-            debug_assert!(removed);
-            if comment.is_pure() || comment.is_no_side_effects() {
-                self.assigned_annotation_indices.insert(idx);
-            } else {
-                self.assigned_indices.insert(idx);
+        if let Some(comment_index) = self.comment_index.as_deref_mut() {
+            for &idx in pending {
+                let comment = &self.comments[idx as usize];
+                debug_assert!(comment.node_id.get().is_some());
+                let removed = comment_index.unassigned.remove(idx);
+                debug_assert!(removed);
+                if comment.is_pure() || comment.is_no_side_effects() {
+                    comment_index.assigned_annotations.insert(idx);
+                } else {
+                    comment_index.assigned_ordinary.insert(idx);
+                }
             }
         }
         self.unassigned_comments -= pending.len() as u32;
@@ -376,11 +891,19 @@ impl<'a> TriviaBuilder<'a> {
 
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
     pub(crate) fn truncate_comment_indices(&mut self, len: usize) {
-        let cut = len as u32;
-        let discarded_unassigned = self.unassigned_indices.split_off(&cut).len() as u32;
-        self.assigned_indices.split_off(&cut);
-        self.assigned_annotation_indices.split_off(&cut);
-        self.unassigned_comments -= discarded_unassigned;
+        if let Some(comment_index) = self.comment_index.as_deref_mut() {
+            let cut = len as u32;
+            let discarded_unassigned = comment_index.unassigned.truncate(cut);
+            comment_index.assigned_ordinary.truncate(cut);
+            comment_index.assigned_annotations.truncate(cut);
+            self.unassigned_comments -= discarded_unassigned;
+        } else {
+            let discarded_unassigned = self.comments[len..]
+                .iter()
+                .filter(|comment| comment.node_id.get().is_none())
+                .count() as u32;
+            self.unassigned_comments -= discarded_unassigned;
+        }
     }
 
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
@@ -391,27 +914,32 @@ impl<'a> TriviaBuilder<'a> {
         previous: Option<NodeId>,
     ) {
         let idx = index as u32;
-        if self.comments[index].node_id.get().is_none() {
-            let removed = self.unassigned_indices.remove(&idx);
-            debug_assert!(removed);
+        let old_unassigned = self.comments[index].node_id.get().is_none();
+        let new_unassigned = original.node_id.get().is_none();
+        if old_unassigned {
             self.unassigned_comments -= 1;
-        } else if !self.assigned_indices.remove(&idx) {
-            let removed = self.assigned_annotation_indices.remove(&idx);
-            debug_assert!(removed);
         }
-        if original.node_id.get().is_none() {
-            self.unassigned_indices.insert(idx);
+        if new_unassigned {
             self.unassigned_comments += 1;
-        } else {
-            if original.placement == CommentPlacement::Trailing
-                && let Some(previous) = previous
-            {
-                original.node_id.set(Some(previous));
+        } else if original.placement == CommentPlacement::Trailing
+            && let Some(previous) = previous
+        {
+            original.node_id.set(Some(previous));
+        }
+        if let Some(comment_index) = self.comment_index.as_deref_mut() {
+            if old_unassigned {
+                let removed = comment_index.unassigned.remove(idx);
+                debug_assert!(removed);
+            } else if !comment_index.assigned_ordinary.remove(idx) {
+                let removed = comment_index.assigned_annotations.remove(idx);
+                debug_assert!(removed);
             }
-            if original.is_pure() || original.is_no_side_effects() {
-                self.assigned_annotation_indices.insert(idx);
+            if new_unassigned {
+                comment_index.unassigned.insert(idx);
+            } else if original.is_pure() || original.is_no_side_effects() {
+                comment_index.assigned_annotations.insert(idx);
             } else {
-                self.assigned_indices.insert(idx);
+                comment_index.assigned_ordinary.insert(idx);
             }
         }
         self.comments[index] = original;
@@ -421,12 +949,16 @@ impl<'a> TriviaBuilder<'a> {
     pub(crate) fn push_existing_comment(&mut self, comment: Comment) {
         let idx = self.comments.len() as u32;
         if comment.node_id.get().is_none() {
-            self.unassigned_indices.insert(idx);
             self.unassigned_comments += 1;
-        } else if comment.is_pure() || comment.is_no_side_effects() {
-            self.assigned_annotation_indices.insert(idx);
-        } else {
-            self.assigned_indices.insert(idx);
+            if let Some(comment_index) = self.comment_index.as_deref_mut() {
+                comment_index.unassigned.insert(idx);
+            }
+        } else if let Some(comment_index) = self.comment_index.as_deref_mut() {
+            if comment.is_pure() || comment.is_no_side_effects() {
+                comment_index.assigned_annotations.insert(idx);
+            } else {
+                comment_index.assigned_ordinary.insert(idx);
+            }
         }
         self.comments.push(comment);
     }
@@ -516,7 +1048,9 @@ impl<'a> TriviaBuilder<'a> {
         let idx = self.comments.len();
         self.set_annotation_flags(comment.content, idx);
         self.comments.push(comment);
-        self.unassigned_indices.insert(idx as u32);
+        if let Some(comment_index) = self.comment_index.as_deref_mut() {
+            comment_index.unassigned.insert(idx as u32);
+        }
         self.unassigned_comments += 1;
     }
 

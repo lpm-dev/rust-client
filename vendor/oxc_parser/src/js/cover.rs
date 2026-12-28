@@ -363,7 +363,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                     self.parse_ts_type_annotation();
                     let span = self.end_span(start);
                     self.error(diagnostics::ts_arrow_function_this_parameter(span));
-                    self.unassign_comments(span);
+                    self.unassign_discarded_comments(span);
                     if !self.at(Kind::RParen) {
                         self.expect(Kind::Comma);
                     }
@@ -664,7 +664,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                     {
                         // `(this) => …`
                         self.error(diagnostics::ts_arrow_function_this_parameter(this.span));
-                        self.unassign_comments(this.span);
+                        self.unassign_discarded_comments(this.span);
                         return None;
                     }
                     return Some(self.fatal_error(error));

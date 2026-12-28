@@ -1966,11 +1966,39 @@ mod tests {
             "(class extends B, f(/*c*/a,".repeat(8_000),
             "){})".repeat(8_000)
         );
+        let nested_arrow_default = format!(
+            "{}{}{}",
+            "[a=()=>{".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "}]=b".repeat(2_000)
+        );
+        let nested_fn_default = format!(
+            "{}{}{}",
+            "[a=function(){".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "}]=b".repeat(2_000)
+        );
+        let nested_computed_key = format!(
+            "{}{}{}",
+            "({[f(()=>{".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "})]:a}=b)".repeat(2_000)
+        );
+        let nested_arrow_param_default = format!(
+            "{}{}{}",
+            "([a=()=>{".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "}])=>0;".repeat(2_000)
+        );
         for (label, source) in [
             ("nested_stmts", nested_stmts),
             ("nested_cover", nested_cover),
             ("nested_cover_pure", nested_cover_pure),
             ("nested_discard", nested_discard),
+            ("nested_arrow_default", nested_arrow_default),
+            ("nested_fn_default", nested_fn_default),
+            ("nested_computed_key", nested_computed_key),
+            ("nested_arrow_param_default", nested_arrow_param_default),
         ] {
             let flat = "x;".repeat(source.len() / 2);
             let elapsed = time_to_parse(source, SourceType::cjs());
@@ -1978,6 +2006,61 @@ mod tests {
             assert!(
                 elapsed < flat * 10 + std::time::Duration::from_millis(300),
                 "{label}: elapsed {elapsed:?}, flat {flat:?}"
+            );
+        }
+
+        // Invalid nested discarded heritage with inner statement comments must be
+        // bounded by the speculation budget rather than repeatedly unassigning
+        // and re-walking inner bodies.
+        let discarded_heritage = format!(
+            "{}{}{}",
+            "interface I extends f(class{m(){".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "}}){}".repeat(2_000)
+        );
+        let discarded_heritage_single_comment = format!(
+            "{}{}/*c*/;{}",
+            "interface I extends f(class{m(){".repeat(2_000),
+            ";".repeat(8_000),
+            "}}){}".repeat(2_000)
+        );
+        let discarded_decorator = format!(
+            "{}{}{}",
+            "class{@(()=>{".repeat(2_000),
+            "/**/;".repeat(8_000),
+            "})static{}}".repeat(2_000)
+        );
+        for (label, source) in [
+            ("discarded_heritage", discarded_heritage),
+            (
+                "discarded_heritage_single_comment",
+                discarded_heritage_single_comment,
+            ),
+            ("discarded_decorator", discarded_decorator),
+        ] {
+            let budget = parse_speculation_budget(&source);
+            let started = std::time::Instant::now();
+            let parsed = std::thread::Builder::new()
+                .stack_size(64 * 1024 * 1024)
+                .spawn(move || {
+                    let allocator = Allocator::default();
+                    let parsed = Parser::new(&allocator, &source, SourceType::ts())
+                        .with_options(ParseOptions {
+                            stack_floor: current_stack_floor().unwrap(),
+                            speculation_budget: budget,
+                            ..ParseOptions::default()
+                        })
+                        .parse();
+                    (parsed.speculation_budget_exhausted, parsed.fatal_error)
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            let elapsed = started.elapsed();
+            assert_eq!(parsed, (true, true), "{label}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(500),
+                "{label}: took {elapsed:?}"
             );
         }
     }

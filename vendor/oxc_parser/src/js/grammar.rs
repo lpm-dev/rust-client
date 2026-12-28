@@ -8,6 +8,13 @@ use oxc_span::{GetSpan, Span};
 use super::cover::{Cover, CoverCheck, CoverElement};
 use crate::{ParserConfig as Config, ParserImpl, diagnostics};
 
+#[inline]
+fn unassign_gap<C: Config>(p: &mut ParserImpl<'_, C>, start: u32, end: u32) {
+    if start < end {
+        p.unassign_comments_keeping_annotations(Span::new(start, end));
+    }
+}
+
 pub trait CoverGrammar<'a, T, C: Config>: Sized {
     fn cover(value: T, p: &mut ParserImpl<'a, C>) -> Self;
 }
@@ -53,7 +60,12 @@ impl<'a, C: Config> CoverGrammar<'a, Expression<'a>, C> for SimpleAssignmentTarg
                     Expression::ObjectExpression(_) | Expression::ArrayExpression(_) => {
                         p.fatal_error(diagnostics::invalid_assignment(span))
                     }
-                    expr => SimpleAssignmentTarget::cover(expr, p),
+                    expr => {
+                        let inner_span = expr.span();
+                        unassign_gap(p, span.start, inner_span.start);
+                        unassign_gap(p, inner_span.end, span.end);
+                        SimpleAssignmentTarget::cover(expr, p)
+                    }
                 }
             }
             Expression::TSAsExpression(expr) => match expr.expression.get_inner_expression() {
@@ -108,9 +120,7 @@ impl<'a, C: Config> CoverGrammar<'a, ArrayExpression<'a>, C> for ArrayAssignment
     // would otherwise carry this body's large stack frame + callee-saved spills on every call.
     #[inline(never)]
     fn cover(expr: ArrayExpression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
-        // Comments may be assigned to elements discarded by the conversion. Calls and functions
-        // are moved to the target, so annotation comments keep their owners.
-        p.unassign_comments_keeping_annotations(expr.span);
+        let array_span = expr.span;
         let len = expr.elements.len();
         // A final spread becomes `rest`, so it needs no slot in `elements`.
         let capacity = len
@@ -120,8 +130,11 @@ impl<'a, C: Config> CoverGrammar<'a, ArrayExpression<'a>, C> for ArrayAssignment
             ));
         let mut elements = ArenaVec::with_capacity_in(capacity, p);
         let mut rest = None;
+        let mut cursor = array_span.start;
 
         for (i, elem) in expr.elements.into_iter().enumerate() {
+            let elem_span = elem.span();
+            unassign_gap(p, cursor, elem_span.start);
             match elem {
                 match_expression!(ArrayExpressionElement) => {
                     let expr = elem.into_expression();
@@ -132,6 +145,8 @@ impl<'a, C: Config> CoverGrammar<'a, ArrayExpression<'a>, C> for ArrayAssignment
                     if i == len - 1 {
                         let span = elem.span;
                         let argument = elem.unbox().argument;
+                        let arg_span = argument.span();
+                        unassign_gap(p, span.start, arg_span.start);
                         if !matches!(
                             argument.get_inner_expression(),
                             Expression::Identifier(_)
@@ -147,8 +162,9 @@ impl<'a, C: Config> CoverGrammar<'a, ArrayExpression<'a>, C> for ArrayAssignment
                             Some(span) => p.fatal_error(diagnostics::invalid_assignment(span)),
                             None => AssignmentTarget::cover(argument, p),
                         };
+                        unassign_gap(p, arg_span.end, span.end);
                         rest = Some(AssignmentTargetRest::boxed(span, target, p));
-                        if let Some(span) = p.state.trailing_commas.remove(&expr.span.start) {
+                        if let Some(span) = p.state.trailing_commas.remove(&array_span.start) {
                             p.error(diagnostics::rest_element_trailing_comma(span));
                         }
                     } else {
@@ -160,9 +176,11 @@ impl<'a, C: Config> CoverGrammar<'a, ArrayExpression<'a>, C> for ArrayAssignment
                     elements.push(ArrayAssignmentTargetElement::Elision(elision));
                 }
             }
+            cursor = elem_span.end;
         }
+        unassign_gap(p, cursor, array_span.end);
 
-        ArrayAssignmentTarget::new(expr.span, elements, rest, p)
+        ArrayAssignmentTarget::new(array_span, elements, rest, p)
     }
 }
 
@@ -193,6 +211,11 @@ impl<'a, C: Config> CoverGrammar<'a, AssignmentExpression<'a>, C>
     for AssignmentTargetWithDefault<'a>
 {
     fn cover(expr: AssignmentExpression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
+        let left_span = expr.left.span();
+        let right_span = expr.right.span();
+        unassign_gap(p, expr.span.start, left_span.start);
+        unassign_gap(p, left_span.end, right_span.start);
+        unassign_gap(p, right_span.end, expr.span.end);
         AssignmentTargetWithDefault::new(expr.span, expr.left, expr.right, p)
     }
 }
@@ -202,9 +225,7 @@ impl<'a, C: Config> CoverGrammar<'a, ObjectExpression<'a>, C> for ObjectAssignme
     // inlining this large body into the hot `AssignmentTarget::cover` dispatcher.
     #[inline(never)]
     fn cover(expr: ObjectExpression<'a>, p: &mut ParserImpl<'a, C>) -> Self {
-        // Comments may be assigned to elements discarded by the conversion. Calls and functions
-        // are moved to the target, so annotation comments keep their owners.
-        p.unassign_comments_keeping_annotations(expr.span);
+        let object_span = expr.span;
         let len = expr.properties.len();
         // A final spread becomes `rest`, so it needs no slot in `properties`.
         let capacity = len
@@ -214,8 +235,11 @@ impl<'a, C: Config> CoverGrammar<'a, ObjectExpression<'a>, C> for ObjectAssignme
             ));
         let mut properties = ArenaVec::with_capacity_in(capacity, p);
         let mut rest = None;
+        let mut cursor = object_span.start;
 
         for (i, elem) in expr.properties.into_iter().enumerate() {
+            let elem_span = elem.span();
+            unassign_gap(p, cursor, elem_span.start);
             match elem {
                 ObjectPropertyKind::ObjectProperty(property) => {
                     let target = AssignmentTargetProperty::cover(property.unbox(), p);
@@ -230,6 +254,8 @@ impl<'a, C: Config> CoverGrammar<'a, ObjectExpression<'a>, C> for ObjectAssignme
                     if i == len - 1 {
                         let span = spread.span;
                         let argument = spread.unbox().argument;
+                        let arg_span = argument.span();
+                        unassign_gap(p, span.start, arg_span.start);
                         if !matches!(
                             argument.get_inner_expression(),
                             Expression::Identifier(_)
@@ -239,27 +265,31 @@ impl<'a, C: Config> CoverGrammar<'a, ObjectExpression<'a>, C> for ObjectAssignme
                         ) {
                             p.error(diagnostics::invalid_rest_assignment_target(argument.span()));
                         }
-                        if let Some(span) = p.state.trailing_commas.remove(&expr.span.start) {
+                        if let Some(span) = p.state.trailing_commas.remove(&object_span.start) {
                             p.error(diagnostics::rest_element_trailing_comma(span));
                         }
                         let target = match p.parenthesized_target_error_span(&argument) {
                             Some(span) => p.fatal_error(diagnostics::invalid_assignment(span)),
                             None => AssignmentTarget::cover(argument, p),
                         };
+                        unassign_gap(p, arg_span.end, span.end);
                         rest = Some(AssignmentTargetRest::boxed(span, target, p));
                     } else {
                         return p.fatal_error(diagnostics::spread_last_element(spread.span));
                     }
                 }
             }
+            cursor = elem_span.end;
         }
+        unassign_gap(p, cursor, object_span.end);
 
-        ObjectAssignmentTarget::new(expr.span, properties, rest, p)
+        ObjectAssignmentTarget::new(object_span, properties, rest, p)
     }
 }
 
 impl<'a, C: Config> CoverGrammar<'a, ObjectProperty<'a>, C> for AssignmentTargetProperty<'a> {
     fn cover(property: ObjectProperty<'a>, p: &mut ParserImpl<'a, C>) -> Self {
+        let prop_span = property.span;
         if property.shorthand {
             let binding = match property.value {
                 Expression::Identifier(ident) => ident.unbox(),
@@ -269,18 +299,28 @@ impl<'a, C: Config> CoverGrammar<'a, ObjectProperty<'a>, C> for AssignmentTarget
             let init = p
                 .state
                 .cover_initialized_name
-                .remove(&property.span.start)
+                .remove(&prop_span.start)
                 .map(|cover| cover.initializer);
+            unassign_gap(p, prop_span.start, binding.span.start);
+            if let Some(ref init) = init {
+                let init_span = init.span();
+                unassign_gap(p, binding.span.end, init_span.start);
+                unassign_gap(p, init_span.end, prop_span.end);
+            } else {
+                unassign_gap(p, binding.span.end, prop_span.end);
+            }
             AssignmentTargetProperty::new_assignment_target_property_identifier(
-                property.span,
-                binding,
-                init,
-                p,
+                prop_span, binding, init, p,
             )
         } else {
+            let key_span = property.key.span();
+            let value_span = property.value.span();
+            unassign_gap(p, prop_span.start, key_span.start);
+            unassign_gap(p, key_span.end, value_span.start);
+            unassign_gap(p, value_span.end, prop_span.end);
             let binding = AssignmentTargetMaybeDefault::cover(property.value, p);
             AssignmentTargetProperty::new_assignment_target_property_property(
-                property.span,
+                prop_span,
                 property.key,
                 binding,
                 p,
@@ -495,6 +535,11 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         match expression {
             Expression::AssignmentExpression(assignment) => {
                 let AssignmentExpression { span, left, right, .. } = assignment.unbox();
+                let left_span = left.span();
+                let right_span = right.span();
+                unassign_gap(self, span.start, left_span.start);
+                unassign_gap(self, left_span.end, right_span.start);
+                unassign_gap(self, right_span.end, span.end);
                 let left = self.cover_assignment_target_to_binding_pattern(left);
                 BindingPattern::new_assignment_pattern(span, left, right, self)
             }
@@ -523,40 +568,53 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 BindingPattern::new_binding_identifier(span, name, self)
             }
             Expression::ObjectExpression(object) => {
-                self.unassign_comments_keeping_annotations(object.span);
                 let ObjectExpression { span, properties, .. } = object.unbox();
                 let has_rest =
                     matches!(properties.last(), Some(ObjectPropertyKind::SpreadProperty(_)));
                 let mut list =
                     ArenaVec::with_capacity_in(properties.len() - usize::from(has_rest), self);
                 let mut rest = None;
+                let mut cursor = span.start;
                 for property in properties {
+                    let elem_span = property.span();
+                    unassign_gap(self, cursor, elem_span.start);
                     match property {
                         ObjectPropertyKind::ObjectProperty(property) => {
-                            let ObjectProperty { span, key, value, shorthand, .. } =
+                            let ObjectProperty { span: prop_span, key, value, shorthand, .. } =
                                 property.unbox();
                             let value = if shorthand {
                                 // `{ a }`, or the `CoverInitializedName` `{ a = b }`.
+                                let val_span = value.span();
                                 let binding = self.cover_expression_to_binding_pattern(value);
-                                let cover_initialized_name = &mut self.state.cover_initialized_name;
-                                if cover_initialized_name.is_empty() {
-                                    binding
-                                } else if let Some(cover) =
-                                    cover_initialized_name.remove(&span.start)
-                                {
+                                let cover = if self.state.cover_initialized_name.is_empty() {
+                                    None
+                                } else {
+                                    self.state.cover_initialized_name.remove(&prop_span.start)
+                                };
+                                unassign_gap(self, prop_span.start, val_span.start);
+                                if let Some(cover) = cover {
+                                    let init_span = cover.initializer.span();
+                                    unassign_gap(self, val_span.end, init_span.start);
+                                    unassign_gap(self, init_span.end, prop_span.end);
                                     BindingPattern::new_assignment_pattern(
-                                        span,
+                                        prop_span,
                                         binding,
                                         cover.initializer,
                                         self,
                                     )
                                 } else {
+                                    unassign_gap(self, val_span.end, prop_span.end);
                                     binding
                                 }
                             } else {
+                                let key_span = key.span();
+                                let val_span = value.span();
+                                unassign_gap(self, prop_span.start, key_span.start);
+                                unassign_gap(self, key_span.end, val_span.start);
+                                unassign_gap(self, val_span.end, prop_span.end);
                                 self.cover_expression_to_binding_element(value)
                             };
-                            list.push(BindingProperty::new(span, key, value, shorthand, self));
+                            list.push(BindingProperty::new(prop_span, key, value, shorthand, self));
                         }
                         // The check rejects methods and accessors.
                         ObjectPropertyKind::MethodProperty(_) => {}
@@ -564,18 +622,22 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                             rest = Some(self.cover_spread_to_binding_rest(spread, span.start));
                         }
                     }
+                    cursor = elem_span.end;
                 }
+                unassign_gap(self, cursor, span.end);
                 BindingPattern::new_object_pattern(span, list, rest, self)
             }
             Expression::ArrayExpression(array) => {
-                self.unassign_comments_keeping_annotations(array.span);
                 let ArrayExpression { span, elements, .. } = array.unbox();
                 let has_rest =
                     matches!(elements.last(), Some(ArrayExpressionElement::SpreadElement(_)));
                 let mut list =
                     ArenaVec::with_capacity_in(elements.len() - usize::from(has_rest), self);
                 let mut rest = None;
+                let mut cursor = span.start;
                 for element in elements {
+                    let elem_span = element.span();
+                    unassign_gap(self, cursor, elem_span.start);
                     match element {
                         ArrayExpressionElement::Elision(elision) => {
                             list.push(ArrayPatternElement::Elision(elision));
@@ -589,7 +651,9 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                             list.push(ArrayPatternElement::from(element));
                         }
                     }
+                    cursor = elem_span.end;
                 }
+                unassign_gap(self, cursor, span.end);
                 BindingPattern::new_array_pattern(span, list, rest, self)
             }
             // The check rejects every other expression.
@@ -605,6 +669,9 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         literal_start: u32,
     ) -> ArenaBox<'a, BindingRestElement<'a>> {
         let SpreadElement { span, argument, .. } = spread.unbox();
+        let arg_span = argument.span();
+        unassign_gap(self, span.start, arg_span.start);
+        unassign_gap(self, arg_span.end, span.end);
         let argument = self.cover_expression_to_binding_element(argument);
         if let BindingPattern::AssignmentPattern(pattern) = &argument {
             self.error(diagnostics::a_rest_element_cannot_have_an_initializer(pattern.span));

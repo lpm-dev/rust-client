@@ -367,6 +367,13 @@ impl<'a, C: Config> Lexer<'a, C> {
         }
     }
 
+    /// Charge bytes from a discarded AST subtree against the speculation budget so nested
+    /// error-recovery discards that force comment re-walks stay linear.
+    pub(crate) fn charge_speculation_budget(&mut self, bytes: u64) {
+        self.bytes_rewound = self.bytes_rewound.saturating_add(bytes);
+        self.check_speculation_budget();
+    }
+
     /// See [`Self::resume_frontier`]: the first parse resumes at `checkpoint`.
     pub(crate) fn set_resume_frontier(&mut self, checkpoint: &LexerCheckpoint<'a>) {
         self.resume_frontier = self.source.offset_of(checkpoint.source_position);

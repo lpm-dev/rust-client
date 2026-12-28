@@ -50,7 +50,10 @@ use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::node::{GetNodeId, NodeId};
 
-use crate::{Kind, ParserConfig as Config, ParserImpl, lexer::trivia_builder::TriviaBuilder};
+use crate::{
+    Kind, ParserConfig as Config, ParserImpl,
+    lexer::trivia_builder::{COMMENT_INDEX_WASTED_SCAN_LIMIT, TriviaBuilder},
+};
 
 pub use walker::CommentAttacher;
 use walker::{Walker, decorators_before, trailing_prefix_end};
@@ -177,6 +180,12 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         element: &T,
         list: &mut ListComments,
     ) {
+        if self.has_fatal_error()
+            || self.stack_exhausted.get()
+            || self.lexer.speculation_budget_exhausted()
+        {
+            return;
+        }
         // Comments before the current token are after the element, and lead the next one.
         // Others are assigned once the element is complete, so the list has no unassigned
         // comments unless some precede or are inside this element.
@@ -208,7 +217,16 @@ impl<'a, C: Config> ParserImpl<'a, C> {
                 && !element.starts_before_span()
                 && comments[start..end].iter().all(|comment| comment.node_id.get().is_none())
             {
-                debug_assert!(comments[end..lexed].iter().all(|c| c.node_id.get().is_some()));
+                #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+                {
+                    if let Some(index) = self.lexer.trivia_builder.comment_index.as_deref() {
+                        debug_assert!(!index.unassigned.any_in_range(end as u32, lexed as u32));
+                    } else if lexed - end <= 64 {
+                        debug_assert!(
+                            comments[end..lexed].iter().all(|c| c.node_id.get().is_some())
+                        );
+                    }
+                }
                 let trivia = &mut self.lexer.trivia_builder;
                 assign_between_range(trivia, start..end, sibling, node_id);
             } else {
@@ -243,16 +261,11 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         let from = list.from;
         let sibling = list.prev_id;
         let comments_before = list.comments_before_next as usize;
-        let trivia = &self.lexer.trivia_builder;
-        let comments = &trivia.comments;
-        let inside_end = comments[..lexed].partition_point(|c| c.span.start < span.end);
-        let inside_start = comments[..inside_end].partition_point(|c| c.span.start < span.start);
-        let leading_start = comments[..inside_start].partition_point(|c| c.span.start < from);
-        #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
-        let unassigned_leading = trivia
-            .unassigned_indices
-            .range(leading_start as u32..inside_start as u32)
-            .count();
+        let trivia = &mut self.lexer.trivia_builder;
+        let inside_end = rfind_comment_start(&trivia.comments, lexed, span.end);
+        let inside_start = rfind_comment_start(&trivia.comments, inside_end, span.start);
+        let leading_start = rfind_comment_start(&trivia.comments, inside_start, from);
+        let unassigned_leading = trivia.count_unassigned_in_range(leading_start, inside_start);
         if element.starts_before_span() || inside_start > comments_before {
             // Comments before decorators preceding the span are assigned by walking the enclosing
             // node. Count them as outside so following elements stay on the fast path.
@@ -460,7 +473,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32 offsets")]
     fn leading_comments_start(&self) -> u32 {
         let comments = &self.lexer.trivia_builder.comments;
-        comments.partition_point(|comment| comment.span.start < self.prev_token_end) as u32
+        rfind_comment_start(comments, comments.len(), self.prev_token_end) as u32
     }
 
     /// Unassign comments in source which is parsed again, or whose nodes are discarded.
@@ -476,6 +489,21 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     pub(crate) fn unassign_comments(&mut self, span: Span) {
         if self.has_assigned_comments() {
             self.unassign_comments_in(span, false);
+        }
+    }
+
+    /// Unassign comments in a discarded error-recovery subtree and charge its byte span to
+    /// the speculation budget so nested discards cannot repeatedly re-walk inner comments.
+    #[inline]
+    pub(crate) fn unassign_discarded_comments(&mut self, span: Span) {
+        if self.has_fatal_error()
+            || self.stack_exhausted.get()
+            || self.lexer.speculation_budget_exhausted()
+        {
+            return;
+        }
+        if self.has_assigned_comments() && self.unassign_comments_in(span, false) > 0 {
+            self.lexer.charge_speculation_budget(u64::from(span.size()));
         }
     }
 
@@ -500,26 +528,14 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     #[cold]
     #[inline(never)]
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
-    fn unassign_comments_in(&mut self, span: Span, keep_annotations: bool) {
+    fn unassign_comments_in(&mut self, span: Span, keep_annotations: bool) -> u32 {
         let trivia = &mut self.lexer.trivia_builder;
         let start = trivia.comments.partition_point(|comment| comment.span.start < span.start) as u32;
         let end = trivia.comments.partition_point(|comment| comment.span.start < span.end) as u32;
         if start >= end {
-            return;
+            return 0;
         }
-        let to_unassign: Vec<u32> = if keep_annotations {
-            trivia.assigned_indices.range(start..end).copied().collect()
-        } else {
-            trivia
-                .assigned_indices
-                .range(start..end)
-                .chain(trivia.assigned_annotation_indices.range(start..end))
-                .copied()
-                .collect()
-        };
-        for idx in to_unassign {
-            trivia.mark_unassigned(idx as usize);
-        }
+        trivia.unassign_range(start, end, keep_annotations)
     }
 
     /// Unassign comments assigned after a checkpoint, whose owners may be discarded.
@@ -540,24 +556,12 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     #[cold]
     #[inline(never)]
     #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
-    pub(crate) fn rewind_comments(&mut self, prev_token_end: u32, token_start: u32) {
+    pub(crate) fn rewind_comments(&mut self, prev_token_end: u32, token_start: u32) -> u32 {
         let trivia = &mut self.lexer.trivia_builder;
         let start = trivia
             .comments
             .partition_point(|comment| comment.span.start < prev_token_end) as u32;
-        let to_unassign: Vec<u32> = trivia
-            .assigned_indices
-            .range(start..)
-            .chain(trivia.assigned_annotation_indices.range(start..))
-            .copied()
-            .filter(|&idx| {
-                let comment = &trivia.comments[idx as usize];
-                comment.span.start >= token_start || comment.placement != CommentPlacement::Trailing
-            })
-            .collect();
-        for idx in to_unassign {
-            trivia.mark_unassigned(idx as usize);
-        }
+        trivia.rewind_assigned_comments(start, token_start)
     }
 
     pub(crate) fn comment_checkpoint(&self) -> CommentCheckpoint {
@@ -578,8 +582,20 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     /// /* @__PURE__ */ -> None (pending) -> eligible for the enclosing walk
     /// ```
     pub(crate) fn discard_comments(&mut self, checkpoint: CommentCheckpoint) {
-        if self.assigned_comments_count() != checkpoint.assigned_comments {
-            self.rewind_comments(checkpoint.prev_token_end, checkpoint.token_start);
+        if self.has_fatal_error()
+            || self.stack_exhausted.get()
+            || self.lexer.speculation_budget_exhausted()
+        {
+            return;
+        }
+        if self.assigned_comments_count() != checkpoint.assigned_comments
+            && self.rewind_comments(checkpoint.prev_token_end, checkpoint.token_start) > 0
+        {
+            let discarded = self
+                .prev_token_end
+                .max(self.cur_token().start())
+                .saturating_sub(checkpoint.token_start);
+            self.lexer.charge_speculation_budget(u64::from(discarded));
         }
     }
 
@@ -662,6 +678,36 @@ fn is_unapplied_annotation(comment: &Comment) -> bool {
     )
 }
 
+/// Find the first index in `0..end` whose comment starts at or after `target`,
+/// checking the tail linearly for L1 locality before galloping backwards.
+#[inline]
+fn rfind_comment_start(comments: &[Comment], end: usize, target: u32) -> usize {
+    let mut i = end;
+    let linear_floor = end.saturating_sub(4);
+    while i > linear_floor && comments[i - 1].span.start >= target {
+        i -= 1;
+    }
+    if i == 0 || comments[i - 1].span.start < target {
+        return i;
+    }
+    rfind_comment_start_gallop(comments, i, target)
+}
+
+#[cold]
+#[inline(never)]
+fn rfind_comment_start_gallop(comments: &[Comment], mut hi: usize, target: u32) -> usize {
+    let mut step = 4usize;
+    while hi > 0 && comments[hi - 1].span.start >= target {
+        let lo = hi.saturating_sub(step);
+        if lo == 0 || comments[lo - 1].span.start < target {
+            return lo + comments[lo..hi].partition_point(|c| c.span.start < target);
+        }
+        hi = lo;
+        step = step.saturating_mul(2);
+    }
+    hi
+}
+
 /// Assign all unassigned comments in `range` between a list element with ID `sibling` and one
 /// with ID `node_id`.
 #[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
@@ -675,9 +721,56 @@ fn assign_between_range(
         Some(_) => trailing_prefix_end(&trivia.comments, range.clone()),
         None => range.start,
     };
-    let indices: Vec<u32> =
-        trivia.unassigned_indices.range(range.start as u32..range.end as u32).copied().collect();
-    for idx in indices {
+    if trivia.comment_index.is_none() {
+        let mut assigned = 0u32;
+        let mut resume_at = None;
+        for (offset, comment) in trivia.comments[range.clone()].iter_mut().enumerate() {
+            if comment.node_id.get().is_none() {
+                let index = range.start + offset;
+                if let Some(sibling) = sibling
+                    && index < trailing_end
+                {
+                    comment.node_id.set(Some(sibling));
+                    comment.placement = CommentPlacement::Trailing;
+                } else {
+                    comment.node_id.set(Some(node_id));
+                    comment.placement = CommentPlacement::Leading;
+                }
+                assigned += 1;
+            } else {
+                trivia.wasted_comment_scans = trivia.wasted_comment_scans.saturating_add(1);
+                if trivia.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
+                    resume_at = Some(range.start + offset + 1);
+                    break;
+                }
+            }
+        }
+        trivia.unassigned_comments -= assigned;
+        let Some(resume_start) = resume_at else {
+            return;
+        };
+        trivia.ensure_comment_index();
+        assign_between_range_indexed(trivia, resume_start..range.end, trailing_end, sibling, node_id);
+        return;
+    }
+    assign_between_range_indexed(trivia, range, trailing_end, sibling, node_id);
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::cast_possible_truncation, reason = "Comment counts fit within u32")]
+fn assign_between_range_indexed(
+    trivia: &mut TriviaBuilder<'_>,
+    range: Range<usize>,
+    trailing_end: usize,
+    sibling: Option<NodeId>,
+    node_id: NodeId,
+) {
+    let mut cursor = range.start as u32;
+    let end = range.end as u32;
+    while let Some(idx) =
+        trivia.comment_index.as_deref().unwrap().unassigned.first_in_range(cursor, end)
+    {
         let index = idx as usize;
         if let Some(sibling) = sibling
             && index < trailing_end
@@ -686,6 +779,7 @@ fn assign_between_range(
         } else {
             trivia.mark_assigned(index, node_id, CommentPlacement::Leading);
         }
+        cursor = idx + 1;
     }
 }
 

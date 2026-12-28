@@ -24,7 +24,7 @@ use oxc_syntax::{
     scope::ScopeFlags,
 };
 
-use crate::lexer::trivia_builder::TriviaBuilder;
+use crate::lexer::trivia_builder::{COMMENT_INDEX_WASTED_SCAN_LIMIT, TriviaBuilder};
 
 const INLINE_PENDING: usize = 64;
 const INLINE_FRAMES: usize = 32;
@@ -51,8 +51,32 @@ impl CommentAttacher {
         visit: impl FnOnce(&mut Walker<'_, 'a>),
     ) -> bool {
         let mut pending = BufferedVec::<&mut Vec<u32>, INLINE_PENDING>::new(&mut self.pending);
-        for &index in trivia.unassigned_indices.range(range.start as u32..range.end as u32) {
-            pending.push(index);
+        if trivia.comment_index.is_none() {
+            let mut promote_from = None;
+            for (offset, comment) in trivia.comments[range.clone()].iter().enumerate() {
+                if comment.node_id.get().is_none() {
+                    pending.push((range.start + offset) as u32);
+                } else {
+                    trivia.wasted_comment_scans = trivia.wasted_comment_scans.saturating_add(1);
+                    if trivia.wasted_comment_scans > COMMENT_INDEX_WASTED_SCAN_LIMIT {
+                        promote_from = Some(range.start + offset + 1);
+                        break;
+                    }
+                }
+            }
+            if let Some(next_start) = promote_from {
+                trivia.ensure_comment_index().unassigned.for_each_in_range(
+                    next_start as u32,
+                    range.end as u32,
+                    |index| pending.push(index),
+                );
+            }
+        } else {
+            trivia.comment_index.as_deref().unwrap().unassigned.for_each_in_range(
+                range.start as u32,
+                range.end as u32,
+                |index| pending.push(index),
+            );
         }
         let pending = pending.as_slice();
         if pending.is_empty() {
@@ -104,8 +128,9 @@ pub struct Walker<'w, 'a> {
     allow_paren_before_comma: bool,
     /// Depth of the current node. Only children of the innermost frame's node can own comments.
     depth: u32,
-    /// Lowest stack address the walker may descend below before stopping.
-    stack_floor: usize,
+    /// Lowest stack address the walker may descend below before stopping,
+    /// set to `usize::MAX` once exhausted so a single comparison checks both.
+    stop_below: usize,
     /// Whether the walker stopped because the stack pointer crossed `stack_floor`.
     stack_exhausted: bool,
 }
@@ -141,22 +166,26 @@ impl<'w> Walker<'w, '_> {
             allow_paren_before_comma,
             depth: 0,
             pending_this_param: None,
-            stack_floor,
+            stop_below: stack_floor,
             stack_exhausted: false,
         }
     }
 
     #[inline]
     fn below_stack_floor(&mut self) -> bool {
-        if self.stack_exhausted {
-            return true;
-        }
         let marker = 0u8;
-        if (&raw const marker).addr() < self.stack_floor {
-            self.stack_exhausted = true;
-            return true;
+        if (&raw const marker).addr() < self.stop_below {
+            return self.mark_stack_exhausted();
         }
         false
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mark_stack_exhausted(&mut self) -> bool {
+        self.stop_below = usize::MAX;
+        self.stack_exhausted = true;
+        true
     }
 
     fn finish(mut self) {

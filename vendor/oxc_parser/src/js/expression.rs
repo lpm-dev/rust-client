@@ -2332,7 +2332,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
     ) {
         for decorator in decorators {
             self.error(diagnostics::decorators_are_not_valid_here(decorator.span));
-            self.unassign_comments(decorator.span);
+            self.unassign_discarded_comments(decorator.span);
         }
     }
 

@@ -312,7 +312,7 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         if let Some((implements_kw_span, implements)) = implements {
             self.error(diagnostics::interface_implements(implements_kw_span));
             for item in &implements {
-                self.unassign_comments(item.span);
+                self.unassign_discarded_comments(item.span);
             }
         }
         TSInterfaceDeclaration::boxed(
