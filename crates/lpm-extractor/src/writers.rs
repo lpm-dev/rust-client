@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak, mpsc};
 use std::thread::JoinHandle;
 
 pub(super) const MAX_ENTRY_BYTES: usize = 512 * 1024;
-pub(super) const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 pub(super) const MAX_PENDING_ENTRIES: usize = 64;
 pub(crate) const DEFAULT_WRITER_ACTIVATION_MIN_FILES: usize = 256;
 const JOB_BATCH_MAX_FILES: usize = 24;
@@ -45,10 +45,8 @@ impl GlobalWriterPool {
             return Some(Arc::clone(existing));
         }
         let cpus = lpm_common::resources::effective_cpu_count();
-        let max_writers = if cfg!(target_os = "macos") {
+        let max_writers = if cfg!(target_os = "macos") || cpus <= 4 {
             4
-        } else if cpus <= 4 {
-            3
         } else {
             8
         };
@@ -443,10 +441,40 @@ impl WriterSetup {
     }
 }
 
+pub(super) enum JobBytes {
+    Owned(Vec<u8>),
+    SharedSlice {
+        buf: Arc<crate::DecodedBuffer>,
+        start: usize,
+        end: usize,
+    },
+}
+
+impl JobBytes {
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes.as_slice(),
+            Self::SharedSlice { buf, start, end } => &buf.as_ref()[*start..*end],
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
+impl std::ops::Deref for JobBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 pub(super) struct Job {
     pub sequence: usize,
     pub target: NewFile,
-    pub bytes: Vec<u8>,
+    pub bytes: JobBytes,
     pub base_mode: u32,
     pub exec_bits: u32,
     pub compute_blake3: bool,
@@ -457,7 +485,7 @@ pub(super) struct OpenedJob {
     #[cfg(test)]
     pub sequence: usize,
     pub output: PendingFile,
-    pub bytes: Vec<u8>,
+    pub bytes: JobBytes,
     pub base_mode: u32,
     pub exec_bits: u32,
     pub compute_blake3: bool,
@@ -984,27 +1012,11 @@ fn write(mut job: OpenedJob) -> Result<Written, LpmError> {
     let digest = job
         .compute_blake3
         .then(|| *blake3::hash(&job.bytes).as_bytes());
-    #[cfg(unix)]
-    if job.exec_bits != 0 || job.base_mode != 0o644 {
-        use std::os::unix::fs::PermissionsExt;
-        let desired = job.base_mode | job.exec_bits;
-        let current_mode = job
-            .output
-            .file
-            .metadata()
-            .ok()
-            .map(|m| m.permissions().mode() & 0o7777);
-        if current_mode != Some(desired) {
-            job.output
-                .file
-                .set_permissions(std::fs::Permissions::from_mode(desired))?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (job.base_mode, job.exec_bits);
+    let desired_mode =
+        (job.exec_bits != 0 || job.base_mode != 0o644).then_some(job.base_mode | job.exec_bits);
     let size = job.bytes.len() as u64;
     Ok(Written {
-        output: job.output.complete()?,
+        output: job.output.complete_with_mode(desired_mode)?,
         size,
         digest,
     })
@@ -1129,7 +1141,7 @@ mod tests {
             Job {
                 sequence: seq,
                 target: tree.new_file(rel).unwrap(),
-                bytes: b"ok".to_vec(),
+                bytes: JobBytes::Owned(b"ok".to_vec()),
                 base_mode: 0o644,
                 exec_bits: 0,
                 compute_blake3: false,

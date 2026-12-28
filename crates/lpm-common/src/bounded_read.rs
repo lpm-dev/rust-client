@@ -410,6 +410,12 @@ impl FileIdentity {
     ) -> io::Result<Self> {
         windows_file_identity_from_raw_handle(handle)
     }
+
+    #[cfg(windows)]
+    pub fn from_path_nofollow(path: &Path) -> io::Result<Self> {
+        let file = windows_open_path_attributes_nofollow(path)?;
+        Self::from_open_file(&file)
+    }
 }
 
 #[cfg(windows)]
@@ -486,22 +492,20 @@ fn windows_100ns_to_unix_ns(ticks_since_1601: i64) -> Option<u64> {
 }
 
 #[cfg(windows)]
-pub fn windows_regular_file_stamp_from_open_file(file: &std::fs::File) -> Option<WindowsFileStamp> {
-    use std::os::windows::io::AsRawHandle as _;
+fn windows_regular_file_stamp_from_raw_handle(
+    raw_handle: windows_sys::Win32::Foundation::HANDLE,
+    len: u64,
+) -> Option<WindowsFileStamp> {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FileBasicInfo,
         GetFileInformationByHandleEx,
     };
 
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() {
-        return None;
-    }
     let mut basic = FILE_BASIC_INFO::default();
-    // SAFETY: `file` holds a live handle and `basic` is valid writable storage for `FILE_BASIC_INFO`.
+    // SAFETY: `raw_handle` is live and `basic` is valid writable storage for `FILE_BASIC_INFO`.
     if unsafe {
         GetFileInformationByHandleEx(
-            file.as_raw_handle(),
+            raw_handle,
             FileBasicInfo,
             (&raw mut basic).cast(),
             std::mem::size_of::<FILE_BASIC_INFO>() as u32,
@@ -514,14 +518,44 @@ pub fn windows_regular_file_stamp_from_open_file(file: &std::fs::File) -> Option
         return None;
     }
     let mtime_ns = windows_100ns_to_unix_ns(basic.LastWriteTime)?;
-    let ctime_ns = windows_100ns_to_unix_ns(basic.ChangeTime)?;
-    let identity = windows_file_identity_from_open_file(file).ok()?;
+    // FAT32, exFAT, and some SMB servers report ChangeTime == 0; preserve full
+    // 100ns precision on NTFS/ReFS while falling back to 0 when unsupported.
+    let ctime_ns = if basic.ChangeTime == 0 {
+        0
+    } else {
+        windows_100ns_to_unix_ns(basic.ChangeTime)?
+    };
+    let identity = windows_file_identity_from_raw_handle(raw_handle).ok()?;
     Some(WindowsFileStamp {
-        len: metadata.len(),
+        len,
         mtime_ns,
         ctime_ns,
         identity,
     })
+}
+
+#[cfg(windows)]
+pub fn windows_regular_file_stamp_from_open_file(file: &std::fs::File) -> Option<WindowsFileStamp> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    windows_regular_file_stamp_from_raw_handle(file.as_raw_handle(), metadata.len())
+}
+
+#[cfg(windows)]
+pub fn windows_regular_file_stamp_from_cap_file(
+    file: &cap_std::fs::File,
+) -> Option<WindowsFileStamp> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    windows_regular_file_stamp_from_raw_handle(file.as_raw_handle(), metadata.len())
 }
 
 #[cfg(windows)]
@@ -581,6 +615,75 @@ pub fn windows_open_cap_file_attributes_nofollow(
 }
 
 #[cfg(windows)]
+pub fn windows_open_path_attributes_nofollow(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Probe whether `path` (opened without following reparse points) grants
+/// `FILE_WRITE_DATA` to the current process, returning `false` when the
+/// immutable No-Write-Data DACL (`0x001f01a9`) denies in-place writes.
+#[cfg(windows)]
+pub fn windows_file_is_writable_nofollow(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_WRITE_DATA,
+    };
+
+    match std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_DATA)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => false,
+        Err(_) => true,
+    }
+}
+
+/// Rename `from` to `to`, retrying transient Windows sharing/AV lock errors
+/// (`ERROR_ACCESS_DENIED` when `to` does not already exist, or
+/// `ERROR_SHARING_VIOLATION`) with bounded backoff.
+pub fn rename_entry_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(from, to)
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const BACKOFF_MS: [u64; 5] = [2, 4, 8, 16, 32];
+
+        for delay_ms in BACKOFF_MS {
+            match std::fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                        || (err.raw_os_error() == Some(ERROR_ACCESS_DENIED)
+                            && to.symlink_metadata().is_err()) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        std::fs::rename(from, to)
+    }
+}
+
+#[cfg(windows)]
 pub fn windows_dir_stamp_from_path(path: &Path) -> Option<WindowsFileStamp> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use std::os::windows::io::AsRawHandle as _;
@@ -616,7 +719,13 @@ pub fn windows_dir_stamp_from_path(path: &Path) -> Option<WindowsFileStamp> {
         return None;
     }
     let mtime_ns = windows_100ns_to_unix_ns(basic.LastWriteTime)?;
-    let ctime_ns = windows_100ns_to_unix_ns(basic.ChangeTime)?;
+    // FAT32, exFAT, and some SMB servers report ChangeTime == 0; preserve full
+    // 100ns precision on NTFS/ReFS while falling back to 0 when unsupported.
+    let ctime_ns = if basic.ChangeTime == 0 {
+        0
+    } else {
+        windows_100ns_to_unix_ns(basic.ChangeTime)?
+    };
     let identity = windows_file_identity_from_open_file(&dir).ok()?;
     Some(WindowsFileStamp {
         len: 0,
@@ -663,7 +772,13 @@ pub fn windows_reparse_point_stamp_from_path(path: &Path) -> Option<WindowsFileS
         return None;
     }
     let mtime_ns = windows_100ns_to_unix_ns(basic.LastWriteTime)?;
-    let ctime_ns = windows_100ns_to_unix_ns(basic.ChangeTime)?;
+    // FAT32, exFAT, and some SMB servers report ChangeTime == 0; preserve full
+    // 100ns precision on NTFS/ReFS while falling back to 0 when unsupported.
+    let ctime_ns = if basic.ChangeTime == 0 {
+        0
+    } else {
+        windows_100ns_to_unix_ns(basic.ChangeTime)?
+    };
     let identity = windows_file_identity_from_open_file(&handle).ok()?;
     Some(WindowsFileStamp {
         len: 0,

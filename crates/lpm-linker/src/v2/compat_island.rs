@@ -2069,8 +2069,10 @@ mod tests {
             peer_targets: std::collections::HashMap::new(),
             source_sri: sri.clone(),
             project_scope: None,
+            project_scope_writes_beside_only: false,
             verified_object_integrity: None,
             fresh_object: None,
+            warm_object_hints: None,
         });
         let key_map = derive_graph_keys(
             std::slice::from_ref(&v2_target),

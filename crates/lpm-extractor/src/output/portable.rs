@@ -386,7 +386,7 @@ impl OutputTree {
     ) -> Result<PendingFile, LpmError> {
         let file = self.new_file(path)?;
         if duplicate {
-            file.replace()
+            file.replace(mode)
         } else {
             file.create_with_mode(mode)
         }
@@ -453,15 +453,29 @@ impl OutputTree {
     }
 
     /// Checks every directory the extraction created is still the one it
-    /// created. Directory stamps are Unix-only: this backend's file modes and
-    /// change times differ from what the store's tree walk hashes.
+    /// created. On Windows, when file stamps were collected (`!skip_source_stamp`),
+    /// also returns directory stamps from the already-opened validated handles
+    /// so `lpm-store` can compute tree metadata integrity without re-walking the
+    /// extracted directory tree.
     pub(crate) fn validate(&mut self) -> Result<Option<Vec<crate::ExtractedDirStamp>>, LpmError> {
         self.parent = None;
         self.recent_parents.clear();
         self.validate_root()?;
+        #[cfg(windows)]
+        let collect_stamps = !self.skip_source_stamp;
         if self.directories.is_empty() {
+            #[cfg(windows)]
+            if collect_stamps {
+                return Ok(Some(Vec::new()));
+            }
             return Ok(None);
         }
+        #[cfg(windows)]
+        let mut dir_stamps = if collect_stamps {
+            Some(Vec::with_capacity(self.directories.len()))
+        } else {
+            None
+        };
         // Sort lexicographically so every recorded ancestor precedes its
         // descendants, allowing each directory to be opened once from an
         // already-validated parent handle instead of re-walking from root.
@@ -503,9 +517,41 @@ impl OutputTree {
                 self.open_recorded_directory(path)?
                     .ok_or_else(|| changed_directory(path))?
             };
+            #[cfg(windows)]
+            if let Some(stamps) = dir_stamps.as_mut() {
+                let stamp = opened.dir_metadata().ok().and_then(|meta| {
+                    let modified = meta.modified().ok()?.into_std();
+                    let mtime_ns = u64::try_from(
+                        modified
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .ok()?
+                            .as_nanos(),
+                    )
+                    .ok()?;
+                    Some(crate::ExtractedDirStamp {
+                        relative_path: path.to_path_buf(),
+                        mode: u32::from(meta.permissions().readonly()),
+                        size: meta.len(),
+                        mtime_ns,
+                        ctime_ns: 0,
+                    })
+                });
+                if let Some(stamp) = stamp {
+                    stamps.push(stamp);
+                } else {
+                    dir_stamps = None;
+                }
+            }
             stack.push((path, opened));
         }
-        Ok(None)
+        #[cfg(windows)]
+        {
+            Ok(dir_stamps)
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(None)
+        }
     }
 
     pub(crate) fn accepted_file_identity(&self, path: &Path) -> Result<Identity, LpmError> {
@@ -582,7 +628,17 @@ pub(crate) struct NewFile {
 impl NewFile {
     /// Create a brand-new regular file without following a symlink or
     /// overwriting an already-existing aliased entry (e.g. 8.3 short names).
-    pub(crate) fn create_with_mode(self, _mode: u32) -> Result<PendingFile, LpmError> {
+    ///
+    /// On Windows, when `mode & 0o222 == 0` (set under `with_read_only_file_mode(true)`
+    /// for immutable local-NTFS CAS objects), creates the file atomically with
+    /// the No-Write-Data owner-only DACL via `NtCreateFile`.
+    pub(crate) fn create_with_mode(self, mode: u32) -> Result<PendingFile, LpmError> {
+        #[cfg(windows)]
+        if mode & 0o222 == 0 {
+            return self.open_immutable_windows();
+        }
+        #[cfg(not(windows))]
+        let _ = mode;
         let mut options = OpenOptions::new();
         options
             .write(true)
@@ -592,7 +648,7 @@ impl NewFile {
     }
 
     /// Remove the regular file an earlier entry wrote at this name, then create it.
-    fn replace(self) -> Result<PendingFile, LpmError> {
+    fn replace(self, mode: u32) -> Result<PendingFile, LpmError> {
         let metadata = self.directory.symlink_metadata(&self.name)?;
         if !metadata.is_file() {
             return Err(LpmError::Archive(format!(
@@ -601,12 +657,33 @@ impl NewFile {
             )));
         }
         self.directory.remove_file(&self.name)?;
-        let mut options = OpenOptions::new();
-        options
-            .write(true)
-            .create_new(true)
-            .follow(FollowSymlinks::No);
-        self.open(&options)
+        self.create_with_mode(mode)
+    }
+
+    #[cfg(windows)]
+    fn open_immutable_windows(self) -> Result<PendingFile, LpmError> {
+        let file =
+            lpm_common::owner_only::create_immutable_file_in_dir(&self.directory, &self.name)
+                .map_err(|error| {
+                    if error.kind() == io::ErrorKind::AlreadyExists
+                        && let Ok(meta) = self.directory.symlink_metadata(&self.name)
+                        && meta.file_type().is_symlink()
+                    {
+                        return path_error(
+                            io::Error::new(io::ErrorKind::InvalidInput, error),
+                            &self.path,
+                        );
+                    }
+                    path_error(error, &self.path)
+                })?;
+        Ok(PendingFile {
+            file,
+            directory: self.directory,
+            name: self.name,
+            committed: false,
+            private_staging: self.private_staging,
+            skip_source_stamp: self.skip_source_stamp,
+        })
     }
 
     fn open(self, options: &OpenOptions) -> Result<PendingFile, LpmError> {
@@ -659,6 +736,22 @@ impl PendingFile {
             ));
         }
         Ok(())
+    }
+
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn commit_with_stamp_and_mode(
+        self,
+        _desired_mode: Option<u32>,
+    ) -> Result<(Identity, Option<ExtractedFileStamp>), LpmError> {
+        self.commit_with_stamp()
+    }
+
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn complete_with_mode(
+        self,
+        _desired_mode: Option<u32>,
+    ) -> Result<CompletedFile, LpmError> {
+        self.complete()
     }
 
     pub(crate) fn complete(self) -> Result<CompletedFile, LpmError> {

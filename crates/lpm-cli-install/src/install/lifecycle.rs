@@ -620,6 +620,7 @@ pub(super) struct OnlineAutoBuildPhaseInput<'a> {
     pub(super) linker_mode: lpm_linker::LinkerMode,
     pub(super) compatibility_bin_names: &'a [String],
     pub(super) authoritative_peer_context: bool,
+    pub(super) v2_plan: Option<&'a lpm_linker::v2::LinkPlanV2>,
     pub(super) json_output: bool,
     pub(super) no_sandbox: bool,
     pub(super) strict_sandbox: bool,
@@ -655,6 +656,7 @@ pub(super) async fn run_online_auto_build_phase(
         linker_mode,
         compatibility_bin_names,
         authoritative_peer_context,
+        v2_plan,
         json_output,
         no_sandbox,
         strict_sandbox,
@@ -703,6 +705,11 @@ pub(super) async fn run_online_auto_build_phase(
         .await
         {
             Ok(report) => {
+                if (report.built_any_packages() || report.covered_any_packages())
+                    && let Some(coordinator) = super::workspace_materialization::current()
+                {
+                    coordinator.note_dependency_script_ran();
+                }
                 auto_build_report = report;
             }
             Err(e) => {
@@ -756,6 +763,7 @@ pub(super) async fn run_online_auto_build_phase(
                 compatibility_bin_names,
                 store_version,
                 authoritative_peer_context,
+                v2_plan,
             )?)
         } else {
             None

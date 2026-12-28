@@ -1581,14 +1581,22 @@ fn compute_prune(
         .collect::<HashSet<_>>();
 
     // Retain store objects referenced by project-local virtual stores
-    // (`<project>/node_modules/.lpm/<key>/.lpm-link-meta.json`).
-    let mut visited_local_stores = HashSet::new();
+    // (`<project>/node_modules/.lpm/`). Pass 1 collects and unions owned
+    // `store_keys` from every importer's `.manifest.json` keyed by canonical
+    // store root (so shared workspace virtual stores validate ownership across
+    // all members, not only the first discovered importer); Pass 2 scans each
+    // unique virtual store once.
+    let mut local_stores_with_keys: std::collections::BTreeMap<PathBuf, HashSet<String>> =
+        std::collections::BTreeMap::new();
     for project in projects.iter() {
-        collect_project_local_store_references(
-            project,
+        collect_project_local_store_manifest(project, &mut local_stores_with_keys)?;
+    }
+    for (canonical_store, manifest_store_keys) in &local_stores_with_keys {
+        scan_project_local_store_references(
+            canonical_store,
+            manifest_store_keys,
             v2_store,
             &complete_objects,
-            &mut visited_local_stores,
             &mut object_referenced_segments,
             build_full_plan.then_some(&mut live_graph_keys),
         )?;
@@ -1724,13 +1732,9 @@ fn prune_inspection_error(path: &Path, error: std::io::Error) -> LpmError {
     ))
 }
 
-fn collect_project_local_store_references(
+fn collect_project_local_store_manifest(
     project: &Path,
-    v2_store: &V2Store,
-    complete_objects: &HashSet<&str>,
-    visited_stores: &mut HashSet<PathBuf>,
-    referenced_segments: &mut HashSet<String>,
-    mut live_graph_keys: Option<&mut HashSet<String>>,
+    stores_with_keys: &mut std::collections::BTreeMap<PathBuf, HashSet<String>>,
 ) -> Result<(), LpmError> {
     let local_nm = project.join("node_modules");
     let local_lpm = local_nm.join(".lpm");
@@ -1740,58 +1744,106 @@ fn collect_project_local_store_references(
         && local_lpm
             .symlink_metadata()
             .is_ok_and(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(&m));
+    #[derive(serde::Deserialize)]
+    struct ProjectLocalManifestSummary {
+        schema_version: u32,
+        #[serde(default)]
+        virtual_store_rel: Option<String>,
+        store_keys: Vec<String>,
+    }
+
     let manifest_path = local_lpm.join(".manifest.json");
+    let mut manifest_store_keys: HashSet<String> = HashSet::new();
     let resolved_store = if !local_store_real {
         local_lpm
     } else {
         match lpm_common::read_text_file_capped_nofollow(&manifest_path, 16 * 1024 * 1024) {
-            Ok(text) => serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|value| {
-                    value
-                        .get("virtual_store_rel")
-                        .and_then(|v| v.as_str())
-                        .and_then(|rel| {
-                            if rel.is_empty() || rel == "." {
-                                Some(local_lpm.clone())
-                            } else {
-                                let rel_path = Path::new(rel);
-                                if rel_path.is_absolute()
-                                    || rel_path
-                                        .components()
-                                        .any(|c| matches!(c, std::path::Component::Prefix(_)))
-                                {
-                                    return None;
-                                }
-                                let candidate = local_lpm.join(rel_path);
-                                let canonical_project = project.canonicalize().ok()?;
-                                let canonical_candidate = candidate.canonicalize().ok()?;
-                                if canonical_candidate.file_name().and_then(|n| n.to_str())
-                                    != Some(".lpm")
-                                {
-                                    return None;
-                                }
-                                let candidate_nm = canonical_candidate.parent()?;
-                                if candidate_nm.file_name().and_then(|n| n.to_str())
-                                    != Some("node_modules")
-                                {
-                                    return None;
-                                }
-                                let ancestor = candidate_nm.parent()?;
-                                if !canonical_project.starts_with(ancestor) {
-                                    return None;
-                                }
-                                let nm_meta = candidate_nm.symlink_metadata().ok()?;
-                                let lpm_meta = canonical_candidate.symlink_metadata().ok()?;
-                                (nm_meta.is_dir()
-                                    && !lpm_common::is_symlink_or_junction(&nm_meta)
-                                    && lpm_meta.is_dir()
-                                    && !lpm_common::is_symlink_or_junction(&lpm_meta))
-                                .then_some(canonical_candidate)
+            Ok(text) => {
+                let parsed: ProjectLocalManifestSummary =
+                    serde_json::from_str(&text).map_err(|err| {
+                        LpmError::Store(format!(
+                            "cache prune: cannot inspect {}: invalid manifest ({err}); no pruning plan is safe with unreadable state",
+                            manifest_path.display()
+                        ))
+                    })?;
+                if parsed.schema_version != 1 {
+                    return Err(LpmError::Store(format!(
+                        "cache prune: cannot inspect {}: unsupported manifest schema {}; no pruning plan is safe with unreadable state",
+                        manifest_path.display(),
+                        parsed.schema_version
+                    )));
+                }
+                for key in parsed.store_keys {
+                    let mut comps = Path::new(&key).components();
+                    let single_normal =
+                        matches!(comps.next(), Some(std::path::Component::Normal(_)))
+                            && comps.next().is_none();
+                    if key.is_empty()
+                        || key.starts_with('.')
+                        || key.contains('/')
+                        || key.contains('\\')
+                        || key.contains(':')
+                        || !single_normal
+                    {
+                        return Err(LpmError::Store(format!(
+                            "cache prune: cannot inspect {}: invalid store key {:?}; no pruning plan is safe with unreadable state",
+                            manifest_path.display(),
+                            key
+                        )));
+                    }
+                    manifest_store_keys.insert(key);
+                }
+                match parsed.virtual_store_rel.as_deref() {
+                    None | Some("") | Some(".") => local_lpm,
+                    Some(rel) => {
+                        let rel_path = Path::new(rel);
+                        let valid_rel = !rel_path.is_absolute()
+                            && !rel_path
+                                .components()
+                                .any(|c| matches!(c, std::path::Component::Prefix(_)));
+                        let resolved =
+                            valid_rel
+                                .then(|| local_lpm.join(rel_path))
+                                .and_then(|candidate| {
+                                    let canonical_project = project.canonicalize().ok()?;
+                                    let canonical_candidate = candidate.canonicalize().ok()?;
+                                    if canonical_candidate.file_name().and_then(|n| n.to_str())
+                                        != Some(".lpm")
+                                    {
+                                        return None;
+                                    }
+                                    let candidate_nm = canonical_candidate.parent()?;
+                                    if candidate_nm.file_name().and_then(|n| n.to_str())
+                                        != Some("node_modules")
+                                    {
+                                        return None;
+                                    }
+                                    let ancestor = candidate_nm.parent()?;
+                                    if !canonical_project.starts_with(ancestor) {
+                                        return None;
+                                    }
+                                    let nm_meta = candidate_nm.symlink_metadata().ok()?;
+                                    let lpm_meta = canonical_candidate.symlink_metadata().ok()?;
+                                    (nm_meta.is_dir()
+                                        && !lpm_common::is_symlink_or_junction(&nm_meta)
+                                        && lpm_meta.is_dir()
+                                        && !lpm_common::is_symlink_or_junction(&lpm_meta))
+                                    .then_some(canonical_candidate)
+                                });
+                        match resolved {
+                            Some(path) => path,
+                            None if !manifest_store_keys.is_empty() => {
+                                return Err(LpmError::Store(format!(
+                                    "cache prune: cannot resolve virtual_store_rel {:?} in {}; no pruning plan is safe with unreadable state",
+                                    rel,
+                                    manifest_path.display()
+                                )));
                             }
-                        })
-                })
-                .unwrap_or(local_lpm),
+                            None => local_lpm,
+                        }
+                    }
+                }
+            }
             Err(lpm_common::BoundedReadError::NotFound { .. }) => local_lpm,
             Err(err) => {
                 return Err(LpmError::Store(format!(
@@ -1823,19 +1875,47 @@ fn collect_project_local_store_references(
     {
         return Ok(());
     }
-    if !visited_stores.insert(canonical_store.clone()) {
-        return Ok(());
-    }
-    let entries = match std::fs::read_dir(&canonical_store) {
+    stores_with_keys
+        .entry(canonical_store)
+        .or_default()
+        .extend(manifest_store_keys);
+    Ok(())
+}
+
+fn scan_project_local_store_references(
+    canonical_store: &Path,
+    manifest_store_keys: &HashSet<String>,
+    v2_store: &V2Store,
+    complete_objects: &HashSet<&str>,
+    referenced_segments: &mut HashSet<String>,
+    mut live_graph_keys: Option<&mut HashSet<String>>,
+) -> Result<(), LpmError> {
+    // Read the consolidated `.store-index` once up front and fail closed if it
+    // is unreadable, malformed, or uses an unsupported schema: swallowing a
+    // corrupt index would drop every object reference for this project and risk
+    // deleting live CAS objects.
+    let store_index = lpm_store::v2::ProjectStoreIndex::read_from(canonical_store).map_err(
+        |err| {
+            LpmError::Store(format!(
+                "cache prune: cannot inspect {}: {err}; no pruning plan is safe with unreadable state",
+                canonical_store
+                    .join(lpm_store::v2::PROJECT_STORE_INDEX_FILENAME)
+                    .display()
+            ))
+        },
+    )?;
+    let entries = match std::fs::read_dir(canonical_store) {
         Ok(entries) => entries,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(prune_inspection_error(&canonical_store, err)),
+        Err(err) => return Err(prune_inspection_error(canonical_store, err)),
     };
     for entry in entries {
-        let entry = entry.map_err(|err| prune_inspection_error(&canonical_store, err))?;
+        let entry = entry.map_err(|err| prune_inspection_error(canonical_store, err))?;
         let entry_path = entry.path();
-        let Ok(entry_meta) = entry_path.symlink_metadata() else {
-            continue;
+        let entry_meta = match entry_path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(prune_inspection_error(&entry_path, err)),
         };
         if !entry_meta.is_dir() || lpm_common::is_symlink_or_junction(&entry_meta) {
             continue;
@@ -1845,24 +1925,113 @@ fn collect_project_local_store_references(
         if name_str.starts_with('.') || name_str == "node_modules" {
             continue;
         }
-        let Ok(meta) = lpm_store::v2::LinkMeta::read_from(&entry_path) else {
-            continue;
-        };
-        if !meta.linked_directory {
-            let segment = meta
-                .object_path
-                .strip_prefix("objects/")
-                .unwrap_or(&meta.object_path)
-                .trim_end_matches('/');
-            if !segment.is_empty()
-                && (complete_objects.contains(segment)
-                    || v2_store.adopted_link_dir_for_segment(segment).is_some())
+        // Match `LinkMeta::read_from` precedence: a per-entry
+        // `.lpm-link-meta.json` sidecar overrides `.store-index`, and a
+        // corrupt/unreadable sidecar fails closed rather than dropping a live
+        // CAS object reference.
+        let meta = match lpm_store::v2::LinkMeta::read_sidecar_if_present(&entry_path).map_err(
+            |err| {
+                LpmError::Store(format!(
+                    "cache prune: cannot inspect {}: {err}; no pruning plan is safe with unreadable state",
+                    entry_path
+                        .join(lpm_store::v2::LINK_META_FILENAME)
+                        .display()
+                ))
+            },
+        )? {
+            Some(sidecar) => std::borrow::Cow::Owned(sidecar),
+            None => match store_index
+                .as_ref()
+                .and_then(|index| index.get(name_str.as_ref()))
             {
-                referenced_segments.insert(segment.to_owned());
+                Some(indexed) => std::borrow::Cow::Borrowed(indexed),
+                None if manifest_store_keys.contains(name_str.as_ref()) => {
+                    return Err(LpmError::Store(format!(
+                        "cache prune: missing link metadata for active store entry {}; repair the installation before pruning",
+                        entry_path.display()
+                    )));
+                }
+                None => continue,
+            },
+        };
+        // Validate the selected metadata matches this directory's canonical
+        // graph identity and its `source_sri` object path (matching
+        // `inventory.rs`), failing closed on forged/mismatched sidecars rather
+        // than silently dropping live CAS references.
+        let Some(expected_dir_name) = lpm_store::v2::GraphKey::canonical_dir_name_from_hex(
+            &meta.name,
+            &meta.version,
+            &meta.graph_key_digest_hex,
+        ) else {
+            return Err(LpmError::Store(format!(
+                "cache prune: invalid graph identity at {}; repair the installation before pruning",
+                entry_path.display()
+            )));
+        };
+        if name != std::ffi::OsStr::new(&expected_dir_name) || meta.graph_key != expected_dir_name {
+            return Err(LpmError::Store(format!(
+                "cache prune: inconsistent link identity at {}; repair the installation before pruning",
+                entry_path.display()
+            )));
+        }
+        if meta.linked_directory {
+            // Mirror `inventory.rs`: never trust `linked_directory: true`
+            // without verifying its parent chain is real and the package
+            // directory itself is actually a symlink or junction (otherwise a
+            // forged `ld=true` entry could bypass object retention).
+            let nm_dir = entry_path.join("node_modules");
+            let nm_meta = std::fs::symlink_metadata(&nm_dir)
+                .map_err(|err| prune_inspection_error(&nm_dir, err))?;
+            let mut parent_is_real =
+                nm_meta.is_dir() && !lpm_common::is_symlink_or_junction(&nm_meta);
+            if parent_is_real && let Some((scope, _)) = meta.name.split_once('/') {
+                let scope_dir = nm_dir.join(scope);
+                let scope_meta = std::fs::symlink_metadata(&scope_dir)
+                    .map_err(|err| prune_inspection_error(&scope_dir, err))?;
+                parent_is_real =
+                    scope_meta.is_dir() && !lpm_common::is_symlink_or_junction(&scope_meta);
+            }
+            let package_dir = nm_dir.join(&meta.name);
+            let package_dir_is_link = std::fs::symlink_metadata(&package_dir)
+                .map_err(|err| prune_inspection_error(&package_dir, err))
+                .map(|m| lpm_common::is_symlink_or_junction(&m))?;
+            if !parent_is_real || !package_dir_is_link {
+                return Err(LpmError::Store(format!(
+                    "cache prune: linked entry holds files at {}; repair the installation before pruning",
+                    entry_path.display()
+                )));
+            }
+        } else {
+            let object = v2_store.paths().object_dir(&meta.source_sri).map_err(|err| {
+                LpmError::Store(format!(
+                    "cache prune: invalid object identity at {}: {err}; repair the installation before pruning",
+                    entry_path.display()
+                ))
+            })?;
+            let object_name = object
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| {
+                    LpmError::Store(format!(
+                        "cache prune: invalid object identity at {}; repair the installation before pruning",
+                        entry_path.display()
+                    ))
+                })?;
+            let expected_object_path = format!("objects/{object_name}");
+            if meta.object_path != expected_object_path {
+                return Err(LpmError::Store(format!(
+                    "cache prune: inconsistent object path at {}; repair the installation before pruning",
+                    entry_path.display()
+                )));
+            }
+            if complete_objects.contains(object_name)
+                || v2_store.adopted_link_dir_for_segment(object_name).is_some()
+            {
+                referenced_segments.insert(object_name.to_owned());
             }
         }
         if let Some(keys) = live_graph_keys.as_deref_mut() {
-            keys.insert(meta.graph_key_digest_hex);
+            keys.insert(meta.graph_key_digest_hex.clone());
         }
     }
     Ok(())

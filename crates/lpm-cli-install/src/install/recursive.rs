@@ -1031,6 +1031,15 @@ async fn run_selected_workspace_install(
                 unshared_local_source_roots,
             ),
         );
+        // Only allow per-member link finalization to defer additive hidden-fallback
+        // writes to the single workspace reconcile when NO scheduled member will run
+        // lifecycle hooks (`preinstall`/`install`/`postinstall`/`preprepare`/
+        // `prepare`/`postprepare`/`binding.gyp`) before that reconcile runs.
+        if options.skip_root_lifecycle
+            || !targets.iter().any(|target| target.lifecycle.has_scripts())
+        {
+            materialization_coordinator.set_allow_defer_hidden_fallback(true);
+        }
         if lockfile_replay_ready {
             let scoped_importers: Option<HashSet<String>> = (!effective_selection.selects_everything())
                 .then(|| {
@@ -1087,8 +1096,49 @@ async fn run_selected_workspace_install(
             .then(|| client.clone_with_metadata_memory_cache());
         let client = workspace_client.as_ref().unwrap_or(client);
         let workspace_root = workspace.root.clone();
+        // Start build-state signing secret creation once before prefetch or
+        // member extraction writes dirty pages into ext4, avoiding a mid-extract
+        // `fsync` flushing the entire `jbd2` transaction.
+        let _workspace_signing_secret = (!dedupe_skip_workspace_mutation)
+            .then(crate::build_state::SigningSecretPreparation::start);
+        materialization_coordinator.set_workspace_root(workspace_root.clone());
         let shared_root_route_table =
             super::source_resolution::load_install_route_table(&workspace_root, client).ok();
+        if lockfile_replay_ready
+            && targets.len() > 1
+            && options.omit_policy.is_default()
+            && !crate::linker_config::resolve_effective_strict_hoist_for_project(&workspace_root)
+            && let (Some(existing_lockfile), Some(route_table)) = (
+                workspace_lockfile_coordinator.existing_lockfile(),
+                shared_root_route_table.as_ref(),
+            )
+            && let Ok(dependency_engine_policy) =
+                crate::engine_check::prepare_dependency_policy_in_context(
+                    &workspace_root,
+                    &workspace_root,
+                    options.no_engine_strict,
+                    options.json_output,
+                    crate::engine_check::NodeVersionReuse::recorded(
+                        super::state::observed_node_from_install_state(&workspace_root),
+                    ),
+                )
+        {
+            let active_importers: Vec<(&str, &Path)> = targets
+                .iter()
+                .map(|target| (target.importer.as_str(), target.path.as_path()))
+                .collect();
+            let gate_stats = super::GateStats::default();
+            if let Some(index) = super::optional_peer_unification::WorkspaceOptionalPeerIndex::from_workspace_lockfile(
+                existing_lockfile,
+                &active_importers,
+                route_table,
+                client,
+                &gate_stats,
+                &dependency_engine_policy,
+            ) {
+                materialization_coordinator.publish_optional_peer_index(index);
+            }
+        }
         let lpm_root = lpm_common::LpmRoot::from_env()?;
         let locked_integrities = &workspace_lockfile_coordinator.locked_integrities;
         let options = Arc::new(options);
@@ -1161,6 +1211,7 @@ async fn run_selected_workspace_install(
                     ))
                 })?;
                 let _ = lpm_linker::v2::ensure_virtual_store_id(&root_lpm)?;
+                materialization_coordinator.mark_shared_virtual_store_created_fresh(&root_lpm);
                 Some(root_had_node_modules)
             } else {
                 let _ = lpm_linker::v2::ensure_virtual_store_id(&root_lpm)?;
@@ -1501,6 +1552,7 @@ async fn run_selected_workspace_install(
                     materialization_coordinator.cancel_and_drain_links().await;
                     let coordinator = Arc::clone(&materialization_coordinator);
                     let _ = tokio::task::spawn_blocking(move || {
+                        let _ = coordinator.flush_shared_project_store_indexes();
                         coordinator.flush_shared_warm_link_indexes();
                     })
                     .await;
@@ -1535,36 +1587,66 @@ async fn run_selected_workspace_install(
             }
             None => None,
         };
-        // Flush every shared v2 store's `WarmLinkIndex` once now that all
-        // workspace members have finished linking, instead of 13 concurrent
-        // read-merge-write flushes inside `link_v2_finalize`.
+        // All workspace members and replay prefetch have finished extracting:
+        // release retained decode buffer slabs and hint glibc to trim free
+        // arena pages once at the workspace phase boundary.
+        lpm_extractor::drain_decode_buffer_pool();
+        super::workspace_resolution::trim_allocator_now();
+        // Flush every shared project-local `.store-index` and shared v2
+        // store's `WarmLinkIndex` once now that all workspace members have
+        // finished linking, instead of 13+ concurrent read-merge-write flushes
+        // inside `link_v2_finalize`.
         {
             let coordinator = Arc::clone(&materialization_coordinator);
-            let _ = tokio::task::spawn_blocking(move || {
+            let flush_result = tokio::task::spawn_blocking(move || {
+                let res = coordinator.flush_shared_project_store_indexes();
                 coordinator.flush_shared_warm_link_indexes();
+                res
             })
-            .await;
+            .await
+            .map_err(|e| LpmError::Internal(format!("workspace store index flush failed: {e}")))
+            .and_then(|res| res);
+            if let Err(error) = flush_result {
+                let rolled_back = rollback_workspace_project_state(
+                    &workspace_project_state_coordinator,
+                    error,
+                );
+                restore_shared_store_on_rollback(true);
+                return Err(rolled_back);
+            }
         }
         let targets_changed_state = workspace_project_state_coordinator.any_target_changed();
-        let reconciled_hidden_fallback = if !dedupe_skip_workspace_mutation {
-            match reconcile_workspace_hidden_fallback_before_commit(
-                &workspace_root,
-                &workspace.members,
-                targets_changed_state,
-            ) {
-                Ok(reconciled) => reconciled,
-                Err(error) => {
-                    let rolled_back = rollback_workspace_project_state(
-                        &workspace_project_state_coordinator,
-                        error,
-                    );
-                    restore_shared_store_on_rollback(true);
-                    return Err(rolled_back);
+        let (reconciled_hidden_fallback, shared_workspace_scan) =
+            if !dedupe_skip_workspace_mutation {
+                let in_memory_fallback = materialization_coordinator.take_shared_fallback_entries();
+                // If any workspace or dependency lifecycle script ran during
+                // the workspace install, a script may have mutated a package's
+                // `package.json` (e.g. adding `optionalDependencies` or
+                // generated exports) after the pre-script `no_optional_peers`
+                // flag was cached. Fall back to the full disk scan so cached
+                // flags cannot outlive mutations.
+                let fallback_cache = (!any_script_ran.load(Ordering::Acquire)
+                    && !materialization_coordinator.any_dependency_script_ran())
+                .then_some(&in_memory_fallback);
+                match reconcile_workspace_hidden_fallback_before_commit_with_cache(
+                    &workspace_root,
+                    &workspace.members,
+                    targets_changed_state,
+                    fallback_cache,
+                ) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        let rolled_back = rollback_workspace_project_state(
+                            &workspace_project_state_coordinator,
+                            error,
+                        );
+                        restore_shared_store_on_rollback(true);
+                        return Err(rolled_back);
+                    }
                 }
-            }
-        } else {
-            false
-        };
+            } else {
+                (false, None)
+            };
 
         let required_importers = outcomes
             .iter()
@@ -1627,6 +1709,8 @@ async fn run_selected_workspace_install(
                 &workspace_root,
                 &workspace.members,
                 &installed_paths,
+                shared_workspace_scan.as_ref(),
+                shared_virtual_store_created.is_some(),
             );
         }
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
@@ -2350,6 +2434,7 @@ fn maybe_spawn_workspace_replay_prefetch(
     let streaming_fetch = std::env::var("LPM_STREAM_FETCH").map_or(true, |v| v != "0");
     let fused_specs = if !options.force
         && std::env::var("LPM_SERIAL_LINK").as_deref() != Ok("1")
+        && lpm_linker::v2::LinkPlanV2::supports_fused_cold_extract()
         && store_v2.fused_cold_extract_supported()
     {
         // Order importers heaviest-first so large members' primary GraphKeys
@@ -2460,26 +2545,20 @@ pub fn explicit_workspace_install_concurrency(cli_override: Option<NonZeroUsize>
 /// Automatic lockfile-replay lane count, bounded by host CPU and memory.
 ///
 /// Targets are already scheduled in LPT order (`importer_replay_weight`
-/// descending), so heavy members (e.g. `@acme/expo`, `@acme/auth`) launch
-/// first without needing 16 simultaneous live member graphs in RAM on low-vCPU
-/// runners, while large hosts (`> 4` CPUs) retain full 16-lane parallelism.
+/// descending). Scaling by host CPUs and memory tier (`< 1 GiB` => `2..=4`,
+/// `< 4 GiB` => `2..=8`, `>= 4 GiB` => `(cpus * 4).clamp(4, 16)`, unknown
+/// memory => `cpus.clamp(2, 6)`) lets Wave 2 members dispatch their link jobs
+/// immediately instead of stalling behind Wave 1's largest packages while
+/// keeping memory pressure bounded on small containers.
 fn automatic_workspace_replay_concurrency(target_count: usize) -> usize {
     const ONE_GIB: u64 = 1024 * 1024 * 1024;
     const FOUR_GIB: u64 = 4 * ONE_GIB;
     let cpus = std::thread::available_parallelism().map_or(4, usize::from);
-    let max_lanes = if cpus <= 4 {
-        let mem_cap = match lpm_common::resources::effective_memory_limit_bytes() {
-            Some(bytes) if bytes < ONE_GIB => 2,
-            Some(bytes) if bytes < FOUR_GIB => 4,
-            _ => 6,
-        };
-        cpus.clamp(2, mem_cap)
-    } else {
-        match lpm_common::resources::effective_memory_limit_bytes() {
-            Some(bytes) if bytes < ONE_GIB => 4,
-            Some(bytes) if bytes < FOUR_GIB => 8,
-            _ => 16,
-        }
+    let max_lanes = match lpm_common::resources::effective_memory_limit_bytes() {
+        Some(bytes) if bytes < ONE_GIB => cpus.clamp(2, 4),
+        Some(bytes) if bytes < FOUR_GIB => cpus.clamp(2, 8),
+        Some(_) => (cpus.saturating_mul(4)).clamp(4, 16),
+        None => cpus.clamp(2, 6),
     };
     max_lanes.min(target_count.max(1))
 }
@@ -2606,28 +2685,31 @@ fn reconcile_workspace_hidden_fallback_with_strict_hoist(
     members: &[lpm_workspace::WorkspaceMember],
     targets_changed_state: bool,
     root_strict_hoist: bool,
-) -> Result<bool, LpmError> {
+    in_memory_entries: Option<&HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>>,
+) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
     let should_reconcile = targets_changed_state
         || (root_strict_hoist
             && lpm_linker::v2::project_hidden_node_modules_dir(workspace_root).exists());
     if !should_reconcile {
-        return Ok(false);
+        return Ok((false, None));
     }
     let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
-    lpm_linker::v2::reconcile_shared_workspace_hidden_fallback(
+    let scan = lpm_linker::v2::reconcile_shared_workspace_hidden_fallback_with_cache(
         workspace_root,
         &all_member_dirs,
         root_strict_hoist,
+        in_memory_entries,
     )?;
-    Ok(true)
+    Ok((true, scan))
 }
 
 #[inline(never)]
-fn reconcile_workspace_hidden_fallback_before_commit(
+fn reconcile_workspace_hidden_fallback_before_commit_with_cache(
     workspace_root: &Path,
     members: &[lpm_workspace::WorkspaceMember],
     targets_changed_state: bool,
-) -> Result<bool, LpmError> {
+    in_memory_entries: Option<&HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>>,
+) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
     let root_strict_hoist =
         crate::linker_config::resolve_effective_strict_hoist_for_project(workspace_root);
     reconcile_workspace_hidden_fallback_with_strict_hoist(
@@ -2635,6 +2717,25 @@ fn reconcile_workspace_hidden_fallback_before_commit(
         members,
         targets_changed_state,
         root_strict_hoist,
+        in_memory_entries,
+    )
+}
+
+#[cfg(all(test, unix))]
+#[inline(never)]
+fn reconcile_workspace_hidden_fallback_before_commit(
+    workspace_root: &Path,
+    members: &[lpm_workspace::WorkspaceMember],
+    targets_changed_state: bool,
+) -> Result<bool, LpmError> {
+    Ok(
+        reconcile_workspace_hidden_fallback_before_commit_with_cache(
+            workspace_root,
+            members,
+            targets_changed_state,
+            None,
+        )?
+        .0,
     )
 }
 
@@ -2644,12 +2745,14 @@ fn restore_workspace_hidden_fallback_on_rollback(
     members: &[lpm_workspace::WorkspaceMember],
     pre_install_root_strict_hoist: bool,
 ) -> Result<bool, LpmError> {
-    reconcile_workspace_hidden_fallback_with_strict_hoist(
+    Ok(reconcile_workspace_hidden_fallback_with_strict_hoist(
         workspace_root,
         members,
         true,
         pre_install_root_strict_hoist,
-    )
+        None,
+    )?
+    .0)
 }
 
 #[inline(never)]
@@ -2657,18 +2760,31 @@ fn finalize_workspace_virtual_stores_after_commit(
     workspace_root: &Path,
     members: &[lpm_workspace::WorkspaceMember],
     installed_paths: &[&Path],
+    shared_scan: Option<&lpm_linker::v2::SharedWorkspaceScan>,
+    shared_store_created_fresh: bool,
 ) {
-    let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
-    if let Err(error) =
-        lpm_linker::v2::prune_shared_workspace_virtual_store(workspace_root, &all_member_dirs)
-    {
-        tracing::warn!("failed to prune stale entries in shared workspace virtual store: {error}");
+    if !shared_store_created_fresh {
+        let prune_result = if let Some(scan) = shared_scan {
+            lpm_linker::v2::prune_shared_workspace_virtual_store_with_scan(workspace_root, scan)
+        } else {
+            let all_member_dirs: Vec<PathBuf> = members.iter().map(|m| m.path.clone()).collect();
+            lpm_linker::v2::prune_shared_workspace_virtual_store(workspace_root, &all_member_dirs)
+        };
+        if let Err(error) = prune_result {
+            tracing::warn!(
+                "failed to prune stale entries in shared workspace virtual store: {error}"
+            );
+        }
     }
     let global_cfg = lpm_cli_config::GlobalConfig::load();
     let cli_strict_override = crate::linker_config::current_strict_hoist_override();
     let shared_store_root = lpm_linker::v2::project_virtual_store_root(workspace_root);
     for member in members {
         if member.path == workspace_root || !installed_paths.contains(&member.path.as_path()) {
+            continue;
+        }
+        let local_store = lpm_linker::v2::project_virtual_store_root(&member.path);
+        if local_store.symlink_metadata().is_err() {
             continue;
         }
         let member_strict_hoist = crate::linker_config::resolve_effective_strict_hoist(

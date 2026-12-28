@@ -1911,23 +1911,58 @@ fn check_recorded_install_state(
         };
     }
 
-    let up_to_date = if store_version.uses_virtual_store() && owned_package_symlinks_broken(&nm) {
-        false
-    } else if paths.enforce_node_modules_mtime {
+    let up_to_date = if paths.enforce_node_modules_mtime {
         // Shallow mtime check: if node_modules was touched after install-hash
         // (e.g. Vite writing node_modules/.vite), verify all LPM-owned root
         // entries are still present and no foreign manager took over before
         // treating the install as stale.
         match (
             std::fs::metadata(&nm).and_then(|m| m.modified()),
-            std::fs::metadata(&hash_file).and_then(|m| m.modified()),
+            std::fs::symlink_metadata(&hash_file),
         ) {
-            (Ok(nm_t), Ok(hash_t)) if nm_t <= hash_t => true,
-            (Ok(_), Ok(hash_t)) => {
-                node_modules_entries_intact_after_cache_write(paths.project_dir, &nm, Some(hash_t))
+            (Ok(nm_t), Ok(hash_lmeta)) => {
+                let is_regular =
+                    hash_lmeta.is_file() && !lpm_common::is_symlink_or_junction(&hash_lmeta);
+                let hash_meta_result = if is_regular {
+                    Ok(hash_lmeta)
+                } else {
+                    std::fs::metadata(&hash_file)
+                };
+                match hash_meta_result.and_then(|m| m.modified().map(|t| (m, t))) {
+                    Ok((_, hash_t)) if nm_t <= hash_t => {
+                        !(store_version.uses_virtual_store() && owned_package_symlinks_broken(&nm))
+                    }
+                    Ok((hash_meta, hash_t)) => {
+                        if store_version.uses_virtual_store() && owned_package_symlinks_broken(&nm)
+                        {
+                            false
+                        } else if node_modules_entries_intact_after_cache_write(
+                            paths.project_dir,
+                            &nm,
+                            Some(hash_t),
+                        ) {
+                            // Full cryptographic lockfile + package.json verification has
+                            // already succeeded above, so advancing a verified regular
+                            // `install-hash` file to `nm_t` cannot defeat same-tick lockfile
+                            // checks or advance past concurrent `node_modules` writes.
+                            // Never copy a future-dated `node_modules` mtime into
+                            // `install-hash`, or a subsequent root-entry deletion at the
+                            // current wall clock could leave `nm_t <= hash_t`.
+                            if is_regular && nm_t <= std::time::SystemTime::now() {
+                                restamp_install_hash_mtime(&hash_file, nm_t, &hash_meta);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => false,
+                }
             }
             _ => false,
         }
+    } else if store_version.uses_virtual_store() && owned_package_symlinks_broken(&nm) {
+        false
     } else {
         nm.is_dir()
     };
@@ -1935,6 +1970,65 @@ fn check_recorded_install_state(
     InstallState {
         up_to_date,
         hash: Some(current_hash),
+    }
+}
+
+/// Advance a verified regular `.lpm/install-hash` file's mtime to `target_mtime`
+/// (the observed `node_modules` mtime) after full cryptographic hash verification
+/// and post-cache-write intactness verification succeed, so subsequent noop runs
+/// return to the O(1) mtime fast lane. Never follows symlinks and verifies file
+/// identity before touching mtime.
+fn restamp_install_hash_mtime(
+    hash_file: &Path,
+    target_mtime: std::time::SystemTime,
+    expected_meta: &std::fs::Metadata,
+) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+        let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(hash_file)
+        else {
+            return;
+        };
+        let Ok(opened_meta) = file.metadata() else {
+            return;
+        };
+        if opened_meta.is_file()
+            && opened_meta.dev() == expected_meta.dev()
+            && opened_meta.ino() == expected_meta.ino()
+        {
+            let _ = file.set_modified(target_mtime);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES,
+        };
+        let _ = expected_meta;
+        let Ok(file) = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(hash_file)
+        else {
+            return;
+        };
+        if let Ok(opened_meta) = file.metadata()
+            && opened_meta.is_file()
+            && !lpm_common::is_symlink_or_junction(&opened_meta)
+        {
+            let _ = file.set_modified(target_mtime);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (hash_file, target_mtime, expected_meta);
     }
 }
 
@@ -3275,23 +3369,25 @@ fn try_mtime_fast_path_with_options(
     } else {
         return None;
     };
-    if store_version.uses_virtual_store() && owned_package_symlinks_broken(&nm) {
-        return None;
-    }
     if enforce_node_modules_mtime {
         // External-modification check: if anything under node_modules was
         // touched more recently than the hash file (e.g. Vite creating
-        // node_modules/.vite), verify all owned links, store entries, and
-        // bins are intact before trusting the recorded state.
+        // node_modules/.vite), fall back to the full cryptographic hash check
+        // (which verifies lockfile content before safely restamping install-hash
+        // to `nm_mtime` so subsequent runs return to this fast lane).
         let nm_ns = mtime_ns(&nm)?;
-        if nm_ns > hash_ns
-            && !node_modules_entries_intact_after_cache_write(project_dir, &nm, Some(hash_mtime))
-        {
+        if nm_ns > hash_ns {
             return None;
         }
-    } else if !nm.is_dir() {
+        if store_version.uses_virtual_store() && owned_package_symlinks_broken(&nm) {
+            return None;
+        }
+    } else if !nm.is_dir()
+        || (store_version.uses_virtual_store() && owned_package_symlinks_broken(&nm))
+    {
         return None;
     }
+    let _ = hash_mtime;
     let hash_stamp = if hash_is_regular {
         #[cfg(windows)]
         {

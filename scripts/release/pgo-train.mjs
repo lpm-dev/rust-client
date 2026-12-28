@@ -387,6 +387,39 @@ function buildSyntheticCorpus() {
     },
     peers: {},
   });
+  // Prepare-only package (never executed on dependencies; trains hardlink path).
+  specs.push({
+    name: '@acme/prepare-only',
+    hasBin: false,
+    scripts: { prepare: 'echo should-not-run' },
+    deps: { 'leaf-2': '^1.4.0' },
+    peers: {},
+  });
+  // Scripted package (denied under --policy=deny; trains lifecycle metadata scan).
+  specs.push({
+    name: '@acme/scripted-dep',
+    hasBin: false,
+    scripts: { postinstall: 'node -e "process.exit(0)"' },
+    deps: { 'leaf-3': '^1.4.0' },
+    peers: {},
+  });
+  // Platform-incompatible optional package (trains OS/CPU pruning).
+  specs.push({
+    name: '@acme/other-os-opt',
+    hasBin: false,
+    os: ['sunos'],
+    cpu: ['mips'],
+    deps: {},
+    peers: {},
+  });
+  // Package whose latest version is deprecated (trains deprecation warning/filtering).
+  specs.push({
+    name: '@acme/deprecated-latest',
+    hasBin: false,
+    deprecatedLatest: 'Use @acme/pkg-0 instead',
+    deps: {},
+    peers: {},
+  });
 
   const heavyChunk = `${'export const chunk = "0123456789abcdef";\n'.repeat(320)}`;
   const manyVersionsList = [];
@@ -418,6 +451,18 @@ function buildSyntheticCorpus() {
       };
       if (Object.keys(spec.peers).length > 0) {
         pkgJson.peerDependencies = spec.peers;
+      }
+      if (spec.scripts) {
+        pkgJson.scripts = spec.scripts;
+      }
+      if (spec.os) {
+        pkgJson.os = spec.os;
+      }
+      if (spec.cpu) {
+        pkgJson.cpu = spec.cpu;
+      }
+      if (spec.deprecatedLatest && version === '2.1.0') {
+        pkgJson.deprecated = spec.deprecatedLatest;
       }
       const files = [
         {
@@ -949,6 +994,9 @@ function writeSingleProject(dir, registryUrl) {
     '@acme/peer-host': '^2.0.0',
     '@acme/heavy-framework': '^2.0.0',
     '@acme/large-packument': '^2.0.0',
+    '@acme/prepare-only': '^2.0.0',
+    '@acme/scripted-dep': '^2.0.0',
+    '@acme/deprecated-latest': '^2.0.0',
   };
   for (let i = 0; i < 8; i += 1) {
     dependencies[`app-lib-${i}`] = '^2.0.0';
@@ -974,6 +1022,7 @@ function writeSingleProject(dir, registryUrl) {
     },
     optionalDependencies: {
       'leaf-17': '^1.4.0',
+      '@acme/other-os-opt': '^2.0.0',
     },
   });
 }
@@ -1335,6 +1384,48 @@ async function main() {
     await runLpm(opts.lpmBin, installFlags, singleDir, env, 'single-cold');
     assert.ok(fs.existsSync(path.join(singleDir, 'node_modules', '@acme', 'peer-host', 'package.json')));
     assert.ok(fs.existsSync(path.join(singleDir, 'lpm.lock')));
+    // On non-root Linux with same-device non-CoW filesystems (where objects are
+    // extracted 0444), independently probe reflink support and assert that
+    // project-local `.lpm/` actually hardlinks immutable CAS files so PGO
+    // profiles the production linkat(2) fast path.
+    if (process.platform === 'linux') {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
+      if (uid === 0) {
+        log('linux hardlink check: skipped (running as uid=0)');
+      } else {
+        const storeDev = fs.statSync(lpmHome).dev;
+        const projDev = fs.statSync(singleDir).dev;
+        const probeSrc = path.join(workDir, '.pgo-reflink-probe-src');
+        const probeDst = path.join(workDir, '.pgo-reflink-probe-dst');
+        let supportsReflink = false;
+        try {
+          fs.writeFileSync(probeSrc, 'probe');
+          try {
+            fs.copyFileSync(probeSrc, probeDst, fs.constants.COPYFILE_FICLONE_FORCE);
+            supportsReflink = true;
+          } catch {
+            supportsReflink = false;
+          }
+        } finally {
+          rmSafe(probeSrc);
+          rmSafe(probeDst);
+        }
+        const linkPkgJson = fs.realpathSync(path.join(singleDir, 'node_modules', '@acme', 'prepare-only', 'package.json'));
+        const linkStat = fs.lstatSync(linkPkgJson);
+        const readonlyMode = (linkStat.mode & 0o222) === 0;
+        if (storeDev !== projDev) {
+          log(`linux hardlink check: skipped (cross-device store=${storeDev} proj=${projDev})`);
+        } else if (supportsReflink) {
+          log(`linux hardlink check: skipped (filesystem supports FICLONE) mode=0${(linkStat.mode & 0o777).toString(8)} nlink=${linkStat.nlink}`);
+        } else {
+          assert.ok(
+            readonlyMode && linkStat.nlink >= 2,
+            `expected hardlinked readonly package.json (mode&0222==0 && nlink >= 2) at ${linkPkgJson}, got mode=0${(linkStat.mode & 0o777).toString(8)} nlink=${linkStat.nlink}`,
+          );
+          log(`linux hardlink check: hardlinks_verified=true mode=0${(linkStat.mode & 0o777).toString(8)} nlink=${linkStat.nlink}`);
+        }
+      }
+    }
 
     log('single-package: fresh-warm x3');
     for (let i = 0; i < 3; i += 1) {
@@ -1367,12 +1458,20 @@ async function main() {
       await runLpm(opts.lpmBin, installFlags, singleDir, env, 'single-expired-304');
     }
 
-    log('single-package: ci-warm (--frozen-lockfile) x5');
+    log('single-package: ci-warm (--frozen-lockfile) x5 + lpm ci + --force');
     for (let i = 0; i < 5; i += 1) {
       rmSafe(path.join(singleDir, 'node_modules'));
       const args = i === 0 ? ['--json', ...installFlags, '--frozen-lockfile'] : [...installFlags, '--frozen-lockfile'];
       await runLpm(opts.lpmBin, args, singleDir, env, `single-ci-warm-${i + 1}`);
     }
+    await runLpm(
+      opts.lpmBin,
+      ['ci', '--policy=deny', '--no-security-summary', '--no-skills'],
+      singleDir,
+      env,
+      'single-ci-cmd',
+    );
+    await runLpm(opts.lpmBin, [...installFlags, '--force'], singleDir, env, 'single-force');
 
     log('single-package: ci-cold (--frozen-lockfile)');
     rmSafe(path.join(singleDir, 'node_modules'));
@@ -1380,10 +1479,16 @@ async function main() {
     rmSafe(path.join(lpmHome, 'cache'));
     await runLpm(opts.lpmBin, [...installFlags, '--frozen-lockfile'], singleDir, env, 'single-ci-cold');
 
-    log('single-package: up-to-date x5 + why + run');
+    log('single-package: up-to-date x5 + post-.cache noop + why + run');
     for (let i = 0; i < 5; i += 1) {
       await runLpm(opts.lpmBin, installFlags, singleDir, env, `single-up-to-date-${i + 1}`);
     }
+    // Simulate bundler writing `node_modules/.cache/vite/dep.js` and verify
+    // the post-.cache noop fast-path restamp is trained.
+    fs.mkdirSync(path.join(singleDir, 'node_modules', '.cache', 'vite'), { recursive: true });
+    fs.writeFileSync(path.join(singleDir, 'node_modules', '.cache', 'vite', 'dep.js'), 'export {};\n', 'utf8');
+    await runLpm(opts.lpmBin, installFlags, singleDir, env, 'single-post-cache-noop-1');
+    await runLpm(opts.lpmBin, installFlags, singleDir, env, 'single-post-cache-noop-2');
     await runLpm(opts.lpmBin, ['--json', 'why', '@acme/peer-host'], singleDir, env, 'single-why');
     await runLpm(opts.lpmBin, ['run', 'check'], singleDir, env, 'single-run');
 

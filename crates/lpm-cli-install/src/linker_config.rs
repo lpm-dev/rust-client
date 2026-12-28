@@ -471,6 +471,12 @@ pub fn configure_link_plan_for_project(
     {
         plan = plan.with_isolated_virtual_store()?;
     }
+    if plan.is_shared_workspace_store
+        && let Some(coordinator) = crate::commands::install::workspace_materialization::current()
+    {
+        let shared_index = coordinator.shared_store_index_for(&plan.virtual_store_root);
+        plan = plan.with_shared_store_index(shared_index);
+    }
     let trust_existing_local_store = allow_trust_existing_local_store
         && should_trust_existing_local_store(
             project_dir,
@@ -489,7 +495,10 @@ pub fn reconcile_shared_workspace_store_if_standalone(
     project_dir: &Path,
     is_shared_workspace_store: bool,
 ) -> Result<(), lpm_common::LpmError> {
-    if !is_shared_workspace_store || crate::commands::install::in_recursive_install() {
+    if !is_shared_workspace_store
+        || crate::commands::install::in_recursive_install()
+        || crate::commands::install::workspace_materialization::current().is_some()
+    {
         return Ok(());
     }
     let Ok(Some(workspace)) = lpm_workspace::discover_workspace(project_dir) else {

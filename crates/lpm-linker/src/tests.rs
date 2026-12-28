@@ -3467,13 +3467,11 @@ fn detach_preserves_preexisting_files_that_resemble_legacy_temps() {
     );
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[test]
 fn detach_is_noop_on_non_linux() {
-    // The function compiles on every platform but only does
-    // work on Linux. On macOS / Windows the linker uses
-    // clonefile / copy respectively, so the live copy is
-    // already independent at link time.
+    // The function compiles on every platform; on macOS the linker uses
+    // APFS clonefile so the live copy is already independent at link time.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("file.txt"), b"x").unwrap();
     let n = detach_package_hardlinks(dir.path()).unwrap();

@@ -270,7 +270,91 @@ impl PreparedPackageScripts {
         } else {
             tools.sandbox_read_dirs()
         };
+        #[cfg(windows)]
+        {
+            // Break any NTFS hardlinks in every grant root that may contain
+            // hardlinked `.lpm` packages before Windows AppContainer writes
+            // per-script ACEs so DACL changes never propagate onto shared CAS
+            // objects in `~/.lpm/store`.
+            for dep_dir in &dependency_read_dirs {
+                if dep_dir.is_dir()
+                    && let Err(e) = lpm_linker::detach_package_hardlinks(dep_dir)
+                {
+                    return Err(format!(
+                        "failed to detach hardlinks in dependency directory {}: {e}",
+                        dep_dir.display()
+                    ));
+                }
+            }
+            for write_dir in extra_write_dirs {
+                if write_dir.is_dir()
+                    && let Err(e) = lpm_linker::detach_package_hardlinks(write_dir)
+                {
+                    return Err(format!(
+                        "failed to detach hardlinks in writable directory {}: {e}",
+                        write_dir.display()
+                    ));
+                }
+            }
+            for ws_dir in &tools.workspace_read_dirs {
+                let ws_nm = ws_dir.dir.join("node_modules");
+                let ws_lpm = ws_nm.join(".lpm");
+                if ws_lpm.is_dir() {
+                    if let Err(e) = lpm_linker::detach_package_hardlinks(&ws_lpm) {
+                        return Err(format!(
+                            "failed to detach hardlinks in workspace virtual store {}: {e}",
+                            ws_lpm.display()
+                        ));
+                    }
+                } else if ws_nm.is_dir()
+                    && let Err(e) = lpm_linker::detach_package_hardlinks(&ws_nm)
+                {
+                    return Err(format!(
+                        "failed to detach hardlinks in workspace node_modules {}: {e}",
+                        ws_nm.display()
+                    ));
+                }
+            }
+            for base in [project_dir, policy_project_dir] {
+                let local_nm = base.join("node_modules");
+                let local_lpm = local_nm.join(".lpm");
+                if local_lpm.is_dir() {
+                    if (read_project_full || package_dir == policy_project_dir)
+                        && let Err(e) = lpm_linker::detach_package_hardlinks(&local_lpm)
+                    {
+                        return Err(format!(
+                            "failed to detach hardlinks in project virtual store {}: {e}",
+                            local_lpm.display()
+                        ));
+                    }
+                } else {
+                    // Legacy v1 / hoisted layouts materialize hardlinked packages
+                    // directly under `node_modules/` and `.lpm/{wrappers,nested}`
+                    // which AppContainer grants recursively even when
+                    // `read_project_full == false`.
+                    if local_nm.is_dir()
+                        && let Err(e) = lpm_linker::detach_package_hardlinks(&local_nm)
+                    {
+                        return Err(format!(
+                            "failed to detach hardlinks in project node_modules {}: {e}",
+                            local_nm.display()
+                        ));
+                    }
+                    for pkg_root in lpm_common::project_package_dirs(base) {
+                        if pkg_root.is_dir()
+                            && let Err(e) = lpm_linker::detach_package_hardlinks(&pkg_root)
+                        {
+                            return Err(format!(
+                                "failed to detach hardlinks in project package dir {}: {e}",
+                                pkg_root.display()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         dependency_read_dirs.extend(managed_runtime_read_roots.iter().cloned());
+
         let spec = SandboxSpec {
             package_dir: package_dir.to_path_buf(),
             project_dir: policy_project_dir.to_path_buf(),
@@ -747,6 +831,56 @@ pub(super) fn spawn_lifecycle_child(
 
     if let Some(directory) = retained_directory {
         validate_retained_lifecycle_directory(package_dir, directory)?;
+    }
+
+    #[cfg(windows)]
+    {
+        for dep_dir in reads
+            .dependency_dirs
+            .iter()
+            .chain(reads.source_dirs.iter())
+            .chain(extra_write_dirs.iter())
+        {
+            if dep_dir.is_dir()
+                && let Err(e) = lpm_linker::detach_package_hardlinks(dep_dir)
+            {
+                return Err(format!(
+                    "failed to detach hardlinks in lifecycle directory {}: {e}",
+                    dep_dir.display()
+                ));
+            }
+        }
+        let local_nm = project_dir.join("node_modules");
+        let local_lpm = local_nm.join(".lpm");
+        if local_lpm.is_dir() {
+            if (read_project_full || package_dir == project_dir)
+                && let Err(e) = lpm_linker::detach_package_hardlinks(&local_lpm)
+            {
+                return Err(format!(
+                    "failed to detach hardlinks in project virtual store {}: {e}",
+                    local_lpm.display()
+                ));
+            }
+        } else {
+            if local_nm.is_dir()
+                && let Err(e) = lpm_linker::detach_package_hardlinks(&local_nm)
+            {
+                return Err(format!(
+                    "failed to detach hardlinks in project node_modules {}: {e}",
+                    local_nm.display()
+                ));
+            }
+            for pkg_root in lpm_common::project_package_dirs(project_dir) {
+                if pkg_root.is_dir()
+                    && let Err(e) = lpm_linker::detach_package_hardlinks(&pkg_root)
+                {
+                    return Err(format!(
+                        "failed to detach hardlinks in project package dir {}: {e}",
+                        pkg_root.display()
+                    ));
+                }
+            }
+        }
     }
 
     let spec = SandboxSpec {

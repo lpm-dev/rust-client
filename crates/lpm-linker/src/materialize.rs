@@ -1,8 +1,57 @@
 use crate::platform::create_fs_symlink;
 use lpm_common::LpmError;
 use std::path::Path;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::path::PathBuf;
+
+#[cfg(any(target_os = "linux", windows))]
+struct IntraPkgHelperSlots {
+    count: usize,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl IntraPkgHelperSlots {
+    fn active_counter() -> &'static std::sync::atomic::AtomicUsize {
+        static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        &ACTIVE
+    }
+
+    fn acquire(desired: usize) -> Self {
+        use std::sync::atomic::Ordering;
+        if desired == 0 {
+            return Self { count: 0 };
+        }
+        #[cfg(target_os = "linux")]
+        let max_helpers = linux_helper_pool::worker_count();
+        #[cfg(not(target_os = "linux"))]
+        let max_helpers = lpm_common::resources::effective_cpu_count().clamp(2, 8);
+        let counter = Self::active_counter();
+        let mut acquired = 0usize;
+        while acquired < desired {
+            let current = counter.load(Ordering::Relaxed);
+            if current >= max_helpers {
+                break;
+            }
+            let take = (desired - acquired).min(max_helpers - current);
+            if counter
+                .compare_exchange_weak(current, current + take, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                acquired += take;
+            }
+        }
+        Self { count: acquired }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl Drop for IntraPkgHelperSlots {
+    fn drop(&mut self) {
+        if self.count > 0 {
+            Self::active_counter().fetch_sub(self.count, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
 
 /// Materialize a `Source::Directory`
 /// (file: directory dep) into the consumer's `.lpm/<wrapper>/...`
@@ -161,6 +210,29 @@ pub(crate) fn copy_dir_recursive_excluding(
     materialize_dir_recursive(src, dst, false, warm_source, excluded_root_names)
 }
 
+/// Pre-computed per-install / per-object hints to avoid repeated per-package
+/// syscalls (`geteuid`, `stat`, `dir_supports_reflink`, per-file `fstatat`, and
+/// macOS post-`clonefile` `chmod`/marker `lstat`s).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ProjectMaterializeHints {
+    /// True when the global store object's regular files are known immutable
+    /// (`0o444`/`0o555` on Linux non-CoW, or No-Write-Data DACL on Windows NTFS).
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+    pub(crate) source_known_readonly: bool,
+    /// True when the global store object has no internal `.lpm-*`/`.integrity`
+    /// markers inside its tree and (on macOS) already carries `0o755` root mode.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) clean_package_root: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_dst_dev: Option<u64>,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_dst_supports_reflink: Option<bool>,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_euid: Option<libc::uid_t>,
+    #[cfg(windows)]
+    pub(crate) windows_refs_support: Option<Option<Option<u64>>>,
+}
+
 /// Materialize a package tree from the global store into a project-local
 /// virtual store entry (`<virtual_store_root>/<key>/node_modules/<pkg>/`).
 ///
@@ -171,7 +243,8 @@ pub(crate) fn copy_dir_recursive_excluding(
 ///   read-only (`mode & 0o222 == 0`) store files when `allow_hardlinks` is true
 ///   and `src`/`dst` share a filesystem; falls back to detached owner-writable
 ///   copies for scripted, patched, project-scoped, writable, or cross-device files.
-/// - Windows: ReFS block clone when supported, else detached file copy.
+/// - Windows: ReFS block clone when supported; immutable No-Write-Data DACL
+///   NTFS hardlinks when `allow_hardlinks && source_known_readonly`; else detached file copy.
 #[tracing::instrument(
     target = "lpm_install_timeline",
     level = "debug",
@@ -182,16 +255,523 @@ pub(crate) fn materialize_project_package_dir(
     src: &Path,
     dst: &Path,
     allow_hardlinks: bool,
+    warm_source: bool,
     excluded_root_names: &[&str],
+    hints: ProjectMaterializeHints,
 ) -> Result<(), LpmError> {
     #[cfg(target_os = "linux")]
     {
-        materialize_project_package_dir_linux(src, dst, allow_hardlinks, excluded_root_names)
+        // Always filter `excluded_root_names` on the root readdir (5 short
+        // in-memory string compares) so backfilled markers like
+        // `.lpm-security.json` can never leak into `node_modules/`.
+        materialize_project_package_dir_linux(
+            src,
+            dst,
+            allow_hardlinks,
+            warm_source,
+            excluded_root_names,
+            hints,
+        )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        materialize_project_package_dir_windows(
+            src,
+            dst,
+            allow_hardlinks,
+            warm_source,
+            excluded_root_names,
+            hints,
+        )
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = allow_hardlinks;
-        materialize_dir_recursive(src, dst, false, false, excluded_root_names)
+        materialize_dir_recursive_with_hints(
+            src,
+            dst,
+            false,
+            false,
+            warm_source,
+            excluded_root_names,
+            hints.clean_package_root,
+        )
+    }
+}
+
+#[cfg(windows)]
+fn materialize_project_package_dir_windows(
+    src: &Path,
+    dst: &Path,
+    allow_hardlinks: bool,
+    warm_source: bool,
+    excluded_root_names: &[&str],
+    hints: ProjectMaterializeHints,
+) -> Result<(), LpmError> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Clone, Copy)]
+    struct WinWalkCfg<'a> {
+        windows_verify_immutable: bool,
+        warm_source: bool,
+        refs_support: Option<Option<u64>>,
+        allow_hardlinks: &'a AtomicBool,
+    }
+
+    fn process_single_dir_win(
+        src: &Path,
+        dst: &Path,
+        cfg: WinWalkCfg<'_>,
+        excluded_root_names: &[&str],
+    ) -> Result<Vec<(PathBuf, PathBuf)>, LpmError> {
+        let src_meta = std::fs::symlink_metadata(src)?;
+        if !src_meta.is_dir() || lpm_common::is_symlink_or_junction(&src_meta) {
+            return Err(LpmError::Store(format!(
+                "refusing to follow symlink or non-directory while linking package store entry: {}",
+                src.display()
+            )));
+        }
+        match std::fs::create_dir(dst) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(dst)?;
+                if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+                    return Err(error.into());
+                }
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let mut subdirs = Vec::new();
+        let mut src_buf = PathBuf::with_capacity(src.as_os_str().len() + 64);
+        src_buf.push(src);
+        let mut dst_buf = PathBuf::with_capacity(dst.as_os_str().len() + 64);
+        dst_buf.push(dst);
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let file_name = entry.file_name();
+            if !excluded_root_names.is_empty()
+                && file_name
+                    .to_str()
+                    .is_some_and(|name| excluded_root_names.contains(&name))
+            {
+                continue;
+            }
+            src_buf.push(&file_name);
+            dst_buf.push(&file_name);
+            let file_type = entry.file_type()?;
+            let entry_meta = entry.metadata()?;
+            if file_type.is_symlink() || lpm_common::is_symlink_or_junction(&entry_meta) {
+                let bad = src_buf.display().to_string();
+                src_buf.pop();
+                dst_buf.pop();
+                return Err(LpmError::Store(format!(
+                    "refusing to follow symlink while linking package store entry: {bad}"
+                )));
+            } else if file_type.is_dir() {
+                subdirs.push((src_buf.clone(), dst_buf.clone()));
+            } else if file_type.is_file() {
+                let can_try_hardlink = cfg.allow_hardlinks.load(Ordering::Relaxed);
+                let known_len = Some(entry_meta.len());
+                let file_can_hardlink = can_try_hardlink
+                    && (!cfg.windows_verify_immutable
+                        || (!entry_meta.permissions().readonly()
+                            && !lpm_common::windows_file_is_writable_nofollow(&src_buf)));
+                if !file_can_hardlink {
+                    copy_regular_file(
+                        &src_buf,
+                        &dst_buf,
+                        cfg.warm_source,
+                        cfg.refs_support,
+                        known_len,
+                    )?;
+                } else if let Err(e) = std::fs::hard_link(&src_buf, &dst_buf) {
+                    let is_cross_device = e.kind() == std::io::ErrorKind::CrossesDevices;
+                    if is_cross_device {
+                        cfg.allow_hardlinks.store(false, Ordering::Relaxed);
+                    }
+                    tracing::trace!(
+                        src = %src_buf.display(),
+                        dst = %dst_buf.display(),
+                        error = %e,
+                        "link_dir_recursive: hardlink failed, falling back to copy",
+                    );
+                    copy_regular_file(
+                        &src_buf,
+                        &dst_buf,
+                        false,
+                        if is_cross_device {
+                            None
+                        } else {
+                            cfg.refs_support
+                        },
+                        known_len,
+                    )?;
+                }
+            }
+            src_buf.pop();
+            dst_buf.pop();
+        }
+        Ok(subdirs)
+    }
+
+    std::fs::create_dir_all(dst)?;
+    let refs_support = hints
+        .windows_refs_support
+        .unwrap_or_else(|| lpm_store::v2::windows_pair_refs_support(src, dst));
+    let effective_hardlinks = allow_hardlinks && refs_support.is_none();
+    let allow_hardlinks_atomic = AtomicBool::new(effective_hardlinks);
+    let cfg = WinWalkCfg {
+        windows_verify_immutable: effective_hardlinks && !hints.source_known_readonly,
+        warm_source,
+        refs_support,
+        allow_hardlinks: &allow_hardlinks_atomic,
+    };
+
+    let depth1 = process_single_dir_win(src, dst, cfg, excluded_root_names)?;
+    if depth1.is_empty() {
+        return Ok(());
+    }
+
+    struct WinDirQueue {
+        items: Vec<(PathBuf, PathBuf)>,
+        pending: usize,
+        err: Option<LpmError>,
+    }
+    let init_len = depth1.len();
+    let queue = std::sync::Mutex::new(WinDirQueue {
+        items: depth1,
+        pending: init_len,
+        err: None,
+    });
+    let cv = std::sync::Condvar::new();
+    let drain_until = |stop_at: usize| {
+        struct WinPendingPanicGuard<'a> {
+            queue: &'a std::sync::Mutex<WinDirQueue>,
+            cv: &'a std::sync::Condvar,
+            armed: bool,
+        }
+        impl Drop for WinPendingPanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut g = self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.err.is_none() {
+                        g.err = Some(LpmError::Store(
+                            "directory materialization worker panicked".to_owned(),
+                        ));
+                    }
+                    g.pending = g.pending.saturating_sub(1);
+                    self.cv.notify_all();
+                }
+            }
+        }
+        loop {
+            let (s, d) = {
+                let mut g = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if g.err.is_some() || g.pending == 0 {
+                        cv.notify_all();
+                        return;
+                    }
+                    if g.items.len() >= stop_at {
+                        return;
+                    }
+                    if let Some(pair) = g.items.pop() {
+                        break pair;
+                    }
+                    g = cv
+                        .wait(g)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            let mut panic_guard = WinPendingPanicGuard {
+                queue: &queue,
+                cv: &cv,
+                armed: true,
+            };
+            let res = process_single_dir_win(&s, &d, cfg, &[]);
+            // Inner lock block so `g` always drops BEFORE `panic_guard` on unwind.
+            {
+                let mut g = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match res {
+                    Ok(kids) => {
+                        let added = kids.len();
+                        if added > 0 {
+                            g.items.reserve(added);
+                            g.items.extend(kids);
+                            g.pending += added;
+                        }
+                        g.pending -= 1;
+                        if added > 0 || g.pending == 0 {
+                            cv.notify_all();
+                        }
+                    }
+                    Err(err) => {
+                        if g.err.is_none() {
+                            g.err = Some(err);
+                        }
+                        g.pending -= 1;
+                        cv.notify_all();
+                    }
+                }
+                panic_guard.armed = false;
+            }
+        }
+    };
+
+    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 12;
+    drain_until(INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS);
+    {
+        let g = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.err.is_some() || g.pending == 0 {
+            drop(g);
+            if let Some(err) = queue
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .err
+            {
+                return Err(err);
+            }
+            return Ok(());
+        }
+    }
+
+    let desired_helpers = lpm_common::resources::effective_cpu_count()
+        .clamp(1, 4)
+        .saturating_sub(1);
+    let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
+    let drain = || drain_until(usize::MAX);
+    if helper_slots.count == 0 {
+        drain();
+    } else {
+        std::thread::scope(|scope| {
+            for _ in 0..helper_slots.count {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, drain);
+            }
+            drain();
+        });
+    }
+    drop(helper_slots);
+    if let Some(err) = queue
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .err
+    {
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod linux_helper_pool {
+    use std::collections::VecDeque;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+    struct ScopeCompletionState {
+        remaining: usize,
+        panicked: bool,
+    }
+
+    struct ScopeCompletion {
+        state: Mutex<ScopeCompletionState>,
+        cv: Condvar,
+    }
+
+    struct ScopedJob {
+        scope_id: u64,
+        func: fn(*const ()),
+        data: *const (),
+        completion: Arc<ScopeCompletion>,
+    }
+
+    // SAFETY: `ScopedJob` carries a pointer to a `Sync` closure `work: &F`
+    // that stays alive on the submitting thread's stack until
+    // `ScopeGuard::drop` observes `completion.state.remaining == 0` under
+    // `completion.state` mutex. The completion latch itself lives on the heap
+    // in `Arc<ScopeCompletion>` so workers never touch stack memory after
+    // decrementing `remaining` or unlocking the futex.
+    unsafe impl Send for ScopedJob {}
+
+    struct PoolState {
+        queue: Mutex<VecDeque<ScopedJob>>,
+        cv: Condvar,
+        worker_count: AtomicUsize,
+        next_scope_id: AtomicU64,
+    }
+
+    fn pool() -> &'static PoolState {
+        static POOL: OnceLock<&'static PoolState> = OnceLock::new();
+        POOL.get_or_init(|| {
+            let max_workers = lpm_common::resources::effective_cpu_count()
+                .clamp(1, 4)
+                .saturating_sub(1);
+            let state: &'static PoolState = Box::leak(Box::new(PoolState {
+                queue: Mutex::new(VecDeque::new()),
+                cv: Condvar::new(),
+                worker_count: AtomicUsize::new(0),
+                next_scope_id: AtomicU64::new(1),
+            }));
+            let mut spawned = 0usize;
+            for idx in 0..max_workers {
+                let res = std::thread::Builder::new()
+                    .name(format!("lpm-mat-helper-{idx}"))
+                    .stack_size(512 * 1024)
+                    .spawn(move || {
+                        loop {
+                            let job = {
+                                let mut q = state
+                                    .queue
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                loop {
+                                    if let Some(job) = q.pop_front() {
+                                        break job;
+                                    }
+                                    q = state
+                                        .cv
+                                        .wait(q)
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                }
+                            };
+                            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                                (job.func)(job.data);
+                            }))
+                            .is_err();
+                            let mut comp = job
+                                .completion
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if panicked {
+                                comp.panicked = true;
+                            }
+                            comp.remaining -= 1;
+                            if comp.remaining == 0 {
+                                job.completion.cv.notify_one();
+                            }
+                            // `job.completion` (Arc) stays alive until after `comp` drops.
+                        }
+                    });
+                if res.is_ok() {
+                    spawned += 1;
+                }
+            }
+            state.worker_count.store(spawned, Ordering::Release);
+            state
+        })
+    }
+
+    pub(super) fn worker_count() -> usize {
+        pool().worker_count.load(Ordering::Acquire)
+    }
+
+    pub(super) fn run_with_helpers<F: Fn() + Sync>(
+        helper_count: usize,
+        work: &F,
+    ) -> Result<(), lpm_common::LpmError> {
+        let state = pool();
+        let dispatch = helper_count.min(state.worker_count.load(Ordering::Acquire));
+        if dispatch == 0 {
+            work();
+            return Ok(());
+        }
+        fn invoke<F: Fn() + Sync>(ptr: *const ()) {
+            // SAFETY: `ptr` points to `work: &F` which outlives `ScopeGuard::drop`.
+            let f = unsafe { &*(ptr as *const F) };
+            f();
+        }
+        let scope_id = state.next_scope_id.fetch_add(1, Ordering::Relaxed);
+        let completion = Arc::new(ScopeCompletion {
+            state: Mutex::new(ScopeCompletionState {
+                remaining: dispatch,
+                panicked: false,
+            }),
+            cv: Condvar::new(),
+        });
+        struct ScopeGuard {
+            state: &'static PoolState,
+            scope_id: u64,
+            completion: Arc<ScopeCompletion>,
+        }
+        impl Drop for ScopeGuard {
+            fn drop(&mut self) {
+                // Cancel any unclaimed jobs for this scope first so a finishing
+                // package never blocks behind another package occupying workers.
+                let cancelled = {
+                    let mut q = self
+                        .state
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let before = q.len();
+                    q.retain(|job| job.scope_id != self.scope_id);
+                    before - q.len()
+                };
+                let mut comp = self
+                    .completion
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                comp.remaining -= cancelled;
+                while comp.remaining != 0 {
+                    comp = self
+                        .completion
+                        .cv
+                        .wait(comp)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+        }
+        {
+            let mut q = state
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            q.reserve(dispatch);
+            for _ in 0..dispatch {
+                q.push_back(ScopedJob {
+                    scope_id,
+                    func: invoke::<F>,
+                    data: (work as *const F).cast::<()>(),
+                    completion: Arc::clone(&completion),
+                });
+            }
+            if dispatch == 1 {
+                state.cv.notify_one();
+            } else {
+                state.cv.notify_all();
+            }
+        }
+        // Arm the guard only after all jobs are enqueued so an allocation panic
+        // during `q.reserve` cannot deadlock waiting on unenqueued jobs.
+        let guard = ScopeGuard {
+            state,
+            scope_id,
+            completion: Arc::clone(&completion),
+        };
+        work();
+        drop(guard);
+        let panicked = completion
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .panicked;
+        if panicked {
+            return Err(lpm_common::LpmError::Store(
+                "directory materialization worker panicked".to_owned(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -200,11 +780,15 @@ fn materialize_project_package_dir_linux(
     src: &Path,
     dst: &Path,
     allow_hardlinks: bool,
+    warm_source: bool,
     excluded_root_names: &[&str],
+    hints: ProjectMaterializeHints,
 ) -> Result<(), LpmError> {
-    use std::ffi::CString;
+    use std::cell::RefCell;
+    use std::ffi::{CStr, CString};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn open_dir_fd(path: &Path) -> Result<OwnedFd, LpmError> {
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
@@ -234,77 +818,172 @@ fn materialize_project_package_dir_linux(
         Ok(unsafe { st.assume_init() })
     }
 
-    fn walk_fds(
-        src_path: &Path,
-        dst_path: &Path,
+    #[derive(Clone, Copy)]
+    struct WalkCfg<'a> {
         dst_dev: u64,
-        use_hardlinks: &mut bool,
+        warm_source: bool,
+        source_known_readonly: bool,
+        use_hardlinks: &'a AtomicBool,
+    }
+
+    thread_local! {
+        // 8-byte aligned 32 KiB buffer matching `struct linux_dirent64` alignment.
+        static GETDENTS_BUF: RefCell<Vec<u64>> = RefCell::new(vec![0u64; 4096]);
+    }
+
+    fn process_single_dir(
+        src_fd: libc::c_int,
+        dst_fd: libc::c_int,
+        cfg: WalkCfg<'_>,
         excluded_root_names: &[&str],
-    ) -> Result<(), LpmError> {
-        // Scope `src_fd`, `dst_fd`, and `read_dir` inside this block so all
-        // directory descriptors are closed BEFORE descending into `subdirs`,
-        // bounding open file descriptors to O(1) regardless of tree depth.
-        let subdirs = {
-            let src_fd = open_dir_fd(src_path)?;
-            let dst_fd = open_dir_fd(dst_path)?;
-            let mut subdirs: Vec<(PathBuf, PathBuf)> = Vec::new();
-            for entry in std::fs::read_dir(src_path)? {
-                let entry = entry?;
-                let file_name = entry.file_name();
-                if !excluded_root_names.is_empty()
-                    && file_name
-                        .to_str()
-                        .is_some_and(|name| excluded_root_names.contains(&name))
-                {
-                    continue;
-                }
-                let file_type = entry.file_type()?;
-                let c_name = CString::new(file_name.as_bytes()).map_err(|_| {
-                    LpmError::Store(format!(
-                        "invalid NUL byte in filename under {}",
-                        src_path.display()
-                    ))
-                })?;
-                if file_type.is_dir() {
-                    // SAFETY: `dst_fd` is a live directory fd and `c_name` is NUL-terminated.
-                    let rc = unsafe { libc::mkdirat(dst_fd.as_raw_fd(), c_name.as_ptr(), 0o755) };
-                    if rc != 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() != std::io::ErrorKind::AlreadyExists {
-                            return Err(err.into());
-                        }
+    ) -> Result<Vec<CString>, LpmError> {
+        let mut child_dirs: Vec<CString> = Vec::new();
+        GETDENTS_BUF.with(|cell| -> Result<(), LpmError> {
+            let mut buf_words = cell.borrow_mut();
+            let buf_bytes_len = buf_words.len() * std::mem::size_of::<u64>();
+            loop {
+                // SAFETY: `src_fd` is a live open directory fd and `buf_words`
+                // provides `buf_bytes_len` writable 8-byte-aligned bytes.
+                let nread = unsafe {
+                    libc::syscall(
+                        libc::SYS_getdents64,
+                        src_fd,
+                        buf_words.as_mut_ptr().cast::<u8>(),
+                        buf_bytes_len,
+                    )
+                };
+                if nread < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
                     }
-                    subdirs.push((entry.path(), dst_path.join(file_name)));
-                } else if file_type.is_symlink() {
-                    return Err(LpmError::Store(format!(
-                        "refusing to follow symlink while linking package store entry: {}",
-                        entry.path().display()
-                    )));
-                } else if file_type.is_file() {
-                    let mut linked = false;
-                    if *use_hardlinks {
+                    return Err(LpmError::Io(err));
+                }
+                if nread == 0 {
+                    break;
+                }
+                let nread = nread as usize;
+                if nread > buf_bytes_len {
+                    return Err(LpmError::Store(
+                        "malformed getdents64 return size exceeding buffer".to_owned(),
+                    ));
+                }
+                // SAFETY: `buf_words` is initialized (`u64`) for `buf_bytes_len` bytes.
+                let buf =
+                    unsafe { std::slice::from_raw_parts(buf_words.as_ptr().cast::<u8>(), nread) };
+                let mut pos = 0usize;
+                // `struct linux_dirent64`:
+                //   0..8:  d_ino (u64)
+                //   8..16: d_off (i64)
+                //  16..18: d_reclen (u16)
+                //  18:     d_type (u8)
+                //  19..:   d_name (NUL-terminated)
+                while pos + 19 <= nread {
+                    let reclen = u16::from_ne_bytes([buf[pos + 16], buf[pos + 17]]) as usize;
+                    if reclen < 20 || pos + reclen > nread {
+                        return Err(LpmError::Store(
+                            "malformed getdents64 directory entry record length".to_owned(),
+                        ));
+                    }
+                    let mut d_type = buf[pos + 18];
+                    let name_slice = &buf[pos + 19..pos + reclen];
+                    let c_name = CStr::from_bytes_until_nul(name_slice).map_err(|_| {
+                        LpmError::Store(
+                            "unterminated directory entry name from getdents64".to_owned(),
+                        )
+                    })?;
+                    pos += reclen;
+
+                    let name_bytes = c_name.to_bytes();
+                    if name_bytes == b"." || name_bytes == b".." {
+                        continue;
+                    }
+                    if name_bytes.is_empty() || name_bytes.contains(&b'/') {
+                        return Err(LpmError::Store(
+                            "malformed getdents64 directory entry name".to_owned(),
+                        ));
+                    }
+                    if !excluded_root_names.is_empty()
+                        && std::str::from_utf8(name_bytes)
+                            .is_ok_and(|name| excluded_root_names.contains(&name))
+                    {
+                        continue;
+                    }
+                    let mut cached_stat: Option<libc::stat> = None;
+                    if d_type == libc::DT_UNKNOWN {
                         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
                         // SAFETY: `src_fd` is live, `c_name` is NUL-terminated, `st` is writable.
-                        let stat_ok = unsafe {
+                        if unsafe {
                             libc::fstatat(
-                                src_fd.as_raw_fd(),
+                                src_fd,
                                 c_name.as_ptr(),
                                 st.as_mut_ptr(),
                                 libc::AT_SYMLINK_NOFOLLOW,
                             )
-                        } == 0;
-                        if stat_ok {
-                            // SAFETY: `fstatat` initialized `st`.
-                            let st = unsafe { st.assume_init() };
-                            let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
-                            let is_readonly = (st.st_mode & 0o222) == 0;
-                            if is_reg && is_readonly {
+                        } != 0
+                        {
+                            return Err(LpmError::Io(std::io::Error::last_os_error()));
+                        }
+                        // SAFETY: `fstatat` initialized `st`.
+                        let st = unsafe { st.assume_init() };
+                        d_type = match st.st_mode & libc::S_IFMT {
+                            libc::S_IFDIR => libc::DT_DIR,
+                            libc::S_IFREG => libc::DT_REG,
+                            libc::S_IFLNK => libc::DT_LNK,
+                            _ => libc::DT_UNKNOWN,
+                        };
+                        cached_stat = Some(st);
+                    }
+
+                    if d_type == libc::DT_DIR {
+                        // SAFETY: `dst_fd` is a live directory fd and `c_name` is NUL-terminated.
+                        let rc = unsafe { libc::mkdirat(dst_fd, c_name.as_ptr(), 0o755) };
+                        if rc != 0 {
+                            let err = std::io::Error::last_os_error();
+                            if err.kind() != std::io::ErrorKind::AlreadyExists {
+                                return Err(err.into());
+                            }
+                        }
+                        child_dirs.push(c_name.to_owned());
+                    } else if d_type == libc::DT_LNK {
+                        return Err(LpmError::Store(format!(
+                            "refusing to follow symlink while linking package store entry: {}",
+                            String::from_utf8_lossy(name_bytes)
+                        )));
+                    } else if d_type == libc::DT_REG {
+                        let mut linked = false;
+                        if cfg.use_hardlinks.load(Ordering::Relaxed) {
+                            let can_link = if cfg.source_known_readonly {
+                                true
+                            } else {
+                                let st = match cached_stat {
+                                    Some(st) => Some(st),
+                                    None => {
+                                        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                                        // SAFETY: `src_fd` is live, `c_name` is NUL-terminated, `st` is writable.
+                                        (unsafe {
+                                            libc::fstatat(
+                                                src_fd,
+                                                c_name.as_ptr(),
+                                                st.as_mut_ptr(),
+                                                libc::AT_SYMLINK_NOFOLLOW,
+                                            )
+                                        } == 0)
+                                            .then(|| unsafe { st.assume_init() })
+                                    }
+                                };
+                                st.is_some_and(|st| {
+                                    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                                        && (st.st_mode & 0o222) == 0
+                                })
+                            };
+                            if can_link {
                                 // SAFETY: both directory fds are live and `c_name` is NUL-terminated.
                                 let rc = unsafe {
                                     libc::linkat(
-                                        src_fd.as_raw_fd(),
+                                        src_fd,
                                         c_name.as_ptr(),
-                                        dst_fd.as_raw_fd(),
+                                        dst_fd,
                                         c_name.as_ptr(),
                                         0,
                                     )
@@ -314,54 +993,232 @@ fn materialize_project_package_dir_linux(
                                 } else {
                                     let err = std::io::Error::last_os_error();
                                     if err.raw_os_error() == Some(libc::EXDEV) {
-                                        *use_hardlinks = false;
+                                        cfg.use_hardlinks.store(false, Ordering::Relaxed);
                                     }
                                 }
                             }
                         }
-                    }
-                    if !linked {
-                        lpm_store::v2::linux_copy_file_at_writable_io(
-                            src_fd.as_raw_fd(),
-                            dst_fd.as_raw_fd(),
-                            &c_name,
-                            false,
-                            Some(dst_dev),
-                        )?;
+                        if !linked {
+                            lpm_store::v2::linux_copy_file_at_writable_io(
+                                src_fd,
+                                dst_fd,
+                                c_name,
+                                cfg.warm_source,
+                                Some(cfg.dst_dev),
+                            )?;
+                        }
                     }
                 }
+                if pos != nread {
+                    return Err(LpmError::Store(
+                        "truncated trailing bytes in getdents64 buffer".to_owned(),
+                    ));
+                }
             }
-            subdirs
-        };
-        for (child_src_path, child_dst_path) in subdirs {
-            walk_fds(
-                &child_src_path,
-                &child_dst_path,
-                dst_dev,
-                use_hardlinks,
-                &[],
-            )?;
-        }
-        Ok(())
+            Ok(())
+        })?;
+        Ok(child_dirs)
     }
 
     std::fs::create_dir_all(dst)?;
-    let (src_dev, dst_dev) = {
-        let src_fd = open_dir_fd(src)?;
-        let dst_fd = open_dir_fd(dst)?;
-        (
-            stat_fd(src_fd.as_raw_fd())?.st_dev as u64,
-            stat_fd(dst_fd.as_raw_fd())?.st_dev as u64,
-        )
+    let root_src_fd = open_dir_fd(src)?;
+    let root_dst_fd = open_dir_fd(dst)?;
+    let src_dev = stat_fd(root_src_fd.as_raw_fd())?.st_dev as u64;
+    let dst_dev = match hints.linux_dst_dev {
+        Some(dev) => dev,
+        None => stat_fd(root_dst_fd.as_raw_fd())?.st_dev as u64,
     };
-    // SAFETY: `geteuid` has no preconditions and is thread-safe.
-    let euid = unsafe { libc::geteuid() };
-    let mut use_hardlinks =
-        should_use_linux_hardlinks(allow_hardlinks, src_dev, dst_dev, euid, dst);
-    walk_fds(src, dst, dst_dev, &mut use_hardlinks, excluded_root_names)
+    let euid = hints.linux_euid.unwrap_or_else(|| {
+        static LINUX_EUID: std::sync::OnceLock<libc::uid_t> = std::sync::OnceLock::new();
+        // SAFETY: `geteuid` has no preconditions and is thread-safe.
+        *LINUX_EUID.get_or_init(|| unsafe { libc::geteuid() })
+    });
+    let dst_supports_reflink = hints
+        .linux_dst_supports_reflink
+        .unwrap_or_else(|| lpm_store::v2::linux_dir_supports_reflink(dst));
+    let use_hardlinks = AtomicBool::new(
+        allow_hardlinks && euid != 0 && src_dev == dst_dev && !dst_supports_reflink,
+    );
+    let cfg = WalkCfg {
+        dst_dev,
+        warm_source,
+        source_known_readonly: hints.source_known_readonly,
+        use_hardlinks: &use_hardlinks,
+    };
+
+    let depth1 = process_single_dir(
+        root_src_fd.as_raw_fd(),
+        root_dst_fd.as_raw_fd(),
+        cfg,
+        excluded_root_names,
+    )?;
+    drop(root_src_fd);
+    drop(root_dst_fd);
+    if depth1.is_empty() {
+        return Ok(());
+    }
+
+    // Shared per-directory work queue: keeps at most 2 open FDs per worker
+    // regardless of tree depth, drains small packages single-threaded, and
+    // fans out across helper workers once >= 12 directories are queued (fixing
+    // deep/wide single-branch packages like `next/dist/*`).
+    struct DirQueue {
+        items: Vec<(PathBuf, PathBuf)>,
+        pending: usize,
+        err: Option<LpmError>,
+    }
+    let init_items: Vec<(PathBuf, PathBuf)> = depth1
+        .into_iter()
+        .map(|name| {
+            let os = std::ffi::OsStr::from_bytes(name.as_bytes());
+            (src.join(os), dst.join(os))
+        })
+        .collect();
+    let init_len = init_items.len();
+    let queue = std::sync::Mutex::new(DirQueue {
+        items: init_items,
+        pending: init_len,
+        err: None,
+    });
+    let cv = std::sync::Condvar::new();
+
+    let drain_until = |stop_at: usize| {
+        // Guard against panic while `g.pending` counts a popped item so
+        // sibling workers and the submitting thread never deadlock in `cv.wait`.
+        struct PendingPanicGuard<'a> {
+            queue: &'a std::sync::Mutex<DirQueue>,
+            cv: &'a std::sync::Condvar,
+            armed: bool,
+        }
+        impl Drop for PendingPanicGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut g = self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if g.err.is_none() {
+                        g.err = Some(LpmError::Store(
+                            "directory materialization worker panicked".to_owned(),
+                        ));
+                    }
+                    g.pending = g.pending.saturating_sub(1);
+                    self.cv.notify_all();
+                }
+            }
+        }
+        loop {
+            let (s, d) = {
+                let mut g = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if g.err.is_some() || g.pending == 0 {
+                        cv.notify_all();
+                        return;
+                    }
+                    if g.items.len() >= stop_at {
+                        return;
+                    }
+                    if let Some(pair) = g.items.pop() {
+                        break pair;
+                    }
+                    g = cv
+                        .wait(g)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            let mut panic_guard = PendingPanicGuard {
+                queue: &queue,
+                cv: &cv,
+                armed: true,
+            };
+            let res = (|| -> Result<Vec<(PathBuf, PathBuf)>, LpmError> {
+                let sfd = open_dir_fd(&s)?;
+                let dfd = open_dir_fd(&d)?;
+                let kids = process_single_dir(sfd.as_raw_fd(), dfd.as_raw_fd(), cfg, &[])?;
+                let mut kid_paths = Vec::with_capacity(kids.len());
+                for kid in &kids {
+                    let os = std::ffi::OsStr::from_bytes(kid.as_bytes());
+                    kid_paths.push((s.join(os), d.join(os)));
+                }
+                Ok(kid_paths)
+            })();
+            // Inner lock block so `g` always drops BEFORE `panic_guard` on unwind,
+            // preventing self-deadlock on the non-reentrant `std::sync::Mutex`.
+            {
+                let mut g = queue
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match res {
+                    Ok(kid_paths) => {
+                        let added = kid_paths.len();
+                        if added > 0 {
+                            g.items.reserve(added);
+                            g.items.extend(kid_paths);
+                            g.pending += added;
+                        }
+                        g.pending -= 1;
+                        if added > 0 || g.pending == 0 {
+                            cv.notify_all();
+                        }
+                    }
+                    Err(e) => {
+                        if g.err.is_none() {
+                            g.err = Some(e);
+                        }
+                        g.pending -= 1;
+                        cv.notify_all();
+                    }
+                }
+                panic_guard.armed = false;
+            }
+        }
+    };
+
+    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 12;
+    drain_until(INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS);
+    {
+        let g = queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.err.is_some() || g.pending == 0 {
+            drop(g);
+            if let Some(err) = queue
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .err
+            {
+                return Err(err);
+            }
+            return Ok(());
+        }
+    }
+
+    let desired_helpers = lpm_common::resources::effective_cpu_count()
+        .clamp(1, 4)
+        .saturating_sub(1);
+    let helper_slots = IntraPkgHelperSlots::acquire(desired_helpers);
+    let drain = || drain_until(usize::MAX);
+    let helper_res = if helper_slots.count == 0 {
+        drain();
+        Ok(())
+    } else {
+        linux_helper_pool::run_with_helpers(helper_slots.count, &drain)
+    };
+    drop(helper_slots);
+    if let Some(err) = queue
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .err
+    {
+        return Err(err);
+    }
+    helper_res?;
+    Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn should_use_linux_hardlinks(
     allow_hardlinks: bool,
     src_dev: u64,
@@ -369,10 +1226,6 @@ fn should_use_linux_hardlinks(
     euid: libc::uid_t,
     dst: &Path,
 ) -> bool {
-    // Root ignores `0o444` via `CAP_DAC_OVERRIDE`, so hardlinking could let a
-    // root process mutate shared global CAS objects in place. Probe `dst` (the
-    // caller's private staging dir, already verified on the same device as
-    // `src`) so no probe file is ever created inside immutable CAS objects.
     allow_hardlinks
         && euid != 0
         && src_dev == dst_dev
@@ -386,23 +1239,49 @@ fn materialize_dir_recursive(
     warm_source: bool,
     excluded_root_names: &[&str],
 ) -> Result<(), LpmError> {
+    materialize_dir_recursive_with_hints(
+        src,
+        dst,
+        allow_hardlinks,
+        false,
+        warm_source,
+        excluded_root_names,
+        false,
+    )
+}
+
+fn materialize_dir_recursive_with_hints(
+    src: &Path,
+    dst: &Path,
+    allow_hardlinks: bool,
+    windows_verify_immutable: bool,
+    warm_source: bool,
+    excluded_root_names: &[&str],
+    clean_root_0755: bool,
+) -> Result<(), LpmError> {
     let mut allow_hardlinks = allow_hardlinks;
     #[cfg(windows)]
-    let refs_capable = {
+    let refs_support = {
         std::fs::create_dir_all(dst)?;
-        lpm_store::v2::windows_pair_supports_refs(src, dst)
+        lpm_store::v2::windows_pair_refs_support(src, dst)
     };
     #[cfg(not(windows))]
-    let refs_capable = false;
+    let refs_support: Option<Option<u64>> = None;
+    // ReFS does not support hardlinks; route ReFS directly to block clone.
+    if refs_support.is_some() {
+        allow_hardlinks = false;
+    }
     materialize_dir_recursive_inner(
         src,
         dst,
         &mut allow_hardlinks,
+        windows_verify_immutable,
         warm_source,
-        refs_capable,
+        refs_support,
         true,
         true,
         excluded_root_names,
+        clean_root_0755,
     )
 }
 
@@ -411,21 +1290,32 @@ fn materialize_dir_recursive_inner(
     src: &Path,
     dst: &Path,
     allow_hardlinks: &mut bool,
+    windows_verify_immutable: bool,
     warm_source: bool,
-    refs_capable: bool,
+    refs_support: Option<Option<u64>>,
     allow_clonefile: bool,
     create_parents: bool,
     excluded_root_names: &[&str],
+    clean_root_0755: bool,
 ) -> Result<(), LpmError> {
     // On macOS, try clonefile first (copies entire directory tree as CoW in one syscall).
-    // Reset the cloned root directory mode to 0o755 so project-local packages do not
-    // inherit the owner-only 0o700 mode of `~/.lpm/store/v2/objects/<sri>/`.
+    // Clean v2 registry objects already carry `0o755` root mode and zero extraction-time
+    // markers, so `try_clonefile` skips the post-clone `chmod` and legacy marker checks,
+    // still stripping `.lpm-security.json` in case a concurrent process or
+    // `lpm store verify --deep --fix` backfilled it after `clean_package_root` was read.
     #[cfg(target_os = "macos")]
     if allow_clonefile && try_clonefile(src, dst) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755));
-        for &marker in excluded_root_names {
-            let path = dst.join(marker);
+        if !clean_root_0755 {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755));
+            for &marker in excluded_root_names {
+                let path = dst.join(marker);
+                if path.symlink_metadata().is_ok() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        } else if excluded_root_names.contains(&".lpm-security.json") {
+            let path = dst.join(".lpm-security.json");
             if path.symlink_metadata().is_ok() {
                 let _ = std::fs::remove_file(&path);
             }
@@ -433,7 +1323,9 @@ fn materialize_dir_recursive_inner(
         return Ok(());
     }
     #[cfg(not(target_os = "macos"))]
-    let _ = allow_clonefile;
+    let _ = (allow_clonefile, clean_root_0755);
+    #[cfg(not(windows))]
+    let _ = windows_verify_immutable;
 
     // Fallback: file-by-file hardlink/copy
     if create_parents {
@@ -451,6 +1343,14 @@ fn materialize_dir_recursive_inner(
         }
     }
 
+    let src_meta = std::fs::symlink_metadata(src)?;
+    if !src_meta.is_dir() || lpm_common::is_symlink_or_junction(&src_meta) {
+        return Err(LpmError::Store(format!(
+            "refusing to follow symlink or non-directory while linking package store entry: {}",
+            src.display()
+        )));
+    }
+
     let mut subdirs = Vec::new();
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
@@ -466,16 +1366,33 @@ fn materialize_dir_recursive_inner(
         let dst_path = dst.join(file_name);
 
         let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            subdirs.push((src_path, dst_path));
-        } else if file_type.is_symlink() {
+        #[cfg(windows)]
+        let entry_meta = entry.metadata()?;
+        #[cfg(windows)]
+        let is_junction = lpm_common::is_symlink_or_junction(&entry_meta);
+        #[cfg(not(windows))]
+        let is_junction = false;
+        if file_type.is_symlink() || is_junction {
             return Err(LpmError::Store(format!(
                 "refusing to follow symlink while linking package store entry: {}",
                 src_path.display()
             )));
+        } else if file_type.is_dir() {
+            subdirs.push((src_path, dst_path));
         } else if file_type.is_file() {
-            if !*allow_hardlinks {
-                copy_regular_file(&src_path, &dst_path, warm_source, refs_capable)?;
+            #[cfg(windows)]
+            let known_len = Some(entry_meta.len());
+            #[cfg(not(windows))]
+            let known_len: Option<u64> = None;
+            #[cfg(windows)]
+            let file_can_hardlink = *allow_hardlinks
+                && (!windows_verify_immutable
+                    || (!entry_meta.permissions().readonly()
+                        && !lpm_common::windows_file_is_writable_nofollow(&src_path)));
+            #[cfg(not(windows))]
+            let file_can_hardlink = *allow_hardlinks;
+            if !file_can_hardlink {
+                copy_regular_file(&src_path, &dst_path, warm_source, refs_support, known_len)?;
             } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
                 // Short-circuit cross-device (`EXDEV`) failures for the rest of
                 // this directory tree so we don't pay a failed `link(2)` syscall
@@ -494,7 +1411,8 @@ fn materialize_dir_recursive_inner(
                     &src_path,
                     &dst_path,
                     false,
-                    refs_capable && !is_cross_device,
+                    if is_cross_device { None } else { refs_support },
+                    known_len,
                 )?;
             }
         }
@@ -506,11 +1424,13 @@ fn materialize_dir_recursive_inner(
             &src_path,
             &dst_path,
             allow_hardlinks,
+            windows_verify_immutable,
             warm_source,
-            refs_capable,
+            refs_support,
             false,
             false,
             &[],
+            false,
         )?;
     }
 
@@ -521,11 +1441,12 @@ fn copy_regular_file(
     src: &Path,
     dst: &Path,
     warm_source: bool,
-    refs_capable: bool,
+    refs_support: Option<Option<u64>>,
+    known_len: Option<u64>,
 ) -> Result<(), LpmError> {
     #[cfg(target_os = "linux")]
     {
-        let _ = refs_capable;
+        let _ = (refs_support, known_len);
         if warm_source {
             lpm_store::v2::linux_copy_file_warm_io(src, dst)?;
         } else {
@@ -535,12 +1456,18 @@ fn copy_regular_file(
     }
     #[cfg(windows)]
     {
-        lpm_store::v2::windows_copy_file_io_with_refs(src, dst, warm_source, refs_capable)?;
+        lpm_store::v2::windows_copy_file_io_with_refs(
+            src,
+            dst,
+            warm_source,
+            refs_support,
+            known_len,
+        )?;
         Ok(())
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
-        let _ = (warm_source, refs_capable);
+        let _ = (warm_source, refs_support, known_len);
         std::fs::copy(src, dst)?;
         Ok(())
     }
@@ -621,9 +1548,11 @@ mod tests {
                 &mut false,
                 false,
                 false,
+                None,
                 false,
                 false,
-                &[]
+                &[],
+                false,
             )
             .is_err(),
             "empty source directory must not materialize over an existing regular file"
@@ -643,9 +1572,11 @@ mod tests {
                     &mut false,
                     false,
                     false,
+                    None,
                     false,
                     false,
-                    &[]
+                    &[],
+                    false,
                 )
                 .is_err(),
                 "materialization must not follow an existing directory symlink at destination"
@@ -702,7 +1633,15 @@ mod tests {
         let _restore = RestoreDirMode(src.clone());
 
         let dst_copy = dir.path().join("dst-copy");
-        materialize_project_package_dir(&src, &dst_copy, false, &[]).unwrap();
+        materialize_project_package_dir(
+            &src,
+            &dst_copy,
+            false,
+            false,
+            &[],
+            ProjectMaterializeHints::default(),
+        )
+        .unwrap();
         let copy_file_meta = std::fs::symlink_metadata(dst_copy.join("index.js")).unwrap();
         let copy_bin_meta = std::fs::symlink_metadata(dst_copy.join("cli.js")).unwrap();
         assert_eq!(copy_file_meta.permissions().mode() & 0o777, 0o644);
@@ -713,7 +1652,15 @@ mod tests {
         );
 
         let dst_hl = dir.path().join("dst-hardlink");
-        materialize_project_package_dir(&src, &dst_hl, true, &[]).unwrap();
+        materialize_project_package_dir(
+            &src,
+            &dst_hl,
+            true,
+            false,
+            &[],
+            ProjectMaterializeHints::default(),
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read(dst_hl.join("index.js")).unwrap(),
             b"module.exports = 1;\n"

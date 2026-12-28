@@ -401,6 +401,12 @@ pub fn register_allocator_trimmer(trimmer: fn()) {
     let _ = ALLOCATOR_TRIMMER.set(Arc::new(trimmer));
 }
 
+pub(super) fn trim_allocator_now() {
+    if let Some(trim) = ALLOCATOR_TRIMMER.get() {
+        trim();
+    }
+}
+
 impl WorkspaceUnionState {
     fn new(target_count: usize) -> Self {
         let trim_allocator = ALLOCATOR_TRIMMER
@@ -418,6 +424,10 @@ impl WorkspaceUnionState {
 }
 
 pub(super) struct WorkspaceUnionRequest {
+    pub(super) project_dir: PathBuf,
+    pub(super) omit_policy_is_default: bool,
+    pub(super) has_patches: bool,
+    pub(super) dependency_engine_policy: Arc<crate::engine_check::DependencyEnginePolicy>,
     pub(super) client: Arc<lpm_registry::RegistryClient>,
     pub(super) root_dependencies: lpm_resolver::RootDependencies,
     pub(super) overrides: lpm_resolver::OverrideSet,
@@ -1086,6 +1096,8 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
     let mut results = (0..requests.len())
         .map(|_| Some(WorkspaceUnionResult::Isolated(None, None)))
         .collect::<Vec<_>>();
+    let total_groups = groups.len();
+    let total_requests = requests.len();
     for (route_key, indices) in groups {
         if indices.len() < 2 {
             if let Some(importer_index) = indices.first().copied() {
@@ -1183,13 +1195,64 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
             }) => {
                 let projected_count = projected.iter().filter(|result| result.is_some()).count();
                 if let Some(materialization) = super::workspace_materialization::current() {
-                    materialization.publish_union_object_candidates(
-                        projected
+                    let union_candidates =
+                        lpm_common::platform::scope_target_platform(group_target_platform, async {
+                            let mut seen_union_sris = std::collections::HashSet::new();
+                            projected
+                                .iter()
+                                .flatten()
+                                .flat_map(|result| result.packages.iter())
+                                .filter(|package| {
+                                    package
+                                        .platform
+                                        .as_ref()
+                                        .is_none_or(lpm_resolver::is_platform_compatible)
+                                })
+                                .filter_map(|package| package.integrity.as_deref())
+                                .filter(|sri| !sri.is_empty() && seen_union_sris.insert(*sri))
+                                .map(str::to_owned)
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    materialization.publish_union_object_candidates(union_candidates);
+                    if total_groups == 1
+                        && projected_count == total_requests
+                        && projected_count >= 2
+                        && indices.iter().all(|&index| {
+                            requests[index].omit_policy_is_default && !requests[index].has_patches
+                        })
+                        && let Some(ws_root) = materialization.workspace_root()
+                        && !crate::linker_config::resolve_effective_strict_hoist_for_project(
+                            ws_root,
+                        )
+                    {
+                        let importer_refs: Vec<(&Path, &lpm_resolver::ResolveResult)> = indices
                             .iter()
-                            .flatten()
-                            .flat_map(|result| result.packages.iter())
-                            .filter_map(|package| package.integrity.clone()),
-                    );
+                            .zip(projected.iter())
+                            .filter_map(|(&index, result)| {
+                                result
+                                    .as_ref()
+                                    .map(|res| (requests[index].project_dir.as_path(), res))
+                            })
+                            .collect();
+                        let first_req = &requests[indices[0]];
+                        let index = lpm_common::platform::scope_target_platform(
+                            group_target_platform,
+                            async {
+                                super::optional_peer_unification::WorkspaceOptionalPeerIndex::from_resolved_importers(
+                                    &importer_refs,
+                                    &first_req.route_table,
+                                    first_req.client.as_ref(),
+                                    ws_root,
+                                    &first_req.dependency_engine_policy,
+                                )
+                            },
+                        )
+                        .await;
+                        if let Some(index) = index {
+                            materialization.publish_optional_peer_index(index);
+                        }
+                    }
                 }
                 tracing::debug!(
                     importers = projected.len(),
@@ -2471,6 +2534,19 @@ mod tests {
         route_table: lpm_registry::RouteTable,
     ) -> WorkspaceUnionRequest {
         WorkspaceUnionRequest {
+            project_dir: PathBuf::from("."),
+            omit_policy_is_default: true,
+            has_patches: false,
+            dependency_engine_policy: Arc::new(
+                crate::engine_check::prepare_dependency_policy_in_context(
+                    Path::new("."),
+                    Path::new("."),
+                    true,
+                    true,
+                    crate::engine_check::NodeVersionReuse::recorded(None),
+                )
+                .unwrap(),
+            ),
             client: Arc::new(lpm_registry::RegistryClient::new().with_cache_dir(None)),
             root_dependencies: lpm_resolver::RootDependencies::required(HashMap::new()),
             overrides: lpm_resolver::OverrideSet::empty(),

@@ -70,6 +70,7 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::install) strict_integrity: bool,
     pub(in crate::install) streaming_fetch: bool,
     pub(in crate::install) needs_packages_for_lockfile: bool,
+    pub(in crate::install) has_patches: bool,
     pub(in crate::install) dependency_engine_policy:
         Arc<crate::engine_check::DependencyEnginePolicy>,
 }
@@ -188,6 +189,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         strict_integrity,
         streaming_fetch,
         needs_packages_for_lockfile,
+        has_patches,
         dependency_engine_policy,
     } = input;
 
@@ -1160,6 +1162,10 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             }
                             let union_result = workspace_resolution::resolve_workspace_union(
                                 workspace_resolution::WorkspaceUnionRequest {
+                                    project_dir: project_dir.to_path_buf(),
+                                    omit_policy_is_default: omit_policy.is_default(),
+                                    has_patches,
+                                    dependency_engine_policy: Arc::clone(&dependency_engine_policy),
                                     client: arc_client.clone(),
                                     root_dependencies: resolver_root_dependencies.clone(),
                                     overrides: override_set.clone(),

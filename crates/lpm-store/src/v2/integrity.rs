@@ -6,8 +6,9 @@ use sha2::{Digest, Sha256};
 
 use super::fs_util::{harden_store_tier_once, tmp_sibling};
 use super::object_record::{
-    ObjectRecord, has_object_record, read_object_record, remove_object_record_best_effort,
-    replace_object_record, settle_object_record_after_publish, write_object_record_before_publish,
+    ObjectRecord, has_object_record, read_object_record, read_object_record_with_parent_check,
+    remove_object_record_best_effort, replace_object_record, settle_object_record_after_publish,
+    write_object_record_before_publish,
 };
 use super::tree_hash::{
     ClonePreservedDigests, TreeContentSchema, TreeIntegrities, compute_object_tree_integrities,
@@ -728,7 +729,7 @@ pub(crate) fn is_complete_object_dir(dir: &Path) -> bool {
 
 /// Whether `dir` keeps its identity in its own tree, as every object an
 /// earlier release wrote does, rather than in a record beside it.
-fn object_identity_is_in_tree(dir: &Path) -> bool {
+pub(crate) fn object_identity_is_in_tree(dir: &Path) -> bool {
     !matches!(
         std::fs::symlink_metadata(dir.join(OBJECT_INTEGRITY_FILENAME)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound
@@ -899,21 +900,44 @@ pub(crate) fn object_dir_is_reusable_or_remove(
     Ok(object_integrity_or_remove(dir, context, source_sri, policy)?.is_some())
 }
 
-pub(crate) fn object_integrity_or_remove_with_timings(
+#[derive(Debug, Clone)]
+pub(crate) struct VerifiedObjectDetails {
+    pub(crate) integrity: VerifiedObjectIntegrity,
+    pub(crate) readonly_files: bool,
+    pub(crate) clean_package_root: bool,
+    pub(crate) no_optional_peers: bool,
+    pub(crate) no_lifecycle_scripts: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ObjectValidationHints {
+    /// Caller already confirmed `dir` is a real non-symlink directory via `symlink_metadata`.
+    pub(crate) dir_verified_real: bool,
+    /// Caller already ran `harden_tier_of(dir, "objects")` for this store root.
+    pub(crate) tier_already_hardened: bool,
+    /// Caller already verified `objects/.lpm-object-meta` is a real directory.
+    pub(crate) meta_parent_verified: bool,
+}
+
+pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
     dir: &Path,
     context: &str,
     source_sri: &str,
     timings: &mut ReusableObjectCheckTimings,
     policy: ObjectIntegrityPolicy,
-) -> Result<Option<VerifiedObjectIntegrity>, LpmError> {
-    harden_tier_of(dir, "objects")?;
+    hints: ObjectValidationHints,
+) -> Result<Option<VerifiedObjectDetails>, LpmError> {
+    if !hints.tier_already_hardened {
+        harden_tier_of(dir, "objects")?;
+    }
     let uses_source_integrity = source_policy_uses_source_integrity(dir, policy);
     if uses_source_integrity {
         let complete_check_start = std::time::Instant::now();
         let mut probe = PathBuf::with_capacity(dir.as_os_str().len() + 16);
         probe.push(dir);
         probe.push("package.json");
-        let has_pkg_json = is_real_directory(dir) && is_regular_file_no_symlink(&probe);
+        let has_pkg_json = (hints.dir_verified_real || is_real_directory(dir))
+            && is_regular_file_no_symlink(&probe);
         timings.complete_check_ms = timings
             .complete_check_ms
             .saturating_add(complete_check_start.elapsed().as_millis());
@@ -928,13 +952,28 @@ pub(crate) fn object_integrity_or_remove_with_timings(
         }
         timings.object_sidecar_read_count = timings.object_sidecar_read_count.saturating_add(1);
         let sidecar_start = std::time::Instant::now();
-        let result = verified_source_object_integrity(dir, source_sri)
-            .map(VerifiedObjectIntegrity::new_source);
+        let result = verified_source_object_integrity_with_flags(
+            dir,
+            source_sri,
+            !hints.meta_parent_verified,
+        );
         timings.object_sidecar_read_ms = timings
             .object_sidecar_read_ms
             .saturating_add(sidecar_start.elapsed().as_millis());
         return match result {
-            Ok(digest) => Ok(Some(digest)),
+            Ok((
+                digest,
+                readonly_files,
+                clean_package_root,
+                no_optional_peers,
+                no_lifecycle_scripts,
+            )) => Ok(Some(VerifiedObjectDetails {
+                integrity: VerifiedObjectIntegrity::new_source(digest),
+                readonly_files,
+                clean_package_root,
+                no_optional_peers,
+                no_lifecycle_scripts,
+            })),
             Err(err) => {
                 if !object_has_identity(dir) {
                     let remove_start = std::time::Instant::now();
@@ -949,7 +988,30 @@ pub(crate) fn object_integrity_or_remove_with_timings(
                     dir, source_sri, timings,
                 ) {
                     Ok(Some(digest)) => {
-                        return Ok(Some(VerifiedObjectIntegrity::new_source(digest.digest)));
+                        let (
+                            readonly_files,
+                            clean_package_root,
+                            no_optional_peers,
+                            no_lifecycle_scripts,
+                        ) = if object_identity_is_in_tree(dir) {
+                            (false, false, false, false)
+                        } else {
+                            read_object_record(dir).map_or((false, false, false, false), |r| {
+                                (
+                                    r.readonly_files,
+                                    r.clean_package_root,
+                                    r.no_optional_peers,
+                                    r.no_lifecycle_scripts,
+                                )
+                            })
+                        };
+                        return Ok(Some(VerifiedObjectDetails {
+                            integrity: VerifiedObjectIntegrity::new_source(digest.digest),
+                            readonly_files,
+                            clean_package_root,
+                            no_optional_peers,
+                            no_lifecycle_scripts,
+                        }));
                     }
                     Ok(None) => {}
                     Err(migration_err) => {
@@ -995,7 +1057,31 @@ pub(crate) fn object_integrity_or_remove_with_timings(
         return Ok(None);
     }
     match verified_tree_object_integrity_or_migrate_with_timings(dir, source_sri, timings) {
-        Ok(digest) => Ok(Some(VerifiedObjectIntegrity::new_tree(digest.digest))),
+        Ok(digest) => {
+            let (readonly_files, clean_package_root, no_optional_peers, no_lifecycle_scripts) =
+                if object_identity_is_in_tree(dir) {
+                    (false, false, false, false)
+                } else {
+                    read_object_record_with_parent_check(dir, !hints.meta_parent_verified).map_or(
+                        (false, false, false, false),
+                        |r| {
+                            (
+                                r.readonly_files,
+                                r.clean_package_root,
+                                r.no_optional_peers,
+                                r.no_lifecycle_scripts,
+                            )
+                        },
+                    )
+                };
+            Ok(Some(VerifiedObjectDetails {
+                integrity: VerifiedObjectIntegrity::new_tree(digest.digest),
+                readonly_files,
+                clean_package_root,
+                no_optional_peers,
+                no_lifecycle_scripts,
+            }))
+        }
         Err(err) => {
             if source_object_lacks_tree_baseline(dir, source_sri).unwrap_or(false) {
                 return Ok(None);
@@ -1196,10 +1282,26 @@ pub(crate) fn verified_source_object_integrity(
     dir: &Path,
     source_sri: &str,
 ) -> Result<String, LpmError> {
+    verified_source_object_integrity_with_flags(dir, source_sri, true)
+        .map(|(digest, _, _, _, _)| digest)
+}
+
+fn verified_source_object_integrity_with_flags(
+    dir: &Path,
+    source_sri: &str,
+    verify_meta_parent: bool,
+) -> Result<(String, bool, bool, bool, bool), LpmError> {
     let expected = source_object_integrity(source_sri);
-    let actual = read_object_integrity(dir)?;
+    let (actual, readonly_files, clean_package_root, no_optional_peers, no_lifecycle_scripts) =
+        read_object_integrity_with_flags(dir, verify_meta_parent)?;
     if actual == expected {
-        return Ok(actual);
+        return Ok((
+            actual,
+            readonly_files,
+            clean_package_root,
+            no_optional_peers,
+            no_lifecycle_scripts,
+        ));
     }
     Err(LpmError::Store(format!(
         "virtual-store object source integrity mismatch at {}: expected {expected}, actual {actual}",
@@ -1855,12 +1957,25 @@ pub(crate) fn forget_link_tree_snapshot(dir: &Path) -> Result<bool, LpmError> {
 /// The object's policy identity: its `.lpm-object-integrity`, or, for an
 /// object whose tree holds none, its record's.
 pub(crate) fn read_object_integrity(dir: &Path) -> Result<String, LpmError> {
+    read_object_integrity_with_flags(dir, true).map(|(digest, _, _, _, _)| digest)
+}
+
+fn read_object_integrity_with_flags(
+    dir: &Path,
+    verify_meta_parent: bool,
+) -> Result<(String, bool, bool, bool, bool), LpmError> {
     let path = dir.join(OBJECT_INTEGRITY_FILENAME);
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_file() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(record) = read_object_record(dir) {
-                return Ok(record.object_integrity);
+            if let Some(record) = read_object_record_with_parent_check(dir, verify_meta_parent) {
+                return Ok((
+                    record.object_integrity,
+                    record.readonly_files,
+                    record.clean_package_root,
+                    record.no_optional_peers,
+                    record.no_lifecycle_scripts,
+                ));
             }
             return Err(LpmError::Store(format!(
                 "virtual-store object integrity sidecar is missing or not a regular file at {}",
@@ -1893,7 +2008,7 @@ pub(crate) fn read_object_integrity(dir: &Path) -> Result<String, LpmError> {
             path.display()
         )));
     }
-    Ok(digest.to_string())
+    Ok((digest.to_string(), false, false, false, false))
 }
 
 pub(crate) fn write_tree_object_integrity(dir: &Path) -> Result<TreeIntegrities, LpmError> {

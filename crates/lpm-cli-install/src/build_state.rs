@@ -411,16 +411,66 @@ pub struct SigningSecretPreparation(Option<std::thread::JoinHandle<()>>);
 
 impl SigningSecretPreparation {
     pub fn start() -> Self {
-        if !build_state_secret_is_missing() {
+        use std::sync::{Mutex, OnceLock};
+        static PREP_IN_FLIGHT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+
+        if crate::test_overrides_enabled() {
             return Self(None);
         }
+        // Resolve the target secret path synchronously on the calling thread
+        // so background creation stays bound to the caller's `LPM_HOME` and
+        // deduplication is scoped per secret path rather than process-wide.
+        let Ok(secret_path) = build_state_secret_path() else {
+            return Self(None);
+        };
+        if !matches!(
+            secret_path.symlink_metadata(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        ) {
+            return Self(None);
+        }
+        let in_flight = PREP_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
+        {
+            let mut active = in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !active.insert(secret_path.clone()) {
+                return Self(None);
+            }
+        }
+        let thread_path = secret_path.clone();
         let creation = std::thread::Builder::new()
             .name("lpm-build-state-secret".into())
-            .spawn(|| {
+            .spawn(move || {
+                struct ResetEntry {
+                    path: PathBuf,
+                }
+                impl Drop for ResetEntry {
+                    fn drop(&mut self) {
+                        if let Some(in_flight) = PREP_IN_FLIGHT.get() {
+                            in_flight
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .remove(&self.path);
+                        }
+                    }
+                }
+                let _reset = ResetEntry {
+                    path: thread_path.clone(),
+                };
                 // Signing retries the creation and reports its error.
-                let _ = get_or_create_build_state_secret();
+                let _ = get_or_create_build_state_secret_at(&thread_path, || {});
             });
-        Self(creation.ok())
+        match creation {
+            Ok(handle) => Self(Some(handle)),
+            Err(_) => {
+                in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&secret_path);
+                Self(None)
+            }
+        }
     }
 }
 
@@ -430,14 +480,6 @@ impl Drop for SigningSecretPreparation {
             let _ = creation.join();
         }
     }
-}
-
-fn build_state_secret_is_missing() -> bool {
-    if crate::test_overrides_enabled() {
-        return false;
-    }
-    build_state_secret_path()
-        .is_ok_and(|path| matches!(path.symlink_metadata(), Err(error) if error.kind() == std::io::ErrorKind::NotFound))
 }
 
 fn build_state_secret_path() -> Result<PathBuf, LpmError> {

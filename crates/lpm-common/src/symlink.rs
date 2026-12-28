@@ -36,6 +36,25 @@ pub fn create_dir_symlink_or_junction(target: &Path, link: &Path) -> std::io::Re
     create_dir_symlink_or_junction_inner(target, link)
 }
 
+/// Create a directory link from `link` pointing to `rel_target` (or an NTFS
+/// junction pointing to `abs_target` on Windows when symbolic link creation
+/// privilege is unavailable).
+pub fn create_relative_dir_symlink_or_junction(
+    rel_target: &Path,
+    abs_target: &Path,
+    link: &Path,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let _ = abs_target;
+        std::os::unix::fs::symlink(rel_target, link)
+    }
+    #[cfg(windows)]
+    {
+        create_relative_dir_symlink_or_junction_windows(rel_target, abs_target, link)
+    }
+}
+
 /// Create a filesystem symlink from `link` to `target`.
 ///
 /// - **Unix:** plain `symlink(2)` for files and directories.
@@ -736,11 +755,14 @@ fn create_symlink_inner(target: &Path, link: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
+static WINDOWS_SYMLINK_DIR_PRIVILEGE_MISSING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
 fn create_dir_symlink_or_junction_inner(target: &Path, link: &Path) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
 
     const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
-    static SYMLINK_DIR_PRIVILEGE_MISSING: AtomicBool = AtomicBool::new(false);
 
     let link = with_backslashes(link);
     let target = with_backslashes(target);
@@ -748,19 +770,46 @@ fn create_dir_symlink_or_junction_inner(target: &Path, link: &Path) -> std::io::
     let link_for_api = extended_if_long(&link)?;
     let target_for_api = extended_if_long(&abs_target)?;
 
-    if !SYMLINK_DIR_PRIVILEGE_MISSING.load(Ordering::Relaxed) {
+    if !WINDOWS_SYMLINK_DIR_PRIVILEGE_MISSING.load(Ordering::Relaxed) {
         // Try symlink_dir first — works without admin on Windows setups
         // running with Developer Mode or with the SeCreateSymbolicLink
         // privilege granted via group policy.
         match std::os::windows::fs::symlink_dir(target_for_api.as_ref(), link_for_api.as_ref()) {
             Ok(()) => return Ok(()),
             Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
-                SYMLINK_DIR_PRIVILEGE_MISSING.store(true, Ordering::Relaxed);
+                WINDOWS_SYMLINK_DIR_PRIVILEGE_MISSING.store(true, Ordering::Relaxed);
             }
             Err(_) => {}
         }
     }
     create_junction(&abs_target, link_for_api.as_ref())
+}
+
+#[cfg(windows)]
+fn create_relative_dir_symlink_or_junction_windows(
+    rel_target: &Path,
+    abs_target: &Path,
+    link: &Path,
+) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+
+    const ERROR_PRIVILEGE_NOT_HELD: i32 = 1314;
+
+    let link = with_backslashes(link);
+    let link_for_api = extended_if_long(&link)?;
+    if !WINDOWS_SYMLINK_DIR_PRIVILEGE_MISSING.load(Ordering::Relaxed) {
+        let rel = with_backslashes(rel_target);
+        match std::os::windows::fs::symlink_dir(rel.as_ref(), link_for_api.as_ref()) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.raw_os_error() == Some(ERROR_PRIVILEGE_NOT_HELD) => {
+                WINDOWS_SYMLINK_DIR_PRIVILEGE_MISSING.store(true, Ordering::Relaxed);
+            }
+            Err(_) => {}
+        }
+    }
+    let abs = with_backslashes(abs_target);
+    let abs_resolved = absolute_windows_link_target(&abs, &link)?;
+    create_junction(&abs_resolved, link_for_api.as_ref())
 }
 
 #[cfg(windows)]

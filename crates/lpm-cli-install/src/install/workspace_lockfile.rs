@@ -537,6 +537,12 @@ impl WorkspaceLockfileCoordinator {
         Ok(())
     }
 
+    pub(super) fn existing_lockfile(&self) -> Option<&lpm_lockfile::Lockfile> {
+        self.existing
+            .as_ref()
+            .map(lpm_lockfile::ValidatedLockfile::as_lockfile)
+    }
+
     pub(super) fn is_multi_importer(&self) -> bool {
         self.valid_importers.len() > 1
             || self
@@ -1117,6 +1123,8 @@ impl WorkspaceLockfileCoordinator {
                             Some(Arc::from("__prefetch_unclaimed_unshared__"))
                         }
                     };
+                    let project_scope_writes_beside_only =
+                        scopes.writes_beside_only(&instance_id, &target);
                     v2_targets.push(lpm_linker::v2::V2Target {
                         instance_id,
                         target,
@@ -1124,8 +1132,10 @@ impl WorkspaceLockfileCoordinator {
                         peer_targets: p.peer_targets.clone(),
                         source_sri,
                         project_scope,
+                        project_scope_writes_beside_only,
                         verified_object_integrity: None,
                         fresh_object: None,
+                        warm_object_hints: None,
                     });
                 }
                 let tainted = if unclaimed_unshared.is_empty() {
@@ -1568,7 +1578,7 @@ impl WorkspaceLockfileCoordinator {
     ) -> Result<WorkspaceCommitOutcome, LpmError> {
         let write_to_disk = mode != WorkspaceCommitMode::CaptureOnly;
         let capture = mode != WorkspaceCommitMode::WriteOnly;
-        let staged = self
+        let mut staged = self
             .staged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1703,15 +1713,37 @@ impl WorkspaceLockfileCoordinator {
             });
         }
 
+        let taken_importers: Vec<String> = if write_to_disk {
+            staged.keys().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let take_staged_owned =
+            |staged: &mut BTreeMap<String, Arc<lpm_lockfile::Lockfile>>| -> BTreeMap<String, lpm_lockfile::Lockfile> {
+                if write_to_disk {
+                    std::mem::take(staged)
+                        .into_iter()
+                        .map(|(importer, lockfile)| {
+                            (
+                                importer,
+                                Arc::try_unwrap(lockfile).unwrap_or_else(|arc| (*arc).clone()),
+                            )
+                        })
+                        .collect()
+                } else {
+                    staged
+                        .iter()
+                        .map(|(importer, lockfile)| (importer.clone(), lockfile.as_ref().clone()))
+                        .collect()
+                }
+            };
+
         let union = if let Some(existing) = &self.existing
             && !self.migration_pending
         {
-            let replacements = staged
-                .iter()
-                .map(|(importer, lockfile)| (importer.clone(), lockfile.as_ref().clone()))
-                .collect();
+            let staged_owned = take_staged_owned(&mut staged);
             existing
-                .upgrade_workspace_importers(&self.valid_importers, replacements)
+                .upgrade_workspace_importers(&self.valid_importers, staged_owned)
                 .map_err(lockfile_error)?
         } else {
             let mut projections = BTreeMap::new();
@@ -1738,8 +1770,8 @@ impl WorkspaceLockfileCoordinator {
                     );
                 }
             }
-            for (importer, lockfile) in staged.iter() {
-                projections.insert(importer.clone(), lockfile.as_ref().clone());
+            for (importer, lockfile) in take_staged_owned(&mut staged) {
+                projections.insert(importer, lockfile);
             }
             if projections.is_empty() {
                 return Ok(WorkspaceCommitOutcome {
@@ -1763,7 +1795,18 @@ impl WorkspaceLockfileCoordinator {
         };
 
         let mut union = union;
-        drop_unrecordable_tarball_hints(&mut union).map_err(lockfile_error)?;
+        let restore_staged = |staged: &mut BTreeMap<String, Arc<lpm_lockfile::Lockfile>>,
+                              union: &lpm_lockfile::Lockfile| {
+            for importer in &taken_importers {
+                if let Ok(projection) = union.project_importer(importer) {
+                    staged.insert(importer.clone(), Arc::new(projection));
+                }
+            }
+        };
+        if let Err(error) = drop_unrecordable_tarball_hints(&mut union) {
+            restore_staged(&mut staged, &union);
+            return Err(lockfile_error(error));
+        }
         let flags = lockfile_sync_noop_flags(&union);
         let path = self.root.join(lpm_lockfile::LOCKFILE_NAME);
         if !write_to_disk {
@@ -1779,7 +1822,10 @@ impl WorkspaceLockfileCoordinator {
                 .as_ref()
                 .is_some_and(|existing| existing.as_lockfile() == &union)
         {
-            lpm_lockfile::remove_obsolete_binary_lockfile(&path).map_err(lockfile_error)?;
+            if let Err(error) = lpm_lockfile::remove_obsolete_binary_lockfile(&path) {
+                restore_staged(&mut staged, &union);
+                return Err(lockfile_error(error));
+            }
             *self
                 .committed_sync_noop_flags
                 .lock()
@@ -1790,7 +1836,10 @@ impl WorkspaceLockfileCoordinator {
                 captured: capture.then(|| Arc::new(union)),
             });
         }
-        union.write_all(&path).map_err(lockfile_error)?;
+        if let Err(error) = union.write_all(&path) {
+            restore_staged(&mut staged, &union);
+            return Err(lockfile_error(error));
+        }
         *self
             .committed_sync_noop_flags
             .lock()
@@ -3241,9 +3290,9 @@ pub(super) fn active_workspace_projection_for_hash() -> Option<ActiveWorkspacePr
                     has_dep_node_engines,
                     stream_projection: Box::new(move |hasher: &mut sha2::Sha256| {
                         use sha2::Digest as _;
-                        let toml = lockfile.to_toml()?;
-                        hasher.update(toml.as_bytes());
-                        Ok(())
+                        lockfile.stream_to_toml(|chunk| {
+                            hasher.update(chunk);
+                        })
                     }),
                 });
             }

@@ -44,6 +44,28 @@ pub(crate) struct ObjectRecord {
     /// during the two-phase rename window before `links/<graph-key>` is visible.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) adopted_link_graph_key_digest: Option<String>,
+    /// True when every regular file in this object was extracted immutable
+    /// (`0o444`/`0o555` on Linux non-CoW, or No-Write-Data DACL on Windows NTFS)
+    /// so project-local linking can hardlink without per-file mode stats.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) readonly_files: bool,
+    /// True when the object directory holds only package files (no internal
+    /// `.lpm-*`/`.integrity` markers inside the tree) and, on macOS, already
+    /// carries `0o755` root permissions so `clonefile(2)` needs zero follow-up
+    /// `chmod` or marker `lstat`s.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) clean_package_root: bool,
+    /// True when the package's root `package.json` contains neither
+    /// `peerDependenciesMeta` nor `\u` escapes, so hidden-fallback
+    /// reconciliation can skip opening `package.json` on disk.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_optional_peers: bool,
+    /// True when the package's root `package.json` passes
+    /// `manifest_text_is_scriptless` with zero executed install phases and no
+    /// root `binding.gyp`, so `compute_blocked_packages` can skip reading
+    /// `package.json` and `stat`ing `binding.gyp` on unpatched CAS objects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_lifecycle_scripts: bool,
 }
 
 const ADOPTED_LINK_PATH_MAX_BYTES: usize = 1024;
@@ -195,7 +217,28 @@ impl ObjectRecord {
             tree_snapshot,
             adopted_link_pkg_dir: None,
             adopted_link_graph_key_digest: None,
+            readonly_files: false,
+            clean_package_root: false,
+            no_optional_peers: false,
+            no_lifecycle_scripts: false,
         }
+    }
+
+    pub(crate) fn with_materialization_flags(
+        mut self,
+        readonly_files: bool,
+        clean_package_root: bool,
+        no_optional_peers: bool,
+    ) -> Self {
+        self.readonly_files = readonly_files;
+        self.clean_package_root = clean_package_root;
+        self.no_optional_peers = no_optional_peers;
+        self
+    }
+
+    pub(crate) fn with_no_lifecycle_scripts(mut self, no_lifecycle_scripts: bool) -> Self {
+        self.no_lifecycle_scripts = no_lifecycle_scripts;
+        self
     }
 
     fn is_valid(&self) -> bool {
@@ -221,12 +264,16 @@ impl ObjectRecord {
     }
 
     /// Whether both records name the same source, policy identity and tree
-    /// content; they may differ in what they recorded about the tree's
-    /// metadata.
+    /// content, without claiming stronger immutability/cleanliness hints than
+    /// `other`.
     fn describes_same_object(&self, other: &Self) -> bool {
         self.source_sri == other.source_sri
             && self.object_integrity == other.object_integrity
             && self.tree_snapshot.content_integrity == other.tree_snapshot.content_integrity
+            && self.readonly_files == other.readonly_files
+            && (!self.clean_package_root || other.clean_package_root)
+            && (!self.no_lifecycle_scripts || other.no_lifecycle_scripts)
+            && (!self.no_optional_peers || other.no_optional_peers)
     }
 
     fn to_bytes(&self) -> Result<Vec<u8>, LpmError> {
@@ -270,8 +317,18 @@ pub(crate) fn has_object_record(object_dir: &Path) -> bool {
 /// trusted: unreadable, oversized, malformed, from another schema, or
 /// holding values no store writer produces.
 pub(crate) fn read_object_record(object_dir: &Path) -> Option<ObjectRecord> {
+    read_object_record_with_parent_check(object_dir, true)
+}
+
+/// Like [`read_object_record`], allowing a validation batch that has already
+/// verified `objects/.lpm-object-meta` is a real non-symlink directory to skip
+/// repeating that parent `lstat` on every object.
+pub(crate) fn read_object_record_with_parent_check(
+    object_dir: &Path,
+    verify_parent: bool,
+) -> Option<ObjectRecord> {
     let path = object_record_path(object_dir).ok()?;
-    if !parent_is_real_dir(&path) {
+    if verify_parent && !parent_is_real_dir(&path) {
         return None;
     }
     let text = match lpm_common::read_text_file_capped_nofollow(&path, OBJECT_RECORD_MAX_BYTES) {
@@ -304,12 +361,53 @@ pub(crate) fn read_object_record(object_dir: &Path) -> Option<ObjectRecord> {
     }
 }
 
-/// On-disk file identity for an object record, used to verify via a single
-/// `lstat` that an exclusively created or recently replaced record file has
-/// not been removed or replaced (even across inode reuse on ext4).
+/// Captured directory identity for an exclusively owned staging directory
+/// (`tmp_dir`), taken before same-parent `rename(tmp_dir, object_dir)` so
+/// [`RecordFileIdentity`] can never accidentally bind a concurrent `--force`
+/// winner's replacement directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapturedObjectDirIdentity {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(windows)]
+    identity: lpm_common::FileIdentity,
+}
+
+impl CapturedObjectDirIdentity {
+    pub(crate) fn capture(dir: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::symlink_metadata(dir).ok()?;
+            if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+                return None;
+            }
+            Some(Self {
+                dev_ino: (meta.dev(), meta.ino()),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let stamp = lpm_common::windows_dir_stamp_from_path(dir)?;
+            Some(Self {
+                identity: stamp.identity,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = dir;
+            None
+        }
+    }
+}
+
+/// On-disk file identity for an object record (and optionally its published
+/// object directory), used to verify via `lstat` that an exclusively created or
+/// recently replaced record file and its object directory have not been removed
+/// or replaced (even across inode reuse on ext4 or concurrent `--force` swaps).
 /// Intentionally excludes `ctime` because hard-linking/unlinking updates it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RecordFileIdentity {
+pub struct RecordFileIdentity {
     #[cfg(unix)]
     dev: u64,
     #[cfg(unix)]
@@ -320,6 +418,16 @@ pub(crate) struct RecordFileIdentity {
     mtime_secs: i64,
     #[cfg(unix)]
     mtime_nanos: i64,
+    #[cfg(unix)]
+    dir_dev_ino: Option<(u64, u64)>,
+    #[cfg(windows)]
+    identity: lpm_common::FileIdentity,
+    #[cfg(windows)]
+    size: u64,
+    #[cfg(windows)]
+    mtime_ns: u64,
+    #[cfg(windows)]
+    dir_identity: Option<lpm_common::FileIdentity>,
 }
 
 impl RecordFileIdentity {
@@ -332,6 +440,7 @@ impl RecordFileIdentity {
             size: meta.len(),
             mtime_secs: meta.mtime(),
             mtime_nanos: meta.mtime_nsec(),
+            dir_dev_ino: None,
         }
     }
 
@@ -344,10 +453,82 @@ impl RecordFileIdentity {
             size: meta.len(),
             mtime_secs: meta.mtime(),
             mtime_nanos: meta.mtime_nsec(),
+            dir_dev_ino: None,
         }
     }
 
-    pub(crate) fn matches_object_dir(&self, object_dir: &Path) -> bool {
+    #[cfg(windows)]
+    fn from_windows_stamp(stamp: lpm_common::WindowsFileStamp) -> Self {
+        Self {
+            identity: stamp.identity,
+            size: stamp.len,
+            mtime_ns: stamp.mtime_ns,
+            dir_identity: None,
+        }
+    }
+
+    /// Bind this record identity to the pre-rename directory identity captured
+    /// from the exclusively owned staging directory (`tmp_dir`) before
+    /// `rename(tmp_dir, object_dir)`.
+    pub(crate) fn with_captured_dir(
+        mut self,
+        captured: Option<CapturedObjectDirIdentity>,
+    ) -> Option<Self> {
+        let captured = captured?;
+        #[cfg(unix)]
+        {
+            self.dir_dev_ino = Some(captured.dev_ino);
+            Some(self)
+        }
+        #[cfg(windows)]
+        {
+            self.dir_identity = Some(captured.identity);
+            Some(self)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = captured;
+            None
+        }
+    }
+
+    /// Re-inspect `path` after the write handle has closed so Windows NTFS's
+    /// `IRP_MJ_CLEANUP` `LastWriteTime` settlement is captured without losing
+    /// identity verification against concurrent replacement.
+    #[cfg(windows)]
+    fn settle_after_close(self, path: &Path) -> Option<Self> {
+        if !parent_is_real_dir(path) {
+            return None;
+        }
+        let mut post =
+            Self::from_windows_stamp(lpm_common::windows_regular_file_stamp_from_path(path)?);
+        post.dir_identity = self.dir_identity;
+        (post.identity == self.identity && post.size == self.size && post.mtime_ns >= self.mtime_ns)
+            .then_some(post)
+    }
+
+    pub fn matches_object_dir(&self, object_dir: &Path) -> bool {
+        #[cfg(unix)]
+        if let Some((expected_dev, expected_ino)) = self.dir_dev_ino {
+            use std::os::unix::fs::MetadataExt as _;
+            let dir_ok = std::fs::symlink_metadata(object_dir).is_ok_and(|meta| {
+                meta.is_dir()
+                    && !lpm_common::is_symlink_or_junction(&meta)
+                    && meta.dev() == expected_dev
+                    && meta.ino() == expected_ino
+            });
+            if !dir_ok {
+                return false;
+            }
+        }
+        #[cfg(windows)]
+        if let Some(expected_dir_id) = self.dir_identity {
+            let dir_ok = lpm_common::windows_dir_stamp_from_path(object_dir)
+                .is_some_and(|stamp| stamp.identity == expected_dir_id);
+            if !dir_ok {
+                return false;
+            }
+        }
         object_record_path(object_dir).is_ok_and(|path| self.matches_path(&path))
     }
 
@@ -356,10 +537,27 @@ impl RecordFileIdentity {
         {
             parent_is_real_dir(path)
                 && std::fs::symlink_metadata(path).is_ok_and(|meta| {
-                    meta.file_type().is_file() && Self::from_std_metadata(&meta) == *self
+                    if !meta.file_type().is_file() {
+                        return false;
+                    }
+                    let current = Self::from_std_metadata(&meta);
+                    current.dev == self.dev
+                        && current.ino == self.ino
+                        && current.size == self.size
+                        && current.mtime_secs == self.mtime_secs
+                        && current.mtime_nanos == self.mtime_nanos
                 })
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            parent_is_real_dir(path)
+                && lpm_common::windows_regular_file_stamp_from_path(path).is_some_and(|stamp| {
+                    stamp.identity == self.identity
+                        && stamp.len == self.size
+                        && stamp.mtime_ns == self.mtime_ns
+                })
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             false
@@ -747,12 +945,115 @@ fn ensure_record_dir(record_path: &Path) -> Result<(), LpmError> {
     })
 }
 
+#[cfg(unix)]
+type RecordDirCache =
+    std::sync::Mutex<Vec<(PathBuf, (u64, u64), std::sync::Arc<cap_std::fs::Dir>)>>;
+
+#[cfg(unix)]
+fn record_dir_cache() -> &'static RecordDirCache {
+    use std::sync::{Mutex, OnceLock};
+    static DIR_CACHE: OnceLock<RecordDirCache> = OnceLock::new();
+    DIR_CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+#[cfg(unix)]
+fn unix_dir_dev_ino(dir: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "object record metadata dir is not a real directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn cached_record_dir(
+    dir: &Path,
+) -> std::io::Result<((u64, u64), std::sync::Arc<cap_std::fs::Dir>)> {
+    use std::sync::Arc;
+    let current_id = unix_dir_dev_ino(dir)?;
+    let cache = record_dir_cache();
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .find(|(cached_path, cached_id, _)| cached_path == dir && *cached_id == current_id)
+        .map(|(_, _, handle)| Arc::clone(handle))
+    {
+        return Ok((current_id, hit));
+    }
+    open_record_dir_fresh(dir)
+}
+
+#[cfg(unix)]
+fn open_record_dir_fresh(
+    dir: &Path,
+) -> std::io::Result<((u64, u64), std::sync::Arc<cap_std::fs::Dir>)> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    use std::sync::Arc;
+    // Open with O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC so we never follow a
+    // final-component symlink, and derive `(dev, ino)` directly from `fstat`
+    // on the opened descriptor so a concurrent rename can never poison the
+    // cache by pairing path A's identity with fd B.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "object record metadata dir is not a real directory: {}",
+                dir.display()
+            ),
+        ));
+    }
+    let opened_id = (meta.dev(), meta.ino());
+    let opened = Arc::new(cap_std::fs::Dir::from_std_file(file));
+    let mut guard = record_dir_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, existing_id, existing)) = guard
+        .iter_mut()
+        .find(|(cached_path, _, _)| cached_path == dir)
+    {
+        *existing_id = opened_id;
+        *existing = Arc::clone(&opened);
+    } else {
+        if guard.len() >= 8 {
+            guard.remove(0);
+        }
+        guard.push((dir.to_path_buf(), opened_id, Arc::clone(&opened)));
+    }
+    Ok((opened_id, opened))
+}
+
+#[cfg(unix)]
+fn evict_cached_record_dir(dir: &Path) {
+    record_dir_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(cached_path, _, _)| cached_path != dir);
+}
+
+#[cfg(unix)]
+fn is_stale_dirfd_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESTALE)
+}
+
 /// Creates the record at `path` with its full contents, never replacing an
 /// entry there (`AlreadyExists`): it appears complete or not at all, so a
 /// crash leaves no empty record, and a failed write never removes a record
 /// another publisher put in its place.
 fn create_record(path: &Path, bytes: &[u8]) -> std::io::Result<Option<RecordFileIdentity>> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+    let (Some(dir_path), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
@@ -761,35 +1062,91 @@ fn create_record(path: &Path, bytes: &[u8]) -> std::io::Result<Option<RecordFile
             ),
         ));
     };
-    let dir = cap_std::fs::Dir::open_ambient_dir(dir, cap_std::ambient_authority())?;
-    #[cfg(unix)]
-    let mut created_identity: Option<RecordFileIdentity> = None;
-    #[cfg(not(unix))]
-    let created_identity: Option<RecordFileIdentity> = None;
-    match lpm_common::atomic_write::create_file_atomic_in_dir_with_options(
-        &dir,
-        name,
-        lpm_common::atomic_write::AtomicWriteOptions::new(),
-        |file| {
-            file.write_all(bytes)?;
-            #[cfg(unix)]
-            if let Ok(meta) = file.metadata() {
-                created_identity = Some(RecordFileIdentity::from_cap_metadata(&meta));
+    let attempt = |dir: &cap_std::fs::Dir| -> std::io::Result<Option<RecordFileIdentity>> {
+        #[cfg(any(unix, windows))]
+        let mut created_identity: Option<RecordFileIdentity> = None;
+        #[cfg(not(any(unix, windows)))]
+        let created_identity: Option<RecordFileIdentity> = None;
+        match lpm_common::atomic_write::create_file_atomic_in_dir_with_options_ex(
+            dir,
+            name,
+            lpm_common::atomic_write::AtomicWriteOptions::new(),
+            |file| {
+                file.write_all(bytes)?;
+                #[cfg(unix)]
+                if let Ok(meta) = file.metadata() {
+                    created_identity = Some(RecordFileIdentity::from_cap_metadata(&meta));
+                }
+                #[cfg(windows)]
+                if let Some(stamp) = lpm_common::windows_regular_file_stamp_from_cap_file(file) {
+                    created_identity = Some(RecordFileIdentity::from_windows_stamp(stamp));
+                }
+                Ok::<(), std::io::Error>(())
+            },
+        )? {
+            Some(((), inode_preserved)) => {
+                // On Unix, when `rename_without_replacing` or `hard_link`
+                // succeeded, `path` carries the exact temp inode whose
+                // `fstat` we just captured — skipping 2 extra `lstat`s. Only
+                // the `copy_into_new_file` fallback changes the inode.
+                // On Windows NTFS, `IRP_MJ_CLEANUP` can bump `LastWriteTime`
+                // when the write handle closes, so settle the post-close stamp
+                // when file identity and size still match.
+                #[cfg(unix)]
+                let created_identity = if inode_preserved {
+                    created_identity
+                } else {
+                    created_identity.filter(|id| id.matches_path(path))
+                };
+                #[cfg(windows)]
+                let created_identity = {
+                    let _ = inode_preserved;
+                    created_identity.and_then(|id| id.settle_after_close(path))
+                };
+                #[cfg(not(any(unix, windows)))]
+                let _ = inode_preserved;
+                Ok(created_identity)
             }
-            Ok::<(), std::io::Error>(())
-        },
-    )? {
-        Some(()) => {
-            // On Unix filesystems where `create_file_atomic_in_dir_with_options`
-            // falls back to `copy_into_new_file`, the destination receives a new
-            // inode; clear `created_identity` if it does not match `path` so
-            // callers safely fall back to full settlement rather than pinning a
-            // stale temp inode.
-            #[cfg(unix)]
-            let created_identity = created_identity.filter(|id| id.matches_path(path));
-            Ok(created_identity)
+            None => Err(std::io::ErrorKind::AlreadyExists.into()),
         }
-        None => Err(std::io::ErrorKind::AlreadyExists.into()),
+    };
+    #[cfg(unix)]
+    {
+        let (dir_id, dir) = cached_record_dir(dir_path)?;
+        match attempt(&dir) {
+            Ok(id) => {
+                // Re-verify `dir_path` still resolves to the exact `(dev, ino)`
+                // we wrote into; if `.lpm-object-meta` was replaced mid-call,
+                // evict and retry once against the current directory.
+                if unix_dir_dev_ino(dir_path).ok() == Some(dir_id) {
+                    Ok(id)
+                } else {
+                    evict_cached_record_dir(dir_path);
+                    let (_fresh_id, fresh) = open_record_dir_fresh(dir_path)?;
+                    attempt(&fresh)
+                }
+            }
+            Err(err)
+                if is_stale_dirfd_error(&err)
+                    || (err.kind() == std::io::ErrorKind::AlreadyExists
+                        && unix_dir_dev_ino(dir_path).ok() != Some(dir_id)) =>
+            {
+                // Directory may have been removed or replaced at the same path
+                // (e.g. store clean or NFS ESTALE); evict and retry once fresh.
+                evict_cached_record_dir(dir_path);
+                let (_fresh_id, fresh) = open_record_dir_fresh(dir_path)?;
+                attempt(&fresh)
+            }
+            other => other,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // Never pin open directory HANDLEs in a global static on Windows: an
+        // open handle prevents `remove_dir_all` / `TempDir` deletion with
+        // `ERROR_DIR_NOT_EMPTY` / `STATUS_DELETE_PENDING`.
+        let dir = cap_std::fs::Dir::open_ambient_dir(dir_path, cap_std::ambient_authority())?;
+        attempt(&dir)
     }
 }
 
@@ -814,9 +1171,9 @@ fn replace_record_bytes_with_identity(
     path: &Path,
     bytes: &[u8],
 ) -> Result<Option<RecordFileIdentity>, LpmError> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let mut replaced_identity: Option<RecordFileIdentity> = None;
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     let replaced_identity: Option<RecordFileIdentity> = None;
     lpm_common::atomic_write::write_file_atomic_with(
         path,
@@ -827,6 +1184,10 @@ fn replace_record_bytes_with_identity(
             if let Ok(meta) = file.metadata() {
                 replaced_identity = Some(RecordFileIdentity::from_std_metadata(&meta));
             }
+            #[cfg(windows)]
+            if let Some(stamp) = lpm_common::windows_regular_file_stamp_from_open_file(file) {
+                replaced_identity = Some(RecordFileIdentity::from_windows_stamp(stamp));
+            }
             Ok::<(), std::io::Error>(())
         },
     )
@@ -836,6 +1197,8 @@ fn replace_record_bytes_with_identity(
             path.display()
         ))
     })?;
+    #[cfg(windows)]
+    let replaced_identity = replaced_identity.and_then(|id| id.settle_after_close(path));
     Ok(replaced_identity)
 }
 

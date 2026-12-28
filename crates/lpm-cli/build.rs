@@ -27,6 +27,34 @@ fn main() {
             for dll in ["userenv.dll", "mpr.dll", "shell32.dll"] {
                 println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{dll}");
             }
+            if let Ok(out_dir) = std::env::var("OUT_DIR") {
+                let manifest_path = std::path::PathBuf::from(out_dir).join("lpm-cli.manifest");
+                const MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"#;
+                std::fs::write(&manifest_path, MANIFEST_XML).expect(
+                    "failed to write Windows longPathAware application manifest to OUT_DIR",
+                );
+                println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+                println!("cargo:rustc-link-arg-bins=/MANIFESTUAC:NO");
+                println!(
+                    "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+                    manifest_path.display()
+                );
+            }
             println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
         } else {
             println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608");

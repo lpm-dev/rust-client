@@ -13,6 +13,17 @@ pub(super) type FetchExtractLimiter = Option<Arc<FetchExtractCapacity>>;
 pub(super) struct FetchExtractCapacity {
     semaphore: Arc<tokio::sync::Semaphore>,
     permits: usize,
+    /// Bounds how many `AdaptiveDownloadedTarball::InMemory` downloads may
+    /// queue waiting for an extract permit so 48 concurrent downloads never
+    /// overflow the in-memory tarball budget and spill to `TMPDIR`.
+    ready_in_memory_extract_slots: Arc<tokio::sync::Semaphore>,
+    /// Bounds concurrent post-extract `run_inline_project_link` calls so
+    /// releasing `extract_permit` early cannot saturate Tokio's blocking pool
+    /// when APFS/Btrfs `VolumePopulatePermit` is contended.
+    inline_link_slots: Arc<tokio::sync::Semaphore>,
+    /// Ensures at most one critical-path streaming extraction pins a
+    /// supplemental permit when `permits == 4` and 2 streaming lanes are active.
+    critical_stream_pinned: Arc<std::sync::atomic::AtomicBool>,
     ready_files: Option<Arc<ReadyFileAdmission>>,
     contention: Arc<ExtractContention>,
     #[cfg(test)]
@@ -98,9 +109,17 @@ impl FetchExtractCapacity {
                     Arc::clone(&contention),
                 ))
             });
+        let ready_in_memory_extract_slots = Arc::new(tokio::sync::Semaphore::new(
+            permits.saturating_mul(2).max(2),
+        ));
+        let inline_link_slots = Arc::new(tokio::sync::Semaphore::new(permits.clamp(2, 4)));
+        let critical_stream_pinned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
             semaphore,
             permits,
+            ready_in_memory_extract_slots,
+            inline_link_slots,
+            critical_stream_pinned,
             ready_files,
             contention,
             #[cfg(test)]
@@ -141,7 +160,7 @@ impl FetchExtractCapacity {
 }
 
 pub(super) const DEFAULT_V2_STREAMING_CONCURRENCY: usize = 2;
-pub(super) const STREAMING_V2_ROLLING_MIN_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const STREAMING_V2_ROLLING_MIN_BYTES: u64 = 48 * 1024 * 1024;
 
 pub(super) struct V2StreamingSlotGuard {
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -155,7 +174,13 @@ pub(super) struct V2StreamingLane {
 
 impl Default for V2StreamingLane {
     fn default() -> Self {
-        let slots = if lpm_common::resources::effective_cpu_count() <= 4 {
+        const ONE_GIB: u64 = 1024 * 1024 * 1024;
+        // Allow 2 concurrent direct-streaming slots on >1 GiB hosts so both
+        // `next` and `@next/swc` stream directly without allocating a ~96 MiB
+        // `SystemBuffer` mmap on 4-vCPU runners.
+        let slots = if lpm_common::resources::effective_memory_limit_bytes()
+            .is_some_and(|bytes| bytes <= ONE_GIB)
+        {
             1
         } else {
             DEFAULT_V2_STREAMING_CONCURRENCY
@@ -433,6 +458,17 @@ impl FetchCoordinator {
             return;
         }
         let (source_sri, mut reusable) = extracted.into_reusable();
+        if !store
+            .paths()
+            .object_dir(&source_sri)
+            .is_ok_and(|expected| expected == resolved_dir)
+        {
+            // Redirected away from canonical `objects/<sri>` (e.g. adopted
+            // link dir): never carry `published_record_identity` / `readonly_files`
+            // shortcuts onto a non-object path (DECISIONS.md #10).
+            reusable.published_record_identity = None;
+            reusable.readonly_files = false;
+        }
         reusable.path = resolved_dir;
         self.fresh_v2_objects.insert(
             (
@@ -515,9 +551,21 @@ impl FetchCoordinator {
             && std::fs::symlink_metadata(&resolved)
                 .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
         {
+            let is_canonical_object_dir = store
+                .paths()
+                .object_dir(source_sri)
+                .is_ok_and(|expected| expected == resolved);
             reusable.path = resolved.clone();
+            if !is_canonical_object_dir {
+                reusable.published_record_identity = None;
+                reusable.readonly_files = false;
+            }
             if let Some(mut entry) = self.fresh_v2_objects.get_mut(&key) {
                 entry.path = resolved;
+                if !is_canonical_object_dir {
+                    entry.published_record_identity = None;
+                    entry.readonly_files = false;
+                }
             }
             return Some(reusable);
         }
@@ -759,6 +807,7 @@ struct SupplementalLease {
 /// it takes free ones up to its weight, gives them all back whenever an
 /// ordinary extract waits, takes them again once none does, and drops them
 /// for good when the lease ends.
+#[cfg(test)]
 async fn await_v2_streaming_extract_task<T, E>(
     task: impl std::future::Future<Output = Result<T, E>>,
     supplemental_permit: Option<LeasedExtractPermit>,
@@ -767,6 +816,27 @@ async fn await_v2_streaming_extract_task<T, E>(
     lease_started_at: std::time::Instant,
     lease: std::time::Duration,
 ) -> (Result<T, E>, SupplementalLease) {
+    await_v2_streaming_extract_task_with_done(
+        task,
+        supplemental_permit,
+        limiter,
+        missing_supplemental,
+        lease_started_at,
+        lease,
+        None,
+    )
+    .await
+}
+
+async fn await_v2_streaming_extract_task_with_done<T, E>(
+    task: impl std::future::Future<Output = Result<T, E>>,
+    supplemental_permit: Option<LeasedExtractPermit>,
+    limiter: FetchExtractLimiter,
+    missing_supplemental: usize,
+    lease_started_at: std::time::Instant,
+    lease: std::time::Duration,
+    mut extract_done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> (Result<T, E>, SupplementalLease) {
     tokio::pin!(task);
     let mut outcome = SupplementalLease::default();
     let initial = supplemental_permit
@@ -774,6 +844,7 @@ async fn await_v2_streaming_extract_task<T, E>(
         .map_or(0, |supplemental| supplemental.permit.num_permits());
     let wanted = initial.saturating_add(missing_supplemental);
     let Some(limiter) = limiter.filter(|_| wanted > 0) else {
+        drop(extract_done_rx);
         return (task.await, outcome);
     };
     let mut held: Vec<tokio::sync::OwnedSemaphorePermit> =
@@ -805,6 +876,7 @@ async fn await_v2_streaming_extract_task<T, E>(
         Finished(Result<T, E>),
         Yielded,
         LeaseOver,
+        ExtractDone,
     }
     loop {
         // Every exit leaves this block first, so a queued upgrade is dropped
@@ -813,9 +885,21 @@ async fn await_v2_streaming_extract_task<T, E>(
             let wants_more = held_count < wanted;
             let acquire = Arc::clone(&limiter.semaphore).acquire_owned();
             tokio::pin!(acquire);
+            let wait_extract_done = async {
+                match extract_done_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
             tokio::select! {
                 biased;
                 result = &mut task => break Step::Finished(result),
+                () = wait_extract_done => {
+                    extract_done_rx = None;
+                    break Step::ExtractDone;
+                }
                 () = limiter.contention.contended() => {
                     if held_count > 0 {
                         outcome.yields += 1;
@@ -845,12 +929,21 @@ async fn await_v2_streaming_extract_task<T, E>(
         );
         match step {
             Step::Finished(result) => return (result, outcome),
-            Step::LeaseOver => return (task.await, outcome),
+            Step::LeaseOver | Step::ExtractDone => return (task.await, outcome),
             Step::Yielded => {}
         }
+        let wait_extract_done = async {
+            match extract_done_rx.as_mut() {
+                Some(rx) => {
+                    let _ = rx.await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             result = &mut task => return (result, outcome),
+            () = wait_extract_done => return (task.await, outcome),
             () = &mut deadline => return (task.await, outcome),
             () = limiter.contention.cleared() => {}
         }
@@ -1013,12 +1106,20 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) slow_package_timings: &'a mut SlowPackageTimings,
     pub(super) linker_mode: lpm_linker::LinkerMode,
     pub(super) compatibility_bin_names: &'a [String],
+    pub(super) defer_script_detach: bool,
+    pub(super) defer_hidden_fallback: bool,
+    pub(super) omit_policy_is_default: bool,
+    pub(super) strict_peer_dependencies: bool,
+    pub(super) removed_peers_empty: bool,
+    pub(super) allow_unify_under_security_gates: bool,
+    pub(super) workspace_member_names: &'a HashSet<String>,
 }
 
 pub(super) struct OnlineFetchPhaseResult {
     pub(super) packages: Vec<InstallPackage>,
     pub(super) packages_for_lockfile: Option<Vec<InstallPackage>>,
     pub(super) link_targets: Vec<Arc<LinkTarget>>,
+    pub(super) unified_optional_peer_ids: HashSet<lpm_common::PackageInstanceId>,
     pub(super) event_driven_link: bool,
     pub(super) event_link_handles: Vec<LinkHandle>,
     pub(super) v2_mode: bool,
@@ -1281,6 +1382,13 @@ pub(super) async fn run_online_fetch_phase(
         slow_package_timings,
         linker_mode,
         compatibility_bin_names,
+        defer_script_detach,
+        defer_hidden_fallback,
+        omit_policy_is_default,
+        strict_peer_dependencies,
+        removed_peers_empty,
+        allow_unify_under_security_gates,
+        workspace_member_names,
     } = input;
     let mut spec_stats = SpeculativeStats::default();
     let mut walker_summary_final: Option<lpm_resolver::WalkerSummary> = None;
@@ -1448,6 +1556,77 @@ pub(super) async fn run_online_fetch_phase(
         }
     }
 
+    // Event-driven link mode runs per-package work inside the fetch pipeline,
+    // parallel with sibling tarball downloads, then runs final project wiring
+    // as one batch. `LPM_SERIAL_LINK=1` reverts to the single-shot
+    // `link_packages` path.
+    let serial_link = defer_link_for_peer_validation
+        || !current_patches.is_empty()
+        || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
+    let v2_mode = store_v2_handle.is_some();
+    let strict_hoist =
+        crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir);
+    let isolate_for_strict_hoist =
+        crate::linker_config::member_strict_hoist_differs_from_workspace_root(
+            project_dir,
+            strict_hoist,
+            global_config,
+        );
+    let provenance_or_cooldown_active =
+        (!allow_new && release_age_strict && effective_min_age_secs > 0)
+            || trust_policy.trust_policy().is_no_downgrade()
+            || crate::provenance_fetch::VerificationScope::from_config(
+                global_config.get_sigstore_scope().as_deref(),
+            )
+            .is_ok_and(|scope| scope.verifies_all())
+            || crate::provenance_fetch::AvailabilityMode::from_config(
+                global_config.get_sigstore_availability().as_deref(),
+            )
+            .is_ok_and(|mode| mode.is_strict())
+            || matches!(
+                &super::linking::cached_security_policy(policy_project_dir).trusted_dependencies,
+                lpm_workspace::TrustedDependencies::Rich(map) if !map.is_empty()
+            );
+    let can_unify_optional_peers = v2_mode
+        && !serial_link
+        && !strict_hoist
+        && !isolate_for_strict_hoist
+        && omit_policy_is_default
+        && !strict_peer_dependencies
+        && removed_peers_empty
+        && allow_unify_under_security_gates
+        && !provenance_or_cooldown_active
+        && (!used_lockfile || lockfile_peer_context_authoritative)
+        && lpm_linker::v2::resolve_virtual_store_root(project_dir).1
+        && packages.iter().all(|p| {
+            p.instance_id.is_some()
+                && (!matches!(
+                    p.source_kind(),
+                    Ok(lpm_lockfile::Source::Registry { .. }
+                        | lpm_lockfile::Source::Tarball { .. }
+                        | lpm_lockfile::Source::Git { .. })
+                ) || p.integrity.as_deref().is_some_and(names_stored_object))
+        });
+    let applied_optional_peer_unification = if can_unify_optional_peers
+        && let Some(index) = workspace_coordinator
+            .as_ref()
+            .and_then(|coordinator| coordinator.optional_peer_index())
+    {
+        index.apply_to_importer(
+            project_dir,
+            &mut packages,
+            &mut packages_for_lockfile,
+            workspace_member_names,
+        )
+    } else {
+        super::optional_peer_unification::AppliedOptionalPeerUnification::default()
+    };
+    let unified_optional_peer_ids = applied_optional_peer_unification.injected_provider_ids;
+    let unified_optional_peer_edges = applied_optional_peer_unification.injected_consumer_edges;
+    let original_link_target_len = packages
+        .len()
+        .saturating_sub(unified_optional_peer_ids.len());
+
     // Build link targets up front so the event-driven path can start
     // per-package linking as each tarball lands.
     // `LinkTarget` fields don't depend on fetch completion — just on
@@ -1498,20 +1677,11 @@ pub(super) async fn run_online_fetch_phase(
     if store_v2_handle.is_some() {
         super::linking::apply_pnpm_public_hoist_patterns_to_link_targets(
             policy_project_dir,
-            &mut link_targets,
+            &mut link_targets[..original_link_target_len],
             self_package_name,
         );
     }
 
-    // Event-driven link mode runs per-package work inside the fetch pipeline,
-    // parallel with sibling tarball downloads, then runs final project wiring
-    // as one batch. `LPM_SERIAL_LINK=1` reverts to the single-shot
-    // `link_packages` path. The hoisted linker uses the serial path because
-    // it has a different layout model.
-    let serial_link = defer_link_for_peer_validation
-        || !current_patches.is_empty()
-        || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
-    let v2_mode = store_v2_handle.is_some();
     if let Some(store_v2) = store_v2_handle.as_ref() {
         fetch_stage_timings.local_source_count +=
             populate_local_folder_objects(project_dir, &link_targets, store_v2).await?;
@@ -1571,8 +1741,11 @@ pub(super) async fn run_online_fetch_phase(
                         peer_targets: p.peer_targets.clone(),
                         source_sri: sri.to_string(),
                         project_scope: scopes.scope(&instance_id, lt)?,
+                        project_scope_writes_beside_only: scopes
+                            .writes_beside_only(&instance_id, lt),
                         verified_object_integrity: None,
                         fresh_object: None,
+                        warm_object_hints: None,
                     }),
                     _ => {
                         all_have_sri = false;
@@ -1588,8 +1761,11 @@ pub(super) async fn run_online_fetch_phase(
                         peer_targets: p.peer_targets.clone(),
                         source_sri: local_source_sri_for_target(lt),
                         project_scope: scopes.scope(&instance_id, lt)?,
+                        project_scope_writes_beside_only: scopes
+                            .writes_beside_only(&instance_id, lt),
                         verified_object_integrity: None,
                         fresh_object: None,
+                        warm_object_hints: None,
                     });
                 }
             }
@@ -1638,15 +1814,6 @@ pub(super) async fn run_online_fetch_phase(
         let compat_bins = compatibility_bin_names.to_vec();
         let coordinator_bg = workspace_coordinator.clone();
         let target_platform = lpm_common::platform::TargetPlatform::effective();
-        let strict_hoist =
-            crate::linker_config::resolve_effective_strict_hoist_for_project(&project_dir_buf);
-        let global_cfg = lpm_cli_config::GlobalConfig::load();
-        let isolate_for_strict_hoist =
-            crate::linker_config::member_strict_hoist_differs_from_workspace_root(
-                &project_dir_buf,
-                strict_hoist,
-                &global_cfg,
-            );
         let allow_trust_local_store = !force;
         let defer_store_pruning = crate::commands::install::in_recursive_install();
         let plan = tokio::task::spawn_blocking(move || {
@@ -1692,11 +1859,30 @@ pub(super) async fn run_online_fetch_phase(
                         &plan.virtual_store_root,
                         plan.is_shared_workspace_store,
                     );
-                Ok::<_, LpmError>(
-                    plan.with_strict_hoist(strict_hoist)
-                        .with_trust_existing_local_store(trust_local_store)
-                        .with_deferred_store_pruning(defer_store_pruning),
-                )
+                let (single_flight_shared, shared_created_fresh, shared_store_index) =
+                    if plan.is_shared_workspace_store
+                        && let Some(coordinator) = coordinator_bg.as_deref()
+                    {
+                        (
+                            true,
+                            coordinator
+                                .is_shared_virtual_store_created_fresh(&plan.virtual_store_root),
+                            Some(coordinator.shared_store_index_for(&plan.virtual_store_root)),
+                        )
+                    } else {
+                        (false, false, None)
+                    };
+                let mut plan = plan
+                    .with_strict_hoist(strict_hoist)
+                    .with_trust_existing_local_store(trust_local_store)
+                    .with_deferred_store_pruning(defer_store_pruning)
+                    .with_defer_script_detach(defer_script_detach)
+                    .with_defer_hidden_fallback(defer_hidden_fallback)
+                    .with_shared_store_direct_stage(single_flight_shared, shared_created_fresh);
+                if let Some(shared_index) = shared_store_index {
+                    plan = plan.with_shared_store_index(shared_index);
+                }
+                Ok::<_, LpmError>(plan)
             })
         })
         .await
@@ -1763,26 +1949,32 @@ pub(super) async fn run_online_fetch_phase(
                 }
             }
         }
-        let probe_targets: Vec<Arc<lpm_linker::v2::V2Target>> = packages
-            .iter()
-            .filter(|p| {
-                p.instance_id
-                    .is_none_or(|id| !warm_link_hits.contains_key(&id))
-                    && !matches!(
-                        p.source_kind(),
-                        Ok(lpm_lockfile::Source::Directory { .. })
-                            | Ok(lpm_lockfile::Source::Link { .. })
-                    )
-                    && !matches!(
-                        p.source_kind(),
-                        Ok(lpm_lockfile::Source::Tarball { url }) if url.starts_with("file:")
-                    )
-            })
-            .filter_map(|p| {
-                p.instance_id
-                    .and_then(|id| v2_target_by_instance.get(&id).cloned())
-            })
-            .collect();
+        let probe_targets: Vec<Arc<lpm_linker::v2::V2Target>> = if !plan.trust_existing_local_store
+            || store_v2.security_analysis_policy().is_enabled()
+        {
+            Vec::new()
+        } else {
+            packages
+                .iter()
+                .filter(|p| {
+                    p.instance_id
+                        .is_none_or(|id| !warm_link_hits.contains_key(&id))
+                        && !matches!(
+                            p.source_kind(),
+                            Ok(lpm_lockfile::Source::Directory { .. })
+                                | Ok(lpm_lockfile::Source::Link { .. })
+                        )
+                        && !matches!(
+                            p.source_kind(),
+                            Ok(lpm_lockfile::Source::Tarball { url }) if url.starts_with("file:")
+                        )
+                })
+                .filter_map(|p| {
+                    p.instance_id
+                        .and_then(|id| v2_target_by_instance.get(&id).cloned())
+                })
+                .collect()
+        };
         if !probe_targets.is_empty() {
             let store_v2_bg = std::sync::Arc::clone(store_v2);
             let plan_bg = std::sync::Arc::clone(plan);
@@ -1793,6 +1985,13 @@ pub(super) async fn run_online_fetch_phase(
                 Option<(lpm_common::PackageInstanceId, V2LinkTaskResult)>,
                 LpmError,
             > {
+                // Targets that may require detaching previously hardlinked
+                // writes-beside files must go through the tracked link path so
+                // an aborted workspace member can never leave an untracked
+                // `spawn_blocking` probe mutating `.lpm/` during rollback.
+                if plan_ref.requires_reuse_detach(target) {
+                    return Ok(None);
+                }
                 match lpm_linker::v2::link_v2_try_warm_hit(plan_ref, target, store_ref)? {
                     Some((materialized, timings)) => Ok(Some((
                         target.instance_id,
@@ -1824,9 +2023,6 @@ pub(super) async fn run_online_fetch_phase(
             let probed: Vec<(lpm_common::PackageInstanceId, V2LinkTaskResult)> =
                 if worker_count <= 1 {
                     tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
-                        if !store_v2_bg.warm_link_index_has_entries() {
-                            return Ok(Vec::new());
-                        }
                         let mut hits = Vec::with_capacity(probe_targets.len());
                         for target in &probe_targets {
                             if let Some(hit) = probe_one(&plan_bg, &store_v2_bg, target)? {
@@ -1848,9 +2044,6 @@ pub(super) async fn run_online_fetch_phase(
                         let plan_chunk = Arc::clone(&plan_bg);
                         let store_chunk = Arc::clone(&store_v2_bg);
                         join_set.spawn_blocking(move || -> Result<Vec<_>, LpmError> {
-                            if !store_chunk.warm_link_index_has_entries() {
-                                return Ok(Vec::new());
-                            }
                             let mut hits = Vec::with_capacity(end_idx - start_idx);
                             for target in &targets_chunk[start_idx..end_idx] {
                                 if let Some(hit) = probe_one(&plan_chunk, &store_chunk, target)? {
@@ -2047,19 +2240,33 @@ pub(super) async fn run_online_fetch_phase(
         // wastes network on every package. Mock-registry workflow tests also
         // expect one tarball request per package.
         let package_key = install_pkg_key(p);
+        let is_unified_provider = p
+            .instance_id
+            .is_some_and(|id| unified_optional_peer_ids.contains(&id));
         if !warm_link_hits.is_empty()
             && let Some(instance_id) = p.instance_id
             && let Some(ready) = warm_link_hits.remove(&instance_id)
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
-            cached += 1;
-            if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
-                cached_blocked_prefetch.push((
-                    p.name.clone(),
-                    p.is_lpm,
-                    p.version.clone(),
-                    ready.materialized.destination.clone(),
-                ));
+            if !is_unified_provider {
+                cached += 1;
+                if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
+                    cached_blocked_prefetch.push((
+                        p.name.clone(),
+                        p.is_lpm,
+                        p.version.clone(),
+                        ready.materialized.destination.clone(),
+                    ));
+                }
+            }
+            if let (Some(coordinator), Some(plan), Some(target)) = (
+                workspace_coordinator.as_deref(),
+                v2_plan.as_deref(),
+                v2_target_by_instance.get(&instance_id),
+            ) && plan.is_shared_workspace_store
+                && let Ok(graph_key) = plan.graph_key_for(target)
+            {
+                coordinator.record_shared_fallback_entry(graph_key.dir_name(), target);
             }
             spec_tracker.mark_consumed_if_completed(&package_key);
             fetch_stage_timings.link_dispatch_count += 1;
@@ -2080,24 +2287,27 @@ pub(super) async fn run_online_fetch_phase(
                 stored_sri.and_then(|source_sri| v2_reusable_prevalidation.reusable(source_sri))
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
-            cached += 1;
-            if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
-                let prefetch_dir = if reusable_object.path.is_dir() {
-                    reusable_object.path.clone()
-                } else if let (Some(store_v2), Some(sri)) = (store_v2_handle.as_deref(), stored_sri)
-                {
-                    store_v2
-                        .resolved_object_dir(sri)
-                        .unwrap_or_else(|_| reusable_object.path.clone())
-                } else {
-                    reusable_object.path.clone()
-                };
-                cached_blocked_prefetch.push((
-                    p.name.clone(),
-                    p.is_lpm,
-                    p.version.clone(),
-                    prefetch_dir,
-                ));
+            if !is_unified_provider {
+                cached += 1;
+                if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
+                    let prefetch_dir = if reusable_object.path.is_dir() {
+                        reusable_object.path.clone()
+                    } else if let (Some(store_v2), Some(sri)) =
+                        (store_v2_handle.as_deref(), stored_sri)
+                    {
+                        store_v2
+                            .resolved_object_dir(sri)
+                            .unwrap_or_else(|_| reusable_object.path.clone())
+                    } else {
+                        reusable_object.path.clone()
+                    };
+                    cached_blocked_prefetch.push((
+                        p.name.clone(),
+                        p.is_lpm,
+                        p.version.clone(),
+                        prefetch_dir,
+                    ));
+                }
             }
             spec_tracker.mark_consumed_if_completed(&package_key);
             if let Some(stored_sri) = stored_sri
@@ -2120,6 +2330,13 @@ pub(super) async fn run_online_fetch_phase(
                     let mut target = (**target).clone();
                     target.verified_object_integrity =
                         Some(reusable_object.object_integrity.clone());
+                    target.warm_object_hints = Some(lpm_linker::v2::WarmObjectHints {
+                        readonly_files: reusable_object.readonly_files,
+                        clean_package_root: reusable_object.clean_package_root,
+                        no_optional_peers: reusable_object.no_optional_peers,
+                        no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
+                        published_record_identity: reusable_object.published_record_identity,
+                    });
                     cached_link_jobs.push(p.unpacked_size, Arc::new(target));
                 }
             }
@@ -2150,6 +2367,13 @@ pub(super) async fn run_online_fetch_phase(
             {
                 let mut target = (**target).clone();
                 target.verified_object_integrity = Some(reusable_object.object_integrity);
+                target.warm_object_hints = Some(lpm_linker::v2::WarmObjectHints {
+                    readonly_files: reusable_object.readonly_files,
+                    clean_package_root: reusable_object.clean_package_root,
+                    no_optional_peers: reusable_object.no_optional_peers,
+                    no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
+                    published_record_identity: reusable_object.published_record_identity,
+                });
                 cached_link_jobs.push(p.unpacked_size, Arc::new(target));
             }
             record_timing_detail_ms(
@@ -2204,7 +2428,9 @@ pub(super) async fn run_online_fetch_phase(
             match v2_store.populate_object_from_v1(&v1_pkg_dir, sri) {
                 Ok(_) => {
                     fetch_stage_timings.v1_to_v2_translate_count += 1;
-                    cached += 1;
+                    if !is_unified_provider {
+                        cached += 1;
+                    }
                     // Translation populated `objects/<sri>/`, so dispatch the
                     // v2 link entry immediately.
                     if v2_event_driven
@@ -2492,6 +2718,11 @@ pub(super) async fn run_online_fetch_phase(
     {
         let mut too_new = Vec::new();
         for p in &packages {
+            if p.instance_id
+                .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+            {
+                continue;
+            }
             if !release_age_policy_applies_to_install_package(release_age_policy, p) {
                 continue;
             }
@@ -2615,6 +2846,12 @@ pub(super) async fn run_online_fetch_phase(
     let mut verified_provenance_for_lockfile = std::collections::BTreeMap::new();
     if !lockfile_provenance.is_empty() {
         for package in &packages {
+            if package
+                .instance_id
+                .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+            {
+                continue;
+            }
             let lockfile_id = provenance_lockfile_id(package)?;
             let Some(evidence) = lockfile_provenance.get(&lockfile_id) else {
                 continue;
@@ -2644,7 +2881,11 @@ pub(super) async fn run_online_fetch_phase(
         Some(
             packages
                 .iter()
-                .map(|pkg| trust_downgrade_applies_to_package(pkg, trust_policy))
+                .map(|pkg| {
+                    pkg.instance_id
+                        .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+                        && trust_downgrade_applies_to_package(pkg, trust_policy)
+                })
                 .collect(),
         )
     } else {
@@ -2652,7 +2893,13 @@ pub(super) async fn run_online_fetch_phase(
     };
     let any_package_subject_to_trust_policy = match &pkg_subject_to_trust_policy {
         Some(flags) => flags.iter().any(|&applies| applies),
-        None => trust_no_downgrade && !packages.is_empty(),
+        None => {
+            trust_no_downgrade
+                && packages.iter().any(|pkg| {
+                    pkg.instance_id
+                        .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+                })
+        }
     };
     // Waiving drift waives the comparison with an approval's provenance,
     // not strict availability, which still needs each package's evidence.
@@ -2733,6 +2980,11 @@ pub(super) async fn run_online_fetch_phase(
                 fresh_job_indices.resize(packages.len(), None);
 
                 for (pkg_idx, p) in packages.iter().enumerate() {
+                    if p.instance_id
+                        .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+                    {
+                        continue;
+                    }
                     if !install_package_is_registry_source(p) {
                         continue;
                     }
@@ -2919,6 +3171,11 @@ pub(super) async fn run_online_fetch_phase(
             }
 
             for (pkg_idx, p) in packages.iter().enumerate() {
+                if p.instance_id
+                    .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+                {
+                    continue;
+                }
                 let pkg_trust_no_downgrade = match &pkg_subject_to_trust_policy {
                     Some(flags) => flags[pkg_idx],
                     None => trust_no_downgrade,
@@ -3172,7 +3429,13 @@ pub(super) async fn run_online_fetch_phase(
     }
     fetch_stage_timings.policy_gate_ms = policy_gate_start.elapsed().as_millis();
 
-    let downloaded = to_download.len();
+    let downloaded = to_download
+        .iter()
+        .filter(|p| {
+            p.instance_id
+                .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+        })
+        .count();
     super::resolve::prioritize_fetch_schedule(&mut to_download);
     let reserved_candidates = if !to_download.is_empty()
         && streaming_fetch
@@ -3283,7 +3546,12 @@ pub(super) async fn run_online_fetch_phase(
             let trace_slow_packages = timing_detail_mode.trace();
             let fetch_extract_limiter_c = fetch_extract_limiter.clone();
             let v2_streaming_lane_c = Arc::clone(&v2_streaming_lane);
-            let blocked_set_prefetch_c = blocked_set_prefetch.clone();
+            let is_unified_provider = p
+                .instance_id
+                .is_some_and(|id| unified_optional_peer_ids.contains(&id));
+            let blocked_set_prefetch_c = (!is_unified_provider)
+                .then(|| blocked_set_prefetch.clone())
+                .flatten();
 
             let fetch_span =
                 tracing::debug_span!(target: "lpm_install_timeline", "authoritative_fetch_task");
@@ -3414,6 +3682,16 @@ pub(super) async fn run_online_fetch_phase(
                                     let mut target_c = (**target).clone();
                                     target_c.verified_object_integrity =
                                         Some(reusable_object.object_integrity);
+                                    target_c.warm_object_hints =
+                                        Some(lpm_linker::v2::WarmObjectHints {
+                                            readonly_files: reusable_object.readonly_files,
+                                            clean_package_root: reusable_object.clean_package_root,
+                                            no_optional_peers: reusable_object.no_optional_peers,
+                                            no_lifecycle_scripts: reusable_object
+                                                .no_lifecycle_scripts,
+                                            published_record_identity: reusable_object
+                                                .published_record_identity,
+                                        });
                                     let store_c = std::sync::Arc::clone(store_v2);
                                     Some(spawn_v2_link_task(
                                         plan_c,
@@ -3534,6 +3812,21 @@ pub(super) async fn run_online_fetch_phase(
                 } else {
                     None
                 };
+                let inline_project_link = if !is_tarball_source
+                    && !force_flag
+                    && fused_spec.is_none()
+                    && let (Some(plan), Some(target)) =
+                        (v2_plan_arc.as_ref(), v2_target_for_pkg.as_ref())
+                    && target.target.patch_fingerprint.is_none()
+                {
+                    Some(InlineProjectLink {
+                        plan: Arc::clone(plan),
+                        target: Arc::clone(target),
+                        coordinator: workspace_coordinator_c.clone(),
+                    })
+                } else {
+                    None
+                };
                 let fetched = if is_tarball_source {
                     Box::pin(fetch_and_store_tarball_url(
                         &client,
@@ -3545,7 +3838,7 @@ pub(super) async fn run_online_fetch_phase(
                         &fetch_extract_limiter_c,
                     ))
                     .await
-                    .map(|(sri, timings, url, obj)| (sri, timings, url, obj, None))
+                    .map(|(sri, timings, url, obj)| (sri, timings, url, obj, None, None))
                 } else {
                     fetch_and_store_registry_with_fused_spec(
                         streaming_fetch,
@@ -3567,11 +3860,18 @@ pub(super) async fn run_online_fetch_phase(
                         },
                         key_guard.take(),
                         fused_spec.clone(),
+                        inline_project_link,
                     )
                     .await
                 };
-                let (computed_sri, task_timings, final_url, fresh_object, fused_link_entry) =
-                    fetched.map_err(|error| package_fetch_error(error, &p))?;
+                let (
+                    computed_sri,
+                    task_timings,
+                    final_url,
+                    fresh_object,
+                    fused_link_entry,
+                    inline_link_result,
+                ) = fetched.map_err(|error| package_fetch_error(error, &p))?;
                 let fused_pkg_dir = if let (Some(store_v2), Some(spec), Some(entry)) = (
                     store_v2_ref.as_deref(),
                     fused_spec.as_ref(),
@@ -3651,7 +3951,9 @@ pub(super) async fn run_online_fetch_phase(
                         v2_target_for_pkg.as_ref(),
                         store_v2_ref.as_ref(),
                     ) {
-                        if let Some(ref spec) = fused_spec
+                        if let Some(ready) = inline_link_result {
+                            Some(V2LinkHandle::Ready(Box::new(ready)))
+                        } else if let Some(ref spec) = fused_spec
                             && fused_link_entry.is_some()
                             && let Some(ready) =
                                 coord.get_fused_v2_link(store_v2, &spec.graph_key, target)
@@ -3837,7 +4139,22 @@ pub(super) async fn run_online_fetch_phase(
         );
         walker_summary_final = Some(summary);
     }
-    let final_graph_keys: HashSet<String> = packages.iter().map(install_pkg_key).collect();
+    // Release retained decode buffer slabs and trim glibc arenas once all
+    // extraction work (main fetch + overlap + speculation) has drained. In
+    // workspace installs, `recursive.rs` drains once after all members finish
+    // so early-finishing members do not evict slabs out from under siblings.
+    if workspace_coordinator.is_none() {
+        lpm_extractor::drain_decode_buffer_pool();
+        super::workspace_resolution::trim_allocator_now();
+    }
+    let final_graph_keys: HashSet<String> = packages
+        .iter()
+        .filter(|pkg| {
+            pkg.instance_id
+                .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+        })
+        .map(install_pkg_key)
+        .collect();
     spec_stats.consumed_by_fetch = spec_tracker.consumed_count();
     spec_stats.duplicated_with_fetch = spec_tracker.duplicated_count();
     spec_stats.failed = spec_tracker.failed_count();
@@ -3849,10 +4166,51 @@ pub(super) async fn run_online_fetch_phase(
     // human output is intentionally quiet here — the persistent
     // `› Installing N packages` line above already narrates this phase.
 
+    if !unified_optional_peer_ids.is_empty() || !unified_optional_peer_edges.is_empty() {
+        let mut reverted_edges_by_consumer: HashMap<
+            lpm_common::PackageInstanceId,
+            HashSet<String>,
+        > = HashMap::new();
+        for (consumer_id, local_name) in unified_optional_peer_edges {
+            reverted_edges_by_consumer
+                .entry(consumer_id)
+                .or_default()
+                .insert(local_name);
+        }
+        let mut kept_packages = Vec::with_capacity(packages.len());
+        let mut kept_targets = Vec::with_capacity(link_targets.len());
+        for (mut pkg, mut target) in packages.into_iter().zip(link_targets) {
+            if pkg
+                .instance_id
+                .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+            {
+                continue;
+            }
+            if let Some(removed_locals) = pkg
+                .instance_id
+                .and_then(|id| reverted_edges_by_consumer.get(&id))
+            {
+                pkg.peers
+                    .retain(|peer| !removed_locals.contains(&peer.local_name));
+                for local_name in removed_locals {
+                    pkg.peer_targets.remove(local_name);
+                }
+                Arc::make_mut(&mut target)
+                    .peers
+                    .retain(|peer| !removed_locals.contains(&peer.local_name));
+            }
+            kept_packages.push(pkg);
+            kept_targets.push(target);
+        }
+        packages = kept_packages;
+        link_targets = kept_targets;
+    }
+
     Ok(OnlineFetchPhaseResult {
         packages,
         packages_for_lockfile,
         link_targets,
+        unified_optional_peer_ids,
         event_driven_link,
         event_link_handles,
         v2_mode,
@@ -5098,6 +5456,7 @@ mod tests {
             queue_wait_ms: 0,
             url_lookup_ms: 0,
             download_headers_ms: 0,
+            inline_project_link: None,
         });
         tokio::pin!(extraction);
         let completed =
@@ -6035,7 +6394,7 @@ pub(super) async fn speculative_download_and_store(
                 .await?;
             if let Some(_streaming_slot) = lane.try_claim() {
                 tracing::debug!(package = name, version, "streaming speculative tarball");
-                let (_, timings, _) = extract_v2_registry_response(V2StreamInput {
+                let (_, timings, _, _) = extract_v2_registry_response(V2StreamInput {
                     response,
                     package_label: format!("{name}@{version}"),
                     url,
@@ -6048,6 +6407,7 @@ pub(super) async fn speculative_download_and_store(
                     queue_wait_ms,
                     url_lookup_ms: 0,
                     download_headers_ms: download_start.elapsed().as_millis(),
+                    inline_project_link: None,
                 })
                 .await?;
                 return Ok((SpeculativeFetchOutcome::Stored, timings));
@@ -6905,6 +7265,78 @@ pub(super) fn artifact_unavailable_error(
     }))
 }
 
+type RegistryFetchOutcome = (
+    String,
+    TaskTimings,
+    String,
+    Option<lpm_store::v2::ExtractedObject>,
+    Option<lpm_store::v2::LinkEntry>,
+    Option<V2LinkTaskResult>,
+);
+
+pub(super) struct InlineProjectLink {
+    plan: Arc<lpm_linker::v2::LinkPlanV2>,
+    target: Arc<lpm_linker::v2::V2Target>,
+    coordinator: Option<Arc<workspace_materialization::WorkspaceMaterializationCoordinator>>,
+}
+
+fn run_inline_project_link(
+    link: InlineProjectLink,
+    sri: &str,
+    object: &lpm_store::v2::ExtractedObject,
+    store_v2: &lpm_store::v2::Store,
+) -> Result<Option<V2LinkTaskResult>, LpmError> {
+    let mut target_with_fresh = (*link.target).clone();
+    target_with_fresh.source_sri = sri.to_owned();
+    target_with_fresh.fresh_object = Some(object.clone());
+    // Claim single-flight ownership *after* extraction succeeds (with
+    // `fresh_object` populated so `no_optional_peers` is accurate), so fetch
+    // failures never poison sibling workspace members and cancelled workspace
+    // rollbacks never race with inline link materialization.
+    let workspace_claim = match link.coordinator.as_deref() {
+        Some(coordinator) => {
+            let Some(claim) =
+                coordinator.try_claim_inline_link(&link.plan, &target_with_fresh, store_v2)
+            else {
+                return Ok(None);
+            };
+            Some(claim)
+        }
+        None => None,
+    };
+    let link_start = std::time::Instant::now();
+    let result = lpm_linker::v2::link_v2_one_with_timings(&link.plan, &target_with_fresh, store_v2);
+    match result {
+        Ok((materialized, freshly_populated, link_timings)) => {
+            let ms = link_start.elapsed().as_millis();
+            if let Some(claim) = workspace_claim {
+                claim.complete(Ok(workspace_materialization::LinkMaterialization {
+                    materialized: materialized.clone(),
+                    freshly_populated,
+                    ms,
+                    timings: link_timings,
+                    waits: super::timing::LinkTaskWaits::default(),
+                }));
+            }
+            Ok(Some(V2LinkTaskResult {
+                materialized,
+                freshly_populated,
+                ms,
+                timings: link_timings,
+                waits: super::timing::LinkTaskWaits::default(),
+                joined: false,
+            }))
+        }
+        Err(err) => {
+            let err = match workspace_claim {
+                Some(claim) => claim.complete_err(err),
+                None => err,
+            };
+            Err(err)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn store_downloaded_registry_tarball(
     downloaded: lpm_registry::AdaptiveDownloadedTarball,
@@ -6919,30 +7351,68 @@ async fn store_downloaded_registry_tarball(
     fetch_extract_limiter: &FetchExtractLimiter,
     final_url: String,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
-    let (extract_permit, extract_permit_wait_ms) = handoff_file_download_to_extract(
+    inline_project_link: Option<InlineProjectLink>,
+) -> Result<RegistryFetchOutcome, LpmError> {
+    // For ordinary in-memory tarballs, bound how many downloaded archives queue
+    // ahead of extractors BEFORE dropping `download_permit` so 48 concurrent
+    // downloads never overflow the 48 MiB in-memory tarball budget and spill
+    // hundreds of archives to `TMPDIR`. `ReadyClass::Large` bypasses this FIFO
+    // queue (it is already bounded by `large_in_memory_tarball_slot` and must
+    // preserve priority overtaking in `ReadyFileAdmission`).
+    let queue_slot_wait_start = std::time::Instant::now();
+    let is_large_ready = ReadyClass::for_unpacked_size(p.unpacked_size) == ReadyClass::Large;
+    let in_memory_queue_slot = if !is_large_ready
+        && matches!(
+            downloaded,
+            lpm_registry::AdaptiveDownloadedTarball::InMemory(_)
+        ) {
+        if let Some(limiter) = fetch_extract_limiter.as_ref() {
+            Some(
+                limiter
+                    .ready_in_memory_extract_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| LpmError::Internal("in-memory extract queue closed".into()))?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let in_memory_queue_wait_ms = if in_memory_queue_slot.is_some() {
+        queue_slot_wait_start.elapsed().as_millis()
+    } else {
+        0
+    };
+    let (extract_permit, handoff_wait_ms) = handoff_file_download_to_extract(
         permit,
         fetch_extract_limiter,
         p.unpacked_size,
         store_v2.is_some(),
     )
     .await?;
+    let extract_permit_wait_ms = handoff_wait_ms.saturating_add(in_memory_queue_wait_ms);
+    drop(in_memory_queue_slot);
+    let inline_link_slots = fetch_extract_limiter
+        .as_ref()
+        .map(|limiter| Arc::clone(&limiter.inline_link_slots));
     let integrity = p.integrity.clone();
     let name = p.name.clone();
     let version = p.version.clone();
     let store = store.clone();
     let store_v2 = store_v2.cloned();
-    let ((stage, fresh_object, fused_link, result_sri), integrity_ms) =
-        run_blocking_extract(extract_permit, move || {
+    // Pass `extract_permit` into the closure rather than holding it across
+    // `run_inline_project_link`: releasing the extract slot right after object
+    // publish eliminates head-of-line blocking behind APFS/Btrfs
+    // `VolumePopulatePermit` while keeping the freshly extracted tree hot on
+    // the same blocking thread. Bound concurrent inline links via non-blocking
+    // `inline_link_slots.try_acquire_owned()` so saturated volume writers never
+    // pile up blocking threads (falling back to async `spawn_v2_link_task`).
+    let ((stage, fresh_object, fused_link, inline_link_result, result_sri), integrity_ms) =
+        run_blocking_extract(None, move || {
+            let mut extract_permit = extract_permit;
             if let Some(store_v2) = store_v2 {
                 if let Some(spec) = fused_spec {
                     let res = match downloaded {
@@ -6963,11 +7433,13 @@ async fn store_downloaded_registry_tarball(
                                 &spec,
                             )?,
                     };
+                    drop(extract_permit.take());
                     return Ok((
                         (
                             res.stage_timings,
                             Some(res.object),
                             res.link_entry,
+                            None,
                             res.source_sri,
                         ),
                         res.integrity_ms,
@@ -6976,11 +7448,14 @@ async fn store_downloaded_registry_tarball(
                 let (object, sri, timings, integrity_ms) = match downloaded {
                     lpm_registry::AdaptiveDownloadedTarball::InMemory(mut buffered) => {
                         let bytes = std::mem::take(&mut buffered.bytes);
-                        store_v2.extract_object_from_owned_bytes_with_fresh_integrity_timed(
-                            bytes,
-                            &buffered.sha512_sri,
-                            integrity.as_deref(),
-                        )?
+                        let res = store_v2
+                            .extract_object_from_owned_bytes_with_fresh_integrity_timed(
+                                bytes,
+                                &buffered.sha512_sri,
+                                integrity.as_deref(),
+                            )?;
+                        drop(buffered);
+                        res
                     }
                     lpm_registry::AdaptiveDownloadedTarball::File(downloaded) => store_v2
                         .extract_object_from_file_with_fresh_integrity_timed(
@@ -6989,8 +7464,28 @@ async fn store_downloaded_registry_tarball(
                             integrity.as_deref(),
                         )?,
                 };
-                return Ok(((timings, Some(object), None, sri), integrity_ms));
+                // Release extract permit before inline link materialization so
+                // waiting extractions start immediately instead of blocking
+                // behind `VolumePopulatePermit`.
+                drop(extract_permit.take());
+                // Fuse project-local link materialization onto the same
+                // blocking thread immediately after object publish only when an
+                // inline-link slot is immediately available; otherwise exit the
+                // blocking thread immediately so `spawn_v2_link_task` queues it
+                // asynchronously without saturating Tokio's blocking pool.
+                let inline_link_result = inline_project_link.and_then(|link| {
+                    let _inline_permit = match inline_link_slots.as_ref() {
+                        Some(sem) => Some(sem.clone().try_acquire_owned().ok()?),
+                        None => None,
+                    };
+                    Some(run_inline_project_link(link, &sri, &object, &store_v2))
+                });
+                return Ok((
+                    (timings, Some(object), None, inline_link_result, sri),
+                    integrity_ms,
+                ));
             }
+            let _extract_permit = extract_permit;
 
             let lpm_registry::AdaptiveDownloadedTarball::File(downloaded) = downloaded else {
                 return Err(LpmError::Internal(
@@ -7019,7 +7514,7 @@ async fn store_downloaded_registry_tarball(
                 &downloaded.sha512_sri,
                 integrity.as_deref(),
             )?;
-            Ok::<_, LpmError>(((stage, None, None, computed_sri), integrity_ms))
+            Ok::<_, LpmError>(((stage, None, None, None, computed_sri), integrity_ms))
         })
         .await
         .map_err(|error| {
@@ -7030,6 +7525,7 @@ async fn store_downloaded_registry_tarball(
                 false,
             )
         })?;
+    let inline_link = inline_link_result.transpose()?.flatten();
 
     let mut timings = TaskTimings::from_stage(
         queue_wait_ms,
@@ -7040,7 +7536,14 @@ async fn store_downloaded_registry_tarball(
         stage,
     );
     timings.download_headers_ms = download_headers_ms;
-    Ok((result_sri, timings, final_url, fresh_object, fused_link))
+    Ok((
+        result_sri,
+        timings,
+        final_url,
+        fresh_object,
+        fused_link,
+        inline_link,
+    ))
 }
 
 /// A registry tarball request that can be sent again after its response body
@@ -7129,16 +7632,8 @@ async fn spool_open_registry_response_and_store(
     permit: impl Send,
     fetch_extract_limiter: &FetchExtractLimiter,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
+    inline_project_link: Option<InlineProjectLink>,
+) -> Result<RegistryFetchOutcome, LpmError> {
     let download_start = std::time::Instant::now();
     let downloaded = request
         .spool_body(response, body_retry, store_v2.is_some())
@@ -7157,6 +7652,7 @@ async fn spool_open_registry_response_and_store(
         fetch_extract_limiter,
         request.url.to_string(),
         fused_spec,
+        inline_project_link,
     )
     .await
 }
@@ -7208,9 +7704,10 @@ pub(super) async fn fetch_and_store_legacy(
         fetch_extract_limiter,
         install_accounting,
         None,
+        None,
     )
     .await
-    .map(|(sri, timings, url, obj, _)| (sri, timings, url, obj))
+    .map(|(sri, timings, url, obj, _, _)| (sri, timings, url, obj))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7229,16 +7726,8 @@ async fn fetch_and_store_legacy_inner(
     fetch_extract_limiter: &FetchExtractLimiter,
     install_accounting: ManagedInstallAccounting,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
+    inline_project_link: Option<InlineProjectLink>,
+) -> Result<RegistryFetchOutcome, LpmError> {
     use std::sync::atomic::Ordering;
 
     // — explicit URL resolution + download so we can
@@ -7402,6 +7891,7 @@ async fn fetch_and_store_legacy_inner(
         fetch_extract_limiter,
         final_url,
         fused_spec,
+        inline_project_link,
     )
     .await
 }
@@ -7557,6 +8047,7 @@ struct V2StreamInput<'a> {
     queue_wait_ms: u128,
     url_lookup_ms: u128,
     download_headers_ms: u128,
+    inline_project_link: Option<InlineProjectLink>,
 }
 
 /// Adapts a response body for a blocking reader. The returned flag is set
@@ -7614,13 +8105,21 @@ where
 struct V2StreamFailure {
     error: TarballBodyError,
     key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    inline_project_link: Option<InlineProjectLink>,
 }
 
-impl From<V2StreamFailure> for LpmError {
-    fn from(failure: V2StreamFailure) -> Self {
+impl From<Box<V2StreamFailure>> for LpmError {
+    fn from(failure: Box<V2StreamFailure>) -> Self {
         failure.error.into()
     }
 }
+
+type V2StreamSuccess = (
+    String,
+    TaskTimings,
+    lpm_store::v2::ExtractedObject,
+    Option<V2LinkTaskResult>,
+);
 
 #[tracing::instrument(
     target = "lpm_install_timeline",
@@ -7630,7 +8129,7 @@ impl From<V2StreamFailure> for LpmError {
 )]
 async fn extract_v2_registry_response(
     input: V2StreamInput<'_>,
-) -> Result<(String, TaskTimings, lpm_store::v2::ExtractedObject), V2StreamFailure> {
+) -> Result<V2StreamSuccess, Box<V2StreamFailure>> {
     use tokio_util::io::{StreamReader, SyncIoBridge};
 
     let V2StreamInput {
@@ -7646,19 +8145,22 @@ async fn extract_v2_registry_response(
         queue_wait_ms,
         url_lookup_ms,
         download_headers_ms,
+        inline_project_link,
     } = input;
     let html_content_type = response_is_html(&response);
     tracing::event!(name: "admission_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
-    let fatal = |error: LpmError| V2StreamFailure {
-        error: TarballBodyError::Fatal(error),
-        key_guard: None,
-    };
     let admission = acquire_v2_streaming_extract_admission(
         fetch_extract_limiter,
         v2_streaming_extract_weight(unpacked_size),
     )
     .await
-    .map_err(fatal)?;
+    .map_err(|error| {
+        Box::new(V2StreamFailure {
+            error: TarballBodyError::Fatal(error),
+            key_guard: None,
+            inline_project_link: None,
+        })
+    })?;
     let V2StreamingExtractAdmission {
         base_permit,
         mut supplemental_permit,
@@ -7682,6 +8184,10 @@ async fn extract_v2_registry_response(
     let expected_integrity = expected_integrity.map(str::to_owned);
     let download_elapsed_for_reader = Arc::clone(&download_elapsed_ms);
     let worker_span = tracing::Span::current();
+    let (extract_done_tx, mut extract_done_rx) = tokio::sync::oneshot::channel::<()>();
+    let inline_link_slots = fetch_extract_limiter
+        .as_ref()
+        .map(|limiter| Arc::clone(&limiter.inline_link_slots));
     tracing::event!(name: "enqueue", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
     // The reader waits on the network as the bytes arrive, so it gets a
     // thread of its own rather than a capped blocking-pool thread.
@@ -7691,7 +8197,7 @@ async fn extract_v2_registry_response(
         move || {
             let _entered = worker_span.enter();
             tracing::event!(name: "work_start", target: "lpm_install_timeline", tracing::Level::DEBUG, {});
-            let _extract_permit = base_permit;
+            let mut extract_permit = Some(base_permit);
             let sync_reader = SyncIoBridge::new(async_reader);
             let reader =
                 StreamBodyPermitReader::new(sync_reader, permit, download_elapsed_for_reader);
@@ -7704,27 +8210,74 @@ async fn extract_v2_registry_response(
                 || cancel_decoder_input.cancel(),
             );
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
-            let retained_key_guard = if result.is_err() { key_guard } else { None };
-            (result, retained_key_guard)
+            drop(extract_permit.take());
+            let _ = extract_done_tx.send(());
+            match result {
+                Ok((object, computed_sri, stage)) => {
+                    let inline_link_result = inline_project_link.and_then(|link| {
+                        let _inline_permit = match inline_link_slots.as_ref() {
+                            Some(sem) => Some(sem.clone().try_acquire_owned().ok()?),
+                            None => None,
+                        };
+                        Some(run_inline_project_link(
+                            link,
+                            &computed_sri,
+                            &object,
+                            &store_v2,
+                        ))
+                    });
+                    (
+                        Ok((object, computed_sri, stage, inline_link_result)),
+                        None,
+                        None,
+                    )
+                }
+                Err(error) => (Err(error), key_guard, inline_project_link),
+            }
         },
     );
-    // On <=4-vCPU hosts (`permits == 4` and 1 streaming lane), keep the
-    // supplemental permit held for `>= 64 MiB` critical-path streams (e.g.
-    // `next`) instead of immediately yielding it on ordinary contention: 2
-    // permits still stay free for concurrent extractions, while preventing 4
-    // simultaneous extractors + `lpm-gzip` + writers from thrashing `next`
-    // with thousands of involuntary context switches. On >4-vCPU macOS hosts
-    // (where 2 streaming lanes share 4 extract permits), do not pin permits.
-    let protect_critical_stream = unpacked_size
+    // On <=4-vCPU hosts with 4 extract permits, allow AT MOST ONE `>= 64 MiB`
+    // critical-path stream (e.g. `next`) to pin its supplemental permit so 2
+    // concurrent streaming lanes never exhaust all permits (on 3-permit hosts
+    // with 2 streaming lanes, pinning 2 permits would leave 0 for buffered
+    // extracts). Release `held_supplemental` as soon as extraction finishes
+    // (before inline project linking) or the 2s lease expires.
+    struct CriticalStreamPinGuard(Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for CriticalStreamPinGuard {
+        fn drop(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let critical_pin_guard = if unpacked_size
         .is_some_and(|size| size.get() >= LARGE_V2_STREAMING_OBJECT_BYTES)
         && lpm_common::resources::effective_cpu_count() <= 4
         && requested_weight <= 2
-        && fetch_extract_limiter
-            .as_ref()
-            .is_some_and(|limiter| limiter.permits == 4)
-        && supplemental_permit.is_some();
-    let (joined, supplemental) = if protect_critical_stream {
-        let held_supplemental = supplemental_permit.take();
+        && supplemental_permit.is_some()
+    {
+        fetch_extract_limiter.as_ref().and_then(|limiter| {
+            if limiter.permits == 4
+                && limiter
+                    .critical_stream_pinned
+                    .compare_exchange(
+                        false,
+                        true,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Acquire,
+                    )
+                    .is_ok()
+            {
+                Some(CriticalStreamPinGuard(Arc::clone(
+                    &limiter.critical_stream_pinned,
+                )))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let (joined, supplemental) = if let Some(pin_guard) = critical_pin_guard {
+        let mut held_supplemental = supplemental_permit.take();
         let hold_start = held_supplemental
             .as_ref()
             .map_or(lease_started_at, |s| s.acquired_at);
@@ -7733,70 +8286,89 @@ async fn extract_v2_registry_response(
         ));
         tokio::pin!(joined);
         tokio::pin!(deadline);
-        tokio::select! {
+        let (result, expired, hold_ms) = tokio::select! {
             biased;
             result = &mut joined => {
-                drop(held_supplemental);
-                (
-                    result,
-                    SupplementalLease {
-                        expired: false,
-                        hold_ms: hold_start.elapsed().as_millis(),
-                        upgraded: 0,
-                        yields: 0,
-                    },
-                )
+                drop(held_supplemental.take());
+                drop(pin_guard);
+                (result, false, hold_start.elapsed().as_millis())
             }
-            () = &mut deadline => {
-                drop(held_supplemental);
+            _ = &mut extract_done_rx => {
+                drop(held_supplemental.take());
+                drop(pin_guard);
                 let hold_ms = hold_start.elapsed().as_millis();
                 let result = joined.await;
-                (
-                    result,
-                    SupplementalLease {
-                        expired: true,
-                        hold_ms,
-                        upgraded: 0,
-                        yields: 0,
-                    },
-                )
+                (result, false, hold_ms)
             }
-        }
+            () = &mut deadline => {
+                drop(held_supplemental.take());
+                drop(pin_guard);
+                let hold_ms = hold_start.elapsed().as_millis();
+                let result = joined.await;
+                (result, true, hold_ms)
+            }
+        };
+        (
+            result,
+            SupplementalLease {
+                expired,
+                hold_ms,
+                upgraded: 0,
+                yields: 0,
+            },
+        )
     } else {
-        await_v2_streaming_extract_task(
+        await_v2_streaming_extract_task_with_done(
             joined,
             supplemental_permit.take(),
             fetch_extract_limiter.clone(),
             missing_supplemental,
             lease_started_at,
             V2_STREAMING_SUPPLEMENTAL_PERMIT_LEASE,
+            Some(extract_done_rx),
         )
         .await
     };
     let final_acquired_weight = acquired_weight.saturating_add(supplemental.upgraded);
     tracing::event!(name: "await_resume", target: "lpm_install_timeline", tracing::Level::DEBUG, success = joined.is_ok());
     let joined = joined.map_err(|error| {
-        fatal(LpmError::Internal(format!(
-            "streaming object extract task: {error}"
-        )))
+        Box::new(V2StreamFailure {
+            error: TarballBodyError::Fatal(LpmError::Internal(format!(
+                "streaming object extract task: {error}"
+            ))),
+            key_guard: None,
+            inline_project_link: None,
+        })
     });
     let _ = cancellation_guard.disarm();
-    let (result, key_guard) = joined?;
-    let (object, computed_sri, stage) = result.map_err(|error| {
+    let (result, key_guard, returned_inline_link) = joined?;
+    let (object, computed_sri, stage, inline_link_result) = result.map_err(|error| {
         if body_interrupted.load(std::sync::atomic::Ordering::Acquire) {
-            V2StreamFailure {
+            Box::new(V2StreamFailure {
                 error: TarballBodyError::Transport(error),
                 key_guard,
-            }
+                inline_project_link: returned_inline_link,
+            })
         } else {
             let annotated =
                 annotate_tarball_extraction_error(error, &package_label, url, html_content_type);
-            V2StreamFailure {
+            Box::new(V2StreamFailure {
                 error: TarballBodyError::Fatal(annotated),
                 key_guard,
-            }
+                inline_project_link: None,
+            })
         }
     })?;
+    let inline_link = inline_link_result
+        .transpose()
+        .map_err(|error| {
+            Box::new(V2StreamFailure {
+                error: TarballBodyError::Fatal(error),
+                key_guard: None,
+                inline_project_link: None,
+            })
+        })?
+        .flatten();
     let pipeline_wall_ms = pipeline_start.elapsed().as_millis();
     let stream_body_wall_ms =
         u128::from(download_elapsed_ms.load(std::sync::atomic::Ordering::Relaxed));
@@ -7817,7 +8389,7 @@ async fn extract_v2_registry_response(
         supplemental.expired,
         supplemental.yields,
     );
-    Ok((computed_sri, timings, object))
+    Ok((computed_sri, timings, object, inline_link))
 }
 
 /// Fetches a registry package along the path that suits it: streamed when
@@ -7865,12 +8437,13 @@ pub(super) async fn fetch_and_store_registry(
         v2_streaming_eligibility,
         key_guard,
         None,
+        None,
     )
     .await
-    .map(|(sri, timings, url, obj, _)| (sri, timings, url, obj))
+    .map(|(sri, timings, url, obj, _, _)| (sri, timings, url, obj))
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     target = "lpm_install_timeline",
     level = "debug",
@@ -7893,16 +8466,8 @@ pub(super) async fn fetch_and_store_registry_with_fused_spec(
     v2_streaming_eligibility: V2StreamingEligibility<'_>,
     key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
+    inline_project_link: Option<InlineProjectLink>,
+) -> Result<RegistryFetchOutcome, LpmError> {
     if streaming_fetch && let Some(target) = stream_target(store_v2, v2_streaming_eligibility) {
         return Box::pin(fetch_and_store_streaming_inner(
             client,
@@ -7918,6 +8483,7 @@ pub(super) async fn fetch_and_store_registry_with_fused_spec(
             install_accounting,
             key_guard,
             fused_spec,
+            inline_project_link,
         ))
         .await;
     }
@@ -7934,6 +8500,7 @@ pub(super) async fn fetch_and_store_registry_with_fused_spec(
         fetch_extract_limiter,
         install_accounting,
         fused_spec,
+        inline_project_link,
     ))
     .await;
     drop(key_guard);
@@ -7985,9 +8552,10 @@ pub(super) async fn fetch_and_store_streaming(
         install_accounting,
         key_guard,
         None,
+        None,
     )
     .await
-    .map(|(sri, timings, url, obj, _)| (sri, timings, url, obj))
+    .map(|(sri, timings, url, obj, _, _)| (sri, timings, url, obj))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8005,16 +8573,8 @@ async fn fetch_and_store_streaming_inner(
     install_accounting: ManagedInstallAccounting,
     key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
-) -> Result<
-    (
-        String,
-        TaskTimings,
-        String,
-        Option<lpm_store::v2::ExtractedObject>,
-        Option<lpm_store::v2::LinkEntry>,
-    ),
-    LpmError,
-> {
+    inline_project_link: Option<InlineProjectLink>,
+) -> Result<RegistryFetchOutcome, LpmError> {
     use std::sync::atomic::Ordering;
 
     // URL resolution — times this into `url_lookup_ms` and
@@ -8167,6 +8727,7 @@ async fn fetch_and_store_streaming_inner(
                 permit,
                 fetch_extract_limiter,
                 fused_spec,
+                inline_project_link,
             )
             .await;
         };
@@ -8183,19 +8744,31 @@ async fn fetch_and_store_streaming_inner(
             queue_wait_ms,
             url_lookup_ms,
             download_headers_ms,
+            inline_project_link,
         })
         .await;
         drop(streaming_slot);
         let failure = match outcome {
-            Ok((computed_sri, timings, object)) => {
-                return Ok((computed_sri, timings, final_url, Some(object), None));
+            Ok((computed_sri, timings, object, inline_link)) => {
+                return Ok((
+                    computed_sri,
+                    timings,
+                    final_url,
+                    Some(object),
+                    None,
+                    inline_link,
+                ));
             }
             Err(failure) => failure,
         };
         // The stream consumed the download permit, so the retry goes through
         // the file spool outside the download pool; the single streaming lane
         // bounds that to one extra connection.
-        let V2StreamFailure { error, key_guard } = failure;
+        let V2StreamFailure {
+            error,
+            key_guard,
+            inline_project_link,
+        } = *failure;
         let _key_guard = key_guard;
         let mut body_retry = TarballBodyRetry::default();
         body_retry.before_retry(error).await?;
@@ -8214,6 +8787,7 @@ async fn fetch_and_store_streaming_inner(
             (),
             fetch_extract_limiter,
             fused_spec,
+            inline_project_link,
         )
         .await;
     }
@@ -8287,7 +8861,7 @@ async fn fetch_and_store_streaming_inner(
         stage,
     );
     timings.download_headers_ms = download_headers_ms;
-    Ok((computed_sri, timings, final_url, None, None))
+    Ok((computed_sri, timings, final_url, None, None, None))
 }
 
 /// A package the provenance-drift gate blocked: its name and version, the

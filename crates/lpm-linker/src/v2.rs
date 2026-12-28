@@ -91,14 +91,17 @@ use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
 pub use self::project_store::{
     PROJECT_HIDDEN_NODE_MODULES, PROJECT_MANIFEST_FILENAME, PROJECT_STORE_ID_FILENAME,
-    PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, detect_foreign_package_manager,
-    ensure_virtual_store_id, finalize_deferred_isolated_store, is_lpm_managed_symlink, link_dir_in,
-    link_package_dir_in, project_hidden_node_modules_dir, project_link_dir,
-    project_link_package_dir, project_manifest_path, project_virtual_store_root,
-    prune_orphaned_local_store_entries, prune_shared_workspace_virtual_store,
+    PROJECT_VIRTUAL_STORE_DIR, ProjectOwnershipManifest, SharedFallbackEntryMeta,
+    SharedWorkspaceScan, detect_foreign_package_manager, ensure_virtual_store_id,
+    finalize_deferred_isolated_store, is_lpm_managed_symlink, link_dir_in, link_package_dir_in,
+    project_hidden_node_modules_dir, project_link_dir, project_link_package_dir,
+    project_manifest_path, project_virtual_store_root, prune_orphaned_local_store_entries,
+    prune_shared_workspace_virtual_store, prune_shared_workspace_virtual_store_with_scan,
     read_virtual_store_id, reconcile_shared_workspace_hidden_fallback,
-    reconcile_shared_workspace_virtual_store, resolve_installed_virtual_store_root,
-    resolve_virtual_store_root, restore_pristine_project_package_dir,
+    reconcile_shared_workspace_hidden_fallback_with_cache,
+    reconcile_shared_workspace_hidden_fallback_with_scan, reconcile_shared_workspace_virtual_store,
+    resolve_installed_virtual_store_root, resolve_virtual_store_root,
+    restore_pristine_project_package_dir,
 };
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
@@ -106,6 +109,24 @@ use self::reconcile::{
     cleanup_v1_state, create_root_symlinks, create_self_ref, ensure_node_modules_dir_with_status,
     ensure_real_dir,
 };
+
+/// Cached immutable object flags forwarded from [`lpm_store::v2::ReusableObject`]
+/// so project-local linking avoids a second `<sri>.json` read on warm hits and
+/// hidden-fallback reconciliation can skip `package.json` scans for packages
+/// without `peerDependenciesMeta`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WarmObjectHints {
+    pub readonly_files: bool,
+    pub clean_package_root: bool,
+    pub no_optional_peers: bool,
+    pub no_lifecycle_scripts: bool,
+    /// Present ONLY when this object was freshly published into canonical
+    /// `objects/<sri>` by the current process (e.g. workspace replay prefetch).
+    /// Linkers MUST re-verify `identity.matches_object_dir(&source_dir)` at
+    /// link time before trusting cached flags or skipping per-file immutability
+    /// probes (`DECISIONS.md` #10).
+    pub published_record_identity: Option<lpm_store::v2::RecordFileIdentity>,
+}
 
 /// One LinkTarget plus the source SRI needed to resolve its v2 object
 /// directory. The install pipeline carries the SRI via
@@ -128,12 +149,20 @@ pub struct V2Target {
     /// tools write into it. `None` for a package whose entry every project
     /// with the same graph links to.
     pub project_scope: Option<Arc<str>>,
+    /// True when `project_scope` exists solely because the package writes into
+    /// a sibling directory (e.g. `@prisma/client` -> `../.prisma/client/`),
+    /// NOT because it is patched by `patch-package`, matched by `REWRITERS`, or
+    /// explicitly listed in `lpm.unsharedPackages`.
+    pub project_scope_writes_beside_only: bool,
     /// Verified object digest available on warm cache hits.
     pub verified_object_integrity: Option<VerifiedObjectIntegrity>,
     /// Object produced by the extraction path for immediate link-populate.
     /// Warm cache paths cannot construct this value, so they leave it empty
     /// and use populate-time object validation.
     pub fresh_object: Option<ExtractedObject>,
+    /// Object record hints captured during warm validation so `populate_project_link_entry`
+    /// does not re-open `<sri>.json`.
+    pub warm_object_hints: Option<WarmObjectHints>,
 }
 
 /// Pre-computed plan handed across the three-phase v2 link API
@@ -179,15 +208,53 @@ pub struct LinkPlanV2 {
     /// When `true`, disables the hidden private fallback directory
     /// `<project>/node_modules/.lpm/node_modules/`.
     pub strict_hoist: bool,
-    /// Serializes and caches `ensure_virtual_store_ready` so concurrent
-    /// `link_v2_one` tasks never race while creating `.lpm/` or `.store-id`.
-    virtual_store_ready: std::sync::Mutex<bool>,
+    /// Serializes and caches `ensure_virtual_store_ready` and once-per-plan
+    /// filesystem capability probes so concurrent `link_v2_one` tasks never
+    /// race while creating `.lpm/` or `.store-id` and avoid repeating per-package
+    /// `stat`/`geteuid`/`getenv`/reflink probes.
+    virtual_store_ready: std::sync::Mutex<Option<project_store::VirtualStoreReadyState>>,
+    /// Graph key directory names appearing more than once across
+    /// `augmented_targets`. Direct-into-final-dir staging is disabled for any
+    /// key in this set so duplicate instances never race on `final_dir`.
+    duplicate_graph_keys: HashSet<String>,
     /// Whether already-materialized entries inside `virtual_store_root` may be
     /// reused without restaging from `~/.lpm/store/v2/objects/<sri>/`.
     pub trust_existing_local_store: bool,
     /// When `true` (active recursive workspace transaction), defer destructive
     /// pruning of isolated stores until after the workspace transaction commits.
     pub defer_store_pruning: bool,
+    /// When `true`, unapproved lifecycle-script packages may still hardlink
+    /// read-only CAS files on Linux non-CoW and Windows local NTFS filesystems
+    /// because lifecycle execution always calls `detach_package_hardlinks`
+    /// before running scripts.
+    pub defer_script_detach: bool,
+    /// When `true` (shared recursive workspace install where neither dependency
+    /// auto-build nor member lifecycle scripts will run before commit), skip
+    /// the per-member additive hidden-fallback pass and let the single
+    /// pre-commit `reconcile_shared_workspace_hidden_fallback` pass write it.
+    pub defer_hidden_fallback: bool,
+    /// When `true`, the caller single-flights every `(virtual_store_root, graph_key)`
+    /// across workspace members so fresh shared virtual stores can safely stage
+    /// directly into `final_dir` without `.tmp-stage-*` + `rename`.
+    pub single_flight_shared_store: bool,
+    /// When `true`, the shared workspace virtual store was freshly created for
+    /// this install run (even if a sibling member created the directory first).
+    pub shared_store_created_fresh: bool,
+    /// Pending `LinkMeta` entries collected by `populate_project_link_entry`
+    /// and flushed atomically into `<virtual_store_root>/.store-index` once at
+    /// finalize (or once at workspace pre-commit reconcile when shared).
+    pending_store_index: Arc<lpm_store::v2::PendingStoreIndex>,
+    /// `true` when `pending_store_index` is owned by an outer workspace
+    /// coordinator (set via [`Self::with_shared_store_index`]), which is
+    /// responsible for flushing it on workspace completion/failure. Standalone
+    /// plans targeting a shared store still own their own pending batch and
+    /// therefore flush it on `Drop`.
+    has_external_store_index: bool,
+    /// GraphKey directory names whose freshly linked, unpatched CAS targets
+    /// carried `no_optional_peers = true` during `link_v2_one`, so
+    /// `link_v2_finalize` can skip re-opening `package.json` even though
+    /// `fetch.rs` attaches `warm_object_hints` to per-task `V2Target` clones.
+    observed_no_optional_peers: std::sync::Mutex<HashSet<String>>,
 }
 
 impl LinkPlanV2 {
@@ -208,26 +275,80 @@ impl LinkPlanV2 {
             *self
                 .virtual_store_ready
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         }
         Ok(self)
     }
 
-    fn ensure_store_ready(&self) -> Result<(), LpmError> {
+    /// Share a coordinator-owned pending `.store-index` batch across workspace
+    /// members targeting the same shared virtual store root so the entire
+    /// monorepo flushes `<workspace>/node_modules/.lpm/.store-index` once.
+    pub fn with_shared_store_index(
+        mut self,
+        pending: Arc<lpm_store::v2::PendingStoreIndex>,
+    ) -> Self {
+        self.pending_store_index = pending;
+        self.has_external_store_index = true;
+        self
+    }
+
+    fn ensure_store_ready(
+        &self,
+        store: &Store,
+    ) -> Result<project_store::VirtualStoreReadyState, LpmError> {
         let mut ready = self
             .virtual_store_ready
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *ready {
-            return Ok(());
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        if let Some(state) = ready.as_mut() {
+            #[cfg(windows)]
+            if state.windows_refs_support.is_none() {
+                let objects_root = store.paths().objects_root();
+                if objects_root.exists() {
+                    state.windows_refs_support = Some(lpm_store::v2::windows_pair_refs_support(
+                        &objects_root,
+                        &self.virtual_store_root,
+                    ));
+                }
+            }
+            return Ok(state.clone());
         }
-        project_store::ensure_virtual_store_ready(
+        let created_fresh = project_store::ensure_virtual_store_ready(
             &self.project_dir,
             &self.virtual_store_root,
             !self.is_shared_workspace_store,
         )?;
-        *ready = true;
-        Ok(())
+        let state = project_store::VirtualStoreReadyState::probe(
+            &self.virtual_store_root,
+            store,
+            created_fresh,
+        );
+        *ready = Some(state.clone());
+        Ok(state)
+    }
+
+    /// Flush any pending `.store-index` entries accumulated by this plan into
+    /// `<virtual_store_root>/.store-index`. Safe to call on error/abort paths
+    /// so entries already published on disk remain indexed for warm reuse.
+    pub fn flush_pending_store_index(&self) -> Result<(), LpmError> {
+        self.pending_store_index.flush_to(&self.virtual_store_root)
+    }
+
+    /// Allow direct-into-final-dir staging on a freshly created shared workspace
+    /// virtual store when the caller single-flights every `(virtual_store_root, graph_key)`.
+    pub fn with_shared_store_direct_stage(
+        mut self,
+        single_flight: bool,
+        created_fresh: bool,
+    ) -> Self {
+        self.single_flight_shared_store = single_flight;
+        self.shared_store_created_fresh = created_fresh;
+        self
+    }
+
+    fn key_is_unique_in_plan(&self, key_dir_name: &str) -> bool {
+        !self.duplicate_graph_keys.contains(key_dir_name)
     }
 
     /// Control whether pre-existing project-local virtual store entries may be
@@ -242,6 +363,36 @@ impl LinkPlanV2 {
     pub fn with_deferred_store_pruning(mut self, defer: bool) -> Self {
         self.defer_store_pruning = defer;
         self
+    }
+
+    /// Allow hardlinking unapproved lifecycle-script packages on non-CoW Linux
+    /// and Windows NTFS filesystems when no lifecycle scripts will run eagerly
+    /// during this install.
+    pub fn with_defer_script_detach(mut self, defer: bool) -> Self {
+        self.defer_script_detach = defer;
+        self
+    }
+
+    /// Whether reusing an existing project-local entry for `target` under this
+    /// plan requires detaching previously hardlinked writes-beside files
+    /// (`@prisma/client`).
+    pub fn requires_reuse_detach(&self, target: &V2Target) -> bool {
+        project_store::project_scope_requires_reuse_detach(target, self.defer_script_detach)
+    }
+
+    /// Defer the per-member additive hidden-fallback write in a shared
+    /// recursive workspace install until the single pre-commit workspace pass.
+    /// Callers MUST set this only when neither dependency auto-build nor
+    /// member lifecycle scripts will run before the pre-commit reconcile.
+    pub fn with_defer_hidden_fallback(mut self, defer: bool) -> Self {
+        self.defer_hidden_fallback = defer;
+        self
+    }
+
+    /// Whether project-local virtual store linking currently supports fused
+    /// cold extraction directly during download/extraction.
+    pub const fn supports_fused_cold_extract() -> bool {
+        false
     }
 
     /// Return the exact materialization key derived for `target`.
@@ -290,6 +441,19 @@ impl LinkPlanV2 {
             // resolver-threaded shape qualifies.
             !v2t.target.peers.is_empty() || target_declares_no_peers(&v2t.target)
         })
+    }
+}
+
+impl Drop for LinkPlanV2 {
+    fn drop(&mut self) {
+        // Best-effort flush for any plan that owns its own pending batch
+        // (isolated installs and standalone member installs targeting a shared
+        // store) if dropped after partial `link_v2_one` progress without
+        // reaching `link_v2_finalize`. Coordinator-backed batches are flushed
+        // once by the workspace coordinator.
+        if !self.has_external_store_index && self.virtual_store_root.is_dir() {
+            let _ = self.flush_pending_store_index();
+        }
     }
 }
 
@@ -395,7 +559,6 @@ pub fn link_packages_v2_with_plan(
     // sequential loop is cheaper. 32 is the cross-over point on
     // macOS APFS — below that, the thread-pool overhead exceeds
     // the parallelism gain.
-    use rayon::prelude::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let linked_count_atomic = AtomicUsize::new(0);
@@ -409,14 +572,66 @@ pub fn link_packages_v2_with_plan(
         }
         Ok(mat)
     };
-    let materialized_results: Vec<Result<MaterializedPackage, LpmError>> =
-        if augmented_slice.len() > V2_LINK_PARALLEL_THRESHOLD {
-            augmented_slice.par_iter().map(materialize_one).collect()
-        } else {
-            augmented_slice.iter().map(materialize_one).collect()
-        };
     let materialized: Vec<MaterializedPackage> =
-        materialized_results.into_iter().collect::<Result<_, _>>()?;
+        if augmented_slice.len() > V2_LINK_PARALLEL_THRESHOLD {
+            let workers = lpm_common::resources::effective_cpu_count()
+                .clamp(1, 8)
+                .min(augmented_slice.len());
+            let next_idx = AtomicUsize::new(0);
+            let slots: Vec<std::sync::Mutex<Option<Result<MaterializedPackage, LpmError>>>> = (0
+                ..augmented_slice.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+            let run_worker = || {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= augmented_slice.len() {
+                        break;
+                    }
+                    let result = materialize_one(&augmented_slice[idx]);
+                    *slots[idx]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(result);
+                }
+            };
+            std::thread::scope(|scope| {
+                for _ in 1..workers {
+                    let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
+                }
+                run_worker();
+            });
+            let res: Result<Vec<_>, _> = slots
+                .into_iter()
+                .map(|slot| {
+                    slot.into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .unwrap_or_else(|| {
+                            Err(LpmError::Internal(
+                                "parallel link worker dropped target slot".into(),
+                            ))
+                        })
+                })
+                .collect();
+            match res {
+                Ok(items) => items,
+                Err(error) => {
+                    let _ = plan.flush_pending_store_index();
+                    return Err(error);
+                }
+            }
+        } else {
+            match augmented_slice
+                .iter()
+                .map(materialize_one)
+                .collect::<Result<Vec<_>, _>>()
+            {
+                Ok(items) => items,
+                Err(error) => {
+                    let _ = plan.flush_pending_store_index();
+                    return Err(error);
+                }
+            }
+        };
     let linked_count = linked_count_atomic.into_inner();
 
     let finalize =
@@ -454,7 +669,7 @@ pub fn finalize_existing_link_entries_with_compatibility_bin_names(
         linker_mode,
         compatibility_bin_names,
     )?;
-    finalize_existing_link_entries_with_plan(project_dir, plan, store, self_package_name)
+    finalize_existing_link_entries_with_plan(project_dir, &plan, store, self_package_name)
 }
 
 /// Recreate only the project-side v2 wiring for link entries that already
@@ -474,19 +689,18 @@ pub fn finalize_existing_link_entries_with_authoritative_peer_context_and_compat
         linker_mode,
         compatibility_bin_names,
     )?;
-    finalize_existing_link_entries_with_plan(project_dir, plan, store, self_package_name)
+    finalize_existing_link_entries_with_plan(project_dir, &plan, store, self_package_name)
 }
 
 pub fn finalize_existing_link_entries_with_plan(
     project_dir: &Path,
-    plan: LinkPlanV2,
+    plan: &LinkPlanV2,
     store: &Store,
     self_package_name: Option<&str>,
 ) -> Result<LinkResult, LpmError> {
-    let materialized = existing_link_entry_packages(&plan, store)?;
+    let materialized = existing_link_entry_packages(plan, store)?;
     let skipped = plan.augmented_targets.len();
-    let finalize =
-        link_v2_finalize_inner(project_dir, &plan, store, self_package_name, true, true)?;
+    let finalize = link_v2_finalize_inner(project_dir, plan, store, self_package_name, true, true)?;
 
     Ok(LinkResult {
         linked: 0,
@@ -661,6 +875,15 @@ fn link_v2_prepare_inner(
         cpu: platform.cpu.clone(),
         libc: platform.libc.clone(),
     });
+    let mut seen_keys: HashSet<&str> = HashSet::with_capacity(augmented_targets.len());
+    let mut duplicate_graph_keys: HashSet<String> = HashSet::new();
+    for v2t in &augmented_targets {
+        if let Some(key) = key_map.get_for(v2t)
+            && !seen_keys.insert(key.dir_name())
+        {
+            duplicate_graph_keys.insert(key.dir_name().to_owned());
+        }
+    }
     let (virtual_store_root, is_shared_workspace_store) =
         project_store::resolve_virtual_store_root(project_dir);
     Ok(LinkPlanV2 {
@@ -673,9 +896,17 @@ fn link_v2_prepare_inner(
         meta_platform,
         linker_mode,
         strict_hoist: false,
-        virtual_store_ready: std::sync::Mutex::new(false),
+        virtual_store_ready: std::sync::Mutex::new(None),
+        duplicate_graph_keys,
         trust_existing_local_store: true,
         defer_store_pruning: false,
+        defer_script_detach: false,
+        defer_hidden_fallback: false,
+        single_flight_shared_store: false,
+        shared_store_created_fresh: false,
+        pending_store_index: Arc::new(lpm_store::v2::PendingStoreIndex::new()),
+        has_external_store_index: false,
+        observed_no_optional_peers: std::sync::Mutex::new(HashSet::new()),
     })
 }
 
@@ -705,7 +936,7 @@ pub fn link_v2_one(
 }
 
 #[cfg(target_os = "macos")]
-const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 32;
+const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 12;
 #[cfg(not(target_os = "macos"))]
 const DEFAULT_V2_LINK_PARALLEL_THRESHOLD: usize = 8;
 
@@ -773,7 +1004,19 @@ fn link_v2_one_inner(
         version = %target.target.version,
     )
     .entered();
-    plan.ensure_store_ready()?;
+    let ready_state = plan.ensure_store_ready(store)?;
+    let store_created_fresh = ready_state.created_fresh
+        || (plan.is_shared_workspace_store && plan.shared_store_created_fresh);
+    let direct_stage_eligible = store_created_fresh
+        && (!plan.is_shared_workspace_store || plan.single_flight_shared_store)
+        && post_stage.is_none()
+        && !force_restage
+        && !store.force_reverify()
+        && plan
+            .key_map
+            .get_for(target)
+            .is_some_and(|key| plan.key_is_unique_in_plan(key.dir_name()));
+    let post_stage_used = post_stage.is_some();
     let entry = project_store::populate_project_link_entry(
         &plan.virtual_store_root,
         target,
@@ -783,13 +1026,47 @@ fn link_v2_one_inner(
         post_stage,
         force_restage,
         plan.trust_existing_local_store,
+        plan.defer_script_detach,
+        ready_state,
+        direct_stage_eligible,
+        &plan.pending_store_index,
     )?;
+    let destination = project_store::link_package_dir_in(&plan.virtual_store_root, &entry.key);
+    if entry.freshly_populated
+        && !post_stage_used
+        && target.target.patch_fingerprint.is_none()
+        && target.target.materialization == Materialization::CasBacked
+    {
+        if target
+            .warm_object_hints
+            .is_some_and(|h| h.no_optional_peers)
+            || target
+                .fresh_object
+                .as_ref()
+                .is_some_and(|obj| obj.no_optional_peers())
+        {
+            plan.observed_no_optional_peers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(entry.key.dir_name().to_owned());
+        }
+        if target
+            .warm_object_hints
+            .is_some_and(|h| h.no_lifecycle_scripts)
+            || target
+                .fresh_object
+                .as_ref()
+                .is_some_and(|obj| obj.no_lifecycle_scripts())
+        {
+            store.mark_verified_scriptless_pkg_dir(destination.clone());
+        }
+    }
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
         name: target.target.name.clone(),
         version: target.target.version.clone(),
         analysis_source: None,
-        destination: project_store::link_package_dir_in(&plan.virtual_store_root, &entry.key),
+        destination,
     };
     Ok((mat, entry.freshly_populated, entry.timings))
 }
@@ -802,16 +1079,26 @@ pub fn link_v2_try_warm_hit(
     store: &Store,
 ) -> Result<Option<(MaterializedPackage, lpm_store::v2::LinkEntryTimings)>, LpmError> {
     let start = std::time::Instant::now();
+    let ready_state = plan
+        .virtual_store_ready
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let Some(pkg_dir) = project_store::try_warm_project_link_hit(
         &plan.virtual_store_root,
         target,
         store,
         &plan.key_map,
         plan.trust_existing_local_store,
+        ready_state.as_ref().and_then(|s| s.store_index.as_deref()),
+        Some(&plan.pending_store_index),
     )?
     else {
         return Ok(None);
     };
+    if plan.requires_reuse_detach(target) {
+        crate::platform::detach_package_hardlinks(&pkg_dir)?;
+    }
     let elapsed_ms = start.elapsed().as_millis();
     let mat = MaterializedPackage {
         instance_id: Some(target.instance_id),
@@ -917,6 +1204,7 @@ pub fn refresh_links_after_package_mutation(
             plan.linker_mode,
             plan.strict_hoist,
             true,
+            None,
         )?;
     }
     create_bin_links_v2(
@@ -1015,8 +1303,26 @@ fn link_v2_finalize_inner(
     .entered();
     let augmented_slice = &plan.augmented_targets[..];
     let stage_timer = std::time::Instant::now();
+    if augmented_slice.is_empty()
+        && self_package_name.is_none()
+        && project_dir.join("node_modules").symlink_metadata().is_err()
+    {
+        cleanup_v1_state(project_dir)?;
+        if flush_warm_index {
+            store.flush_warm_link_index();
+        }
+        return Ok(LinkV2FinalizeResult {
+            symlinked: 0,
+            bin_count: 0,
+            self_referenced: false,
+            reconcile_ms: stage_timer.elapsed().as_millis(),
+            root_symlinks_ms: 0,
+            compatibility_ms: 0,
+            bin_shims_ms: 0,
+        });
+    }
     let (_nm, finalize_fresh_nm) = ensure_node_modules_dir_with_status(project_dir)?;
-    plan.ensure_store_ready()?;
+    let ready_state = plan.ensure_store_ready(store)?;
     let fresh_node_modules =
         finalize_fresh_nm || project_store::node_modules_has_only_virtual_store(project_dir);
     cleanup_v1_state(project_dir)?;
@@ -1027,16 +1333,29 @@ fn link_v2_finalize_inner(
             self_package_name,
         )?;
     }
-    if !plan.is_shared_workspace_store && !plan.defer_store_pruning {
+    if !plan.is_shared_workspace_store && !plan.defer_store_pruning && !ready_state.created_fresh {
         let active_keys: HashSet<&str> = augmented_slice
             .iter()
             .filter_map(|v2t| plan.key_map.get_for(v2t).map(|k| k.dir_name()))
             .collect();
         project_store::prune_stale_project_store_entries(&plan.virtual_store_root, &active_keys)?;
     }
+    // Flush consolidated `.store-index` for standalone/isolated stores (and
+    // eagerly for shared workspace stores when scripts may run before the
+    // workspace-level pre-commit reconcile).
+    if !plan.is_shared_workspace_store || !(plan.defer_store_pruning && plan.defer_hidden_fallback)
+    {
+        plan.flush_pending_store_index()?;
+    }
     let reconcile_ms = stage_timer.elapsed().as_millis();
 
     let stage_timer = std::time::Instant::now();
+    let observed_no_optional_peers = plan
+        .observed_no_optional_peers
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let observed_ref =
+        (!observed_no_optional_peers.is_empty()).then_some(&*observed_no_optional_peers);
     let _hidden_fallback_count = if !plan.is_shared_workspace_store {
         if plan.strict_hoist && plan.defer_store_pruning {
             0
@@ -1049,27 +1368,43 @@ fn link_v2_finalize_inner(
                 plan.linker_mode,
                 plan.strict_hoist,
                 !plan.defer_store_pruning,
+                observed_ref,
             )?
         }
     } else if !plan.strict_hoist {
-        // Additively populate missing hidden-fallback links under the shared
-        // store so dependency lifecycle scripts running before the final
-        // workspace reconcile can resolve undeclared transitive packages.
-        static SHARED_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = SHARED_FALLBACK_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        project_store::reconcile_hidden_fallback_node_modules(
-            &plan.virtual_store_root,
-            augmented_slice,
-            &plan.key_map,
-            plan.linker_mode,
-            false,
-            false,
-        )?
+        if plan.defer_store_pruning && plan.defer_hidden_fallback {
+            // In recursive workspace installs where neither dependency
+            // auto-build nor member lifecycle scripts run eagerly, defer
+            // hidden-fallback creation to the single authoritative
+            // `reconcile_shared_workspace_hidden_fallback` pass before commit.
+            0
+        } else {
+            // Additively populate missing hidden-fallback links under the shared
+            // store so dependency lifecycle scripts running before the final
+            // workspace reconcile can resolve undeclared transitive packages.
+            // Collect candidates and optional-peer exclusions BEFORE locking
+            // so `SHARED_FALLBACK_LOCK` only serializes symlink emission.
+            let entries = project_store::collect_hidden_fallback_entries(
+                &plan.virtual_store_root,
+                augmented_slice,
+                &plan.key_map,
+                observed_ref,
+            );
+            static SHARED_FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = SHARED_FALLBACK_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            project_store::write_hidden_fallback_entries_for_store(
+                &plan.virtual_store_root,
+                &entries,
+                false,
+                false,
+            )?
+        }
     } else {
         0
     };
+    drop(observed_no_optional_peers);
     let compatibility_ms = stage_timer.elapsed().as_millis();
 
     let empty_compat = CompatibilityLinks::default();

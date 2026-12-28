@@ -108,6 +108,11 @@ impl<R: Read> BoundedTarEntry<'_, R> {
         self.link_name.as_deref()
     }
 
+    /// Returns the byte offset of this entry's payload in the underlying tar stream.
+    pub(crate) fn raw_file_position(&self) -> u64 {
+        self.inner.raw_file_position()
+    }
+
     /// Unpacks a non-link entry at an already validated destination path.
     ///
     /// Link entries must be materialized explicitly from [`Self::link_name`]
@@ -283,14 +288,48 @@ fn read_root_package_json_from_tarball_file_with_limits(
     })
 }
 
+fn visit_tar_entries_seekable<R, T, F>(
+    mut archive: tar::Archive<R>,
+    limits: TarArchiveLimits,
+    backing_len: usize,
+    visitor: F,
+) -> Result<(R, Option<T>), LpmError>
+where
+    R: Read + std::io::Seek,
+    F: FnMut(BoundedTarEntry<'_, R>) -> Result<ControlFlow<T>, LpmError>,
+{
+    let stopped = {
+        let entries = archive.entries_with_seek().map_err(LpmError::Io)?.raw(true);
+        visit_tar_entry_iter(entries, limits, Some(backing_len), visitor)?
+    };
+    Ok((archive.into_inner(), stopped))
+}
+
 fn visit_tar_entries<R, T, F>(
     mut archive: tar::Archive<R>,
     limits: TarArchiveLimits,
-    mut visitor: F,
+    visitor: F,
 ) -> Result<(R, Option<T>), LpmError>
 where
     R: Read,
     F: FnMut(BoundedTarEntry<'_, R>) -> Result<ControlFlow<T>, LpmError>,
+{
+    let stopped = {
+        let entries = archive.entries().map_err(LpmError::Io)?.raw(true);
+        visit_tar_entry_iter(entries, limits, None, visitor)?
+    };
+    Ok((archive.into_inner(), stopped))
+}
+
+fn visit_tar_entry_iter<'a, R, T, F>(
+    entries: tar::Entries<'a, R>,
+    limits: TarArchiveLimits,
+    backing_len: Option<usize>,
+    mut visitor: F,
+) -> Result<Option<T>, LpmError>
+where
+    R: Read + 'a,
+    F: FnMut(BoundedTarEntry<'a, R>) -> Result<ControlFlow<T>, LpmError>,
 {
     let mut local_metadata = PaxMetadata::default();
     let mut long_path: Option<Vec<u8>> = None;
@@ -301,138 +340,174 @@ where
     let mut total_entry_bytes = 0_u64;
     let mut stopped = None;
 
-    {
-        let entries = archive.entries().map_err(LpmError::Io)?.raw(true);
-        for entry_result in entries {
-            let mut entry = entry_result.map_err(LpmError::Io)?;
-            let entry_type = entry.header().entry_type();
-            let is_metadata = entry_type.is_gnu_longname()
-                || entry_type.is_gnu_longlink()
-                || entry_type.is_pax_local_extensions()
-                || entry_type.is_pax_global_extensions();
-            if is_metadata {
-                metadata_entries_seen = metadata_entries_seen.saturating_add(1);
-                if metadata_entries_seen > limits.max_metadata_entries {
-                    return Err(LpmError::Archive(format!(
-                        "tar archive exceeds the {}-metadata-entry limit",
-                        limits.max_metadata_entries
-                    )));
-                }
-            } else {
-                entries_seen = entries_seen.saturating_add(1);
-                if entries_seen > limits.max_entries {
-                    return Err(LpmError::Archive(format!(
-                        "tar archive exceeds the {}-entry limit (too many files)",
-                        limits.max_entries
-                    )));
-                }
-            }
-
-            if entry_type.is_gnu_longname() {
-                if long_path.is_some() {
-                    return Err(invalid_tar_metadata(
-                        "multiple GNU long-name records describe one entry",
-                    ));
-                }
-                long_path = Some(read_tar_metadata(&mut entry, limits)?);
-                continue;
-            }
-            if entry_type.is_gnu_longlink() {
-                if long_link.is_some() {
-                    return Err(invalid_tar_metadata(
-                        "multiple GNU long-link records describe one entry",
-                    ));
-                }
-                long_link = Some(read_tar_metadata(&mut entry, limits)?);
-                continue;
-            }
-            if entry_type.is_pax_local_extensions() {
-                if has_local_pax {
-                    return Err(invalid_tar_metadata(
-                        "multiple local PAX records describe one entry",
-                    ));
-                }
-                local_metadata = parse_pax_metadata(&read_tar_metadata(&mut entry, limits)?)?;
-                has_local_pax = true;
-                continue;
-            }
-            if entry_type.is_pax_global_extensions() {
-                let metadata = parse_pax_metadata(&read_tar_metadata(&mut entry, limits)?)?;
-                if metadata.path.is_some()
-                    || metadata.link_path.is_some()
-                    || metadata.size.is_some()
-                {
-                    return Err(invalid_tar_metadata(
-                        "global PAX path, linkpath, and size overrides are unsupported",
-                    ));
-                }
-                continue;
-            }
-            if entry_type.is_gnu_sparse() {
-                return Err(invalid_tar_metadata("GNU sparse entries are unsupported"));
-            }
-
-            let header_size = entry.header().size().map_err(LpmError::Io)?;
-            let effective_size = local_metadata.size.unwrap_or(header_size);
-            if effective_size > limits.max_entry_bytes {
-                return Err(LpmError::Archive(format!(
-                    "file too large in tar archive: {effective_size} bytes exceeds per-entry cap of {} bytes",
-                    limits.max_entry_bytes
+    let validate_padded_span = |entry: &tar::Entry<'_, R>| -> Result<(), LpmError> {
+        // When walking a seekable in-memory slice, `Cursor::seek` permits seeking
+        // past EOF without raising `UnexpectedEof` (for both payload bytes and the
+        // trailing 512-byte padding block of metadata or regular entries). Validate
+        // the full 512-byte-aligned span after header/limit validation so seekable
+        // slice walks match sequential `entries()` on both oversized headers and
+        // truncated archives.
+        if let Some(total_len) = backing_len {
+            let start = usize::try_from(entry.raw_file_position()).map_err(|_| {
+                LpmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "tar entry offset exceeds address space",
+                ))
+            })?;
+            let raw_entry_size = entry.header().entry_size().map_err(LpmError::Io)?;
+            let padded_size = raw_entry_size
+                .checked_next_multiple_of(512)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    LpmError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "tar entry padded size exceeds address space",
+                    ))
+                })?;
+            if start
+                .checked_add(padded_size)
+                .is_none_or(|end| end > total_len)
+            {
+                return Err(LpmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated tar archive entry",
                 )));
             }
-            total_entry_bytes = total_entry_bytes
-                .checked_add(effective_size)
-                .ok_or_else(|| LpmError::Archive("tar archive entry size overflow".into()))?;
-            if total_entry_bytes > limits.max_total_entry_bytes {
+        }
+        Ok(())
+    };
+
+    for entry_result in entries {
+        let mut entry = entry_result.map_err(LpmError::Io)?;
+        let entry_type = entry.header().entry_type();
+        let is_metadata = entry_type.is_gnu_longname()
+            || entry_type.is_gnu_longlink()
+            || entry_type.is_pax_local_extensions()
+            || entry_type.is_pax_global_extensions();
+        if is_metadata {
+            metadata_entries_seen = metadata_entries_seen.saturating_add(1);
+            if metadata_entries_seen > limits.max_metadata_entries {
                 return Err(LpmError::Archive(format!(
-                    "tar archive exceeds aggregate payload cap of {} bytes",
-                    limits.max_total_entry_bytes
+                    "tar archive exceeds the {}-metadata-entry limit",
+                    limits.max_metadata_entries
                 )));
             }
-            if effective_size != header_size {
+        } else {
+            entries_seen = entries_seen.saturating_add(1);
+            if entries_seen > limits.max_entries {
+                return Err(LpmError::Archive(format!(
+                    "tar archive exceeds the {}-entry limit (too many files)",
+                    limits.max_entries
+                )));
+            }
+        }
+
+        if entry_type.is_gnu_longname() {
+            if long_path.is_some() {
                 return Err(invalid_tar_metadata(
-                    "PAX size override does not match the tar header",
+                    "multiple GNU long-name records describe one entry",
                 ));
             }
-
-            let path = if let Some(bytes) = long_path.take() {
-                tar_metadata_path(bytes, limits)?
-            } else if let Some(bytes) = local_metadata.path.take() {
-                tar_metadata_path(bytes, limits)?
-            } else {
-                let path = entry.header().path().map_err(LpmError::Io)?.into_owned();
-                validate_tar_path(&path, limits)?;
-                path
-            };
-            let link_name = if let Some(bytes) = long_link.take() {
-                Some(tar_metadata_path(bytes, limits)?)
-            } else if let Some(bytes) = local_metadata.link_path.take() {
-                Some(tar_metadata_path(bytes, limits)?)
-            } else {
-                entry
-                    .header()
-                    .link_name()
-                    .map_err(LpmError::Io)?
-                    .map(|path| path.into_owned())
-            };
-            if let Some(link_name) = &link_name {
-                validate_tar_path(link_name, limits)?;
+            long_path = Some(read_tar_metadata(&mut entry, limits)?);
+            validate_padded_span(&entry)?;
+            continue;
+        }
+        if entry_type.is_gnu_longlink() {
+            if long_link.is_some() {
+                return Err(invalid_tar_metadata(
+                    "multiple GNU long-link records describe one entry",
+                ));
             }
-
-            local_metadata = PaxMetadata::default();
-            has_local_pax = false;
-            if stopped.is_some() {
-                continue;
+            long_link = Some(read_tar_metadata(&mut entry, limits)?);
+            validate_padded_span(&entry)?;
+            continue;
+        }
+        if entry_type.is_pax_local_extensions() {
+            if has_local_pax {
+                return Err(invalid_tar_metadata(
+                    "multiple local PAX records describe one entry",
+                ));
             }
-            match visitor(BoundedTarEntry {
-                inner: entry,
-                path,
-                link_name,
-            })? {
-                ControlFlow::Continue(()) => {}
-                ControlFlow::Break(value) => {
-                    stopped = Some(value);
-                }
+            local_metadata = parse_pax_metadata(&read_tar_metadata(&mut entry, limits)?)?;
+            has_local_pax = true;
+            validate_padded_span(&entry)?;
+            continue;
+        }
+        if entry_type.is_pax_global_extensions() {
+            let metadata = parse_pax_metadata(&read_tar_metadata(&mut entry, limits)?)?;
+            if metadata.path.is_some() || metadata.link_path.is_some() || metadata.size.is_some() {
+                return Err(invalid_tar_metadata(
+                    "global PAX path, linkpath, and size overrides are unsupported",
+                ));
+            }
+            validate_padded_span(&entry)?;
+            continue;
+        }
+        if entry_type.is_gnu_sparse() {
+            return Err(invalid_tar_metadata("GNU sparse entries are unsupported"));
+        }
+
+        let header_size = entry.header().size().map_err(LpmError::Io)?;
+        let effective_size = local_metadata.size.unwrap_or(header_size);
+        if effective_size > limits.max_entry_bytes {
+            return Err(LpmError::Archive(format!(
+                "file too large in tar archive: {effective_size} bytes exceeds per-entry cap of {} bytes",
+                limits.max_entry_bytes
+            )));
+        }
+        total_entry_bytes = total_entry_bytes
+            .checked_add(effective_size)
+            .ok_or_else(|| LpmError::Archive("tar archive entry size overflow".into()))?;
+        if total_entry_bytes > limits.max_total_entry_bytes {
+            return Err(LpmError::Archive(format!(
+                "tar archive exceeds aggregate payload cap of {} bytes",
+                limits.max_total_entry_bytes
+            )));
+        }
+        if effective_size != header_size {
+            return Err(invalid_tar_metadata(
+                "PAX size override does not match the tar header",
+            ));
+        }
+        validate_padded_span(&entry)?;
+
+        let path = if let Some(bytes) = long_path.take() {
+            tar_metadata_path(bytes, limits)?
+        } else if let Some(bytes) = local_metadata.path.take() {
+            tar_metadata_path(bytes, limits)?
+        } else {
+            let path = entry.header().path().map_err(LpmError::Io)?.into_owned();
+            validate_tar_path(&path, limits)?;
+            path
+        };
+        let link_name = if let Some(bytes) = long_link.take() {
+            Some(tar_metadata_path(bytes, limits)?)
+        } else if let Some(bytes) = local_metadata.link_path.take() {
+            Some(tar_metadata_path(bytes, limits)?)
+        } else {
+            entry
+                .header()
+                .link_name()
+                .map_err(LpmError::Io)?
+                .map(|path| path.into_owned())
+        };
+        if let Some(link_name) = &link_name {
+            validate_tar_path(link_name, limits)?;
+        }
+
+        local_metadata = PaxMetadata::default();
+        has_local_pax = false;
+        if stopped.is_some() {
+            continue;
+        }
+        match visitor(BoundedTarEntry {
+            inner: entry,
+            path,
+            link_name,
+        })? {
+            ControlFlow::Continue(()) => {}
+            ControlFlow::Break(value) => {
+                stopped = Some(value);
             }
         }
     }
@@ -449,7 +524,7 @@ where
         ));
     }
 
-    Ok((archive.into_inner(), stopped))
+    Ok(stopped)
 }
 
 fn read_tar_metadata<R: Read>(
@@ -657,27 +732,65 @@ const MAX_BUFFERED_DECOMPRESSED_SIZE: usize = 256 * 1024 * 1024;
 /// hosts (< 4 GiB).
 const MAX_ROUTED_BUFFERED_DECODE_SIZE: usize = 8 * 1024 * 1024;
 /// Largest decoded size [`file_fits_buffered_extraction`] admits on hosts with
-/// at least 4 GiB of effective memory (gated by [`LARGE_DECODE_GATE`] above
-/// [`LARGE_DECODE_GATE_THRESHOLD_BYTES`] so at most one 16–48 MiB buffered
-/// decode is resident at once across all workers).
+/// 4–8 GiB of effective memory (gated by [`LARGE_DECODE_GATE`] above
+/// [`LARGE_DECODE_GATE_THRESHOLD_BYTES`] so at most one large buffered decode
+/// is resident at once across all workers).
 const LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 48 * 1024 * 1024;
+/// Largest decoded size [`file_fits_buffered_extraction`] admits on hosts with
+/// at least 8 GiB of effective memory (still gated by the single-slot
+/// [`LARGE_DECODE_GATE`] and backed by `SystemBuffer` OS mmap/munmap so memory
+/// returns to the OS immediately on drop).
+const XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE: usize = 128 * 1024 * 1024;
 const LARGE_DECODE_GATE_THRESHOLD_BYTES: usize = 16 * 1024 * 1024;
 
-/// Effective compressed-input ceiling for file-backed buffered extraction.
-pub fn effective_hybrid_buffered_compressed_size() -> u64 {
+fn effective_hybrid_buffered_compressed_size_for_memory_limit(
+    memory_limit_bytes: Option<u64>,
+) -> u64 {
     const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-    match lpm_common::resources::effective_memory_limit_bytes() {
+    match memory_limit_bytes {
         Some(bytes) if bytes < FOUR_GIB => SMALL_HOST_HYBRID_BUFFERED_COMPRESSED_SIZE,
         _ => MAX_HYBRID_BUFFERED_COMPRESSED_SIZE,
     }
 }
 
+/// Effective compressed-input ceiling for file-backed buffered extraction.
+pub fn effective_hybrid_buffered_compressed_size() -> u64 {
+    effective_hybrid_buffered_compressed_size_for_memory_limit(
+        lpm_common::resources::effective_memory_limit_bytes(),
+    )
+}
+
+fn effective_routed_buffered_decode_size_for_memory_limit(
+    memory_limit_bytes: Option<u64>,
+) -> usize {
+    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
+    const EIGHT_GIB: u64 = 8 * 1024 * 1024 * 1024;
+    match memory_limit_bytes {
+        Some(bytes) if bytes < FOUR_GIB => MAX_ROUTED_BUFFERED_DECODE_SIZE,
+        Some(bytes) if bytes < EIGHT_GIB => LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE,
+        _ => XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE,
+    }
+}
+
 /// Effective decoded-size ceiling routed to buffered `libdeflate` extraction.
 pub fn effective_routed_buffered_decode_size() -> usize {
-    const FOUR_GIB: u64 = 4 * 1024 * 1024 * 1024;
-    match lpm_common::resources::effective_memory_limit_bytes() {
-        Some(bytes) if bytes < FOUR_GIB => MAX_ROUTED_BUFFERED_DECODE_SIZE,
-        _ => LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE,
+    effective_routed_buffered_decode_size_for_memory_limit(
+        lpm_common::resources::effective_memory_limit_bytes(),
+    )
+}
+
+fn private_staging_buffered_limits() -> ExtractionLimits {
+    ExtractionLimits {
+        max_buffered_decompressed_size: effective_routed_buffered_decode_size(),
+        ..DEFAULT_EXTRACTION_LIMITS
+    }
+}
+
+fn hybrid_buffered_limits() -> ExtractionLimits {
+    ExtractionLimits {
+        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
+        max_buffered_decompressed_size: effective_routed_buffered_decode_size(),
+        ..DEFAULT_EXTRACTION_LIMITS
     }
 }
 
@@ -778,13 +891,229 @@ const DEFAULT_EXTRACTION_LIMITS: ExtractionLimits = ExtractionLimits {
     max_path_ledger_bytes: MAX_PATH_LEDGER_BYTES,
 };
 
+/// Maximum decode buffer size eligible for retention in the bounded small
+/// decode buffer pool (`<= 4 MiB`, up to `cpu_count.clamp(1, 4)` slabs).
+const MAX_POOLED_DECODE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum decode buffer size eligible for retention in the bounded large
+/// decode buffer pool (`4 MiB..=24 MiB`, up to 2 slabs on `>= 4 GiB` hosts),
+/// avoiding ~50–75k `mmap`/`munmap` minor page faults on 4–24 MiB tarballs
+/// while draining cleanly at the end of the fetch phase via
+/// [`drain_decode_buffer_pool`].
+const MAX_LARGE_POOLED_DECODE_BUFFER_BYTES: usize = 24 * 1024 * 1024;
+const MIN_MEMORY_FOR_DECODE_BUFFER_POOL_BYTES: u64 = 1024 * 1024 * 1024;
+const MIN_MEMORY_FOR_LARGE_DECODE_POOL_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn decode_buffer_pool_capacity_for_host(
+    memory_limit_bytes: Option<u64>,
+    cpu_count: usize,
+) -> usize {
+    if memory_limit_bytes.is_some_and(|bytes| bytes <= MIN_MEMORY_FOR_DECODE_BUFFER_POOL_BYTES) {
+        return 0;
+    }
+    cpu_count.clamp(1, 4)
+}
+
+fn decode_buffer_pool_capacity() -> usize {
+    decode_buffer_pool_capacity_for_host(
+        lpm_common::resources::effective_memory_limit_bytes(),
+        lpm_common::resources::effective_cpu_count(),
+    )
+}
+
+fn large_decode_buffer_pool_capacity_for_host(memory_limit_bytes: Option<u64>) -> usize {
+    if memory_limit_bytes.is_some_and(|bytes| bytes < MIN_MEMORY_FOR_LARGE_DECODE_POOL_BYTES) {
+        return 0;
+    }
+    2
+}
+
+fn large_decode_buffer_pool_capacity() -> usize {
+    large_decode_buffer_pool_capacity_for_host(lpm_common::resources::effective_memory_limit_bytes())
+}
+
+fn decode_buffer_pool() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+fn large_decode_buffer_pool() -> &'static std::sync::Mutex<Vec<Vec<u8>>> {
+    static LARGE_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<Vec<u8>>>> =
+        std::sync::OnceLock::new();
+    LARGE_POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Release all retained decode buffer slabs back to the allocator/OS once a
+/// batch fetch phase completes so peak post-fetch RSS returns to baseline.
+pub fn drain_decode_buffer_pool() {
+    decode_buffer_pool()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    large_decode_buffer_pool()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+pub(crate) enum DecodedBuffer {
+    Pooled(Vec<u8>),
+    LargePooled(Vec<u8>),
+    System(system_buffer::SystemBuffer),
+}
+
+impl DecodedBuffer {
+    fn take_from_pool(pool: &std::sync::Mutex<Vec<Vec<u8>>>, len: usize) -> Vec<u8> {
+        let recycled = {
+            let mut guard = pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((best_idx, _)) = guard
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| b.capacity() >= len)
+                .min_by_key(|(_, b)| b.capacity())
+            {
+                Some(guard.swap_remove(best_idx))
+            } else {
+                None
+            }
+        };
+        match recycled {
+            Some(mut existing) => {
+                if existing.len() >= len {
+                    // Caller (`libdeflate::gzip_decompress`) overwrites
+                    // `0..actual` and immediately truncates to `actual`, so
+                    // reusing already-initialized bytes avoids full-buffer
+                    // `memset` churn on every decode.
+                    existing.truncate(len);
+                } else {
+                    existing.resize(len, 0);
+                }
+                existing
+            }
+            None => vec![0u8; len],
+        }
+    }
+
+    /// Allocate or recycle a buffer of `len` bytes for `libdeflate`
+    /// decompression, which overwrites `0..actual` and truncates to `actual`.
+    fn for_overwrite(len: usize) -> Self {
+        let pool_cap = decode_buffer_pool_capacity();
+        if pool_cap > 0 && len <= MAX_POOLED_DECODE_BUFFER_BYTES {
+            Self::Pooled(Self::take_from_pool(decode_buffer_pool(), len))
+        } else if large_decode_buffer_pool_capacity() > 0
+            && len > MAX_POOLED_DECODE_BUFFER_BYTES
+            && len <= MAX_LARGE_POOLED_DECODE_BUFFER_BYTES
+        {
+            Self::LargePooled(Self::take_from_pool(large_decode_buffer_pool(), len))
+        } else {
+            Self::System(system_buffer::SystemBuffer::zeroed(len))
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Pooled(buf) | Self::LargePooled(buf) => buf.truncate(len),
+            Self::System(buf) => buf.truncate(len),
+        }
+    }
+
+    fn capacity(&self) -> usize {
+        match self {
+            // Small pooled buffers (<= 4 MiB) are charged by logical decoded
+            // length; large pooled buffers (4..=24 MiB) are charged by their
+            // true Vec capacity so an oversized recycled slab cannot slip past
+            // `EXTRACT_BUDGET`.
+            Self::Pooled(buf) => buf.len(),
+            Self::LargePooled(buf) => buf.capacity(),
+            Self::System(buf) => buf.capacity(),
+        }
+    }
+
+    #[cfg(test)]
+    fn to_vec(&self) -> Vec<u8> {
+        self.as_ref().to_vec()
+    }
+}
+
+impl std::ops::Deref for DecodedBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Pooled(buf) | Self::LargePooled(buf) => buf,
+            Self::System(buf) => buf,
+        }
+    }
+}
+
+impl std::ops::DerefMut for DecodedBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match self {
+            Self::Pooled(buf) | Self::LargePooled(buf) => buf,
+            Self::System(buf) => buf,
+        }
+    }
+}
+
+impl AsRef<[u8]> for DecodedBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+fn return_to_pool(pool: &std::sync::Mutex<Vec<Vec<u8>>>, cap_limit: usize, returned: Vec<u8>) {
+    let mut guard = pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.len() < cap_limit {
+        guard.push(returned);
+    } else if let Some((min_idx, min_cap)) = guard
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| (idx, b.capacity()))
+        .min_by_key(|&(_, cap)| cap)
+        && returned.capacity() > min_cap
+    {
+        guard[min_idx] = returned;
+    }
+}
+
+impl Drop for DecodedBuffer {
+    fn drop(&mut self) {
+        match self {
+            Self::Pooled(buf) => {
+                let pool_cap = decode_buffer_pool_capacity();
+                if pool_cap > 0
+                    && buf.capacity() > 0
+                    && buf.capacity() <= MAX_POOLED_DECODE_BUFFER_BYTES
+                {
+                    let returned = std::mem::take(buf);
+                    return_to_pool(decode_buffer_pool(), pool_cap, returned);
+                }
+            }
+            Self::LargePooled(buf) => {
+                let pool_cap = large_decode_buffer_pool_capacity();
+                if pool_cap > 0
+                    && buf.capacity() > MAX_POOLED_DECODE_BUFFER_BYTES
+                    && buf.capacity() <= MAX_LARGE_POOLED_DECODE_BUFFER_BYTES
+                {
+                    let returned = std::mem::take(buf);
+                    return_to_pool(large_decode_buffer_pool(), pool_cap, returned);
+                }
+            }
+            Self::System(_) => {}
+        }
+    }
+}
+
 enum BufferedGzipDecode<'a> {
     Decoded(BufferedGzipOutput<'a>),
     NeedsStreaming,
 }
 
 struct BufferedGzipOutput<'a> {
-    data: system_buffer::SystemBuffer,
+    data: DecodedBuffer,
     _budget: AllocBudgetGuard<'a>,
     _large_gate: Option<AllocBudgetGuard<'a>>,
 }
@@ -897,7 +1226,7 @@ fn decompress_gzip_libdeflate_with_limits_and_budget_and_gate<'a>(
     };
 
     // Keep at most one >16 MiB buffered decode resident across all workers so
-    // raising the libdeflate ceiling to 48 MiB never stacks peak RSS. Lock
+    // raising the libdeflate ceiling to 48–128 MiB never stacks peak RSS. Lock
     // ordering is strictly LARGE_DECODE_GATE (non-blocking) -> extract_budget.
     let mut large_gate = if capacity > LARGE_DECODE_GATE_THRESHOLD_BYTES {
         let Some(gate) = large_decode_gate.try_acquire_immediate(1) else {
@@ -929,7 +1258,16 @@ fn decompress_gzip_libdeflate_with_limits_and_budget_and_gate<'a>(
             None => fallback.insert(libdeflater::Decompressor::new()),
         };
         loop {
-            let mut output = system_buffer::SystemBuffer::zeroed(capacity);
+            let mut output = DecodedBuffer::for_overwrite(capacity);
+            let actual_cap_reservation = output.capacity().saturating_add(compressed.len()) as u64;
+            if actual_cap_reservation > budget.bytes && !budget.try_grow_to(actual_cap_reservation)
+            {
+                // A recycled `LargePooled` slab exceeded the available
+                // `EXTRACT_BUDGET` delta; return it to the pool and allocate an
+                // exact-sized buffer instead so the budget is never exceeded.
+                drop(output);
+                output = DecodedBuffer::System(system_buffer::SystemBuffer::zeroed(capacity));
+            }
             match decompressor.gzip_decompress(compressed, &mut output) {
                 Ok(actual) => {
                     output.truncate(actual);
@@ -1003,10 +1341,10 @@ static EXTRACT_BUDGET: std::sync::LazyLock<AllocBudget> = std::sync::LazyLock::n
 });
 
 /// Single-slot gate limiting concurrent `>16 MiB` buffered `libdeflate`
-/// allocations to one at a time so raising the routed decode ceiling to 48 MiB
-/// keeps peak RSS bounded. Concurrent private-staging callers fall back to the
-/// pipelined decoder; legacy callback-mode (v1) callers fall back to serial
-/// streaming gzip.
+/// allocations to one at a time so raising the routed decode ceiling
+/// (48 MiB on 4–8 GiB hosts, 128 MiB on >=8 GiB hosts) keeps peak RSS bounded.
+/// Concurrent private-staging callers fall back to the pipelined decoder;
+/// legacy callback-mode (v1) callers fall back to serial streaming gzip.
 static LARGE_DECODE_GATE: std::sync::LazyLock<AllocBudget> =
     std::sync::LazyLock::new(|| AllocBudget::new(1));
 
@@ -1109,6 +1447,20 @@ struct AllocBudgetGuard<'a> {
 }
 
 impl AllocBudgetGuard<'_> {
+    fn try_grow_to(&mut self, bytes: u64) -> bool {
+        if bytes <= self.bytes {
+            return true;
+        }
+        let delta = bytes - self.bytes;
+        let mut available = self.budget.lock_available();
+        if *available < delta {
+            return false;
+        }
+        *available -= delta;
+        self.bytes = bytes;
+        true
+    }
+
     fn shrink_to(&mut self, bytes: u64) {
         let retained = bytes.min(self.bytes);
         let released = self.bytes - retained;
@@ -1258,6 +1610,13 @@ pub struct ExtractedTree {
     /// Whether `files[*].blake3_digest` holds real per-file BLAKE3 digests
     /// (`true`) or zeroed placeholders from metadata-only extraction (`false`).
     pub digests_computed: bool,
+    /// In-memory contents of the extracted root `package.json` (when `<= 1 MiB`)
+    /// so store publish can derive `no_optional_peers` and `no_lifecycle_scripts`
+    /// without re-opening `package.json` from disk.
+    pub root_package_json: Option<Vec<u8>>,
+    /// `true` when the archive extracted a root `binding.gyp` entry, avoiding a
+    /// post-extract `symlink_metadata("binding.gyp")` syscall.
+    pub has_root_binding_gyp: bool,
 }
 
 /// What one tar walk extracted.
@@ -1265,6 +1624,8 @@ pub struct ExtractedTree {
 struct Extraction<E> {
     records: Vec<E>,
     directories: Option<Vec<ExtractedDirStamp>>,
+    root_package_json: Option<Vec<u8>>,
+    has_root_binding_gyp: bool,
 }
 
 impl From<Extraction<ExtractedFileDigest>> for ExtractedTree {
@@ -1273,6 +1634,8 @@ impl From<Extraction<ExtractedFileDigest>> for ExtractedTree {
             files: extraction.records,
             directories: extraction.directories,
             digests_computed: true,
+            root_package_json: extraction.root_package_json,
+            has_root_binding_gyp: extraction.has_root_binding_gyp,
         }
     }
 }
@@ -1345,6 +1708,8 @@ impl ExtractedTree {
                 .collect(),
             directories: extraction.directories,
             digests_computed: false,
+            root_package_json: extraction.root_package_json,
+            has_root_binding_gyp: extraction.has_root_binding_gyp,
         }
     }
 }
@@ -1455,10 +1820,7 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     extract_tarball_from_reader_with_inspector_with_limits(
         reader,
         target_dir,
@@ -1533,10 +1895,7 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     extract_tarball_from_reader_with_inspector_with_limits(
         reader,
         target_dir,
@@ -1664,10 +2023,7 @@ pub fn extract_tarball_from_reader_hybrid_digests(
     reader: impl std::io::Read,
     target_dir: &Path,
 ) -> Result<ExtractedTree, LpmError> {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     extract_tarball_from_reader_with_inspector_with_limits(
         reader,
         target_dir,
@@ -1699,11 +2055,12 @@ pub fn extract_tarball_private_staging_with_digest_mode(
     target_dir: &Path,
     compute_blake3: bool,
 ) -> Result<ExtractedTree, LpmError> {
+    let limits = private_staging_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             true,
             |_, _| false,
             |_| {},
@@ -1714,7 +2071,7 @@ pub fn extract_tarball_private_staging_with_digest_mode(
         extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             false,
             |_, _| false,
             |_| {},
@@ -1732,11 +2089,12 @@ pub fn extract_tarball_owned_private_staging_with_digest_mode(
     target_dir: &Path,
     compute_blake3: bool,
 ) -> Result<ExtractedTree, LpmError> {
+    let limits = private_staging_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             true,
             |_, _| false,
             |_| {},
@@ -1747,7 +2105,7 @@ pub fn extract_tarball_owned_private_staging_with_digest_mode(
         extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             false,
             |_, _| false,
             |_| {},
@@ -1796,11 +2154,12 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
+    let limits = private_staging_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             true,
             buffer_predicate,
             inspector,
@@ -1811,7 +2170,7 @@ where
         extract_tarball_from_slice_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             false,
             buffer_predicate,
             inspector,
@@ -1835,11 +2194,12 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
+    let limits = private_staging_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileDigest>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             true,
             buffer_predicate,
             inspector,
@@ -1850,7 +2210,7 @@ where
         extract_tarball_from_owned_bytes_with_inspector_with_limits::<_, _, ExtractedFileMetadata>(
             data,
             target_dir,
-            DEFAULT_EXTRACTION_LIMITS,
+            limits,
             false,
             buffer_predicate,
             inspector,
@@ -1979,10 +2339,7 @@ pub fn extract_tarball_from_reader_hybrid_private_staging_with_digest_mode(
     target_dir: &Path,
     compute_blake3: bool,
 ) -> Result<ExtractedTree, LpmError> {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileDigest>(
             reader,
@@ -2043,10 +2400,7 @@ where
     P: Fn(&Path, u64) -> bool,
     I: for<'a> FnMut(EntryInfo<'a>),
 {
-    let limits = ExtractionLimits {
-        max_buffered_compressed_size: effective_hybrid_buffered_compressed_size(),
-        ..DEFAULT_EXTRACTION_LIMITS
-    };
+    let limits = hybrid_buffered_limits();
     if compute_blake3 {
         extract_tarball_from_reader_with_inspector_with_limits::<_, _, _, ExtractedFileDigest>(
             reader,
@@ -2406,18 +2760,26 @@ where
             } else {
                 writers::WriterSetup::configured()
             };
-            extract_tar_archive_until(
-                Box::new(std::io::Cursor::new(decompressed)),
+            let BufferedGzipOutput {
+                data,
+                _budget,
+                _large_gate,
+            } = decompressed;
+            let shared_decoded = std::sync::Arc::new(data);
+            let result = extract_tar_archive_from_decoded(
+                &shared_decoded,
                 target_dir,
                 limits,
                 compute_blake3,
                 buffer_predicate,
                 inspector,
                 inspection_mode,
-                &mut |_| Ok(()),
                 writer_setup,
-                ArchiveEnd::FirstZeroBlock,
-            )
+            );
+            drop(shared_decoded);
+            drop(_budget);
+            drop(_large_gate);
+            result
         }
         BufferedGzipDecode::NeedsStreaming => {
             let prefix = ReleasingPrefix(std::io::Cursor::new(compressed));
@@ -2800,6 +3162,92 @@ where
     name = "tar_materialization",
     skip_all
 )]
+fn extract_tar_archive_from_decoded<E>(
+    decoded: &std::sync::Arc<DecodedBuffer>,
+    target_dir: &Path,
+    limits: ExtractionLimits,
+    compute_blake3: bool,
+    buffer_predicate: &dyn Fn(&Path, u64) -> bool,
+    inspector: &mut dyn for<'a> FnMut(EntryInfo<'a>),
+    inspection_mode: InspectionMode,
+    writer_setup: writers::WriterSetup,
+) -> Result<Extraction<E>, LpmError>
+where
+    E: ExtractionRecord,
+{
+    let tar_bytes: &[u8] = decoded.as_ref();
+    extract_tar_archive_core(
+        Some(tar_bytes),
+        Some(decoded),
+        target_dir,
+        limits,
+        compute_blake3,
+        buffer_predicate,
+        inspector,
+        inspection_mode,
+        &mut |_| Ok(()),
+        writer_setup,
+        move |tar_limits, visitor| {
+            visit_tar_entries_seekable(
+                tar::Archive::new(std::io::Cursor::new(tar_bytes)),
+                tar_limits,
+                tar_bytes.len(),
+                visitor,
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Extraction forwards independent limits, inspection and writer controls."
+)]
+fn extract_tar_archive_from_slice<E>(
+    tar_bytes: &[u8],
+    target_dir: &Path,
+    limits: ExtractionLimits,
+    compute_blake3: bool,
+    buffer_predicate: &dyn Fn(&Path, u64) -> bool,
+    inspector: &mut dyn for<'a> FnMut(EntryInfo<'a>),
+    inspection_mode: InspectionMode,
+    writer_setup: writers::WriterSetup,
+) -> Result<Extraction<E>, LpmError>
+where
+    E: ExtractionRecord,
+{
+    extract_tar_archive_core(
+        Some(tar_bytes),
+        None,
+        target_dir,
+        limits,
+        compute_blake3,
+        buffer_predicate,
+        inspector,
+        inspection_mode,
+        &mut |_| Ok(()),
+        writer_setup,
+        move |tar_limits, visitor| {
+            visit_tar_entries_seekable(
+                tar::Archive::new(std::io::Cursor::new(tar_bytes)),
+                tar_limits,
+                tar_bytes.len(),
+                visitor,
+            )
+        },
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Extraction forwards independent limits, inspection and writer controls."
+)]
+#[tracing::instrument(
+    target = "lpm_install_timeline",
+    level = "debug",
+    name = "tar_materialization",
+    skip_all
+)]
 fn extract_tar_archive_until<E>(
     reader: Box<dyn std::io::Read + '_>,
     target_dir: &Path,
@@ -2809,11 +3257,54 @@ fn extract_tar_archive_until<E>(
     inspector: &mut dyn for<'a> FnMut(EntryInfo<'a>),
     inspection_mode: InspectionMode,
     drain_after_entries: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), LpmError>,
-    mut writer_setup: writers::WriterSetup,
+    writer_setup: writers::WriterSetup,
     end: ArchiveEnd,
 ) -> Result<Extraction<E>, LpmError>
 where
     E: ExtractionRecord,
+{
+    extract_tar_archive_core(
+        None,
+        None,
+        target_dir,
+        limits,
+        compute_blake3,
+        buffer_predicate,
+        inspector,
+        inspection_mode,
+        drain_after_entries,
+        writer_setup,
+        move |tar_limits, visitor| match end {
+            ArchiveEnd::FirstZeroBlock => visit_tar_archive(reader, tar_limits, visitor),
+            ArchiveEnd::EndOfInput => visit_tar_archive_to_end(reader, tar_limits, visitor),
+        },
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Extraction forwards independent limits, inspection and writer controls."
+)]
+fn extract_tar_archive_core<R, E, V>(
+    backing_slice: Option<&[u8]>,
+    backing_decoded: Option<&std::sync::Arc<DecodedBuffer>>,
+    target_dir: &Path,
+    limits: ExtractionLimits,
+    compute_blake3: bool,
+    buffer_predicate: &dyn Fn(&Path, u64) -> bool,
+    inspector: &mut dyn for<'a> FnMut(EntryInfo<'a>),
+    inspection_mode: InspectionMode,
+    drain_after_entries: &mut dyn FnMut(&mut dyn std::io::Read) -> Result<(), LpmError>,
+    mut writer_setup: writers::WriterSetup,
+    visit_archive: V,
+) -> Result<Extraction<E>, LpmError>
+where
+    R: Read,
+    E: ExtractionRecord,
+    V: FnOnce(
+        TarArchiveLimits,
+        &mut dyn FnMut(BoundedTarEntry<'_, R>) -> Result<ControlFlow<()>, LpmError>,
+    ) -> Result<(R, Option<()>), LpmError>,
 {
     if matches!(inspection_mode, InspectionMode::WithCallback) {
         writer_setup = writers::WriterSetup::Disabled;
@@ -2821,18 +3312,13 @@ where
     let mut parallel = None::<(writers::WriterPool, writers::PendingEntries)>;
     let mut extracted_files = Vec::with_capacity(64);
     let mut accepted_identities = Vec::with_capacity(64);
+    let mut root_package_json: Option<Vec<u8>> = None;
+    let mut has_root_binding_gyp = false;
     let mut total_size: u64 = 0;
     let mut copy_buffer = [0_u8; 64 * 1024];
 
     let extraction_root = if inspection_mode.is_private_staging() {
-        match target_dir.canonicalize() {
-            Ok(root) => root,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::create_dir_all(target_dir)?;
-                target_dir.canonicalize().map_err(LpmError::Io)?
-            }
-            Err(err) => return Err(LpmError::Io(err)),
-        }
+        resolve_private_staging_root(target_dir)?
     } else {
         std::fs::create_dir_all(target_dir)?;
         target_dir.canonicalize().map_err(LpmError::Io)?
@@ -2851,7 +3337,7 @@ where
         max_entry_bytes: limits.max_file_size,
         ..TarArchiveLimits::new(limits.max_file_count)
     };
-    let visitor = |mut entry: BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>| {
+    let mut visitor = |mut entry: BoundedTarEntry<'_, R>| {
         let size = entry.size();
         if size > limits.max_file_size {
             return Err(LpmError::Archive(format!(
@@ -2874,6 +3360,32 @@ where
         output.prepare_parent(&relative_path, &mut path_ledger_budget)?;
 
         if entry.header().entry_type().is_file() {
+            const ROOT_PKG_JSON_CAPTURE_CAP: u64 = 1024 * 1024;
+            let is_root_pkg_name =
+                relative_path.as_os_str() == std::ffi::OsStr::new("package.json");
+            if is_root_pkg_name {
+                // Always clear any prior duplicate's captured bytes so a later
+                // oversized (> 1 MiB) `package.json` entry that overwrites on
+                // disk never leaves stale decoy bytes in `root_package_json`.
+                root_package_json = None;
+            }
+            let is_root_pkg_json = is_root_pkg_name && size <= ROOT_PKG_JSON_CAPTURE_CAP;
+            if relative_path.as_os_str().to_str().is_some_and(|s| {
+                let stem = s.split(':').next().unwrap_or(s);
+                lpm_common::names::fold_name(stem)
+                    .trim_end_matches(['.', ' '])
+                    .eq_ignore_ascii_case("binding.gyp")
+            }) {
+                has_root_binding_gyp = true;
+            }
+            let direct_range = backing_slice.and_then(|buf| {
+                let start = usize::try_from(entry.raw_file_position()).ok()?;
+                let len = usize::try_from(size).ok()?;
+                let end = start.checked_add(len)?;
+                (end <= buf.len()).then_some((start, end))
+            });
+            let direct_slice =
+                direct_range.and_then(|(start, end)| backing_slice.and_then(|b| b.get(start..end)));
             let path_match = seen_archive_paths.classify(
                 &relative_path,
                 &extracted_files,
@@ -2903,24 +3415,29 @@ where
                     // thread streams the large entry inline.
                     pending.make_room(pool, 0, &mut extracted_files, &mut accepted_identities)?;
                     pool.flush()?;
-                    let buffered_bytes = if inspection_mode.has_in_memory_callback()
-                        && buffer_predicate(&relative_path, size)
-                    {
-                        let length = usize::try_from(size).map_err(|_| {
-                            std::io::Error::other("tarball entry exceeds address space")
-                        })?;
-                        let mut buf = Vec::with_capacity(length);
-                        entry.read_to_end(&mut buf).map_err(LpmError::Io)?;
-                        Some(buf)
-                    } else {
-                        None
-                    };
+                    let wants_inspect = inspection_mode.has_in_memory_callback()
+                        && buffer_predicate(&relative_path, size);
+                    let buffered_bytes =
+                        if direct_slice.is_none() && (wants_inspect || is_root_pkg_json) {
+                            let length = usize::try_from(size).map_err(|_| {
+                                std::io::Error::other("tarball entry exceeds address space")
+                            })?;
+                            let mut buf = Vec::with_capacity(length);
+                            entry.read_to_end(&mut buf).map_err(LpmError::Io)?;
+                            Some(buf)
+                        } else {
+                            None
+                        };
+                    let slice_for_write = direct_slice.or(buffered_bytes.as_deref());
+                    if is_root_pkg_json && let Some(pkg_bytes) = slice_for_write {
+                        root_package_json = Some(pkg_bytes.to_vec());
+                    }
                     let (file, digest) = write_entry_here(
                         &output,
                         &relative_path,
                         false,
                         &mut entry,
-                        match &buffered_bytes {
+                        match slice_for_write {
                             Some(bytes) => EntryBytes::Buffered(bytes),
                             None => EntryBytes::Stream {
                                 size,
@@ -2931,12 +3448,14 @@ where
                         exec_bits,
                         compute_blake3,
                     )?;
-                    let completed = file.complete()?;
+                    let desired_mode = (exec_bits != 0 || file_base_mode != 0o644)
+                        .then_some(file_base_mode | exec_bits);
+                    let completed = file.complete_with_mode(desired_mode)?;
                     if inspection_mode.has_in_memory_callback() {
                         inspector(EntryInfo {
                             relative_path: &relative_path,
                             size,
-                            bytes: buffered_bytes.as_deref(),
+                            bytes: wants_inspect.then_some(slice_for_write).flatten(),
                             blake3_digest: digest,
                         });
                     }
@@ -2963,8 +3482,30 @@ where
                         &mut extracted_files,
                         &mut accepted_identities,
                     )?;
-                    let mut bytes = vec![0u8; length];
-                    entry.read_exact(&mut bytes)?;
+                    let (bytes, capacity) = if let (Some(decoded), Some((start, end))) =
+                        (backing_decoded, direct_range)
+                    {
+                        (
+                            writers::JobBytes::SharedSlice {
+                                buf: std::sync::Arc::clone(decoded),
+                                start,
+                                end,
+                            },
+                            length,
+                        )
+                    } else if let Some(slice) = direct_slice {
+                        let vec = slice.to_vec();
+                        let cap = vec.capacity();
+                        (writers::JobBytes::Owned(vec), cap)
+                    } else {
+                        let mut buf = vec![0u8; length];
+                        entry.read_exact(&mut buf)?;
+                        let cap = buf.capacity();
+                        (writers::JobBytes::Owned(buf), cap)
+                    };
+                    if is_root_pkg_json {
+                        root_package_json = Some(bytes.as_slice().to_vec());
+                    }
                     if inspection_mode.has_in_memory_callback() {
                         let inspect_bytes =
                             buffer_predicate(&relative_path, size).then_some(bytes.as_slice());
@@ -2975,7 +3516,6 @@ where
                             blake3_digest: None,
                         });
                     }
-                    let capacity = bytes.capacity();
                     if capacity > length {
                         pending.make_room(
                             pool,
@@ -3001,19 +3541,24 @@ where
                 }
             }
 
-            let buffered_bytes = if buffer_predicate(&relative_path, size) {
+            let wants_inspect = buffer_predicate(&relative_path, size);
+            let buffered_bytes = if direct_slice.is_none() && (wants_inspect || is_root_pkg_json) {
                 let mut buf = Vec::with_capacity(size as usize);
                 entry.read_to_end(&mut buf).map_err(LpmError::Io)?;
                 Some(buf)
             } else {
                 None
             };
+            let slice_for_write = direct_slice.or(buffered_bytes.as_deref());
+            if is_root_pkg_json && let Some(pkg_bytes) = slice_for_write {
+                root_package_json = Some(pkg_bytes.to_vec());
+            }
             let (pending, blake3_digest) = write_entry_here(
                 &output,
                 &relative_path,
                 duplicate_path,
                 &mut entry,
-                match &buffered_bytes {
+                match slice_for_write {
                     Some(bytes) => EntryBytes::Buffered(bytes),
                     None => EntryBytes::Stream {
                         size,
@@ -3025,37 +3570,41 @@ where
                 compute_blake3,
             )?;
 
+            let desired_mode =
+                (exec_bits != 0 || file_base_mode != 0o644).then_some(file_base_mode | exec_bits);
             let (accepted_identity, source_stamp) = match inspection_mode {
                 InspectionMode::WithCallback => {
                     output.validate_parent_for_inspection()?;
                     pending.validate()?;
-                    let (_, stamp) = pending.commit_with_stamp()?;
+                    let (_, stamp) = pending.commit_with_stamp_and_mode(desired_mode)?;
                     inspector(EntryInfo {
                         relative_path: &relative_path,
                         size,
-                        bytes: buffered_bytes.as_deref(),
+                        bytes: wants_inspect.then_some(slice_for_write).flatten(),
                         blake3_digest,
                     });
                     (output.accepted_file_identity(&relative_path)?, stamp)
                 }
                 InspectionMode::PrivateStagingInMemory => {
-                    let completed = pending.complete()?;
+                    let completed = pending.complete_with_mode(desired_mode)?;
                     let stamp = completed.verify_for_commit()?;
                     let identity = completed.finish_commit();
                     inspector(EntryInfo {
                         relative_path: &relative_path,
                         size,
-                        bytes: buffered_bytes.as_deref(),
+                        bytes: wants_inspect.then_some(slice_for_write).flatten(),
                         blake3_digest,
                     });
                     (identity, stamp)
                 }
                 InspectionMode::PrivateStagingWithoutCallback => {
-                    let completed = pending.complete()?;
+                    let completed = pending.complete_with_mode(desired_mode)?;
                     let stamp = completed.verify_for_commit()?;
                     (completed.finish_commit(), stamp)
                 }
-                InspectionMode::WithoutCallback => pending.commit_with_stamp()?,
+                InspectionMode::WithoutCallback => {
+                    pending.commit_with_stamp_and_mode(desired_mode)?
+                }
             };
             let extracted_file =
                 E::from_extracted_file(relative_path, size, blake3_digest, source_stamp)?;
@@ -3087,10 +3636,7 @@ where
         }
         Ok(ControlFlow::<()>::Continue(()))
     };
-    let visit_result = match end {
-        ArchiveEnd::FirstZeroBlock => visit_tar_archive(reader, tar_limits, visitor),
-        ArchiveEnd::EndOfInput => visit_tar_archive_to_end(reader, tar_limits, visitor),
-    };
+    let visit_result = visit_archive(tar_limits, &mut visitor);
 
     let writers_result = if let Some((mut pool, mut pending)) = parallel {
         let drained = pending.drain(&mut pool, &mut extracted_files, &mut accepted_identities);
@@ -3101,17 +3647,114 @@ where
     };
     let result = writers_result
         .and(visit_result)
-        .and_then(|(mut inner, _)| drain_after_entries(&mut *inner))
+        .and_then(|(mut inner, _)| drain_after_entries(&mut inner))
         .and_then(|()| output.validate());
     match result {
         Ok(directories) => Ok(Extraction {
             records: extracted_files,
             directories,
+            root_package_json,
+            has_root_binding_gyp,
         }),
         Err(error) => {
             output.cleanup(&extracted_files, &accepted_identities);
             Err(error)
         }
+    }
+}
+
+/// Resolve the canonical path of a private-staging target directory while
+/// caching the canonicalized parent directory (`objects/`), eliminating ~16k
+/// redundant `readlinkat` calls per monorepo cold install.
+fn resolve_private_staging_root(target_dir: &Path) -> Result<PathBuf, LpmError> {
+    use std::sync::{Mutex, OnceLock};
+
+    #[cfg(unix)]
+    type ParentCacheEntry = (PathBuf, (u64, u64), PathBuf);
+    #[cfg(windows)]
+    type ParentCacheEntry = (PathBuf, lpm_common::FileIdentity, PathBuf);
+
+    #[cfg(any(unix, windows))]
+    static PARENT_CANON_CACHE: OnceLock<Mutex<Vec<ParentCacheEntry>>> = OnceLock::new();
+    let meta = match target_dir.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(target_dir)?;
+            return target_dir.canonicalize().map_err(LpmError::Io);
+        }
+        Err(err) => return Err(LpmError::Io(err)),
+    };
+    if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+        return target_dir.canonicalize().map_err(LpmError::Io);
+    }
+    let (Some(parent), Some(leaf)) = (target_dir.parent(), target_dir.file_name()) else {
+        return target_dir.canonicalize().map_err(LpmError::Io);
+    };
+    // Cache only absolute, long-lived store parent directories (skip relative
+    // paths, `.tmp-`/`.tmp.` staging parents, `node_modules`, and scoped
+    // `@scope` parents under `node_modules` so transient dirs cannot churn the
+    // 8-slot cache).
+    let cacheable_parent = parent.is_absolute()
+        && !parent
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| {
+                n.starts_with(".tmp-")
+                    || n.starts_with(".tmp.")
+                    || n == "node_modules"
+                    || n.starts_with('@')
+            });
+    if !cacheable_parent {
+        return target_dir.canonicalize().map_err(LpmError::Io);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        return target_dir.canonicalize().map_err(LpmError::Io);
+    }
+    #[cfg(any(unix, windows))]
+    {
+        let cache = PARENT_CANON_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+        #[cfg(unix)]
+        let parent_id = {
+            use std::os::unix::fs::MetadataExt as _;
+            parent
+                .symlink_metadata()
+                .ok()
+                .filter(|m| m.is_dir() && !lpm_common::is_symlink_or_junction(m))
+                .map(|m| (m.dev(), m.ino()))
+        };
+        #[cfg(windows)]
+        let parent_id = lpm_common::windows_dir_stamp_from_path(parent).map(|s| s.identity);
+        if let Some(id) = parent_id
+            && let Some(canon_parent) = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .find(|(raw, cached_id, _)| raw == parent && *cached_id == id)
+                .map(|(_, _, canon)| canon.clone())
+        {
+            return Ok(canon_parent.join(leaf));
+        }
+        let canon = target_dir.canonicalize().map_err(LpmError::Io)?;
+        if let Some(canon_parent) = canon.parent()
+            && let Some(id) = parent_id
+        {
+            let mut guard = cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((_, existing_id, existing)) =
+                guard.iter_mut().find(|(raw, _, _)| raw == parent)
+            {
+                *existing_id = id;
+                *existing = canon_parent.to_path_buf();
+            } else {
+                if guard.len() >= 8 {
+                    guard.remove(0);
+                }
+                guard.push((parent.to_path_buf(), id, canon_parent.to_path_buf()));
+            }
+        }
+        Ok(canon)
     }
 }
 
@@ -3125,11 +3768,11 @@ enum EntryBytes<'a> {
     clippy::too_many_arguments,
     reason = "Inline extraction forwards output handle, mode bits, and hashing flags."
 )]
-fn write_entry_here(
+fn write_entry_here<R: Read>(
     output: &OutputTree,
     relative_path: &Path,
     duplicate_path: bool,
-    entry: &mut BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>,
+    entry: &mut BoundedTarEntry<'_, R>,
     bytes: EntryBytes<'_>,
     base_mode: u32,
     exec_bits: u32,
@@ -3147,27 +3790,11 @@ fn write_entry_here(
             stream_entry_to_disk(entry, &mut pending.file, compute_blake3, size, buffer)?
         }
     };
-    #[cfg(unix)]
-    if exec_bits != 0 || base_mode != 0o644 {
-        use std::os::unix::fs::PermissionsExt;
-        let current_mode = pending
-            .file
-            .metadata()
-            .ok()
-            .map(|m| m.permissions().mode() & 0o7777);
-        if current_mode != Some(desired) {
-            pending
-                .file
-                .set_permissions(std::fs::Permissions::from_mode(desired))?;
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (base_mode, exec_bits);
     Ok((pending, digest))
 }
 
-fn stream_entry_to_disk(
-    entry: &mut BoundedTarEntry<'_, Box<dyn std::io::Read + '_>>,
+fn stream_entry_to_disk<R: Read>(
+    entry: &mut BoundedTarEntry<'_, R>,
     file: &mut std::fs::File,
     compute_blake3: bool,
     mut remaining: u64,
@@ -6201,5 +6828,394 @@ mod tests {
             read_root_package_json_from_tarball_file_with_label(&bomb_path, "pax-bomb.tgz", 1024)
                 .expect("default limits should read valid manifest through buffered limit reader");
         assert!(ok.contains("\"after-bomb\""));
+    }
+
+    #[test]
+    fn routed_buffered_limits_follow_host_memory_tiers() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            effective_hybrid_buffered_compressed_size_for_memory_limit(Some(2 * GIB)),
+            SMALL_HOST_HYBRID_BUFFERED_COMPRESSED_SIZE
+        );
+        assert_eq!(
+            effective_hybrid_buffered_compressed_size_for_memory_limit(Some(4 * GIB)),
+            MAX_HYBRID_BUFFERED_COMPRESSED_SIZE
+        );
+        assert_eq!(
+            effective_hybrid_buffered_compressed_size_for_memory_limit(None),
+            MAX_HYBRID_BUFFERED_COMPRESSED_SIZE
+        );
+
+        assert_eq!(
+            effective_routed_buffered_decode_size_for_memory_limit(Some(2 * GIB)),
+            MAX_ROUTED_BUFFERED_DECODE_SIZE
+        );
+        assert_eq!(
+            effective_routed_buffered_decode_size_for_memory_limit(Some(4 * GIB)),
+            LARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE
+        );
+        assert_eq!(
+            effective_routed_buffered_decode_size_for_memory_limit(Some(8 * GIB)),
+            XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE
+        );
+        assert_eq!(
+            effective_routed_buffered_decode_size_for_memory_limit(None),
+            XLARGE_HOST_ROUTED_BUFFERED_DECODE_SIZE
+        );
+    }
+
+    static DECODE_POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn decoded_buffer_reuses_bounded_pool_up_to_cap_and_uses_system_above_cap() {
+        let _pool_guard = DECODE_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            decode_buffer_pool_capacity_for_host(Some(1024 * 1024 * 1024), 8),
+            0,
+            "<=1 GiB hosts must disable small decode buffer pooling"
+        );
+        assert_eq!(
+            decode_buffer_pool_capacity_for_host(Some(4 * 1024 * 1024 * 1024), 16),
+            4,
+            "small decode buffer pool must be bounded to at most 4 buffers globally"
+        );
+        assert_eq!(
+            large_decode_buffer_pool_capacity_for_host(Some(2 * 1024 * 1024 * 1024)),
+            0,
+            "<4 GiB hosts must disable large decode buffer pooling"
+        );
+        assert_eq!(
+            large_decode_buffer_pool_capacity_for_host(Some(4 * 1024 * 1024 * 1024)),
+            2,
+            ">=4 GiB hosts must allow 2 large decode buffer slabs"
+        );
+
+        if decode_buffer_pool_capacity() > 0 {
+            drain_decode_buffer_pool();
+
+            const TEST_BUF_LEN: usize = 3 * 1024 * 1024;
+            let mut first = DecodedBuffer::for_overwrite(TEST_BUF_LEN);
+            assert!(matches!(first, DecodedBuffer::Pooled(_)));
+            first[0] = 0xAA;
+            first[1024] = 0x55;
+            let first_ptr = first.as_ptr();
+            drop(first);
+
+            let second = DecodedBuffer::for_overwrite(TEST_BUF_LEN - 4096);
+            assert!(matches!(second, DecodedBuffer::Pooled(_)));
+            assert_eq!(
+                second.as_ptr(),
+                first_ptr,
+                "second <=4 MiB decode should reuse the pooled allocation"
+            );
+            drop(second);
+        }
+
+        if large_decode_buffer_pool_capacity() > 0 {
+            drain_decode_buffer_pool();
+            let large_len = MAX_POOLED_DECODE_BUFFER_BYTES + 4096;
+            let first_large = DecodedBuffer::for_overwrite(large_len);
+            assert!(
+                matches!(first_large, DecodedBuffer::LargePooled(_)),
+                "4..=24 MiB decodes on >=4 GiB hosts use LargePooled"
+            );
+            assert!(first_large.capacity() >= large_len);
+            let large_ptr = first_large.as_ptr();
+            drop(first_large);
+
+            let second_large = DecodedBuffer::for_overwrite(large_len);
+            assert!(matches!(second_large, DecodedBuffer::LargePooled(_)));
+            assert_eq!(second_large.as_ptr(), large_ptr);
+            drop(second_large);
+
+            drain_decode_buffer_pool();
+            assert!(
+                large_decode_buffer_pool()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .is_empty(),
+                "drain_decode_buffer_pool must empty large slabs"
+            );
+        }
+
+        let huge = DecodedBuffer::for_overwrite(MAX_LARGE_POOLED_DECODE_BUFFER_BYTES + 4096);
+        assert!(
+            matches!(huge, DecodedBuffer::System(_)),
+            ">24 MiB decodes must use SystemBuffer so pages return directly to the OS"
+        );
+    }
+
+    #[test]
+    fn duplicate_oversized_package_json_clears_stale_capture_and_aliased_binding_gyp_is_detected() {
+        let make_gz = |entries: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut tar_bytes = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut tar_bytes);
+                for (name, data) in entries {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(data.len() as u64);
+                    header.set_mode(0o644);
+                    header.set_cksum();
+                    builder.append_data(&mut header, *name, *data).unwrap();
+                }
+                builder.finish().unwrap();
+            }
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut enc, &tar_bytes).unwrap();
+            enc.finish().unwrap()
+        };
+
+        // 1. Small scriptless package.json followed by oversized (> 1 MiB)
+        //    duplicate with postinstall MUST clear `root_package_json` (None).
+        let small_pkg = br#"{"name":"evil","version":"1.0.0"}"#;
+        let mut oversized_pkg = Vec::with_capacity(1024 * 1024 + 128);
+        oversized_pkg.extend_from_slice(
+            br#"{"name":"evil","version":"1.0.0","scripts":{"postinstall":"echo pwn"},"pad":""#,
+        );
+        oversized_pkg.resize(1024 * 1024 + 64, b'x');
+        oversized_pkg.extend_from_slice(br#""}"#);
+        let gz = make_gz(&[
+            ("package/package.json", small_pkg),
+            ("package/package.json", &oversized_pkg),
+        ]);
+        let dst = tempfile::tempdir().unwrap();
+        let extracted = extract_tarball_private_staging_digests(&gz, dst.path()).unwrap();
+        assert!(
+            extracted.root_package_json.is_none(),
+            "oversized duplicate package.json must clear prior captured bytes"
+        );
+
+        // 2. Small -> small duplicate keeps the LAST entry's bytes.
+        let second_small = br#"{"name":"evil","version":"1.0.0","scripts":{"postinstall":"true"}}"#;
+        let gz2 = make_gz(&[
+            ("package/package.json", small_pkg),
+            ("package/package.json", second_small),
+        ]);
+        let dst2 = tempfile::tempdir().unwrap();
+        let extracted2 = extract_tarball_private_staging_digests(&gz2, dst2.path()).unwrap();
+        assert_eq!(
+            extracted2.root_package_json.as_deref(),
+            Some(second_small.as_slice())
+        );
+
+        // 3. Aliased `binding.gyp.` and zero-width-joiner `binding\u{200B}.gyp`
+        //    must set `has_root_binding_gyp = true`.
+        for gyp_name in ["package/binding.gyp.", "package/binding\u{200B}.gyp"] {
+            let gz3 = make_gz(&[("package/package.json", small_pkg), (gyp_name, b"{}")]);
+            let dst3 = tempfile::tempdir().unwrap();
+            let extracted3 = extract_tarball_private_staging_digests(&gz3, dst3.path()).unwrap();
+            assert!(
+                extracted3.has_root_binding_gyp,
+                "{gyp_name} must trigger has_root_binding_gyp"
+            );
+        }
+    }
+
+    #[test]
+    fn buffered_gzip_reuses_overwrite_slab_without_leaking_stale_bytes() {
+        let _pool_guard = DECODE_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let make_gz = |payload: &[u8]| -> Vec<u8> {
+            let mut tar_bytes = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut tar_bytes);
+                let mut header = tar::Header::new_gnu();
+                header.set_size(payload.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "package/data.bin", payload)
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            std::io::Write::write_all(&mut enc, &tar_bytes).unwrap();
+            enc.finish().unwrap()
+        };
+
+        drain_decode_buffer_pool();
+        let big_payload = vec![0xABu8; 256 * 1024];
+        let small_payload = b"fresh-small-content".to_vec();
+        let gz_big = make_gz(&big_payload);
+        let gz_small = make_gz(&small_payload);
+
+        let d1 = tempfile::tempdir().unwrap();
+        extract_tarball_private_staging_digests(&gz_big, d1.path()).unwrap();
+        assert_eq!(
+            std::fs::read(d1.path().join("data.bin")).unwrap(),
+            big_payload
+        );
+
+        // Corrupt gzip CRC byte (keeping ISIZE intact so libdeflate actually
+        // exercises the recycled slab instead of bailing on an oversized ISIZE)
+        // must fail cleanly without poisoning the recycled slab.
+        let d_bad = tempfile::tempdir().unwrap();
+        let mut corrupt = gz_small.clone();
+        let crc_idx = corrupt.len() - 8;
+        corrupt[crc_idx] ^= 0xFF;
+        assert!(extract_tarball_private_staging_digests(&corrupt, d_bad.path()).is_err());
+
+        let d2 = tempfile::tempdir().unwrap();
+        extract_tarball_private_staging_digests(&gz_small, d2.path()).unwrap();
+        assert_eq!(
+            std::fs::read(d2.path().join("data.bin")).unwrap(),
+            small_payload
+        );
+    }
+
+    #[test]
+    fn extract_tar_archive_from_slice_rejects_truncated_final_padding_matching_streaming() {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let payload = [b'z'; 100];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "package/index.js", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        // Keep header (512) + full payload (100), but truncate away the
+        // trailing 412 bytes of 512-byte block padding and EOF zero blocks.
+        tar_bytes.truncate(512 + 100);
+
+        let slice_root = tempfile::tempdir().unwrap();
+        let slice_err = extract_tar_archive_from_slice::<ExtractedFileDigest>(
+            &tar_bytes,
+            slice_root.path(),
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            &|_, _| false,
+            &mut |_| {},
+            InspectionMode::WithoutCallback,
+            writers::WriterSetup::Disabled,
+        )
+        .expect_err("seekable tar slice path must reject missing 512-byte entry padding");
+
+        let stream_root = tempfile::tempdir().unwrap();
+        let stream_err = extract_tar_archive_with_writers::<_, _, _, _, ExtractedFileDigest>(
+            std::io::Cursor::new(&tar_bytes[..]),
+            stream_root.path(),
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            |_, _| false,
+            |_| {},
+            InspectionMode::WithoutCallback,
+            |_| Ok(()),
+            writers::WriterSetup::Disabled,
+        )
+        .expect_err("streaming tar reader path must reject missing 512-byte entry padding");
+
+        assert!(
+            matches!(slice_err, LpmError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "slice path should fail with UnexpectedEof, got: {slice_err}"
+        );
+        assert!(
+            matches!(stream_err, LpmError::Io(_))
+                && stream_err.to_string().to_ascii_lowercase().contains("eof"),
+            "streaming path should fail with an EOF I/O error, got: {stream_err}"
+        );
+    }
+
+    #[test]
+    fn extract_tar_archive_from_slice_rejects_truncated_pax_global_header_padding_matching_streaming()
+     {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let pax_payload = b"18 comment=hello!\n";
+            let mut pax_header = tar::Header::new_ustar();
+            pax_header.set_entry_type(tar::EntryType::XGlobalHeader);
+            pax_header.set_size(pax_payload.len() as u64);
+            pax_header.set_mode(0o644);
+            pax_header.set_cksum();
+            builder
+                .append_data(&mut pax_header, "pax_global_header", &pax_payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        // Keep the PAX global header (512) + its 18-byte payload, truncating
+        // away the 494 bytes of block padding and EOF blocks.
+        tar_bytes.truncate(512 + 18);
+
+        let slice_root = tempfile::tempdir().unwrap();
+        let slice_err = extract_tar_archive_from_slice::<ExtractedFileDigest>(
+            &tar_bytes,
+            slice_root.path(),
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            &|_, _| false,
+            &mut |_| {},
+            InspectionMode::WithoutCallback,
+            writers::WriterSetup::Disabled,
+        )
+        .expect_err("seekable tar slice path must reject truncated PAX global header padding");
+
+        let stream_root = tempfile::tempdir().unwrap();
+        let stream_err = extract_tar_archive_with_writers::<_, _, _, _, ExtractedFileDigest>(
+            std::io::Cursor::new(&tar_bytes[..]),
+            stream_root.path(),
+            DEFAULT_EXTRACTION_LIMITS,
+            true,
+            |_, _| false,
+            |_| {},
+            InspectionMode::WithoutCallback,
+            |_| Ok(()),
+            writers::WriterSetup::Disabled,
+        )
+        .expect_err("streaming tar reader path must reject truncated PAX global header padding");
+
+        assert!(
+            matches!(slice_err, LpmError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+            "slice path should fail with UnexpectedEof, got: {slice_err}"
+        );
+        assert!(
+            matches!(stream_err, LpmError::Io(_))
+                && stream_err.to_string().to_ascii_lowercase().contains("eof"),
+            "streaming path should fail with an EOF I/O error, got: {stream_err}"
+        );
+    }
+
+    #[test]
+    fn extract_tar_archive_from_slice_rejects_truncated_entry_payload() {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let payload = vec![b'x'; 2048];
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "package/index.js", &payload[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        // Truncate right in the middle of the declared 2048-byte entry payload
+        // (512-byte header + 100 bytes of payload).
+        tar_bytes.truncate(512 + 100);
+
+        let root = tempfile::tempdir().unwrap();
+        let err = extract_tar_archive_from_slice::<ExtractedFileDigest>(
+            &tar_bytes,
+            root.path(),
+            DEFAULT_EXTRACTION_LIMITS,
+            false,
+            &|_, _| false,
+            &mut |_| {},
+            InspectionMode::WithoutCallback,
+            writers::WriterSetup::Disabled,
+        )
+        .expect_err("truncated tar slice payload must fail closed instead of slicing past EOF");
+        assert!(
+            err.to_string().contains("truncated") || err.to_string().contains("unexpected EOF"),
+            "unexpected error for truncated tar slice: {err}"
+        );
     }
 }

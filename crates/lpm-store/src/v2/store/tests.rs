@@ -7774,7 +7774,8 @@ fn small_files_that_decode_past_the_buffer_take_the_pipelined_decoder() {
         encoder.write_all(payload).unwrap();
         encoder.finish().unwrap()
     };
-    for (decoded, pipelined) in [(4 * 1024 * 1024, false), (64 * 1024 * 1024, true)] {
+    let over_cap = lpm_extractor::effective_routed_buffered_decode_size() + 1024 * 1024;
+    for (decoded, pipelined) in [(4 * 1024 * 1024, false), (over_cap, true)] {
         let file = tempfile::tempfile().unwrap();
         let compressed = gzip(&vec![0x5a; decoded]);
         assert!(compressed.len() < 1024 * 1024);
@@ -14139,6 +14140,10 @@ fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces
             content_schema: TreeContentSchema::EntryDigestV2,
         },
         clone_preserved: None,
+        readonly_files: false,
+        clean_package_root: false,
+        root_package_json: None,
+        has_root_binding_gyp: None,
     };
     let err = force_store
         .publish_staged_object(
@@ -14586,6 +14591,10 @@ fn force_reverify_publish_restores_backup_object_when_record_replacement_fails()
     let staged = StagedTreeDigests {
         integrities: staged_integrities,
         clone_preserved: None,
+        readonly_files: false,
+        clean_package_root: false,
+        root_package_json: None,
+        has_root_binding_gyp: None,
     };
 
     let record_path = object_record_path(&obj_path).unwrap();

@@ -510,12 +510,25 @@ impl StreamedTreeBuilder {
 /// a file without a stamp, a path that isn't a plain relative path, two
 /// records for one path, or a file inside a root directory named like store
 /// metadata. Walk the tree then.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) fn extracted_tree_integrities(
     tree: &ExtractedTree,
     with_clone_preserved: bool,
 ) -> Option<(TreeIntegrities, Option<ClonePreservedDigests>)> {
     extracted_tree_integrities_with_source_content(tree, with_clone_preserved, None)
+}
+
+#[cfg(unix)]
+fn cmp_unix_relative_path_bytes(a: &Path, b: &Path) -> std::cmp::Ordering {
+    use std::os::unix::ffi::OsStrExt as _;
+    let ab = a.as_os_str().as_bytes();
+    let bb = b.as_os_str().as_bytes();
+    ab.split(|&byte| byte == b'/')
+        .filter(|seg| !seg.is_empty() && *seg != b".")
+        .cmp(
+            bb.split(|&byte| byte == b'/')
+                .filter(|seg| !seg.is_empty() && *seg != b"."),
+        )
 }
 
 /// Like [`extracted_tree_integrities`], but when `source_content_override` is
@@ -561,6 +574,9 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
     }
     // The walk visits each directory's entries in name order, depth first:
     // the order of their relative paths compared component by component.
+    #[cfg(unix)]
+    entries.sort_unstable_by(|(a, _), (b, _)| cmp_unix_relative_path_bytes(a, b));
+    #[cfg(not(unix))]
     entries.sort_unstable_by_key(|(path, _)| *path);
     if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
         return None;
@@ -579,52 +595,93 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
     let mut stats = ObjectTreeStats::default();
     let mut relative = Vec::with_capacity(128);
     for (path, entry) in entries {
-        relative.clear();
-        for component in path.components() {
-            let std::path::Component::Normal(name) = component else {
-                return None;
-            };
-            if !relative.is_empty() {
-                relative.push(b'/');
+        let rel_bytes: &[u8] = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                let raw = path.as_os_str().as_bytes();
+                let already_canonical = !raw.is_empty()
+                    && raw[0] != b'/'
+                    && raw[raw.len() - 1] != b'/'
+                    && !raw.windows(2).any(|w| w == b"//")
+                    && !raw
+                        .split(|&b| b == b'/')
+                        .any(|seg| seg == b"." || seg == b"..");
+                if already_canonical {
+                    raw
+                } else {
+                    relative.clear();
+                    for component in path.components() {
+                        let std::path::Component::Normal(name) = component else {
+                            return None;
+                        };
+                        if !relative.is_empty() {
+                            relative.push(b'/');
+                        }
+                        push_os_str_bytes(&mut relative, name);
+                    }
+                    &relative
+                }
             }
-            push_os_str_bytes(&mut relative, name);
-        }
+            #[cfg(not(unix))]
+            {
+                relative.clear();
+                for component in path.components() {
+                    let std::path::Component::Normal(name) = component else {
+                        return None;
+                    };
+                    if !relative.is_empty() {
+                        relative.push(b'/');
+                    }
+                    push_os_str_bytes(&mut relative, name);
+                }
+                &relative
+            }
+        };
         match entry {
             Entry::Directory(directory) => {
                 stats.dir_count = stats.dir_count.saturating_add(1);
+                #[cfg(unix)]
+                let (dir_mode, dir_ctime_ns) = (directory.mode, i128::from(directory.ctime_ns));
+                #[cfg(not(unix))]
+                let (dir_mode, dir_ctime_ns) = (directory.mode, 0i128);
                 if let Some(root) = content_root.as_mut() {
-                    hash_entry_digest_record(root, b"dir", &relative, directory.mode, 0, None);
+                    hash_entry_digest_record(root, b"dir", rel_bytes, dir_mode, 0, None);
                 }
                 metadata_hasher.update_fields(
                     b"dir",
-                    &relative,
-                    directory.mode,
+                    rel_bytes,
+                    dir_mode,
                     directory.size,
                     i128::from(directory.mtime_ns),
-                    i128::from(directory.ctime_ns),
+                    dir_ctime_ns,
                     &[],
                 );
             }
             Entry::File(file, stamp) => {
                 stats.file_count = stats.file_count.saturating_add(1);
                 stats.unpacked_bytes = stats.unpacked_bytes.saturating_add(stamp.size);
+                #[cfg(unix)]
+                let (file_mode, file_ctime_ns) = (stamp.mode, i128::from(stamp.ctime_ns));
+                #[cfg(not(unix))]
+                let (file_mode, file_ctime_ns) = (u32::from(stamp.mode == 0o444), 0i128);
                 if let Some(root) = content_root.as_mut() {
                     hash_entry_digest_record(
                         root,
                         b"file",
-                        &relative,
-                        stamp.mode,
+                        rel_bytes,
+                        file_mode,
                         stamp.size,
                         Some(&file.blake3_digest),
                     );
                 }
                 metadata_hasher.update_fields(
                     b"file",
-                    &relative,
-                    stamp.mode,
+                    rel_bytes,
+                    file_mode,
                     stamp.size,
                     i128::from(stamp.mtime_ns),
-                    i128::from(stamp.ctime_ns),
+                    file_ctime_ns,
                     &[],
                 );
             }
@@ -2241,7 +2298,6 @@ mod tests {
 
     /// A gzipped npm-style tarball: each entry is a path under `package/`,
     /// its contents (`None` for a directory entry) and its mode.
-    #[cfg(unix)]
     fn npm_tarball(entries: &[(&str, Option<&[u8]>, u32)]) -> Vec<u8> {
         let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
             Vec::new(),
@@ -2272,7 +2328,6 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap()
     }
 
-    #[cfg(unix)]
     #[test]
     fn integrities_from_extraction_records_match_the_walk_of_the_extracted_tree() {
         let tarball = npm_tarball(&[
@@ -2302,15 +2357,19 @@ mod tests {
         let walked = StreamedTreeBuilder::from_extraction(tree.files)
             .finish(&object)
             .unwrap();
-        let walked_check = compute_tree_clone_check(&object, true, true).unwrap();
-
-        let recorded_preserved = recorded_preserved.unwrap();
-        assert_eq!(recorded_preserved.clone, walked_check.clone);
-        assert_eq!(
-            Some(&recorded_preserved.restored),
-            walked_check.restored.as_ref()
-        );
-        assert_eq!(Some(&recorded.metadata), walked_check.strict.as_ref());
+        #[cfg(unix)]
+        {
+            let walked_check = compute_tree_clone_check(&object, true, true).unwrap();
+            let recorded_preserved = recorded_preserved.unwrap();
+            assert_eq!(recorded_preserved.clone, walked_check.clone);
+            assert_eq!(
+                Some(&recorded_preserved.restored),
+                walked_check.restored.as_ref()
+            );
+            assert_eq!(Some(&recorded.metadata), walked_check.strict.as_ref());
+        }
+        #[cfg(not(unix))]
+        let _ = recorded_preserved;
         assert_eq!(recorded.content, walked.content);
         assert_eq!(recorded.metadata, walked.metadata);
         assert_eq!(recorded.metadata_no_ctime, walked.metadata_no_ctime);
@@ -2933,6 +2992,34 @@ mod tests {
         assert!(
             result.is_err(),
             "confined tree reader must reject symlinked intermediate directories"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_byte_slice_component_sort_matches_path_cmp() {
+        let mut paths: Vec<PathBuf> = [
+            "a-b/c.js",
+            "a/b.js",
+            "a/./c.js",
+            "a.b/c.js",
+            "a_b/c.js",
+            "a/b/c.js",
+            "a/b-c/d.js",
+            "package.json",
+            "dist/index.mjs",
+            "dist-esm/index.js",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        let mut by_path = paths.clone();
+        by_path.sort_unstable();
+        paths.sort_unstable_by(|a, b| cmp_unix_relative_path_bytes(a, b));
+        assert_eq!(paths, by_path);
+        assert_eq!(
+            cmp_unix_relative_path_bytes(Path::new("a/./b.js"), Path::new("a/b.js")),
+            std::cmp::Ordering::Equal
         );
     }
 }

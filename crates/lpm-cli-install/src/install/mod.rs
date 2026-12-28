@@ -49,6 +49,7 @@ pub use lockfile::{
 mod lockfile_libc;
 mod manifest;
 pub(crate) mod member_closure;
+mod optional_peer_unification;
 mod package;
 mod patches;
 mod peer;
@@ -3669,6 +3670,7 @@ async fn run_with_options_under_store_lock(
             || !current_patches.is_empty()
             || manifest_finalizer.is_some()
             || skip_node_modules_mutation,
+        has_patches: !current_patches.is_empty(),
         dependency_engine_policy: dependency_engine_policy.clone(),
         resolver_min_age_secs,
         override_set: override_set.clone(),
@@ -3753,6 +3755,7 @@ async fn run_with_options_under_store_lock(
         }
     }
 
+    let socket_firewall_on = socket_firewall.is_on();
     let socket_releases = if socket_firewall.is_active() {
         socket_firewall::socket_packages(&packages, &route_table, arc_client.as_ref())?
     } else {
@@ -3853,6 +3856,7 @@ async fn run_with_options_under_store_lock(
                 .as_deref()
                 .is_some_and(linking::names_stored_object)
         })
+        && lpm_linker::v2::LinkPlanV2::supports_fused_cold_extract()
         && store_v2_handle
             .as_deref()
             .is_some_and(lpm_store::v2::Store::fused_cold_extract_supported);
@@ -4136,6 +4140,58 @@ async fn run_with_options_under_store_lock(
         }
     };
 
+    let (defer_script_detach, defer_hidden_fallback) = {
+        let script_policy_cfg =
+            crate::script_policy_config::ScriptPolicyConfig::try_from_package_json(
+                policy_project_dir,
+            )
+            .ok();
+        // Use the side-effect-free raw resolver (`resolve_script_policy_with_security`
+        // can only tighten, never loosen, past `Deny`, and can emit warnings or
+        // prompt for an unlock before fetch starts).
+        let effective_policy = script_policy_cfg.as_ref().map(|cfg| {
+            crate::script_policy_config::resolve_script_policy_raw_with_global(
+                script_policy_override,
+                cfg,
+                &global_config,
+            )
+            .effective
+        });
+        let has_trusted_deps = pkg
+            .lpm
+            .as_ref()
+            .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
+        let policy_dir_has_trusted = policy_project_dir != project_dir
+            && lpm_workspace::read_package_json(&policy_project_dir.join("package.json"))
+                .ok()
+                .and_then(|root_pkg| root_pkg.lpm)
+                .is_some_and(|lpm| !lpm.trusted_dependencies.is_empty());
+        let defer_detach = matches!(
+            effective_policy,
+            Some(crate::script_policy_config::ScriptPolicy::Deny)
+        ) && script_policy_cfg
+            .as_ref()
+            .is_some_and(|cfg| !cfg.auto_build && cfg.trusted_scopes.is_empty())
+            && !auto_build
+            && !has_trusted_deps
+            && !policy_dir_has_trusted;
+        let member_has_lifecycle_scripts =
+            crate::commands::root_lifecycle::RootProjectLifecycle::from_package(project_dir, &pkg)
+                .has_scripts();
+        let workspace_allows_defer_fallback = workspace_materialization::current()
+            .is_some_and(|coordinator| coordinator.allow_defer_hidden_fallback());
+        (
+            defer_detach,
+            defer_detach
+                && !member_has_lifecycle_scripts
+                && !audit_after_install
+                && workspace_allows_defer_fallback,
+        )
+    };
+    let workspace_member_names: HashSet<String> = all_workspace_members
+        .iter()
+        .map(|member| member.name.clone())
+        .collect();
     let fetch_phase = Box::pin(run_online_fetch_phase(OnlineFetchPhaseInput {
         start,
         arc_client: arc_client.clone(),
@@ -4188,11 +4244,22 @@ async fn run_with_options_under_store_lock(
         slow_package_timings: &mut slow_package_timings,
         linker_mode,
         compatibility_bin_names,
+        defer_script_detach,
+        defer_hidden_fallback,
+        omit_policy_is_default: omit_policy.is_default(),
+        strict_peer_dependencies,
+        removed_peers_empty: removed_peers_for_lockfile.is_empty(),
+        allow_unify_under_security_gates: !npm_firewall_mode.disables_tarball_prefetch()
+            && !socket_firewall_on
+            && !policy_extensions_disable_tarball_prefetch(&policy_extension_configs)
+            && !verify_registry_signatures,
+        workspace_member_names: &workspace_member_names,
     }));
     let OnlineFetchPhaseResult {
         packages,
         mut packages_for_lockfile,
         link_targets,
+        unified_optional_peer_ids,
         event_driven_link,
         event_link_handles,
         v2_mode,
@@ -4257,6 +4324,7 @@ async fn run_with_options_under_store_lock(
                 &mut v2_link_task_timings,
                 &mut slow_package_timings,
                 timing_detail_mode,
+                &unified_optional_peer_ids,
             )
             .await?,
         )
@@ -4310,6 +4378,7 @@ async fn run_with_options_under_store_lock(
         current_patches: &current_patches,
         current_lockfile_patches: &current_lockfile_patches,
         require_locked_applied_patches: frozen_lockfile_active || offline,
+        unified_optional_peer_ids: &unified_optional_peer_ids,
     })
     .await?;
     // Every link entry this install needs is populated; copies made for it
@@ -4318,6 +4387,12 @@ async fn run_with_options_under_store_lock(
         let _ = tokio::task::spawn_blocking(move || guard.finish()).await;
     }
     let mut link_result = link_phase.link_result;
+    if !unified_optional_peer_ids.is_empty() {
+        link_result.materialized.retain(|mat| {
+            mat.instance_id
+                .is_none_or(|id| !unified_optional_peer_ids.contains(&id))
+        });
+    }
     let pre_sealed_patch_counts = link_phase.pre_sealed_patch_counts;
     let link_ms = link_phase.link_ms;
     let wf_link_start_ms = link_phase.waterfall_start_ms;
@@ -4401,7 +4476,6 @@ async fn run_with_options_under_store_lock(
         // symlinks the workspace links replaced.
         link_workspace_members(project_dir, &workspace_member_deps, &own_workspace_peers)?;
     }
-    drop(v2_plan);
     let uses_virtual_store = store_version.uses_virtual_store();
     let baseline_index_cell: std::sync::OnceLock<lpm_store::V2BaselineIndex> =
         std::sync::OnceLock::new();
@@ -4822,6 +4896,7 @@ async fn run_with_options_under_store_lock(
         linker_mode,
         compatibility_bin_names,
         authoritative_peer_context: !used_lockfile || lockfile_peer_context_authoritative,
+        v2_plan: v2_plan.as_deref(),
         json_output,
         no_sandbox,
         strict_sandbox,
@@ -4836,6 +4911,7 @@ async fn run_with_options_under_store_lock(
         user_bound: &install_user_bound,
     })
     .await?;
+    drop(v2_plan);
     drop(link_targets);
     if let Some(bin_linked) = bin_linked {
         link_result.bin_linked = bin_linked;

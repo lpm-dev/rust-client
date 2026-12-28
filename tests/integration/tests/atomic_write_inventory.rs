@@ -203,14 +203,6 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "restores paths recorded by the source-removal transaction after an incomplete mutation",
     ),
     (
-        "crates/lpm-cli-install/src/install/workspace_project_state.rs::move_to_backup",
-        "moves project-owned install state into an exclusively created rollback directory before replacement",
-    ),
-    (
-        "crates/lpm-cli-install/src/install/workspace_project_state.rs::rollback_inner",
-        "restores complete project-owned paths from the transaction's exclusively created rollback directory",
-    ),
-    (
         "crates/lpm-cli-core/src/commands/npm_stage.rs::download_staged_package",
         "streams into an exclusively created same-directory NamedTempFile, syncs and validates it, then publishes with persist_noclobber",
     ),
@@ -311,8 +303,8 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "this is the platform replacement boundary of the shared secure writer",
     ),
     (
-        "crates/lpm-cli-install/src/install/workspace_project_state.rs::backup_owned_node_modules_entries",
-        "moves existing LPM-owned or foreign node_modules entries into an exclusively created rollback directory without writing a temporary leaf",
+        "crates/lpm-common/src/bounded_read.rs::rename_entry_with_retry",
+        "shared retry-on-Windows-AV-lock directory/entry rename boundary called only for exclusively staged directories and rollback entries",
     ),
     (
         "crates/lpm-linker/src/v2/compat_island.rs::ensure_store_compat_island",
@@ -327,16 +319,8 @@ const REVIEWED_RAW_ATOMIC_WRITERS: &[(&str, &str)] = &[
         "exclusively creates a randomized same-directory temporary file and atomically renames it to .store-id",
     ),
     (
-        "crates/lpm-linker/src/v2/project_store.rs::publish_project_link_dir",
-        "publishes an exclusively staged project-local virtual-store link directory transaction",
-    ),
-    (
         "crates/lpm-linker/src/v2/project_store.rs::reconcile_relative_symlink",
         "creates a randomized temporary symlink and atomically renames it over the target symlink",
-    ),
-    (
-        "crates/lpm-linker/src/v2/project_store.rs::restore_pristine_project_package_dir",
-        "swaps a complete staged pristine package directory into place with rollback",
     ),
     (
         "crates/lpm-plugin/src/storage.rs::publish",

@@ -118,8 +118,10 @@ fn target(name: &str, version: &str, sri: &str, is_direct: bool) -> V2Target {
         peer_targets: HashMap::new(),
         source_sri: sri.into(),
         project_scope: None,
+        project_scope_writes_beside_only: false,
         verified_object_integrity: None,
         fresh_object: None,
+        warm_object_hints: None,
     }
 }
 
@@ -809,16 +811,27 @@ fn project_local_virtual_store_recovers_when_link_meta_is_missing() {
         .unwrap()
         .parent()
         .unwrap();
-    let meta_path = entry_dir.join(lpm_store::v2::LINK_META_FILENAME);
-    assert!(meta_path.is_file());
-    std::fs::remove_file(&meta_path).unwrap();
+    let store_index_path = entry_dir
+        .parent()
+        .unwrap()
+        .join(lpm_store::v2::PROJECT_STORE_INDEX_FILENAME);
+    assert!(
+        store_index_path.is_file(),
+        "project-local virtual store must persist consolidated .store-index"
+    );
+    assert!(
+        lpm_store::v2::LinkMeta::read_from(entry_dir).is_ok(),
+        "LinkMeta::read_from must resolve entries from consolidated .store-index"
+    );
+    std::fs::remove_file(&store_index_path).unwrap();
 
     let second = link().unwrap();
     assert_eq!(second.linked, 1, "entry missing LinkMeta must be rebuilt");
     assert!(
-        meta_path.is_file(),
-        "rebuilt entry must restore its LinkMeta sidecar"
+        store_index_path.is_file(),
+        "rebuilt entry must restore consolidated .store-index"
     );
+    assert!(lpm_store::v2::LinkMeta::read_from(entry_dir).is_ok());
     assert!(project.join("node_modules/tool/cli.js").is_file());
 }
 
@@ -4687,5 +4700,172 @@ fn non_cow_linux_project_local_hardlinks_readonly_objects_verifies_deep_and_deta
     assert_eq!(
         std::fs::read(&store_index).unwrap(),
         b"module.exports = 42;\n"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn non_cow_linux_writes_beside_prisma_hardlinks_under_deny_and_detaches_on_opt_out_or_allow() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    if lpm_store::v2::linux_dir_supports_reflink(tmp.path()) {
+        return;
+    }
+
+    let store = V2Store::at(tmp.path().join("store")).with_readonly_hardlink_objects(true);
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let mut tar_bytes = Vec::new();
+    {
+        let gz = flate2::write::GzEncoder::new(&mut tar_bytes, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(gz);
+        for (rel, content) in [
+            (
+                "package/package.json",
+                br#"{"name":"@prisma/client","version":"6.0.0","scripts":{"postinstall":"node scripts/postinstall.js"}}"#
+                    .as_slice(),
+            ),
+            (
+                "package/index.js",
+                b"module.exports = require('.prisma/client');\n".as_slice(),
+            ),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            tar.append_data(&mut header, rel, content).unwrap();
+        }
+        tar.into_inner().unwrap().finish().unwrap();
+    }
+    let (extracted, sri, _) = store.extract_object_from_bytes(&tar_bytes, None).unwrap();
+    let store_index = extracted.join("index.js");
+    let store_meta = std::fs::metadata(&store_index).unwrap();
+
+    // 1. Default `--policy=deny` (`defer_script_detach = true`) with
+    //    `project_scope_writes_beside_only = true`: hardlinks read-only CAS files.
+    let mut prisma_deny = target("@prisma/client", "6.0.0", &sri, true);
+    prisma_deny.project_scope = Some(Arc::from("owner-1"));
+    prisma_deny.project_scope_writes_beside_only = true;
+    let plan = link_v2_prepare(
+        &project,
+        vec![prisma_deny.clone()],
+        &store,
+        LinkerMode::Isolated,
+    )
+    .unwrap()
+    .with_defer_script_detach(true);
+    let (mat, _) = link_v2_one(&plan, &plan.augmented_targets[0], &store).unwrap();
+    link_v2_finalize(&project, &plan, &store, None).unwrap();
+    let live_index = mat.destination.join("index.js");
+    let live_meta = std::fs::metadata(&live_index).unwrap();
+    assert_eq!(
+        (store_meta.dev(), store_meta.ino()),
+        (live_meta.dev(), live_meta.ino()),
+        "@prisma/client under defer_script_detach=true must hardlink read-only CAS files"
+    );
+    assert!(std::fs::metadata(&store_index).unwrap().nlink() >= 2);
+
+    // 2. Re-install after user opts out (`project_scope_writes_beside_only = false`,
+    //    same GraphKey) via the production warm-hit fast path (`link_v2_try_warm_hit`
+    //    / `link_packages_v2_with_plan` with trusted local store): warm hit must
+    //    detach the hardlinks into independent writable copies.
+    let mut prisma_opt_out = prisma_deny.clone();
+    prisma_opt_out.project_scope_writes_beside_only = false;
+    let plan_opt_out =
+        link_v2_prepare(&project, vec![prisma_opt_out], &store, LinkerMode::Isolated)
+            .unwrap()
+            .with_trust_existing_local_store(true)
+            .with_defer_script_detach(true);
+    let (mat_opt_out, _) =
+        link_v2_try_warm_hit(&plan_opt_out, &plan_opt_out.augmented_targets[0], &store)
+            .unwrap()
+            .expect("existing trusted entry must take the warm-hit fast path");
+    link_v2_finalize(&project, &plan_opt_out, &store, None).unwrap();
+    let detached_meta = std::fs::metadata(mat_opt_out.destination.join("index.js")).unwrap();
+    assert_ne!(
+        (store_meta.dev(), store_meta.ino()),
+        (detached_meta.dev(), detached_meta.ino()),
+        "opting out on warm-hit fast path must detach shared CAS hardlinks"
+    );
+    assert_ne!(
+        detached_meta.permissions().mode() & 0o200,
+        0,
+        "detached entry must restore owner write permission"
+    );
+    std::fs::write(mat_opt_out.destination.join("index.js"), b"local patch").unwrap();
+    assert_eq!(
+        std::fs::read(&store_index).unwrap(),
+        b"module.exports = require('.prisma/client');\n"
+    );
+
+    // 2b. Re-install via `link_packages_v2_with_plan` after switching from
+    //     `--policy=deny` to `--policy=allow` (`defer_script_detach = false`)
+    //     on a fresh hardlinked project: warm hit must detach hardlinks.
+    let project_allow_warm = tmp.path().join("project-allow-warm");
+    std::fs::create_dir_all(&project_allow_warm).unwrap();
+    let plan_seed = link_v2_prepare(
+        &project_allow_warm,
+        vec![prisma_deny.clone()],
+        &store,
+        LinkerMode::Isolated,
+    )
+    .unwrap()
+    .with_defer_script_detach(true);
+    let seed_res =
+        link_packages_v2_with_plan(&project_allow_warm, plan_seed, &store, None).unwrap();
+    let seed_meta =
+        std::fs::metadata(seed_res.materialized[0].destination.join("index.js")).unwrap();
+    assert_eq!(
+        (store_meta.dev(), store_meta.ino()),
+        (seed_meta.dev(), seed_meta.ino()),
+        "seed install under defer_script_detach=true must hardlink"
+    );
+    let plan_switch_allow = link_v2_prepare(
+        &project_allow_warm,
+        vec![prisma_deny.clone()],
+        &store,
+        LinkerMode::Isolated,
+    )
+    .unwrap()
+    .with_trust_existing_local_store(true)
+    .with_defer_script_detach(false);
+    let allow_warm_res =
+        link_packages_v2_with_plan(&project_allow_warm, plan_switch_allow, &store, None).unwrap();
+    let allow_warm_meta =
+        std::fs::metadata(allow_warm_res.materialized[0].destination.join("index.js")).unwrap();
+    assert_ne!(
+        (store_meta.dev(), store_meta.ino()),
+        (allow_warm_meta.dev(), allow_warm_meta.ino()),
+        "switching to --policy=allow on warm hit must detach shared CAS hardlinks"
+    );
+    assert_ne!(
+        allow_warm_meta.permissions().mode() & 0o200,
+        0,
+        "detached entry must restore owner write permission"
+    );
+
+    // 3. Fresh install with `--policy=allow` (`defer_script_detach = false`):
+    //    must copy directly without hardlinking.
+    let project_allow = tmp.path().join("project-allow");
+    std::fs::create_dir_all(&project_allow).unwrap();
+    let plan_allow = link_v2_prepare(
+        &project_allow,
+        vec![prisma_deny],
+        &store,
+        LinkerMode::Isolated,
+    )
+    .unwrap()
+    .with_defer_script_detach(false);
+    let (mat_allow, _) =
+        link_v2_one(&plan_allow, &plan_allow.augmented_targets[0], &store).unwrap();
+    link_v2_finalize(&project_allow, &plan_allow, &store, None).unwrap();
+    let allow_meta = std::fs::metadata(mat_allow.destination.join("index.js")).unwrap();
+    assert_ne!(
+        (store_meta.dev(), store_meta.ino()),
+        (allow_meta.dev(), allow_meta.ino()),
+        "@prisma/client under defer_script_detach=false (--policy=allow) must copy, not hardlink"
     );
 }

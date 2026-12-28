@@ -43,6 +43,28 @@ pub fn owner_only_file_dacl() -> std::io::Result<String> {
     Ok(DACL.get_or_init(|| dacl).clone())
 }
 
+/// The DACL of an immutable content-addressed store file on NTFS: grants
+/// read, execute, delete, attribute updates (required by `CreateHardLinkW`),
+/// and ACL control to the owner, the user LPM runs as, and SYSTEM, while
+/// omitting `FILE_WRITE_DATA`, `FILE_APPEND_DATA`, and `FILE_WRITE_EA`.
+///
+/// Because `FILE_ATTRIBUTE_READONLY` is NOT set, `rmdir /s /q`,
+/// `Remove-Item -Recurse -Force`, and `rm -rf` delete hardlinks cleanly
+/// without stripping attributes, while any in-place write attempt fails with
+/// `ERROR_ACCESS_DENIED` so shared CAS inodes cannot be silently mutated.
+pub fn owner_only_immutable_file_dacl() -> std::io::Result<String> {
+    static DACL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(dacl) = DACL.get() {
+        return Ok(dacl.clone());
+    }
+    let user = process_user_sid()?;
+    // 0x001f01a9 = SYNCHRONIZE | WRITE_OWNER | WRITE_DAC | READ_CONTROL | DELETE
+    //            | FILE_WRITE_ATTRIBUTES | FILE_READ_ATTRIBUTES | FILE_EXECUTE
+    //            | FILE_READ_EA | FILE_READ_DATA.
+    let dacl = format!("D:P(A;;0x001f01a9;;;OW)(A;;0x001f01a9;;;{user})(A;;0x001f01a9;;;SY)");
+    Ok(DACL.get_or_init(|| dacl).clone())
+}
+
 /// The DACL of an owner-only directory: full control for the owner, the
 /// user LPM runs as and SYSTEM, which what is created in it inherits.
 pub fn owner_only_directory_dacl() -> std::io::Result<String> {
@@ -102,6 +124,128 @@ fn cached_owner_only_file_descriptor() -> std::io::Result<PSECURITY_DESCRIPTOR> 
     } else {
         Ok(DESCRIPTOR.get().expect("initialized").0)
     }
+}
+
+fn cached_owner_only_directory_descriptor() -> std::io::Result<PSECURITY_DESCRIPTOR> {
+    static DESCRIPTOR: std::sync::OnceLock<CachedSecurityDescriptor> = std::sync::OnceLock::new();
+    if let Some(cached) = DESCRIPTOR.get() {
+        return Ok(cached.0);
+    }
+    let parsed = security_descriptor(&owner_only_directory_dacl()?)?;
+    let raw = parsed.0;
+    if DESCRIPTOR.set(CachedSecurityDescriptor(raw)).is_ok() {
+        std::mem::forget(parsed);
+        Ok(raw)
+    } else {
+        Ok(DESCRIPTOR.get().expect("initialized").0)
+    }
+}
+
+fn cached_owner_only_immutable_file_descriptor() -> std::io::Result<PSECURITY_DESCRIPTOR> {
+    static DESCRIPTOR: std::sync::OnceLock<CachedSecurityDescriptor> = std::sync::OnceLock::new();
+    if let Some(cached) = DESCRIPTOR.get() {
+        return Ok(cached.0);
+    }
+    let parsed = security_descriptor(&owner_only_immutable_file_dacl()?)?;
+    let raw = parsed.0;
+    if DESCRIPTOR.set(CachedSecurityDescriptor(raw)).is_ok() {
+        std::mem::forget(parsed);
+        Ok(raw)
+    } else {
+        Ok(DESCRIPTOR.get().expect("initialized").0)
+    }
+}
+
+/// Create a brand-new regular file inside `directory` with the immutable
+/// No-Write-Data owner-only DACL ([`owner_only_immutable_file_dacl`]) applied
+/// atomically at creation time via `NtCreateFile`.
+///
+/// The returned handle has write access for the initial extraction stream,
+/// while every subsequent open after close is governed by the No-Write-Data
+/// DACL (allowing reads, execution, hardlinking, and deletion, while denying
+/// `FILE_WRITE_DATA` / `FILE_APPEND_DATA`).
+pub fn create_immutable_file_in_dir(
+    directory: &cap_std::fs::Dir,
+    name: &std::path::Path,
+) -> std::io::Result<std::fs::File> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use std::os::windows::io::{AsHandle as _, AsRawHandle as _, FromRawHandle as _};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_CREATE, FILE_NON_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT,
+        FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{OBJ_CASE_INSENSITIVE, UNICODE_STRING};
+    use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_NORMAL, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let mut components = name.components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "immutable file creation requires a single file name component",
+        ));
+    }
+
+    let mut wide_name: Vec<u16> = name.as_os_str().encode_wide().collect();
+    if wide_name.is_empty() || wide_name.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "immutable file name is empty or contains NUL",
+        ));
+    }
+    let name_bytes = wide_name
+        .len()
+        .checked_mul(std::mem::size_of::<u16>())
+        .and_then(|bytes| u16::try_from(bytes).ok())
+        .ok_or_else(|| std::io::Error::other("immutable file name is too long"))?;
+    let unicode_name = UNICODE_STRING {
+        Length: name_bytes,
+        MaximumLength: name_bytes,
+        Buffer: wide_name.as_mut_ptr(),
+    };
+    let descriptor = cached_owner_only_immutable_file_descriptor()?;
+    let attributes = OBJECT_ATTRIBUTES {
+        Length: u32::try_from(std::mem::size_of::<OBJECT_ATTRIBUTES>())
+            .expect("OBJECT_ATTRIBUTES size fits in u32"),
+        RootDirectory: directory.as_handle().as_raw_handle(),
+        ObjectName: &unicode_name,
+        Attributes: OBJ_CASE_INSENSITIVE,
+        SecurityDescriptor: descriptor.cast::<SECURITY_DESCRIPTOR>().cast_const(),
+        SecurityQualityOfService: std::ptr::null(),
+    };
+    let mut handle: HANDLE = null_mut();
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // SAFETY: `wide_name`, `unicode_name`, `attributes`, and the cached
+    // process-lifetime security descriptor remain valid through `NtCreateFile`.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+            &attributes,
+            &mut io_status,
+            std::ptr::null(),
+            FILE_ATTRIBUTE_NORMAL,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            FILE_CREATE,
+            FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status < 0 {
+        // SAFETY: `status` is an NTSTATUS returned by `NtCreateFile`.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(std::io::Error::from_raw_os_error(code as i32));
+    }
+    // SAFETY: successful `NtCreateFile` returned a new owned file handle.
+    Ok(unsafe { std::fs::File::from_raw_handle(handle.cast()) })
 }
 
 fn cached_state_directory_descriptor() -> std::io::Result<PSECURITY_DESCRIPTOR> {
@@ -310,10 +454,10 @@ pub fn protect_owner_only_directory(directory: &cap_std::fs::Dir) -> std::io::Re
     if keeps_no_permissions(&handle) || keeps_others_out(&handle)? {
         return Ok(());
     }
-    set_security_object(
+    set_security_object_raw(
         &handle,
         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-        &security_descriptor(&owner_only_directory_dacl()?)?,
+        cached_owner_only_directory_descriptor()?,
     )
 }
 

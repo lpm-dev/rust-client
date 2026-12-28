@@ -321,12 +321,16 @@ impl Drop for BufferedTarball {
 
 impl BufferedTarball {
     pub(super) fn new(
-        bytes: Vec<u8>,
+        mut bytes: Vec<u8>,
         sri: String,
         sha512_sri: String,
         mut memory_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Self {
-        let retained_permits = super::tarball::in_memory_tarball_permits(bytes.len() as u64);
+        if bytes.capacity() > bytes.len().saturating_add(64 * 1024) {
+            bytes.shrink_to_fit();
+        }
+        let retained_bytes = bytes.capacity().max(bytes.len()) as u64;
+        let retained_permits = super::tarball::in_memory_tarball_permits(retained_bytes);
         let excess = memory_permit.num_permits().saturating_sub(retained_permits);
         if excess > 0 {
             drop(memory_permit.split(excess));

@@ -145,13 +145,14 @@ pub(super) fn live_package_dir_with_v2(
 /// left by legacy or externally-created layouts before lifecycle writes.
 ///
 /// Composes [`live_package_dir`] (which only finds the path) with
-/// [`lpm_linker::detach_package_hardlinks`] (which breaks shared
-/// inodes on Linux and is a no-op elsewhere). Current v2/v3 link
-/// entries already use independent writable inodes; retaining this
-/// pass makes the safety boundary robust to older layouts. The single
-/// entry point is the load-bearing safety boundary for the rebuild loop, and exposing
-/// it as a function lets the test suite assert the composition end-
-/// to-end without spinning up the full async [`run`] machinery.
+/// [`lpm_linker::detach_package_hardlinks`] (which breaks shared inodes on
+/// Linux and Windows NTFS and is a no-op on macOS APFS). On non-CoW Linux and
+/// Windows NTFS, project-local virtual-store entries hardlink immutable CAS
+/// files under `--policy=deny` (including `@prisma/client`), so this pass is
+/// the load-bearing safety boundary before any lifecycle script writes. The
+/// single entry point is the load-bearing safety boundary for the rebuild loop,
+/// and exposing it as a function lets the test suite assert the composition
+/// end-to-end without spinning up the full async [`run`] machinery.
 ///
 /// **Why the guard is store-root based, not a byte-equal
 /// `live != store_path` check.** The earlier draft used `PathBuf`

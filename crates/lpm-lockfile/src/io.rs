@@ -376,7 +376,24 @@ impl Lockfile {
         crate::libc_verification::lockfile_for_write(self)?.serialize_checked()
     }
 
+    /// Stream canonical TOML directly into `sink` using best-effort section /
+    /// record chunk flushes (peak buffer depends on the largest buffered
+    /// section) without allocating the full serialized `String`. Output is
+    /// byte-for-byte identical to [`Self::to_toml`] and runs the exact same
+    /// writer guards.
+    pub fn stream_to_toml<F: FnMut(&[u8])>(&self, sink: F) -> Result<(), LockfileError> {
+        let checked = crate::libc_verification::lockfile_for_write(self)?;
+        checked.validate_for_serialize()?;
+        crate::toml_writer::serialize_lockfile_to_sink(&checked, sink);
+        Ok(())
+    }
+
     fn serialize_checked(&self) -> Result<String, LockfileError> {
+        self.validate_for_serialize()?;
+        Ok(crate::toml_writer::serialize_lockfile_to_toml(self))
+    }
+
+    fn validate_for_serialize(&self) -> Result<(), LockfileError> {
         let lockfile_version = self.metadata.lockfile_version;
         let mut first_git_package: Option<&str> = None;
         let mut schema_scratch = crate::model::SchemaValidationScratch::default();
@@ -435,7 +452,7 @@ impl Lockfile {
                 crate::LOCKFILE_VERSION_WITH_GIT_RESOLUTIONS
             )));
         }
-        Ok(crate::toml_writer::serialize_lockfile_to_toml(self))
+        Ok(())
     }
 
     /// Deserialize and validate a TOML lockfile.
