@@ -2,9 +2,9 @@
 
 use lpm_common::{LocalScheme, LocalTarget, LpmError, LpmRoot};
 use lpm_runner::dev_session::{
-    DevLaunchDetails, DevLaunchIdentity, DevServiceEndpoint, DevSessionEndpoint, DevSessionLaunch,
-    DevSessionLease, NetworkExposure, PreparedDevSession, PreviewUrl, ReadinessEvidence,
-    TunnelAccess, TunnelExposure,
+    DevLaunchDetails, DevLaunchIdentity, DevRelaunchFlags, DevServiceEndpoint, DevSessionEndpoint,
+    DevSessionLaunch, DevSessionLease, NetworkExposure, PreparedDevSession, PreviewUrl,
+    ReadinessEvidence, TunnelAccess, TunnelExposure,
 };
 use lpm_runner::script::{DevEnvironmentLoadedCallback, DevEnvironmentSummary};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -17,6 +17,7 @@ pub(super) struct LaunchRecorder {
     home: Option<LpmRoot>,
     config: Option<Arc<lpm_runner::lpm_json::LpmJsonConfig>>,
     requested_environment: Option<String>,
+    relaunch_flags: Option<DevRelaunchFlags>,
     environment: Mutex<Option<DevEnvironmentSummary>>,
     worktree_root: std::sync::OnceLock<std::path::PathBuf>,
 }
@@ -36,9 +37,18 @@ pub(super) struct PublishedEndpoint {
 }
 
 impl LaunchRecorder {
+    #[cfg(test)]
     pub(super) fn new(
         config: Option<Arc<lpm_runner::lpm_json::LpmJsonConfig>>,
         requested_environment: Option<&str>,
+    ) -> Arc<Self> {
+        Self::new_with_relaunch_flags(config, requested_environment, None)
+    }
+
+    pub(super) fn new_with_relaunch_flags(
+        config: Option<Arc<lpm_runner::lpm_json::LpmJsonConfig>>,
+        requested_environment: Option<&str>,
+        relaunch_flags: Option<DevRelaunchFlags>,
     ) -> Arc<Self> {
         Arc::new(Self {
             identity: DevLaunchIdentity::new(),
@@ -47,6 +57,7 @@ impl LaunchRecorder {
                 .map(|root| lpm_runner::dev_session::resolved_home(&root)),
             config,
             requested_environment: requested_environment.map(str::to_owned),
+            relaunch_flags,
             environment: Mutex::new(None),
             worktree_root: std::sync::OnceLock::new(),
         })
@@ -109,6 +120,7 @@ impl LaunchRecorder {
             script: None,
             services: endpoint.services,
             no_primary: endpoint.no_primary,
+            relaunch_flags: self.relaunch_flags.clone(),
         })
     }
 }
@@ -364,7 +376,11 @@ impl SingleServiceRecord {
         let mut lease = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
         published.tunnel = self.latest_tunnel();
         let launch = self.recorder.launch(published);
-        *lease = Some(self.recorder.prepare(endpoint, launch)?.commit()?);
+        let next = self.recorder.prepare(endpoint, launch)?.commit()?;
+        if let Some(previous) = lease.as_mut() {
+            previous.suppress_recent_history();
+        }
+        *lease = Some(next);
         Ok(())
     }
 
@@ -409,14 +425,37 @@ impl SingleServiceRecord {
         }
     }
 
-    /// Removes the record.
-    pub(super) fn release(&self) {
-        let lease = self
+    /// Removes the record, recording `exit_code` into recent inactive-session history.
+    pub(super) fn release_with_exit_code(&self, exit_code: Option<i32>) {
+        let mut lease = self
             .lease
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
+        if let Some(lease) = lease.as_mut() {
+            lease.set_exit_code(exit_code);
+        }
         drop(lease);
+    }
+
+    /// Removes the record without recording a stopped-session entry (used when
+    /// startup fails before the dev session is running).
+    pub(super) fn release_suppressed(&self) {
+        let mut lease = self
+            .lease
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(lease) = lease.as_mut() {
+            lease.suppress_recent_history();
+        }
+        drop(lease);
+    }
+
+    /// Removes the record.
+    #[cfg(test)]
+    pub(super) fn release(&self) {
+        self.release_with_exit_code(None);
     }
 }
 

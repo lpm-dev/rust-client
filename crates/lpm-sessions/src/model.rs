@@ -6,17 +6,71 @@ use crate::label::{BranchLabel, LabelCache, ProjectLabel, sanitize_label};
 use lpm_common::{LocalScheme, LpmError, LpmRoot};
 use lpm_runner::dev_session::{
     DevSessionId, DevSessionObservation, DevSessionState, ObservedDevSession, ReadinessEvidence,
-    RemoteTaskCachePolicy, TaskCachePolicy, TunnelAccess,
+    RecentDevSession, RelaunchSpec, RemoteTaskCachePolicy, TaskCachePolicy, TunnelAccess,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Everything one scan found.
 #[derive(Debug, Clone)]
 pub struct Snapshot {
     pub sessions: Vec<SessionView>,
+    pub inactive: Vec<InactiveSessionView>,
     pub discovery: Discovery,
     pub observed_at_ms: u64,
+}
+
+/// One recently stopped `lpm dev` / `lpm run` session shown in the Inactive
+/// sessions section (last 1 hour).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InactiveSessionView {
+    pub project_dir: PathBuf,
+    pub worktree_root: Option<PathBuf>,
+    pub project: ProjectLabel,
+    pub show_folder: bool,
+    pub distinct_folder: Option<String>,
+    /// Sanitized script name for display when `relaunch` is `RunScript`.
+    pub script: Option<String>,
+    pub relaunch: RelaunchSpec,
+    pub stopped_at_ms: u64,
+    pub exit_code: Option<i32>,
+}
+
+impl InactiveSessionView {
+    /// True when the process exited with a non-zero failure exit code (not a
+    /// normal stop via exit 0, SIGHUP 129, SIGINT 130, or SIGTERM 143).
+    pub fn is_failure_exit(&self) -> bool {
+        matches!(
+            self.exit_code,
+            Some(code) if code != 0 && code != 129 && code != 130 && code != 143
+        )
+    }
+
+    /// The secondary status line shown under the project title, e.g.
+    /// `"Stopped 6 min ago"` or `"Exited with code 1 · 38 min ago"`.
+    pub fn status_text(&self, now_ms: u64) -> String {
+        let elapsed = ago(now_ms, self.stopped_at_ms);
+        if let Some(code) = self.exit_code
+            && self.is_failure_exit()
+        {
+            format!("Exited with code {code} · {elapsed}")
+        } else {
+            format!("Stopped {elapsed}")
+        }
+    }
+
+    /// Folder disambiguator shown when two inactive checkouts share a name and branch.
+    pub fn shown_folder(&self) -> Option<&str> {
+        if !self.show_folder {
+            return None;
+        }
+        match &self.distinct_folder {
+            Some(folder) => Some(folder.as_str()),
+            None => {
+                (self.project.folder != self.project.name).then_some(self.project.folder.as_str())
+            }
+        }
+    }
 }
 
 /// How complete the scan was.
@@ -517,16 +571,197 @@ pub fn snapshot_with_labels(root: &LpmRoot, labels: &mut LabelCache) -> Result<S
 /// `labels` keeps checkout labels between snapshots, so a long-lived viewer
 /// rereads only the checkouts that changed.
 pub fn snapshot_and_prune(root: &LpmRoot, labels: &mut LabelCache) -> Result<Snapshot, LpmError> {
+    let (snapshot, _) = snapshot_and_prune_with_pids(root, labels)?;
+    Ok(snapshot)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn snapshot_and_prune_with_pids(
+    root: &LpmRoot,
+    labels: &mut LabelCache,
+) -> Result<(Snapshot, HashSet<u32>), LpmError> {
+    snapshot_and_prune_with_pids_inner(root, labels)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn snapshot_and_prune_with_pids(
+    root: &LpmRoot,
+    labels: &mut LabelCache,
+) -> Result<(Snapshot, HashSet<u32>), LpmError> {
+    snapshot_and_prune_with_pids_inner(root, labels)
+}
+
+fn snapshot_and_prune_with_pids_inner(
+    root: &LpmRoot,
+    labels: &mut LabelCache,
+) -> Result<(Snapshot, HashSet<u32>), LpmError> {
     // Observed after the prune, which may put a set-aside live record back.
     let (observation, stale) = lpm_runner::dev_session::observe_and_prune_sessions(root)?;
+    let active_lpm_pids: HashSet<u32> = observation
+        .sessions()
+        .iter()
+        .filter(|observed| observed.state() == DevSessionState::Active)
+        .map(|observed| observed.session().lpm_pid)
+        .collect();
+    let now = now_ms();
     let mut snapshot = snapshot_from(
         &observation,
         |project_dir| labels.label(project_dir),
         recorded_checks(root),
-        now_ms(),
+        now,
     );
     snapshot.discovery.stale_records = stale;
-    Ok(snapshot)
+    let recent = lpm_runner::dev_session::read_recent_sessions(root, now);
+    snapshot.inactive = build_inactive_views(&snapshot.sessions, recent, |project_dir| {
+        labels.label(project_dir)
+    });
+    Ok((snapshot, active_lpm_pids))
+}
+
+fn build_inactive_views(
+    active_sessions: &[SessionView],
+    recent: Vec<RecentDevSession>,
+    mut label_for: impl FnMut(&std::path::Path) -> ProjectLabel,
+) -> Vec<InactiveSessionView> {
+    let active_keys: HashSet<(PathBuf, bool, Option<String>)> = active_sessions
+        .iter()
+        .map(|s| (s.project_dir.clone(), s.is_passive_script, s.script.clone()))
+        .collect();
+    let active_dirs: HashSet<&std::path::Path> = active_sessions
+        .iter()
+        .filter(|s| !s.is_passive_script)
+        .map(|s| s.project_dir.as_path())
+        .collect();
+
+    let mut views = Vec::new();
+    for entry in recent {
+        let (is_script, _) = entry.relaunch.dedup_key();
+        let script = entry
+            .relaunch
+            .script()
+            .map(sanitize_label)
+            .filter(|s| !s.is_empty());
+        let key = (entry.project_dir.clone(), is_script, script.clone());
+        if active_keys.contains(&key) {
+            continue;
+        }
+        // If native `lpm dev` is currently running in this project, hide its
+        // stopped Dev entry as well.
+        if !is_script && active_dirs.contains(entry.project_dir.as_path()) {
+            continue;
+        }
+        // Hide entries whose project directory (e.g. a temporary worktree) was deleted.
+        if !entry.project_dir.is_dir() {
+            continue;
+        }
+        let project = label_for(&entry.project_dir);
+        views.push(InactiveSessionView {
+            project_dir: entry.project_dir,
+            worktree_root: entry.worktree_root,
+            project,
+            show_folder: false,
+            distinct_folder: None,
+            script,
+            relaunch: entry.relaunch,
+            stopped_at_ms: entry.stopped_at_ms,
+            exit_code: entry.exit_code,
+        });
+    }
+    mark_ambiguous_inactive_titles(&mut views);
+    views
+}
+
+fn mark_ambiguous_inactive_titles(views: &mut [InactiveSessionView]) {
+    let mut counts: HashMap<(String, Option<BranchLabel>, Option<String>), usize> = HashMap::new();
+    for view in views.iter() {
+        *counts
+            .entry((
+                view.project.name.clone(),
+                view.project.branch.clone(),
+                view.script.clone(),
+            ))
+            .or_insert(0) += 1;
+    }
+    for view in views.iter_mut() {
+        view.show_folder = counts
+            .get(&(
+                view.project.name.clone(),
+                view.project.branch.clone(),
+                view.script.clone(),
+            ))
+            .copied()
+            .unwrap_or(0)
+            > 1;
+        view.distinct_folder = None;
+    }
+    type LookAlike = (String, Option<BranchLabel>, Option<String>, String);
+    let mut groups: HashMap<LookAlike, Vec<usize>> = HashMap::new();
+    for (index, view) in views.iter().enumerate() {
+        if view.show_folder {
+            groups
+                .entry((
+                    view.project.name.clone(),
+                    view.project.branch.clone(),
+                    view.script.clone(),
+                    view.project.folder.clone(),
+                ))
+                .or_default()
+                .push(index);
+        }
+    }
+    for indices in groups.values().filter(|indices| indices.len() > 1) {
+        let group_paths: Vec<&std::path::Path> = indices
+            .iter()
+            .map(|&idx| views[idx].project_dir.as_path())
+            .collect();
+        let labels = compute_distinct_folder_labels(&group_paths);
+        for (label, &index) in labels.into_iter().zip(indices) {
+            views[index].distinct_folder = Some(label);
+        }
+    }
+}
+
+fn compute_distinct_folder_labels(group_paths: &[&std::path::Path]) -> Vec<String> {
+    let paths: Vec<Vec<&std::ffi::OsStr>> = group_paths
+        .iter()
+        .map(|path| {
+            path.components()
+                .filter(|component| {
+                    matches!(
+                        component,
+                        std::path::Component::Prefix(_) | std::path::Component::Normal(_)
+                    )
+                })
+                .map(std::path::Component::as_os_str)
+                .collect()
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..paths.len()).collect();
+    order.sort_unstable_by(|&left, &right| paths[left].iter().rev().cmp(paths[right].iter().rev()));
+    let mut shared = vec![0usize; paths.len()];
+    for pair in order.windows(2) {
+        let (left, right) = (pair[0], pair[1]);
+        let common = paths[left]
+            .iter()
+            .rev()
+            .zip(paths[right].iter().rev())
+            .take_while(|(left, right)| left == right)
+            .count();
+        shared[left] = shared[left].max(common);
+        shared[right] = shared[right].max(common);
+    }
+    paths
+        .iter()
+        .zip(&shared)
+        .map(|(path, &shared)| {
+            let depth = (shared + 1).max(2).min(path.len());
+            path[path.len() - depth..]
+                .iter()
+                .map(|component| sanitize_label(&component.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join("/")
+        })
+        .collect()
 }
 
 /// Observes sessions without reading `package.json`/git labels or cache checks
@@ -636,6 +871,7 @@ fn snapshot_from(
     mark_ambiguous_titles(&mut sessions);
     Snapshot {
         sessions,
+        inactive: Vec::new(),
         discovery: Discovery {
             listener_scan_complete: observation.listener_scan_complete(),
             truncated: observation.truncated(),
@@ -935,56 +1171,11 @@ fn mark_ambiguous_titles(sessions: &mut [SessionView]) {
         }
     }
     for indices in groups.values().filter(|indices| indices.len() > 1) {
-        // Decided on the paths themselves, drive included, not on labels a
-        // long name was shortened in.
-        let paths: Vec<Vec<&std::ffi::OsStr>> = indices
+        let group_paths: Vec<&std::path::Path> = indices
             .iter()
-            .map(|&index| {
-                sessions[index]
-                    .project_dir
-                    .components()
-                    .filter(|component| {
-                        matches!(
-                            component,
-                            std::path::Component::Prefix(_) | std::path::Component::Normal(_)
-                        )
-                    })
-                    .map(std::path::Component::as_os_str)
-                    .collect()
-            })
+            .map(|&index| sessions[index].project_dir.as_path())
             .collect();
-        // A path needs one trailing component more than it shares with the
-        // path most like it, and sorted from the last component back, that
-        // path is next to it: a sort and a pass, not a count per depth.
-        let mut order: Vec<usize> = (0..paths.len()).collect();
-        order.sort_unstable_by(|&left, &right| {
-            paths[left].iter().rev().cmp(paths[right].iter().rev())
-        });
-        let mut shared = vec![0usize; paths.len()];
-        for pair in order.windows(2) {
-            let (left, right) = (pair[0], pair[1]);
-            let common = paths[left]
-                .iter()
-                .rev()
-                .zip(paths[right].iter().rev())
-                .take_while(|(left, right)| left == right)
-                .count();
-            shared[left] = shared[left].max(common);
-            shared[right] = shared[right].max(common);
-        }
-        let mut labels: Vec<String> = paths
-            .iter()
-            .zip(&shared)
-            .map(|(path, &shared)| {
-                // A path all of which another ends in is shown whole.
-                let depth = (shared + 1).max(2).min(path.len());
-                path[path.len() - depth..]
-                    .iter()
-                    .map(|component| sanitize_label(&component.to_string_lossy()))
-                    .collect::<Vec<_>>()
-                    .join("/")
-            })
-            .collect();
+        let mut labels = compute_distinct_folder_labels(&group_paths);
         // One path for two records, or names shortened alike: the session
         // IDs tell them apart.
         let mut alike: HashMap<String, usize> = HashMap::with_capacity(labels.len());
@@ -1476,6 +1667,7 @@ mod tests {
     fn snapshot_of_rows(sessions: Vec<SessionView>) -> Snapshot {
         Snapshot {
             sessions,
+            inactive: Vec::new(),
             discovery: Discovery::default(),
             observed_at_ms: 0,
         }
@@ -1495,6 +1687,120 @@ mod tests {
             .summary(),
             "1 running, 1 not listening, 2 not verified"
         );
+    }
+
+    #[test]
+    fn inactive_session_views_filter_active_and_deleted_dirs_and_format_exit_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let active_dir = dir.path().join("active-app");
+        let stopped_dir = dir.path().join("storefront");
+        let failed_dir = dir.path().join("docs");
+        let deleted_dir = dir.path().join("gone-worktree");
+        let dup_a = dir.path().join("team-a").join("web");
+        let dup_b = dir.path().join("team-b").join("web");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        std::fs::create_dir_all(&stopped_dir).unwrap();
+        std::fs::create_dir_all(&failed_dir).unwrap();
+        std::fs::create_dir_all(&dup_a).unwrap();
+        std::fs::create_dir_all(&dup_b).unwrap();
+
+        let active = row(active_dir.to_str().unwrap(), SessionState::Ready, None);
+        let now_ms = 10_000_000_u64;
+        let recent = vec![
+            RecentDevSession {
+                project_dir: active_dir,
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: lpm_runner::dev_session::DevRelaunchFlags::default(),
+                },
+                stopped_at_ms: now_ms - 60_000,
+                exit_code: Some(0),
+                host: None,
+            },
+            RecentDevSession {
+                project_dir: deleted_dir,
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: lpm_runner::dev_session::DevRelaunchFlags::default(),
+                },
+                stopped_at_ms: now_ms - 120_000,
+                exit_code: Some(0),
+                host: None,
+            },
+            RecentDevSession {
+                project_dir: stopped_dir.clone(),
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: lpm_runner::dev_session::DevRelaunchFlags::default(),
+                },
+                stopped_at_ms: now_ms - 6 * 60_000,
+                exit_code: Some(129),
+                host: None,
+            },
+            RecentDevSession {
+                project_dir: failed_dir.clone(),
+                worktree_root: None,
+                relaunch: RelaunchSpec::RunScript {
+                    script: "dev\x1b[31m\n".to_string(),
+                    environment: None,
+                    scrub_env: false,
+                    no_env_check: false,
+                    no_verify_deps: false,
+                    has_extra_args: false,
+                    launch_path: None,
+                },
+                stopped_at_ms: now_ms - 38 * 60_000,
+                exit_code: Some(1),
+                host: None,
+            },
+            RecentDevSession {
+                project_dir: dup_a,
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: lpm_runner::dev_session::DevRelaunchFlags::default(),
+                },
+                stopped_at_ms: now_ms - 40 * 60_000,
+                exit_code: Some(0),
+                host: None,
+            },
+            RecentDevSession {
+                project_dir: dup_b,
+                worktree_root: None,
+                relaunch: RelaunchSpec::Dev {
+                    environment: None,
+                    services: Vec::new(),
+                    flags: lpm_runner::dev_session::DevRelaunchFlags::default(),
+                },
+                stopped_at_ms: now_ms - 41 * 60_000,
+                exit_code: Some(0),
+                host: None,
+            },
+        ];
+
+        let views = build_inactive_views(&[active], recent, ProjectLabel::of_folder);
+        assert_eq!(views.len(), 4);
+        assert_eq!(views[0].project_dir, stopped_dir);
+        assert!(!views[0].is_failure_exit());
+        assert_eq!(views[0].status_text(now_ms), "Stopped 6 min ago");
+
+        assert_eq!(views[1].project_dir, failed_dir);
+        assert!(views[1].is_failure_exit());
+        assert_eq!(views[1].script.as_deref(), Some("dev"));
+        assert_eq!(
+            views[1].status_text(now_ms),
+            "Exited with code 1 · 38 min ago"
+        );
+
+        assert_eq!(views[2].shown_folder(), Some("team-a/web"));
+        assert_eq!(views[3].shown_folder(), Some("team-b/web"));
     }
 
     #[test]

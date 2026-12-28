@@ -14,7 +14,7 @@ use crate::crons::{
 use crate::favicon::{FaviconCache, project_monogram};
 use crate::label::LabelCache;
 use crate::model::{
-    CacheBadge, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms, snapshot_and_prune,
+    CacheBadge, InactiveSessionView, LanAccess, SessionState, SessionView, Snapshot, ago, now_ms,
 };
 use crate::profile::{
     ConnectionSeverity, ConnectionVerifyResult, LogoutOutcome, PROFILE_DASHBOARD_URL,
@@ -37,7 +37,7 @@ use crate::update::{
 };
 use lpm_common::LpmRoot;
 use lpm_cron::{JobHealthState, RunStatus, RunTrigger};
-use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, TunnelAccess};
+use lpm_runner::dev_session::{DevSessionId, ReadinessEvidence, RelaunchSpec, TunnelAccess};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
@@ -73,6 +73,31 @@ const PROJECT_TILE_GAP: CGFloat = 10.0;
 const QR_IMAGE_SIZE: CGFloat = 176.0;
 const PASTEBOARD_STRING_TYPE: &str = "public.utf8-plain-text";
 const WAKE_NOTIFICATION: &str = "NSWorkspaceDidWakeNotification";
+/// Safety unlock ceiling if a menu-started child stays alive without ever
+/// publishing a session record (e.g. a hung script or non-listening task).
+const RELAUNCH_SAFETY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+type RelaunchKey = (PathBuf, bool, Option<String>);
+
+fn relaunch_key(project_dir: &std::path::Path, relaunch: &RelaunchSpec) -> RelaunchKey {
+    let (is_script, script) = relaunch.dedup_key();
+    (
+        project_dir.to_path_buf(),
+        is_script,
+        script.map(crate::sanitize_label).filter(|s| !s.is_empty()),
+    )
+}
+
+#[derive(Clone)]
+struct PendingRelaunch {
+    attempt_id: u64,
+    started_at: std::time::Instant,
+}
+
+struct ActiveRelaunchAttempt {
+    child_pid: Option<u32>,
+    ever_became_active: bool,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum ActiveTab {
@@ -121,6 +146,7 @@ enum WorkerRequest {
 
 struct SnapshotWithIcons {
     snapshot: Snapshot,
+    active_lpm_pids: HashSet<u32>,
     favicons: HashMap<PathBuf, Arc<[u8]>>,
     update_available: Option<UpdateAvailable>,
 }
@@ -261,6 +287,23 @@ enum MainMessage {
         enabled: bool,
         result: Result<(), String>,
     },
+    SessionRelaunchFinished {
+        key: RelaunchKey,
+        attempt_id: u64,
+        title: String,
+        result: Result<crate::relaunch::RelaunchSpawnOutcome, String>,
+    },
+    SessionRelaunchExited {
+        key: RelaunchKey,
+        attempt_id: u64,
+        title: String,
+        exit_code: Option<i32>,
+        log_path: Option<PathBuf>,
+    },
+    SessionRelaunchTimeout {
+        key: RelaunchKey,
+        attempt_id: u64,
+    },
     /// Atomically verify zero live managed tunnels on the main thread and
     /// latch handover shutdown only if the control waiter is still waiting.
     PrepareQuitIfIdle(Ticket),
@@ -313,6 +356,12 @@ enum RowAction {
     ConfirmLogout,
     ToggleAutostart {
         enable: bool,
+    },
+    ToggleInactiveSessions,
+    RelaunchSession {
+        project_dir: PathBuf,
+        relaunch: RelaunchSpec,
+        title: String,
     },
     Resolve {
         id: DevSessionId,
@@ -446,6 +495,12 @@ struct ViewState {
     cron_log_request_id: u64,
     recent_crons_expanded: bool,
     scroll_recent_crons_to_bottom: bool,
+    inactive_sessions_expanded: bool,
+    scroll_inactive_sessions_to_bottom: bool,
+    relaunching_sessions: HashMap<RelaunchKey, PendingRelaunch>,
+    active_relaunch_attempts: HashMap<u64, ActiveRelaunchAttempt>,
+    starting_notice: Option<(u64, String)>,
+    relaunch_attempt_seq: u64,
     profile: Option<ProfileSnapshot>,
     profile_was_disk_cached: bool,
     profile_error: Option<String>,
@@ -713,6 +768,153 @@ impl ViewState {
         (cleared || outcome.should_refresh)
             && self.phase == PopoverPhase::Shown
             && self.active_tab == ActiveTab::Profile
+    }
+
+    fn set_starting_notice(&mut self, attempt_id: u64, title: &str) {
+        let msg = format!("Starting {title}…");
+        self.notice = Some(msg.clone());
+        self.starting_notice = Some((attempt_id, msg));
+    }
+
+    fn set_relaunch_notice(&mut self, popover_shown: bool, msg: String) {
+        if popover_shown {
+            self.starting_notice = None;
+            self.notice = Some(msg);
+        } else {
+            self.pending_closed_notice = Some(msg);
+        }
+    }
+
+    fn clear_starting_notice_for(&mut self, attempt_id: u64) -> bool {
+        if let Some((owner, expected)) = self.starting_notice.as_ref()
+            && *owner == attempt_id
+        {
+            let matches = self.notice.as_deref() == Some(expected.as_str());
+            self.starting_notice = None;
+            if matches {
+                self.notice = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn mark_active_relaunch_pids(&mut self, pids: &HashSet<u32>) -> bool {
+        let mut cleared_notice = false;
+        let mut newly_active = Vec::new();
+        for (&attempt_id, attempt) in self.active_relaunch_attempts.iter_mut() {
+            if !attempt.ever_became_active
+                && attempt.child_pid.is_some_and(|pid| pids.contains(&pid))
+            {
+                attempt.ever_became_active = true;
+                newly_active.push(attempt_id);
+            }
+        }
+        for attempt_id in newly_active {
+            cleared_notice |= self.clear_starting_notice_for(attempt_id);
+        }
+        cleared_notice
+    }
+
+    fn apply_relaunch_finished(
+        &mut self,
+        key: &RelaunchKey,
+        attempt_id: u64,
+        title: &str,
+        result: Result<crate::relaunch::RelaunchSpawnOutcome, String>,
+    ) -> (bool, bool) {
+        let popover_shown = self.phase == PopoverPhase::Shown;
+        let is_current_pending = self
+            .relaunching_sessions
+            .get(key)
+            .is_some_and(|pending| pending.attempt_id == attempt_id);
+        match result {
+            Ok(crate::relaunch::RelaunchSpawnOutcome::Running { child_pid, .. }) => {
+                if let Some(attempt) = self.active_relaunch_attempts.get_mut(&attempt_id) {
+                    attempt.child_pid = Some(child_pid);
+                }
+                if is_current_pending && popover_shown {
+                    self.set_starting_notice(attempt_id, title);
+                }
+                (is_current_pending, true)
+            }
+            Ok(crate::relaunch::RelaunchSpawnOutcome::ExitedCleanly { .. }) => {
+                self.active_relaunch_attempts.remove(&attempt_id);
+                if is_current_pending {
+                    self.relaunching_sessions.remove(key);
+                }
+                let cleared_notice = self.clear_starting_notice_for(attempt_id);
+                (is_current_pending || cleared_notice, true)
+            }
+            Err(error) => {
+                self.active_relaunch_attempts.remove(&attempt_id);
+                if is_current_pending {
+                    self.relaunching_sessions.remove(key);
+                }
+                let _ = self.clear_starting_notice_for(attempt_id);
+                let msg = lpm_common::sanitize_server_text(&error, 200);
+                self.set_relaunch_notice(popover_shown, msg);
+                (true, false)
+            }
+        }
+    }
+
+    fn apply_relaunch_exited(
+        &mut self,
+        key: &RelaunchKey,
+        attempt_id: u64,
+        title: &str,
+        exit_code: Option<i32>,
+        log_path: Option<&std::path::Path>,
+    ) -> bool {
+        let attempt = self.active_relaunch_attempts.remove(&attempt_id);
+        let removed_pending = if self
+            .relaunching_sessions
+            .get(key)
+            .is_some_and(|pending| pending.attempt_id == attempt_id)
+        {
+            self.relaunching_sessions.remove(key);
+            true
+        } else {
+            false
+        };
+        let cleared_notice = self.clear_starting_notice_for(attempt_id);
+        let ever_became_active = attempt.as_ref().is_some_and(|a| a.ever_became_active);
+        let is_failure = match exit_code {
+            Some(code) => code != 0 && code != 129 && code != 130 && code != 143,
+            None => true,
+        };
+        if attempt.is_some() && !ever_became_active && is_failure {
+            let suffix = log_path
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .map(|name| format!(" (see sessions/logs/{name})"))
+                .unwrap_or_default();
+            let msg = match exit_code {
+                Some(code) => format!("{title} exited with code {code}{suffix}."),
+                None => format!("{title} exited unexpectedly{suffix}."),
+            };
+            let msg = lpm_common::sanitize_server_text(&msg, 200);
+            self.set_relaunch_notice(self.phase == PopoverPhase::Shown, msg);
+        }
+        removed_pending
+            || cleared_notice
+            || (attempt.is_some() && !ever_became_active && is_failure)
+    }
+
+    fn apply_relaunch_timeout(&mut self, key: &RelaunchKey, attempt_id: u64) -> bool {
+        let removed_pending = if self
+            .relaunching_sessions
+            .get(key)
+            .is_some_and(|pending| pending.attempt_id == attempt_id)
+        {
+            self.relaunching_sessions.remove(key);
+            true
+        } else {
+            false
+        };
+        let cleared_notice = self.clear_starting_notice_for(attempt_id);
+        removed_pending || cleared_notice
     }
 }
 
@@ -1382,18 +1584,28 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                             // Records of exited LPM processes go, so they can't
                             // pile up toward the scan's limit when only the menu
                             // looks; a replaced record is never removed.
-                            let scanned = snapshot_and_prune(&root, &mut labels);
+                            let scanned =
+                                crate::model::snapshot_and_prune_with_pids(&root, &mut labels);
                             let update_available =
                                 cached_update_for_current_version(super::VERSION);
-                            let loaded = scanned.map(|snapshot| {
+                            let loaded = scanned.map(|(snapshot, active_lpm_pids)| {
                                 let current: HashSet<&std::path::Path> = snapshot
                                     .sessions
                                     .iter()
                                     .map(|session| session.project_dir.as_path())
+                                    .chain(
+                                        snapshot
+                                            .inactive
+                                            .iter()
+                                            .map(|session| session.project_dir.as_path()),
+                                    )
                                     .collect();
                                 // Avoid evicting caches on a partial empty scan whose
                                 // previous rows the UI may preserve.
-                                if snapshot.discovery.complete() || !snapshot.sessions.is_empty() {
+                                if snapshot.discovery.complete()
+                                    || !snapshot.sessions.is_empty()
+                                    || !snapshot.inactive.is_empty()
+                                {
                                     labels.retain(|project| current.contains(project));
                                     favicons.retain(|project| current.contains(project));
                                 }
@@ -1405,6 +1617,7 @@ fn spawn_worker(root: LpmRoot) -> mpsc::Sender<WorkerRequest> {
                                 }
                                 SnapshotWithIcons {
                                     snapshot,
+                                    active_lpm_pids,
                                     favicons: icon_map,
                                     update_available,
                                 }
@@ -1896,6 +2109,7 @@ impl Controller {
         {
             let mut state = self.ivars().state.borrow_mut();
             state.notice = state.pending_closed_notice.take();
+            state.starting_notice = None;
         }
         self.rebuild();
         let ui = self.ivars().ui.borrow();
@@ -2041,13 +2255,14 @@ impl Controller {
             MainMessage::Snapshot(result) => {
                 let (finished, favicons_changed, update_changed, phone_invalidated, phone_refresh) = {
                     let mut state = self.ivars().state.borrow_mut();
-                    let (snapshot_result, new_favicons, new_update) = match result {
+                    let (snapshot_result, new_lpm_pids, new_favicons, new_update) = match result {
                         Ok(loaded) => (
                             Ok(loaded.snapshot),
+                            Some(loaded.active_lpm_pids),
                             Some(loaded.favicons),
                             Some(loaded.update_available),
                         ),
-                        Err(error) => (Err(error), None, None),
+                        Err(error) => (Err(error), None, None, None),
                     };
                     let mut update_changed = false;
                     if let Some(new_update) = new_update {
@@ -2077,10 +2292,17 @@ impl Controller {
                         );
                         phone_invalidated = true;
                     } else if state.refresh.snapshot.is_some() {
+                        if let Some(pids) = new_lpm_pids.as_ref()
+                            && state.mark_active_relaunch_pids(pids)
+                        {
+                            tunnels_pruned = true;
+                        }
                         let popover_shown = state.phase == PopoverPhase::Shown;
                         let ViewState {
                             refresh,
                             expanded,
+                            relaunching_sessions,
+                            active_relaunch_attempts,
                             managed_tunnels,
                             stopping_tunnels,
                             expanded_tunnel_cards,
@@ -2090,6 +2312,30 @@ impl Controller {
                             ..
                         } = &mut *state;
                         if let Some(snapshot) = refresh.snapshot.as_ref() {
+                            if !relaunching_sessions.is_empty() {
+                                let before = relaunching_sessions.len();
+                                relaunching_sessions.retain(|(dir, is_script, script), pending| {
+                                    let own_child_active = active_relaunch_attempts
+                                        .get(&pending.attempt_id)
+                                        .is_some_and(|a| a.ever_became_active);
+                                    if own_child_active {
+                                        return false;
+                                    }
+                                    let active_now = snapshot.sessions.iter().any(|s| {
+                                        s.project_dir == *dir
+                                            && if *is_script {
+                                                s.is_passive_script && s.script == *script
+                                            } else {
+                                                !s.is_passive_script
+                                            }
+                                    });
+                                    !active_now
+                                        && pending.started_at.elapsed() < RELAUNCH_SAFETY_TIMEOUT
+                                });
+                                if relaunching_sessions.len() != before {
+                                    tunnels_pruned = true;
+                                }
+                            }
                             if !expanded.is_empty() {
                                 let current: HashSet<String> =
                                     snapshot.sessions.iter().map(session_key).collect();
@@ -2855,6 +3101,53 @@ impl Controller {
                     self.render();
                 }
             }
+            MainMessage::SessionRelaunchFinished {
+                key,
+                attempt_id,
+                title,
+                result,
+            } => {
+                let (should_render, should_refresh) = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_relaunch_finished(&key, attempt_id, &title, result);
+                if should_render && self.popover_shown() {
+                    self.render();
+                }
+                if should_refresh {
+                    self.request_refresh();
+                }
+            }
+            MainMessage::SessionRelaunchExited {
+                key,
+                attempt_id,
+                title,
+                exit_code,
+                log_path,
+            } => {
+                let changed = self.ivars().state.borrow_mut().apply_relaunch_exited(
+                    &key,
+                    attempt_id,
+                    &title,
+                    exit_code,
+                    log_path.as_deref(),
+                );
+                if changed && self.popover_shown() {
+                    self.render();
+                }
+                self.request_refresh();
+            }
+            MainMessage::SessionRelaunchTimeout { key, attempt_id } => {
+                let changed = self
+                    .ivars()
+                    .state
+                    .borrow_mut()
+                    .apply_relaunch_timeout(&key, attempt_id);
+                if changed && self.popover_shown() {
+                    self.render();
+                }
+            }
             MainMessage::PrepareQuitIfIdle(ticket) => {
                 let mut state = self.ivars().state.borrow_mut();
                 apply_prepare_quit_if_idle(&mut state, &ticket);
@@ -2932,6 +3225,16 @@ impl Controller {
                 Some(RowAction::ToggleAutostart { enable }) => {
                     RowAction::ToggleAutostart { enable: *enable }
                 }
+                Some(RowAction::ToggleInactiveSessions) => RowAction::ToggleInactiveSessions,
+                Some(RowAction::RelaunchSession {
+                    project_dir,
+                    relaunch,
+                    title,
+                }) => RowAction::RelaunchSession {
+                    project_dir: project_dir.clone(),
+                    relaunch: relaunch.clone(),
+                    title: title.clone(),
+                },
                 Some(RowAction::Resolve {
                     id,
                     generation,
@@ -3326,6 +3629,112 @@ impl Controller {
                     self.render();
                 }
             }
+            RowAction::ToggleInactiveSessions => {
+                {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.inactive_sessions_expanded = !state.inactive_sessions_expanded;
+                    state.scroll_inactive_sessions_to_bottom = state.inactive_sessions_expanded;
+                }
+                self.render();
+            }
+            RowAction::RelaunchSession {
+                project_dir,
+                relaunch,
+                title,
+            } => {
+                if !relaunch.can_relaunch() {
+                    self.ivars().state.borrow_mut().notice = Some(
+                        "Cannot restart from the menu because the original command had custom arguments."
+                            .to_string(),
+                    );
+                    self.render();
+                    return;
+                }
+                let key = relaunch_key(&project_dir, &relaunch);
+                let attempt_id = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    if state
+                        .relaunching_sessions
+                        .get(&key)
+                        .is_some_and(|p| p.started_at.elapsed() < RELAUNCH_SAFETY_TIMEOUT)
+                    {
+                        return;
+                    }
+                    state.relaunch_attempt_seq = state.relaunch_attempt_seq.wrapping_add(1);
+                    let id = state.relaunch_attempt_seq;
+                    state.relaunching_sessions.insert(
+                        key.clone(),
+                        PendingRelaunch {
+                            attempt_id: id,
+                            started_at: std::time::Instant::now(),
+                        },
+                    );
+                    state.active_relaunch_attempts.insert(
+                        id,
+                        ActiveRelaunchAttempt {
+                            child_pid: None,
+                            ever_became_active: false,
+                        },
+                    );
+                    state.notice = None;
+                    state.starting_notice = None;
+                    id
+                };
+                self.render();
+                let root = self.ivars().root.clone();
+                let dir_for_thread = project_dir;
+                let key_for_thread = key.clone();
+                let title_for_reaper = title.clone();
+                let key_for_reaper = key.clone();
+                let key_for_timer = key.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("lpm-sessions-relaunch".to_string())
+                    .spawn(move || {
+                        let result = crate::relaunch::spawn_session_detached(
+                            &root,
+                            &dir_for_thread,
+                            &relaunch,
+                            move |exit_code, log_path| {
+                                post(MainMessage::SessionRelaunchExited {
+                                    key: key_for_reaper,
+                                    attempt_id,
+                                    title: title_for_reaper,
+                                    exit_code,
+                                    log_path,
+                                });
+                            },
+                        );
+                        if matches!(
+                            result,
+                            Ok(crate::relaunch::RelaunchSpawnOutcome::Running { .. })
+                        ) {
+                            let _ = std::thread::Builder::new()
+                                .name("lpm-sessions-relaunch-timeout".to_string())
+                                .spawn(move || {
+                                    std::thread::sleep(RELAUNCH_SAFETY_TIMEOUT);
+                                    post(MainMessage::SessionRelaunchTimeout {
+                                        key: key_for_timer,
+                                        attempt_id,
+                                    });
+                                });
+                        }
+                        post(MainMessage::SessionRelaunchFinished {
+                            key: key_for_thread,
+                            attempt_id,
+                            title,
+                            result,
+                        });
+                    });
+                if spawned.is_err() {
+                    let mut state = self.ivars().state.borrow_mut();
+                    state.relaunching_sessions.remove(&key);
+                    state.active_relaunch_attempts.remove(&attempt_id);
+                    state.notice =
+                        Some("Could not start background thread to restart session.".to_string());
+                    drop(state);
+                    self.render();
+                }
+            }
             RowAction::Resolve {
                 id,
                 generation,
@@ -3611,8 +4020,9 @@ impl Controller {
             .cron_log
             .as_mut()
             .is_some_and(|log| std::mem::take(&mut log.scroll_to_bottom));
-        let scroll_to_bottom =
-            scroll_log_to_bottom || std::mem::take(&mut state.scroll_recent_crons_to_bottom);
+        let scroll_to_bottom = scroll_log_to_bottom
+            || std::mem::take(&mut state.scroll_recent_crons_to_bottom)
+            || std::mem::take(&mut state.scroll_inactive_sessions_to_bottom);
         let mut builder = ViewBuilder {
             mtm,
             target: self,
@@ -3737,7 +4147,9 @@ impl ViewBuilder<'_> {
                             Tone::Secondary,
                         ));
                     }
-                    Some(snapshot) if snapshot.sessions.is_empty() => {
+                    Some(snapshot)
+                        if snapshot.sessions.is_empty() && snapshot.inactive.is_empty() =>
+                    {
                         let (headline, hint) = empty_list_text(snapshot.discovery.complete());
                         root.addArrangedSubview(&label(self.mtm, headline, Tone::Primary));
                         if let Some(hint) = hint {
@@ -5000,21 +5412,234 @@ impl ViewBuilder<'_> {
 
     fn rows(&mut self, snapshot: &Snapshot, state: &ViewState) -> Retained<NSStackView> {
         let rows = vertical(self.mtm, 12.0);
-        let cache_badge_rows = snapshot.cache_badge_rows();
-        for (index, (session, shows_cache)) in
-            snapshot.sessions.iter().zip(cache_badge_rows).enumerate()
-        {
-            if index > 0 {
-                rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+        if snapshot.sessions.is_empty() {
+            let (headline, hint) = empty_list_text(snapshot.discovery.complete());
+            let empty_box = vertical(self.mtm, 4.0);
+            empty_box.addArrangedSubview(&label(self.mtm, headline, Tone::Primary));
+            if let Some(hint) = hint {
+                empty_box.addArrangedSubview(&wrapping(self.mtm, hint, Tone::Secondary));
             }
-            rows.addArrangedSubview(&self.row(
-                session,
-                shows_cache,
-                snapshot.observed_at_ms,
-                state,
+            rows.addArrangedSubview(&fixed_width(empty_box, self.row_width));
+        } else {
+            let cache_badge_rows = snapshot.cache_badge_rows();
+            for (index, (session, shows_cache)) in
+                snapshot.sessions.iter().zip(cache_badge_rows).enumerate()
+            {
+                if index > 0 {
+                    rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+                }
+                rows.addArrangedSubview(&self.row(
+                    session,
+                    shows_cache,
+                    snapshot.observed_at_ms,
+                    state,
+                ));
+            }
+        }
+        if !snapshot.inactive.is_empty() {
+            rows.addArrangedSubview(&separator(self.mtm, self.row_width));
+            rows.addArrangedSubview(&self.inactive_sessions_header(
+                snapshot.inactive.len(),
+                state.inactive_sessions_expanded,
             ));
+            if state.inactive_sessions_expanded {
+                let inactive_list = vertical(self.mtm, 10.0);
+                for (index, session) in snapshot.inactive.iter().enumerate() {
+                    if index > 0 {
+                        inactive_list.addArrangedSubview(&separator(self.mtm, self.row_width));
+                    }
+                    inactive_list.addArrangedSubview(&self.inactive_session_row(
+                        session,
+                        snapshot.observed_at_ms,
+                        state,
+                    ));
+                }
+                rows.addArrangedSubview(&inactive_list);
+            }
         }
         rows
+    }
+
+    fn inactive_sessions_header(&mut self, count: usize, expanded: bool) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let tag = self.register(RowAction::ToggleInactiveSessions);
+        let toggle_desc = if expanded {
+            "Hide inactive sessions"
+        } else {
+            "Show inactive sessions"
+        };
+        // SAFETY: the target implements rowAction: and outlives the button.
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str("Inactive sessions"),
+                Some(self.target),
+                Some(sel!(rowAction:)),
+                mtm,
+            )
+        };
+        button.setBordered(false);
+        button.setFont(Some(&NSFont::boldSystemFontOfSize(12.5)));
+        button.setContentTintColor(Some(&NSColor::labelColor()));
+        if let Some(caret) = icon_image(
+            if expanded {
+                "caret-down"
+            } else {
+                "caret-right"
+            },
+            11.0,
+            toggle_desc,
+        ) {
+            button.setImage(Some(&caret));
+            button.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+        }
+        button.setTag(tag);
+        button.setToolTip(Some(&NSString::from_str(toggle_desc)));
+        button.setAccessibilityLabel(Some(&NSString::from_str(&format!(
+            "{toggle_desc} ({count})"
+        ))));
+        holds(&button);
+
+        let count_pill = static_cron_badge(
+            mtm,
+            &count.to_string(),
+            None,
+            NSColor::secondaryLabelColor(),
+            NSColor::quaternaryLabelColor(),
+        );
+        let window_label = label(mtm, "Last hour", Tone::Secondary);
+        holds(&window_label);
+
+        fixed_width(
+            horizontal(
+                mtm,
+                6.0,
+                &[&button, &count_pill, &spacer(mtm), &window_label],
+            ),
+            self.row_width,
+        )
+    }
+
+    fn inactive_session_row(
+        &mut self,
+        session: &InactiveSessionView,
+        observed_at_ms: u64,
+        state: &ViewState,
+    ) -> Retained<NSStackView> {
+        let mtm = self.mtm;
+        let is_failure = session.is_failure_exit();
+        let dot_color = if is_failure {
+            NSColor::systemRedColor()
+        } else {
+            NSColor::tertiaryLabelColor()
+        };
+        let status_label = if is_failure { "Exited" } else { "Stopped" };
+        let icon = project_icon_tile_with_dot(
+            mtm,
+            &session.project.name,
+            status_label,
+            dot_color,
+            state.favicons.get(&session.project_dir),
+        );
+
+        let mut heading = session.project.name.clone();
+        if let Some(script) = session.script.as_deref() {
+            heading.push_str(" · ");
+            heading.push_str(script);
+        }
+        let name = label(mtm, &heading, Tone::Strong);
+        gives_way(&name, NAME_GIVES_WAY);
+        let mut line1_views: Vec<Retained<NSView>> = vec![as_view(&name)];
+        if let Some(branch) = &session.project.branch {
+            let branch_text = label(mtm, &branch.display(), Tone::Secondary);
+            gives_way(&branch_text, BRANCH_GIVES_WAY);
+            if let Some(branch_icon) = icon_image("git-branch", 12.0, "Git branch") {
+                let iv = NSImageView::imageViewWithImage(&branch_icon, mtm);
+                iv.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
+                iv.setTranslatesAutoresizingMaskIntoConstraints(false);
+                iv.widthAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                iv.heightAnchor()
+                    .constraintEqualToConstant(12.0)
+                    .setActive(true);
+                holds(&iv);
+                line1_views.push(as_view(&horizontal(mtm, 3.0, &[&iv, &branch_text])));
+            } else {
+                line1_views.push(as_view(&branch_text));
+            }
+        }
+        if let Some(folder) = session.shown_folder() {
+            let folder_label = label(mtm, &format!("({folder})"), Tone::Secondary);
+            gives_way(&folder_label, FOLDER_GIVES_WAY);
+            line1_views.push(as_view(&folder_label));
+        }
+        let line1_refs: Vec<&NSView> = line1_views.iter().map(|v| &**v).collect();
+        let line1 = horizontal(mtm, 6.0, &line1_refs);
+
+        let status_text = session.status_text(observed_at_ms);
+        let line2 = NSTextField::labelWithString(&NSString::from_str(&status_text), mtm);
+        line2.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        line2.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        if is_failure {
+            line2.setTextColor(Some(&NSColor::systemRedColor()));
+        } else {
+            line2.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        }
+        gives_way(&line2, ADDRESS_GIVES_WAY);
+
+        let middle = vertical(mtm, 3.0);
+        middle.addArrangedSubview(&line1);
+        middle.addArrangedSubview(&line2);
+
+        let open_folder = self.icon_button(
+            "folder-simple",
+            15.0,
+            24.0,
+            &format!("Open {} in Finder", session.project.name),
+            RowAction::RevealFolder(session.project_dir.clone()),
+        );
+
+        let key = relaunch_key(&session.project_dir, &session.relaunch);
+        let launching = state
+            .relaunching_sessions
+            .get(&key)
+            .is_some_and(|p| p.started_at.elapsed() < RELAUNCH_SAFETY_TIMEOUT);
+        let can_relaunch = session.relaunch.can_relaunch();
+        let start_btn = self.action_button(
+            if launching { "Starting…" } else { "Start" },
+            RowAction::RelaunchSession {
+                project_dir: session.project_dir.clone(),
+                relaunch: session.relaunch.clone(),
+                title: heading.clone(),
+            },
+            None,
+        );
+        if !launching && let Some(play) = icon_image("play", 10.0, "Start") {
+            start_btn.setImage(Some(&play));
+            start_btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+        }
+        start_btn.setControlSize(NSControlSize::Small);
+        start_btn.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        start_btn.setEnabled(!launching && can_relaunch);
+        let start_tip = if can_relaunch {
+            format!("Start {heading}")
+        } else {
+            format!("Cannot restart {heading} from menu: original command had custom arguments")
+        };
+        start_btn.setToolTip(Some(&NSString::from_str(&start_tip)));
+        start_btn.setAccessibilityLabel(Some(&NSString::from_str(&start_tip)));
+
+        let controls = horizontal(mtm, 8.0, &[&open_folder, &start_btn]);
+        holds(&controls);
+
+        fixed_width(
+            horizontal(
+                mtm,
+                PROJECT_TILE_GAP,
+                &[&icon, &middle, &spacer(mtm), &controls],
+            ),
+            self.row_width,
+        )
     }
 
     fn row(
@@ -7427,6 +8052,20 @@ fn project_icon_tile(
     state: SessionState,
     favicon_bytes: Option<&Arc<[u8]>>,
 ) -> Retained<NSView> {
+    let dot_color = match state {
+        SessionState::Ready => NSColor::systemGreenColor(),
+        SessionState::NotListening | SessionState::Unverified => NSColor::systemOrangeColor(),
+    };
+    project_icon_tile_with_dot(mtm, project_name, state.label(), dot_color, favicon_bytes)
+}
+
+fn project_icon_tile_with_dot(
+    mtm: MainThreadMarker,
+    project_name: &str,
+    status_label: &str,
+    dot_color: Retained<NSColor>,
+    favicon_bytes: Option<&Arc<[u8]>>,
+) -> Retained<NSView> {
     let container = NSView::new(mtm);
     container.setTranslatesAutoresizingMaskIntoConstraints(false);
     container
@@ -7445,8 +8084,7 @@ fn project_icon_tile(
         let _: () = msg_send![&*container, setAccessibilityRole: &*NSString::from_str("AXImage")];
     }
     container.setAccessibilityLabel(Some(&NSString::from_str(&format!(
-        "{project_name}, {}",
-        state.label()
+        "{project_name}, {status_label}"
     ))));
 
     let tile = NSBox::new(mtm);
@@ -7533,10 +8171,6 @@ fn project_icon_tile(
     dot.setCornerRadius(4.5);
     dot.setBorderWidth(1.5);
     dot.setBorderColor(&NSColor::windowBackgroundColor());
-    let dot_color = match state {
-        SessionState::Ready => NSColor::systemGreenColor(),
-        SessionState::NotListening | SessionState::Unverified => NSColor::systemOrangeColor(),
-    };
     dot.setFillColor(&dot_color);
     dot.setTranslatesAutoresizingMaskIntoConstraints(false);
     container.addSubview(&dot);
@@ -8025,6 +8659,7 @@ mod tests {
                     plain_row(SessionState::Unverified),
                     plain_row(SessionState::Unverified),
                 ],
+                inactive: Vec::new(),
                 discovery: crate::model::Discovery::default(),
                 observed_at_ms: 0,
             }),
@@ -8485,6 +9120,7 @@ mod tests {
 
         let make_snapshot = |s: SessionView| Snapshot {
             sessions: vec![s],
+            inactive: Vec::new(),
             discovery: crate::model::Discovery::default(),
             observed_at_ms: 0,
         };
@@ -8517,6 +9153,7 @@ mod tests {
 
         let duplicated = Snapshot {
             sessions: vec![session.clone(), session],
+            inactive: Vec::new(),
             discovery: crate::model::Discovery::default(),
             observed_at_ms: 0,
         };
@@ -9018,6 +9655,7 @@ mod tests {
         });
         state.refresh.snapshot = Some(crate::Snapshot {
             sessions: vec![cli_session],
+            inactive: Vec::new(),
             discovery: crate::Discovery::default(),
             observed_at_ms: 0,
         });
@@ -9076,5 +9714,148 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, "active_tunnels");
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn relaunch_starting_notice_never_erases_another_attempts_failure_notice() {
+        let key_a: RelaunchKey = (
+            std::path::PathBuf::from("/tmp/project-starting"),
+            false,
+            None,
+        );
+        let key_b: RelaunchKey = (std::path::PathBuf::from("/tmp/project-other"), false, None);
+
+        let setup = || {
+            let mut state = ViewState {
+                phase: PopoverPhase::Shown,
+                ..ViewState::default()
+            };
+            state.relaunching_sessions.insert(
+                key_a.clone(),
+                PendingRelaunch {
+                    attempt_id: 1,
+                    started_at: std::time::Instant::now(),
+                },
+            );
+            state.active_relaunch_attempts.insert(
+                1,
+                ActiveRelaunchAttempt {
+                    child_pid: Some(1001),
+                    ever_became_active: false,
+                },
+            );
+            state.relaunching_sessions.insert(
+                key_b.clone(),
+                PendingRelaunch {
+                    attempt_id: 2,
+                    started_at: std::time::Instant::now(),
+                },
+            );
+            state.active_relaunch_attempts.insert(
+                2,
+                ActiveRelaunchAttempt {
+                    child_pid: None,
+                    ever_became_active: false,
+                },
+            );
+            let _ = state.apply_relaunch_finished(
+                &key_b,
+                2,
+                "Other",
+                Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
+                    child_pid: 2002,
+                    log_path: Some(std::path::PathBuf::from("/tmp/b.log")),
+                }),
+            );
+            assert_eq!(state.notice.as_deref(), Some("Starting Other…"));
+
+            // Attempt A (project named "Starting") fails while attempt B owns the starting notice.
+            let changed = state.apply_relaunch_exited(
+                &key_a,
+                1,
+                "Starting",
+                Some(1),
+                Some(std::path::Path::new("/tmp/a.log")),
+            );
+            assert!(changed);
+            assert_eq!(
+                state.notice.as_deref(),
+                Some("Starting exited with code 1 (see sessions/logs/a.log).")
+            );
+            state
+        };
+
+        // Case 1: Attempt B activates — must preserve Attempt A's failure notice.
+        let mut s1 = setup();
+        let mut pids = HashSet::new();
+        pids.insert(2002);
+        assert!(!s1.mark_active_relaunch_pids(&pids));
+        assert_eq!(
+            s1.notice.as_deref(),
+            Some("Starting exited with code 1 (see sessions/logs/a.log).")
+        );
+
+        // Case 2: Attempt B exits cleanly — must preserve Attempt A's failure notice.
+        let mut s2 = setup();
+        let _ = s2.apply_relaunch_exited(&key_b, 2, "Other", Some(0), None);
+        assert_eq!(
+            s2.notice.as_deref(),
+            Some("Starting exited with code 1 (see sessions/logs/a.log).")
+        );
+
+        // Case 3: Attempt B times out — must preserve Attempt A's failure notice.
+        let mut s3 = setup();
+        let _ = s3.apply_relaunch_timeout(&key_b, 2);
+        assert_eq!(
+            s3.notice.as_deref(),
+            Some("Starting exited with code 1 (see sessions/logs/a.log).")
+        );
+
+        // Case 4: Unrelated handler directly overwrites `state.notice` with a
+        // `"Starting "` prefix without touching `starting_notice` — B's clear
+        // must still leave the unrelated notice intact.
+        let mut s4 = ViewState {
+            phase: PopoverPhase::Shown,
+            ..ViewState::default()
+        };
+        s4.set_starting_notice(2, "Other");
+        s4.notice = Some("Starting unrelated task failed.".to_string());
+        assert!(!s4.clear_starting_notice_for(2));
+        assert_eq!(
+            s4.notice.as_deref(),
+            Some("Starting unrelated task failed.")
+        );
+
+        // Case 5: Normal path — B's own notice IS cleared when B activates.
+        let mut s5 = ViewState {
+            phase: PopoverPhase::Shown,
+            ..ViewState::default()
+        };
+        s5.relaunching_sessions.insert(
+            key_b.clone(),
+            PendingRelaunch {
+                attempt_id: 2,
+                started_at: std::time::Instant::now(),
+            },
+        );
+        s5.active_relaunch_attempts.insert(
+            2,
+            ActiveRelaunchAttempt {
+                child_pid: None,
+                ever_became_active: false,
+            },
+        );
+        let _ = s5.apply_relaunch_finished(
+            &key_b,
+            2,
+            "Other",
+            Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
+                child_pid: 2002,
+                log_path: Some(std::path::PathBuf::from("/tmp/b.log")),
+            }),
+        );
+        assert_eq!(s5.notice.as_deref(), Some("Starting Other…"));
+        assert!(s5.mark_active_relaunch_pids(&pids));
+        assert_eq!(s5.notice, None);
     }
 }

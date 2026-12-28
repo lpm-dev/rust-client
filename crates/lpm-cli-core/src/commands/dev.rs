@@ -696,7 +696,7 @@ fn publish_initial_runtime(
         None
     };
 
-    let published_session = match prepared_session.commit() {
+    let published_session = match prepared_session.commit_reversible() {
         Ok(session) => session,
         Err(error) => {
             let error = rollback_inspector_session_after(error, published_inspector_session);
@@ -710,6 +710,7 @@ fn publish_initial_runtime(
     if let Some(publication) = published_inspector_session.as_mut()
         && let Err(finalize_error) = publication.finalize()
     {
+        drop(published_session);
         let error = rollback_inspector_session_after(
             crate::commands::tunnel::inspector_write_error(
                 "publish the inspector session",
@@ -723,6 +724,7 @@ fn publish_initial_runtime(
             published_proxy,
         ));
     }
+    let published_session = published_session.finalize();
     if let Some(state) = inspector_state {
         state.set_local_target(endpoint.target.clone());
     }
@@ -731,6 +733,9 @@ fn publish_initial_runtime(
     }
     if let Some(proxy) = published_proxy {
         proxy.finalize();
+    }
+    if let Some(previous) = session.as_mut() {
+        previous.suppress_recent_history();
     }
     *frontends = Some(active_frontends);
     *session = Some(published_session);
@@ -958,6 +963,9 @@ fn publish_primary_endpoint(
         **target = endpoint.target.clone();
     }
     endpoints.insert(service, endpoint);
+    if let Some(previous) = session_slot.as_mut() {
+        previous.suppress_recent_history();
+    }
     *session_slot = Some(session_lease);
     if let Some(proxy) = published_proxy {
         proxy.finalize();
@@ -1393,6 +1401,11 @@ fn single_service_managed_port_args_with(
 pub struct DevDepsCheckFlags {
     pub no_install: bool,
     pub no_verify_deps: bool,
+    pub no_https: bool,
+    pub no_env_check: bool,
+    pub scrub_env: bool,
+    pub tunnel_explicit: bool,
+    pub https_explicit: bool,
     pub json_output: bool,
 }
 
@@ -1489,8 +1502,44 @@ pub async fn run(
             crate::workspace_focus::check_project_dirs_within_focus(&service_dirs)?;
         }
     }
-    let launch_recorder = session_record::LaunchRecorder::new(lpm_config.clone(), env_mode);
     let has_services = lpm_config.as_ref().is_some_and(|c| !c.services.is_empty());
+    let relaunch_flags = lpm_runner::dev_session::DevRelaunchFlags {
+        tunnel,
+        tunnel_explicit: tunnel && deps_flags.tunnel_explicit,
+        tunnel_auth: tunnel && tunnel_auth,
+        https,
+        https_explicit: https && deps_flags.https_explicit,
+        no_https: deps_flags.no_https,
+        network,
+        scrub_env: deps_flags.scrub_env,
+        no_install: deps_flags.no_install,
+        no_verify_deps: deps_flags.no_verify_deps,
+        no_env_check: deps_flags.no_env_check,
+        no_inspect: tunnel && no_inspect,
+        inspect_port: if tunnel && !no_inspect {
+            inspect_port
+        } else {
+            None
+        },
+        port,
+        host: host.map(str::to_owned),
+        tunnel_domain: (tunnel && tunnel_source == Some("--domain"))
+            .then(|| tunnel_domain.map(str::to_owned))
+            .flatten(),
+        requested_environment: env_mode.map(str::to_owned),
+        has_extra_args: !has_services && !extra_args.is_empty(),
+        launch_path: lpm_runner::dev_session::capture_launch_path(),
+        selected_services: if has_services {
+            extra_args.to_vec()
+        } else {
+            Vec::new()
+        },
+    };
+    let launch_recorder = session_record::LaunchRecorder::new_with_relaunch_flags(
+        lpm_config.clone(),
+        env_mode,
+        Some(relaunch_flags),
+    );
     let orchestrator_command_controller = lpm_config.as_ref().and_then(|config| {
         (has_services && (dashboard || tunnel)).then(|| {
             lpm_runner::orchestrator::OrchestratorCommandController::new(config.services.len())
@@ -2453,11 +2502,19 @@ pub async fn run(
                                 launch,
                             ) {
                                 Ok(prepared) => match prepared.commit() {
-                                    Ok(lease) => match dev_session_slot.lock() {
-                                        Ok(mut slot) => *slot = Some(lease),
-                                        Err(_) => tracing::warn!(
-                                            "failed to store no-primary dev session lease: state lock poisoned"
-                                        ),
+                                    Ok(mut lease) => match dev_session_slot.lock() {
+                                        Ok(mut slot) => {
+                                            if let Some(previous) = slot.as_mut() {
+                                                previous.suppress_recent_history();
+                                            }
+                                            *slot = Some(lease);
+                                        }
+                                        Err(_) => {
+                                            lease.suppress_recent_history();
+                                            tracing::warn!(
+                                                "failed to store no-primary dev session lease: state lock poisoned"
+                                            );
+                                        }
                                     },
                                     Err(err) => tracing::warn!(
                                         "failed to publish no-primary dev session record: {err}"
@@ -3213,7 +3270,7 @@ pub async fn run(
     let frontends = match setup_result {
         Ok(runtime) => runtime,
         Err(error) => {
-            session_record.release();
+            session_record.release_suppressed();
             let (tunnel_shutdown_result, tunnel_task_left) =
                 shutdown_spawned_tunnel(tunnel_handle.take(), tunnel_shutdown_boundary.as_ref())
                     .await;
@@ -3268,7 +3325,7 @@ pub async fn run(
         };
     drop(frontends);
     drop(port_leases);
-    session_record.release();
+    session_record.release_with_exit_code(dev_result_exit_code(&script_result));
     let result = release_proxy_lease_after(script_result, &proxy_lease).await;
     let result = release_hosts_file_after(result, hosts_file_lease);
     let result = combine_tunnel_cleanup_results(result, tunnel_shutdown_result);
@@ -4105,20 +4162,35 @@ fn compose_tunnel_runtime_and_cleanup(
     }
 }
 
+fn dev_result_exit_code(result: &Result<(), LpmError>) -> Option<i32> {
+    match result {
+        Ok(()) => Some(0),
+        Err(LpmError::ExitCode(code))
+        | Err(LpmError::ScriptWithOutput { code, .. })
+        | Err(LpmError::ScriptPhase { code, .. }) => Some(*code),
+        Err(LpmError::Script(_)) => Some(1),
+        Err(_) => None,
+    }
+}
+
 fn release_multi_service_runtime(
     result: Result<(), LpmError>,
     frontend_slot: &Arc<Mutex<Option<DevFrontends>>>,
     dev_session_slot: &Arc<Mutex<Option<lpm_runner::dev_session::DevSessionLease>>>,
 ) -> Result<(), LpmError> {
+    let exit_code = dev_result_exit_code(&result);
     let release_result = (|| {
         let frontends = frontend_slot
             .lock()
             .map_err(|_| LpmError::Internal("dev frontend state is poisoned".to_string()))?
             .take();
-        let session = dev_session_slot
+        let mut session = dev_session_slot
             .lock()
             .map_err(|_| LpmError::Internal("dev session state is poisoned".to_string()))?
             .take();
+        if let Some(session) = session.as_mut() {
+            session.set_exit_code(exit_code);
+        }
         drop(frontends);
         drop(session);
         Ok(())

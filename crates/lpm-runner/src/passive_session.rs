@@ -112,6 +112,8 @@ pub struct PassiveSessionConfig {
     pub project_dir: PathBuf,
     pub script_name: String,
     pub environment: Option<String>,
+    pub requested_environment: Option<String>,
+    pub has_extra_args: bool,
     pub personal_overrides: bool,
     pub task_cache_config: Option<PassiveTaskCacheConfig>,
 }
@@ -216,15 +218,61 @@ pub(crate) fn is_excluded_passive_port(port: u16) -> bool {
     NODE_INSPECTOR_PORT_RANGE.contains(&port) || EXCLUDED_PASSIVE_PORTS.binary_search(&port).is_ok()
 }
 
+enum PassiveExitRecord {
+    Active(Box<DevSessionLease>),
+    Withdrawn {
+        directory: PathBuf,
+        entry: Box<crate::dev_session::RecentDevSession>,
+    },
+}
+
 /// RAII handle that stops the background observer thread and removes any
 /// published session record as soon as the observed child exits or is stopped.
 pub(crate) struct PassiveSessionGuard {
     cancel: Arc<AtomicBool>,
     wake: Arc<(Mutex<bool>, Condvar)>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Option<std::thread::JoinHandle<Option<PassiveExitRecord>>>,
 }
 
 impl PassiveSessionGuard {
+    fn stop_and_take_exit_record(&mut self) -> Option<PassiveExitRecord> {
+        self.cancel.store(true, Ordering::Release);
+        {
+            let mut stopped = self.wake.0.lock().unwrap_or_else(PoisonError::into_inner);
+            *stopped = true;
+        }
+        self.wake.1.notify_all();
+        self.handle
+            .take()
+            .and_then(|handle| handle.join().ok())
+            .flatten()
+    }
+
+    fn finalize_exit_record(record: PassiveExitRecord, code: Option<i32>) {
+        match record {
+            PassiveExitRecord::Active(mut lease) => {
+                lease.set_exit_code(code);
+                drop(lease);
+            }
+            PassiveExitRecord::Withdrawn {
+                directory,
+                mut entry,
+            } => {
+                let now_ms = unix_time_ms();
+                entry.stopped_at_ms = now_ms;
+                entry.exit_code = code;
+                crate::dev_session::record_recent_session_in(&directory, *entry, now_ms);
+            }
+        }
+    }
+
+    /// Records the child's exit code synchronously after joining the observer
+    /// thread and before dropping any active or withdrawn session record.
+    pub(crate) fn finish(mut self, code: Option<i32>) {
+        if let Some(record) = self.stop_and_take_exit_record() {
+            Self::finalize_exit_record(record, code);
+        }
+    }
     /// Start passive observation after [`INITIAL_DELAY`] (used by interposer
     /// paths that cannot hook `ChildWait`).
     pub(crate) fn start_delayed(root_pid: u32, config: PassiveSessionConfig) -> Option<Self> {
@@ -280,7 +328,7 @@ impl PassiveSessionGuard {
                     timing,
                     &thread_cancel,
                     &thread_wake,
-                );
+                )
             });
         match spawned {
             Ok(handle) => Some(Self {
@@ -298,14 +346,8 @@ impl PassiveSessionGuard {
 
 impl Drop for PassiveSessionGuard {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        {
-            let mut stopped = self.wake.0.lock().unwrap_or_else(PoisonError::into_inner);
-            *stopped = true;
-        }
-        self.wake.1.notify_all();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+        if let Some(record) = self.stop_and_take_exit_record() {
+            Self::finalize_exit_record(record, None);
         }
     }
 }
@@ -371,6 +413,33 @@ fn should_yield_to_claim(claim: OwnerClaim) -> bool {
     )
 }
 
+/// Withdraws an active lease due to yielding to another owner or replacement;
+/// clears any deferred stopped-session snapshot so no false stop is recorded.
+fn yield_active(
+    active: &mut Option<ActiveLease>,
+    deferred: &mut Option<(PathBuf, crate::dev_session::RecentDevSession)>,
+) {
+    if let Some(mut withdrawn) = active.take() {
+        withdrawn.lease.suppress_recent_history();
+    }
+    *deferred = None;
+}
+
+/// Withdraws an active lease because its listener disappeared while the wrapper
+/// process is still running, preserving its snapshot so `finish(code)` records
+/// the real exit once the wrapper process terminates.
+fn defer_active_until_exit(
+    active: &mut Option<ActiveLease>,
+    deferred: &mut Option<(PathBuf, crate::dev_session::RecentDevSession)>,
+) {
+    if let Some(mut withdrawn) = active.take() {
+        if let Some(snapshot) = withdrawn.lease.deferred_recent_snapshot() {
+            *deferred = Some(snapshot);
+        }
+        withdrawn.lease.suppress_recent_history();
+    }
+}
+
 fn run_observer(
     root_pid: u32,
     root_identity: ProcessIdentity,
@@ -379,18 +448,18 @@ fn run_observer(
     timing: ObserverTiming,
     cancel: &AtomicBool,
     wake: &(Mutex<bool>, Condvar),
-) {
+) -> Option<PassiveExitRecord> {
     if !timing.initial_delay.is_zero()
         && (wait_for_stop(wake, timing.initial_delay) || cancel.load(Ordering::Acquire))
     {
-        return;
+        return None;
     }
     if cancel.load(Ordering::Acquire) || !root_matches_identity(root_pid, &root_identity) {
-        return;
+        return None;
     }
 
     let Ok(home) = LpmRoot::from_env().map(|root| resolved_home(&root)) else {
-        return;
+        return None;
     };
     run_observer_loop(
         &home,
@@ -401,7 +470,7 @@ fn run_observer(
         timing,
         cancel,
         wake,
-    );
+    )
 }
 
 #[expect(
@@ -417,11 +486,12 @@ fn run_observer_loop(
     timing: ObserverTiming,
     cancel: &AtomicBool,
     wake: &(Mutex<bool>, Condvar),
-) {
+) -> Option<PassiveExitRecord> {
     let my_lpm_pid = std::process::id();
     let mut launch_identity: Option<DevLaunchIdentity> = None;
     let mut cached_task_cache: Option<Option<TaskCachePolicy>> = None;
     let mut active: Option<ActiveLease> = None;
+    let mut deferred_exit: Option<(PathBuf, crate::dev_session::RecentDevSession)> = None;
     let mut poll_interval = timing.initial_poll_interval;
     let worktree_root = crate::dev_session::worktree_scope_root(&config.project_dir);
 
@@ -464,7 +534,7 @@ fn run_observer_loop(
                         my_lpm_pid,
                         &current.candidate,
                     )) {
-                        active = None;
+                        yield_active(&mut active, &mut deferred_exit);
                         poll_interval = timing.initial_poll_interval;
                     }
                 }
@@ -503,12 +573,12 @@ fn run_observer_loop(
 
             match scan_result {
                 TreeScan::Ambiguous | TreeScan::None => {
-                    active = None;
+                    defer_active_until_exit(&mut active, &mut deferred_exit);
                     poll_interval = timing.initial_poll_interval;
                 }
                 TreeScan::Unique(next) => {
                     if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &next)) {
-                        active = None;
+                        yield_active(&mut active, &mut deferred_exit);
                         poll_interval = timing.initial_poll_interval;
                         continue;
                     }
@@ -536,13 +606,13 @@ fn run_observer_loop(
                                     Some(second)
                                 }
                                 TreeScan::Ambiguous | TreeScan::None => {
-                                    active = None;
+                                    defer_active_until_exit(&mut active, &mut deferred_exit);
                                     poll_interval = timing.initial_poll_interval;
                                     continue;
                                 }
                                 _ => {
                                     if owner_changed {
-                                        active = None;
+                                        defer_active_until_exit(&mut active, &mut deferred_exit);
                                         poll_interval = timing.initial_poll_interval;
                                     }
                                     continue;
@@ -557,7 +627,7 @@ fn run_observer_loop(
                         }
                         if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &confirmed))
                         {
-                            active = None;
+                            yield_active(&mut active, &mut deferred_exit);
                             poll_interval = timing.initial_poll_interval;
                             continue;
                         }
@@ -566,7 +636,7 @@ fn run_observer_loop(
                         });
                         let task_cache =
                             resolve_cached_task_cache(&mut cached_task_cache, home, &config);
-                        if let Some(replacement) = publish_passive_endpoint(
+                        if let Some(mut replacement) = publish_passive_endpoint(
                             home,
                             &config,
                             &worktree_root,
@@ -577,17 +647,20 @@ fn run_observer_loop(
                             if should_yield_to_claim(claim_for_candidate(
                                 home, my_lpm_pid, &confirmed,
                             )) {
+                                replacement.suppress_recent_history();
                                 drop(replacement);
-                                active = None;
+                                yield_active(&mut active, &mut deferred_exit);
                                 poll_interval = timing.initial_poll_interval;
                                 continue;
                             }
+                            current.lease.suppress_recent_history();
                             current.lease = replacement;
                             current.candidate = confirmed;
                             current.last_full_check = Instant::now();
                             current.early_claim_rechecks_remaining = EARLY_CLAIM_RECHECK_COUNT;
+                            deferred_exit = None;
                         } else {
-                            active = None;
+                            defer_active_until_exit(&mut active, &mut deferred_exit);
                             poll_interval = timing.initial_poll_interval;
                         }
                         continue;
@@ -612,57 +685,72 @@ fn run_observer_loop(
         let scan_deadline = Instant::now() + timing.listener_scan_budget;
         if let TreeScan::Unique(first) =
             scan_tree_candidate(root_pid, root_identity, scan_deadline, cancel, None)
-            && !should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &first))
         {
-            // Confirm on a second poll so staggered multi-port startups (e.g.
-            // `concurrently "vite" "node api.js"`) do not race publication.
-            let confirmed = if timing.confirm_delay.is_zero() {
-                Some(first)
-            } else if wait_for_stop(wake, timing.confirm_delay) || cancel.load(Ordering::Acquire) {
-                break;
+            if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &first)) {
+                deferred_exit = None;
             } else {
-                let first_owner = first
-                    .endpoint
-                    .owner_pid
-                    .zip(first.endpoint.owner_identity.as_ref());
-                let confirm_deadline = Instant::now() + timing.listener_scan_budget;
-                match scan_tree_candidate(
-                    root_pid,
-                    root_identity,
-                    confirm_deadline,
-                    cancel,
-                    first_owner,
-                ) {
-                    TreeScan::Unique(second) if first.same_binding(&second) => Some(second),
-                    _ => None,
-                }
-            };
-            if let Some(candidate) = confirmed
-                && !cancel.load(Ordering::Acquire)
-                && !should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &candidate))
-            {
-                let identity = launch_identity
-                    .get_or_insert_with(|| DevLaunchIdentity::new_with_start(started_at_ms));
-                let task_cache = resolve_cached_task_cache(&mut cached_task_cache, home, &config);
-                if let Some(lease) = publish_passive_endpoint(
-                    home,
-                    &config,
-                    &worktree_root,
-                    identity,
-                    task_cache,
-                    &candidate,
-                ) {
+                // Confirm on a second poll so staggered multi-port startups (e.g.
+                // `concurrently "vite" "node api.js"`) do not race publication.
+                let confirmed = if timing.confirm_delay.is_zero() {
+                    Some(first)
+                } else if wait_for_stop(wake, timing.confirm_delay)
+                    || cancel.load(Ordering::Acquire)
+                {
+                    break;
+                } else {
+                    let first_owner = first
+                        .endpoint
+                        .owner_pid
+                        .zip(first.endpoint.owner_identity.as_ref());
+                    let confirm_deadline = Instant::now() + timing.listener_scan_budget;
+                    match scan_tree_candidate(
+                        root_pid,
+                        root_identity,
+                        confirm_deadline,
+                        cancel,
+                        first_owner,
+                    ) {
+                        TreeScan::Unique(second) if first.same_binding(&second) => Some(second),
+                        _ => None,
+                    }
+                };
+                if let Some(candidate) = confirmed
+                    && !cancel.load(Ordering::Acquire)
+                {
                     if should_yield_to_claim(claim_for_candidate(home, my_lpm_pid, &candidate)) {
-                        drop(lease);
+                        deferred_exit = None;
                     } else {
-                        active = Some(ActiveLease {
-                            lease,
-                            candidate,
-                            last_full_check: Instant::now(),
-                            early_claim_rechecks_remaining: EARLY_CLAIM_RECHECK_COUNT,
+                        let identity = launch_identity.get_or_insert_with(|| {
+                            DevLaunchIdentity::new_with_start(started_at_ms)
                         });
-                        poll_interval = timing.initial_poll_interval;
-                        continue;
+                        let task_cache =
+                            resolve_cached_task_cache(&mut cached_task_cache, home, &config);
+                        if let Some(mut lease) = publish_passive_endpoint(
+                            home,
+                            &config,
+                            &worktree_root,
+                            identity,
+                            task_cache,
+                            &candidate,
+                        ) {
+                            if should_yield_to_claim(claim_for_candidate(
+                                home, my_lpm_pid, &candidate,
+                            )) {
+                                lease.suppress_recent_history();
+                                drop(lease);
+                                deferred_exit = None;
+                            } else {
+                                deferred_exit = None;
+                                active = Some(ActiveLease {
+                                    lease,
+                                    candidate,
+                                    last_full_check: Instant::now(),
+                                    early_claim_rechecks_remaining: EARLY_CLAIM_RECHECK_COUNT,
+                                });
+                                poll_interval = timing.initial_poll_interval;
+                                continue;
+                            }
+                        }
                     }
                 }
             }
@@ -677,7 +765,14 @@ fn run_observer_loop(
         poll_interval = (poll_interval * 2).min(timing.max_poll_interval);
     }
 
-    drop(active);
+    if let Some(active) = active {
+        Some(PassiveExitRecord::Active(Box::new(active.lease)))
+    } else {
+        deferred_exit.map(|(directory, entry)| PassiveExitRecord::Withdrawn {
+            directory,
+            entry: Box::new(entry),
+        })
+    }
 }
 
 fn claim_for_candidate(
@@ -735,6 +830,21 @@ fn publish_passive_endpoint(
         address: Some(endpoint.target.address),
         any_loopback_family: endpoint.target.any_loopback_family,
     };
+    let relaunch_flags = {
+        let scrub_env = crate::shell::explicit_strict_scrub_requested();
+        let no_env_check = crate::script::should_skip_env_validation();
+        let no_verify_deps = crate::script::should_skip_verify_deps();
+        let launch_path = crate::dev_session::capture_launch_path();
+        Some(crate::dev_session::DevRelaunchFlags {
+            scrub_env,
+            no_env_check,
+            no_verify_deps,
+            requested_environment: config.requested_environment.clone(),
+            has_extra_args: config.has_extra_args,
+            launch_path,
+            ..Default::default()
+        })
+    };
     let mut launch = identity.next(DevLaunchDetails {
         readiness: ReadinessEvidence::Listener,
         ready_at: Some(SystemTime::now()),
@@ -747,6 +857,7 @@ fn publish_passive_endpoint(
         script: Some(config.script_name.clone()),
         services: Vec::new(),
         no_primary: false,
+        relaunch_flags,
     });
     launch.worktree_root = Some(worktree_root.to_path_buf());
     let prepared = match PreparedDevSession::prepare_in(
@@ -957,6 +1068,8 @@ pub(crate) fn passive_config_if_eligible(
     project_dir: &Path,
     script_name: &str,
     environment: Option<&str>,
+    requested_environment: Option<&str>,
+    has_extra_args: bool,
     personal_overrides: impl FnOnce() -> bool,
     lpm_config: Option<&LpmJsonConfig>,
 ) -> Option<PassiveSessionConfig> {
@@ -964,6 +1077,8 @@ pub(crate) fn passive_config_if_eligible(
         project_dir: project_dir.to_path_buf(),
         script_name: script_name.to_owned(),
         environment: environment.map(str::to_owned),
+        requested_environment: requested_environment.map(str::to_owned),
+        has_extra_args,
         personal_overrides: personal_overrides(),
         task_cache_config: lpm_config.map(PassiveTaskCacheConfig::from_lpm_config),
     })
@@ -1247,6 +1362,8 @@ mod tests {
                 project_dir: PathBuf::from("/tmp/nonexistent-passive-test"),
                 script_name: "build".to_string(),
                 environment: None,
+                requested_environment: None,
+                has_extra_args: false,
                 personal_overrides: false,
                 task_cache_config: None,
             },
@@ -1336,6 +1453,8 @@ rl.on("line", (line) => {
             project_dir: project,
             script_name: "start".to_string(),
             environment: Some("development".to_string()),
+            requested_environment: None,
+            has_extra_args: false,
             personal_overrides: false,
             task_cache_config: None,
         };
@@ -1498,6 +1617,8 @@ rl.on("line", (line) => {
             project_dir: project,
             script_name: "start".to_string(),
             environment: None,
+            requested_environment: None,
+            has_extra_args: false,
             personal_overrides: false,
             task_cache_config: None,
         };
@@ -1566,7 +1687,7 @@ rl.on("line", (line) => {
         if cancel.load(Ordering::Acquire) || !root_matches_identity(root_pid, &root_identity) {
             return;
         }
-        run_observer_loop(
+        let lease = run_observer_loop(
             home,
             root_pid,
             &root_identity,
@@ -1576,5 +1697,104 @@ rl.on("line", (line) => {
             cancel,
             wake,
         );
+        drop(lease);
+    }
+
+    #[test]
+    fn passive_session_withdraw_suppresses_recent_history_while_finish_records_exit_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        let project = dir.path().join("web");
+        std::fs::create_dir_all(&project).unwrap();
+        let canonical_project = std::fs::canonicalize(&project).unwrap();
+        let identity = DevLaunchIdentity::new();
+        let config = PassiveSessionConfig {
+            project_dir: project,
+            script_name: "dev".to_string(),
+            environment: Some("development".to_string()),
+            requested_environment: None,
+            has_extra_args: false,
+            personal_overrides: false,
+            task_cache_config: None,
+        };
+        let candidate = PassiveCandidate {
+            endpoint: DevEndpoint {
+                target: LocalTarget::loopback(LocalScheme::Http, 5173),
+                owner_pid: None,
+                owner_identity: None,
+                service: None,
+            },
+            preview_host: "localhost".to_string(),
+            descendant_pids: HashSet::new(),
+        };
+
+        // Yielding to another claim suppresses recent history and clears deferred exit.
+        let lease = publish_passive_endpoint(
+            &root,
+            &config,
+            &canonical_project,
+            &identity,
+            None,
+            &candidate,
+        )
+        .expect("passive lease should publish");
+        let mut active = Some(ActiveLease {
+            lease,
+            candidate: candidate.clone(),
+            last_full_check: Instant::now(),
+            early_claim_rechecks_remaining: 0,
+        });
+        let mut deferred = None;
+        yield_active(&mut active, &mut deferred);
+        assert!(active.is_none());
+        assert!(deferred.is_none());
+        assert!(
+            crate::dev_session::read_recent_sessions(&root, unix_time_ms()).is_empty(),
+            "yielded passive lease must not publish a stopped entry"
+        );
+
+        // Listener disappearing while wrapper stays alive defers history until finish(code).
+        let lease = publish_passive_endpoint(
+            &root,
+            &config,
+            &canonical_project,
+            &identity,
+            None,
+            &candidate,
+        )
+        .expect("passive lease should publish");
+        let mut active = Some(ActiveLease {
+            lease,
+            candidate,
+            last_full_check: Instant::now(),
+            early_claim_rechecks_remaining: 0,
+        });
+        defer_active_until_exit(&mut active, &mut deferred);
+        assert!(active.is_none());
+        assert!(deferred.is_some());
+        assert!(
+            crate::dev_session::read_recent_sessions(&root, unix_time_ms()).is_empty(),
+            "listener disappearance while wrapper still runs must not write history yet"
+        );
+
+        let (directory, entry) = deferred.take().unwrap();
+        let guard = PassiveSessionGuard {
+            cancel: Arc::new(AtomicBool::new(false)),
+            wake: Arc::new((Mutex::new(false), Condvar::new())),
+            handle: Some(std::thread::spawn(move || {
+                Some(PassiveExitRecord::Withdrawn {
+                    directory,
+                    entry: Box::new(entry),
+                })
+            })),
+        };
+        guard.finish(Some(2));
+
+        let recent = crate::dev_session::read_recent_sessions(&root, unix_time_ms());
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].project_dir, canonical_project);
+        assert_eq!(recent[0].exit_code, Some(2));
+        assert_eq!(recent[0].relaunch.script(), Some("dev"));
+        assert_eq!(recent[0].relaunch.environment(), None);
     }
 }
