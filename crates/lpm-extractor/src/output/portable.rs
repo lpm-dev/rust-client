@@ -238,12 +238,12 @@ pub(crate) struct OutputTree {
     visible_root_path: PathBuf,
     root: Arc<Dir>,
     root_identity: Identity,
+    root_created_at_nanos: Option<i128>,
     directories: HashMap<PathBuf, DirectoryRecord>,
     directory_identities: HashMap<Identity, PathBuf>,
     parent: Option<Parent>,
     recent_parents: ParentCache,
     private_staging: bool,
-    #[cfg_attr(not(windows), allow(dead_code))]
     skip_source_stamp: bool,
 }
 
@@ -261,6 +261,20 @@ impl OutputTree {
     ) -> Result<Self, LpmError> {
         let root = Dir::open_ambient_dir(&root_path, ambient_authority())?;
         let root_identity = Identity::from_dir(&root)?;
+        let root_created_at_nanos = root
+            .dir_metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+            .and_then(|modified| {
+                i128::try_from(
+                    modified
+                        .into_std()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .ok()?
+                        .as_nanos(),
+                )
+                .ok()
+            });
         let mut directory_identities = HashMap::with_capacity(16);
         directory_identities.insert(root_identity, PathBuf::new());
         // On Windows, enable private-staging fast path only when `root`
@@ -277,6 +291,7 @@ impl OutputTree {
             visible_root_path,
             root: Arc::new(root),
             root_identity,
+            root_created_at_nanos,
             directories: HashMap::with_capacity(16),
             directory_identities,
             parent: None,
@@ -284,6 +299,16 @@ impl OutputTree {
             private_staging: effective_private_staging,
             skip_source_stamp: effective_private_staging && !needs_source_stamp,
         })
+    }
+
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn directory_paths(&self) -> Vec<PathBuf> {
+        self.directories.keys().cloned().collect()
+    }
+
+    #[cfg_attr(unix, allow(dead_code))]
+    pub(crate) fn root_created_at_nanos(&self) -> Option<i128> {
+        self.root_created_at_nanos
     }
 
     fn park_current_parent(&mut self) {
@@ -461,6 +486,9 @@ impl OutputTree {
         self.parent = None;
         self.recent_parents.clear();
         self.validate_root()?;
+        if self.skip_source_stamp {
+            return Ok(None);
+        }
         #[cfg(windows)]
         let collect_stamps = !self.skip_source_stamp;
         if self.directories.is_empty() {
@@ -563,12 +591,17 @@ impl OutputTree {
         Identity::from_regular_entry(directory, Path::new(leaf))?.ok_or_else(|| changed_file(path))
     }
 
-    pub(crate) fn cleanup<E: ExtractionRecord>(&mut self, files: &[E], identities: &[Identity]) {
+    pub(crate) fn cleanup<E: ExtractionRecord>(
+        &mut self,
+        files: &[E],
+        identities: &[Option<Identity>],
+    ) {
         self.parent = None;
         self.recent_parents.clear();
         if files.len() != identities.len() {
             return;
         }
+        let root_intact_for_unpinned = self.private_staging && self.validate_root().is_ok();
         for (record, identity) in files.iter().zip(identities).rev() {
             let path = record.relative_path();
             let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
@@ -576,11 +609,17 @@ impl OutputTree {
             };
             if let Ok(directory) = self.open_recorded_directory(parent) {
                 let base = directory.as_ref().unwrap_or(&self.root);
-                if Identity::from_regular_entry(base, Path::new(leaf))
-                    .ok()
-                    .flatten()
-                    .is_some_and(|live| live == *identity)
-                {
+                let should_unlink = match identity {
+                    Some(expected) => Identity::from_regular_entry(base, Path::new(leaf))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|live| live == *expected),
+                    None => {
+                        root_intact_for_unpinned
+                            && base.symlink_metadata(leaf).is_ok_and(|meta| meta.is_file())
+                    }
+                };
+                if should_unlink {
                     let _ = base.remove_file(leaf);
                 }
             }
@@ -755,24 +794,22 @@ impl PendingFile {
     }
 
     pub(crate) fn complete(self) -> Result<CompletedFile, LpmError> {
-        let identity = self.identity()?;
         #[cfg(windows)]
         {
             let mut pending = self;
             let private_staging = pending.private_staging;
             let skip_source_stamp = pending.skip_source_stamp;
             // Under private staging when the caller does not consume
-            // `source_stamp` (v2 default Source-policy store), skip the extra
-            // read-pin open/close/query (~6 filtered NTFS ops/file under
-            // Defender) while preserving stamps for v3 CAS and digest callers.
-            let pin = if skip_source_stamp {
-                None
+            // `source_stamp` (v2 default Source-policy store), skip both
+            // `GetFileInformationByHandle` and the read-pin open/close/query
+            // (~7 filtered NTFS ops/file under Defender) while preserving
+            // stamps for v3 CAS and digest callers.
+            let (identity, pin) = if skip_source_stamp {
+                (None, None)
             } else {
-                Some(open_read_pin_nofollow(
-                    &pending.directory,
-                    &pending.name,
-                    identity,
-                )?)
+                let id = pending.identity()?;
+                let pin = open_read_pin_nofollow(&pending.directory, &pending.name, id)?;
+                (Some(id), Some(pin))
             };
             let directory = Arc::clone(&pending.directory);
             let name = std::mem::take(&mut pending.name);
@@ -790,6 +827,11 @@ impl PendingFile {
         #[cfg(not(windows))]
         {
             let private_staging = self.private_staging;
+            let identity = if self.skip_source_stamp {
+                None
+            } else {
+                Some(self.identity()?)
+            };
             Ok(CompletedFile {
                 pending: self,
                 identity,
@@ -852,7 +894,7 @@ pub(crate) struct CompletedFile {
     directory: Arc<Dir>,
     name: PathBuf,
     pin: Option<File>,
-    identity: Identity,
+    identity: Option<Identity>,
     committed: bool,
     private_staging: bool,
 }
@@ -861,7 +903,7 @@ pub(crate) struct CompletedFile {
 pub(crate) struct CompletedFile {
     // Pin the original file identity until ordered acceptance or rollback.
     pending: PendingFile,
-    identity: Identity,
+    identity: Option<Identity>,
     private_staging: bool,
 }
 
@@ -870,7 +912,8 @@ impl CompletedFile {
         #[cfg(windows)]
         {
             if !self.private_staging
-                && Identity::from_regular_entry(&self.directory, &self.name)? != Some(self.identity)
+                && (self.identity.is_none()
+                    || Identity::from_regular_entry(&self.directory, &self.name)? != self.identity)
             {
                 return Err(LpmError::Archive(
                     "tarball output file changed before acceptance".into(),
@@ -887,7 +930,7 @@ impl CompletedFile {
                 .pending
                 .directory
                 .symlink_metadata(&self.pending.name)?;
-            if !current.is_file() || self.identity != Identity::from_cap(&current) {
+            if !current.is_file() || self.identity != Some(Identity::from_cap(&current)) {
                 return Err(LpmError::Archive(
                     "tarball output file changed before acceptance".into(),
                 ));
@@ -896,7 +939,7 @@ impl CompletedFile {
         }
     }
 
-    pub(crate) fn finish_commit(self) -> Identity {
+    pub(crate) fn finish_commit(self) -> Option<Identity> {
         #[cfg(windows)]
         {
             let mut this = self;
@@ -914,7 +957,7 @@ impl CompletedFile {
     }
 
     #[cfg(test)]
-    pub(crate) fn commit(self) -> Result<(Identity, Option<ExtractedFileStamp>), LpmError> {
+    pub(crate) fn commit(self) -> Result<(Option<Identity>, Option<ExtractedFileStamp>), LpmError> {
         let stamp = self.verify_for_commit()?;
         Ok((self.finish_commit(), stamp))
     }
@@ -925,11 +968,20 @@ impl Drop for CompletedFile {
     fn drop(&mut self) {
         if !self.committed {
             self.pin.take();
-            if Identity::from_regular_entry(&self.directory, &self.name)
-                .ok()
-                .flatten()
-                .is_some_and(|current| current == self.identity)
-            {
+            let should_unlink = match self.identity {
+                Some(expected) => Identity::from_regular_entry(&self.directory, &self.name)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|current| current == expected),
+                None => {
+                    self.private_staging
+                        && self
+                            .directory
+                            .symlink_metadata(&self.name)
+                            .is_ok_and(|meta| meta.is_file())
+                }
+            };
+            if should_unlink {
                 let _ = self.directory.remove_file(&self.name);
             }
         }
@@ -997,7 +1049,7 @@ mod tests {
         std::fs::rename(root.join("lib"), root.join("moved")).unwrap();
         std::fs::create_dir(root.join("lib")).unwrap();
         std::fs::write(root.join(path), b"keep").unwrap();
-        output.cleanup(&[path.to_path_buf()], &[identity]);
+        output.cleanup(&[path.to_path_buf()], &[Some(identity)]);
         assert_eq!(std::fs::read(root.join(path)).unwrap(), b"keep");
         let result = output
             .prepare_parent(

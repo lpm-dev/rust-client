@@ -8828,6 +8828,9 @@ fn trust_restored_store_matches_whole_second_tar_round_trip() {
                 .restored
                 .unwrap()
         }
+        MetadataBasis::StructuralWindow => {
+            unreachable!("link snapshots never use StructuralWindow")
+        }
     };
     assert_eq!(
         orig_snapshot.metadata_integrity_no_ctime.as_deref(),
@@ -14140,6 +14143,7 @@ fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces
             content_schema: TreeContentSchema::EntryDigestV2,
         },
         clone_preserved: None,
+        structural_window: None,
         readonly_files: false,
         clean_package_root: false,
         root_package_json: None,
@@ -14591,6 +14595,7 @@ fn force_reverify_publish_restores_backup_object_when_record_replacement_fails()
     let staged = StagedTreeDigests {
         integrities: staged_integrities,
         clone_preserved: None,
+        structural_window: None,
         readonly_files: false,
         clean_package_root: false,
         root_package_json: None,
@@ -14896,4 +14901,334 @@ fn nested_self_dep_validation_rejects_corrupt_meta_fields_and_symlinked_ancestor
         "symlinked entry_dir/node_modules/@scope must be rejected"
     );
     assert!(super::valid_nested_self_dep_symlink(&scoped_pkg).is_none());
+}
+
+#[test]
+fn source_policy_readonly_hardlink_writes_structural_window_snapshot_and_verifies_deep() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"sw-pkg","version":"1.0.0"}"#),
+        (
+            "lib/index.js",
+            b"module.exports = 'authentic-registry-payload';\n",
+        ),
+    ]);
+
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let record = read_object_record(&extracted.path).expect("object record must exist");
+    assert_eq!(
+        record.tree_snapshot.metadata_basis,
+        MetadataBasis::StructuralWindow
+    );
+    assert!(record.tree_snapshot.metadata_integrity_no_ctime.is_none());
+    assert!(record.tree_snapshot.clone_preserved.is_none());
+    assert!(record.tree_snapshot.cloned_after_nanos.is_none());
+    assert!(matches!(
+        (
+            record.tree_snapshot.extracted_after_nanos,
+            record.tree_snapshot.snapshot_captured_at_nanos
+        ),
+        (Some(start), Some(end)) if start <= end
+    ));
+    assert!(record.tree_snapshot.is_valid());
+
+    // Deep verification passes cleanly on an untouched StructuralWindow object.
+    let seg = extracted.path.file_name().unwrap().to_str().unwrap();
+    let deep = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+    assert!(
+        deep.issue.is_none(),
+        "expected clean deep verify, got: {deep:?}"
+    );
+    assert!(!deep.content_rehashed);
+    assert!(deep.metadata_compared);
+
+    // Switching to ObjectIntegrityPolicy::Tree recognizes no Tree baseline and
+    // cleanly upgrades to Strict + EntryDigestV2.
+    assert!(
+        crate::v2::integrity::source_object_lacks_tree_baseline(&extracted.path, &sri).unwrap()
+    );
+    let (upgraded, _, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, Some(&sri), ObjectIntegrityPolicy::Tree)
+        .unwrap();
+    let upgraded_record = read_object_record(&upgraded.path).unwrap();
+    assert_eq!(
+        upgraded_record.tree_snapshot.metadata_basis,
+        MetadataBasis::Strict
+    );
+    assert_eq!(
+        upgraded_record.tree_snapshot.content_schema(),
+        TreeContentSchema::EntryDigestV2
+    );
+}
+
+#[test]
+fn structural_window_rejects_same_length_tamper_extra_removed_symlink_and_invalid_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+
+    let orig = b"module.exports = 'authentic-registry-payload';\n";
+    let tampered = b"module.exports = 'corrupted-registry-payload';\n";
+    assert_eq!(orig.len(), tampered.len());
+
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"sw-tamper","version":"1.0.0"}"#),
+        ("lib/index.js", orig),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let index_path = extracted.path.join("lib/index.js");
+
+    let seg = extracted.path.file_name().unwrap().to_str().unwrap();
+
+    // 1. Extra file fails closed.
+    let extra = extracted.path.join("lib/extra.js");
+    std::fs::write(&extra, b"extra").unwrap();
+    assert!(
+        store
+            .verify_object_dir_deep(&extracted.path, seg)
+            .unwrap()
+            .issue
+            .is_some(),
+        "extra file must fail StructuralWindow deep verify"
+    );
+    std::fs::remove_file(&extra).unwrap();
+
+    // 2. Same-length in-place tamper fails closed (sleep past coarse tick).
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    std::fs::write(&index_path, tampered).unwrap();
+    assert!(
+        store
+            .verify_object_dir_deep(&extracted.path, seg)
+            .unwrap()
+            .issue
+            .is_some(),
+        "same-length tamper must fail StructuralWindow deep verify"
+    );
+
+    // 3. Fresh store for symlink and missing-file checks.
+    let dir2 = tempfile::tempdir().unwrap();
+    let store2 = Store::at(dir2.path()).with_readonly_hardlink_objects(true);
+    let (ex2, _, _) = store2
+        .extract_object_from_bytes_with_policy(&tgz, Some(&sri), ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let seg2 = ex2.path.file_name().unwrap().to_str().unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("package.json", ex2.path.join("evil-link")).unwrap();
+        assert!(
+            store2
+                .verify_object_dir_deep(&ex2.path, seg2)
+                .unwrap()
+                .issue
+                .is_some(),
+            "injected symlink must fail StructuralWindow deep verify"
+        );
+        std::fs::remove_file(ex2.path.join("evil-link")).unwrap();
+
+        // A symlink or directory masquerading as OS junk (.DS_Store) must ALSO fail closed.
+        std::os::unix::fs::symlink("package.json", ex2.path.join(".DS_Store")).unwrap();
+        assert!(
+            store2
+                .verify_object_dir_deep(&ex2.path, seg2)
+                .unwrap()
+                .issue
+                .is_some(),
+            "symlink named .DS_Store must fail StructuralWindow deep verify"
+        );
+        std::fs::remove_file(ex2.path.join(".DS_Store")).unwrap();
+
+        std::fs::create_dir(ex2.path.join(".DS_Store")).unwrap();
+        assert!(
+            store2
+                .verify_object_dir_deep(&ex2.path, seg2)
+                .unwrap()
+                .issue
+                .is_some(),
+            "directory named .DS_Store must fail StructuralWindow deep verify"
+        );
+        std::fs::remove_dir(ex2.path.join(".DS_Store")).unwrap();
+    }
+    std::fs::remove_file(ex2.path.join("lib/index.js")).unwrap();
+    assert!(
+        store2
+            .verify_object_dir_deep(&ex2.path, seg2)
+            .unwrap()
+            .issue
+            .is_some(),
+        "missing file must fail StructuralWindow deep verify"
+    );
+
+    // 4. Invalid window (start > end) is rejected by TreeSnapshot::is_valid().
+    let bad = TreeSnapshot::for_structural_window(
+        &source_object_integrity(&sri),
+        "sha256-0000000000000000000000000000000000000000000000000000000000000000",
+        200,
+        100,
+    );
+    assert!(!bad.is_valid());
+}
+
+#[test]
+fn structural_window_force_reverify_and_legacy_global_links_keep_strict_snapshot() {
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"strict-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+
+    let dir_force = tempfile::tempdir().unwrap();
+    let store_force = Store::at(dir_force.path())
+        .with_readonly_hardlink_objects(true)
+        .with_force_reverify(true);
+    let (ex_force, _, _) = store_force
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let rec_force = read_object_record(&ex_force.path).unwrap();
+    assert_eq!(
+        rec_force.tree_snapshot.metadata_basis,
+        MetadataBasis::Strict
+    );
+
+    let dir_legacy = tempfile::tempdir().unwrap();
+    let store_legacy = Store::at(dir_legacy.path()).with_readonly_hardlink_objects(false);
+    let (ex_legacy, _, _) = store_legacy
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let rec_legacy = read_object_record(&ex_legacy.path).unwrap();
+    assert_eq!(
+        rec_legacy.tree_snapshot.metadata_basis,
+        MetadataBasis::Strict
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn structural_window_linux_hardlink_ctime_bump_stays_healthy_while_writable_bump_fails() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"hl-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 42;\n"),
+    ]);
+    let (extracted, _, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let record = read_object_record(&extracted.path).unwrap();
+    if !record.readonly_files {
+        // Btrfs/CoW filesystem where readonly hardlinks are disabled; skip Linux hardlink sub-check.
+        return;
+    }
+    assert_eq!(
+        record.tree_snapshot.metadata_basis,
+        MetadataBasis::StructuralWindow
+    );
+
+    let seg = extracted.path.file_name().unwrap().to_str().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    let hardlink_dst = dir.path().join("linked-index.js");
+    std::fs::hard_link(extracted.path.join("index.js"), &hardlink_dst).unwrap();
+    let after_link = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+    assert!(
+        after_link.issue.is_none(),
+        "read-only hardlink ctime bump must stay healthy, got: {after_link:?}"
+    );
+
+    // Making the file writable fails closed immediately.
+    std::fs::set_permissions(
+        extracted.path.join("index.js"),
+        std::fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let after_chmod = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+    assert!(
+        after_chmod.issue.is_some(),
+        "chmod +w on a readonly StructuralWindow object must fail closed"
+    );
+}
+
+#[test]
+fn structural_window_disables_fused_cold_extract_and_validates_strict_invariants() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+    assert!(
+        !store.fused_cold_extract_supported(),
+        "readonly_hardlink_objects stores must not use fused global-links extraction"
+    );
+
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"mode-pkg","version":"1.0.0"}"#),
+        ("lib/index.js", b"module.exports = 1;\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let seg = extracted.path.file_name().unwrap().to_str().unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        // World-writable directory fails closed.
+        let lib_dir = extracted.path.join("lib");
+        std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            store
+                .verify_object_dir_deep(&extracted.path, seg)
+                .unwrap()
+                .issue
+                .is_some(),
+            "world-writable subdir must fail StructuralWindow deep verify"
+        );
+        std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Adding group/other exec bit on a non-executable file fails closed.
+        let index_js = lib_dir.join("index.js");
+        let orig_mode = std::fs::symlink_metadata(&index_js)
+            .unwrap()
+            .permissions()
+            .mode();
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(orig_mode | 0o001))
+            .unwrap();
+        assert!(
+            store
+                .verify_object_dir_deep(&extracted.path, seg)
+                .unwrap()
+                .issue
+                .is_some(),
+            "mode-only exec bit tampering must fail StructuralWindow deep verify"
+        );
+    }
+
+    // Strict snapshot with stray `extracted_after_nanos` is invalid.
+    let mut strict_bad = TreeSnapshot::for_object_tree(
+        TreeContentSchema::SequentialV1,
+        &source_object_integrity(&sri),
+        "sha256-0000000000000000000000000000000000000000000000000000000000000000",
+        "sha256-0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    strict_bad.extracted_after_nanos = Some(100);
+    assert!(!strict_bad.is_valid());
+
+    // StructuralWindow snapshot with layout_content_integrity or shallow guard is invalid.
+    let mut sw_bad = TreeSnapshot::for_structural_window(
+        &source_object_integrity(&sri),
+        "sha256-0000000000000000000000000000000000000000000000000000000000000000",
+        100,
+        200,
+    );
+    sw_bad.package_json_size = Some(42);
+    assert!(!sw_bad.is_valid());
 }

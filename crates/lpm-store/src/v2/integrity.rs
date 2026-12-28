@@ -242,6 +242,11 @@ pub(crate) struct TreeSnapshot {
     /// started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cloned_after_nanos: Option<i128>,
+    /// For an object with [`MetadataBasis::StructuralWindow`]: the lower bound
+    /// (Unix nanos) of the extraction time window `[extracted_after_nanos,
+    /// snapshot_captured_at_nanos]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) extracted_after_nanos: Option<i128>,
     #[serde(default, skip_serializing_if = "MetadataBasis::is_strict")]
     pub(crate) metadata_basis: MetadataBasis,
 }
@@ -263,6 +268,14 @@ pub(crate) enum MetadataBasis {
     /// the shallow guard read right after the clone stands for the whole
     /// tree while the package root still matches it.
     ClonePreserved,
+    /// For an object extracted into verified owner-only private staging under
+    /// [`ObjectIntegrityPolicy::Source`]: `metadata_integrity` holds the
+    /// in-memory structural digest (paths, types, sizes, readonly/exec flags)
+    /// derived directly from the verified tar stream, and every entry's on-disk
+    /// timestamps must stay within `[extracted_after_nanos,
+    /// snapshot_captured_at_nanos]` (with `readonly_files` / restored-store
+    /// semantics applied identically to `Strict` during `--deep` / `--force`).
+    StructuralWindow,
 }
 
 impl MetadataBasis {
@@ -295,7 +308,37 @@ impl TreeSnapshot {
             snapshot_captured_at_nanos: None,
             clone_preserved: None,
             cloned_after_nanos: None,
+            extracted_after_nanos: None,
             metadata_basis: MetadataBasis::Strict,
+        }
+    }
+
+    /// The snapshot an object records under [`ObjectIntegrityPolicy::Source`]
+    /// when private-staging extraction skipped per-file `fstat` and per-dir
+    /// `OutputTree::validate` walks.
+    pub(crate) fn for_structural_window(
+        source_content_integrity: &str,
+        structural_digest: &str,
+        extracted_after_nanos: i128,
+        captured_at_nanos: i128,
+    ) -> Self {
+        Self {
+            schema: TreeContentSchema::SequentialV1.snapshot_schema(),
+            content_integrity: source_content_integrity.to_owned(),
+            layout_content_integrity: None,
+            metadata_integrity: structural_digest.to_owned(),
+            metadata_integrity_no_ctime: None,
+            package_dir_mtime_nanos: None,
+            package_dir_ctime_nanos: None,
+            package_json_size: None,
+            package_json_mtime_nanos: None,
+            package_json_ctime_nanos: None,
+            package_dir_entry_count: None,
+            snapshot_captured_at_nanos: Some(captured_at_nanos),
+            clone_preserved: None,
+            cloned_after_nanos: None,
+            extracted_after_nanos: Some(extracted_after_nanos),
+            metadata_basis: MetadataBasis::StructuralWindow,
         }
     }
 
@@ -311,6 +354,20 @@ impl TreeSnapshot {
             &integrities.metadata,
             &integrities.metadata_no_ctime,
         )
+    }
+
+    pub(crate) fn reset_to_strict_metadata(
+        &mut self,
+        metadata: String,
+        metadata_no_ctime: String,
+    ) {
+        self.metadata_integrity = metadata;
+        self.metadata_integrity_no_ctime = Some(metadata_no_ctime);
+        self.metadata_basis = MetadataBasis::Strict;
+        self.extracted_after_nanos = None;
+        self.snapshot_captured_at_nanos = None;
+        self.clone_preserved = None;
+        self.cloned_after_nanos = None;
     }
 
     /// Whether every value is one a store writer produces.
@@ -331,12 +388,30 @@ impl TreeSnapshot {
                 .as_ref()
                 .is_none_or(ClonePreservedDigests::is_valid)
             && match self.metadata_basis {
-                MetadataBasis::Strict => true,
+                MetadataBasis::Strict => self.extracted_after_nanos.is_none(),
                 MetadataBasis::ClonePreserved => {
-                    self.metadata_integrity_no_ctime.is_some()
+                    self.extracted_after_nanos.is_none()
+                        && self.metadata_integrity_no_ctime.is_some()
                         && matches!(
                             (self.cloned_after_nanos, self.snapshot_captured_at_nanos),
                             (Some(cloned_after), Some(cloned_at)) if cloned_after < cloned_at
+                        )
+                }
+                MetadataBasis::StructuralWindow => {
+                    self.schema == TreeContentSchema::SequentialV1.snapshot_schema()
+                        && self.layout_content_integrity.is_none()
+                        && self.metadata_integrity_no_ctime.is_none()
+                        && self.package_dir_mtime_nanos.is_none()
+                        && self.package_dir_ctime_nanos.is_none()
+                        && self.package_json_size.is_none()
+                        && self.package_json_mtime_nanos.is_none()
+                        && self.package_json_ctime_nanos.is_none()
+                        && self.package_dir_entry_count.is_none()
+                        && self.clone_preserved.is_none()
+                        && self.cloned_after_nanos.is_none()
+                        && matches!(
+                            (self.extracted_after_nanos, self.snapshot_captured_at_nanos),
+                            (Some(start), Some(end)) if start <= end
                         )
                 }
             }
@@ -1485,7 +1560,9 @@ pub(crate) fn object_tree_snapshot_matches(
     let Some(snapshot) = read_object_tree_snapshot(dir) else {
         return Ok(false);
     };
-    if snapshot.content_integrity != expected_content_integrity {
+    if snapshot.metadata_basis != MetadataBasis::Strict
+        || snapshot.content_integrity != expected_content_integrity
+    {
         return Ok(false);
     }
     let actual_metadata = compute_tree_metadata_integrity(dir)?;
@@ -1509,7 +1586,9 @@ pub(crate) fn object_tree_snapshot_matches_with_timings(
     timings.snapshot_read_ms = timings
         .snapshot_read_ms
         .saturating_add(snapshot_read_start.elapsed().as_millis());
-    if snapshot.content_integrity != expected_content_integrity {
+    if snapshot.metadata_basis != MetadataBasis::Strict
+        || snapshot.content_integrity != expected_content_integrity
+    {
         timings.snapshot_miss_count = timings.snapshot_miss_count.saturating_add(1);
         return Ok(false);
     }
@@ -1641,7 +1720,7 @@ pub(crate) fn refresh_link_snapshot_shallow_guard_with_guard_best_effort(
     // ctime-free slot, which means something else in a strict snapshot.
     let kept_no_ctime = match snapshot.metadata_basis {
         MetadataBasis::Strict => snapshot.metadata_integrity_no_ctime.as_deref(),
-        MetadataBasis::ClonePreserved => None,
+        MetadataBasis::ClonePreserved | MetadataBasis::StructuralWindow => None,
     };
     let updated = build_tree_snapshot_with_basis(
         snapshot.content_schema(),
@@ -1837,6 +1916,7 @@ fn build_tree_snapshot_with_basis(
         snapshot_captured_at_nanos: captured_at_nanos,
         clone_preserved: None,
         cloned_after_nanos,
+        extracted_after_nanos: None,
         metadata_basis,
     }
 }
