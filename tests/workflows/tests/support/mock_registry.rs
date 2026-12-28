@@ -3599,6 +3599,25 @@ impl MockRegistry {
             .await
     }
 
+    /// Mount a package whose metadata advertises tarballs under `origin` (for
+    /// example, a `RequestGate` fronting this mock server).
+    pub async fn with_package_at_origin(
+        &self,
+        origin: &str,
+        name: &str,
+        version: &str,
+        tarball_bytes: &[u8],
+    ) -> &Self {
+        self.with_package_and_deps_at_origin(
+            origin,
+            name,
+            version,
+            tarball_bytes,
+            serde_json::json!({}),
+        )
+        .await
+    }
+
     /// Mount a package using one manifest-shaped JSON value as both
     /// tarball `package.json` and registry metadata.
     ///
@@ -3711,7 +3730,24 @@ impl MockRegistry {
         tarball_bytes: &[u8],
         dependencies: serde_json::Value,
     ) -> &Self {
-        let tarball_url = self.tarball_url(name, version);
+        let origin = self.url();
+        self.with_package_and_deps_at_origin(&origin, name, version, tarball_bytes, dependencies)
+            .await
+    }
+
+    async fn with_package_and_deps_at_origin(
+        &self,
+        origin: &str,
+        name: &str,
+        version: &str,
+        tarball_bytes: &[u8],
+        dependencies: serde_json::Value,
+    ) -> &Self {
+        let tarball_url = format!(
+            "{}{}",
+            origin.trim_end_matches('/'),
+            Self::tarball_path(name, version)
+        );
 
         // Compute real sha512 integrity for the tarball
         let integrity = compute_integrity(tarball_bytes);

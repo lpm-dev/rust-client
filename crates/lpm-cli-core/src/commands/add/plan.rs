@@ -13,8 +13,14 @@ pub(super) struct SourceContent<'a> {
     pub buyer_alias: Option<&'a str>,
     pub src_to_dest: &'a HashMap<&'a str, &'a str>,
     pub dest_files: &'a HashSet<&'a str>,
-    /// Destinations whose text the answers fill.
-    pub template_destinations: &'a HashSet<String>,
+    /// Per-destination `(buyer_alias_prefix, slot_root_prefix)` when rules
+    /// fan out across multiple slots.
+    pub dest_buyer_aliases: Option<&'a HashMap<&'a str, (&'a str, &'a str)>>,
+    /// Project-relative prefix of unslotted files (e.g. `"components/"`) when a
+    /// package mixes slotted and unslotted rules.
+    pub unslotted_dest_prefix: Option<&'a str>,
+    /// Fallback multi-prefix rewriter for external imports matching slot aliases.
+    pub fallback_prefix_rewriter: Option<&'a crate::import_rewriter::CompiledPrefixRewriter>,
     pub selection: Option<&'a lpm_source_config::Selection<'a>>,
 }
 
@@ -24,17 +30,16 @@ impl SourceContent<'_> {
         source: &Path,
         source_relative: &str,
         destination_relative: &str,
+        is_template: bool,
         external_imports: &mut HashSet<String>,
     ) -> Result<Option<String>, LpmError> {
-        if let Some(selection) = self.selection
-            && self.template_destinations.contains(destination_relative)
-        {
+        if is_template && let Some(selection) = self.selection {
             return self.fill_template(source, source_relative, destination_relative, selection);
         }
         let content = super::source::read_runtime_source_text(source)?;
         let rewritten = content.as_deref().and_then(|text| {
             if self.configured {
-                crate::import_rewriter::rewrite_imports_indexed(
+                crate::import_rewriter::rewrite_imports_indexed_slotted(
                     text,
                     source_relative,
                     destination_relative,
@@ -42,6 +47,9 @@ impl SourceContent<'_> {
                     self.buyer_alias,
                     self.src_to_dest,
                     self.dest_files,
+                    self.dest_buyer_aliases,
+                    self.unslotted_dest_prefix,
+                    self.fallback_prefix_rewriter,
                 )
             } else {
                 crate::import_rewriter::rewrite_imports_indexed_collecting_bare(
@@ -74,7 +82,7 @@ impl SourceContent<'_> {
         };
         let rewritten = super::source::is_runtime_source_text_file(source)
             .then(|| {
-                crate::import_rewriter::rewrite_imports_indexed(
+                crate::import_rewriter::rewrite_imports_indexed_slotted(
                     &text,
                     source_relative,
                     destination_relative,
@@ -82,6 +90,9 @@ impl SourceContent<'_> {
                     self.buyer_alias,
                     self.src_to_dest,
                     self.dest_files,
+                    self.dest_buyer_aliases,
+                    self.unslotted_dest_prefix,
+                    self.fallback_prefix_rewriter,
                 )
             })
             .flatten();
@@ -194,7 +205,7 @@ pub(super) fn stale_dependency_candidates(
         .collect()
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct RemovedDependency {
     pub name: String,
     pub section: String,

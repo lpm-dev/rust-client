@@ -192,7 +192,11 @@ pub(super) fn handle_file_conflict(
         return Ok(ConflictAction::Unchanged);
     }
 
-    if yes || json_output || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+    if yes
+        || json_output
+        || !std::io::IsTerminal::is_terminal(&std::io::stdin())
+        || !std::io::IsTerminal::is_terminal(&std::io::stderr())
+    {
         return Ok(ConflictAction::Skip);
     }
 

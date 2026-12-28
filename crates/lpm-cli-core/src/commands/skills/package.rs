@@ -66,6 +66,116 @@ pub(super) enum PackageManifestStatus {
 pub(crate) struct PackageSkillsResult {
     pub installed: usize,
     pub directory: PathBuf,
+    pub rollback: MaterializedSkillsRollback,
+}
+
+struct PreviousMaterializedSkills {
+    manifest_bytes: Vec<u8>,
+    skills: Vec<(String, String)>,
+}
+
+/// Restores a package skill directory to its exact pre-`materialize` state
+/// when an enclosing batch transaction rolls back, preserving concurrent
+/// edits or additions made after `materialize` finished.
+pub(crate) struct MaterializedSkillsRollback {
+    project_dir: PathBuf,
+    package: String,
+    previous: Option<PreviousMaterializedSkills>,
+    written_manifest_bytes: Vec<u8>,
+}
+
+impl MaterializedSkillsRollback {
+    pub(crate) fn restore(self) {
+        let Ok(_lock) = acquire_mutation_lock(&self.project_dir) else {
+            return;
+        };
+        let root = self.project_dir.join(".lpm").join("skills");
+        let Ok(Some(canonical_root)) = super::path_security::canonicalize_contained_directory(
+            &self.project_dir,
+            &root,
+            "package skill storage",
+        ) else {
+            return;
+        };
+        let target = canonical_root.join(&self.package);
+        self.restore_locked(&canonical_root, &target);
+    }
+
+    fn is_unmodified_target(&self, dir: &Path) -> bool {
+        read_intact_set_with_manifest_bytes(dir, &self.package, false)
+            .is_some_and(|set| set.manifest_bytes == self.written_manifest_bytes)
+    }
+
+    fn restore_locked(&self, root: &Path, target: &Path) {
+        // Stage previous files BEFORE verifying `target` so the intactness
+        // check happens immediately before the atomic directory swap.
+        let staged = if let Some(prev) = &self.previous {
+            let Ok(staging) = tempfile::Builder::new()
+                .prefix(".package-skills-rollback-")
+                .tempdir_in(root)
+            else {
+                return;
+            };
+            for (name, content) in &prev.skills {
+                if std::fs::write(
+                    staging.path().join(format!("{name}.md")),
+                    content.as_bytes(),
+                )
+                .is_err()
+                {
+                    return;
+                }
+            }
+            if std::fs::write(staging.path().join(MANIFEST_FILE), &prev.manifest_bytes).is_err() {
+                return;
+            }
+            Some(staging)
+        } else {
+            None
+        };
+
+        if !self.is_unmodified_target(target) {
+            return;
+        }
+
+        let Ok(backup_root) = tempfile::Builder::new()
+            .prefix(".package-skills-rollback-backup-")
+            .tempdir_in(root)
+        else {
+            return;
+        };
+        let backup = backup_root.path().join("current");
+        if std::fs::rename(target, &backup).is_err() {
+            return;
+        }
+        // Re-verify the quarantined directory after rename so a concurrent file
+        // created right before rename is never deleted.
+        if !self.is_unmodified_target(&backup) {
+            if let Err(restore_error) = std::fs::rename(&backup, target) {
+                let retained = backup_root.keep();
+                tracing::warn!(
+                    "failed to restore concurrently modified package skills ({restore_error}); quarantined files remain in {}",
+                    retained.join("current").display()
+                );
+            }
+            return;
+        }
+
+        let Some(staging) = staged else {
+            return;
+        };
+        let staging_path = staging.keep();
+        if std::fs::rename(&staging_path, target).is_err() {
+            if let Err(restore_error) = std::fs::rename(&backup, target) {
+                let retained = backup_root.keep();
+                tracing::warn!(
+                    "failed to restore package skills after rollback swap failure ({restore_error}); quarantined files remain in {}",
+                    retained.join("current").display()
+                );
+            }
+            let _ = std::fs::remove_dir_all(&staging_path);
+        }
+    }
 }
 
 pub(crate) fn materialize(
@@ -82,11 +192,14 @@ pub(crate) fn materialize(
     let directories_answered = directories;
     let directories = validated_directories(directories)?;
     let directory_count = directories.len();
-    let root = project_dir.join(".lpm").join("skills");
-    super::path_security::ensure_contained_directory(project_dir, &root, "package skill storage")?;
+    let root = super::path_security::ensure_contained_directory(
+        project_dir,
+        &project_dir.join(".lpm").join("skills"),
+        "package skill storage",
+    )?;
     let target = root.join(&package);
     let had_previous = match std::fs::symlink_metadata(&target) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+        Ok(metadata) if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() => {
             return Err(LpmError::Skills(format!(
                 "refusing to replace package skill path that is not a regular directory: {}",
                 target.display()
@@ -97,15 +210,25 @@ pub(crate) fn materialize(
         Err(error) => return Err(LpmError::Io(error)),
     };
 
-    let previous = had_previous
-        .then(|| materialized_directory_manifest(&target, &package))
+    let previous_intact = had_previous
+        .then(|| read_intact_set_with_manifest_bytes(&target, &package, true))
         .flatten();
-    if had_previous && previous.is_none() {
+    if had_previous && previous_intact.is_none() {
         return Err(LpmError::Skills(format!(
             "package skills contain local changes or an invalid manifest: {}. Back up and move this directory before retrying",
             target.display()
         )));
     }
+    let (previous_origin, previous_snapshot) = match previous_intact {
+        Some(set) => (
+            set.manifest.origin,
+            Some(PreviousMaterializedSkills {
+                manifest_bytes: set.manifest_bytes,
+                skills: set.documents,
+            }),
+        ),
+        None => (SetOrigin::default(), None),
+    };
 
     let staging = tempfile::Builder::new()
         .prefix(".package-skills-stage-")
@@ -113,11 +236,24 @@ pub(crate) fn materialize(
         .map_err(LpmError::Io)?;
     let mut manifest_skills = BTreeMap::new();
     for entry in &entries {
-        std::fs::write(
-            staging.path().join(format!("{}.md", entry.name)),
-            entry.content.as_bytes(),
-        )?;
-        manifest_skills.insert(entry.name.to_string(), digest(entry.content.as_bytes()));
+        let bytes = entry.content.as_bytes();
+        let staged_file = staging.path().join(format!("{}.md", entry.name));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged_file)
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    LpmError::Registry(format!(
+                        "registry returned colliding package skill name: {}",
+                        entry.name
+                    ))
+                } else {
+                    LpmError::Io(error)
+                }
+            })?;
+        std::io::Write::write_all(&mut file, bytes)?;
+        manifest_skills.insert(entry.name.to_string(), digest(bytes));
     }
     let manifest = PackageSkillsManifest {
         schema_version: MANIFEST_VERSION,
@@ -125,7 +261,7 @@ pub(crate) fn materialize(
         version: version.map(str::to_string),
         skills: manifest_skills,
         directories,
-        origin: previous.map_or_else(SetOrigin::default, |previous| previous.origin),
+        origin: previous_origin,
     };
     let record = version.map(|version| {
         let approvals = super::reviews::Approvals {
@@ -151,7 +287,13 @@ pub(crate) fn materialize(
         )))
     })?;
     manifest_content.push(b'\n');
-    std::fs::write(staging.path().join(MANIFEST_FILE), manifest_content)?;
+    if manifest_content.len() as u64 > MAX_MANIFEST_SIZE {
+        return Err(LpmError::Skills(format!(
+            "package skill manifest exceeds the {MAX_MANIFEST_SIZE}-byte limit ({} bytes)",
+            manifest_content.len()
+        )));
+    }
+    std::fs::write(staging.path().join(MANIFEST_FILE), &manifest_content)?;
 
     let backup_root = tempfile::Builder::new()
         .prefix(".package-skills-backup-")
@@ -160,6 +302,25 @@ pub(crate) fn materialize(
     let backup = backup_root.path().join("previous");
     if had_previous {
         std::fs::rename(&target, &backup)?;
+        // Re-verify the quarantined previous directory after rename so a
+        // concurrent user file created during staging is never discarded.
+        let still_matches_previous = previous_snapshot.as_ref().is_some_and(|prev| {
+            read_intact_set_with_manifest_bytes(&backup, &manifest.package, false)
+                .is_some_and(|set| set.manifest_bytes == prev.manifest_bytes)
+        });
+        if !still_matches_previous {
+            if let Err(restore_error) = std::fs::rename(&backup, &target) {
+                let retained_backup = backup_root.keep();
+                return Err(LpmError::Skills(format!(
+                    "package skills changed during update and could not be restored ({restore_error}); previous files remain in {}",
+                    retained_backup.join("previous").display()
+                )));
+            }
+            return Err(LpmError::Skills(format!(
+                "package skills contain local changes or changed during update: {}. Back up and move this directory before retrying",
+                target.display()
+            )));
+        }
     }
     let staging_path = staging.keep();
     if let Err(error) = std::fs::rename(&staging_path, &target) {
@@ -177,13 +338,27 @@ pub(crate) fn materialize(
         let _ = std::fs::remove_dir_all(&staging_path);
         return Err(LpmError::Io(error));
     }
-    if let Some((package, version, approvals)) = record {
-        super::reviews::write(&package, &version, approvals)?;
+    let logical_directory = project_dir
+        .join(".lpm")
+        .join("skills")
+        .join(&manifest.package);
+    let rollback = MaterializedSkillsRollback {
+        project_dir: project_dir.to_path_buf(),
+        package: manifest.package,
+        previous: previous_snapshot,
+        written_manifest_bytes: manifest_content,
+    };
+    if let Some((package, version, approvals)) = record
+        && let Err(error) = super::reviews::write(&package, &version, approvals)
+    {
+        rollback.restore_locked(&root, &target);
+        return Err(error);
     }
 
     Ok(PackageSkillsResult {
         installed: entries.len() + directory_count,
-        directory: target,
+        directory: logical_directory,
+        rollback,
     })
 }
 
@@ -206,6 +381,12 @@ pub(crate) fn mark_added(project_dir: &Path, package: &str) -> Result<(), LpmErr
         )))
     })?;
     content.push(b'\n');
+    if content.len() as u64 > MAX_MANIFEST_SIZE {
+        return Err(LpmError::Skills(format!(
+            "package skill manifest exceeds the {MAX_MANIFEST_SIZE}-byte limit ({} bytes)",
+            content.len()
+        )));
+    }
     lpm_common::write_file_atomic(&directory.join(MANIFEST_FILE), content)?;
     Ok(())
 }
@@ -392,27 +573,26 @@ pub(crate) fn remove(project_dir: &Path, package: &str) -> Result<u64, LpmError>
 }
 
 pub(super) fn read_manifest(directory: &Path, expected_package: &str) -> PackageManifestStatus {
+    read_manifest_with_bytes(directory, expected_package).0
+}
+
+fn read_manifest_with_bytes(
+    directory: &Path,
+    expected_package: &str,
+) -> (PackageManifestStatus, Option<Vec<u8>>) {
     let path = directory.join(MANIFEST_FILE);
-    let metadata = match std::fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return PackageManifestStatus::Missing;
-        }
-        Err(_) => return PackageManifestStatus::Invalid,
-    };
-    if lpm_common::is_symlink_or_junction(&metadata)
-        || !metadata.is_file()
-        || metadata.len() > MAX_MANIFEST_SIZE
-        || PackageName::parse(&format!("@lpm.dev/{expected_package}")).is_err()
-    {
-        return PackageManifestStatus::Invalid;
+    if PackageName::parse(&format!("@lpm.dev/{expected_package}")).is_err() {
+        return (PackageManifestStatus::Invalid, None);
     }
-    let content = match lpm_common::read_text_file_capped(&path, MAX_MANIFEST_SIZE) {
+    let content = match lpm_common::read_text_file_capped_nofollow(&path, MAX_MANIFEST_SIZE) {
         Ok(content) => content,
-        Err(_) => return PackageManifestStatus::Invalid,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => {
+            return (PackageManifestStatus::Missing, None);
+        }
+        Err(_) => return (PackageManifestStatus::Invalid, None),
     };
     let Ok(manifest) = serde_json::from_str::<PackageSkillsManifest>(&content) else {
-        return PackageManifestStatus::Invalid;
+        return (PackageManifestStatus::Invalid, None);
     };
     if manifest.schema_version == MANIFEST_VERSION
         && manifest.package == expected_package
@@ -425,9 +605,12 @@ pub(super) fn read_manifest(directory: &Path, expected_package: &str) -> Package
             .iter()
             .all(|(name, digest)| lpm_skill::is_skill_name(name) && is_files_digest(digest))
     {
-        PackageManifestStatus::Valid(manifest)
+        (
+            PackageManifestStatus::Valid(manifest),
+            Some(content.into_bytes()),
+        )
     } else {
-        PackageManifestStatus::Invalid
+        (PackageManifestStatus::Invalid, None)
     }
 }
 
@@ -593,6 +776,12 @@ pub(crate) fn materialized_set(directory: &Path) -> Option<MaterializedSet> {
     })
 }
 
+struct IntactSkillSet {
+    manifest: PackageSkillsManifest,
+    manifest_bytes: Vec<u8>,
+    documents: Vec<(String, String)>,
+}
+
 /// The manifest of the intact set at `directory`, with each skill's name
 /// and, when `keep_documents`, its document.
 fn read_intact_set(
@@ -600,13 +789,24 @@ fn read_intact_set(
     package: &str,
     keep_documents: bool,
 ) -> Option<(PackageSkillsManifest, Vec<(String, String)>)> {
+    read_intact_set_with_manifest_bytes(directory, package, keep_documents)
+        .map(|set| (set.manifest, set.documents))
+}
+
+fn read_intact_set_with_manifest_bytes(
+    directory: &Path,
+    package: &str,
+    keep_documents: bool,
+) -> Option<IntactSkillSet> {
     let Ok(metadata) = std::fs::symlink_metadata(directory) else {
         return None;
     };
     if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
         return None;
     }
-    let PackageManifestStatus::Valid(manifest) = read_manifest(directory, package) else {
+    let (PackageManifestStatus::Valid(manifest), Some(manifest_bytes)) =
+        read_manifest_with_bytes(directory, package)
+    else {
         return None;
     };
     let Ok(entries) = std::fs::read_dir(directory) else {
@@ -623,18 +823,13 @@ fn read_intact_set(
             continue;
         }
         let path = entry.path();
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-            return None;
-        };
-        if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_file() {
-            return None;
-        }
         if path.extension().is_none_or(|extension| extension != "md") {
             return None;
         }
         let skill_name = path.file_stem().and_then(|name| name.to_str())?;
         let expected_digest = manifest.skills.get(skill_name)?;
-        let Ok(content) = lpm_common::read_text_file_capped(&path, MAX_MATERIALIZED_SKILL_SIZE)
+        let Ok(content) =
+            lpm_common::read_text_file_capped_nofollow(&path, MAX_MATERIALIZED_SKILL_SIZE)
         else {
             return None;
         };
@@ -647,7 +842,11 @@ fn read_intact_set(
         }
     }
     documents.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-    (seen.len() == manifest.skills.len()).then_some((manifest, documents))
+    (seen.len() == manifest.skills.len()).then_some(IntactSkillSet {
+        manifest,
+        manifest_bytes,
+        documents,
+    })
 }
 
 struct ValidatedEntry<'a> {
@@ -658,6 +857,7 @@ struct ValidatedEntry<'a> {
 
 fn validated_entries(skills: &[Skill]) -> Result<Vec<ValidatedEntry<'_>>, LpmError> {
     let mut seen = BTreeSet::new();
+    let mut seen_folded = BTreeSet::new();
     let mut entries = Vec::with_capacity(skills.len());
     for skill in skills {
         if !lpm_common::is_safe_skill_name(&skill.name) {
@@ -666,13 +866,21 @@ fn validated_entries(skills: &[Skill]) -> Result<Vec<ValidatedEntry<'_>>, LpmErr
                 skill.name
             )));
         }
-        if !seen.insert(skill.name.as_str()) {
+        let folded = lpm_common::names::fold_name(&skill.name).to_ascii_lowercase();
+        if !seen.insert(skill.name.as_str()) || !seen_folded.insert(folded) {
             return Err(LpmError::Registry(format!(
                 "registry returned duplicate package skill name: {}",
                 skill.name
             )));
         }
         let content = materialized_content(skill)?;
+        if content.len() as u64 > MAX_MATERIALIZED_SKILL_SIZE {
+            return Err(LpmError::Skills(format!(
+                "package skill '{}' exceeds the {MAX_MATERIALIZED_SKILL_SIZE}-byte limit ({} bytes)",
+                skill.name,
+                content.len()
+            )));
+        }
         entries.push(ValidatedEntry {
             name: skill.name.as_str(),
             content,
@@ -1114,5 +1322,117 @@ mod tests {
 
         assert!(removed > 0);
         assert!(!project.path().join(".lpm/skills/owner.package").exists());
+    }
+
+    #[test]
+    fn materialized_skills_rollback_restores_previous_version_and_preserves_concurrent_user_files()
+    {
+        let _lpm_home = isolated_lpm_home();
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().join(".lpm/skills/owner.package");
+
+        // Fresh materialization rolls back by removing the new skill dir.
+        let r1 = materialize(
+            project.path(),
+            "owner.package",
+            Some("1.0.0"),
+            &[skill("guide", "v1 content")],
+            &[],
+        )
+        .unwrap();
+        r1.rollback.restore();
+        assert!(!dir.exists());
+
+        // Upgrade materialization (v1 -> v2) rolls back cleanly to v1.
+        materialize(
+            project.path(),
+            "owner.package",
+            Some("1.0.0"),
+            &[skill("guide", "v1 content")],
+            &[],
+        )
+        .unwrap();
+        let r2 = materialize(
+            project.path(),
+            "owner.package",
+            Some("2.0.0"),
+            &[skill("guide", "v2 content")],
+            &[],
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(dir.join("guide.md"))
+                .unwrap()
+                .contains("v2 content")
+        );
+        r2.rollback.restore();
+        assert!(
+            std::fs::read_to_string(dir.join("guide.md"))
+                .unwrap()
+                .contains("v1 content")
+        );
+
+        // Concurrent user file added after materialize is preserved on rollback.
+        let r3 = materialize(
+            project.path(),
+            "owner.package",
+            Some("2.0.0"),
+            &[skill("guide", "v2 content")],
+            &[],
+        )
+        .unwrap();
+        std::fs::write(dir.join("local.md"), "user notes").unwrap();
+        r3.rollback.restore();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("local.md")).unwrap(),
+            "user notes"
+        );
+
+        // Oversized (> 1 MiB) skill is rejected cleanly before writing.
+        let large_project = tempfile::tempdir().unwrap();
+        let large_dir = large_project.path().join(".lpm/skills/owner.large");
+        let big_body = "x".repeat(MAX_MATERIALIZED_SKILL_SIZE as usize + 64);
+        assert!(
+            materialize(
+                large_project.path(),
+                "owner.large",
+                Some("1.0.0"),
+                &[skill("guide", &big_body)],
+                &[],
+            )
+            .is_err()
+        );
+        assert!(!large_dir.exists());
+
+        // Oversized (> 64 KiB) skill manifest is rejected cleanly before publishing.
+        let many_skills: Vec<Skill> = (0..900)
+            .map(|i| skill(&format!("skill-{i:04}"), "short body"))
+            .collect();
+        let many_dir = large_project.path().join(".lpm/skills/owner.many");
+        assert!(
+            materialize(
+                large_project.path(),
+                "owner.many",
+                Some("1.0.0"),
+                &many_skills,
+                &[],
+            )
+            .is_err()
+        );
+        assert!(!many_dir.exists());
+
+        // Case-colliding skill names are rejected before staging.
+        let collide_dir = large_project.path().join(".lpm/skills/owner.collide");
+        assert!(
+            materialize(
+                large_project.path(),
+                "owner.collide",
+                Some("1.0.0"),
+                &[skill("Guide", "first"), skill("guide", "second")],
+                &[],
+            )
+            .is_err()
+        );
+        assert!(!collide_dir.exists());
     }
 }

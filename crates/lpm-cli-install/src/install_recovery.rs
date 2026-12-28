@@ -293,7 +293,7 @@ impl Recovery {
             if record.schema_version != 1
                 || name != OsStr::new(&record.name())
                 || record.written.is_empty()
-                || record.written.len() > 32
+                || record.written.len() > 256
                 || record.original.len() as u64 > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
             {
                 return Err(invalid("invalid install recovery record"));
@@ -487,7 +487,7 @@ impl Recovery {
             .ok_or_else(|| invalid("missing install recovery record"))?;
         let fingerprint = digest(contents);
         if !record.written.contains(&fingerprint) {
-            if record.written.len() >= 32 {
+            if record.written.len() >= 256 {
                 return Err(invalid("too many staged manifest revisions"));
             }
             record.written.push(fingerprint);
@@ -559,7 +559,7 @@ pub fn may_restore(path: &Path) -> bool {
                     recovery
                         .sources
                         .as_ref()
-                        .is_some_and(|sources| sources.contains(relative))
+                        .is_some_and(|sources| sources.contains(&recovery.root, relative))
                 })
             {
                 return false;
@@ -1154,5 +1154,35 @@ mod tests {
         .await
         .expect("with --force, missing package.json recovery entry should clear cleanly");
         assert!(!pending(&root));
+    }
+
+    #[tokio::test]
+    async fn may_restore_blocks_transaction_fallback_for_parent_directory_and_filename_case_aliases()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root_canonical = dir.path().canonicalize().unwrap();
+        if !lpm_common::project_git::directory_ignores_case(&root_canonical) {
+            return;
+        }
+        let ui = root_canonical.join("src/ui");
+        std::fs::create_dir_all(&ui).unwrap();
+        let file = ui.join("Foo.tsx");
+        std::fs::write(&file, b"orig").unwrap();
+
+        let root_dir =
+            Dir::open_ambient_dir(&root_canonical, cap_std::ambient_authority()).unwrap();
+        let _ = scope(&root_canonical, root_dir, async {
+            enable_source_recovery();
+            // Remove through a parent-directory case alias (`src/UI/Foo.tsx`).
+            remove_source(&root_canonical.join("src/UI/Foo.tsx")).unwrap();
+            // `may_restore` canonicalizes `src/UI` -> `src/ui`, and must still
+            // see that `Sources` owns both the canonical parent and filename alias.
+            assert!(!may_restore(&root_canonical.join("src/ui/Foo.tsx")));
+            assert!(!may_restore(&root_canonical.join("src/UI/Foo.tsx")));
+            assert!(!may_restore(&root_canonical.join("src/ui/foo.tsx")));
+            Err::<(), LpmError>(LpmError::Registry("abort to restore".into()))
+        })
+        .await;
+        assert_eq!(std::fs::read(&file).unwrap(), b"orig");
     }
 }

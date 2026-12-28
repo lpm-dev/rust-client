@@ -231,6 +231,17 @@ fn lpm_toml_schema_accepts_valid_config_and_rejects_unknown_keys() {
         "prefer-offline": true,
         "resolution-mode": "HIGHEST",
         "pm-on-fail": "WARN",
+        "add": {
+            "paths": {
+                "ui": "src/components/ui",
+                "components": "src/components",
+                "hooks": "src/hooks",
+                "lib": "src/lib",
+                "utils": "src/lib",
+                "styles": "src/styles",
+                "root": "."
+            }
+        },
         "workspace": {
             "concurrency": 4,
             "changed-files-ignore-pattern": ["**/README.md"],
@@ -289,6 +300,9 @@ fn lpm_toml_schema_accepts_valid_config_and_rejects_unknown_keys() {
         serde_json::json!({ "linker": "isolated" }),
         serde_json::json!({ "workspace": { "concurency": 4 } }),
         serde_json::json!({ "sandbox": { "unknown": true } }),
+        serde_json::json!({ "add": { "unknown": {} } }),
+        serde_json::json!({ "add": { "paths": { "unknown": "src/x" } } }),
+        serde_json::json!({ "add": { "paths": { "ui": 123 } } }),
         serde_json::json!({ "pm-on-fail": "download" }),
     ] {
         assert!(

@@ -2926,20 +2926,63 @@ fn upgrade_interactive_flag_conflicts_with_yes_and_major() {
 }
 
 #[test]
-fn add_package_manager_flag_accepts_only_known_package_managers() {
-    let cli = Cli::try_parse_from(["lpm", "add", "@lpm.dev/acme.button", "--pm", "auto"]).unwrap();
+fn add_rejects_removed_pm_flag() {
+    let error = match Cli::try_parse_from(["lpm", "add", "@lpm.dev/acme.button", "--pm", "npm"]) {
+        Ok(_) => panic!("`--pm` must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+}
+
+#[test]
+fn add_accepts_shadcn_from_and_allow_registry_env_flags() {
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "add",
+        "--shadcn",
+        "--allow-registry-env",
+        "ui.acme.com:ACME_TOKEN",
+        "button",
+        "dialog",
+    ])
+    .unwrap();
     match cli.command.expect("test parse missing subcommand") {
         Commands::Add(args) => {
-            assert_eq!(args.pm, crate::commands::add::PackageManagerChoice::Auto);
+            assert!(args.shadcn);
+            assert_eq!(args.from, crate::commands::add::AddSourceOrigin::Auto);
+            assert_eq!(args.allow_registry_env, vec!["ui.acme.com:ACME_TOKEN"]);
+            assert_eq!(args.packages, vec!["button", "dialog"]);
         }
         _ => panic!("expected Add command"),
     }
 
-    let error = match Cli::try_parse_from(["lpm", "add", "@lpm.dev/acme.button", "--pm", "deno"]) {
-        Ok(_) => panic!("`--pm deno` must be rejected"),
-        Err(error) => error,
-    };
-    assert_eq!(error.kind(), clap::error::ErrorKind::InvalidValue);
+    let conflict = Cli::try_parse_from(["lpm", "add", "--shadcn", "--from", "npm", "button"]);
+    assert!(conflict.is_err());
+}
+
+#[test]
+fn add_accepts_multiple_package_targets_in_order() {
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "add",
+        "@lpm.dev/acme.button",
+        "@lpm.dev/acme.card",
+        "react",
+    ])
+    .unwrap();
+    match cli.command.expect("test parse missing subcommand") {
+        Commands::Add(args) => {
+            assert_eq!(
+                args.packages,
+                vec![
+                    "@lpm.dev/acme.button".to_string(),
+                    "@lpm.dev/acme.card".to_string(),
+                    "react".to_string(),
+                ]
+            );
+        }
+        _ => panic!("expected Add command"),
+    }
 }
 
 #[test]

@@ -1885,3 +1885,186 @@ async fn outdated_names_the_npmrc_tls_settings_once_in_human_output_and_never_in
         );
     }
 }
+
+#[tokio::test]
+async fn outdated_sources_reports_native_version_drift_and_shadcn_digest_drift_with_json_snapshot()
+{
+    let mock = MockRegistry::start().await;
+    let pkg = "@lpm.dev/acme.widget";
+    let make_src_tarball = |version: &str, body: &[u8]| {
+        let pkg_json = serde_json::json!({
+            "name": pkg,
+            "version": version,
+            "main": "index.js",
+        });
+        let cfg = serde_json::to_vec_pretty(&serde_json::json!({
+            "ecosystem": "js",
+            "files": [{"src": "widget.ts", "dest": "widget.ts"}]
+        }))
+        .unwrap();
+        support::mock_registry::make_tarball_from_pkg_json(
+            pkg_json,
+            &[("lpm.config.json", &cfg), ("widget.ts", body)],
+        )
+    };
+    let tb1 = make_src_tarball("1.0.0", b"export const v = 1;\n");
+    let tb2 = make_src_tarball("1.2.0", b"export const v = 2;\n");
+    let meta = serde_json::json!({
+        "name": pkg,
+        "dist-tags": { "latest": "1.2.0" },
+        "versions": {
+            "1.0.0": {
+                "name": pkg,
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": format!("{}{}", mock.url(), MockRegistry::tarball_path(pkg, "1.0.0")),
+                    "integrity": support::mock_registry::compute_integrity(&tb1),
+                }
+            },
+            "1.2.0": {
+                "name": pkg,
+                "version": "1.2.0",
+                "dist": {
+                    "tarball": format!("{}{}", mock.url(), MockRegistry::tarball_path(pkg, "1.2.0")),
+                    "integrity": support::mock_registry::compute_integrity(&tb2),
+                }
+            }
+        }
+    });
+    mock.with_package_metadata_and_tarballs(pkg, meta, &[("1.0.0", tb1), ("1.2.0", tb2)])
+        .await;
+
+    let shadcn_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/r/badge.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+            "name": "badge",
+            "type": "registry:ui",
+            "files": [{
+                "path": "registry/new-york-v4/ui/badge.tsx",
+                "type": "registry:ui",
+                "content": "export const Badge = () => 'v1';\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let project = TempProject::empty(r#"{"name":"outdated-sources-host","version":"1.0.0"}"#);
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"~/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        &serde_json::to_string_pretty(&serde_json::json!({
+            "$schema": "https://ui.shadcn.com/schema.json",
+            "style": "new-york",
+            "tsx": true,
+            "aliases": {
+                "components": "~/components",
+                "utils": "~/lib/utils",
+                "ui": "~/components/ui",
+                "lib": "~/lib",
+                "hooks": "~/hooks"
+            },
+            "registries": {
+                "@kit": format!("{}/r/{{name}}.json", shadcn_server.uri())
+            }
+        }))
+        .unwrap(),
+    );
+
+    // Install native package at 1.0.0 (while 1.2.0 is latest) and shadcn @kit/badge at v1.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@1.0.0"),
+            "--path",
+            "src/components",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "@kit/badge",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    // Update the shadcn server response in place so the recorded source URL returns v2.
+    shadcn_server.reset().await;
+    Mock::given(method("GET"))
+        .and(path("/r/badge.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "$schema": "https://ui.shadcn.com/schema/registry-item.json",
+            "name": "badge",
+            "type": "registry:ui",
+            "files": [{
+                "path": "registry/new-york-v4/ui/badge.tsx",
+                "type": "registry:ui",
+                "content": "export const Badge = () => 'v2-changed';\n"
+            }]
+        })))
+        .mount(&shadcn_server)
+        .await;
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(["outdated", "--sources", "--json"])
+        .output()
+        .expect("run lpm outdated --sources --json");
+    assert!(
+        out.status.success(),
+        "outdated --sources failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("valid outdated --sources JSON");
+    assert_eq!(envelope["success"], true);
+    assert_eq!(envelope["count"], 2);
+    assert_eq!(envelope["outdated_count"], 2, "{envelope:#}");
+
+    insta::with_settings!({
+        filters => vec![
+            (r"sha256-[0-9a-f]{64}", "sha256-<DIGEST>"),
+            (r"sha256-[0-9a-f]{12}", "sha256-<SHORT>"),
+        ]
+    }, {
+        insta::assert_json_snapshot!(envelope, @r###"
+        {
+          "schema_version": 2,
+          "success": true,
+          "sources": [
+            {
+              "name": "@kit/badge",
+              "kind": "shadcn",
+              "current": "sha256-<SHORT>",
+              "latest": "sha256-<SHORT>",
+              "outdated": true,
+              "transitive": false,
+              "current_digest": "sha256-<DIGEST>",
+              "latest_digest": "sha256-<DIGEST>"
+            },
+            {
+              "name": "@lpm.dev/acme.widget",
+              "kind": "package",
+              "current": "1.0.0",
+              "latest": "1.2.0",
+              "outdated": true,
+              "transitive": false
+            }
+          ],
+          "count": 2,
+          "outdated_count": 2
+        }
+        "###);
+    });
+}

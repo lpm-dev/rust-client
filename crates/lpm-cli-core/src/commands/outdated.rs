@@ -56,6 +56,17 @@ struct OutdatedResult {
     outdated: bool,
 }
 
+pub(super) struct OutdatedSourceResult {
+    pub(super) name: String,
+    pub(super) kind: &'static str,
+    pub(super) current: String,
+    pub(super) latest: String,
+    pub(super) current_digest: Option<String>,
+    pub(super) latest_digest: Option<String>,
+    pub(super) outdated: bool,
+    pub(super) transitive: bool,
+}
+
 struct LookupFailure {
     name: String,
     section: &'static str,
@@ -64,6 +75,410 @@ struct LookupFailure {
 }
 
 type LookupOutcome = Result<OutdatedResult, LookupFailure>;
+
+/// Check tracked source packages and shadcn items in `lpm-sources.json` for upstream updates.
+pub async fn run_sources(
+    client: &RegistryClient,
+    project_dir: &Path,
+    json_output: bool,
+) -> Result<(), LpmError> {
+    let (state, _) = crate::added_sources_state::load_state_with_snapshot(project_dir)?;
+    let packages = state.packages;
+    if packages.is_empty() {
+        if json_output {
+            let stdout = std::io::stdout();
+            let mut stdout = stdout.lock();
+            json::write_sources(&mut stdout, &[], &[])
+                .map_err(|e| crate::output::json_output_error(e, "failed to format JSON"))?;
+            use std::io::Write as _;
+            stdout.write_all(b"\n").map_err(LpmError::Io)?;
+        } else {
+            install_ui::warn("No tracked source packages in lpm-sources.json");
+        }
+        return Ok(());
+    }
+
+    let route_table = lpm_registry::RouteTable::from_env_and_filesystem(project_dir)?;
+    let release_age_policy = crate::release_age_selection::resolver_policy_for_project(
+        project_dir,
+        None,
+        false,
+        json_output,
+    )?;
+    let (components_json, components_warnings) =
+        crate::commands::add::slots::load_components_json_for_paths(project_dir);
+    if !json_output && let Some(warning) = &components_warnings {
+        install_ui::warn_untrusted(warning);
+    }
+    let has_shadcn = packages
+        .values()
+        .any(|r| r.source.as_ref().is_some_and(|s| s.kind == "shadcn"));
+    let shadcn_http = if has_shadcn {
+        Some(crate::commands::add::shadcn::fetch::ShadcnHttpClient::new()?)
+    } else {
+        None
+    };
+    let mut env_trust = if has_shadcn {
+        let allowed_lpm_origins =
+            crate::commands::add::shadcn::configured_lpm_origins(client.base_url());
+        Some(crate::commands::add::shadcn::RegistryEnvTrust::load(
+            project_dir,
+            &[],
+            allowed_lpm_origins,
+            true,
+            json_output,
+            false,
+            true,
+        )?)
+    } else {
+        None
+    };
+
+    enum SourceNativeRoute {
+        Lpm,
+        Npm(lpm_registry::UpstreamRoute),
+    }
+
+    struct NativeSourceCheck {
+        name: String,
+        current_ver: Option<String>,
+        transitive: bool,
+        route: SourceNativeRoute,
+    }
+
+    struct ShadcnSourceCheck {
+        name: String,
+        origin: crate::added_sources_state::AddedSourceOrigin,
+        transitive: bool,
+        plan: Result<crate::commands::add::shadcn::resolver::TrackedShadcnFetchPlan, LpmError>,
+        secrets: Vec<String>,
+    }
+
+    let mut native_checks: Vec<NativeSourceCheck> = Vec::new();
+    let mut shadcn_entries: Vec<ShadcnSourceCheck> = Vec::new();
+    let mut results: Vec<OutdatedSourceResult> = Vec::new();
+    let mut failures: Vec<LookupFailure> = Vec::new();
+    let mut shadcn_public_directory = None;
+
+    for (name, record) in &packages {
+        // Skip partially-removed tombstone records whose version was cleared during `lpm remove`.
+        if record.version.is_none() {
+            continue;
+        }
+        if let Some(origin) = record.source.as_ref().filter(|s| s.kind == "shadcn") {
+            let plan = if let (Some(http), Some(trust)) = (shadcn_http.as_ref(), env_trust.as_mut())
+            {
+                crate::commands::add::shadcn::resolver::plan_tracked_shadcn_fetch(
+                    http,
+                    &mut shadcn_public_directory,
+                    name,
+                    &origin.url,
+                    components_json.as_ref(),
+                    trust,
+                )
+                .await
+            } else {
+                Err(LpmError::Internal(
+                    "shadcn env trust not initialized".to_string(),
+                ))
+            };
+            let secrets = env_trust
+                .as_ref()
+                .map(|t| t.resolved_secrets_for_scrubbing())
+                .unwrap_or_default();
+            shadcn_entries.push(ShadcnSourceCheck {
+                name: name.clone(),
+                origin: origin.clone(),
+                transitive: record.transitive,
+                plan,
+                secrets,
+            });
+        } else {
+            if record.files.is_empty() {
+                continue;
+            }
+            if let Err(error) = validate_registry_lookup_name(name, name) {
+                failures.push(LookupFailure {
+                    name: name.clone(),
+                    section: "sources",
+                    reason: truncate_lookup_failure_detail(&error.to_string()).into(),
+                    error_code: error.error_code(),
+                });
+                continue;
+            }
+            let route = if name.to_ascii_lowercase().starts_with("@lpm.dev/") {
+                SourceNativeRoute::Lpm
+            } else {
+                SourceNativeRoute::Npm(route_table.route_for_package(name))
+            };
+            native_checks.push(NativeSourceCheck {
+                name: name.clone(),
+                current_ver: record.version.clone(),
+                transitive: record.transitive,
+                route,
+            });
+        }
+    }
+
+    let read_context = if native_checks.is_empty() {
+        None
+    } else {
+        let reads = crate::commands::registry_reads::RegistryReads {
+            lpm: native_checks.iter().any(|c| {
+                matches!(
+                    c.route,
+                    SourceNativeRoute::Lpm
+                        | SourceNativeRoute::Npm(lpm_registry::UpstreamRoute::LpmWorker)
+                )
+            }),
+            npm: native_checks.iter().any(|c| {
+                matches!(
+                    c.route,
+                    SourceNativeRoute::Npm(
+                        lpm_registry::UpstreamRoute::NpmDirect
+                            | lpm_registry::UpstreamRoute::Custom { .. }
+                    )
+                )
+            }),
+        };
+        let context = crate::commands::registry_reads::prepare_registry_read_context(
+            client,
+            project_dir,
+            reads,
+        )?;
+        if !json_output {
+            context.announce();
+        }
+        Some(context)
+    };
+    let effective_client = read_context.as_ref().map_or(client, |c| &c.client);
+    let planning_client = effective_client
+        .clone_with_config()
+        .without_metadata_memory_cache();
+
+    {
+        let client_ref = &planning_client;
+        let policy_ref = &release_age_policy;
+        let fetches = futures::stream::iter(native_checks.into_iter().map(
+            |NativeSourceCheck {
+                 name,
+                 current_ver,
+                 transitive,
+                 route,
+             }| async move {
+                let res = async {
+                    let metadata = match route {
+                        SourceNativeRoute::Lpm => {
+                            let mut meta =
+                                fetch_metadata(client_ref, MetadataRoute::Lpm, &name).await?;
+                            crate::release_age_selection::hydrate_release_times_for_specs_if_needed(
+                                client_ref,
+                                &mut meta,
+                                policy_ref,
+                                crate::release_age_selection::ReleaseTimeMetadataSource::WorkerOnly,
+                                &["latest"],
+                                false,
+                            )
+                            .await?;
+                            meta
+                        }
+                        SourceNativeRoute::Npm(upstream_route) => {
+                            let rt_src = match &upstream_route {
+                                lpm_registry::UpstreamRoute::NpmDirect => {
+                                    crate::release_age_selection::ReleaseTimeMetadataSource::NpmDirect
+                                }
+                                lpm_registry::UpstreamRoute::LpmWorker => {
+                                    crate::release_age_selection::ReleaseTimeMetadataSource::WorkerOnly
+                                }
+                                lpm_registry::UpstreamRoute::Custom { .. } => {
+                                    crate::release_age_selection::ReleaseTimeMetadataSource::Routed(
+                                        &upstream_route,
+                                    )
+                                }
+                            };
+                            let mut meta = client_ref
+                                .revalidate_npm_metadata_routed(&name, upstream_route.clone())
+                                .await?;
+                            crate::release_age_selection::hydrate_release_times_for_specs_if_needed(
+                                client_ref,
+                                &mut meta,
+                                policy_ref,
+                                rt_src,
+                                &["latest"],
+                                false,
+                            )
+                            .await?;
+                            meta
+                        }
+                    };
+                    let allowed = crate::release_age_selection::AllowedVersionLookup::for_specs(
+                        &metadata, policy_ref, false,
+                    )?;
+                    let current = current_ver.unwrap_or_else(|| "unknown".to_string());
+                    let latest = allowed.latest;
+                    let outdated = match (Version::parse(&current), Version::parse(&latest)) {
+                        (Ok(c), Ok(l)) => c < l,
+                        _ => current != latest,
+                    };
+                    Ok::<_, LpmError>(OutdatedSourceResult {
+                        name: name.clone(),
+                        kind: "package",
+                        current,
+                        latest,
+                        current_digest: None,
+                        latest_digest: None,
+                        outdated,
+                        transitive,
+                    })
+                }
+                .await;
+                (name, res)
+            },
+        ))
+        .buffer_unordered(OUTDATED_METADATA_CONCURRENCY);
+        futures::pin_mut!(fetches);
+        while let Some((name, outcome)) = fetches.next().await {
+            match outcome {
+                Ok(row) => results.push(row),
+                Err(error) => failures.push(LookupFailure {
+                    name,
+                    section: "sources",
+                    reason: truncate_lookup_failure_detail(&error.to_string()).into(),
+                    error_code: error.error_code(),
+                }),
+            }
+        }
+    }
+
+    if let Some(http) = shadcn_http.as_ref() {
+        let fetches = futures::stream::iter(shadcn_entries.into_iter().map(
+            |ShadcnSourceCheck {
+                 name,
+                 origin,
+                 transitive,
+                 plan,
+                 secrets,
+             }| async move {
+                let res = async {
+                    let plan = plan.map_err(|err| {
+                        crate::commands::add::shadcn::trust::scrub_lpm_error(err, &secrets)
+                    })?;
+                    let (_, fetched_digest, _, _, _) =
+                        crate::commands::add::shadcn::fetch::fetch_registry_item(
+                            http,
+                            &plan.url,
+                            &plan.display_url,
+                            &plan.headers,
+                            plan.loopback_origin.as_ref(),
+                            plan.allow_any_loopback_http,
+                            &secrets,
+                        )
+                        .await
+                        .map_err(|err| {
+                            crate::commands::add::shadcn::trust::scrub_lpm_error(err, &secrets)
+                        })?;
+                    let outdated = fetched_digest != origin.item_digest;
+                    Ok::<_, LpmError>(OutdatedSourceResult {
+                        name: name.clone(),
+                        kind: "shadcn",
+                        current: short_digest_display(&origin.item_digest),
+                        latest: short_digest_display(&fetched_digest),
+                        current_digest: Some(origin.item_digest),
+                        latest_digest: Some(fetched_digest),
+                        outdated,
+                        transitive,
+                    })
+                }
+                .await;
+                (name, secrets, res)
+            },
+        ))
+        .buffer_unordered(OUTDATED_METADATA_CONCURRENCY);
+        futures::pin_mut!(fetches);
+        while let Some((name, secrets, outcome)) = fetches.next().await {
+            match outcome {
+                Ok(row) => results.push(row),
+                Err(error) => {
+                    let scrubbed = crate::commands::add::shadcn::trust::scrub_secrets(
+                        &error.to_string(),
+                        &secrets,
+                    );
+                    failures.push(LookupFailure {
+                        name,
+                        section: "sources",
+                        reason: truncate_lookup_failure_detail(&scrubbed).into(),
+                        error_code: error.error_code(),
+                    });
+                }
+            }
+        }
+    }
+
+    results.sort_by(|a, b| a.name.cmp(&b.name));
+    failures.sort_by(|a, b| a.name.cmp(&b.name));
+
+    if json_output {
+        let stdout = std::io::stdout();
+        let mut stdout = stdout.lock();
+        json::write_sources(&mut stdout, &results, &failures)
+            .map_err(|e| crate::output::json_output_error(e, "failed to format JSON"))?;
+        use std::io::Write as _;
+        stdout.write_all(b"\n").map_err(LpmError::Io)?;
+        if !failures.is_empty() {
+            return Err(LpmError::ExitCode(1));
+        }
+        return Ok(());
+    }
+
+    let outdated_rows: Vec<&OutdatedSourceResult> =
+        results.iter().filter(|row| row.outdated).collect();
+    if outdated_rows.is_empty() && failures.is_empty() {
+        install_ui::done_untrusted("All tracked source packages are up to date");
+        return Ok(());
+    }
+
+    if !outdated_rows.is_empty() {
+        let mut table = install_ui::Table::new().indent(0);
+        table.header(&["Source", "Kind", "Current", "Latest"]);
+        for row in &outdated_rows {
+            table.row([
+                install_ui::field(&row.name),
+                install_ui::dim(row.kind),
+                install_ui::dim(&row.current),
+                install_ui::status_ok(&row.latest),
+            ]);
+        }
+        table.print_stdout();
+        println!();
+        install_ui::done_untrusted(&format!(
+            "Found {} outdated {}",
+            outdated_rows.len(),
+            install_ui::packages_word(outdated_rows.len()),
+        ));
+    }
+
+    if !failures.is_empty() {
+        for failure in &failures {
+            install_ui::warn_untrusted(&format!(
+                "Could not check '{}': {}",
+                lpm_common::sanitize_terminal_inline(&failure.name),
+                lpm_common::sanitize_terminal_inline(&failure.reason)
+            ));
+        }
+        return Err(LpmError::ExitCode(1));
+    }
+    Ok(())
+}
+
+fn short_digest_display(digest: &str) -> String {
+    let hex = digest.strip_prefix("sha256-").unwrap_or(digest);
+    let prefix: String = hex.chars().take(12).collect();
+    if hex.chars().count() > 12 {
+        format!("sha256-{prefix}")
+    } else {
+        digest.to_string()
+    }
+}
 
 /// Check for newer versions of installed dependencies.
 pub async fn run(

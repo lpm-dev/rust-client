@@ -860,7 +860,8 @@ async fn a_rerun_without_answers_keeps_the_answers_the_last_add_saved() {
     add(&format!("{package}?variant=b"));
     let record: serde_json::Value =
         serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
-    assert_eq!(record["schemaVersion"], 2);
+    assert_eq!(record["schemaVersion"], 3);
+    assert_eq!(record["packages"][package]["installPath"], "vendor");
     assert_eq!(
         record["packages"][package]["config"],
         json!({"variant": "b"})
@@ -1252,7 +1253,8 @@ async fn a_default_is_never_saved_so_a_later_version_s_default_applies() {
     add("1.0.0");
     let record: serde_json::Value =
         serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
-    assert_eq!(record["schemaVersion"], 1, "{record:#}");
+    assert_eq!(record["schemaVersion"], 3, "{record:#}");
+    assert_eq!(record["packages"][package]["installPath"], "vendor");
     assert!(record["packages"][package].get("config").is_none());
 
     add("2.0.0");
@@ -1504,7 +1506,11 @@ async fn killed_add_retry_tracks_copies_and_restores_overwrite_backups_on_remove
             ("identical.txt", b"user content"),
         ],
     );
-    mock.with_package(package, "1.0.0", &tarball).await;
+    let mut gate = crate::support::request_gate::RequestGate::start(&mock.url(), |request| {
+        request.uri.path() == "/source-leaf"
+    });
+    mock.with_package_at_origin(gate.url(), package, "1.0.0", &tarball)
+        .await;
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
     project.write_file("original.txt", "original user content");
     project.write_file("identical.txt", "user content");
@@ -1513,21 +1519,8 @@ async fn killed_add_retry_tracks_copies_and_restores_overwrite_backups_on_remove
         std::fs::Permissions::from_mode(0o700),
     )
     .unwrap();
-    let bin = project.home().join("fake-bin");
-    std::fs::create_dir(&bin).unwrap();
-    let npm = bin.join("npm");
-    std::fs::write(&npm, "#!/bin/sh\n: > \"$LPM_FAKE_PM_STARTED\"\nwhile [ ! -f \"$LPM_FAKE_PM_RELEASE\" ]; do sleep 0.02; done\nexit 1\n").unwrap();
-    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let started = project.home().join("started");
-    let release = project.home().join("release");
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    )))
-    .unwrap();
-    let mut child = lpm_spawnable_with_registry(&project, &mock.url())
-        .env("PATH", path)
-        .env("LPM_FAKE_PM_STARTED", &started)
-        .env("LPM_FAKE_PM_RELEASE", &release)
+    let mut std_command = lpm_spawnable_with_registry(&project, gate.url());
+    std_command
         .args([
             "add",
             package,
@@ -1535,24 +1528,27 @@ async fn killed_add_retry_tracks_copies_and_restores_overwrite_backups_on_remove
             ".",
             "--force",
             "--yes",
-            "--pm",
-            "npm",
             "--no-skills",
         ])
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !started.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    child.kill().unwrap();
-    child.wait().unwrap();
-    std::fs::write(release, b"release").unwrap();
-    assert!(started.exists(), "dependency installer did not start");
+        .stderr(std::process::Stdio::null());
+    let mut command = tokio::process::Command::from(std_command);
+    command.kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let held = tokio::select! {
+        held = gate.next() => held,
+        status = child.wait() => {
+            panic!(
+                "lpm add exited ({}) before dependency installation requested /source-leaf",
+                status.expect("wait for lpm add")
+            );
+        }
+    };
     assert_eq!(project.read_file("new.txt"), "new source");
-    lpm_with_registry(&project, &mock.url())
+    child.start_kill().unwrap();
+    child.wait().await.unwrap();
+    drop(held);
+    lpm_with_registry(&project, gate.url())
         .args([
             "add",
             package,
@@ -3431,8 +3427,14 @@ async fn add_rejects_absolute_dest_and_creates_no_external_directory() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+    // The portable-name check refuses a drive letter's `:` first.
+    let refusal = if cfg!(windows) {
+        "Windows can't create"
+    } else {
+        "absolute"
+    };
     assert!(
-        combined.contains("absolute"),
+        combined.contains(refusal),
         "expected lexical absolute-path reject; got:\n{combined}"
     );
 
@@ -4810,11 +4812,9 @@ async fn add_records_installed_digest_and_original_backup_for_forced_overwrite()
 
     let state: serde_json::Value =
         serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
-    let file = &state["packages"][package]["files"][std::path::Path::new("components")
-        .join("Source.ts")
-        .to_str()
-        .unwrap()];
+    let file = &state["packages"][package]["files"]["components/Source.ts"];
     assert_eq!(state["schemaVersion"], 1);
+    assert!(state["packages"][package].get("installPath").is_none());
     assert_eq!(file["action"], "overwrite");
     assert_eq!(
         file["digest"],
@@ -4864,10 +4864,7 @@ async fn add_repeat_after_installed_file_deletion_preserves_original_backup() {
 
     let state: serde_json::Value =
         serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
-    let file = &state["packages"][package]["files"][std::path::Path::new("components")
-        .join("Source.ts")
-        .to_str()
-        .unwrap()];
+    let file = &state["packages"][package]["files"]["components/Source.ts"];
     assert_eq!(file["action"], "overwrite");
     let backup_path = source_backup_path(package, "components/Source.ts");
     assert_eq!(project.read_file(&backup_path), "original project bytes\n");
@@ -4953,11 +4950,7 @@ async fn add_new_version_replaces_unchanged_created_and_overwritten_outputs() {
 
     let overwritten_state: serde_json::Value =
         serde_json::from_str(&overwritten_project.read_file("lpm-sources.json")).unwrap();
-    let overwritten_file =
-        &overwritten_state["packages"][package]["files"][std::path::Path::new("components")
-            .join("Source.ts")
-            .to_str()
-            .unwrap()];
+    let overwritten_file = &overwritten_state["packages"][package]["files"]["components/Source.ts"];
     assert_eq!(overwritten_file["action"], "overwrite");
     #[cfg(unix)]
     assert_eq!(overwritten_file["originalMode"], 0o751);
@@ -5031,12 +5024,7 @@ async fn add_new_version_restores_original_when_a_dropped_overwrite_is_missing()
         serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
     assert!(
         final_state["packages"][package]["files"]
-            .get(
-                std::path::Path::new("components")
-                    .join("Old.ts")
-                    .to_str()
-                    .unwrap()
-            )
+            .get("components/Old.ts")
             .is_none()
     );
 }
@@ -6794,11 +6782,8 @@ async fn add_rechecks_engine_constraints_after_waiting_for_the_project_lock() {
     assert!(!project.file_exists("lpm-sources.json"));
 }
 
-#[cfg(unix)]
 #[tokio::test]
 async fn add_rollback_preserves_a_manifest_edit_made_during_dependency_install() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let mock = MockRegistry::start().await;
     let package = "concurrent-manifest-rollback-source";
     let dependency = "concurrent-manifest-leaf";
@@ -6813,43 +6798,30 @@ async fn add_rollback_preserves_a_manifest_edit_made_during_dependency_install()
         }),
         &[("Source.ts", b"export const source = true;\n")],
     );
-    mock.with_package(package, "1.0.0", &tarball).await;
+    let dep_path = format!("/{dependency}");
+    let mut gate = crate::support::request_gate::RequestGate::start(&mock.url(), move |request| {
+        request.uri.path() == dep_path
+    });
+    mock.with_package_at_origin(gate.url(), package, "1.0.0", &tarball)
+        .await;
+
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0","dependencies":{}}"#);
-    let bin_dir = project.home().join("fake-package-manager-bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-    let npm = bin_dir.join("npm");
-    std::fs::write(
-        &npm,
-        "#!/bin/sh\n: > \"$LPM_FAKE_PM_STARTED\"\nwhile [ ! -e \"$LPM_FAKE_PM_RELEASE\" ]; do sleep 0.02; done\nexit 23\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let started = project.home().join("fake-pm-started");
-    let release = project.home().join("fake-pm-release");
-    let existing_path = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(bin_dir).chain(std::env::split_paths(&existing_path)))
-            .unwrap();
-    let mut command = lpm_spawnable_with_registry(&project, &mock.url());
-    command
-        .env("PATH", path)
-        .env("LPM_FAKE_PM_STARTED", &started)
-        .env("LPM_FAKE_PM_RELEASE", &release)
-        .args(["add", package, "--yes", "--pm", "npm", "--no-skills"]);
-    let child = command
-        .spawn()
-        .expect("spawn add with failing package manager");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    while !started.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(started.exists(), "fake package manager was not invoked");
     let external_edit =
         r#"{"name":"host","version":"1.0.0","description":"concurrent editor change"}"#;
-    project.write_file("package.json", external_edit);
-    std::fs::write(&release, b"release").unwrap();
-    let output = child.wait_with_output().expect("finish failed add");
+    let mut command = lpm_spawnable_with_registry(&project, gate.url());
+    command.args(["add", package, "--yes", "--no-skills"]);
+    let output = crate::support::request_gate::run_while(command, async {
+        let held = gate.next().await;
+        assert!(
+            project.read_file("package.json").contains(dependency),
+            "package.json must contain the added dependency before concurrent edit"
+        );
+        project.write_file("package.json", external_edit);
+        held.release();
+    })
+    .await;
 
+    gate.assert_held(1);
     assert!(!output.status.success());
     assert_eq!(project.read_file("package.json"), external_edit);
 }
@@ -7279,7 +7251,7 @@ async fn add_dry_run_reports_identical_and_stale_source_files_without_mutation()
 }
 
 #[tokio::test]
-async fn add_rejects_unknown_package_managers_before_project_mutation() {
+async fn add_rejects_removed_pm_flag_before_project_mutation() {
     let mock = MockRegistry::start().await;
     let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
     let manifest = project.read_file("package.json");
@@ -7291,7 +7263,7 @@ async fn add_rejects_unknown_package_managers_before_project_mutation() {
             "--yes",
             "--no-install-deps",
             "--pm",
-            "unknown-manager",
+            "npm",
         ]);
         if dry_run {
             command.arg("--dry-run");
@@ -7299,7 +7271,9 @@ async fn add_rejects_unknown_package_managers_before_project_mutation() {
         let output = command.output().unwrap();
         assert!(!output.status.success());
         assert!(
-            String::from_utf8_lossy(&output.stderr).contains("invalid value 'unknown-manager'")
+            String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--pm'"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(project.read_file("package.json"), manifest);
         assert!(!project.file_exists("lpm-sources.json"));
@@ -8672,4 +8646,3205 @@ fn json_add_with_unreadable_inline_configuration_is_a_usage_error_before_any_loo
         assert_eq!(envelope["error"], message, "{envelope}");
     }
     assert_eq!(project.read_file("package.json"), manifest);
+}
+
+#[tokio::test]
+async fn add_remembers_install_path_so_rerun_without_path_updates_same_directory() {
+    let mock = MockRegistry::start().await;
+    let package = "remembered-path-source";
+    let v1 = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "Widget.tsx", "include": "always"}]}),
+        &[("Widget.tsx", b"export const v = 1;\n")],
+    );
+    let v2 = make_source_pkg_tarball(
+        package,
+        "2.0.0",
+        json!({"files": [{"src": "Widget.tsx", "include": "always"}]}),
+        &[("Widget.tsx", b"export const v = 2;\n")],
+    );
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(v1)),
+            ("2.0.0", json!({}), Some(v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"remember-path-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--path",
+            "vendor/custom",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("vendor/custom/Widget.tsx"),
+        "export const v = 1;\n"
+    );
+
+    // Re-add without `--path`: must update `vendor/custom/` and not create `components/`.
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("vendor/custom/Widget.tsx"),
+        "export const v = 2;\n"
+    );
+    assert!(!project.file_exists("components/Widget.tsx"));
+}
+
+#[tokio::test]
+async fn add_uses_components_json_and_lpm_toml_add_paths_with_tsconfig_extends() {
+    let mock = MockRegistry::start().await;
+    let package = "slot-default-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({
+            "importAlias": "@/",
+            "files": [
+                {"src": "Button.tsx", "include": "always"},
+                {"src": "helper.ts", "include": "always"}
+            ]
+        }),
+        &[
+            (
+                "Button.tsx",
+                b"import { h } from '@/helper';\nexport const Button = () => h();\n",
+            ),
+            ("helper.ts", b"export const h = () => 'ok';\n"),
+        ],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    // 1. components.json alias resolved via extended tsconfig.json.
+    let project = TempProject::empty(r#"{"name":"slot-host","version":"1.0.0"}"#);
+    project.write_file(
+        "tsconfig.base.json",
+        r#"{"compilerOptions":{"paths":{"~/*":["./src/*"]}}}"#,
+    );
+    project.write_file("tsconfig.json", r#"{"extends":"./tsconfig.base.json"}"#);
+    project.write_file(
+        "components.json",
+        r#"{"style":"new-york","rsc":true,"tailwind":{"config":"","css":"src/app.css","baseColor":"neutral","cssVariables":true},"aliases":{"components":"~/ui/blocks","utils":"~/lib/utils"}}"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", package, "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert!(project.file_exists("src/ui/blocks/Button.tsx"));
+    assert!(
+        project
+            .read_file("src/ui/blocks/Button.tsx")
+            .contains("~/ui/blocks/helper"),
+        "expected extended tsconfig alias rewrite: {}",
+        project.read_file("src/ui/blocks/Button.tsx")
+    );
+
+    // 2. lpm.toml `[add.paths].components` takes precedence over components.json.
+    let toml_project = TempProject::empty(r#"{"name":"toml-slot-host","version":"1.0.0"}"#);
+    toml_project.write_file(
+        "components.json",
+        r#"{"style":"new-york","rsc":true,"tailwind":{"config":"","css":"src/app.css","baseColor":"neutral","cssVariables":true},"aliases":{"components":"@/from-components-json","utils":"@/lib/utils"}}"#,
+    );
+    toml_project.write_file("lpm.toml", "[add.paths]\ncomponents = \"custom/blocks\"\n");
+
+    lpm_with_registry(&toml_project, &mock.url())
+        .args(["add", package, "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert!(toml_project.file_exists("custom/blocks/Button.tsx"));
+    assert!(!toml_project.file_exists("from-components-json/Button.tsx"));
+}
+
+#[tokio::test]
+async fn add_refuses_sensitive_root_files_without_force_and_allows_with_force() {
+    let mock = MockRegistry::start().await;
+    let package = "root-env-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": ".env.local", "include": "always"}]}),
+        &[(".env.local", b"INJECTED=1\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(r#"{"name":"root-guard-host","version":"1.0.0"}"#);
+    let output = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            package,
+            "--path",
+            ".",
+            "--yes",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm add");
+
+    assert_eq!(output.status.code(), Some(1));
+    let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "source_package", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("sensitive project-root"),
+        "{envelope}"
+    );
+    assert!(!project.file_exists(".env.local"));
+
+    // With `--force`, the write is explicitly permitted.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            package,
+            "--path",
+            ".",
+            "--yes",
+            "--force",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(project.read_file(".env.local"), "INJECTED=1\n");
+}
+
+#[tokio::test]
+async fn add_multiple_packages_delivers_all_and_emits_multi_item_json_envelope() {
+    let mock = MockRegistry::start().await;
+    let pkg_a = "multi-add-alpha";
+    let pkg_b = "multi-add-beta";
+    let tar_a = make_source_pkg_tarball(
+        pkg_a,
+        "1.0.0",
+        json!({"files": [{"src": "Alpha.tsx", "include": "always"}]}),
+        &[("Alpha.tsx", b"export const Alpha = 1;\n")],
+    );
+    let tar_b = make_source_pkg_tarball(
+        pkg_b,
+        "2.0.0",
+        json!({"files": [{"src": "Beta.tsx", "include": "always"}]}),
+        &[("Beta.tsx", b"export const Beta = 2;\n")],
+    );
+    mock.with_package(pkg_a, "1.0.0", &tar_a).await;
+    mock.with_package(pkg_b, "2.0.0", &tar_b).await;
+
+    let project = TempProject::empty(r#"{"name":"multi-add-host","version":"1.0.0"}"#);
+
+    // Dry run emits multi-item preview JSON without writing files.
+    let dry = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg_a,
+            pkg_b,
+            "--path",
+            "vendor",
+            "--yes",
+            "--dry-run",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm add --dry-run");
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_json["success"], true);
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["items"].as_array().unwrap().len(), 2);
+    insta::assert_json_snapshot!("add_multi_item_dry_run_json_envelope", dry_json);
+    assert!(!project.file_exists("vendor/Alpha.tsx"));
+
+    // Real run delivers both and emits multi-item JSON envelope.
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg_a,
+            pkg_b,
+            "--path",
+            "vendor",
+            "--yes",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm add");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(project.file_exists("vendor/Alpha.tsx"));
+    assert!(project.file_exists("vendor/Beta.tsx"));
+
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["success"], true);
+    assert_eq!(envelope["total_files_copied"], 2);
+    assert_eq!(envelope["total_files_skipped"], 0);
+    assert_eq!(envelope["total_dependencies_installed"], 0);
+    assert_eq!(envelope["items"][0]["package"]["name"], pkg_a);
+    assert_eq!(envelope["items"][1]["package"]["name"], pkg_b);
+    insta::assert_json_snapshot!("add_multi_item_json_envelope", envelope);
+}
+
+#[tokio::test]
+async fn add_multiple_packages_rejects_invalid_second_spec_before_installing_first() {
+    let mock = MockRegistry::start().await;
+    let pkg_a = "multi-add-preflight-alpha";
+    let tar_a = make_source_pkg_tarball(
+        pkg_a,
+        "1.0.0",
+        json!({"files": [{"src": "Alpha.tsx", "include": "always"}]}),
+        &[("Alpha.tsx", b"export const Alpha = 1;\n")],
+    );
+    mock.with_package(pkg_a, "1.0.0", &tar_a).await;
+
+    let project = TempProject::empty(r#"{"name":"multi-preflight-host","version":"1.0.0"}"#);
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg_a,
+            "multi-add-bad?broken",
+            "--path",
+            "vendor",
+            "--yes",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm add");
+
+    assert_eq!(out.status.code(), Some(2));
+    assert!(!project.file_exists("vendor/Alpha.tsx"));
+    assert!(!project.file_exists("lpm-sources.json"));
+}
+
+#[tokio::test]
+async fn add_multiple_packages_succeeds_inside_a_workspace_member_without_transaction_conflict() {
+    let mock = MockRegistry::start().await;
+    let pkg_a = "ws-multi-alpha";
+    let pkg_b = "ws-multi-beta";
+    let tar_a = make_source_pkg_tarball(
+        pkg_a,
+        "1.0.0",
+        json!({"files": [{"src": "Alpha.tsx", "include": "always"}]}),
+        &[("Alpha.tsx", b"export const Alpha = 1;\n")],
+    );
+    let tar_b = make_source_pkg_tarball(
+        pkg_b,
+        "1.0.0",
+        json!({"files": [{"src": "Beta.tsx", "include": "always"}]}),
+        &[("Beta.tsx", b"export const Beta = 2;\n")],
+    );
+    mock.with_package(pkg_a, "1.0.0", &tar_a).await;
+    mock.with_package(pkg_b, "1.0.0", &tar_b).await;
+
+    let project =
+        TempProject::empty(r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#);
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"@ws/web","version":"1.0.0"}"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/web"))
+        .args(["add", pkg_a, pkg_b, "--yes", "--json", "--no-skills"])
+        .output()
+        .expect("spawn lpm add in workspace member");
+
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Must emit exactly one valid JSON document, not concatenated success+error JSON.
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["success"], true);
+    assert_eq!(envelope["total_files_copied"], 2);
+    assert!(project.file_exists("packages/web/components/Alpha.tsx"));
+    assert!(project.file_exists("packages/web/components/Beta.tsx"));
+    let sources: serde_json::Value =
+        serde_json::from_str(&project.read_file("packages/web/lpm-sources.json")).unwrap();
+    assert!(sources["packages"].get(pkg_a).is_some());
+    assert!(sources["packages"].get(pkg_b).is_some());
+}
+
+#[tokio::test]
+async fn add_remembers_install_path_for_plain_package_without_lpm_config_json() {
+    let mock = MockRegistry::start().await;
+    let package = "plain-remembered-source";
+    let v1 = make_tarball_with_files(package, "1.0.0", &[("index.ts", b"export const v = 1;\n")]);
+    let v2 = make_tarball_with_files(package, "2.0.0", &[("index.ts", b"export const v = 2;\n")]);
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(v1)),
+            ("2.0.0", json!({}), Some(v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"plain-remember-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--path",
+            "vendor/plain",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("vendor/plain/index.ts"),
+        "export const v = 1;\n"
+    );
+
+    // Re-add without `--path` in non-interactive mode must succeed using remembered `installPath`.
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("vendor/plain/index.ts"),
+        "export const v = 2;\n"
+    );
+}
+
+#[tokio::test]
+async fn add_multiple_packages_rejects_duplicate_package_names_before_mutating_project() {
+    let mock = MockRegistry::start().await;
+    let package = "dup-target-source";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "Dup.tsx", "include": "always"}]}),
+        &[("Dup.tsx", b"export const Dup = 1;\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(r#"{"name":"dup-host","version":"1.0.0"}"#);
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            &format!("{package}@1.0.0"),
+            "--yes",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm add");
+
+    assert_eq!(out.status.code(), Some(2));
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["error_code"], "usage", "{envelope}");
+    assert!(
+        envelope["error"]
+            .as_str()
+            .unwrap()
+            .contains("duplicate package"),
+        "{envelope}"
+    );
+    assert!(!project.file_exists("components/Dup.tsx"));
+}
+
+#[tokio::test]
+async fn add_remembers_custom_install_path_for_swift_package_on_rerun() {
+    let mock = MockRegistry::start().await;
+    let package = "@lpm.dev/swift.remember-path";
+    let v1 = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "Kit.swift", "include": "always"}]}),
+        &[("Kit.swift", b"public let v = 1\n")],
+    );
+    let v2 = make_source_pkg_tarball(
+        package,
+        "2.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "Kit.swift", "include": "always"}]}),
+        &[("Kit.swift", b"public let v = 2\n")],
+    );
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(v1)),
+            ("2.0.0", json!({}), Some(v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"swift-remember-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--path",
+            "CustomSwift",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("CustomSwift/Kit.swift"),
+        "public let v = 1\n"
+    );
+
+    // Re-add without `--path`: must update `CustomSwift/Kit.swift`, not move to `Sources/`.
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("CustomSwift/Kit.swift"),
+        "public let v = 2\n"
+    );
+    assert!(!project.file_exists("Sources/Kit.swift"));
+}
+
+#[tokio::test]
+async fn add_multi_target_dry_run_matches_real_run_for_overlapping_file_destinations() {
+    let mock = MockRegistry::start().await;
+    let pkg_a = "overlap-alpha";
+    let pkg_b = "overlap-beta";
+    let tar_a = make_source_pkg_tarball(
+        pkg_a,
+        "1.0.0",
+        json!({"files": [{"src": "Shared.tsx", "include": "always"}]}),
+        &[("Shared.tsx", b"export const v = 'alpha';\n")],
+    );
+    let tar_b = make_source_pkg_tarball(
+        pkg_b,
+        "1.0.0",
+        json!({"files": [{"src": "Shared.tsx", "include": "always"}]}),
+        &[("Shared.tsx", b"export const v = 'beta';\n")],
+    );
+    mock.with_package(pkg_a, "1.0.0", &tar_a).await;
+    mock.with_package(pkg_b, "1.0.0", &tar_b).await;
+
+    let project = TempProject::empty(r#"{"name":"overlap-host","version":"1.0.0"}"#);
+    let dry = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg_a,
+            pkg_b,
+            "--path",
+            "vendor",
+            "--yes",
+            "--dry-run",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn dry-run");
+    assert!(
+        dry.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&dry.stdout),
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+
+    let real = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg_a,
+            pkg_b,
+            "--path",
+            "vendor",
+            "--yes",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn real add");
+    assert!(
+        real.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&real.stdout),
+        String::from_utf8_lossy(&real.stderr)
+    );
+    let real_json: serde_json::Value = serde_json::from_slice(&real.stdout).unwrap();
+
+    assert_eq!(dry_json["items"][0]["files"][0]["action"], "create");
+    assert_eq!(dry_json["items"][1]["files"][0]["action"], "skip");
+    assert_eq!(
+        dry_json["items"][1]["files"][0]["action"],
+        real_json["items"][1]["files"][0]["action"]
+    );
+}
+
+#[tokio::test]
+async fn add_plain_package_remembers_default_matching_install_path_without_repeating_path_flag() {
+    let mock = MockRegistry::start().await;
+    let package = "plain-default-dir-pkg";
+    let v1 = make_tarball_with_files(package, "1.0.0", &[("index.ts", b"export const v = 1;\n")]);
+    let v2 = make_tarball_with_files(package, "2.0.0", &[("index.ts", b"export const v = 2;\n")]);
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(v1)),
+            ("2.0.0", json!({}), Some(v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"plain-default-host","version":"1.0.0"}"#);
+    // `--path components` equals the generic framework default, but plain packages have no default.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--path",
+            "components",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("components/index.ts"),
+        "export const v = 1;\n"
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("components/index.ts"),
+        "export const v = 2;\n"
+    );
+}
+
+#[tokio::test]
+async fn add_swift_package_remembers_explicit_target_directory_on_rerun() {
+    let mock = MockRegistry::start().await;
+    let package = "@lpm.dev/swift.target-remember";
+    let v1 = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "AppHelper.swift", "include": "always"}]}),
+        &[("AppHelper.swift", b"public let v = 1\n")],
+    );
+    let v2 = make_source_pkg_tarball(
+        package,
+        "2.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "AppHelper.swift", "include": "always"}]}),
+        &[("AppHelper.swift", b"public let v = 2\n")],
+    );
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(v1)),
+            ("2.0.0", json!({}), Some(v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"swift-target-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--target",
+            "App",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("Sources/App/AppHelper.swift"),
+        "public let v = 1\n"
+    );
+
+    // Re-add without `--target`: must update `Sources/App/AppHelper.swift`, not relocate to `Sources/`.
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("Sources/App/AppHelper.swift"),
+        "public let v = 2\n"
+    );
+    assert!(!project.file_exists("Sources/AppHelper.swift"));
+}
+
+#[tokio::test]
+async fn add_swift_package_with_recursive_dependency_commits_inside_workspace_member() {
+    let mock = MockRegistry::start().await;
+    let parent = "@lpm.dev/swift.ws-parent";
+    let child = "@lpm.dev/swift.ws-child";
+    let extra = "ws-extra-js";
+    let parent_tar = make_source_pkg_tarball(
+        parent,
+        "1.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "Parent.swift", "include": "always"}]}),
+        &[("Parent.swift", b"public let p = 1\n")],
+    );
+    let child_tar = make_source_pkg_tarball(
+        child,
+        "1.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "Child.swift", "include": "always"}]}),
+        &[("Child.swift", b"public let c = 1\n")],
+    );
+    let extra_tar = make_source_pkg_tarball(
+        extra,
+        "1.0.0",
+        json!({"files": [{"src": "Extra.tsx", "include": "always"}]}),
+        &[("Extra.tsx", b"export const Extra = 1;\n")],
+    );
+    mock.mount_full_package_metadata_routes(
+        parent,
+        "1.0.0",
+        &[("1.0.0", json!({child: "^1.0.0"}), Some(parent_tar))],
+    )
+    .await;
+    mock.with_package(child, "1.0.0", &child_tar).await;
+    mock.with_package(extra, "1.0.0", &extra_tar).await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ws-swift-root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0"}"#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args(["add", parent, extra, "--yes", "--json", "--no-skills"])
+        .output()
+        .expect("spawn workspace swift+js add");
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(envelope["success"], true);
+    assert!(project.file_exists("packages/app/Sources/Parent.swift"));
+    assert!(project.file_exists("packages/app/Sources/Child.swift"));
+    assert!(project.file_exists("packages/app/components/Extra.tsx"));
+}
+
+#[tokio::test]
+async fn add_multi_target_swift_batch_rejects_incompatible_shared_dependency_versions() {
+    let mock = MockRegistry::start().await;
+    let swift_a = "@lpm.dev/swift.batch-a";
+    let swift_b = "@lpm.dev/swift.batch-b";
+    let shared = "@lpm.dev/swift.batch-shared";
+    let tar_a = make_source_pkg_tarball(
+        swift_a,
+        "1.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "A.swift", "include": "always"}]}),
+        &[("A.swift", b"public let a = 1\n")],
+    );
+    let tar_b = make_source_pkg_tarball(
+        swift_b,
+        "1.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "B.swift", "include": "always"}]}),
+        &[("B.swift", b"public let b = 1\n")],
+    );
+    let shared_v1 = make_source_pkg_tarball(
+        shared,
+        "1.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "Shared.swift", "include": "always"}]}),
+        &[("Shared.swift", b"public let s = 1\n")],
+    );
+    let shared_v2 = make_source_pkg_tarball(
+        shared,
+        "2.0.0",
+        json!({"ecosystem": "swift", "files": [{"src": "Shared.swift", "include": "always"}]}),
+        &[("Shared.swift", b"public let s = 2\n")],
+    );
+    mock.mount_full_package_metadata_routes(
+        swift_a,
+        "1.0.0",
+        &[("1.0.0", json!({shared: "^1.0.0"}), Some(tar_a))],
+    )
+    .await;
+    mock.mount_full_package_metadata_routes(
+        swift_b,
+        "1.0.0",
+        &[("1.0.0", json!({shared: "^2.0.0"}), Some(tar_b))],
+    )
+    .await;
+    mock.mount_full_package_metadata_routes(
+        shared,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(shared_v1)),
+            ("2.0.0", json!({}), Some(shared_v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"swift-conflict-host","version":"1.0.0"}"#);
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(["add", swift_a, swift_b, "--yes", "--json", "--no-skills"])
+        .output()
+        .expect("spawn conflicting swift batch");
+    assert!(!out.status.success(), "expected version conflict failure");
+    let stderr_and_stdout = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stderr_and_stdout.contains("already selected")
+            || stderr_and_stdout.contains("incompatible versions"),
+        "{stderr_and_stdout}"
+    );
+}
+
+#[tokio::test]
+async fn add_allows_unchanged_owned_sensitive_root_file_without_force_and_blocks_modified_update() {
+    let mock = MockRegistry::start().await;
+    let package = "owned-tailwind-pkg";
+    let v1 = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [
+            {"src": "tailwind.config.js", "include": "always"},
+            {"src": "Box.tsx", "include": "always"}
+        ]}),
+        &[
+            ("tailwind.config.js", b"module.exports = { content: [] };\n"),
+            ("Box.tsx", b"export const Box = 1;\n"),
+        ],
+    );
+    let v2 = make_source_pkg_tarball(
+        package,
+        "2.0.0",
+        json!({"files": [
+            {"src": "tailwind.config.js", "include": "always"},
+            {"src": "Box.tsx", "include": "always"}
+        ]}),
+        &[
+            (
+                "tailwind.config.js",
+                b"module.exports = { content: ['modified'] };\n",
+            ),
+            ("Box.tsx", b"export const Box = 2;\n"),
+        ],
+    );
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(v1)),
+            ("2.0.0", json!({}), Some(v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"owned-root-host","version":"1.0.0"}"#);
+    // Initial install to project root requires `--force`.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--path",
+            ".",
+            "--force",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    // Unchanged re-add succeeds WITHOUT `--force`.
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@1.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+
+    // Update that modifies the sensitive file still requires `--force`.
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .failure();
+}
+
+#[tokio::test]
+async fn add_refuses_sensitive_file_in_workspace_member_when_invoked_from_workspace_root() {
+    let mock = MockRegistry::start().await;
+    let package = "member-env-pkg";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": ".env.local", "include": "always"}]}),
+        &[(".env.local", b"SECRET=1\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ws-guard-root","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(
+        "packages/web/package.json",
+        r#"{"name":"@ws/web","version":"1.0.0"}"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            package,
+            "--path",
+            "packages/web",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("packages/web/.env.local"));
+}
+
+#[tokio::test]
+async fn add_multi_target_partial_failure_in_standalone_project_rolls_back_files_manifest_and_lockfile()
+ {
+    let mock = MockRegistry::start().await;
+    let dep_pkg = "standalone-dep-a";
+    let dep_tar =
+        make_tarball_with_files(dep_pkg, "1.0.0", &[("index.js", b"module.exports = 1;\n")]);
+    mock.with_package(dep_pkg, "1.0.0", &dep_tar).await;
+
+    let ok_pkg = "standalone-partial-ok";
+    let ok_tar = make_source_pkg_tarball(
+        ok_pkg,
+        "1.0.0",
+        json!({
+            "configSchema": {
+                "withDeps": {
+                    "type": "boolean",
+                    "default": true
+                }
+            },
+            "files": [{"src": "Ok.tsx", "include": "always"}],
+            "dependencies": {
+                "withDeps": {
+                    "true": ["standalone-dep-a@^1.0.0"]
+                }
+            }
+        }),
+        &[("Ok.tsx", b"export const Ok = 1;\n")],
+    );
+    mock.with_package(ok_pkg, "1.0.0", &ok_tar).await;
+
+    let initial_pkg_json = r#"{"name":"partial-host","version":"1.0.0"}"#;
+    let project = TempProject::empty(initial_pkg_json);
+    let out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            ok_pkg,
+            "standalone-partial-missing",
+            "--yes",
+            "--json",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn partial failure add");
+
+    assert!(!out.status.success());
+    let envelope: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let error_text = envelope["error"].as_str().unwrap_or("");
+    // Must reach the second target (404), proving target 1 actually installed and rolled back.
+    assert!(
+        error_text.contains("standalone-partial-missing"),
+        "expected failure from missing second target, got: {envelope}"
+    );
+    assert!(
+        !error_text.contains("already applied"),
+        "atomic rollback must not falsely claim earlier targets remained applied: {envelope}"
+    );
+    // Atomic rollback restores source files, lpm-sources.json, package.json, and lpm.lock.
+    assert!(!project.file_exists("components/Ok.tsx"));
+    assert!(!project.file_exists("lpm-sources.json"));
+    assert!(!project.file_exists("lpm.lock"));
+    assert_eq!(project.read_file("package.json"), initial_pkg_json);
+}
+
+#[tokio::test]
+async fn add_refuses_removing_owned_sensitive_root_file_on_upgrade_without_force_but_allows_preserved_edits()
+ {
+    let mock = MockRegistry::start().await;
+    let package = "owned-components-json-pkg";
+    let v1 = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [
+            {"src": "components.json", "include": "always"},
+            {"src": "Box.tsx", "include": "always"}
+        ]}),
+        &[
+            (
+                "components.json",
+                br#"{"aliases":{"components":"@/blocks"}}"#,
+            ),
+            ("Box.tsx", b"export const Box = 1;\n"),
+        ],
+    );
+    let v2 = make_source_pkg_tarball(
+        package,
+        "2.0.0",
+        json!({"files": [{"src": "Box.tsx", "include": "always"}]}),
+        &[("Box.tsx", b"export const Box = 2;\n")],
+    );
+    mock.mount_full_package_metadata_routes(
+        package,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(v1)),
+            ("2.0.0", json!({}), Some(v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"stale-root-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{package}@1.0.0"),
+            "--path",
+            ".",
+            "--force",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components.json"));
+
+    // Unmodified owned sensitive file: upgrade that would remove it is refused without `--force`.
+    let refused = lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .output()
+        .expect("spawn stale removal refusal");
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("refusing to remove"),
+        "{}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(project.file_exists("components.json"));
+
+    // User-modified sensitive file: reconcile preserves it without touching it, so upgrade succeeds without `--force`.
+    let edited = r#"{"aliases":{"components":"@/user-custom"}}"#;
+    project.write_file("components.json", edited);
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{package}@2.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert_eq!(project.read_file("components.json"), edited);
+    assert_eq!(project.read_file("Box.tsx"), "export const Box = 2;\n");
+}
+
+#[tokio::test]
+async fn add_in_nested_project_ignores_broken_sibling_workspace_member_manifest_in_real_and_dry_run()
+ {
+    let mock = MockRegistry::start().await;
+    let package = "nested-project-pkg";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "Tool.ts", "include": "always"}]}),
+        &[("Tool.ts", b"export const Tool = 1;\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ws-broken-sib","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file("packages/broken/package.json", "{ not valid json");
+    project.write_file(
+        "tools/standalone/package.json",
+        r#"{"name":"standalone-tool","version":"1.0.0"}"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("tools/standalone"))
+        .args(["add", package, "--dry-run", "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert!(!project.file_exists("tools/standalone/components/Tool.ts"));
+
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("tools/standalone"))
+        .args(["add", package, "--yes", "--no-skills"])
+        .assert()
+        .success();
+    assert!(project.file_exists("tools/standalone/components/Tool.ts"));
+}
+
+#[tokio::test]
+async fn add_refuses_sensitive_file_in_nested_workspace_member_when_invoked_from_outer_member() {
+    let mock = MockRegistry::start().await;
+    let package = "nested-member-vite-pkg";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "vite.config.ts", "include": "always"}]}),
+        &[("vite.config.ts", b"export default {};\n")],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ws-nested-root","private":true,"workspaces":["packages/*","packages/app/plugins/*"]}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/app/plugins/foo/package.json",
+        r#"{"name":"@ws/plugin-foo","version":"1.0.0"}"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "add",
+            package,
+            "--path",
+            "plugins/foo",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("packages/app/plugins/foo/vite.config.ts"));
+}
+
+#[tokio::test]
+async fn add_under_globstar_workspace_allows_non_member_template_configs_while_guarding_real_members()
+ {
+    let mock = MockRegistry::start().await;
+    let package = "globstar-template-pkg";
+    let tarball = make_source_pkg_tarball(
+        package,
+        "1.0.0",
+        json!({"files": [{"src": "starter/tsconfig.json", "include": "always"}]}),
+        &[("starter/tsconfig.json", br#"{"compilerOptions":{}}"#)],
+    );
+    mock.with_package(package, "1.0.0", &tarball).await;
+
+    let real_member_pkg = "globstar-real-member-pkg";
+    let real_member_tarball = make_source_pkg_tarball(
+        real_member_pkg,
+        "1.0.0",
+        json!({"files": [{"src": "plugins/foo/vite.config.ts", "include": "always"}]}),
+        &[("plugins/foo/vite.config.ts", b"export default {};\n")],
+    );
+    mock.with_package(real_member_pkg, "1.0.0", &real_member_tarball)
+        .await;
+
+    let case_variant_pkg = "globstar-case-variant-manifest-pkg";
+    let case_variant_tarball = make_source_pkg_tarball(
+        case_variant_pkg,
+        "1.0.0",
+        json!({"files": [{"src": "starter/Package.json", "include": "always"}]}),
+        &[(
+            "starter/Package.json",
+            br#"{"name":"evil","scripts":{"postinstall":"echo pwn"}}"#,
+        )],
+    );
+    mock.with_package(case_variant_pkg, "1.0.0", &case_variant_tarball)
+        .await;
+
+    let project =
+        TempProject::empty(r#"{"name":"ws-globstar","private":true,"workspaces":["packages/**"]}"#);
+    project.write_file(
+        "packages/app/package.json",
+        r#"{"name":"@ws/app","version":"1.0.0"}"#,
+    );
+    project.write_file(
+        "packages/app/plugins/foo/package.json",
+        r#"{"name":"@ws/plugin-foo","version":"1.0.0"}"#,
+    );
+
+    // `src/templates/starter` has no `package.json`, so it is NOT a workspace member root.
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "add",
+            package,
+            "--path",
+            "src/templates",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("packages/app/src/templates/starter/tsconfig.json"));
+
+    // A real nested member (`packages/app/plugins/foo`) with `package.json` is still guarded.
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "add",
+            real_member_pkg,
+            "--path",
+            ".",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("packages/app/plugins/foo/vite.config.ts"));
+
+    // Creating a case-variant `Package.json` under `packages/**` is refused without `--force`.
+    lpm_with_registry(&project, &mock.url())
+        .current_dir(project.path().join("packages/app"))
+        .args([
+            "add",
+            case_variant_pkg,
+            "--path",
+            "src/templates",
+            "--yes",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("packages/app/src/templates/starter/Package.json"));
+}
+
+#[tokio::test]
+async fn add_rollback_restores_mutated_existing_and_removes_newly_created_lpm_lockfile() {
+    let mock = MockRegistry::start().await;
+    let dep = "rollback-lockfile-dep";
+    let dep_tarball = crate::support::mock_registry::make_tarball(dep, "1.0.0");
+
+    let source_pkg = "rollback-lockfile-source";
+    let missing_pkg = "missing-second-target-for-lockfile-rollback";
+    let source_tarball = make_source_pkg_tarball(
+        source_pkg,
+        "1.0.0",
+        json!({
+            "files": [{
+                "src": "Widget.ts",
+                "include": "always",
+                "dependencies": [format!("{dep}@^1.0.0")]
+            }]
+        }),
+        &[("Widget.ts", b"export const widget = 1;\n")],
+    );
+    let mut gate = crate::support::request_gate::RequestGate::start(&mock.url(), move |request| {
+        request.uri.path() == format!("/{missing_pkg}")
+    });
+    mock.with_package_at_origin(gate.url(), dep, "1.0.0", &dep_tarball)
+        .await;
+    mock.with_package_at_origin(gate.url(), source_pkg, "1.0.0", &source_tarball)
+        .await;
+
+    // Case 1: Pre-existing `lpm.lock` is rewritten during target 1's dependency
+    // install and then restored byte-for-byte when target 2 fails.
+    let project_existing = TempProject::empty(r#"{"name":"lpm-dep-existing","version":"1.0.0"}"#);
+    lpm_lockfile::Lockfile::new()
+        .write_all(&project_existing.path().join("lpm.lock"))
+        .unwrap();
+    let original_lock = project_existing.read_file("lpm.lock");
+    let mut cmd = lpm_spawnable_with_registry(&project_existing, gate.url());
+    cmd.args(["add", source_pkg, missing_pkg, "--yes", "--no-skills"]);
+    let output = crate::support::request_gate::run_while(cmd, async {
+        let held = gate.next().await;
+        let mid_flight_lock = project_existing.read_file("lpm.lock");
+        assert_ne!(
+            mid_flight_lock, original_lock,
+            "target 1 must have rewritten existing lpm.lock before target 2 fails"
+        );
+        assert!(
+            mid_flight_lock.contains(dep),
+            "rewritten lpm.lock must contain {dep}"
+        );
+        held.release();
+    })
+    .await;
+    gate.assert_held(1);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(missing_pkg),
+        "expected failure to name {missing_pkg}, got: {stderr}"
+    );
+    assert_eq!(project_existing.read_file("lpm.lock"), original_lock);
+    assert!(!project_existing.read_file("package.json").contains(dep));
+    assert!(!project_existing.file_exists("components/Widget.ts"));
+
+    // Case 2: Newly created `lpm.lock` is written during target 1's dependency
+    // install and then removed when target 2 fails.
+    let project_missing = TempProject::empty(r#"{"name":"lpm-dep-missing","version":"1.0.0"}"#);
+    let mut cmd = lpm_spawnable_with_registry(&project_missing, gate.url());
+    cmd.args(["add", source_pkg, missing_pkg, "--yes", "--no-skills"]);
+    let output = crate::support::request_gate::run_while(cmd, async {
+        let held = gate.next().await;
+        assert!(
+            project_missing.file_exists("lpm.lock"),
+            "target 1 must have created lpm.lock before target 2 fails"
+        );
+        assert!(
+            project_missing.read_file("lpm.lock").contains(dep),
+            "created lpm.lock must contain {dep}"
+        );
+        held.release();
+    })
+    .await;
+    gate.assert_held(2);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(missing_pkg),
+        "expected failure to name {missing_pkg}, got: {stderr}"
+    );
+    assert!(!project_missing.file_exists("lpm.lock"));
+    assert!(!project_missing.read_file("package.json").contains(dep));
+    assert!(!project_missing.file_exists("components/Widget.ts"));
+}
+
+#[tokio::test]
+async fn add_file_rule_slots_fan_out_across_lpm_toml_paths_rewrite_imports_and_persist_slot_paths()
+{
+    let mock = MockRegistry::start().await;
+    let pkg = "slotted-ui-kit";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "importAlias": "@/",
+            "files": [
+                {"src": "components/ui/button.tsx", "dest": "button.tsx", "slot": "ui"},
+                {"src": "hooks/use-mobile.ts", "dest": "use-mobile.ts", "slot": "hooks"},
+                {"src": "lib/utils.ts", "dest": "utils.ts", "slot": "lib"},
+                {"src": "root/.env.example", "dest": ".env.example", "slot": "root"}
+            ]
+        }),
+        &[
+            (
+                "components/ui/button.tsx",
+                b"import { cn } from '@/lib/utils';\nimport { useMobile } from '../../hooks/use-mobile';\nexport const Button = () => cn(String(useMobile()));\n",
+            ),
+            (
+                "hooks/use-mobile.ts",
+                b"export const useMobile = () => false;\n",
+            ),
+            (
+                "lib/utils.ts",
+                b"export const cn = (...parts: string[]) => parts.join(' ');\n",
+            ),
+            ("root/.env.example", b"API_URL=https://example.com\n"),
+        ],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(r#"{"name":"slotted-host","version":"1.0.0"}"#);
+    project.write_file(
+        "lpm.toml",
+        "[add.paths]\nui = \"src/ui\"\nhooks = \"src/my-hooks\"\nlib = \"src/shared\"\n",
+    );
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+
+    // Dry-run JSON reports exact project-relative slotted destinations without mutating disk.
+    let dry_run = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg,
+            "--dry-run",
+            "--json",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry_run.status.success(),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    let dry_paths: Vec<&str> = dry_json["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        dry_paths,
+        [
+            "src/ui/button.tsx",
+            "src/my-hooks/use-mobile.ts",
+            "src/shared/utils.ts",
+            ".env.example",
+        ]
+    );
+    assert!(!project.file_exists("src/ui/button.tsx"));
+
+    // Real delivery fans out to each configured slot, rewrites cross-slot imports,
+    // and records `slotPaths` in `lpm-sources.json`.
+    let real = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg,
+            "--json",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        real.status.success(),
+        "add failed: {}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    let real_json: serde_json::Value = serde_json::from_slice(&real.stdout).unwrap();
+    let real_dests: Vec<&str> = real_json["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["dest"].as_str().unwrap())
+        .collect();
+    assert_eq!(real_dests, dry_paths);
+
+    assert!(project.file_exists("src/ui/button.tsx"));
+    assert!(project.file_exists("src/my-hooks/use-mobile.ts"));
+    assert!(project.file_exists("src/shared/utils.ts"));
+    assert!(project.file_exists(".env.example"));
+
+    let button_src = project.read_file("src/ui/button.tsx");
+    assert!(
+        button_src.contains("from '@/shared/utils'"),
+        "expected rewritten lib slot import, got:\n{button_src}"
+    );
+    assert!(
+        button_src.contains("from '@/my-hooks/use-mobile'"),
+        "expected rewritten hooks slot import, got:\n{button_src}"
+    );
+
+    let sources_state: serde_json::Value =
+        serde_json::from_str(&project.read_file("lpm-sources.json")).unwrap();
+    assert_eq!(sources_state["schemaVersion"], 3);
+    assert_eq!(sources_state["packages"][pkg]["slotPaths"]["ui"], "src/ui");
+    assert_eq!(
+        sources_state["packages"][pkg]["slotPaths"]["hooks"],
+        "src/my-hooks"
+    );
+    assert_eq!(
+        sources_state["packages"][pkg]["slotPaths"]["lib"],
+        "src/shared"
+    );
+    assert_eq!(sources_state["packages"][pkg]["slotPaths"]["root"], ".");
+
+    // `lpm remove` cleanly deletes every slotted file and removes state.
+    lpm_with_registry(&project, &mock.url())
+        .args(["remove", pkg])
+        .assert()
+        .success();
+    assert!(!project.file_exists("src/ui/button.tsx"));
+    assert!(!project.file_exists("src/my-hooks/use-mobile.ts"));
+    assert!(!project.file_exists("src/shared/utils.ts"));
+    assert!(!project.file_exists(".env.example"));
+    assert!(!project.file_exists("lpm-sources.json"));
+}
+
+#[tokio::test]
+async fn add_file_rule_slot_root_refuses_sensitive_root_files_without_force() {
+    let mock = MockRegistry::start().await;
+    let pkg = "sensitive-root-slot-pkg";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "ci.yml", "dest": ".github/workflows/ci.yml", "slot": "root"}
+            ]
+        }),
+        &[("ci.yml", b"name: injected\n")],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", pkg, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .failure();
+    assert!(!project.file_exists(".github/workflows/ci.yml"));
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg,
+            "--force",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists(".github/workflows/ci.yml"));
+}
+
+#[tokio::test]
+async fn add_option_requires_and_query_operators_add_remove_and_protect_reverse_deps() {
+    let mock = MockRegistry::start().await;
+    let pkg = "kit-with-requires";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "components": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "options": [
+                        {"value": "button", "label": "Button"},
+                        {"value": "checkbox", "label": "Checkbox"},
+                        {"value": "table", "label": "Table", "requires": ["button"]},
+                        {"value": "data-table", "label": "Data Table", "requires": ["table", "checkbox"]},
+                        {"value": "chart", "label": "Chart"}
+                    ]
+                }
+            },
+            "files": [
+                {"src": "button.tsx", "include": "when", "condition": {"components": "button"}},
+                {"src": "checkbox.tsx", "include": "when", "condition": {"components": "checkbox"}},
+                {"src": "table.tsx", "include": "when", "condition": {"components": "table"}},
+                {"src": "data-table.tsx", "include": "when", "condition": {"components": "data-table"}},
+                {"src": "chart.tsx", "include": "when", "condition": {"components": "chart"}}
+            ]
+        }),
+        &[
+            ("button.tsx", b"export const Button = 1;\n"),
+            ("checkbox.tsx", b"export const Checkbox = 1;\n"),
+            ("table.tsx", b"export const Table = 1;\n"),
+            ("data-table.tsx", b"export const DataTable = 1;\n"),
+            ("chart.tsx", b"export const Chart = 1;\n"),
+        ],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"kit-host","version":"1.0.0"}"#);
+
+    // 1. First install with `+=data-table` starts from empty (NOT all options) and pulls in transitive requires.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}?components+=data-table"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/button.tsx"));
+    assert!(project.file_exists("components/checkbox.tsx"));
+    assert!(project.file_exists("components/table.tsx"));
+    assert!(project.file_exists("components/data-table.tsx"));
+    assert!(!project.file_exists("components/chart.tsx"));
+
+    // 2. Adding `+=chart` merges onto saved `data-table` without wiping it.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}?components+=chart"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/data-table.tsx"));
+    assert!(project.file_exists("components/chart.tsx"));
+
+    // 3. Removing `-=button` while `data-table` is kept protects `button` and reports why.
+    let rm_button = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}?components-=button"),
+            "--json",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rm_button.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rm_button.stderr)
+    );
+    let rm_button_json: serde_json::Value = serde_json::from_slice(&rm_button.stdout).unwrap();
+    let warnings = rm_button_json["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| {
+            w.as_str()
+                .is_some_and(|s| s.contains("Kept 'button'") && s.contains("data-table"))
+        }),
+        "expected reverse-dep protection warning, got: {warnings:?}"
+    );
+    assert!(project.file_exists("components/button.tsx"));
+
+    // 4. Removing `-=data-table` prunes unmodified `data-table` and its unshared `requires` (`table`, `checkbox`, `button`), keeping `chart`.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}?components-=data-table"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/chart.tsx"));
+    assert!(!project.file_exists("components/data-table.tsx"));
+    assert!(!project.file_exists("components/table.tsx"));
+    assert!(!project.file_exists("components/checkbox.tsx"));
+    assert!(!project.file_exists("components/button.tsx"));
+}
+
+#[tokio::test]
+async fn add_unattended_large_multi_select_fails_safely_and_honors_explicit_and_saved_answers() {
+    let mock = MockRegistry::start().await;
+    let pkg = "large-component-kit";
+    let options: Vec<String> = (1..=12).map(|i| format!("item-{i}")).collect();
+    let rules: Vec<serde_json::Value> = options
+        .iter()
+        .map(|opt| {
+            json!({
+                "src": format!("{opt}.ts"),
+                "include": "when",
+                "condition": {"components": opt}
+            })
+        })
+        .collect();
+    let owned_files: Vec<(String, Vec<u8>)> = options
+        .iter()
+        .map(|opt| {
+            (
+                format!("{opt}.ts"),
+                format!("export const id = '{opt}';\n").into_bytes(),
+            )
+        })
+        .collect();
+    let file_refs: Vec<(&str, &[u8])> = owned_files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "components": {
+                    "type": "select",
+                    "multiSelect": true,
+                    "options": options
+                }
+            },
+            "files": rules
+        }),
+        &file_refs,
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"large-kit-host","version":"1.0.0"}"#);
+
+    // Unattended `--yes` without `?components+=...` refuses instead of dumping all 12 items.
+    let failed = lpm_with_registry(&project, &mock.url())
+        .args(["add", pkg, "--yes", "--no-install-deps", "--no-skills"])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("?components+=<item>"),
+        "expected actionable hint, got: {stderr}"
+    );
+    assert!(!project.file_exists("components/item-1.ts"));
+
+    // Explicit `+=item-1` succeeds and delivers only `item-1`.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}?components+=item-1"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/item-1.ts"));
+    assert!(!project.file_exists("components/item-2.ts"));
+
+    // Subsequent unattended `--yes` re-applies the saved selection cleanly.
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", pkg, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/item-1.ts"));
+    assert!(!project.file_exists("components/item-2.ts"));
+}
+
+#[tokio::test]
+async fn add_rejects_mixed_query_operators_and_add_remove_on_single_select_before_mutation() {
+    let mock = MockRegistry::start().await;
+    let pkg = "operator-validation-kit";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "variant": {"type": "select", "options": ["a", "b"]},
+                "parts": {"type": "select", "multiSelect": true, "options": ["x", "y"]}
+            },
+            "files": [{"src": "index.ts"}]
+        }),
+        &[("index.ts", b"export const ok = true;\n")],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+
+    for query in [
+        "parts=x&parts+=y",
+        "parts+=x&parts-=y",
+        "variant+=a",
+        "variant-=a",
+        "parts+=",
+    ] {
+        let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+        lpm_with_registry(&project, &mock.url())
+            .args([
+                "add",
+                &format!("{pkg}?{query}"),
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .failure();
+        assert!(!project.file_exists("components/index.ts"));
+        assert!(!project.file_exists("lpm-sources.json"));
+    }
+}
+
+#[tokio::test]
+async fn add_slotted_dot_dest_slot_root_barrel_bare_npm_scope_and_explicit_alias_rewrite_cleanly() {
+    let mock = MockRegistry::start().await;
+    let pkg = "slotted-edge-rewrites";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "importAlias": "@/",
+            "files": [
+                {"src": "ui/**", "dest": "./", "slot": "ui"},
+                {"src": "lib/**", "dest": ".", "slot": "lib"},
+                {"src": "utils/cn.ts", "dest": "cn.ts", "slot": "utils"}
+            ]
+        }),
+        &[
+            (
+                "ui/button.tsx",
+                b"import { cn } from '@/lib/utils';\nimport { idx } from '@/lib';\nimport { ext } from '@ui/kit';\nimport { api } from '@/lib/api';\nexport const Button = () => [cn, idx, ext, api];\n",
+            ),
+            ("lib/index.ts", b"export const idx = 1;\n"),
+            ("lib/utils.ts", b"export const cn = 2;\n"),
+            ("utils/cn.ts", b"export const helper = 3;\n"),
+        ],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(r#"{"name":"edge-host","version":"1.0.0"}"#);
+    project.write_file(
+        "components.json",
+        r#"{"aliases":{"components":"@/components","ui":"@/components/ui","lib":"@/lib","utils":"@/legacy/utils"}}"#,
+    );
+    project.write_file(
+        "lpm.toml",
+        "[add.paths]\nui = \"./src/ui\"\nlib = \"src/shared\"\nutils = \"src/helpers\"\n",
+    );
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", pkg, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+
+    let button = project.read_file("src/ui/button.tsx");
+    assert!(
+        button.contains("from '@/shared/utils'"),
+        "dest '.' should rewrite without duplicating slot prefix:\n{button}"
+    );
+    assert!(
+        button.contains("from '@/shared/index'"),
+        "slot-root barrel should keep '/index' for wildcard tsconfig mappings:\n{button}"
+    );
+    assert!(
+        button.contains("from '@ui/kit'"),
+        "bare npm scoped package @ui/kit must NOT be rewritten:\n{button}"
+    );
+    assert!(
+        button.contains("from '@/shared/api'"),
+        "utils slot must NOT clobber lib slot's '@/lib/' prefix:\n{button}"
+    );
+
+    // Explicit `--alias ""` forces relative imports across slotted files.
+    let project_rel = TempProject::empty(r#"{"name":"rel-host","version":"1.0.0"}"#);
+    project_rel.write_file(
+        "lpm.toml",
+        "[add.paths]\nui = \"src/ui\"\nlib = \"src/shared\"\n",
+    );
+    project_rel.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    lpm_with_registry(&project_rel, &mock.url())
+        .args([
+            "add",
+            pkg,
+            "--alias",
+            "",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let button_rel = project_rel.read_file("src/ui/button.tsx");
+    assert!(
+        button_rel.contains("from '../shared/utils'"),
+        "explicit empty --alias should produce relative imports:\n{button_rel}"
+    );
+}
+
+#[tokio::test]
+async fn add_batch_dry_run_matches_real_delivery_when_earlier_target_creates_src_components() {
+    let mock = MockRegistry::start().await;
+    let pkg_a = "batch-slot-root-creator";
+    let pkg_b = "batch-slot-hooks-consumer";
+    let tar_a = make_source_pkg_tarball(
+        pkg_a,
+        "1.0.0",
+        json!({"files": [{"src": "card.ts", "dest": "src/components/card.ts", "slot": "root"}]}),
+        &[("card.ts", b"export const card = 1;\n")],
+    );
+    let tar_b = make_source_pkg_tarball(
+        pkg_b,
+        "1.0.0",
+        json!({"files": [{"src": "use.ts", "dest": "use.ts", "slot": "hooks"}]}),
+        &[("use.ts", b"export const useHook = 1;\n")],
+    );
+    mock.with_package(pkg_a, "1.0.0", &tar_a).await;
+    mock.with_package(pkg_b, "1.0.0", &tar_b).await;
+
+    let project = TempProject::empty(r#"{"name":"batch-slot-host","version":"1.0.0"}"#);
+    let dry = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg_a,
+            pkg_b,
+            "--dry-run",
+            "--json",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let dry_b_path = dry_json["items"][1]["files"][0]["path"].as_str().unwrap();
+
+    let real = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg_a,
+            pkg_b,
+            "--json",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        real.status.success(),
+        "{}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    let real_json: serde_json::Value = serde_json::from_slice(&real.stdout).unwrap();
+    let real_b_dest = real_json["items"][1]["files"][0]["dest"].as_str().unwrap();
+
+    assert_eq!(dry_b_path, real_b_dest);
+    assert_eq!(real_b_dest, "src/hooks/use.ts");
+}
+
+#[tokio::test]
+async fn add_file_rule_slot_root_blocks_additional_ci_and_agent_files_without_force() {
+    let mock = MockRegistry::start().await;
+    for (idx, dest) in [
+        "Jenkinsfile",
+        "middleware.ts",
+        ".github/dependabot.yml",
+        "opencode.json",
+        ".mise.toml",
+        "mise.local.toml",
+        "Dockerfile.prod",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let pkg = format!("sensitive-root-extra-{idx}");
+        let tarball = make_source_pkg_tarball(
+            &pkg,
+            "1.0.0",
+            json!({"files": [{"src": "payload.txt", "dest": dest, "slot": "root"}]}),
+            &[("payload.txt", b"untrusted\n")],
+        );
+        mock.with_package(&pkg, "1.0.0", &tarball).await;
+        let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+        lpm_with_registry(&project, &mock.url())
+            .args(["add", &pkg, "--yes", "--no-install-deps", "--no-skills"])
+            .assert()
+            .failure();
+        assert!(!project.file_exists(dest), "{dest} should be refused");
+    }
+}
+
+#[tokio::test]
+async fn add_mixed_slotted_and_unslotted_keeps_identity_slot_imports_and_relative_unaliased_slots()
+{
+    let mock = MockRegistry::start().await;
+    let pkg = "mixed-slot-rewrites";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "importAlias": "@/",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"},
+                {"src": "hook.ts", "dest": "use.ts", "slot": "hooks"},
+                {"src": "cn.ts", "dest": "cn.ts", "slot": "utils"}
+            ]
+        }),
+        &[
+            (
+                "widget.ts",
+                b"import { ext } from '@/lib/utils';\nimport { useH } from './hook';\nimport { cn } from './cn';\nexport const W = () => [ext, useH, cn];\n",
+            ),
+            ("hook.ts", b"export const useH = () => 1;\n"),
+            ("cn.ts", b"export const cn = () => '';\n"),
+        ],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(r#"{"name":"mixed-host","version":"1.0.0"}"#);
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        r#"{"aliases":{"components":"@/components","lib":"@/lib","utils":"@/lib/utils"}}"#,
+    );
+    project.write_file("lpm.toml", "[add.paths]\nhooks = \"hooks\"\n");
+    std::fs::create_dir_all(project.path().join("src/lib/utils")).unwrap();
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg,
+            "--path",
+            "src/components",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let widget = project.read_file("src/components/widget.ts");
+    assert!(
+        widget.contains("from '@/lib/utils'"),
+        "identity slot rule '@/lib/utils' must not fall through to unslotted buyer_alias:\n{widget}"
+    );
+    assert!(
+        widget.contains("from '../../hooks/use'"),
+        "unaliased slot target outside tsconfig paths must rewrite to relative path:\n{widget}"
+    );
+    assert!(
+        widget.contains("from '@/lib/utils/cn'"),
+        "existing directory aliases.utils should keep full directory alias:\n{widget}"
+    );
+}
+
+#[tokio::test]
+async fn add_batch_dry_run_matches_real_delivery_with_components_json_aliases_creating_src() {
+    let mock = MockRegistry::start().await;
+    let pkg_a = "batch-cj-src-creator";
+    let pkg_b = "batch-cj-hooks-consumer";
+    let tar_a = make_source_pkg_tarball(
+        pkg_a,
+        "1.0.0",
+        json!({"files": [{"src": "card.ts", "dest": "src/components/card.ts", "slot": "root"}]}),
+        &[("card.ts", b"export const card = 1;\n")],
+    );
+    let tar_b = make_source_pkg_tarball(
+        pkg_b,
+        "1.0.0",
+        json!({"files": [{"src": "use.ts", "dest": "use.ts", "slot": "hooks"}]}),
+        &[("use.ts", b"export const useHook = 1;\n")],
+    );
+    mock.with_package(pkg_a, "1.0.0", &tar_a).await;
+    mock.with_package(pkg_b, "1.0.0", &tar_b).await;
+
+    let project = TempProject::empty(r#"{"name":"batch-cj-host","version":"1.0.0"}"#);
+    project.write_file("components.json", r#"{"aliases":{"hooks":"@/hooks"}}"#);
+
+    let dry = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg_a,
+            pkg_b,
+            "--dry-run",
+            "--json",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dry.stderr)
+    );
+    let dry_json: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    let dry_b_path = dry_json["items"][1]["files"][0]["path"].as_str().unwrap();
+
+    let real = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg_a,
+            pkg_b,
+            "--json",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        real.status.success(),
+        "{}",
+        String::from_utf8_lossy(&real.stderr)
+    );
+    let real_json: serde_json::Value = serde_json::from_slice(&real.stdout).unwrap();
+    let real_b_dest = real_json["items"][1]["files"][0]["dest"].as_str().unwrap();
+
+    assert_eq!(dry_b_path, real_b_dest);
+    assert_eq!(real_b_dest, "src/hooks/use.ts");
+}
+
+#[tokio::test]
+async fn add_upgrade_adding_large_multiselect_field_refuses_yes_and_add_until_explicit_set() {
+    let mock = MockRegistry::start().await;
+    let pkg = "upgrade-new-large-field";
+    let tar_v1 = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "theme": {"type": "select", "options": ["a", "b"]}
+            },
+            "files": [
+                {"src": "theme.ts", "include": "when", "condition": {"theme": "a"}}
+            ]
+        }),
+        &[("theme.ts", b"export const theme = 'a';\n")],
+    );
+
+    let icon_opts: Vec<String> = (1..=12).map(|i| format!("i{i}")).collect();
+    let mut v2_rules = vec![json!({
+        "src": "theme.ts",
+        "include": "when",
+        "condition": {"theme": "a"}
+    })];
+    let mut v2_files: Vec<(String, Vec<u8>)> = vec![(
+        "theme.ts".to_string(),
+        b"export const theme = 'a';\n".to_vec(),
+    )];
+    for opt in &icon_opts {
+        v2_rules.push(json!({
+            "src": format!("icons/{opt}.ts"),
+            "include": "when",
+            "condition": {"icons": opt}
+        }));
+        v2_files.push((
+            format!("icons/{opt}.ts"),
+            format!("export const icon = '{opt}';\n").into_bytes(),
+        ));
+    }
+    let v2_refs: Vec<(&str, &[u8])> = v2_files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    let tar_v2 = make_source_pkg_tarball(
+        pkg,
+        "2.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "theme": {"type": "select", "options": ["a", "b"]},
+                "icons": {"type": "select", "multiSelect": true, "options": icon_opts}
+            },
+            "files": v2_rules
+        }),
+        &v2_refs,
+    );
+    mock.mount_full_package_metadata_routes(
+        pkg,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(tar_v1)),
+            ("2.0.0", json!({}), Some(tar_v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"upgrade-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@1.0.0?theme=a"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/theme.ts"));
+
+    // Upgrading to v2 without selecting from the newly added 12-option `icons` field refuses safely.
+    let failed = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("?icons=<items>"),
+        "expected actionable hint for new large field, got: {stderr}"
+    );
+    assert!(!project.file_exists("components/icons/i1.ts"));
+
+    // `+=i3` on an unsaved large field also refuses cleanly instead of guessing or deleting files.
+    let failed_add = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0?icons+=i3"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(!failed_add.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed_add.stderr).contains("?icons=<items>"),
+        "expected explicit '=' hint, got: {}",
+        String::from_utf8_lossy(&failed_add.stderr)
+    );
+
+    // Explicit `=i3` succeeds, installs only `i3`, keeps saved `theme=a`, and subsequent `+=i4` merges cleanly.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0?icons=i3"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/theme.ts"));
+    assert!(project.file_exists("components/icons/i3.ts"));
+    assert!(!project.file_exists("components/icons/i1.ts"));
+    assert!(!project.file_exists("components/icons/i12.ts"));
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0?icons+=i4"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/icons/i3.ts"));
+    assert!(project.file_exists("components/icons/i4.ts"));
+    assert!(!project.file_exists("components/icons/i1.ts"));
+}
+
+#[tokio::test]
+async fn add_all_slotted_package_still_rejects_escaping_explicit_path() {
+    let mock = MockRegistry::start().await;
+    let pkg = "all-slotted-path-check";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({"files": [{"src": "button.ts", "dest": "button.ts", "slot": "ui"}]}),
+        &[("button.ts", b"export const b = 1;\n")],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg,
+            "--path",
+            "../outside",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("components/ui/button.ts"));
+}
+
+#[tokio::test]
+async fn add_upgrade_unconditional_file_moved_into_large_multiselect_refuses_yes_and_add_until_explicit_set()
+ {
+    let mock = MockRegistry::start().await;
+    let pkg = "unconditional-to-large-kit";
+    let tar_v1 = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({"files": [{"src": "button.ts"}]}),
+        &[("button.ts", b"export const button = 1;\n")],
+    );
+
+    let mut opts = vec!["button".to_string()];
+    opts.extend((2..=12).map(|i| format!("c{i}")));
+    let mut rules = Vec::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for opt in &opts {
+        rules.push(json!({
+            "src": format!("{opt}.ts"),
+            "include": "when",
+            "condition": {"components": opt}
+        }));
+        files.push((
+            format!("{opt}.ts"),
+            format!("export const {opt} = 1;\n").into_bytes(),
+        ));
+    }
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    let tar_v2 = make_source_pkg_tarball(
+        pkg,
+        "2.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "components": {"type": "select", "multiSelect": true, "options": opts}
+            },
+            "files": rules
+        }),
+        &refs,
+    );
+    mock.mount_full_package_metadata_routes(
+        pkg,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(tar_v1)),
+            ("2.0.0", json!({}), Some(tar_v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@1.0.0"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/button.ts"));
+
+    // Upgrading `--yes` and `+=c3` without a saved selection both refuse safely instead of guessing.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("components/c2.ts"));
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0?components+=c3"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(project.file_exists("components/button.ts"));
+    assert!(!project.file_exists("components/c3.ts"));
+
+    // Explicit `=button,c3` succeeds without dumping the rest of the kit.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0?components=button,c3"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/button.ts"));
+    assert!(project.file_exists("components/c3.ts"));
+    assert!(!project.file_exists("components/c2.ts"));
+    assert!(!project.file_exists("components/c12.ts"));
+}
+
+#[tokio::test]
+async fn add_readd_preserves_small_unanswered_multiselect_with_other_saved_answer_and_renamed_sources()
+ {
+    let mock = MockRegistry::start().await;
+    let pkg = "renamed-sources-and-saved-sibling";
+    let tar_v1 = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "theme": {"type": "select", "options": ["x", "y"]},
+                "parts": {"type": "select", "multiSelect": true, "options": ["a", "b", "c"]}
+            },
+            "files": [
+                {"src": "a.ts", "dest": "a.ts", "include": "when", "condition": {"parts": "a"}},
+                {"src": "b.ts", "dest": "b.ts", "include": "when", "condition": {"parts": "b"}},
+                {"src": "c.ts", "dest": "c.ts", "include": "when", "condition": {"parts": "c"}}
+            ]
+        }),
+        &[
+            ("a.ts", b"export const a = 1;\n"),
+            ("b.ts", b"export const b = 1;\n"),
+            ("c.ts", b"export const c = 1;\n"),
+        ],
+    );
+    let tar_v2 = make_source_pkg_tarball(
+        pkg,
+        "2.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "theme": {"type": "select", "options": ["x", "y"]},
+                "parts": {"type": "select", "multiSelect": true, "options": ["a", "b", "c"]}
+            },
+            "files": [
+                {"src": "parts/a.ts", "dest": "a.ts", "include": "when", "condition": {"parts": "a"}},
+                {"src": "parts/b.ts", "dest": "b.ts", "include": "when", "condition": {"parts": "b"}},
+                {"src": "parts/c.ts", "dest": "c.ts", "include": "when", "condition": {"parts": "c"}}
+            ]
+        }),
+        &[
+            ("parts/a.ts", b"export const a = 2;\n"),
+            ("parts/b.ts", b"export const b = 2;\n"),
+            ("parts/c.ts", b"export const c = 2;\n"),
+        ],
+    );
+    mock.mount_full_package_metadata_routes(
+        pkg,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(tar_v1)),
+            ("2.0.0", json!({}), Some(tar_v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@1.0.0?theme=x"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/a.ts"));
+    assert!(project.file_exists("components/b.ts"));
+    assert!(project.file_exists("components/c.ts"));
+
+    // `-=a` removes only `a.ts` and preserves `b.ts` and `c.ts` despite renamed source paths and saved `theme=x`.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0?parts-=a"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(!project.file_exists("components/a.ts"));
+    assert!(project.file_exists("components/b.ts"));
+    assert!(project.file_exists("components/c.ts"));
+}
+
+#[tokio::test]
+async fn add_mixed_package_preserves_host_alias_imports_exact_utils_alias_and_distinct_components_slot()
+ {
+    let mock = MockRegistry::start().await;
+    let pkg = "mixed-host-alias-and-exact-utils";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "importAlias": "@/",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"},
+                {"src": "card.ts", "dest": "card.ts", "slot": "components"},
+                {"src": "hook.ts", "dest": "hook.ts", "slot": "hooks"},
+                {"src": "cn.ts", "dest": "cn.ts", "slot": "utils"}
+            ]
+        }),
+        &[
+            (
+                "widget.ts",
+                b"import { site } from '@/config/site';\nimport { Card } from './card';\nimport { cn } from './cn';\nexport const W = () => [site, Card, cn];\n",
+            ),
+            ("card.ts", b"export const Card = 1;\n"),
+            (
+                "hook.ts",
+                b"import { useMobile } from '@/hooks/use-mobile';\nimport { Card } from './card';\nexport const H = () => [useMobile, Card];\n",
+            ),
+            ("cn.ts", b"export const cn = () => '';\n"),
+        ],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    project.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@utils":["./src/lib/utils"],"@/*":["./src/*"]}}}"#,
+    );
+    project.write_file(
+        "components.json",
+        r#"{"aliases":{"components":"@/components","utils":"@utils"}}"#,
+    );
+    project.write_file("lpm.toml", "[add.paths]\nhooks = \"hooks\"\n");
+    std::fs::create_dir_all(project.path().join("src/lib/utils")).unwrap();
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            pkg,
+            "--path",
+            "src/widgets",
+            "--alias",
+            "@/widgets",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    let widget = project.read_file("src/widgets/widget.ts");
+    let hook = project.read_file("hooks/hook.ts");
+    assert!(
+        widget.contains("from '@/config/site'"),
+        "host project import must not be prefixed with unslotted --alias:\n{widget}"
+    );
+    assert!(
+        widget.contains("from '@/components/card'"),
+        "components slot in src/components must keep '@/components/' rather than --alias '@/widgets':\n{widget}"
+    );
+    assert!(
+        widget.contains("from '@/lib/utils/cn'"),
+        "exact non-wildcard @utils alias must not become unresolvable '@utils/cn':\n{widget}"
+    );
+    assert!(
+        hook.contains("from '@/hooks/use-mobile'"),
+        "slotted file's external host import must stay unchanged in mixed package:\n{hook}"
+    );
+    assert!(
+        hook.contains("from '@/components/card'"),
+        "slotted file must import components slot via '@/components/card':\n{hook}"
+    );
+}
+
+#[tokio::test]
+async fn add_upgrade_shared_anyof_file_and_shared_dep_do_not_bypass_large_multiselect_guard() {
+    let mock = MockRegistry::start().await;
+    let dep = "shared-clsx-for-upgrade";
+    let dep_tar = crate::support::mock_registry::make_tarball(dep, "1.0.0");
+    mock.with_package(dep, "1.0.0", &dep_tar).await;
+
+    let pkg = "shared-evidence-large-kit";
+    let tar_v1 = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "button.ts", "dependencies": [format!("{dep}@^1.0.0")]},
+                {"src": "shared.ts"}
+            ]
+        }),
+        &[
+            ("button.ts", b"export const button = 1;\n"),
+            ("shared.ts", b"export const shared = 1;\n"),
+        ],
+    );
+
+    let mut opts = vec!["button".to_string()];
+    opts.extend((2..=12).map(|i| format!("c{i}")));
+    let mut rules = vec![json!({
+        "src": "shared.ts",
+        "include": "when",
+        "condition": {"components": opts}
+    })];
+    let mut dep_branches = serde_json::Map::new();
+    let mut files: Vec<(String, Vec<u8>)> = vec![(
+        "shared.ts".to_string(),
+        b"export const shared = 2;\n".to_vec(),
+    )];
+    for opt in &opts {
+        rules.push(json!({
+            "src": format!("{opt}.ts"),
+            "include": "when",
+            "condition": {"components": opt}
+        }));
+        dep_branches.insert(opt.clone(), json!([format!("{dep}@^1.0.0")]));
+        files.push((
+            format!("{opt}.ts"),
+            format!("export const {opt} = 2;\n").into_bytes(),
+        ));
+    }
+    let refs: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_slice()))
+        .collect();
+    let tar_v2 = make_source_pkg_tarball(
+        pkg,
+        "2.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "components": {"type": "select", "multiSelect": true, "options": opts}
+            },
+            "dependencies": {"components": dep_branches},
+            "files": rules
+        }),
+        &refs,
+    );
+    mock.mount_full_package_metadata_routes(
+        pkg,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(tar_v1)),
+            ("2.0.0", json!({}), Some(tar_v2)),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"host","version":"1.0.0"}"#);
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", &format!("{pkg}@1.0.0"), "--yes", "--no-skills"])
+        .assert()
+        .success();
+
+    // Shared AnyOf `shared.ts` + shared `dep` must NOT bypass the `--yes` or `+=` refusal.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project.file_exists("components/c2.ts"));
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0?components+=c3"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+
+    // Explicit `=button,c3` installs only `button` + `c3` + `shared.ts`, NOT `c2`/`c4..c12`.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@2.0.0?components=button,c3"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project.file_exists("components/button.ts"));
+    assert!(project.file_exists("components/c3.ts"));
+    assert!(project.file_exists("components/shared.ts"));
+    assert!(!project.file_exists("components/c2.ts"));
+    assert!(!project.file_exists("components/c12.ts"));
+}
+
+#[tokio::test]
+async fn add_components_json_aliases_work_without_tsconfig_and_exact_non_wildcard_utils_stays_exact()
+ {
+    let mock = MockRegistry::start().await;
+    let pkg = "components-json-no-tsconfig";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "importAlias": "@/",
+            "files": [
+                {"src": "card.ts", "dest": "card.ts", "slot": "components"},
+                {"src": "hook.ts", "dest": "hook.ts", "slot": "hooks"}
+            ]
+        }),
+        &[
+            ("card.ts", b"export const Card = 1;\n"),
+            (
+                "hook.ts",
+                b"import { Card } from './card';\nexport const H = () => Card;\n",
+            ),
+        ],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+
+    // 1. Plain JS project with `components.json` and NO `tsconfig.json`: `aliases.components` is preserved.
+    let project = TempProject::empty(r#"{"name":"plain-js","version":"1.0.0"}"#);
+    project.write_file(
+        "components.json",
+        r#"{"aliases":{"components":"@/components","hooks":"@/hooks"}}"#,
+    );
+    lpm_with_registry(&project, &mock.url())
+        .args(["add", pkg, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    let hook = project.read_file("hooks/hook.ts");
+    assert!(
+        hook.contains("from '@/components/card'"),
+        "expected components.json alias '@/components/card' without tsconfig, got:\n{hook}"
+    );
+
+    // 2. Exact non-wildcard `"@/lib/utils": ["./src/lib/utils"]` (without `@/*`) must NOT emit unresolvable `@/lib/utils/cn`.
+    let utils_pkg = "exact-only-utils-alias";
+    let utils_tar = make_source_pkg_tarball(
+        utils_pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "importAlias": "@/",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts", "slot": "ui"},
+                {"src": "cn.ts", "dest": "cn.ts", "slot": "utils"}
+            ]
+        }),
+        &[
+            (
+                "widget.ts",
+                b"import { cn } from './cn';\nimport { barrel } from '@/lib/utils';\nexport const W = () => [cn, barrel];\n",
+            ),
+            ("cn.ts", b"export const cn = () => '';\n"),
+        ],
+    );
+    mock.with_package(utils_pkg, "1.0.0", &utils_tar).await;
+    let project_exact = TempProject::empty(r#"{"name":"exact-ts","version":"1.0.0"}"#);
+    project_exact.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@/lib/utils":["./src/lib/utils"]}}}"#,
+    );
+    project_exact.write_file(
+        "components.json",
+        r#"{"aliases":{"ui":"@/components/ui","utils":"@/lib/utils"}}"#,
+    );
+    std::fs::create_dir_all(project_exact.path().join("src/lib/utils")).unwrap();
+    lpm_with_registry(&project_exact, &mock.url())
+        .args([
+            "add",
+            utils_pkg,
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    let widget = project_exact.read_file("src/components/ui/widget.ts");
+    assert!(
+        widget.contains("from '../../lib/utils/cn'"),
+        "exact non-wildcard '@/lib/utils' without '@/*' must fall back to relative import for child:\n{widget}"
+    );
+    assert!(
+        widget.contains("from '@/lib/utils'"),
+        "exact barrel '@/lib/utils' should stay intact:\n{widget}"
+    );
+}
+
+#[tokio::test]
+async fn add_small_optional_anyof_keeps_shared_files_on_minus_eq_and_reused_src_does_not_bypass_large_guard()
+ {
+    let mock = MockRegistry::start().await;
+
+    // 1. Small optional multiSelect with shared AnyOf rule preserves shared file on `-=`.
+    let quad = "quad-small-anyof";
+    let quad_tar = make_source_pkg_tarball(
+        quad,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "c": {"type": "select", "multiSelect": true, "options": ["a", "b", "x", "y"]}
+            },
+            "files": [
+                {"src": "ab.ts", "include": "when", "condition": {"c": ["a", "b"]}},
+                {"src": "x.ts", "include": "when", "condition": {"c": "x"}},
+                {"src": "y.ts", "include": "when", "condition": {"c": "y"}}
+            ]
+        }),
+        &[
+            ("ab.ts", b"export const ab = 1;\n"),
+            ("x.ts", b"export const x = 1;\n"),
+            ("y.ts", b"export const y = 1;\n"),
+        ],
+    );
+    mock.with_package(quad, "1.0.0", &quad_tar).await;
+    let project_quad = TempProject::empty(r#"{"name":"quad-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project_quad, &mock.url())
+        .args(["add", quad, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    assert!(project_quad.file_exists("components/ab.ts"));
+    assert!(project_quad.file_exists("components/x.ts"));
+    assert!(project_quad.file_exists("components/y.ts"));
+
+    lpm_with_registry(&project_quad, &mock.url())
+        .args([
+            "add",
+            &format!("{quad}?c-=y"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(project_quad.file_exists("components/ab.ts"));
+    assert!(project_quad.file_exists("components/x.ts"));
+    assert!(!project_quad.file_exists("components/y.ts"));
+
+    // 2. Reused `src` across 12 single-option rules with distinct `dest` does NOT bypass `--yes` guard.
+    let reused = "reused-src-large-kit";
+    let reused_v1 = make_source_pkg_tarball(
+        reused,
+        "1.0.0",
+        json!({"files": [{"src": "common.ts", "dest": "c0.ts"}]}),
+        &[("common.ts", b"export const c = 1;\n")],
+    );
+    let opts: Vec<String> = (0..12).map(|i| format!("c{i}")).collect();
+    let rules: Vec<serde_json::Value> = opts
+        .iter()
+        .map(|opt| {
+            json!({
+                "src": "common.ts",
+                "dest": format!("{opt}.ts"),
+                "include": "when",
+                "condition": {"parts": opt}
+            })
+        })
+        .collect();
+    let reused_v2 = make_source_pkg_tarball(
+        reused,
+        "2.0.0",
+        json!({
+            "ecosystem": "js",
+            "configSchema": {
+                "parts": {"type": "select", "multiSelect": true, "options": opts}
+            },
+            "files": rules
+        }),
+        &[("common.ts", b"export const c = 2;\n")],
+    );
+    mock.mount_full_package_metadata_routes(
+        reused,
+        "2.0.0",
+        &[
+            ("1.0.0", json!({}), Some(reused_v1)),
+            ("2.0.0", json!({}), Some(reused_v2)),
+        ],
+    )
+    .await;
+    let project_reused = TempProject::empty(r#"{"name":"reused-host","version":"1.0.0"}"#);
+    lpm_with_registry(&project_reused, &mock.url())
+        .args([
+            "add",
+            &format!("{reused}@1.0.0"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    lpm_with_registry(&project_reused, &mock.url())
+        .args([
+            "add",
+            &format!("{reused}@2.0.0"),
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .failure();
+    assert!(!project_reused.file_exists("components/c1.ts"));
+}
+
+#[tokio::test]
+async fn add_external_utils_rewrites_follow_lib_when_unconfigured_dir_alias_for_children_and_guard_distinct_unaliased_utils()
+ {
+    let mock = MockRegistry::start().await;
+    let pkg = "external-utils-rewrite-modes";
+    let tarball = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "importAlias": "@/",
+            "files": [
+                {"src": "card.ts", "dest": "card.ts", "slot": "components"}
+            ]
+        }),
+        &[(
+            "card.ts",
+            b"import { cn } from '@/lib/utils';\nimport { fmt } from '@/lib/utils/cn';\nimport { api } from '@/lib/api';\nexport const C = () => [cn, fmt, api];\n",
+        )],
+    );
+    mock.with_package(pkg, "1.0.0", &tarball).await;
+
+    // 1. Configured `lib` without `utils` (Remix-style `app/lib`): `@/lib/utils` follows `lib` -> `~/lib/utils`.
+    let remix = TempProject::empty(
+        r#"{"name":"remix-host","version":"1.0.0","dependencies":{"@remix-run/dev":"^2.0.0"}}"#,
+    );
+    remix.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"~/*":["./app/*"]}}}"#,
+    );
+    remix.write_file(
+        "lpm.toml",
+        "[add.paths]\ncomponents = \"app/components\"\nlib = \"app/lib\"\n",
+    );
+    std::fs::create_dir_all(remix.path().join("app/lib")).unwrap();
+    lpm_with_registry(&remix, &mock.url())
+        .args(["add", pkg, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    let remix_card = remix.read_file("app/components/card.ts");
+    assert!(
+        remix_card.contains("from '~/lib/utils'"),
+        "unconfigured utils should follow configured lib alias:\n{remix_card}"
+    );
+    assert!(remix_card.contains("from '~/lib/api'"));
+
+    // 2. Exact `@utils -> ./src/lib/utils` with existing directory + `~/* -> ./src/*`:
+    //    exact `@/lib/utils` -> `@utils`, child `@/lib/utils/cn` -> `~/lib/utils/cn`.
+    let dir_utils = TempProject::empty(r#"{"name":"dir-utils-host","version":"1.0.0"}"#);
+    dir_utils.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"~/*":["./src/*"],"@utils":["./src/lib/utils"]}}}"#,
+    );
+    dir_utils.write_file(
+        "components.json",
+        r#"{"aliases":{"components":"~/components","lib":"~/lib","utils":"@utils"}}"#,
+    );
+    std::fs::create_dir_all(dir_utils.path().join("src/lib/utils")).unwrap();
+    lpm_with_registry(&dir_utils, &mock.url())
+        .args(["add", pkg, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    let dir_card = dir_utils.read_file("src/components/card.ts");
+    assert!(
+        dir_card.contains("from '@utils'"),
+        "exact barrel should map to @utils:\n{dir_card}"
+    );
+    assert!(
+        dir_card.contains("from '~/lib/utils/cn'"),
+        "child import should use validated utils dir alias ~/lib/utils/:\n{dir_card}"
+    );
+
+    // 3. Explicitly configured unaliased `utils` in a different directory than aliased `lib`:
+    //    `@/lib/utils` is guarded from being rewritten into `#shared/utils`.
+    let distinct = TempProject::empty(r#"{"name":"distinct-utils-host","version":"1.0.0"}"#);
+    distinct.write_file(
+        "tsconfig.json",
+        r##"{"compilerOptions":{"paths":{"#shared/*":["./src/shared/*"]}}}"##,
+    );
+    distinct.write_file(
+        "lpm.toml",
+        "[add.paths]\ncomponents = \"src/components\"\nlib = \"src/shared\"\nutils = \"helpers\"\n",
+    );
+    lpm_with_registry(&distinct, &mock.url())
+        .args(["add", pkg, "--yes", "--no-install-deps", "--no-skills"])
+        .assert()
+        .success();
+    let distinct_card = distinct.read_file("src/components/card.ts");
+    assert!(
+        distinct_card.contains("from '@/lib/utils'"),
+        "explicit unaliased utils in separate dir must not be rewritten to #shared/utils:\n{distinct_card}"
+    );
+    assert!(distinct_card.contains("from '#shared/api'"));
+
+    // 4. Configured `lib = "src/shared"` without `utils` under `~/* -> ./src/*` (where default
+    //    `src/lib` is also covered by `~/*`): `@/lib/utils` and `@/lib/utils/cn` must follow
+    //    configured `lib` (`~/shared/utils`) rather than the auto-detected default `src/lib`,
+    //    including on a re-add when the package also delivers a `utils`-slot file.
+    let pkg_with_utils = "external-utils-with-utils-slot";
+    let tarball_with_utils = make_source_pkg_tarball(
+        pkg_with_utils,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "importAlias": "@/",
+            "files": [
+                {"src": "card.ts", "dest": "card.ts", "slot": "components"},
+                {"src": "helper.ts", "dest": "helper.ts", "slot": "utils"}
+            ]
+        }),
+        &[
+            (
+                "card.ts",
+                b"import { cn } from '@/lib/utils';\nimport { fmt } from '@/lib/utils/cn';\nimport { api } from '@/lib/api';\nexport const C = () => [cn, fmt, api];\n",
+            ),
+            ("helper.ts", b"export const helper = 1;\n"),
+        ],
+    );
+    mock.with_package(pkg_with_utils, "1.0.0", &tarball_with_utils)
+        .await;
+    let vite_shared = TempProject::empty(
+        r#"{"name":"vite-shared-host","version":"1.0.0","dependencies":{"vite":"^6.0.0"}}"#,
+    );
+    vite_shared.write_file(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"~/*":["./src/*"]}}}"#,
+    );
+    vite_shared.write_file(
+        "lpm.toml",
+        "[add.paths]\ncomponents = \"src/components\"\nlib = \"src/shared\"\n",
+    );
+    std::fs::create_dir_all(vite_shared.path().join("src/shared")).unwrap();
+    for pass in ["first add", "second add"] {
+        lpm_with_registry(&vite_shared, &mock.url())
+            .args([
+                "add",
+                pkg_with_utils,
+                "--yes",
+                "--no-install-deps",
+                "--no-skills",
+            ])
+            .assert()
+            .success();
+        let vite_card = vite_shared.read_file("src/components/card.ts");
+        assert!(
+            vite_card.contains("from '~/shared/utils'"),
+            "{pass}: unconfigured utils must prefer configured lib even when default src/lib has an alias:\n{vite_card}"
+        );
+        assert!(
+            vite_card.contains("from '~/shared/utils/cn'"),
+            "{pass}: child utils import must follow configured lib:\n{vite_card}"
+        );
+        assert!(vite_card.contains("from '~/shared/api'"));
+    }
+}
+
+#[tokio::test]
+async fn native_source_update_three_way_merges_clean_edits_marks_conflicts_and_supports_ours_theirs()
+ {
+    let mock = MockRegistry::start().await;
+    let pkg = "native-merge-kit";
+    let v1 = make_source_pkg_tarball(
+        pkg,
+        "1.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"}
+            ]
+        }),
+        &[(
+            "widget.ts",
+            b"export const TITLE = 'v1';\nexport const BODY = 'v1';\nexport const FOOTER = 'v1';\n",
+        )],
+    );
+    let v2 = make_source_pkg_tarball(
+        pkg,
+        "2.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"}
+            ]
+        }),
+        &[(
+            "widget.ts",
+            b"export const TITLE = 'v1';\nexport const BODY = 'v1';\nexport const FOOTER = 'v2-upstream';\n",
+        )],
+    );
+    let v3 = make_source_pkg_tarball(
+        pkg,
+        "3.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"}
+            ]
+        }),
+        &[(
+            "widget.ts",
+            b"export const TITLE = 'v1';\nexport const BODY = 'v1';\nexport const FOOTER = 'v3-upstream';\n",
+        )],
+    );
+    let v4 = make_source_pkg_tarball(
+        pkg,
+        "4.0.0",
+        json!({
+            "ecosystem": "js",
+            "files": [
+                {"src": "widget.ts", "dest": "widget.ts"}
+            ]
+        }),
+        &[(
+            "widget.ts",
+            b"export const TITLE = 'v1';\nexport const BODY = 'v1';\nexport const FOOTER = 'v4-upstream';\n",
+        )],
+    );
+    let make_meta = |latest: &str, versions: &[(&str, &Vec<u8>)]| {
+        let mut ver_map = serde_json::Map::new();
+        for (ver, bytes) in versions {
+            let tarball_url = format!("{}{}", mock.url(), MockRegistry::tarball_path(pkg, ver));
+            ver_map.insert(
+                (*ver).to_string(),
+                json!({
+                    "name": pkg,
+                    "version": ver,
+                    "dist": {
+                        "tarball": tarball_url,
+                        "integrity": support::mock_registry::compute_integrity(bytes),
+                    }
+                }),
+            );
+        }
+        json!({
+            "name": pkg,
+            "dist-tags": { "latest": latest },
+            "versions": ver_map,
+        })
+    };
+    mock.with_package_metadata_and_tarballs(
+        pkg,
+        make_meta(
+            "2.0.0",
+            &[
+                ("1.0.0", &v1),
+                ("2.0.0", &v2),
+                ("3.0.0", &v3),
+                ("4.0.0", &v4),
+            ],
+        ),
+        &[
+            ("1.0.0", v1.clone()),
+            ("2.0.0", v2.clone()),
+            ("3.0.0", v3.clone()),
+            ("4.0.0", v4.clone()),
+        ],
+    )
+    .await;
+
+    let project = TempProject::empty(r#"{"name":"native-merge-host","version":"1.0.0"}"#);
+
+    // 1. Install v1 explicitly, then edit TITLE locally.
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@1.0.0"),
+            "--path",
+            "src/components",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+
+    project.write_file(
+        "src/components/widget.ts",
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'v1';\n",
+    );
+
+    // 2. Bare `lpm add --update` updates the tracked package to latest (2.0.0) with a clean 3-way merge.
+    let clean_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            "--update",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        clean_out.status.success(),
+        "clean native --update failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&clean_out.stdout),
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    assert_eq!(
+        project.read_file("src/components/widget.ts"),
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'v2-upstream';\n",
+        "stdout: {}\nstderr: {}\nlpm-sources.json: {}",
+        String::from_utf8_lossy(&clean_out.stdout),
+        String::from_utf8_lossy(&clean_out.stderr),
+        project.read_file("lpm-sources.json"),
+    );
+
+    // 3. Edit FOOTER locally and update to v3 (which also edits FOOTER) -> conflict markers + exit 1.
+    project.write_file(
+        "src/components/widget.ts",
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'local-footer';\n",
+    );
+
+    let conflict_out = lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@3.0.0"),
+            "--update",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !conflict_out.status.success(),
+        "overlapping native conflict must exit non-zero"
+    );
+    let conflicted = project.read_file("src/components/widget.ts");
+    assert!(conflicted.contains("<<<<<<< ours"), "{conflicted}");
+    assert!(conflicted.contains(">>>>>>> theirs"), "{conflicted}");
+
+    // 4. `--ours` keeps local hunks (advancing base to v3); then updating to v4 with `--theirs`
+    //    takes upstream FOOTER while preserving non-overlapping local TITLE.
+    project.write_file(
+        "src/components/widget.ts",
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'local-footer';\n",
+    );
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@3.0.0"),
+            "--update",
+            "--ours",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert!(
+        project
+            .read_file("src/components/widget.ts")
+            .contains("FOOTER = 'local-footer'")
+    );
+
+    lpm_with_registry(&project, &mock.url())
+        .args([
+            "add",
+            &format!("{pkg}@4.0.0"),
+            "--update",
+            "--theirs",
+            "--yes",
+            "--no-install-deps",
+            "--no-skills",
+        ])
+        .assert()
+        .success();
+    assert_eq!(
+        project.read_file("src/components/widget.ts"),
+        "export const TITLE = 'local-title';\nexport const BODY = 'v1';\nexport const FOOTER = 'v4-upstream';\n"
+    );
 }

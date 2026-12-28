@@ -78,6 +78,7 @@ pub fn rewrite_imports(
     )
 }
 
+#[cfg(test)]
 pub fn rewrite_imports_indexed(
     content: &str,
     file_src_path: &str,
@@ -95,6 +96,40 @@ pub fn rewrite_imports_indexed(
         buyer_alias,
         src_to_dest,
         dest_files,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "slotted rewriting requires explicit source, destination, slot alias, and prefix context"
+)]
+pub fn rewrite_imports_indexed_slotted(
+    content: &str,
+    file_src_path: &str,
+    file_dest_path: &str,
+    author_alias: Option<&str>,
+    buyer_alias: Option<&str>,
+    src_to_dest: &HashMap<&str, &str>,
+    dest_files: &HashSet<&str>,
+    dest_buyer_aliases: Option<&HashMap<&str, (&str, &str)>>,
+    unslotted_dest_prefix: Option<&str>,
+    fallback_prefix_rewriter: Option<&CompiledPrefixRewriter>,
+) -> Option<String> {
+    rewrite_imports_indexed_inner(
+        content,
+        file_src_path,
+        file_dest_path,
+        author_alias,
+        buyer_alias,
+        src_to_dest,
+        dest_files,
+        dest_buyer_aliases,
+        unslotted_dest_prefix,
+        fallback_prefix_rewriter,
         None,
     )
 }
@@ -121,6 +156,9 @@ pub fn rewrite_imports_indexed_collecting_bare(
         buyer_alias,
         src_to_dest,
         dest_files,
+        None,
+        None,
+        None,
         Some(bare_specifiers),
     )
 }
@@ -137,6 +175,9 @@ fn rewrite_imports_indexed_inner(
     buyer_alias: Option<&str>,
     src_to_dest: &HashMap<&str, &str>,
     dest_files: &HashSet<&str>,
+    dest_buyer_aliases: Option<&HashMap<&str, (&str, &str)>>,
+    unslotted_dest_prefix: Option<&str>,
+    fallback_prefix_rewriter: Option<&CompiledPrefixRewriter>,
     mut bare_specifiers: Option<&mut HashSet<String>>,
 ) -> Option<String> {
     let file_src_path = normalize_separators(file_src_path);
@@ -152,7 +193,7 @@ fn rewrite_imports_indexed_inner(
         {
             bare_specifiers.insert(specifier.to_string());
         }
-        if let Some(new_specifier) = resolve_and_rewrite(
+        let rewritten = resolve_and_rewrite(
             specifier,
             &file_src_dir,
             &file_dest_dir,
@@ -160,7 +201,13 @@ fn rewrite_imports_indexed_inner(
             buyer_alias,
             src_to_dest,
             dest_files,
-        ) {
+            dest_buyer_aliases,
+            unslotted_dest_prefix,
+            fallback_prefix_rewriter,
+        );
+        if let Some(new_specifier) = rewritten
+            && new_specifier != specifier
+        {
             replacements.push((range, new_specifier));
         }
     });
@@ -194,6 +241,10 @@ fn normalize_separators(path: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "specifier resolution carries source, destination, slot alias, and fallback prefix context"
+)]
 fn resolve_and_rewrite(
     specifier: &str,
     file_src_dir: &str,
@@ -202,7 +253,48 @@ fn resolve_and_rewrite(
     buyer_alias: Option<&str>,
     src_to_dest: &HashMap<&str, &str>,
     dest_files: &HashSet<&str>,
+    dest_buyer_aliases: Option<&HashMap<&str, (&str, &str)>>,
+    unslotted_dest_prefix: Option<&str>,
+    fallback_prefix_rewriter: Option<&CompiledPrefixRewriter>,
 ) -> Option<String> {
+    let target_specifier = |resolved_dest: &str,
+                            requested: &str,
+                            keep_if_it_resolves: bool,
+                            source_named_file: bool|
+     -> Option<String> {
+        if let Some((slot_alias, slot_root_prefix)) =
+            dest_buyer_aliases.and_then(|map| map.get(resolved_dest).copied())
+        {
+            let full_path = import_path_for(resolved_dest, requested, true, dest_files);
+            // Slot-root barrel (`<slot_root>/index.ts`): `import_path_for` strips
+            // `/index`, leaving `<slot_root>`. TypeScript wildcard mappings like
+            // `"@ui/*": ["./src/ui/*"]` require a segment after `/`, so keep `index`.
+            if (!slot_root_prefix.is_empty()
+                && slot_root_prefix.strip_suffix('/') == Some(full_path.as_str()))
+                || (slot_root_prefix.is_empty() && full_path.is_empty())
+            {
+                return Some(format!("{slot_alias}index"));
+            }
+            let rel_in_slot = full_path
+                .strip_prefix(slot_root_prefix)
+                .unwrap_or(full_path.as_str());
+            return Some(format!("{slot_alias}{rel_in_slot}"));
+        }
+        compute_new_specifier(
+            resolved_dest,
+            file_dest_dir,
+            if dest_buyer_aliases.is_some() {
+                None
+            } else {
+                buyer_alias
+            },
+            requested,
+            keep_if_it_resolves,
+            source_named_file,
+            dest_files,
+        )
+    };
+
     match classify_specifier(specifier, author_alias) {
         SpecifierKind::Relative => {
             // An import that climbs above the source package points into the
@@ -217,29 +309,13 @@ fn resolve_and_rewrite(
             {
                 let source_named_file =
                     has_file_named(&resolved_src, |path| src_to_dest.contains_key(path));
-                return compute_new_specifier(
-                    dest_path,
-                    file_dest_dir,
-                    buyer_alias,
-                    specifier,
-                    true,
-                    source_named_file,
-                    dest_files,
-                );
+                return target_specifier(dest_path, specifier, true, source_named_file);
             }
 
             if !leaves_the_root(file_dest_dir, specifier) {
                 let resolved_dest = normalize_path(&join_path(file_dest_dir, specifier));
                 if let Some(dest_match) = try_resolve_set(&resolved_dest, folder, dest_files) {
-                    return compute_new_specifier(
-                        dest_match,
-                        file_dest_dir,
-                        buyer_alias,
-                        specifier,
-                        true,
-                        false,
-                        dest_files,
-                    );
+                    return target_specifier(dest_match, specifier, true, false);
                 }
             }
 
@@ -256,30 +332,31 @@ fn resolve_and_rewrite(
             if let Some(src_match) = try_resolve_map_key(path, folder, src_to_dest)
                 && let Some(dest_path) = src_to_dest.get(src_match)
             {
-                return compute_new_specifier(
-                    dest_path,
-                    file_dest_dir,
-                    buyer_alias,
-                    path,
-                    false,
-                    false,
-                    dest_files,
-                );
+                return target_specifier(dest_path, path, false, false);
             }
 
             if let Some(dest_match) = try_resolve_set(path, folder, dest_files) {
-                if buyer_alias == author_alias {
+                if buyer_alias == author_alias && dest_buyer_aliases.is_none() {
                     return None;
                 }
-                return compute_new_specifier(
-                    dest_match,
-                    file_dest_dir,
-                    buyer_alias,
-                    path,
-                    false,
-                    false,
-                    dest_files,
-                );
+                return target_specifier(dest_match, path, false, false);
+            }
+
+            if let Some(prefix) = unslotted_dest_prefix {
+                let candidate = format!("{prefix}{path}");
+                if let Some(dest_match) = try_resolve_set(&candidate, folder, dest_files) {
+                    return target_specifier(dest_match, path, false, false);
+                }
+            }
+
+            if let Some(prefix_rewriter) = fallback_prefix_rewriter {
+                match prefix_rewriter.match_specifier(specifier) {
+                    PrefixRewriteMatch::Matched(rewritten) => return Some(rewritten),
+                    // Identity rule matched (e.g. `@/lib/utils -> @/lib/utils`): stop
+                    // fallthrough to the unslotted `buyer_alias`.
+                    PrefixRewriteMatch::Unchanged => return None,
+                    PrefixRewriteMatch::NoMatch => {}
+                }
             }
 
             if buyer_alias != author_alias
@@ -291,6 +368,8 @@ fn resolve_and_rewrite(
             None
         }
 
+        // Never rewrite bare specifiers through slot prefix fallbacks: bare
+        // imports like `@ui/kit` or `@lib/external` can be real npm packages.
         SpecifierKind::Bare => None,
     }
 }
@@ -307,6 +386,222 @@ pub fn collect_bare_specifiers(content: &str, author_alias: Option<&str>) -> Has
     });
 
     bare
+}
+
+/// Outcome of matching a specifier against [`CompiledPrefixRewriter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrefixRewriteMatch {
+    /// A rule matched and changed the specifier.
+    Matched(String),
+    /// A rule matched whose target is identical to the input specifier.
+    Unchanged,
+    /// No rule matched the specifier.
+    NoMatch,
+}
+
+/// Pre-compiled prefix rewriter for multi-file batches, avoiding per-file
+/// sorting and enabling `O(1)` exact-specifier lookup via a custom resolver.
+pub struct CompiledPrefixRewriter {
+    exact: HashMap<String, String>,
+    prefixes: Vec<(String, String)>,
+}
+
+impl CompiledPrefixRewriter {
+    pub fn new(prefix_map: Vec<(String, String)>) -> Self {
+        Self::new_with_exact(prefix_map, Vec::new())
+    }
+
+    /// Builds a prefix rewriter with additional `exact_only` rules that match
+    /// only the exact specifier string and never rewrite `<from>/<rest>` child
+    /// paths.
+    pub fn new_with_exact(
+        prefix_map: Vec<(String, String)>,
+        exact_only: Vec<(String, String)>,
+    ) -> Self {
+        let mut exact = HashMap::new();
+        let mut prefixes = Vec::new();
+        for (from, to) in prefix_map {
+            if from.is_empty() {
+                continue;
+            }
+            if !from.ends_with('/') {
+                exact.entry(from.clone()).or_insert_with(|| to.clone());
+            }
+            prefixes.push((from, to));
+        }
+        for (from, to) in exact_only {
+            if from.is_empty() {
+                continue;
+            }
+            exact.entry(from).or_insert(to);
+        }
+        prefixes.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        prefixes.dedup_by(|a, b| a.0 == b.0);
+        Self { exact, prefixes }
+    }
+
+    /// Matches a single non-relative specifier against the compiled prefix map,
+    /// distinguishing an identity rule match from a miss.
+    pub fn match_specifier(&self, specifier: &str) -> PrefixRewriteMatch {
+        if specifier.starts_with("//")
+            || specifier.starts_with("./")
+            || specifier.starts_with("../")
+            || specifier == "."
+            || specifier == ".."
+        {
+            return PrefixRewriteMatch::NoMatch;
+        }
+        if let Some(to) = self.exact.get(specifier) {
+            let target = to.trim_end_matches('/');
+            if target.is_empty() || target == specifier {
+                return PrefixRewriteMatch::Unchanged;
+            }
+            return PrefixRewriteMatch::Matched(target.to_string());
+        }
+        for (from, to) in &self.prefixes {
+            if let Some(from_barrel) = from.strip_suffix('/') {
+                if !from_barrel.is_empty() && specifier == from_barrel {
+                    let target = to.trim_end_matches('/');
+                    if target.is_empty() || target == specifier {
+                        return PrefixRewriteMatch::Unchanged;
+                    }
+                    return PrefixRewriteMatch::Matched(target.to_string());
+                }
+                if let Some(rest) = specifier.strip_prefix(from.as_str()) {
+                    let rewritten = if to.ends_with('/') {
+                        format!("{to}{rest}")
+                    } else {
+                        format!("{to}/{rest}")
+                    };
+                    if rewritten == specifier {
+                        return PrefixRewriteMatch::Unchanged;
+                    }
+                    return PrefixRewriteMatch::Matched(rewritten);
+                }
+            } else if let Some(rest) = specifier
+                .strip_prefix(from.as_str())
+                .and_then(|s| s.strip_prefix('/'))
+            {
+                let target = to.trim_end_matches('/');
+                let rewritten = format!("{target}/{rest}");
+                if rewritten == specifier {
+                    return PrefixRewriteMatch::Unchanged;
+                }
+                return PrefixRewriteMatch::Matched(rewritten);
+            }
+        }
+        PrefixRewriteMatch::NoMatch
+    }
+
+    pub fn rewrite_with_exact_resolver(
+        &self,
+        content: &str,
+        mut resolve_exact: impl FnMut(&str) -> Option<String>,
+    ) -> Option<String> {
+        let mut replacements = Vec::new();
+        visit_code_specifier_ranges(content, |range| {
+            let specifier = &content[range.clone()];
+            if specifier.starts_with("//") {
+                return;
+            }
+            if let Some(resolved) = resolve_exact(specifier) {
+                let target = resolved.trim_end_matches('/');
+                if !target.is_empty() && target != specifier {
+                    replacements.push((range, target.to_string()));
+                }
+                return;
+            }
+            if specifier.starts_with("./")
+                || specifier.starts_with("../")
+                || specifier == "."
+                || specifier == ".."
+            {
+                return;
+            }
+            if let Some(to) = self.exact.get(specifier) {
+                let target = to.trim_end_matches('/');
+                if !target.is_empty() && target != specifier {
+                    replacements.push((range, target.to_string()));
+                }
+                return;
+            }
+            for (from, to) in &self.prefixes {
+                if let Some(from_barrel) = from.strip_suffix('/') {
+                    if !from_barrel.is_empty() && specifier == from_barrel {
+                        let target = to.trim_end_matches('/');
+                        if !target.is_empty() && target != specifier {
+                            replacements.push((range, target.to_string()));
+                        }
+                        break;
+                    }
+                    if let Some(rest) = specifier.strip_prefix(from.as_str()) {
+                        let rewritten = if to.ends_with('/') {
+                            format!("{to}{rest}")
+                        } else {
+                            format!("{to}/{rest}")
+                        };
+                        if rewritten != specifier {
+                            replacements.push((range, rewritten));
+                        }
+                        break;
+                    }
+                } else if let Some(rest) = specifier
+                    .strip_prefix(from.as_str())
+                    .and_then(|s| s.strip_prefix('/'))
+                {
+                    let target = to.trim_end_matches('/');
+                    let rewritten = format!("{target}/{rest}");
+                    if rewritten != specifier {
+                        replacements.push((range, rewritten));
+                    }
+                    break;
+                }
+            }
+        });
+
+        if replacements.is_empty() {
+            return None;
+        }
+
+        let extra: usize = replacements
+            .iter()
+            .map(|(range, replacement)| replacement.len().saturating_sub(range.len()))
+            .sum();
+        let mut result = String::with_capacity(content.len() + extra);
+        let mut copied = 0;
+        for (range, replacement) in replacements {
+            if range.start < copied {
+                continue;
+            }
+            result.push_str(&content[copied..range.start]);
+            result.push_str(&replacement);
+            copied = range.end;
+        }
+        result.push_str(&content[copied..]);
+        Some(result)
+    }
+}
+
+/// Rewrites import/require specifiers using an explicit list of
+/// `(author_prefix, buyer_prefix)` rules, evaluated longest-prefix-first.
+///
+/// Prefix rules ending with `/` match any specifier starting with that prefix
+/// (for example `@/components/ui/` or `@ui/`). Prefix rules without a trailing
+/// `/` match either the exact specifier or a subpath separated by `/` (so
+/// `@/lib/utils` rewrites `@/lib/utils` and `@/lib/utils/cn`, never
+/// `@/lib/utils-extra`).
+///
+/// Relative specifiers (`./`, `../`, `.`, `..`) and protocol-relative URLs
+/// (`//`) are left unchanged.
+#[cfg(test)]
+pub fn rewrite_imports_with_prefix_map(
+    content: &str,
+    prefix_map: &[(String, String)],
+) -> Option<String> {
+    if prefix_map.is_empty() {
+        return None;
+    }
+    CompiledPrefixRewriter::new(prefix_map.to_vec()).rewrite_with_exact_resolver(content, |_| None)
 }
 
 fn visit_code_specifier_ranges(content: &str, mut visit: impl FnMut(std::ops::Range<usize>)) {
@@ -2112,5 +2407,138 @@ import { c } from "react";
         .expect("comment-separated require must be rewritten");
 
         assert!(rewritten.contains(r#""@/app/shared/util""#));
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_prefers_longest_prefix_and_preserves_scoped_packages() {
+        let code = r#"
+import { Button } from "@/components/ui/button";
+import { Header } from "@/components/header";
+import { cn } from "@/lib/utils";
+import { extra } from "@/lib/utils-extra";
+import { Slot } from "@radix-ui/react-slot";
+import { useMobile } from "@hooks/use-mobile";
+import { local } from "./local";
+// import { ignored } from "@/components/ui/button";
+"#;
+        let rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            ("@/components/ui/".to_string(), "~/ui/".to_string()),
+            ("@/lib/utils".to_string(), "~/helpers/cn".to_string()),
+            ("@/lib/".to_string(), "~/lib/".to_string()),
+            ("@hooks/".to_string(), "~/hooks/".to_string()),
+        ];
+
+        let rewritten =
+            rewrite_imports_with_prefix_map(code, &rules).expect("expected imports to rewrite");
+        assert!(rewritten.contains(r#"from "~/ui/button""#), "{rewritten}");
+        assert!(
+            rewritten.contains(r#"from "~/components/header""#),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains(r#"from "~/helpers/cn""#), "{rewritten}");
+        assert!(
+            rewritten.contains(r#"from "~/lib/utils-extra""#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "@radix-ui/react-slot""#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "~/hooks/use-mobile""#),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains(r#"from "./local""#), "{rewritten}");
+        assert!(
+            rewritten.contains(r#"// import { ignored } from "@/components/ui/button";"#),
+            "{rewritten}"
+        );
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_preserves_unchanged_specific_slot_under_rewritten_parent() {
+        let code = r#"
+import { Button } from "@/components/ui/button";
+import { Header } from "@/components/header";
+import { cn } from "@/lib/utils";
+import { api } from "@/lib/api";
+"#;
+        let rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            (
+                "@/components/ui/".to_string(),
+                "@/components/ui/".to_string(),
+            ),
+            ("@/lib/".to_string(), "~/lib/".to_string()),
+            ("@/lib/utils".to_string(), "@/lib/utils".to_string()),
+        ];
+
+        let rewritten =
+            rewrite_imports_with_prefix_map(code, &rules).expect("parent imports must rewrite");
+        assert!(
+            rewritten.contains(r#"from "@/components/ui/button""#),
+            "unchanged ui slot must not be clobbered by parent rule: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "~/components/header""#),
+            "{rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "@/lib/utils""#),
+            "unchanged utils alias must not be clobbered by lib rule: {rewritten}"
+        );
+        assert!(rewritten.contains(r#"from "~/lib/api""#), "{rewritten}");
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_handles_bare_barrel_imports_with_trailing_slash_rules() {
+        let code = r#"
+import { Button } from "@/components/ui";
+import { Header } from "@/components/header";
+"#;
+        let identity_rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            (
+                "@/components/ui/".to_string(),
+                "@/components/ui/".to_string(),
+            ),
+        ];
+        let rewritten = rewrite_imports_with_prefix_map(code, &identity_rules)
+            .expect("header import must rewrite");
+        assert!(
+            rewritten.contains(r#"from "@/components/ui""#),
+            "identity trailing-slash rule must protect bare barrel import: {rewritten}"
+        );
+        assert!(
+            rewritten.contains(r#"from "~/components/header""#),
+            "{rewritten}"
+        );
+
+        let moved_rules = vec![
+            ("@/components/".to_string(), "~/components/".to_string()),
+            ("@/components/ui/".to_string(), "~/ui/".to_string()),
+        ];
+        let rewritten_moved = rewrite_imports_with_prefix_map(code, &moved_rules)
+            .expect("moved barrel import must rewrite");
+        assert!(
+            rewritten_moved.contains(r#"from "~/ui""#),
+            "{rewritten_moved}"
+        );
+    }
+
+    #[test]
+    fn multi_prefix_rewriter_prefers_exact_rule_over_same_base_trailing_slash_rule() {
+        let code = r#"
+import { a } from "@/foo";
+import { b } from "@/foo/bar";
+"#;
+        let rules = vec![
+            ("@/foo/".to_string(), "~/dir/".to_string()),
+            ("@/foo".to_string(), "~/exact".to_string()),
+        ];
+        let rewritten = rewrite_imports_with_prefix_map(code, &rules).expect("rewrites");
+        assert!(rewritten.contains(r#"from "~/exact""#), "{rewritten}");
+        assert!(rewritten.contains(r#"from "~/dir/bar""#), "{rewritten}");
     }
 }

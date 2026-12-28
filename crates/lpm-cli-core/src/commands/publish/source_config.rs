@@ -9,7 +9,7 @@ use std::io::Read as _;
 use std::ops::ControlFlow;
 
 /// The largest lpm.config.json LPM.dev Registry accepts, as compact JSON.
-const MAX_CONFIG_BYTES: usize = 128 * 1024;
+const MAX_CONFIG_BYTES: usize = 512 * 1024;
 
 /// Checks a package's lpm.config.json against the files it ships, reading
 /// its template rules' files from `tarball`, the gzipped tarball the
@@ -296,5 +296,38 @@ mod tests {
             error.contains("can't read src/a.ts back from the publish tarball"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn registry_limits_accept_512_kib_config_and_reject_one_byte_over() {
+        let make_doc = |pad_len: usize| {
+            let mut doc = serde_json::json!({
+                "ecosystem": "js",
+                "files": [{"src": "src/a.ts", "dest": "a.ts"}],
+                "defaultConfig": {"pad": "x".repeat(pad_len)},
+            });
+            let current = serde_json::to_vec(&doc).unwrap().len();
+            if current < MAX_CONFIG_BYTES {
+                doc["defaultConfig"]["pad"] =
+                    serde_json::Value::String("x".repeat(pad_len + (MAX_CONFIG_BYTES - current)));
+            }
+            doc
+        };
+        let exact = make_doc(1);
+        assert_eq!(serde_json::to_vec(&exact).unwrap().len(), MAX_CONFIG_BYTES);
+        let packed = tarball(&[("src/a.ts", b"export const a = 1;")]);
+        assert!(check_source_config(&exact, &files(&["src/a.ts"]), &packed, true).is_ok());
+
+        let mut over = exact;
+        let grown = format!("{}y", over["defaultConfig"]["pad"].as_str().unwrap());
+        over["defaultConfig"]["pad"] = serde_json::Value::String(grown);
+        assert_eq!(
+            serde_json::to_vec(&over).unwrap().len(),
+            MAX_CONFIG_BYTES + 1
+        );
+        let err = check_source_config(&over, &files(&["src/a.ts"]), &packed, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("512 KiB"), "{err}");
     }
 }

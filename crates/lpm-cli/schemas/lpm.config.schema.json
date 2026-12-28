@@ -34,7 +34,7 @@
     },
     "configSchema": {
       "type": "object",
-      "description": "Map of field name → field specification, asked in the order listed. `lpm add` prompts for each field the package spec (`pkg?field=value`) doesn't answer, starting from the answer the last `lpm add` of the package saved in lpm-sources.json, else the default. With `--yes`, `--json` or without a terminal it takes that saved answer or default without asking. A field nobody answers still has a meaning, for `files[].condition` and `dependencies` alike: a multi-select selects every option, a boolean is `false`, and a single select or a string matches nothing.",
+      "description": "Map of field name → field specification, asked in the order listed. `lpm add` prompts for each field the package spec (`pkg?field=value`) doesn't answer, starting from the answer the last `lpm add` of the package saved in lpm-sources.json, else the default. With `--yes`, `--json` or without a terminal it takes that saved answer or default without asking; on a first unattended install, a required multi-select or one with more than 10 options and no default fails with an error instead of selecting every option. A smaller non-required unanswered multi-select selects every option, an unanswered boolean is `false`, and an unanswered single select or string matches nothing.",
       "additionalProperties": {
         "$ref": "#/$defs/configSchemaField"
       }
@@ -55,7 +55,7 @@
     },
     "dependencies": {
       "type": "object",
-      "description": "Conditional dependency injection map. Outer keys match `configSchema` field names; inner keys match the answer for that field: each selected option of a multi-select (every option when the field is unanswered), `true` or `false` for a boolean (`false` when unanswered), or the exact answer of a single select or string; values are arrays of dependency entries that get added to the consumer's `package.json` `dependencies`. Each entry is either a bare name (`\"react\"`) or a name@range spec (`\"react@^18\"`, `\"lodash@4.17.21\"`, `\"react@latest\"`, `\"lodash@*\"`). Save-spec policy mirrors `lpm install <pkg>`: bare names and dist-tags (`@latest`, `@beta`, etc.) resolve against the registry — bare and stable-resolved dist-tags write `^resolvedLatest` (or whatever `~/.lpm/config.toml > save-prefix|save-exact` says), prerelease-resolved dist-tags pin exact for safety; explicit ranges (`^18`, `~1.2`), exact versions (`1.2.3`), and explicit wildcards (`*`) are preserved verbatim. Names from any registry are accepted — npm-published, `.npmrc`-declared private registries, and `@lpm.dev/*` packages all flow through the same path; resolution dispatches per-package via the route table the same way the resolver walker does. The package manager `lpm add` was invoked with (`--pm` selects between `lpm`, `npm`, `pnpm`, `yarn`, `bun`, or `auto` for project-state detection; default `lpm`) runs the install. Auth or access errors for bare and dist-tag entries surface at resolve time, before `package.json` is mutated; explicit-version entries (ranges, exacts, wildcards) skip pre-resolution and can fail later during the install step instead. Declaring this field, `devDependencies`, or a file rule's `dependencies` or `devDependencies`, even empty, opts out of the legacy `package.json#dependencies` + `peerDependencies` fallback, also when nothing matches the answers. An entry the consumer's package.json already has, in any section, is kept as it is.",
+      "description": "Conditional dependency injection map. Outer keys match `configSchema` field names; inner keys match the answer for that field: each selected option of a multi-select (every option when the field is unanswered), `true` or `false` for a boolean (`false` when unanswered), or the exact answer of a single select or string; values are arrays of dependency entries that get added to the consumer's `package.json` `dependencies`. Each entry is either a bare name (`\"react\"`) or a name@range spec (`\"react@^18\"`, `\"lodash@4.17.21\"`, `\"react@latest\"`, `\"lodash@*\"`). Save-spec policy mirrors `lpm install <pkg>`: bare names and dist-tags (`@latest`, `@beta`, etc.) resolve against the registry — bare and stable-resolved dist-tags write `^resolvedLatest` (or whatever `~/.lpm/config.toml > save-prefix|save-exact` says), prerelease-resolved dist-tags pin exact for safety; explicit ranges (`^18`, `~1.2`), exact versions (`1.2.3`), and explicit wildcards (`*`) are preserved verbatim. Names from any registry are accepted — npm-published, `.npmrc`-declared private registries, and `@lpm.dev/*` packages all flow through the same path; resolution dispatches per-package via the route table the same way the resolver walker does. `lpm add` installs the declared dependencies with LPM. Auth or access errors for bare and dist-tag entries surface at resolve time, before `package.json` is mutated; explicit-version entries (ranges, exacts, wildcards) skip pre-resolution and can fail later during the install step instead. Declaring this field, `devDependencies`, or a file rule's `dependencies` or `devDependencies`, even empty, opts out of the legacy `package.json#dependencies` + `peerDependencies` fallback, also when nothing matches the answers. An entry the consumer's package.json already has, in any section, is kept as it is.",
       "additionalProperties": {
         "type": "object",
         "additionalProperties": {
@@ -114,7 +114,7 @@
         "required": {
           "type": "boolean",
           "default": false,
-          "description": "When `true`, the field needs an answer: the prompt offers no \"None\" choice, a multi-select needs at least one option, and an empty answer is rejected. Without a terminal, a required field with no saved answer or default is an error, except that a boolean becomes `false`, a select with a single option takes it, and a multi-select stays unanswered, which selects every option."
+          "description": "When `true`, the field needs an answer: the prompt offers no \"None\" choice, a multi-select needs at least one option, and an empty answer is rejected. Without a terminal, a required field with no saved answer or default is an error, except that a boolean becomes `false` and a single-select with only one option takes it."
         },
         "multiSelect": {
           "type": "boolean",
@@ -143,6 +143,13 @@
                   "label": {
                     "type": "string",
                     "description": "Human-readable label shown in the prompt. Defaults to `value` when omitted."
+                  },
+                  "requires": {
+                    "type": "array",
+                    "description": "Other option values in the same `multiSelect` field that are automatically activated whenever this option is selected.",
+                    "items": {
+                      "type": "string"
+                    }
                   }
                 }
               }
@@ -188,7 +195,20 @@
         },
         "dest": {
           "type": "string",
-          "description": "Destination path (relative to the consumer project's resolved install dir). Trailing `/` treats the value as a directory and preserves the source filename. Omit to keep the source-relative path."
+          "description": "Destination path (relative to the consumer project's resolved install dir, or to the resolved slot directory when `slot` is set). Trailing `/` treats the value as a directory and preserves the source filename. Omit to keep the source-relative path."
+        },
+        "slot": {
+          "type": "string",
+          "enum": [
+            "ui",
+            "components",
+            "hooks",
+            "lib",
+            "utils",
+            "styles",
+            "root"
+          ],
+          "description": "Named destination slot for this rule's files. Resolved through `lpm.toml` `[add.paths]`, `components.json` aliases + `tsconfig.json`/`jsconfig.json` paths, framework defaults, or `--path`. Rules without `slot` resolve under `--path`."
         },
         "include": {
           "type": "string",

@@ -37,7 +37,7 @@ pub const QUALITY_RULES_VERSION: u32 = 2;
 pub const MAX_README_BYTES: usize = 1_000_000;
 const MAX_CHANGELOG_BYTES: u64 = 1024 * 1024;
 /// The largest root lpm.config.json the source checks read: well past the
-/// 128 KiB LPM.dev Registry accepts.
+/// 512 KiB LPM.dev Registry accepts.
 const MAX_SOURCE_CONFIG_BYTES: u64 = 1024 * 1024;
 const SOURCE_CONFIG_PATH: &str = "lpm.config.json";
 /// All changelogs together, however many entries an archive repeats.

@@ -1,0 +1,12 @@
+{
+  "configSchema": {
+    "components": {
+      "type": "select",
+      "multiSelect": true,
+      "options": [
+        { "value": "button" },
+        { "value": "dialog", "requires": "button" }
+      ]
+    }
+  }
+}

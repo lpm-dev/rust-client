@@ -28,6 +28,7 @@ pub mod health;
 pub use lpm_cli_infra::hosts;
 pub mod info;
 pub mod init;
+pub(crate) mod init_shadcn;
 pub mod install;
 pub mod install_global;
 pub(crate) mod install_host;

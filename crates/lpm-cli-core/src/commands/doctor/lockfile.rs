@@ -594,7 +594,7 @@ mod tests {
         let lock_path = dir.path().join("lpm.lock");
         std::fs::create_dir(&lock_path).unwrap();
         std::fs::write(dir.path().join("lpm.lockb"), b"LPMB leftover").unwrap();
-        let read_failure = lpm_common::read_text_file_capped(
+        let read_failure = lpm_common::read_text_regular_file_capped_with_metadata(
             &lock_path,
             lpm_lockfile::TOML_LOCKFILE_SIZE_CAP_BYTES,
         )

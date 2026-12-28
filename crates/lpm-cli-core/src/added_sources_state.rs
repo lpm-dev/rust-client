@@ -18,15 +18,22 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 /// The in-memory state's version: that of the newest `.lpm/added-sources.json`.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 5;
 /// The committed record's name, at the project root.
 pub const FILENAME: &str = "lpm-sources.json";
 /// The committed record's format version while no package in it holds
-/// saved answers, so older `lpm` keeps reading the projects that don't
-/// use them.
+/// saved answers, non-default remembered paths, or source-origin metadata, so
+/// older `lpm` keeps reading those projects.
 const RECORD_SCHEMA_VERSION: u32 = 1;
-/// The format version of a record that holds saved answers.
+/// The format version of a record that holds saved answers without remembered paths.
 const RECORD_SCHEMA_VERSION_WITH_ANSWERS: u32 = 2;
+/// The format version of a record that holds non-default remembered install or slot paths.
+const RECORD_SCHEMA_VERSION_WITH_PATHS: u32 = 3;
+/// The format version of a record that holds external source origin metadata
+/// (such as shadcn registry URLs and item digests) or `requiredBy` edges.
+const RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN: u32 = 4;
+/// The format version of a record that holds reversible CSS injection metadata.
+const RECORD_SCHEMA_VERSION_WITH_CSS_INJECTION: u32 = 5;
 const LEGACY_FILENAME: &str = "added-sources.json";
 const BACKUP_DIRECTORY: &str = "added-source-backups";
 
@@ -71,6 +78,68 @@ pub struct AddedSourceRecord {
     /// package starts from.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config: lpm_source_config::Answers,
+    /// The project-relative install directory used for this delivery, so
+    /// subsequent updates reuse it without requiring `--path` again.
+    #[serde(
+        default,
+        rename = "installPath",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub install_path: Option<PathBuf>,
+    /// Per-slot project-relative directories used during multi-slot delivery.
+    #[serde(
+        default,
+        rename = "slotPaths",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub slot_paths: BTreeMap<String, PathBuf>,
+    /// External source origin metadata (present for shadcn registry items).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<AddedSourceOrigin>,
+    /// Other tracked source records that depend on this record (for example,
+    /// via shadcn `registryDependencies`), so `lpm remove` keeps shared items
+    /// intact while dependents remain.
+    #[serde(
+        default,
+        rename = "requiredBy",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    pub required_by: BTreeSet<String>,
+    /// Whether this record was installed solely as a transitive dependency
+    /// rather than requested directly by the user.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub transitive: bool,
+    /// Reversible Tailwind v4 CSS block injected into a project stylesheet.
+    #[serde(
+        default,
+        rename = "cssInjection",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub css_injection: Option<AddedSourceCssInjection>,
+}
+
+/// Tracks a marker-delimited CSS block injected into a project stylesheet so
+/// `lpm add` can update it idempotently and `lpm remove` can undo it cleanly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddedSourceCssInjection {
+    pub file: PathBuf,
+    pub marker: String,
+    pub digest: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddedSourceOrigin {
+    pub kind: String,
+    pub url: String,
+    pub item_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +156,8 @@ pub struct AddedSourceFile {
     pub backup_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<u64>,
 }
 
 pub struct WrittenSourceBackup {
@@ -192,6 +263,51 @@ impl AddedSourcesState {
         }
         if let Some(short) = skill_package_short {
             entry.skill_package_short = Some(short.to_string());
+        }
+    }
+
+    pub fn record_package_paths(
+        &mut self,
+        package: &str,
+        install_path: Option<PathBuf>,
+        slot_paths: BTreeMap<String, PathBuf>,
+    ) {
+        if let Some(entry) = self.packages.get_mut(package) {
+            entry.install_path = install_path;
+            entry.slot_paths = slot_paths;
+        }
+    }
+
+    pub fn record_source_origin(
+        &mut self,
+        package: &str,
+        origin: AddedSourceOrigin,
+        required_by: impl IntoIterator<Item = String>,
+        direct: bool,
+        previously_direct: bool,
+    ) {
+        if let Some(entry) = self.packages.get_mut(package) {
+            entry.source = Some(origin);
+            for parent in required_by {
+                if parent != package {
+                    entry.required_by.insert(parent);
+                }
+            }
+            if direct || previously_direct {
+                entry.transitive = false;
+            } else {
+                entry.transitive = !entry.required_by.is_empty();
+            }
+        }
+    }
+
+    pub fn record_css_injection(
+        &mut self,
+        package: &str,
+        css_injection: Option<AddedSourceCssInjection>,
+    ) {
+        if let Some(entry) = self.packages.get_mut(package) {
+            entry.css_injection = css_injection;
         }
     }
 }
@@ -697,6 +813,7 @@ pub fn copy_file_atomic_with_mode(
     Ok(format!("sha256-{}", hex::encode(hasher.finalize())))
 }
 
+#[cfg(test)]
 pub fn resolve_tracked_manifest_path(
     project_dir: &Path,
     manifest_path: &Path,
@@ -927,6 +1044,7 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
                                 backup_path: None,
                                 backup_digest: None,
                                 backup_mode: None,
+                                layer: None,
                             },
                         )
                     })
@@ -940,6 +1058,12 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
                         dependencies: BTreeMap::new(),
                         skill_package_short: record.skill_package_short,
                         config: lpm_source_config::Answers::new(),
+                        install_path: None,
+                        slot_paths: BTreeMap::new(),
+                        source: None,
+                        required_by: BTreeSet::new(),
+                        transitive: false,
+                        css_injection: None,
                     },
                 )
             })
@@ -953,6 +1077,17 @@ fn parse_state(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError>
     let mut state: AddedSourcesState = serde_json::from_slice(bytes).map_err(|error| {
         LpmError::SourcePackage(format!("failed to parse {}: {error}", path.display()))
     })?;
+    for (package, record) in &state.packages {
+        for (manifest, file) in &record.files {
+            if file.layer == Some(0) {
+                return Err(LpmError::SourcePackage(format!(
+                    "failed to parse {}: package '{package}' file '{}' has invalid layer 0",
+                    path.display(),
+                    manifest.display()
+                )));
+            }
+        }
+    }
     if header.schema_version < 3 {
         for record in state.packages.values_mut() {
             record.created_directories.clear();
@@ -1012,31 +1147,59 @@ fn parse_state_skill_versions(path: &Path, bytes: &[u8]) -> Result<PackageSkillV
 
 /// Writes the state to `lpm-sources.json`, or removes the record when no
 /// package remains, and removes the earlier `.lpm/added-sources.json`.
+#[cfg(test)]
 pub fn write_state(project_dir: &Path, state: &AddedSourcesState) -> Result<(), LpmError> {
+    if ensure_state_directory(project_dir, false)?.is_some() {
+        let legacy = legacy_state_path(project_dir);
+        ensure_regular_or_missing(&legacy, "added-source state")?;
+    }
+    let body = serialize_primary_state(state)?;
+    write_primary_state_bytes(project_dir, body.as_deref())?;
+    remove_legacy_state(project_dir)
+}
+
+/// Serializes `state` into the exact `lpm-sources.json` payload bytes (or
+/// `None` when no package remains), enforcing the size cap before any disk I/O
+/// so callers can perform serialization prior to their final pre-write guard.
+pub fn serialize_primary_state(state: &AddedSourcesState) -> Result<Option<Vec<u8>>, LpmError> {
+    if state.packages.is_empty() {
+        return Ok(None);
+    }
+    let mut body = serde_json::to_vec_pretty(&to_record(state)?)
+        .map_err(|error| LpmError::Internal(format!("failed to serialize {FILENAME}: {error}")))?;
+    body.push(b'\n');
+    if body.len() as u64 > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
+        return Err(LpmError::SourcePackage(format!(
+            "{FILENAME} exceeds the {} byte size limit",
+            lpm_common::STATE_FILE_SIZE_CAP_BYTES
+        )));
+    }
+    Ok(Some(body))
+}
+
+/// Writes or removes `lpm-sources.json` using pre-serialized bytes from
+/// [`serialize_primary_state`] (without touching `.lpm/added-sources.json`).
+pub fn write_primary_state_bytes(project_dir: &Path, body: Option<&[u8]>) -> Result<(), LpmError> {
     let path = state_path(project_dir);
     ensure_regular_or_missing(&path, "source package record")?;
-    if state.packages.is_empty() {
-        match crate::install_recovery::remove_source(&path) {
+    match body {
+        None => match crate::install_recovery::remove_source(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(LpmError::Io(error)),
+        },
+        Some(bytes) => {
+            crate::install_recovery::write_source_with(&path, Some(0o644), |file| {
+                file.write_all(bytes)
+            })
+            .map_err(LpmError::Io)?;
         }
-    } else {
-        let mut body = serde_json::to_vec_pretty(&to_record(state)?).map_err(|error| {
-            LpmError::Internal(format!("failed to serialize {FILENAME}: {error}"))
-        })?;
-        body.push(b'\n');
-        if body.len() as u64 > lpm_common::STATE_FILE_SIZE_CAP_BYTES {
-            return Err(LpmError::SourcePackage(format!(
-                "{FILENAME} exceeds the {} byte size limit",
-                lpm_common::STATE_FILE_SIZE_CAP_BYTES
-            )));
-        }
-        crate::install_recovery::write_source_with(&path, Some(0o644), |file| {
-            file.write_all(&body)
-        })
-        .map_err(LpmError::Io)?;
     }
+    Ok(())
+}
+
+/// Validates and removes the legacy `.lpm/added-sources.json` file if present.
+pub fn remove_legacy_state(project_dir: &Path) -> Result<(), LpmError> {
     if ensure_state_directory(project_dir, false)?.is_some() {
         let legacy = legacy_state_path(project_dir);
         ensure_regular_or_missing(&legacy, "added-source state")?;
@@ -1072,6 +1235,26 @@ struct SourcesRecordPackage {
     skills: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     config: lpm_source_config::Answers,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_path: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    slot_paths: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<AddedSourceOrigin>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    required_by: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    transitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    css_injection: Option<SourcesRecordCssInjection>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SourcesRecordCssInjection {
+    file: String,
+    marker: String,
+    digest: String,
 }
 
 /// A delivered file. `originalDigest` and `originalMode` describe the file
@@ -1089,6 +1272,8 @@ struct SourcesRecordFile {
     original_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     original_mode: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layer: Option<u64>,
 }
 
 fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
@@ -1104,6 +1289,7 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
                     action: file.action,
                     original_digest: file.backup_digest.clone(),
                     original_mode: file.backup_mode,
+                    layer: file.layer,
                 },
             );
         }
@@ -1120,10 +1306,51 @@ fn to_record(state: &AddedSourcesState) -> Result<SourcesRecord, LpmError> {
                 dependencies: record.dependencies.clone(),
                 skills: record.skill_package_short.clone(),
                 config: record.config.clone(),
+                install_path: record
+                    .install_path
+                    .as_deref()
+                    .map(portable_dir_path)
+                    .transpose()?,
+                slot_paths: record
+                    .slot_paths
+                    .iter()
+                    .map(|(slot, path)| Ok((slot.clone(), portable_dir_path(path)?)))
+                    .collect::<Result<BTreeMap<_, _>, LpmError>>()?,
+                source: record.source.clone(),
+                required_by: record.required_by.clone(),
+                transitive: record.transitive,
+                css_injection: record
+                    .css_injection
+                    .as_ref()
+                    .map(|css| {
+                        Ok::<_, LpmError>(SourcesRecordCssInjection {
+                            file: portable_path(&css.file)?,
+                            marker: css.marker.clone(),
+                            digest: css.digest.clone(),
+                        })
+                    })
+                    .transpose()?,
             },
         );
     }
-    let schema_version = if packages.values().any(|package| !package.config.is_empty()) {
+    let schema_version = if packages
+        .values()
+        .any(|package| package.css_injection.is_some())
+    {
+        RECORD_SCHEMA_VERSION_WITH_CSS_INJECTION
+    } else if packages.values().any(|package| {
+        package.source.is_some()
+            || !package.required_by.is_empty()
+            || package.transitive
+            || package.files.values().any(|file| file.layer.is_some())
+    }) {
+        RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN
+    } else if packages
+        .values()
+        .any(|package| package.install_path.is_some() || !package.slot_paths.is_empty())
+    {
+        RECORD_SCHEMA_VERSION_WITH_PATHS
+    } else if packages.values().any(|package| !package.config.is_empty()) {
         RECORD_SCHEMA_VERSION_WITH_ANSWERS
     } else {
         RECORD_SCHEMA_VERSION
@@ -1163,6 +1390,9 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
     for (package, entry) in record.packages {
         let mut files = BTreeMap::new();
         for (manifest, file) in entry.files {
+            if file.layer == Some(0) {
+                return Err(invalid(format!("file '{manifest}' has invalid layer 0")));
+            }
             let manifest_path = native_path(&manifest).map_err(invalid)?;
             let backup_path = (file.action == Some(AddedSourceFileAction::Overwrite))
                 .then(|| backup_path_for_file(&package, &manifest_path));
@@ -1180,6 +1410,7 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
                     backup_path,
                     backup_digest: file.original_digest,
                     backup_mode: file.original_mode,
+                    layer: file.layer,
                 },
             );
         }
@@ -1197,6 +1428,32 @@ fn parse_record(path: &Path, bytes: &[u8]) -> Result<AddedSourcesState, LpmError
                 dependencies: entry.dependencies,
                 skill_package_short: entry.skills,
                 config: entry.config,
+                install_path: entry
+                    .install_path
+                    .as_deref()
+                    .map(native_dir_path)
+                    .transpose()
+                    .map_err(invalid)?,
+                slot_paths: entry
+                    .slot_paths
+                    .iter()
+                    .map(|(slot, path)| Ok((slot.clone(), native_dir_path(path)?)))
+                    .collect::<Result<BTreeMap<_, _>, String>>()
+                    .map_err(invalid)?,
+                source: entry.source,
+                required_by: entry.required_by,
+                transitive: entry.transitive,
+                css_injection: entry
+                    .css_injection
+                    .map(|css| {
+                        Ok::<_, String>(AddedSourceCssInjection {
+                            file: native_path(&css.file)?,
+                            marker: css.marker,
+                            digest: css.digest,
+                        })
+                    })
+                    .transpose()
+                    .map_err(invalid)?,
             },
         );
     }
@@ -1231,6 +1488,18 @@ struct SourcesRecordPackageSkillVersion {
     skills: Option<String>,
     #[serde(default, rename = "config")]
     _config: serde::de::IgnoredAny,
+    #[serde(default, rename = "installPath")]
+    _install_path: serde::de::IgnoredAny,
+    #[serde(default, rename = "slotPaths")]
+    _slot_paths: serde::de::IgnoredAny,
+    #[serde(default, rename = "source")]
+    _source: serde::de::IgnoredAny,
+    #[serde(default, rename = "requiredBy")]
+    _required_by: serde::de::IgnoredAny,
+    #[serde(default, rename = "transitive")]
+    _transitive: serde::de::IgnoredAny,
+    #[serde(default, rename = "cssInjection")]
+    _css_injection: serde::de::IgnoredAny,
 }
 
 fn parse_record_skill_versions(
@@ -1250,15 +1519,46 @@ fn parse_record_skill_versions(
 fn check_record_schema_version(path: &Path, version: u32) -> Result<(), LpmError> {
     if matches!(
         version,
-        RECORD_SCHEMA_VERSION | RECORD_SCHEMA_VERSION_WITH_ANSWERS
+        RECORD_SCHEMA_VERSION
+            | RECORD_SCHEMA_VERSION_WITH_ANSWERS
+            | RECORD_SCHEMA_VERSION_WITH_PATHS
+            | RECORD_SCHEMA_VERSION_WITH_SOURCE_ORIGIN
+            | RECORD_SCHEMA_VERSION_WITH_CSS_INJECTION
     ) {
         return Ok(());
     }
     Err(LpmError::SourcePackage(format!(
         "{} uses schema version {version} but this lpm binary reads versions \
-         {RECORD_SCHEMA_VERSION} and {RECORD_SCHEMA_VERSION_WITH_ANSWERS}",
+         {RECORD_SCHEMA_VERSION} through {RECORD_SCHEMA_VERSION_WITH_CSS_INJECTION}",
         path.display(),
     )))
+}
+
+fn portable_dir_path(path: &Path) -> Result<String, LpmError> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => normalized.push(name),
+            _ => {
+                return Err(LpmError::SourcePackage(format!(
+                    "{FILENAME} can only hold project-relative directory paths: {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Ok(".".to_string());
+    }
+    portable_path(&normalized)
+}
+
+fn native_dir_path(portable: &str) -> Result<PathBuf, String> {
+    if portable == "." {
+        return Ok(PathBuf::from("."));
+    }
+    native_path(portable)
 }
 
 /// A project-relative path as the record stores it: its names joined by
@@ -1300,12 +1600,12 @@ fn native_path(portable: &str) -> Result<PathBuf, String> {
     let mut path = PathBuf::new();
     for name in portable.split('/') {
         if name.is_empty() || name == "." || name == ".." || name.contains('\\') {
-            return Err(format!("`{portable}` is not a project-relative path"));
+            return Err("entry is not a project-relative path".to_string());
         }
         path.push(name);
     }
     if path.as_os_str().is_empty() {
-        return Err(format!("`{portable}` is not a project-relative path"));
+        return Err("entry is not a project-relative path".to_string());
     }
     Ok(path)
 }
@@ -1323,6 +1623,7 @@ mod tests {
             backup_path: None,
             backup_digest: None,
             backup_mode: None,
+            layer: None,
         }
     }
 
@@ -1396,6 +1697,7 @@ mod tests {
                     )),
                     backup_digest: Some("sha256-original".into()),
                     backup_mode: Some(0o644),
+                    layer: None,
                 },
             )],
             [PathBuf::from("src").join("components")],
@@ -1479,8 +1781,12 @@ mod tests {
     #[test]
     fn skill_versions_reject_an_unknown_schema_or_field() {
         let dir = tempdir().unwrap();
+        let future_schema = format!(
+            r#"{{"schemaVersion":{},"packages":{{}}}}"#,
+            SCHEMA_VERSION + 1
+        );
         for record in [
-            r#"{"schemaVersion":3,"packages":{}}"#,
+            future_schema.as_str(),
             r#"{"schemaVersion":1,"packages":{"p":{"version":"1.0.0","skils":"o.p"}}}"#,
         ] {
             std::fs::write(dir.path().join(FILENAME), record).unwrap();
@@ -1554,6 +1860,76 @@ mod tests {
     }
 
     #[test]
+    fn recorded_install_and_slot_paths_raise_schema_version_to_3_and_round_trip() {
+        let dir = tempdir().unwrap();
+        let mut state = AddedSourcesState::default();
+        state.record_package_delivery(
+            "@lpm.dev/owner.kit",
+            "1.0.0",
+            [(
+                PathBuf::from("vendor/a.ts"),
+                created_file("a.ts", "sha256-a"),
+            )],
+            std::iter::empty(),
+            None,
+            Some("owner.kit"),
+            Default::default(),
+        );
+        state.record_package_paths(
+            "@lpm.dev/owner.kit",
+            Some(PathBuf::from("vendor")),
+            BTreeMap::from([
+                ("ui".to_string(), PathBuf::from("src/components/ui")),
+                ("root".to_string(), PathBuf::from(".")),
+            ]),
+        );
+        write_state(dir.path(), &state).unwrap();
+
+        let record: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
+        assert_eq!(record["schemaVersion"], 3);
+        assert_eq!(
+            record["packages"]["@lpm.dev/owner.kit"]["installPath"],
+            serde_json::json!("vendor")
+        );
+        assert_eq!(
+            record["packages"]["@lpm.dev/owner.kit"]["slotPaths"],
+            serde_json::json!({"root": ".", "ui": "src/components/ui"})
+        );
+
+        let loaded = load_state_with_snapshot(dir.path()).unwrap().0;
+        let entry = loaded.package("@lpm.dev/owner.kit").unwrap();
+        assert_eq!(entry.install_path.as_deref(), Some(Path::new("vendor")));
+        assert_eq!(
+            entry.slot_paths.get("ui").map(PathBuf::as_path),
+            Some(Path::new("src/components/ui"))
+        );
+        assert_eq!(
+            entry.slot_paths.get("root").map(PathBuf::as_path),
+            Some(Path::new("."))
+        );
+        assert_eq!(
+            load_skill_versions(dir.path()).unwrap(),
+            vec![("owner.kit".to_string(), "1.0.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn malformed_install_and_slot_paths_errors_redact_rejected_values() {
+        let dir = tempdir().unwrap();
+        for payload in [
+            r#"{"schemaVersion":3,"packages":{"p":{"installPath":"ghp_secretToken//escape"}}}"#,
+            r#"{"schemaVersion":3,"packages":{"p":{"slotPaths":{"ui":"../ghp_secretToken"}}}}"#,
+        ] {
+            std::fs::write(dir.path().join(FILENAME), payload).unwrap();
+            let message = load_state_with_snapshot(dir.path())
+                .unwrap_err()
+                .to_string();
+            assert!(!message.contains("ghp_secretToken"), "{message}");
+        }
+    }
+
+    #[test]
     fn a_malformed_record_error_quotes_no_value() {
         let dir = tempdir().unwrap();
         std::fs::write(
@@ -1623,6 +1999,7 @@ mod tests {
                     backup_path: Some(recorded.clone()),
                     backup_digest: Some(digest_bytes(b"original")),
                     backup_mode: None,
+                    layer: None,
                 },
             )],
             [],
@@ -1679,6 +2056,7 @@ mod tests {
                     backup_path: Some(recorded.to_path_buf()),
                     backup_digest: Some(digest_bytes(b"original")),
                     backup_mode: None,
+                    layer: None,
                 },
             )],
             [],
@@ -1826,6 +2204,7 @@ mod tests {
                     backup_path: Some(earlier("@lpm.dev/acme.widget", manifest_path)),
                     backup_digest: Some(digest_bytes(b"original")),
                     backup_mode: None,
+                    layer: None,
                 },
             )],
             [],
@@ -2089,5 +2468,85 @@ mod tests {
             & 0o777;
         assert_eq!(written.original_mode, Some(0o751));
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn layer_field_round_trips_in_v4_rejects_zero_and_keeps_unlayered_records_v1() {
+        let dir = tempdir().unwrap();
+
+        // Unlayered native record stays schema v1 without serializing `layer`.
+        let mut unlayered = AddedSourcesState::default();
+        unlayered.record_package_delivery(
+            "@lpm.dev/owner.ui",
+            "1.0.0",
+            [(
+                PathBuf::from("src/Button.tsx"),
+                created_file("Button.tsx", "sha256-a"),
+            )],
+            [],
+            None,
+            None,
+            Default::default(),
+        );
+        write_state(dir.path(), &unlayered).unwrap();
+        let raw_v1: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
+        assert_eq!(raw_v1["schemaVersion"], 1);
+        assert!(
+            raw_v1["packages"]["@lpm.dev/owner.ui"]["files"]["src/Button.tsx"]
+                .get("layer")
+                .is_none()
+        );
+
+        // Layered file upgrades to schema v4 and round-trips `layer`.
+        let mut layered = AddedSourcesState::default();
+        let mut f = created_file("Button.tsx", "sha256-a");
+        f.layer = Some(2);
+        layered.record_package_delivery(
+            "@t/button",
+            "sha256-item",
+            [(PathBuf::from("src/Button.tsx"), f)],
+            [],
+            None,
+            None,
+            Default::default(),
+        );
+        write_state(dir.path(), &layered).unwrap();
+        let raw_v4: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.path().join(FILENAME)).unwrap()).unwrap();
+        assert_eq!(raw_v4["schemaVersion"], 4);
+        assert_eq!(
+            raw_v4["packages"]["@t/button"]["files"]["src/Button.tsx"]["layer"],
+            2
+        );
+        let reloaded = load_state_with_snapshot(dir.path()).unwrap().0;
+        assert_eq!(
+            reloaded.package("@t/button").unwrap().files[Path::new("src/Button.tsx")].layer,
+            Some(2)
+        );
+
+        // Layer 0 is rejected on load.
+        std::fs::write(
+            dir.path().join(FILENAME),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 4,
+                "packages": {
+                    "@t/button": {
+                        "version": "1",
+                        "files": {
+                            "src/Button.tsx": {
+                                "digest": "sha256-a",
+                                "action": "create",
+                                "layer": 0
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let err = load_state_with_snapshot(dir.path()).unwrap_err();
+        assert!(err.to_string().contains("invalid layer 0"), "{err}");
     }
 }

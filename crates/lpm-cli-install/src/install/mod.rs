@@ -2094,6 +2094,7 @@ async fn run_install_pipeline(
                 true,
                 allow_member_conflict_repair,
                 json_output,
+                frozen_lockfile,
             ),
         ),
     ));

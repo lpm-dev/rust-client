@@ -697,8 +697,10 @@ pub(crate) struct UninstallArgs {
 
 #[derive(Args)]
 pub(crate) struct AddArgs {
-    /// Package to add (e.g. `@lpm.dev/owner.package`, `react`).
-    pub(crate) package: String,
+    /// Package(s) to add (e.g. `@lpm.dev/owner.package`, `react`).
+    /// Optional when `--update` is passed (updates all tracked direct sources in `lpm-sources.json`).
+    #[arg(value_name = "PACKAGE", required_unless_present = "update")]
+    pub(crate) packages: Vec<String>,
 
     /// Target directory for extracted files.
     #[arg(long)]
@@ -711,6 +713,18 @@ pub(crate) struct AddArgs {
     /// Force overwrite existing files without prompting.
     #[arg(long)]
     pub(crate) force: bool,
+
+    /// Update tracked source package(s) using 3-way merge for locally edited files.
+    #[arg(long)]
+    pub(crate) update: bool,
+
+    /// Keep local edits on 3-way merge conflicts during `--update`.
+    #[arg(long, requires = "update", conflicts_with_all = ["theirs", "force"])]
+    pub(crate) ours: bool,
+
+    /// Take upstream changes on 3-way merge conflicts during `--update`.
+    #[arg(long, requires = "update", conflicts_with_all = ["ours", "force"])]
+    pub(crate) theirs: bool,
 
     /// Show what would be done without making changes.
     #[arg(long)]
@@ -728,9 +742,17 @@ pub(crate) struct AddArgs {
     #[arg(long, conflicts_with = "skills")]
     pub(crate) no_skills: bool,
 
-    /// Package manager for dependency installation (lpm, npm, pnpm, yarn, bun, auto).
-    #[arg(long, value_enum, default_value_t = commands::add::PackageManagerChoice::Lpm)]
-    pub(crate) pm: commands::add::PackageManagerChoice,
+    /// Resolve arguments as shadcn registry items (`@shadcn` or the shadcn registry directory).
+    #[arg(long, conflicts_with = "from")]
+    pub(crate) shadcn: bool,
+
+    /// Disambiguate target registry source (`auto`, `npm`, `shadcn`).
+    #[arg(long, value_enum, default_value_t = commands::add::AddSourceOrigin::Auto)]
+    pub(crate) from: commands::add::AddSourceOrigin,
+
+    /// Allow sending an environment variable to a shadcn registry host without prompting (`<host>:<ENV_VAR>`).
+    #[arg(long = "allow-registry-env", value_name = "HOST:ENV_VAR")]
+    pub(crate) allow_registry_env: Vec<String>,
 
     /// Import alias prefix (e.g., @/components). Overrides auto-detection.
     #[arg(long)]
@@ -759,6 +781,10 @@ pub(crate) struct OutdatedArgs {
     /// Limit checks to a single registry ecosystem.
     #[arg(long = "registry-only", value_enum, default_value_t = OutdatedRegistryScope::All)]
     pub(crate) registry_only: OutdatedRegistryScope,
+
+    /// Check tracked source packages and shadcn items in `lpm-sources.json` for upstream updates.
+    #[arg(long, conflicts_with = "registry_only")]
+    pub(crate) sources: bool,
 }
 
 #[derive(Args)]
@@ -812,6 +838,18 @@ pub(crate) struct InitArgs {
     /// Do not create or update AGENTS.md.
     #[arg(long)]
     pub(crate) no_agents: bool,
+    /// Generate lpm.config.json (and package.json if missing) from an existing
+    /// shadcn registry.json manifest (defaults to `registry.json`).
+    #[arg(
+        long = "from-shadcn",
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "registry.json"
+    )]
+    pub(crate) from_shadcn: Option<std::path::PathBuf>,
+    /// Overwrite an existing lpm.config.json when importing with `--from-shadcn`.
+    #[arg(long, requires = "from_shadcn")]
+    pub(crate) force: bool,
 }
 
 #[derive(Args)]

@@ -1,17 +1,30 @@
 mod conflict;
+pub(crate) mod css_inject;
 mod dependencies;
 mod display;
+pub mod merge;
 mod paths;
+mod picker;
 mod plan;
 mod preview;
 mod project;
 mod security;
+pub mod shadcn;
+pub mod slots;
 mod source;
 mod swift;
 mod target;
 
-pub use project::PackageManagerChoice;
+pub use merge::MergeStrategy;
 pub use security::{print_install_security_warnings, print_security_warnings};
+pub use target::AddSourceOrigin;
+
+/// Options controlling `lpm add --update` 3-way merge behavior.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AddUpdateOptions {
+    pub enabled: bool,
+    pub strategy: MergeStrategy,
+}
 
 use crate::commands::install::{
     NpmFirewallMaterializationPackage, SocketMaterialization,
@@ -23,7 +36,7 @@ use crate::{install_ui, output};
 use conflict::{ConflictAction, handle_file_conflict};
 use dependencies::{
     DependencyOutcome, DependencyOwnership, collect_source_pkg_deps, handle_dependencies,
-    pm_lockfile_paths, preflight_no_manifest_with_deps, refresh_dependency_install,
+    preflight_no_manifest_with_deps, refresh_dependency_install,
 };
 use display::{files_word, print_add_file, print_add_project_structure};
 use lpm_common::LpmError;
@@ -33,7 +46,7 @@ use paths::{
     validate_extracted_paths, validate_source_delivery_namespace,
 };
 use project::{
-    PackageManager, RELATIVE_IMPORTS_ANSWER, alias_from_prompt, detect_buyer_alias,
+    RELATIVE_IMPORTS_ANSWER, alias_from_prompt, detect_buyer_alias_with_tsconfig,
     detect_default_install_dir, detect_framework, planned_target_root, resolve_target_dir,
     validate_target_dir,
 };
@@ -43,7 +56,10 @@ use source::{collect_source_with_fallback, filter_config_files, read_lpm_config}
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use swift::{SwiftTraversal, handle_swift_lpm_deps};
-use target::{AddTarget, add_target_for_name, parse_add_target, split_inline_configuration};
+use target::{
+    AddTarget, add_target_for_name, parse_add_target, resolve_command_line_target,
+    split_inline_configuration,
+};
 
 #[derive(Serialize)]
 struct AddJsonPackage<'a> {
@@ -161,10 +177,14 @@ fn left_out_warning(package: &str, version: &str, left_out: &BTreeSet<PathBuf>) 
     ))
 }
 
-fn ensure_unique_destinations(files: &[(String, String)]) -> Result<(), LpmError> {
+fn ensure_unique_destinations(
+    files: &[(String, String)],
+    file_slots: &[Option<lpm_source_config::FileSlot>],
+) -> Result<(), LpmError> {
     let mut destinations = HashSet::with_capacity(files.len());
-    for (_, destination) in files {
-        if !destinations.insert(destination.as_str()) {
+    for (idx, (_, destination)) in files.iter().enumerate() {
+        let slot = file_slots.get(idx).copied().flatten();
+        if !destinations.insert((slot, destination.as_str())) {
             return Err(LpmError::SourcePackage(format!(
                 "source package declares destination '{}' more than once",
                 destination_for_display(destination)
@@ -243,27 +263,34 @@ pub(super) fn destination_for_display(destination: &str) -> String {
     shown
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "destination validation keeps project, workspace root, preview, and ownership explicit"
+)]
 fn validate_destination_plan(
+    project_dir: &Path,
     project_root_canonical: &Path,
-    target_root_canonical: &Path,
-    target_dir: &Path,
+    workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
+    file_base_dirs: &[(&Path, &Path)],
     files: &[(String, String)],
+    previous_package_record: Option<&crate::added_sources_state::AddedSourceRecord>,
     preview: Option<&preview::PreviewState>,
+    force: bool,
 ) -> Result<Vec<PathBuf>, LpmError> {
     let mut identities = HashSet::with_capacity(files.len());
     let mut destinations = Vec::with_capacity(files.len());
     let mut planned_parents: HashMap<PathBuf, PathBuf> = HashMap::new();
-    for (_, destination) in files {
-        let removed = preview.is_some_and(|preview| preview.removed(&target_dir.join(destination)));
+    for ((_, destination), (base_dir, base_root_canonical)) in files.iter().zip(file_base_dirs) {
+        let removed = preview.is_some_and(|preview| preview.removed(&base_dir.join(destination)));
         let resolved = if removed {
             paths::resolve_safe_dest_validate_planned(
-                target_root_canonical,
-                target_dir,
+                base_root_canonical,
+                base_dir,
                 destination,
                 true,
             )
         } else {
-            paths::resolve_safe_dest_validate(target_root_canonical, target_dir, destination)
+            paths::resolve_safe_dest_validate(base_root_canonical, base_dir, destination)
         }?;
         let resolved =
             if let (Some(parent), Some(file_name)) = (resolved.parent(), resolved.file_name()) {
@@ -286,6 +313,49 @@ fn validate_destination_plan(
                 planned_target_root(&resolved)?
             };
         validate_source_delivery_namespace(project_root_canonical, &resolved)?;
+        if !force
+            && paths::sensitive_root_target_reason_with_workspace(
+                project_root_canonical,
+                workspace_matcher,
+                &resolved,
+            )
+            .is_some()
+        {
+            let manifest_path =
+                crate::added_sources_state::manifest_path_for_file(project_dir, &resolved);
+            let owned_by_package = if let Some(record) = previous_package_record {
+                if record.files.contains_key(&manifest_path) {
+                    true
+                } else {
+                    let target_id = shadcn::adapter::portable_manifest_identity(&manifest_path);
+                    let mut aliased = false;
+                    for old_path in record.files.keys() {
+                        if shadcn::adapter::portable_manifest_identity(old_path) == target_id
+                            && shadcn::adapter::same_physical_manifest_file(
+                                project_root_canonical,
+                                old_path,
+                                &manifest_path,
+                            )?
+                        {
+                            aliased = true;
+                            break;
+                        }
+                    }
+                    aliased
+                }
+            } else {
+                false
+            };
+            if !owned_by_package {
+                paths::check_sensitive_root_action(
+                    project_root_canonical,
+                    workspace_matcher,
+                    &resolved,
+                    "write",
+                    force,
+                )?;
+            }
+        }
         let identity = portable_destination_identity(&resolved);
         if !identities.insert(identity) {
             return Err(LpmError::SourcePackage(format!(
@@ -365,6 +435,16 @@ fn validate_previous_file_provenance(
     manifest_path: &Path,
     previous: &crate::added_sources_state::AddedSourceFile,
 ) -> Result<PreservedFileProvenance, LpmError> {
+    validate_previous_file_provenance_with_local(project_dir, package, manifest_path, previous)
+        .map(|(provenance, _)| provenance)
+}
+
+fn validate_previous_file_provenance_with_local(
+    project_dir: &Path,
+    package: &str,
+    manifest_path: &Path,
+    previous: &crate::added_sources_state::AddedSourceFile,
+) -> Result<(PreservedFileProvenance, bool), LpmError> {
     let action = previous.action.ok_or_else(|| {
         LpmError::SourcePackage(format!(
             "source state for '{}' has no delivery action",
@@ -382,9 +462,15 @@ fn validate_previous_file_provenance(
                     manifest_path.display()
                 )));
             }
-            Ok((action, None, None, None))
+            Ok(((action, None, None, None), false))
         }
         crate::added_sources_state::AddedSourceFileAction::Overwrite => {
+            if previous.backup_mode.is_some_and(|mode| mode & !0o7777 != 0) {
+                return Err(LpmError::SourcePackage(format!(
+                    "source state for '{}' has an invalid backup mode",
+                    manifest_path.display()
+                )));
+            }
             let recorded_backup = previous.backup_path.as_deref().ok_or_else(|| {
                 LpmError::SourcePackage(format!(
                     "source state for '{}' is missing its overwrite backup",
@@ -396,16 +482,26 @@ fn validate_previous_file_provenance(
                 manifest_path,
                 recorded_backup,
             )?;
-            crate::added_sources_state::validate_existing_backup(
+            let backup_digest = previous.backup_digest.as_deref().ok_or_else(|| {
+                LpmError::SourcePackage(format!(
+                    "source overwrite backup '{}' has no recorded backup integrity",
+                    backup_path.display()
+                ))
+            })?;
+            let has_local = crate::added_sources_state::local_backup(
                 project_dir,
                 &backup_path,
-                previous.backup_digest.as_deref(),
-            )?;
+                Some(backup_digest),
+            )?
+            .is_some();
             Ok((
-                action,
-                Some(backup_path),
-                previous.backup_digest.clone(),
-                previous.backup_mode,
+                (
+                    action,
+                    Some(backup_path),
+                    Some(backup_digest.to_string()),
+                    previous.backup_mode,
+                ),
+                has_local,
             ))
         }
     }
@@ -420,24 +516,105 @@ struct StaleChange {
     changed_in_project: bool,
 }
 
+fn index_record_files_by_id(
+    record: &crate::added_sources_state::AddedSourceRecord,
+) -> HashMap<String, Vec<PathBuf>> {
+    let mut by_id: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for path in record.files.keys() {
+        by_id
+            .entry(shadcn::adapter::portable_manifest_identity(path))
+            .or_default()
+            .push(path.clone());
+    }
+    by_id
+}
+
+fn find_native_previous_file<'a>(
+    project_root_canonical: &Path,
+    record: &'a crate::added_sources_state::AddedSourceRecord,
+    record_by_id: &HashMap<String, Vec<PathBuf>>,
+    declared: &HashSet<PathBuf>,
+    manifest_path: &Path,
+) -> Result<Option<(&'a PathBuf, &'a crate::added_sources_state::AddedSourceFile)>, LpmError> {
+    if let Some((k, v)) = record.files.get_key_value(manifest_path) {
+        return Ok(Some((k, v)));
+    }
+    let target_id = shadcn::adapter::portable_manifest_identity(manifest_path);
+    let Some(cands) = record_by_id.get(&target_id) else {
+        return Ok(None);
+    };
+    let mut best: Option<(&'a PathBuf, &'a crate::added_sources_state::AddedSourceFile)> = None;
+    for cand in cands {
+        if declared.contains(cand) {
+            continue;
+        }
+        let Some((old_path, old_file)) = record.files.get_key_value(cand) else {
+            continue;
+        };
+        if shadcn::adapter::same_physical_manifest_file(
+            project_root_canonical,
+            old_path,
+            manifest_path,
+        )? {
+            let better = match best {
+                None => true,
+                Some((bp, bf)) => {
+                    let cand_key = (
+                        u8::from(old_file.action.is_none()),
+                        std::cmp::Reverse(old_file.layer.unwrap_or(0)),
+                        old_path,
+                    );
+                    let best_key = (
+                        u8::from(bf.action.is_none()),
+                        std::cmp::Reverse(bf.layer.unwrap_or(0)),
+                        bp,
+                    );
+                    cand_key < best_key
+                }
+            };
+            if better {
+                best = Some((old_path, old_file));
+            }
+        }
+    }
+    Ok(best)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stale file reconciliation keeps project, workspace matcher, force, and transaction explicit"
+)]
 fn reconcile_stale_source_files(
-    project_dir: &Path,
+    project_root_canonical: &Path,
+    workspace_matcher: Option<&lpm_workspace::WorkspaceMemberMatcher>,
     package: &str,
     state: &crate::added_sources_state::AddedSourcesState,
     previous: Option<&crate::added_sources_state::AddedSourceRecord>,
     declared: &HashSet<PathBuf>,
+    force_unshared_paths: &HashSet<PathBuf>,
+    force: bool,
     transaction: &mut crate::manifest_tx::ManifestTransaction,
     tracked_files: &mut Vec<(PathBuf, crate::added_sources_state::AddedSourceFile)>,
 ) -> Result<Vec<StaleChange>, LpmError> {
     let Some(previous) = previous else {
         return Ok(Vec::new());
     };
-    let owned_by_other = state
-        .packages
-        .values()
-        .flat_map(|record| record.files.keys())
-        .filter(|path| previous.files.contains_key(*path))
-        .collect::<HashSet<_>>();
+    let mut declared_by_id: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    for path in declared {
+        declared_by_id
+            .entry(shadcn::adapter::portable_manifest_identity(path))
+            .or_default()
+            .push(path);
+    }
+    let mut other_by_id: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    for record in state.packages.values() {
+        for path in record.files.keys() {
+            other_by_id
+                .entry(shadcn::adapter::portable_manifest_identity(path))
+                .or_default()
+                .push(path);
+        }
+    }
 
     let mut reconciled = Vec::new();
     let kept = |path: &Path, changed_in_project: bool| StaleChange {
@@ -449,20 +626,64 @@ fn reconcile_stale_source_files(
         if declared.contains(manifest_path) {
             continue;
         }
-        if owned_by_other.contains(manifest_path) {
+        let mut aliases_declared = false;
+        if !force_unshared_paths.contains(manifest_path)
+            && let Some(cands) =
+                declared_by_id.get(&shadcn::adapter::portable_manifest_identity(manifest_path))
+        {
+            for decl_path in cands {
+                if shadcn::adapter::same_physical_manifest_file(
+                    project_root_canonical,
+                    decl_path,
+                    manifest_path,
+                )? {
+                    aliases_declared = true;
+                    break;
+                }
+            }
+        }
+        if aliases_declared {
+            continue;
+        }
+        let mut owned_by_other = false;
+        if !force_unshared_paths.contains(manifest_path)
+            && let Some(cands) =
+                other_by_id.get(&shadcn::adapter::portable_manifest_identity(manifest_path))
+        {
+            for other_path in cands {
+                if shadcn::adapter::same_physical_manifest_file(
+                    project_root_canonical,
+                    other_path,
+                    manifest_path,
+                )? {
+                    owned_by_other = true;
+                    break;
+                }
+            }
+        }
+        if owned_by_other {
             tracked_files.push((manifest_path.clone(), file.clone()));
             reconciled.push(kept(manifest_path, false));
             continue;
         }
 
-        let destination =
-            crate::added_sources_state::resolve_tracked_manifest_path(project_dir, manifest_path)?;
+        let destination = crate::added_sources_state::resolve_tracked_manifest_path_from_root(
+            project_root_canonical,
+            manifest_path,
+        )?;
         if file.installed_digest.is_none() {
             tracked_files.push((manifest_path.clone(), file.clone()));
             reconciled.push(kept(manifest_path, false));
             continue;
         }
         let current_digest = match std::fs::symlink_metadata(&destination) {
+            Ok(meta) if lpm_common::is_symlink_or_junction(&meta) || !meta.is_file() => {
+                // Never follow symlinks or open special files during stale cleanup;
+                // preserve the entry so user-replaced symlinks/directories stay untouched.
+                tracked_files.push((manifest_path.clone(), file.clone()));
+                reconciled.push(kept(manifest_path, true));
+                continue;
+            }
             Ok(_) => Some(crate::added_sources_state::digest_file(&destination)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(LpmError::Io(error)),
@@ -470,6 +691,13 @@ fn reconcile_stale_source_files(
         let action = plan::stale_file_action(false, file, current_digest.as_deref());
         match action {
             plan::StaleFileAction::Remove => {
+                paths::check_sensitive_root_action(
+                    project_root_canonical,
+                    workspace_matcher,
+                    &destination,
+                    "remove",
+                    force,
+                )?;
                 transaction
                     .snapshot_optional_path(&destination)
                     .map_err(LpmError::Io)?;
@@ -491,6 +719,12 @@ fn reconcile_stale_source_files(
                 });
             }
             plan::StaleFileAction::Restore => {
+                if file.backup_mode.is_some_and(|mode| mode & !0o7777 != 0) {
+                    return Err(LpmError::SourcePackage(format!(
+                        "source state for '{}' has an invalid backup mode",
+                        manifest_path.display()
+                    )));
+                }
                 let recorded_backup = file.backup_path.as_deref().ok_or_else(|| {
                     LpmError::SourcePackage(format!(
                         "source state for '{}' is missing its overwrite backup",
@@ -502,10 +736,28 @@ fn reconcile_stale_source_files(
                     manifest_path,
                     recorded_backup,
                 )?;
-                let backup = crate::added_sources_state::validate_existing_backup(
-                    project_dir,
+                let expected_digest = file.backup_digest.as_deref().ok_or_else(|| {
+                    LpmError::SourcePackage(format!(
+                        "source overwrite backup '{}' has no recorded backup integrity",
+                        relative_backup.display()
+                    ))
+                })?;
+                let Some(backup) = crate::added_sources_state::local_backup(
+                    project_root_canonical,
                     &relative_backup,
-                    file.backup_digest.as_deref(),
+                    Some(expected_digest),
+                )?
+                else {
+                    tracked_files.push((manifest_path.clone(), file.clone()));
+                    reconciled.push(kept(manifest_path, false));
+                    continue;
+                };
+                paths::check_sensitive_root_action(
+                    project_root_canonical,
+                    workspace_matcher,
+                    &destination,
+                    "restore",
+                    force,
                 )?;
                 transaction
                     .snapshot_optional_path(&destination)
@@ -568,16 +820,107 @@ fn reconcile_stale_dependencies(
             LpmError::PackageJson(format!("failed to serialize package.json: {error}"))
         })?;
         body.push(b'\n');
-        crate::install_recovery::write_manifest(&manifest_path, &content, body)
+        transaction
+            .snapshot_path_with_bytes_if_unchanged(&manifest_path, content.as_bytes().to_vec())
             .map_err(LpmError::Io)?;
         transaction
-            .restore_only_if_current(&manifest_path)
+            .restore_only_if_unchanged(&manifest_path, content.as_bytes())
+            .map_err(LpmError::Io)?;
+        crate::install_recovery::write_manifest(&manifest_path, &content, &body)
+            .map_err(LpmError::Io)?;
+        transaction
+            .restore_only_if_unchanged(&manifest_path, &body)
             .map_err(LpmError::Io)?;
     }
     Ok(removed)
 }
 
-fn exclusively_owned_dependencies(
+pub(super) fn write_and_guard_source_state(
+    project_dir: &Path,
+    state: &crate::added_sources_state::AddedSourcesState,
+    state_paths: &[PathBuf; 2],
+    had_legacy_state: &mut bool,
+    transaction: &mut crate::manifest_tx::ManifestTransaction,
+) -> Result<(), LpmError> {
+    let [current_path, legacy_path] = state_paths;
+    // Serialize BEFORE the final pre-write guard check so large state records
+    // do not widen the verify-to-write window.
+    let written_state_bytes = crate::added_sources_state::serialize_primary_state(state)?;
+    transaction
+        .verify_guarded_path(current_path)
+        .map_err(|error| {
+            LpmError::ProjectFile(format!(
+                "project files changed during the transaction: {error}"
+            ))
+        })?;
+    crate::added_sources_state::write_primary_state_bytes(
+        project_dir,
+        written_state_bytes.as_deref(),
+    )?;
+    // Update `lpm-sources.json`'s guard immediately after writing it so that
+    // if legacy cleanup fails next, rollback still reverts our own write.
+    match written_state_bytes.as_deref() {
+        Some(bytes) => transaction.restore_only_if_unchanged(current_path, bytes),
+        None => transaction.restore_only_if_missing(current_path),
+    }
+    .map_err(LpmError::Io)?;
+    if *had_legacy_state {
+        transaction
+            .verify_guarded_path(legacy_path)
+            .map_err(|error| {
+                LpmError::ProjectFile(format!(
+                    "project files changed during the transaction: {error}"
+                ))
+            })?;
+        crate::added_sources_state::remove_legacy_state(project_dir)?;
+        transaction
+            .restore_only_if_missing(legacy_path)
+            .map_err(LpmError::Io)?;
+        *had_legacy_state = false;
+    }
+    Ok(())
+}
+
+fn snapshot_lockfiles_for_install(
+    project_dir: &Path,
+    transaction: &mut crate::manifest_tx::ManifestTransaction,
+) -> Result<Vec<PathBuf>, LpmError> {
+    let mut paths = Vec::new();
+    // Workspace runs delegate `lpm.lock` / `lpm.lockb` ownership to
+    // `WorkspaceLockfileCoordinator`, which verifies the shared lockfile
+    // fingerprint and writes it atomically at batch commit.
+    if crate::commands::install::workspace_lockfile::active_workspace_root().is_none() {
+        let lpm_lock_path =
+            crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
+        let lpm_lock_bin_path = lpm_lock_path.with_extension("lockb");
+        paths.push(lpm_lock_path);
+        paths.push(lpm_lock_bin_path);
+    }
+
+    for path in &paths {
+        transaction.snapshot_optional_path(path).map_err(|error| {
+            LpmError::Io(std::io::Error::new(
+                error.kind(),
+                format!("failed to snapshot lockfile '{}': {error}", path.display()),
+            ))
+        })?;
+    }
+    Ok(paths)
+}
+
+fn guard_lockfiles_after_install(
+    lockfile_paths: &[PathBuf],
+    transaction: &mut crate::manifest_tx::ManifestTransaction,
+) -> Result<(), LpmError> {
+    for path in lockfile_paths {
+        transaction
+            .restore_only_if_current(path)
+            .map_err(LpmError::Io)?;
+    }
+    Ok(())
+}
+
+pub(super) fn exclusively_owned_dependencies(
     state: &crate::added_sources_state::AddedSourcesState,
     previous: Option<&crate::added_sources_state::AddedSourceRecord>,
 ) -> HashMap<String, crate::added_sources_state::AddedSourceDependency> {
@@ -629,7 +972,11 @@ fn print_file_changes(
     for (_, destination, action) in file_actions {
         match *action {
             "create" => print_add_file(destination),
-            "overwrite" => display::print_replaced_file(destination, None),
+            "overwrite" | "merged" => display::print_replaced_file(destination, None),
+            "conflict" => output::warn(&format!(
+                "merge conflict in {} (resolve conflict markers before committing)",
+                destination
+            )),
             _ => {}
         }
     }
@@ -673,7 +1020,160 @@ pub(super) enum AddRequest<'a> {
     SwiftDependency { name: &'a str, range: &'a str },
 }
 
-/// Add source files from a package into your project (shadcn-style).
+#[derive(Serialize)]
+struct MultiAddJsonOutput<'a> {
+    success: bool,
+    items: &'a [serde_json::Value],
+    total_files_copied: usize,
+    total_files_skipped: usize,
+    total_dependencies_installed: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dependency_skills: Option<serde_json::Value>,
+    warnings: &'a [String],
+    errors: &'a [String],
+}
+
+pub(super) struct ProjectAddContext {
+    pub components_json: Option<slots::ComponentsJson>,
+    pub components_json_warning: Option<String>,
+    pub add_paths: Option<lpm_cli_config::project_config::AddPathsProjectConfig>,
+    pub tsconfig: Option<slots::ResolvedTsconfigPaths>,
+    pub framework: String,
+    pub default_js_install_dir: PathBuf,
+    pub workspace_matcher: Option<lpm_workspace::WorkspaceMemberMatcher>,
+    pub no_skills: bool,
+}
+
+impl ProjectAddContext {
+    fn load(
+        project_dir: &Path,
+        skills: crate::lpm_skills_config::LpmSkillsPreference,
+    ) -> Result<Self, LpmError> {
+        let no_skills = !skills.resolve(&crate::commands::config::GlobalConfig::load_checked()?)?;
+        let workspace_root = lpm_workspace::find_workspace_root(project_dir)
+            .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
+        let workspace_matcher = match workspace_root.as_deref() {
+            Some(root) => {
+                let canonical_root = root.canonicalize().map_err(LpmError::Io)?;
+                lpm_workspace::WorkspaceMemberMatcher::from_root(&canonical_root).map_err(
+                    |error| LpmError::Workspace(format!("workspace discovery failed: {error}")),
+                )?
+            }
+            None => None,
+        };
+        let add_paths = load_add_paths_config(project_dir, workspace_root.as_deref())?;
+        let (components_json, components_json_warning) =
+            slots::load_components_json_for_paths(project_dir);
+        let tsconfig = slots::load_tsconfig_paths(project_dir, workspace_root.as_deref());
+        let framework = detect_framework(project_dir);
+        let fallback = detect_default_install_dir(project_dir, &framework);
+        let default_js_install_dir = if add_paths.is_some() || components_json.is_some() {
+            slots::resolve_slot_dir_with_tsconfig(
+                project_dir,
+                slots::DestinationSlot::Components,
+                add_paths.as_ref(),
+                components_json.as_ref(),
+                tsconfig.as_ref(),
+                &framework,
+                &fallback,
+            )
+        } else {
+            fallback
+        };
+        Ok(Self {
+            components_json,
+            components_json_warning,
+            add_paths,
+            tsconfig,
+            framework,
+            default_js_install_dir,
+            workspace_matcher,
+            no_skills,
+        })
+    }
+}
+
+struct RunLockedOutcome {
+    completion: crate::commands::install::InstallCompletion,
+    item_json: Option<serde_json::Value>,
+    dry_run_preview: Option<preview::PackagePreview>,
+    needs_skill_reconciliation: bool,
+    merge_conflicts: Vec<String>,
+}
+
+pub(super) fn display_install_path(project_dir: &Path, target_dir: &Path) -> String {
+    let stripped = target_dir.strip_prefix(project_dir).unwrap_or(target_dir);
+    let rendered = stripped.to_string_lossy().replace('\\', "/");
+    if rendered.is_empty() {
+        ".".to_string()
+    } else {
+        rendered
+    }
+}
+
+fn merge_add_paths(
+    root: Option<lpm_cli_config::project_config::AddPathsProjectConfig>,
+    member: Option<lpm_cli_config::project_config::AddPathsProjectConfig>,
+) -> Option<lpm_cli_config::project_config::AddPathsProjectConfig> {
+    match (root, member) {
+        (None, None) => None,
+        (Some(r), None) => Some(r),
+        (None, Some(m)) => Some(m),
+        (Some(r), Some(m)) => Some(lpm_cli_config::project_config::AddPathsProjectConfig {
+            ui: m.ui.or(r.ui),
+            components: m.components.or(r.components),
+            hooks: m.hooks.or(r.hooks),
+            lib: m.lib.or(r.lib),
+            utils: m.utils.or(r.utils),
+            styles: m.styles.or(r.styles),
+            root: m.root.or(r.root),
+        }),
+    }
+}
+
+fn load_add_paths_config(
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+) -> Result<Option<lpm_cli_config::project_config::AddPathsProjectConfig>, LpmError> {
+    let member_config = lpm_cli_config::project_config::load_project_config_dir(project_dir)?;
+    let member_paths = member_config
+        .as_ref()
+        .and_then(|config| config.add.as_ref().and_then(|add| add.paths.clone()));
+
+    if let Some(root) = workspace_root
+        && !lpm_workspace::is_same_directory(root, project_dir)
+    {
+        if member_config.is_some() {
+            lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                &project_dir.join("lpm.toml"),
+                root,
+            );
+        }
+        let root_paths = lpm_cli_config::project_config::load_project_config_dir(root)?
+            .and_then(|config| config.add.and_then(|add| add.paths));
+        return Ok(merge_add_paths(root_paths, member_paths));
+    }
+
+    Ok(member_paths)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonOutputMode {
+    Suppress,
+    CollectItem,
+}
+
+fn write_json_stdout(value: &serde_json::Value) -> Result<(), LpmError> {
+    let stdout = std::io::stdout();
+    let mut stdout = stdout.lock();
+    serde_json::to_writer_pretty(&mut stdout, value).map_err(|error| {
+        crate::output::json_output_error(error, "failed to serialize add output")
+    })?;
+    use std::io::Write as _;
+    stdout.write_all(b"\n").map_err(LpmError::Io)
+}
+
+/// Add source files from one or more packages or shadcn registries into your project.
 ///
 /// Always does source delivery: download, extract, copy files.
 /// For managed dependency installation, use `lpm install` instead.
@@ -681,7 +1181,7 @@ pub(super) enum AddRequest<'a> {
 pub async fn run(
     client: &RegistryClient,
     project_dir: &Path,
-    package_spec: &str,
+    package_specs: &[String],
     target_path: Option<&Path>,
     yes: bool,
     json_output: bool,
@@ -690,64 +1190,1019 @@ pub async fn run(
     no_install_deps: bool,
     skills: crate::lpm_skills_config::LpmSkillsPreference,
     no_engine_strict: bool,
-    pm: &PackageManagerChoice,
+    source_origin: AddSourceOrigin,
+    allow_registry_env: &[String],
     alias_override: Option<&str>,
     swift_target: Option<&str>,
+    update_options: AddUpdateOptions,
 ) -> Result<(), LpmError> {
+    let owned_update_specs: Vec<String>;
+    let owned_update_origins: Vec<AddSourceOrigin>;
+    let (package_specs, spec_origins): (&[String], Option<&[AddSourceOrigin]>) =
+        if package_specs.is_empty() && update_options.enabled {
+            let (state, _) = crate::added_sources_state::load_state_with_snapshot(project_dir)?;
+            let mut specs: Vec<String> = Vec::new();
+            let mut origins: Vec<AddSourceOrigin> = Vec::new();
+            let mut seen_specs = std::collections::HashSet::new();
+            for (key, record) in state.packages {
+                if record.transitive {
+                    continue;
+                }
+                // Skip partially-removed tombstone records whose version was cleared during `lpm remove`.
+                if record.version.is_none() {
+                    continue;
+                }
+                if let Some(origin) = record.source.as_ref().filter(|s| s.kind == "shadcn") {
+                    if source_origin == AddSourceOrigin::Npm {
+                        continue;
+                    }
+                    let spec = if let Some(item) = key.strip_prefix("@shadcn/") {
+                        format!("shadcn:{item}")
+                    } else if key.starts_with('@') {
+                        format!("shadcn:{key}")
+                    } else {
+                        // Direct URLs in committed `lpm-sources.json` must be HTTPS-only
+                        // and never grant loopback HTTP bypass or inject non-URL targets.
+                        shadcn::resolver::validate_tracked_direct_url(&key, &origin.url)?;
+                        if let Some((_, frag)) = key.split_once('#') {
+                            format!("{}#{frag}", origin.url)
+                        } else {
+                            origin.url.clone()
+                        }
+                    };
+                    if seen_specs.insert((spec.clone(), AddSourceOrigin::Shadcn)) {
+                        specs.push(spec);
+                        origins.push(AddSourceOrigin::Shadcn);
+                    }
+                } else {
+                    if source_origin == AddSourceOrigin::Shadcn {
+                        continue;
+                    }
+                    if record.files.is_empty() {
+                        continue;
+                    }
+                    let native_origin = if key.to_ascii_lowercase().starts_with("@lpm.dev/") {
+                        AddSourceOrigin::Auto
+                    } else {
+                        AddSourceOrigin::Npm
+                    };
+                    if seen_specs.insert((key.clone(), native_origin)) {
+                        specs.push(key);
+                        origins.push(native_origin);
+                    }
+                }
+            }
+            if specs.is_empty() {
+                return Err(LpmError::SourcePackage(
+                    "no tracked source packages found in lpm-sources.json to update".to_string(),
+                ));
+            }
+            owned_update_specs = specs;
+            owned_update_origins = origins;
+            (&owned_update_specs, Some(&owned_update_origins))
+        } else if package_specs.is_empty() {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::MissingRequiredArgument,
+                message: "expected at least one package to add".to_string(),
+            });
+        } else {
+            (package_specs, None)
+        };
+    let parsed_allow_env: Vec<shadcn::AllowRegistryEnv> = allow_registry_env
+        .iter()
+        .map(|raw| shadcn::AllowRegistryEnv::parse(raw))
+        .collect::<Result<Vec<_>, _>>()?;
+
     #[cfg(windows)]
     let canonical_project = project_dir.canonicalize().map_err(LpmError::Io)?;
     #[cfg(windows)]
     let project_dir = canonical_project.as_path();
-    let mut swift_traversal = SwiftTraversal::default();
-    let operation = async {
-        if !dry_run {
+
+    // Disambiguate every CLI target upfront using `components.json` and `.npmrc`.
+    let route_table_for_disambiguation = RouteTable::from_env_and_filesystem(project_dir)?;
+    let (lenient_components, lenient_components_warning) =
+        slots::load_components_json_for_paths(project_dir);
+    let components_load_error = lenient_components
+        .is_none()
+        .then_some(lenient_components_warning.as_deref())
+        .flatten();
+    let show_shadcn_hint = source_origin != AddSourceOrigin::Npm;
+
+    enum DisambiguatedSpec {
+        Native(String),
+        Shadcn(shadcn::ShadcnTarget),
+    }
+
+    let mut disambiguated = Vec::with_capacity(package_specs.len());
+    let mut seen_names = HashSet::with_capacity(package_specs.len());
+    let mut has_shadcn = false;
+    for (idx, spec) in package_specs.iter().enumerate() {
+        let item_origin = spec_origins.map_or(source_origin, |origins| origins[idx]);
+        let (target, _, _) = resolve_command_line_target(
+            spec,
+            item_origin,
+            lenient_components.as_ref(),
+            components_load_error,
+            Some(&route_table_for_disambiguation),
+        )?;
+        let dedup_key = match &target {
+            AddTarget::Shadcn(shadcn_target) => shadcn_target.cli_dedup_key(),
+            AddTarget::Lpm(_) | AddTarget::Npm { .. } => target.json_name(),
+        };
+        if !seen_names.insert(dedup_key) {
+            return Err(LpmError::Usage {
+                kind: lpm_common::UsageKind::InvalidValue,
+                message: format!(
+                    "duplicate package '{}' in `lpm add` arguments; pass each package once",
+                    lpm_common::sanitize_terminal_inline(&target.json_name())
+                ),
+            });
+        }
+        match target {
+            AddTarget::Shadcn(shadcn_target) => {
+                has_shadcn = true;
+                disambiguated.push(DisambiguatedSpec::Shadcn(shadcn_target));
+            }
+            AddTarget::Lpm(_) | AddTarget::Npm { .. } => {
+                disambiguated.push(DisambiguatedSpec::Native(spec.to_string()));
+            }
+        }
+    }
+
+    if has_shadcn {
+        // Run pre-network recovery, release-transaction, and engine guards
+        // BEFORE making any outbound registry requests or prompting for env trust.
+        let workspace_root = lpm_workspace::find_workspace_root(project_dir)
+            .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
+        let recovery_root = workspace_root.as_deref().unwrap_or(project_dir);
+        if dry_run {
+            if crate::install_recovery::pending(recovery_root)
+                || crate::install_recovery::pending(project_dir)
+            {
+                return Err(LpmError::SourcePackage("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
+            }
+            crate::release_plan::ensure_no_pending_release_transaction(recovery_root)?;
+        } else {
+            crate::release_plan::ensure_no_pending_release_transaction(recovery_root)?;
             crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
         }
-        run_locked(
-            client,
+
+        // Strictly validate `components.json` when shadcn targets are present so
+        // syntax or schema errors in `registries` fail clearly.
+        let strict_components = slots::load_components_json(project_dir)?;
+        let shadcn_targets: Vec<shadcn::ShadcnTarget> = disambiguated
+            .iter()
+            .filter_map(|item| match item {
+                DisambiguatedSpec::Shadcn(t) => Some(t.clone()),
+                DisambiguatedSpec::Native(_) => None,
+            })
+            .collect();
+        let native_specs: Vec<String> = disambiguated
+            .iter()
+            .filter_map(|item| match item {
+                DisambiguatedSpec::Native(s) => Some(s.clone()),
+                DisambiguatedSpec::Shadcn(_) => None,
+            })
+            .collect();
+
+        // Typosquat-check any native targets before network/disk mutations, and
+        // re-check duplicates after typosquat review.
+        let mut reviewed_native_specs = Vec::with_capacity(native_specs.len());
+        let mut reviewed_native_keys = HashSet::with_capacity(native_specs.len());
+        if !native_specs.is_empty() {
+            let mut req_parts = Vec::with_capacity(native_specs.len());
+            let mut query_parts = Vec::with_capacity(native_specs.len());
+            for spec in &native_specs {
+                let (requested, _) = split_inline_configuration(spec)?;
+                req_parts.push(requested.to_string());
+                query_parts.push(spec.split_once('?').map(|(_, q)| q.to_string()));
+            }
+            let guarded = crate::typosquat_guard::guard_explicit_package_specs(
+                project_dir,
+                &req_parts,
+                &[project_dir.to_path_buf()],
+                yes || dry_run,
+                json_output,
+            )?;
+            for (reviewed, query) in guarded.specs.into_iter().zip(query_parts) {
+                let (reviewed_target, _) = parse_add_target(&reviewed)?;
+                let canonical_name = reviewed_target.json_name();
+                if !reviewed_native_keys.insert(canonical_name.clone()) {
+                    return Err(LpmError::Usage {
+                        kind: lpm_common::UsageKind::InvalidValue,
+                        message: format!(
+                            "duplicate package '{}' in `lpm add` arguments after typosquat review; pass each package once",
+                            lpm_common::sanitize_terminal_inline(&canonical_name)
+                        ),
+                    });
+                }
+                reviewed_native_specs.push(match query {
+                    Some(q) => format!("{reviewed}?{q}"),
+                    None => reviewed,
+                });
+            }
+        }
+
+        let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && std::io::IsTerminal::is_terminal(&std::io::stderr());
+        let allowed_lpm_origins = shadcn::configured_lpm_origins(client.base_url());
+        let mut trust = shadcn::RegistryEnvTrust::load(
             project_dir,
-            AddRequest::CommandLine(package_spec),
-            target_path,
+            &parsed_allow_env,
+            allowed_lpm_origins,
             yes,
             json_output,
-            force,
+            is_tty,
             dry_run,
-            no_install_deps,
-            skills,
-            no_engine_strict,
-            *pm,
-            alias_override,
-            swift_target,
-            &mut swift_traversal,
-            true,
-        )
-        .await
-    };
-    if dry_run {
-        let workspace = lpm_workspace::discover_workspace(project_dir)
-            .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
-        let root = workspace
-            .as_ref()
-            .map_or(project_dir, |workspace| workspace.root.as_path());
-        if crate::install_recovery::pending(root) || crate::install_recovery::pending(project_dir) {
-            return Err(LpmError::SourcePackage("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
+        )?;
+        let graph =
+            shadcn::resolve_shadcn_graph(&shadcn_targets, strict_components.as_ref(), &mut trust)
+                .await?;
+
+        // Reject mixed npm/lpm + shadcn batches where an npm/lpm target shares
+        // a state key with any direct or transitive shadcn item in the graph.
+        for item in &graph.items {
+            if reviewed_native_keys.contains(&item.key) {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: format!(
+                        "package '{}' appears as both an npm/LPM target and a shadcn registry item in the same `lpm add` command",
+                        lpm_common::sanitize_terminal_inline(&item.key)
+                    ),
+                });
+            }
         }
-        crate::release_plan::ensure_no_pending_release_transaction(root)?;
-        operation
-            .await?
-            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
-    } else {
-        crate::commands::install::scope_lockfile_libc_verification(
+
+        let total_units = graph.items.len() + reviewed_native_specs.len();
+        let emit_multi = total_units > 1;
+
+        if dry_run {
+            let project_ctx = ProjectAddContext::load(project_dir, skills)?;
+            let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
+            let firewall_bypass_report =
+                std::sync::Arc::new(crate::commands::install::FirewallBypassReport::default());
+            let mut previews = Vec::with_capacity(total_units);
+            let mut command_warnings = Vec::new();
+            let outcome = shadcn::deliver_resolved_shadcn_graph(
+                client,
+                &route_table,
+                project_dir,
+                &project_ctx,
+                &graph,
+                target_path,
+                alias_override,
+                yes,
+                json_output,
+                force,
+                true,
+                no_install_deps,
+                skills,
+                no_engine_strict,
+                false,
+                false,
+                &firewall_bypass_report,
+                update_options,
+            )
+            .await?;
+            command_warnings.extend(outcome.warnings);
+            previews.extend(outcome.dry_run_previews);
+
+            let mut swift_traversal = SwiftTraversal::default();
+            if let Some(handoff) = outcome.dry_run_handoff {
+                swift_traversal.preview.seed_from_shadcn(handoff);
+            }
+            for spec in &reviewed_native_specs {
+                swift_traversal.begin_root_target();
+                let outcome = run_locked(
+                    client,
+                    project_dir,
+                    &project_ctx,
+                    AddRequest::CommandLine(spec),
+                    target_path,
+                    yes,
+                    json_output,
+                    force,
+                    true,
+                    no_install_deps,
+                    skills,
+                    no_engine_strict,
+                    alias_override,
+                    swift_target,
+                    &mut swift_traversal,
+                    JsonOutputMode::Suppress,
+                    false,
+                    true,
+                    show_shadcn_hint,
+                    update_options,
+                )
+                .await?;
+                if let Some(preview) = outcome.dry_run_preview {
+                    previews.push(preview);
+                }
+                if json_output {
+                    command_warnings.extend(swift_traversal.take_warnings());
+                }
+            }
+            swift_traversal.preview.ensure_unchanged()?;
+            if emit_multi {
+                display::print_multi_dry_run(&mut previews, json_output, command_warnings)?;
+            } else {
+                display::print_dry_run(
+                    &mut previews,
+                    json_output,
+                    None,
+                    None,
+                    None,
+                    command_warnings,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let item_json_mode = if json_output {
+            JsonOutputMode::CollectItem
+        } else {
+            JsonOutputMode::Suppress
+        };
+        let batch_result = crate::commands::install::scope_lockfile_libc_verification(
             client,
             json_output,
             crate::commands::install::workspace_lockfile::scope_member_source_delivery(
                 project_dir,
-                operation,
+                async {
+                    crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
+                    let project_ctx = ProjectAddContext::load(project_dir, skills)?;
+                    let route_table = RouteTable::from_env_and_filesystem(project_dir)?;
+                    if !json_output {
+                        for w in route_table.npmrc_warnings() {
+                            output::warn(&lpm_common::sanitize_terminal_inline(w));
+                        }
+                    }
+                    if let Some(tagged) = route_table.tls_overrides().strict_ssl.as_ref()
+                        && !tagged.value
+                        && crate::commands::registry_reads::first_npmrc_security_warning(
+                            &crate::commands::registry_reads::strict_ssl_warning_key(
+                                &tagged.source,
+                                tagged.line,
+                            ),
+                        )
+                    {
+                        output::warn(&format!(
+                            "strict-ssl=false in {}:{} — TLS certificate verification is \
+                             DISABLED for this `lpm add` across ALL registries. This is a \
+                             security risk.",
+                            lpm_common::sanitize_terminal_inline(&tagged.source),
+                            tagged.line
+                        ));
+                    }
+                    for w in route_table.npmrc_security_warnings() {
+                        if crate::commands::registry_reads::first_npmrc_security_warning(w) {
+                            output::warn(&lpm_common::sanitize_terminal_inline(w));
+                        }
+                    }
+                    let all_shadcn_dep_names: Vec<String> = graph
+                        .items
+                        .iter()
+                        .flat_map(|item| {
+                            item.item
+                                .dependencies
+                                .iter()
+                                .chain(item.item.dev_dependencies.iter())
+                        })
+                        .filter_map(|raw| {
+                            crate::save_spec::parse_save_intent(raw.trim())
+                                .ok()
+                                .map(|(name, _)| name)
+                        })
+                        .collect();
+                    let eager_origins = route_table.effective_registry_origins(
+                        &all_shadcn_dep_names,
+                        client.base_url(),
+                        client.npm_registry_url(),
+                    );
+                    let owned_client = client
+                        .clone_with_config()
+                        .with_tls_overrides_for(route_table.tls_overrides(), &eager_origins)?;
+                    if !json_output && let Some(line) = owned_client.render_effective_tls_summary()
+                    {
+                        output::info(&lpm_common::sanitize_terminal_inline(&line));
+                    }
+
+                    let firewall_bypass_report = std::sync::Arc::new(
+                        crate::commands::install::FirewallBypassReport::default(),
+                    );
+                    let mut completion = crate::commands::install::InstallCompletion::confirmed();
+                    let mut items = Vec::with_capacity(total_units);
+                    let mut command_warnings = Vec::new();
+                    let mut all_merge_conflicts = Vec::new();
+                    let mut any_needs_skill_reconciliation = false;
+
+                    let shadcn_outcome = shadcn::deliver_resolved_shadcn_graph(
+                        &owned_client,
+                        &route_table,
+                        project_dir,
+                        &project_ctx,
+                        &graph,
+                        target_path,
+                        alias_override,
+                        yes,
+                        json_output,
+                        force,
+                        false,
+                        no_install_deps,
+                        skills,
+                        no_engine_strict,
+                        json_output,
+                        reviewed_native_specs.is_empty(),
+                        &firewall_bypass_report,
+                        update_options,
+                    )
+                    .await?;
+                    completion.merge(shadcn_outcome.completion);
+                    any_needs_skill_reconciliation |= shadcn_outcome.ran_dependency_install;
+                    command_warnings.extend(shadcn_outcome.warnings);
+                    all_merge_conflicts.extend(shadcn_outcome.merge_conflicts);
+                    items.extend(shadcn_outcome.item_jsons);
+
+                    if completion.is_confirmed() && !reviewed_native_specs.is_empty() {
+                        let mut swift_traversal = SwiftTraversal::default();
+                        for spec in &reviewed_native_specs {
+                            swift_traversal.begin_root_target();
+                            let outcome = match run_locked(
+                                client,
+                                project_dir,
+                                &project_ctx,
+                                AddRequest::CommandLine(spec),
+                                target_path,
+                                yes,
+                                json_output,
+                                force,
+                                false,
+                                no_install_deps,
+                                skills,
+                                no_engine_strict,
+                                alias_override,
+                                swift_target,
+                                &mut swift_traversal,
+                                item_json_mode,
+                                false,
+                                true,
+                                show_shadcn_hint,
+                                update_options,
+                            )
+                            .await
+                            {
+                                Ok(outcome) => outcome,
+                                Err(error) => {
+                                    if !json_output {
+                                        output::warn(
+                                            "Rolled back earlier targets from this batch.",
+                                        );
+                                    }
+                                    return Err(error);
+                                }
+                            };
+                            completion.merge(outcome.completion);
+                            any_needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
+                            all_merge_conflicts.extend(outcome.merge_conflicts);
+                            if let Some(item_value) = outcome.item_json {
+                                items.push(item_value);
+                            }
+                            if !completion.is_confirmed() {
+                                break;
+                            }
+                        }
+                    }
+
+                    Ok::<_, LpmError>((
+                        completion,
+                        items,
+                        any_needs_skill_reconciliation,
+                        command_warnings,
+                        all_merge_conflicts,
+                    ))
+                },
             ),
         )
-        .await?
-        .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)
+        .await?;
+        merge::prune_unreferenced_bases_from_disk(project_dir);
+
+        let (
+            completion,
+            mut items,
+            any_needs_skill_reconciliation,
+            mut command_warnings,
+            all_merge_conflicts,
+        ) = batch_result;
+        let dependency_skills = (any_needs_skill_reconciliation
+            && !crate::commands::install::dependency_skills_deferred())
+        .then(|| {
+            crate::commands::install_host::reconcile_dependency_skills(
+                project_dir,
+                skills,
+                crate::commands::install::InstallOmitPolicy::default(),
+                false,
+            )
+        });
+        if json_output && let Some(reconciled) = &dependency_skills {
+            command_warnings.extend(reconciled.warnings.iter().cloned());
+        } else if !json_output && let Some(reconciled) = &dependency_skills {
+            crate::dependency_skills::print_report(reconciled);
+        }
+
+        completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+
+        if json_output {
+            let conflict_errors: Vec<String> = if all_merge_conflicts.is_empty() {
+                Vec::new()
+            } else {
+                vec![format!(
+                    "3-way merge left conflict markers in: {}",
+                    all_merge_conflicts.join(", ")
+                )]
+            };
+            if !emit_multi && items.len() == 1 {
+                let mut single = items.pop().expect("checked len == 1");
+                if !conflict_errors.is_empty() {
+                    single["success"] = serde_json::Value::Bool(false);
+                    single["error"] = serde_json::json!(conflict_errors[0]);
+                    single["error_code"] = serde_json::json!("merge_conflict");
+                    single["errors"] = serde_json::json!(conflict_errors);
+                }
+                if let Some(reconciled) = dependency_skills
+                    .as_ref()
+                    .filter(|r| !r.is_quiet() || r.unchanged > 0)
+                {
+                    single["dependency_skills"] = crate::dependency_skills::report_json(reconciled);
+                }
+                if !command_warnings.is_empty()
+                    && let Some(existing_warnings) = single
+                        .get_mut("warnings")
+                        .and_then(serde_json::Value::as_array_mut)
+                {
+                    for warning in &command_warnings {
+                        let val = serde_json::Value::String(warning.clone());
+                        if !existing_warnings.contains(&val) {
+                            existing_warnings.push(val);
+                        }
+                    }
+                }
+                crate::commands::install::attach_lockfile_libc_report(&mut single);
+                crate::oidc::attach_spent_by_the_firewall_warning(&mut single);
+                write_json_stdout(&single)?;
+            } else {
+                let total_files_copied: usize = items
+                    .iter()
+                    .filter_map(|v| v.get("files_copied").and_then(serde_json::Value::as_u64))
+                    .map(|n| n as usize)
+                    .sum();
+                let total_files_skipped: usize = items
+                    .iter()
+                    .filter_map(|v| v.get("files_skipped").and_then(serde_json::Value::as_u64))
+                    .map(|n| n as usize)
+                    .sum();
+                let total_dependencies_installed: usize = items
+                    .iter()
+                    .filter_map(|v| {
+                        v.get("dependencies_installed")
+                            .and_then(serde_json::Value::as_u64)
+                    })
+                    .map(|n| n as usize)
+                    .sum();
+                let envelope = MultiAddJsonOutput {
+                    success: conflict_errors.is_empty(),
+                    items: &items,
+                    total_files_copied,
+                    total_files_skipped,
+                    total_dependencies_installed,
+                    dependency_skills: dependency_skills
+                        .as_ref()
+                        .filter(|reconciled| !reconciled.is_quiet() || reconciled.unchanged > 0)
+                        .map(crate::dependency_skills::report_json),
+                    warnings: &command_warnings,
+                    errors: &conflict_errors,
+                };
+                let mut output = serde_json::to_value(&envelope).map_err(|error| {
+                    crate::output::json_output_error(error, "failed to serialize add output")
+                })?;
+                if !conflict_errors.is_empty() {
+                    output["error"] = serde_json::json!(conflict_errors[0]);
+                    output["error_code"] = serde_json::json!("merge_conflict");
+                }
+                crate::commands::install::attach_lockfile_libc_report(&mut output);
+                crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+                write_json_stdout(&output)?;
+            }
+            if !all_merge_conflicts.is_empty() {
+                return Err(LpmError::ExitCode(1));
+            }
+            return Ok(());
+        }
+        if !all_merge_conflicts.is_empty() {
+            return Err(LpmError::SourcePackage(format!(
+                "3-way merge left conflict markers in: {}; resolve the conflicts before committing",
+                all_merge_conflicts.join(", ")
+            )));
+        }
+        return Ok(());
     }
+
+    let multi = package_specs.len() > 1;
+    let mut reviewed_multi_specs: Vec<String> = Vec::new();
+    if multi {
+        // Validate syntax, reject duplicate targets, and run typosquat review
+        // for every requested target before mutating disk.
+        let mut seen_names = HashSet::with_capacity(package_specs.len());
+        let mut requested_parts = Vec::with_capacity(package_specs.len());
+        let mut query_parts = Vec::with_capacity(package_specs.len());
+        for spec in package_specs {
+            let (requested, _) = split_inline_configuration(spec)?;
+            let (target, _) = parse_add_target(requested)?;
+            let canonical_name = target.json_name();
+            if !seen_names.insert(canonical_name.clone()) {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: format!(
+                        "duplicate package '{}' in `lpm add` arguments; pass each package once",
+                        lpm_common::sanitize_terminal_inline(&canonical_name)
+                    ),
+                });
+            }
+            requested_parts.push(requested.to_string());
+            query_parts.push(spec.split_once('?').map(|(_, q)| q.to_string()));
+        }
+        let guarded = crate::typosquat_guard::guard_explicit_package_specs(
+            project_dir,
+            &requested_parts,
+            &[project_dir.to_path_buf()],
+            yes || dry_run,
+            json_output,
+        )?;
+        let mut reviewed_seen_names = HashSet::with_capacity(guarded.specs.len());
+        for (reviewed, query) in guarded.specs.into_iter().zip(query_parts) {
+            let (reviewed_target, _) = parse_add_target(&reviewed)?;
+            let canonical_name = reviewed_target.json_name();
+            if !reviewed_seen_names.insert(canonical_name.clone()) {
+                return Err(LpmError::Usage {
+                    kind: lpm_common::UsageKind::InvalidValue,
+                    message: format!(
+                        "duplicate package '{}' in `lpm add` arguments after typosquat review; pass each package once",
+                        lpm_common::sanitize_terminal_inline(&canonical_name)
+                    ),
+                });
+            }
+            reviewed_multi_specs.push(match query {
+                Some(q) => format!("{reviewed}?{q}"),
+                None => reviewed,
+            });
+        }
+    }
+
+    if dry_run {
+        let workspace_root = lpm_workspace::find_workspace_root(project_dir)
+            .map_err(|error| LpmError::Workspace(format!("workspace discovery failed: {error}")))?;
+        let root = workspace_root.as_deref().unwrap_or(project_dir);
+        if crate::install_recovery::pending(root) || crate::install_recovery::pending(project_dir) {
+            return Err(LpmError::SourcePackage("source preview requires completed recovery; run lpm add without --dry-run or lpm remove to recover first".into()));
+        }
+        crate::release_plan::ensure_no_pending_release_transaction(root)?;
+
+        let project_ctx = ProjectAddContext::load(project_dir, skills)?;
+        let mut command_warnings: Vec<String> = Vec::new();
+        if let Some(warning) = &project_ctx.components_json_warning {
+            if !json_output {
+                output::warn(&lpm_common::sanitize_terminal_inline(warning));
+            } else {
+                command_warnings.push(warning.clone());
+            }
+        }
+
+        if !multi {
+            let mut swift_traversal = SwiftTraversal::default();
+            for warning in command_warnings {
+                swift_traversal.push_warning(warning);
+            }
+            let outcome = run_locked(
+                client,
+                project_dir,
+                &project_ctx,
+                AddRequest::CommandLine(&package_specs[0]),
+                target_path,
+                yes,
+                json_output,
+                force,
+                true,
+                no_install_deps,
+                skills,
+                no_engine_strict,
+                alias_override,
+                swift_target,
+                &mut swift_traversal,
+                JsonOutputMode::Suppress,
+                true,
+                false,
+                show_shadcn_hint,
+                update_options,
+            )
+            .await?;
+            return outcome
+                .completion
+                .into_result(lpm_common::PoolAttributionRetry::ProjectInstall);
+        }
+
+        let mut swift_traversal = SwiftTraversal::default();
+        let mut root_previews = Vec::with_capacity(reviewed_multi_specs.len());
+        for spec in &reviewed_multi_specs {
+            swift_traversal.begin_root_target();
+            let outcome = run_locked(
+                client,
+                project_dir,
+                &project_ctx,
+                AddRequest::CommandLine(spec),
+                target_path,
+                yes,
+                json_output,
+                force,
+                true,
+                no_install_deps,
+                skills,
+                no_engine_strict,
+                alias_override,
+                swift_target,
+                &mut swift_traversal,
+                JsonOutputMode::Suppress,
+                false,
+                true,
+                show_shadcn_hint,
+                update_options,
+            )
+            .await?;
+            if let Some(preview) = outcome.dry_run_preview {
+                root_previews.push(preview);
+            }
+            if json_output {
+                command_warnings.extend(swift_traversal.take_warnings());
+            }
+        }
+        swift_traversal.preview.ensure_unchanged()?;
+        display::print_multi_dry_run(&mut root_previews, json_output, command_warnings)?;
+        return Ok(());
+    }
+
+    if !multi {
+        let json_mode = if json_output {
+            JsonOutputMode::CollectItem
+        } else {
+            JsonOutputMode::Suppress
+        };
+        let outcome = crate::commands::install::scope_lockfile_libc_verification(
+            client,
+            json_output,
+            crate::commands::install::workspace_lockfile::scope_member_source_delivery(
+                project_dir,
+                async {
+                    crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
+                    let project_ctx = ProjectAddContext::load(project_dir, skills)?;
+                    let mut swift_traversal = SwiftTraversal::default();
+                    if let Some(warning) = &project_ctx.components_json_warning {
+                        if !json_output {
+                            output::warn(&lpm_common::sanitize_terminal_inline(warning));
+                        } else {
+                            swift_traversal.push_warning(warning.clone());
+                        }
+                    }
+                    run_locked(
+                        client,
+                        project_dir,
+                        &project_ctx,
+                        AddRequest::CommandLine(&package_specs[0]),
+                        target_path,
+                        yes,
+                        json_output,
+                        force,
+                        false,
+                        no_install_deps,
+                        skills,
+                        no_engine_strict,
+                        alias_override,
+                        swift_target,
+                        &mut swift_traversal,
+                        json_mode,
+                        true,
+                        false,
+                        show_shadcn_hint,
+                        update_options,
+                    )
+                    .await
+                },
+            ),
+        )
+        .await?;
+        merge::prune_unreferenced_bases_from_disk(project_dir);
+        outcome
+            .completion
+            .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+        if let Some(mut output) = outcome.item_json {
+            if !outcome.merge_conflicts.is_empty() {
+                let msg = format!(
+                    "3-way merge left conflict markers in: {}",
+                    outcome.merge_conflicts.join(", ")
+                );
+                output["success"] = serde_json::Value::Bool(false);
+                output["error"] = serde_json::json!(msg);
+                output["error_code"] = serde_json::json!("merge_conflict");
+                output["errors"] = serde_json::json!([msg]);
+            }
+            crate::commands::install::attach_lockfile_libc_report(&mut output);
+            crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+            write_json_stdout(&output)?;
+            if !outcome.merge_conflicts.is_empty() {
+                return Err(LpmError::ExitCode(1));
+            }
+        } else if !outcome.merge_conflicts.is_empty() {
+            return Err(LpmError::SourcePackage(format!(
+                "3-way merge left conflict markers in: {}; resolve the conflicts before committing",
+                outcome.merge_conflicts.join(", ")
+            )));
+        }
+        return Ok(());
+    }
+
+    // Multi-target real run: hold one source-delivery scope for the batch so
+    // project context loads under the lock, both standalone and workspace
+    // batches commit or roll back atomically via LIFO staged transactions, and
+    // JSON output waits until every transaction and skill reconciliation succeeds.
+    let item_json_mode = if json_output {
+        JsonOutputMode::CollectItem
+    } else {
+        JsonOutputMode::Suppress
+    };
+    let batch_result = crate::commands::install::scope_lockfile_libc_verification(
+        client,
+        json_output,
+        crate::commands::install::workspace_lockfile::scope_member_source_delivery(
+            project_dir,
+            async {
+                crate::engine_check::enforce(project_dir, no_engine_strict, json_output)?;
+                let project_ctx = ProjectAddContext::load(project_dir, skills)?;
+                let mut command_warnings: Vec<String> = Vec::new();
+                if let Some(warning) = &project_ctx.components_json_warning {
+                    if !json_output {
+                        output::warn(&lpm_common::sanitize_terminal_inline(warning));
+                    } else {
+                        command_warnings.push(warning.clone());
+                    }
+                }
+                let mut swift_traversal = SwiftTraversal::default();
+                let mut completion = crate::commands::install::InstallCompletion::confirmed();
+                let mut items: Vec<serde_json::Value> =
+                    Vec::with_capacity(reviewed_multi_specs.len());
+                let mut all_merge_conflicts = Vec::new();
+                let mut any_needs_skill_reconciliation = false;
+
+                for (idx, spec) in reviewed_multi_specs.iter().enumerate() {
+                    swift_traversal.begin_root_target();
+                    let outcome = match run_locked(
+                        client,
+                        project_dir,
+                        &project_ctx,
+                        AddRequest::CommandLine(spec),
+                        target_path,
+                        yes,
+                        json_output,
+                        force,
+                        false,
+                        no_install_deps,
+                        skills,
+                        no_engine_strict,
+                        alias_override,
+                        swift_target,
+                        &mut swift_traversal,
+                        item_json_mode,
+                        false,
+                        true,
+                        show_shadcn_hint,
+                        update_options,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            if idx > 0 && !json_output {
+                                output::warn("Rolled back earlier targets from this batch.");
+                            }
+                            return Err(error);
+                        }
+                    };
+                    completion.merge(outcome.completion);
+                    any_needs_skill_reconciliation |= outcome.needs_skill_reconciliation;
+                    all_merge_conflicts.extend(outcome.merge_conflicts);
+                    if let Some(item_value) = outcome.item_json {
+                        items.push(item_value);
+                    }
+                    if !completion.is_confirmed() {
+                        break;
+                    }
+                }
+                Ok::<_, LpmError>((
+                    completion,
+                    items,
+                    any_needs_skill_reconciliation,
+                    command_warnings,
+                    all_merge_conflicts,
+                ))
+            },
+        ),
+    )
+    .await?;
+    merge::prune_unreferenced_bases_from_disk(project_dir);
+
+    let (
+        completion,
+        items,
+        any_needs_skill_reconciliation,
+        mut command_warnings,
+        all_merge_conflicts,
+    ) = batch_result;
+    let dependency_skills = (any_needs_skill_reconciliation
+        && !crate::commands::install::dependency_skills_deferred())
+    .then(|| {
+        crate::commands::install_host::reconcile_dependency_skills(
+            project_dir,
+            skills,
+            crate::commands::install::InstallOmitPolicy::default(),
+            false,
+        )
+    });
+    if json_output && let Some(reconciled) = &dependency_skills {
+        command_warnings.extend(reconciled.warnings.iter().cloned());
+    } else if !json_output && let Some(reconciled) = &dependency_skills {
+        crate::dependency_skills::print_report(reconciled);
+    }
+
+    completion.into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
+
+    if json_output {
+        let conflict_errors: Vec<String> = if all_merge_conflicts.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "3-way merge left conflict markers in: {}",
+                all_merge_conflicts.join(", ")
+            )]
+        };
+        let total_files_copied: usize = items
+            .iter()
+            .filter_map(|v| v.get("files_copied").and_then(serde_json::Value::as_u64))
+            .map(|n| n as usize)
+            .sum();
+        let total_files_skipped: usize = items
+            .iter()
+            .filter_map(|v| v.get("files_skipped").and_then(serde_json::Value::as_u64))
+            .map(|n| n as usize)
+            .sum();
+        let total_dependencies_installed: usize = items
+            .iter()
+            .filter_map(|v| {
+                v.get("dependencies_installed")
+                    .and_then(serde_json::Value::as_u64)
+            })
+            .map(|n| n as usize)
+            .sum();
+        let envelope = MultiAddJsonOutput {
+            success: conflict_errors.is_empty(),
+            items: &items,
+            total_files_copied,
+            total_files_skipped,
+            total_dependencies_installed,
+            dependency_skills: dependency_skills
+                .as_ref()
+                .filter(|reconciled| !reconciled.is_quiet() || reconciled.unchanged > 0)
+                .map(crate::dependency_skills::report_json),
+            warnings: &command_warnings,
+            errors: &conflict_errors,
+        };
+        let mut output = serde_json::to_value(&envelope).map_err(|error| {
+            crate::output::json_output_error(error, "failed to serialize add output")
+        })?;
+        if !conflict_errors.is_empty() {
+            output["error"] = serde_json::json!(conflict_errors[0]);
+            output["error_code"] = serde_json::json!("merge_conflict");
+        }
+        crate::commands::install::attach_lockfile_libc_report(&mut output);
+        crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+        write_json_stdout(&output)?;
+        if !all_merge_conflicts.is_empty() {
+            return Err(LpmError::ExitCode(1));
+        }
+    } else if !all_merge_conflicts.is_empty() {
+        return Err(LpmError::SourcePackage(format!(
+            "3-way merge left conflict markers in: {}; resolve the conflicts before committing",
+            all_merge_conflicts.join(", ")
+        )));
+    }
+
+    Ok(())
 }
 
 #[expect(
@@ -757,6 +2212,7 @@ pub async fn run(
 async fn run_locked(
     client: &RegistryClient,
     project_dir: &Path,
+    project_ctx: &ProjectAddContext,
     request: AddRequest<'_>,
     target_path: Option<&Path>,
     yes: bool,
@@ -766,16 +2222,23 @@ async fn run_locked(
     no_install_deps: bool,
     skills: crate::lpm_skills_config::LpmSkillsPreference,
     no_engine_strict: bool,
-    pm: PackageManagerChoice,
     alias_override: Option<&str>,
     swift_target: Option<&str>,
     swift_traversal: &mut SwiftTraversal,
+    json_mode: JsonOutputMode,
     emit_output: bool,
-) -> Result<crate::commands::install::InstallCompletion, LpmError> {
+    skip_typosquat_review: bool,
+    show_shadcn_hint: bool,
+    update_options: AddUpdateOptions,
+) -> Result<RunLockedOutcome, LpmError> {
     let add_started = std::time::Instant::now();
-    let no_skills = !skills.resolve(&crate::commands::config::GlobalConfig::load_checked()?)?;
-    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
-    let review = |spec: &str| {
+    let no_skills = project_ctx.no_skills;
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin())
+        && std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let review = |spec: &str| -> Result<String, LpmError> {
+        if skip_typosquat_review {
+            return Ok(spec.to_string());
+        }
         crate::typosquat_guard::guard_explicit_package_specs(
             project_dir,
             &[spec.to_string()],
@@ -791,16 +2254,16 @@ async fn run_locked(
 
     // `@lpm.dev/owner.name` → AddTarget::Lpm(PackageName); everything else
     // → AddTarget::Npm { spec } verbatim. No dotted-name auto-prepend.
-    let (target, version_spec, mut inline_config) = match request {
+    let (target, version_spec, inline_ops) = match request {
         AddRequest::CommandLine(argument) => {
-            let (requested, inline_config) = split_inline_configuration(argument)?;
+            let (requested, inline_ops) = split_inline_configuration(argument)?;
             let (target, version_spec) = parse_add_target(&review(requested)?)?;
-            (target, version_spec, inline_config)
+            (target, version_spec, inline_ops)
         }
         AddRequest::SwiftDependency { name, range } => (
             add_target_for_name(review(name)?)?,
             Some(range.to_string()),
-            lpm_source_config::Answers::new(),
+            lpm_source_config::InlineConfig::new(),
         ),
     };
 
@@ -868,6 +2331,18 @@ async fn run_locked(
         output::info(&lpm_common::sanitize_terminal_inline(&line));
     }
 
+    if let Ok((existing_state, _)) =
+        crate::added_sources_state::load_state_with_snapshot(project_dir)
+        && let Some(existing) = existing_state.package(&target.json_name())
+        && existing.source.is_some()
+    {
+        return Err(LpmError::SourcePackage(format!(
+            "'{}' is already tracked as a shadcn registry item; run `lpm remove {}` before adding an npm/LPM package under the same name",
+            lpm_common::sanitize_terminal_inline(&target.json_name()),
+            lpm_common::sanitize_terminal_inline(&target.json_name()),
+        )));
+    }
+
     // Routed metadata fetch.
     // - AddTarget::Lpm → lpm.dev metadata API (LpmWorker route, forced
     //   by `@lpm.dev/` prefix in `RouteTable::route_for_package`).
@@ -877,7 +2352,33 @@ async fn run_locked(
         AddTarget::Lpm(pkg) => client.get_package_metadata(pkg).await?,
         AddTarget::Npm { spec } => {
             let route = route_table.route_for_package(spec);
-            client.get_npm_metadata_routed(spec, route).await?
+            match client.get_npm_metadata_routed(spec, route).await {
+                Ok(meta) => meta,
+                Err(error)
+                    if show_shadcn_hint
+                        && error.is_not_found()
+                        && project_ctx.components_json.is_some()
+                        && !spec.contains('/') =>
+                {
+                    let hint = format!(
+                        "Looking for the shadcn component? Run `lpm add shadcn:{}`.",
+                        lpm_common::sanitize_terminal_inline(spec)
+                    );
+                    let (error, unreported) = error.with_note(hint);
+                    if let Some(note) = unreported
+                        && !json_output
+                    {
+                        output::info(&note);
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        AddTarget::Shadcn(_) => {
+            return Err(LpmError::Internal(
+                "shadcn targets are dispatched before native tarball resolution".into(),
+            ));
         }
     };
 
@@ -902,6 +2403,11 @@ async fn run_locked(
                 let route = route_table.route_for_package(spec);
                 client.invalidate_routed_metadata_cache(&route, spec, None);
                 client.get_npm_metadata_routed(spec, route).await?
+            }
+            AddTarget::Shadcn(_) => {
+                return Err(LpmError::Internal(
+                    "shadcn targets are dispatched before native tarball resolution".into(),
+                ));
             }
         };
     }
@@ -929,8 +2435,21 @@ async fn run_locked(
             &resolver_policy,
         )?
     };
-    if !swift_traversal.record_resolution(&target.json_name(), &version)? {
-        return Ok(crate::commands::install::InstallCompletion::confirmed());
+    match request {
+        AddRequest::CommandLine(_) => {
+            swift_traversal.record_explicit_resolution(&target.json_name(), &version)?;
+        }
+        AddRequest::SwiftDependency { .. } => {
+            if !swift_traversal.record_swift_dependency(&target.json_name(), &version)? {
+                return Ok(RunLockedOutcome {
+                    completion: crate::commands::install::InstallCompletion::confirmed(),
+                    item_json: None,
+                    dry_run_preview: None,
+                    needs_skill_reconciliation: false,
+                    merge_conflicts: Vec::new(),
+                });
+            }
+        }
     }
 
     let ver_meta = metadata
@@ -964,7 +2483,7 @@ async fn run_locked(
                 metadata.time.get(&version).map(String::as_str),
             )]
         }
-        AddTarget::Npm { .. } | AddTarget::Lpm(_) => Vec::new(),
+        AddTarget::Npm { .. } | AddTarget::Lpm(_) | AddTarget::Shadcn(_) => Vec::new(),
     };
     let firewall_preflight = prepare_npm_firewall_materialization_preflight(
         project_dir,
@@ -1050,21 +2569,43 @@ async fn run_locked(
     // Read lpm.config.json.
     let lpm_config = read_lpm_config(temp_dir.path())?;
 
-    // Non-interactive simple-path guard.
-    //
-    // The simple path (no `lpm.config.json`) is a download-manager flow:
-    // copy source files into a user-chosen directory, no auto-deps. In
-    // interactive mode the user gets a prompt for the target dir. In
-    // non-interactive mode (`--yes`, `--json`, or non-TTY) without
-    // `--path`, defaulting silently into a heuristic-detected
-    // `components/` is a CI/automation footgun — the user has no chance
-    // to confirm where 3rd-party source landed. Refuse explicitly.
-    //
-    // Swift packages still hit this branch via the rich-config check
-    // below (every Swift package on lpm.dev has a `lpm.config.json`),
-    // so the Swift auto-default at `resolve_target_dir` is unaffected.
+    // Load committed source state early so a remembered `installPath`
+    // satisfies the non-interactive simple-path guard on re-runs. In dry-run,
+    // reuse any virtual state handed off from earlier targets in the batch so
+    // conflict and sensitive-root checks match real delivery.
+    let (mut added_sources_state, added_sources_state_snapshot) =
+        if dry_run && let Some(preview_state) = swift_traversal.preview.state() {
+            (
+                preview_state.clone(),
+                crate::added_sources_state::StateSnapshot { files: Vec::new() },
+            )
+        } else {
+            crate::added_sources_state::load_state_with_snapshot(project_dir)?
+        };
+    if let Some(existing) = added_sources_state.package(&target.json_name())
+        && existing.source.is_some()
+    {
+        return Err(LpmError::SourcePackage(format!(
+            "'{}' is already tracked as a shadcn registry item; run `lpm remove {}` before adding an npm/LPM package under the same name",
+            lpm_common::sanitize_terminal_inline(&target.json_name()),
+            lpm_common::sanitize_terminal_inline(&target.json_name()),
+        )));
+    }
+    let has_existing_record = added_sources_state.package(&target.json_name()).is_some();
+    let remembered_install_path = added_sources_state
+        .package(&target.json_name())
+        .and_then(|record| record.install_path.clone());
+    let remembered_slot_paths = added_sources_state
+        .package(&target.json_name())
+        .map(|record| record.slot_paths.clone())
+        .unwrap_or_default();
+
     let is_non_interactive = yes || json_output || !is_tty;
-    if lpm_config.is_none() && target_path.is_none() && is_non_interactive {
+    if lpm_config.is_none()
+        && target_path.is_none()
+        && remembered_install_path.is_none()
+        && is_non_interactive
+    {
         return Err(LpmError::SourcePackage(
             "non-interactive mode (--yes, --json, or non-TTY) requires --path \
              for packages without lpm.config.json: cannot safely default a \
@@ -1078,18 +2619,15 @@ async fn run_locked(
         Some(config) => source::scan_templates(&mut source_index, config)?,
         None => source::TemplateScan::default(),
     };
-    let (mut added_sources_state, added_sources_state_snapshot) =
-        crate::added_sources_state::load_state_with_snapshot(project_dir)?;
-    let saved_answers = match &lpm_config {
+    let (mut inline_config, saved_answers) = match &lpm_config {
         Some(config) => {
-            lpm_source_config::check_answers(config, &mut inline_config)?;
-            lpm_source_config::check_template_answers(&template_scan.fields, &inline_config)?;
             let saved = added_sources_state
                 .package(&target.json_name())
                 .map(|record| record.config.clone())
                 .unwrap_or_default();
             let (usable, rejected) =
                 lpm_source_config::usable_saved_answers(config, &saved, &template_scan.fields);
+            let rejected_set: BTreeSet<String> = rejected.iter().cloned().collect();
             for key in rejected {
                 let warning = format!(
                     "{}@{version} no longer accepts the answer saved for '{}', so it is answered again",
@@ -1101,9 +2639,40 @@ async fn run_locked(
                 }
                 swift_traversal.push_warning(warning);
             }
-            usable
+            let applied = lpm_source_config::apply_inline_config(
+                config,
+                &inline_ops,
+                &usable,
+                has_existing_record,
+                &rejected_set,
+            )?;
+            for note in applied.notes {
+                if !json_output {
+                    output::info(&lpm_common::sanitize_terminal_inline(&note));
+                }
+                swift_traversal.push_warning(note);
+            }
+            let mut answers = applied.answers;
+            lpm_source_config::check_answers(config, &mut answers)?;
+            lpm_source_config::check_template_answers(&template_scan.fields, &answers)?;
+            (answers, usable)
         }
-        None => lpm_source_config::Answers::new(),
+        None => {
+            if inline_ops
+                .values()
+                .any(|entry| entry.op != lpm_source_config::ConfigOp::Set)
+            {
+                return Err(LpmError::SourcePackage(
+                    "operators '+=' and '-=' require a declared multiSelect field in lpm.config.json"
+                        .to_string(),
+                ));
+            }
+            let answers = inline_ops
+                .iter()
+                .map(|(k, v)| (k.clone(), v.value.clone()))
+                .collect();
+            (answers, lpm_source_config::Answers::new())
+        }
     };
 
     // Config schema interactive prompts.
@@ -1125,29 +2694,99 @@ async fn run_locked(
                     .map_err(prompt_err)?
                     .to_string(),
                 lpm_source_config::FieldKind::Select if field.multi_select => {
-                    let mut prompt = cliclack::multiselect(label).required(field.required);
-                    for option in &field.options {
-                        prompt = prompt.item(
-                            option.value().to_string(),
-                            crate::prompt::untrusted(option.label()),
-                            "",
-                        );
-                    }
-                    // With nothing saved and no default, start where `--yes`
-                    // ends: every option.
-                    let initial = match initial.as_deref() {
+                    let small_optional = !field.required
+                        && field.options.len() <= lpm_source_config::LARGE_MULTI_SELECT_THRESHOLD;
+                    let saved_direct: Vec<&str> = saved_answers
+                        .get(key)
+                        .map(|s| {
+                            s.split(',')
+                                .map(str::trim)
+                                .filter(|v| !v.is_empty())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let saved_direct_set: HashSet<&str> = saved_direct.iter().copied().collect();
+                    let saved_extra_set: HashSet<&str> =
+                        lpm_source_config::extra_required_options(field, &saved_direct)
+                            .into_iter()
+                            .collect();
+                    let option_hint = |value: &str, reqs: &[String]| -> String {
+                        if saved_direct_set.contains(value) {
+                            if reqs.is_empty() {
+                                "[installed]".to_string()
+                            } else {
+                                format!("[installed] requires: {}", reqs.join(", "))
+                            }
+                        } else if saved_extra_set.contains(value) {
+                            "[installed via requires]".to_string()
+                        } else if !reqs.is_empty() {
+                            format!("requires: {}", reqs.join(", "))
+                        } else {
+                            String::new()
+                        }
+                    };
+                    // Pre-check saved answers, else default, else all options
+                    // for small optional checklists, else empty for required or
+                    // large (>10) kits.
+                    let initial_vals: Vec<String> = match initial.as_deref() {
                         Some(answer) => answer
                             .split(',')
+                            .map(str::trim)
                             .filter(|value| !value.is_empty())
                             .map(str::to_string)
                             .collect(),
-                        None => field.option_values().map(str::to_string).collect(),
+                        None if small_optional => {
+                            field.option_values().map(str::to_string).collect()
+                        }
+                        None => Vec::new(),
                     };
-                    prompt
-                        .initial_values(initial)
-                        .interact()
-                        .map_err(prompt_err)?
-                        .join(",")
+                    let chosen =
+                        if field.options.len() > lpm_source_config::LARGE_MULTI_SELECT_THRESHOLD {
+                            let picker_items: Vec<picker::PickerItem> = field
+                                .options
+                                .iter()
+                                .map(|option| {
+                                    let hint = option_hint(option.value(), option.requires());
+                                    picker::PickerItem {
+                                        value: option.value().to_string(),
+                                        label: crate::prompt::untrusted(option.label()),
+                                        hint: crate::prompt::untrusted(&hint),
+                                    }
+                                })
+                                .collect();
+                            picker::fuzzy_multiselect(
+                                &label,
+                                picker_items,
+                                &initial_vals,
+                                field.required,
+                                15,
+                            )
+                            .map_err(prompt_err)?
+                        } else {
+                            let mut prompt = cliclack::multiselect(label).required(field.required);
+                            for option in &field.options {
+                                let hint = option_hint(option.value(), option.requires());
+                                prompt = prompt.item(
+                                    option.value().to_string(),
+                                    crate::prompt::untrusted(option.label()),
+                                    crate::prompt::untrusted(&hint),
+                                );
+                            }
+                            prompt
+                                .initial_values(initial_vals)
+                                .interact()
+                                .map_err(prompt_err)?
+                        };
+                    let chosen_refs: Vec<&str> = chosen.iter().map(String::as_str).collect();
+                    let extra = lpm_source_config::extra_required_options(field, &chosen_refs);
+                    if !extra.is_empty() {
+                        output::info(&format!(
+                            "Also including required options for '{}': {}",
+                            lpm_common::sanitize_terminal_inline(key),
+                            lpm_common::sanitize_terminal_inline(&extra.join(", "))
+                        ));
+                    }
+                    chosen.join(",")
                 }
                 lpm_source_config::FieldKind::Select => {
                     let mut prompt = cliclack::select(label);
@@ -1208,7 +2847,12 @@ async fn run_locked(
         if prompted_config {
             lpm_source_config::check_answers(config, &mut inline_config)?;
         }
-        lpm_source_config::resolve_unattended(config, &mut inline_config, &saved_answers)?;
+        lpm_source_config::resolve_unattended_with_state(
+            config,
+            &mut inline_config,
+            &saved_answers,
+            has_existing_record,
+        )?;
         lpm_source_config::check_template_answers(&template_scan.fields, &inline_config)?;
     }
     let selection = lpm_config
@@ -1232,65 +2876,50 @@ async fn run_locked(
         .as_ref()
         .map_or("js", |config| config.ecosystem.as_str());
     let framework = if ecosystem == "swift" {
-        "swift".to_string()
+        "swift"
     } else {
-        detect_framework(project_dir)
+        project_ctx.framework.as_str()
     };
 
-    // Interactive target directory selection.
-    let target_dir = if target_path.is_some() {
-        resolve_target_dir(
-            project_dir,
-            target_path,
-            ecosystem,
-            &framework,
-            swift_target,
-        )
-    } else if !yes && !json_output && is_tty && ecosystem != "swift" {
-        let default_dir = detect_default_install_dir(project_dir, &framework);
-        let default_str = default_dir
-            .strip_prefix(project_dir)
-            .unwrap_or(&default_dir)
-            .display()
-            .to_string();
-
-        let target: String = cliclack::input("Install directory")
-            .default_input(&default_str)
-            .placeholder(&default_str)
-            .interact()
-            .map_err(prompt_err)?;
-
-        project_dir.join(target)
+    let default_dir_without_memory = if ecosystem == "swift" {
+        resolve_target_dir(project_dir, None, ecosystem, framework, None)
     } else {
-        resolve_target_dir(
-            project_dir,
-            target_path,
-            ecosystem,
-            &framework,
-            swift_target,
-        )
+        project_ctx.default_js_install_dir.clone()
     };
-    validate_target_dir(project_dir, &target_dir)?;
-    let target_root_planned = planned_target_root(&target_dir)?;
 
-    // Build file list (config-based, lpm.source fallback, or all files).
+    let remembered_dir = remembered_install_path
+        .as_deref()
+        .filter(|_| ecosystem != "swift" || swift_target.is_none())
+        .map(|remembered| {
+            if remembered == Path::new(".") {
+                project_dir.to_path_buf()
+            } else {
+                project_dir.join(remembered)
+            }
+        });
+
+    // Build file list (config-based, lpm.source fallback, or all files) before
+    // prompting for an install directory so all-slotted packages that don't
+    // fall back to `target_dir` avoid unnecessary directory prompts or state.
     let rules = lpm_config
         .as_ref()
         .and_then(|config| config.files.as_deref());
-    let (files, delivering_rules, template_destinations) = match (rules, &selection) {
+    let (files, file_slots, file_is_template, delivering_rules) = match (rules, &selection) {
         (Some(rules), Some(selection)) => {
             let configured = filter_config_files(&mut source_index, rules, selection)?;
             (
                 configured.files,
+                configured.file_slots,
+                configured.file_is_template,
                 configured.delivering_rules,
-                configured.template_destinations,
             )
         }
-        _ => (
-            collect_source_with_fallback(temp_dir.path(), &mut source_index.left_out)?,
-            Vec::new(),
-            HashSet::new(),
-        ),
+        _ => {
+            let collected =
+                collect_source_with_fallback(temp_dir.path(), &mut source_index.left_out)?;
+            let count = collected.len();
+            (collected, vec![None; count], vec![false; count], Vec::new())
+        }
     };
     let skipped = left_out_warning(&target.display(), &version, &source_index.left_out);
     // With nothing left to copy, the error says why instead.
@@ -1325,15 +2954,149 @@ async fn run_locked(
         }
     }
 
-    ensure_unique_destinations(&files)?;
+    ensure_unique_destinations(&files, &file_slots)?;
     ensure_portable_destinations(&files)?;
+    let dir_exists = |path: &Path| -> bool {
+        if dry_run {
+            swift_traversal.preview.has_directory(path)
+        } else {
+            path.is_dir()
+        }
+    };
+    let has_unslotted_files = file_slots.iter().any(Option::is_none);
+    let uses_slots = file_slots.iter().any(Option::is_some);
+    let components_slot_uses_fallback = file_slots
+        .contains(&Some(lpm_source_config::FileSlot::Components))
+        && project_ctx
+            .add_paths
+            .as_ref()
+            .and_then(|p| p.get("components"))
+            .is_none()
+        && project_ctx
+            .components_json
+            .as_ref()
+            .and_then(|cj| {
+                cj.aliases
+                    .alias_for_slot(slots::DestinationSlot::Components)
+            })
+            .and_then(|alias| {
+                slots::resolve_alias_to_project_path_with_dir_check(
+                    project_dir,
+                    alias,
+                    project_ctx.tsconfig.as_ref(),
+                    dir_exists,
+                )
+            })
+            .is_none()
+        && (target_path.is_some() || !remembered_slot_paths.contains_key("components"));
+    let needs_target_dir = has_unslotted_files || components_slot_uses_fallback;
+
+    let target_dir = if target_path.is_some() || (ecosystem == "swift" && swift_target.is_some()) {
+        resolve_target_dir(project_dir, target_path, ecosystem, framework, swift_target)
+    } else if needs_target_dir && !yes && !json_output && is_tty && ecosystem != "swift" {
+        let default_dir = remembered_dir
+            .clone()
+            .unwrap_or_else(|| default_dir_without_memory.clone());
+        let default_str = display_install_path(project_dir, &default_dir);
+
+        let target: String = cliclack::input("Install directory")
+            .default_input(&default_str)
+            .placeholder(&default_str)
+            .interact()
+            .map_err(prompt_err)?;
+
+        project_dir.join(target)
+    } else if let Some(dir) = remembered_dir {
+        dir
+    } else {
+        default_dir_without_memory.clone()
+    };
     let project_root_canonical = project_dir.canonicalize().map_err(LpmError::Io)?;
+    let target_root_planned = if target_path.is_some()
+        || (ecosystem == "swift" && swift_target.is_some())
+        || needs_target_dir
+    {
+        validate_target_dir(project_dir, &target_dir)?;
+        planned_target_root(&target_dir)?
+    } else {
+        project_root_canonical.clone()
+    };
+    let resolve_slot_dir_for = |slot: lpm_source_config::FileSlot| -> PathBuf {
+        let dst_slot = slots::DestinationSlot::from(slot);
+        if project_ctx
+            .add_paths
+            .as_ref()
+            .and_then(|p| p.get(dst_slot.as_str()))
+            .is_some()
+        {
+            slots::resolve_slot_dir_with_tsconfig_and_dir_check(
+                project_dir,
+                dst_slot,
+                project_ctx.add_paths.as_ref(),
+                project_ctx.components_json.as_ref(),
+                project_ctx.tsconfig.as_ref(),
+                framework,
+                &target_dir,
+                dir_exists,
+            )
+        } else if dst_slot == slots::DestinationSlot::Root {
+            project_dir.to_path_buf()
+        } else if (target_path.is_none() || dst_slot != slots::DestinationSlot::Components)
+            && let Some(remembered) = remembered_slot_paths.get(dst_slot.as_str())
+        {
+            if remembered == Path::new(".") {
+                project_dir.to_path_buf()
+            } else {
+                project_dir.join(remembered)
+            }
+        } else {
+            slots::resolve_slot_dir_with_tsconfig_and_dir_check(
+                project_dir,
+                dst_slot,
+                project_ctx.add_paths.as_ref(),
+                project_ctx.components_json.as_ref(),
+                project_ctx.tsconfig.as_ref(),
+                framework,
+                &target_dir,
+                dir_exists,
+            )
+        }
+    };
+    let mut slot_base_dirs: std::collections::BTreeMap<
+        lpm_source_config::FileSlot,
+        (PathBuf, PathBuf),
+    > = std::collections::BTreeMap::new();
+    if uses_slots {
+        for slot in file_slots.iter().flatten().copied() {
+            if slot_base_dirs.contains_key(&slot) {
+                continue;
+            }
+            let slot_dir = resolve_slot_dir_for(slot);
+            validate_target_dir(project_dir, &slot_dir)?;
+            let planned_slot_root = planned_target_root(&slot_dir)?;
+            slot_base_dirs.insert(slot, (slot_dir, planned_slot_root));
+        }
+    }
+    let planned_file_base_dirs: Vec<(&Path, &Path)> = file_slots
+        .iter()
+        .map(|slot| match slot {
+            Some(s) => {
+                let (dir, root) = &slot_base_dirs[s];
+                (dir.as_path(), root.as_path())
+            }
+            None => (target_dir.as_path(), target_root_planned.as_path()),
+        })
+        .collect();
+    let existing_package_record = added_sources_state.package(&target.json_name());
     let planned_destinations = validate_destination_plan(
+        project_dir,
         &project_root_canonical,
-        &target_root_planned,
-        &target_dir,
+        project_ctx.workspace_matcher.as_ref(),
+        &planned_file_base_dirs,
         &files,
+        existing_package_record,
         dry_run.then_some(&swift_traversal.preview),
+        force,
     )?;
     let planned_dependency_entries = match (&lpm_config, &selection) {
         (Some(config), Some(selection)) => {
@@ -1356,16 +3119,27 @@ async fn run_locked(
 
     // Detect buyer alias from tsconfig/jsconfig, then prompt to confirm.
     // --alias flag overrides all detection and prompting.
+    let mut explicit_relative_imports = false;
+    let mut alias_prompted = false;
     let buyer_alias = if ecosystem == "swift" {
         // Swift uses `import ModuleName`, not path aliases
         None
     } else if let Some(explicit) = alias_override {
-        // --alias flag takes precedence
-        lpm_source_config::import_alias_prefix(explicit)
+        // --alias flag takes precedence; empty or `-` explicitly requests relative imports.
+        let trimmed = explicit.trim();
+        if trimmed.is_empty() || trimmed == RELATIVE_IMPORTS_ANSWER {
+            explicit_relative_imports = true;
+            None
+        } else {
+            lpm_source_config::import_alias_prefix(trimmed)
+        }
     } else {
-        let detected = detect_buyer_alias(project_dir, &target_dir);
+        let detected = project_ctx.tsconfig.as_ref().and_then(|tsconfig| {
+            detect_buyer_alias_with_tsconfig(project_dir, &target_dir, tsconfig)
+        });
 
-        if !yes && !json_output && is_tty {
+        if needs_target_dir && !yes && !json_output && is_tty {
+            alias_prompted = true;
             // Build a sensible default: detected alias + target relative path
             let default_alias = if let Some(ref alias) = detected {
                 alias.clone()
@@ -1389,46 +3163,732 @@ async fn run_locked(
                 .interact()
                 .map_err(prompt_err)?;
 
-            alias_from_prompt(&input, detected.as_deref())
+            let chosen = alias_from_prompt(&input, detected.as_deref());
+            if chosen.is_none() {
+                explicit_relative_imports = true;
+            }
+            chosen
         } else {
             detected
         }
     };
 
     if !json_output {
-        print_add_project_structure(
-            project_dir,
-            &target_dir,
-            &buyer_alias,
-            ecosystem,
-            &framework,
-        );
+        print_add_project_structure(project_dir, &target_dir, &buyer_alias, ecosystem, framework);
     }
+
+    let rewrite_dests: Vec<String> = if uses_slots {
+        planned_destinations
+            .iter()
+            .map(|dest| {
+                dest.strip_prefix(&project_root_canonical)
+                    .unwrap_or(dest.as_path())
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect()
+    } else {
+        files.iter().map(|(_, dest)| dest.clone()).collect()
+    };
+    let display_dests: Vec<String> = rewrite_dests.clone();
+
+    let canonical_prefix_string = |root: &Path| -> String {
+        let rel = root
+            .strip_prefix(&project_root_canonical)
+            .unwrap_or(Path::new(""))
+            .to_string_lossy()
+            .replace('\\', "/");
+        if rel.is_empty() || rel == "." {
+            String::new()
+        } else {
+            format!("{}/", rel.trim_end_matches('/'))
+        }
+    };
+    let slot_root_prefixes: std::collections::BTreeMap<lpm_source_config::FileSlot, String> =
+        slot_base_dirs
+            .iter()
+            .map(|(&slot, (_, planned_root))| (slot, canonical_prefix_string(planned_root)))
+            .collect();
+    let target_root_prefix = canonical_prefix_string(&target_root_planned);
+
+    let is_non_relative_alias = |raw: &str| -> bool {
+        let trimmed = raw.trim();
+        !trimmed.is_empty()
+            && trimmed != "."
+            && trimmed != ".."
+            && !trimmed.starts_with("./")
+            && !trimmed.starts_with("../")
+    };
+    let mut slot_buyer_aliases: std::collections::BTreeMap<lpm_source_config::FileSlot, String> =
+        std::collections::BTreeMap::new();
+    let fallback_prefix_rewriter = if uses_slots
+        && ecosystem != "swift"
+        && !explicit_relative_imports
+    {
+        let aliasable_slots = [
+            lpm_source_config::FileSlot::Ui,
+            lpm_source_config::FileSlot::Components,
+            lpm_source_config::FileSlot::Hooks,
+            lpm_source_config::FileSlot::Lib,
+            lpm_source_config::FileSlot::Utils,
+        ];
+        let mut all_slot_dirs: std::collections::BTreeMap<lpm_source_config::FileSlot, PathBuf> =
+            slot_base_dirs
+                .iter()
+                .map(|(&slot, (dir, _))| (slot, dir.clone()))
+                .collect();
+        for slot in aliasable_slots {
+            all_slot_dirs
+                .entry(slot)
+                .or_insert_with(|| resolve_slot_dir_for(slot));
+        }
+
+        let mut utils_exact_alias: Option<(String, bool, bool)> = None;
+        let explicit_buyer_alias = alias_override.is_some() || alias_prompted;
+        for (&slot, slot_dir) in &all_slot_dirs {
+            let dst_slot = slots::DestinationSlot::from(slot);
+            let slot_rel_raw = slot_dir
+                .strip_prefix(project_dir)
+                .unwrap_or(slot_dir.as_path())
+                .to_string_lossy()
+                .replace('\\', "/");
+            let slot_rel_norm = slots::normalize_relative_path(&slot_rel_raw);
+
+            let from_components_json = project_ctx.components_json.as_ref().and_then(|cj| {
+                if dst_slot == slots::DestinationSlot::Styles
+                    || dst_slot == slots::DestinationSlot::Root
+                {
+                    return None;
+                }
+                if dst_slot == slots::DestinationSlot::Utils {
+                    let raw_alias = cj.aliases.utils.as_deref().map(str::trim)?;
+                    if !is_non_relative_alias(raw_alias) {
+                        return None;
+                    }
+                    let resolved = slots::resolve_alias_to_project_path_with_dir_check(
+                        project_dir,
+                        raw_alias,
+                        project_ctx.tsconfig.as_ref(),
+                        dir_exists,
+                    )?;
+                    let used_parent = !dir_exists(&project_dir.join(&resolved))
+                        && resolved.parent().is_some_and(|p| !p.as_os_str().is_empty());
+                    let resolved_dir = if used_parent {
+                        resolved.parent().unwrap().to_path_buf()
+                    } else {
+                        resolved.clone()
+                    };
+                    if slot_rel_norm.as_deref() == Some(resolved_dir.as_path()) {
+                        let clean_exact = raw_alias.trim_end_matches('/');
+                        let exact_supports_children = !used_parent
+                            && slots::alias_supports_child_paths(
+                                clean_exact,
+                                &resolved_dir,
+                                project_ctx.tsconfig.as_ref(),
+                            );
+                        if slots::alias_resolves_in_tsconfig(
+                            clean_exact,
+                            &resolved,
+                            project_ctx.tsconfig.as_ref(),
+                        ) {
+                            utils_exact_alias = Some((
+                                clean_exact.to_string(),
+                                exact_supports_children,
+                                used_parent,
+                            ));
+                        }
+                        if used_parent {
+                            if let Some((parent_alias, _)) = clean_exact.rsplit_once('/')
+                                && !parent_alias.is_empty()
+                                && is_non_relative_alias(parent_alias)
+                                && slots::alias_supports_child_paths(
+                                    parent_alias,
+                                    &resolved_dir,
+                                    project_ctx.tsconfig.as_ref(),
+                                )
+                            {
+                                return slots::normalize_dir_alias(parent_alias);
+                            }
+                        } else if exact_supports_children {
+                            return slots::normalize_dir_alias(clean_exact);
+                        }
+                    }
+                    return None;
+                }
+                let derived_ui;
+                let raw_alias = if let Some(direct) = cj.aliases.alias_for_slot(dst_slot) {
+                    direct
+                } else if dst_slot == slots::DestinationSlot::Ui
+                    && let Some(components_alias) = cj.aliases.components.as_deref()
+                    && is_non_relative_alias(components_alias)
+                {
+                    derived_ui = format!("{}/ui", components_alias.trim().trim_end_matches('/'));
+                    derived_ui.as_str()
+                } else {
+                    return None;
+                };
+                if !is_non_relative_alias(raw_alias) {
+                    return None;
+                }
+                let resolved = slots::resolve_alias_to_project_path_with_dir_check(
+                    project_dir,
+                    raw_alias,
+                    project_ctx.tsconfig.as_ref(),
+                    dir_exists,
+                )?;
+                (slot_rel_norm.as_deref() == Some(resolved.as_path())
+                    && slots::alias_supports_child_paths(
+                        raw_alias,
+                        &resolved,
+                        project_ctx.tsconfig.as_ref(),
+                    ))
+                .then(|| slots::normalize_dir_alias(raw_alias))
+                .flatten()
+            });
+            let resolved_alias = if slot == lpm_source_config::FileSlot::Components
+                && (components_slot_uses_fallback
+                    || (explicit_buyer_alias && slot_dir == &target_dir))
+            {
+                buyer_alias.clone()
+            } else {
+                from_components_json.or_else(|| {
+                    project_ctx.tsconfig.as_ref().and_then(|tsconfig| {
+                        detect_buyer_alias_with_tsconfig(project_dir, slot_dir, tsconfig)
+                    })
+                })
+            };
+            if let Some(alias) = resolved_alias {
+                slot_buyer_aliases.insert(slot, alias);
+            }
+        }
+
+        // Only rewrite external imports that start with the package's declared
+        // `importAlias`, keeping `lib` (`<author>lib/`) and `utils` (exact
+        // `<author>lib/utils`) separate so neither clobbers the other.
+        author_alias.as_deref().and_then(|author_base| {
+            let mut prefix_rules: Vec<(String, String)> = Vec::new();
+            let mut exact_rules: Vec<(String, String)> = Vec::new();
+            let push_author = |target_vec: &mut Vec<(String, String)>, sub: &str, to: String| {
+                target_vec.push((format!("{author_base}{sub}"), to.clone()));
+                if !author_base.ends_with('/') {
+                    target_vec.push((format!("{author_base}/{sub}"), to));
+                }
+            };
+            for slot in [
+                lpm_source_config::FileSlot::Ui,
+                lpm_source_config::FileSlot::Components,
+                lpm_source_config::FileSlot::Hooks,
+                lpm_source_config::FileSlot::Lib,
+                lpm_source_config::FileSlot::Styles,
+            ] {
+                if let Some(buyer_slot_alias) = slot_buyer_aliases.get(&slot) {
+                    let sub = match slot {
+                        lpm_source_config::FileSlot::Ui => "components/ui/",
+                        lpm_source_config::FileSlot::Components => "components/",
+                        lpm_source_config::FileSlot::Hooks => "hooks/",
+                        lpm_source_config::FileSlot::Lib => "lib/",
+                        lpm_source_config::FileSlot::Styles => "styles/",
+                        lpm_source_config::FileSlot::Utils | lpm_source_config::FileSlot::Root => {
+                            continue;
+                        }
+                    };
+                    push_author(&mut prefix_rules, sub, buyer_slot_alias.clone());
+                }
+            }
+            let lib_same_dir = all_slot_dirs
+                .get(&lpm_source_config::FileSlot::Utils)
+                .is_some_and(|u| all_slot_dirs.get(&lpm_source_config::FileSlot::Lib) == Some(u));
+            let utils_configured = project_ctx
+                .add_paths
+                .as_ref()
+                .and_then(|p| p.get("utils"))
+                .is_some()
+                || project_ctx
+                    .components_json
+                    .as_ref()
+                    .and_then(|cj| cj.aliases.utils.as_deref())
+                    .is_some_and(|s| !s.trim().is_empty());
+            let utils_exact_used_parent = utils_exact_alias
+                .as_ref()
+                .is_some_and(|(_, _, used_parent)| *used_parent);
+            let utils_target: Option<(String, bool)> = if project_ctx
+                .add_paths
+                .as_ref()
+                .and_then(|p| p.get("utils"))
+                .is_some()
+            {
+                slot_buyer_aliases
+                    .get(&lpm_source_config::FileSlot::Utils)
+                    .map(|alias| (format!("{alias}utils"), true))
+            } else if !utils_configured {
+                slot_buyer_aliases
+                    .get(&lpm_source_config::FileSlot::Lib)
+                    .map(|alias| (format!("{alias}utils"), true))
+            } else {
+                utils_exact_alias
+                    .map(|(exact, allow_children, _)| (exact, allow_children))
+                    .or_else(|| {
+                        slot_buyer_aliases
+                            .get(&lpm_source_config::FileSlot::Utils)
+                            .or_else(|| {
+                                lib_same_dir
+                                    .then(|| {
+                                        slot_buyer_aliases.get(&lpm_source_config::FileSlot::Lib)
+                                    })
+                                    .flatten()
+                            })
+                            .map(|alias| (format!("{alias}utils"), true))
+                    })
+            };
+            let push_author_identity = |target_vec: &mut Vec<(String, String)>, sub: &str| {
+                let from = format!("{author_base}{sub}");
+                target_vec.push((from.clone(), from));
+                if !author_base.ends_with('/') {
+                    let slashed = format!("{author_base}/{sub}");
+                    target_vec.push((slashed.clone(), slashed));
+                }
+            };
+            match utils_target {
+                Some((target_utils, true)) => {
+                    push_author(&mut prefix_rules, "lib/utils", target_utils);
+                }
+                Some((target_utils, false)) => {
+                    push_author(&mut exact_rules, "lib/utils", target_utils);
+                    if !utils_exact_used_parent
+                        && let Some(utils_dir_alias) =
+                            slot_buyer_aliases.get(&lpm_source_config::FileSlot::Utils)
+                    {
+                        push_author(&mut prefix_rules, "lib/utils/", utils_dir_alias.clone());
+                    } else if utils_configured
+                        && !lib_same_dir
+                        && slot_buyer_aliases.contains_key(&lpm_source_config::FileSlot::Lib)
+                    {
+                        push_author_identity(&mut prefix_rules, "lib/utils/");
+                    }
+                }
+                None => {
+                    if utils_configured
+                        && !lib_same_dir
+                        && slot_buyer_aliases.contains_key(&lpm_source_config::FileSlot::Lib)
+                    {
+                        push_author_identity(&mut prefix_rules, "lib/utils");
+                    }
+                }
+            }
+            (!prefix_rules.is_empty() || !exact_rules.is_empty()).then(|| {
+                crate::import_rewriter::CompiledPrefixRewriter::new_with_exact(
+                    prefix_rules,
+                    exact_rules,
+                )
+            })
+        })
+    } else {
+        None
+    };
+
+    let dest_buyer_aliases_map: HashMap<&str, (&str, &str)> = if uses_slots {
+        files
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, _)| {
+                let rewrite_dest = rewrite_dests[idx].as_str();
+                match file_slots[idx] {
+                    Some(slot) => {
+                        let slot_alias = slot_buyer_aliases.get(&slot).map(String::as_str)?;
+                        let root_prefix = slot_root_prefixes[&slot].as_str();
+                        Some((rewrite_dest, (slot_alias, root_prefix)))
+                    }
+                    None => {
+                        let alias = buyer_alias.as_deref()?;
+                        Some((rewrite_dest, (alias, target_root_prefix.as_str())))
+                    }
+                }
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
 
     let src_to_dest: HashMap<&str, &str> = files
         .iter()
-        .map(|(source, destination)| (source.as_str(), destination.as_str()))
+        .enumerate()
+        .map(|(idx, (source, _))| (source.as_str(), rewrite_dests[idx].as_str()))
         .collect();
-    let dest_files: HashSet<&str> = files
-        .iter()
-        .map(|(_, destination)| destination.as_str())
-        .collect();
+    let dest_files: HashSet<&str> = rewrite_dests.iter().map(String::as_str).collect();
 
     let source_content = plan::SourceContent {
         configured: lpm_config.is_some(),
         author_alias: author_alias.as_deref(),
-        buyer_alias: buyer_alias.as_deref(),
+        buyer_alias: if uses_slots {
+            None
+        } else {
+            buyer_alias.as_deref()
+        },
         src_to_dest: &src_to_dest,
         dest_files: &dest_files,
-        template_destinations: &template_destinations,
+        dest_buyer_aliases: uses_slots.then_some(&dest_buyer_aliases_map),
+        unslotted_dest_prefix: (uses_slots
+            && has_unslotted_files
+            && !target_root_prefix.is_empty())
+        .then_some(target_root_prefix.as_str()),
+        fallback_prefix_rewriter: fallback_prefix_rewriter.as_ref(),
         selection: selection.as_ref(),
     };
+    // Allow re-adding a package that already owns a sensitive root file without
+    // `--force` only when the file on disk is unmodified and the incoming
+    // package delivers the exact same bytes (i.e. a no-op skip). Backfill
+    // layers on a temporary copy of touched sensitive files so pre-v4 or mixed
+    // stacks compute `shadowed_by_higher_layer` identically to real delivery.
+    let mut owned_unchanged_sensitive: HashSet<PathBuf> = HashSet::new();
+    if !force {
+        let this_package = target.json_name();
+        let planned_declared_paths: HashSet<PathBuf> = planned_destinations
+            .iter()
+            .map(|p| crate::added_sources_state::manifest_path_for_file(project_dir, p))
+            .collect();
+        let mut sensitive_ids: HashSet<String> = HashSet::new();
+        for dest_path in &planned_destinations {
+            if paths::sensitive_root_target_reason_with_workspace(
+                &project_root_canonical,
+                project_ctx.workspace_matcher.as_ref(),
+                dest_path,
+            )
+            .is_some()
+            {
+                let mp = crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
+                let id = shadcn::adapter::portable_manifest_identity(&mp);
+                // Mirror native delivery & preview: backfill only when a
+                // touched sensitive file mixes layered and unlayered owners.
+                let mut has_layered = false;
+                let mut has_unlayered = false;
+                for rec in added_sources_state.packages.values() {
+                    for (other_path, other_f) in &rec.files {
+                        if other_f.action.is_some()
+                            && shadcn::adapter::portable_manifest_identity(other_path) == id
+                            && shadcn::adapter::same_physical_manifest_file(
+                                &project_root_canonical,
+                                other_path,
+                                &mp,
+                            )?
+                        {
+                            if other_f.layer.is_some() {
+                                has_layered = true;
+                            } else {
+                                has_unlayered = true;
+                            }
+                        }
+                    }
+                }
+                if has_layered && has_unlayered {
+                    sensitive_ids.insert(id);
+                }
+            }
+        }
+        let sensitive_check_packages = if sensitive_ids.is_empty() {
+            None
+        } else {
+            let mut tmp_packages = added_sources_state.packages.clone();
+            let mut empty_prevs: Vec<Option<crate::added_sources_state::AddedSourceRecord>> =
+                Vec::new();
+            shadcn::adapter::backfill_layers_for_touched_files(
+                &project_root_canonical,
+                &sensitive_ids,
+                &mut tmp_packages,
+                &[],
+                &mut empty_prevs,
+            )?;
+            Some(tmp_packages)
+        };
+        let check_packages = sensitive_check_packages
+            .as_ref()
+            .unwrap_or(&added_sources_state.packages);
+        let check_prev_record = check_packages.get(&this_package);
+        let check_prev_by_id = check_prev_record.map(index_record_files_by_id);
+        for (idx, ((src_rel, _), dest_path)) in
+            files.iter().zip(planned_destinations.iter()).enumerate()
+        {
+            if paths::sensitive_root_target_reason_with_workspace(
+                &project_root_canonical,
+                project_ctx.workspace_matcher.as_ref(),
+                dest_path,
+            )
+            .is_none()
+            {
+                continue;
+            }
+            let rewrite_dest = rewrite_dests[idx].as_str();
+            let is_template = file_is_template[idx];
+            let manifest_path =
+                crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
+            let previous_file = check_prev_record
+                .zip(check_prev_by_id.as_ref())
+                .map(|(record, by_id)| {
+                    find_native_previous_file(
+                        &project_root_canonical,
+                        record,
+                        by_id,
+                        &planned_declared_paths,
+                        &manifest_path,
+                    )
+                })
+                .transpose()?
+                .flatten()
+                .map(|(_, f)| f);
+            let shadowed_by_higher_layer = if let Some(prev_l) = previous_file
+                .filter(|f| f.action.is_some())
+                .and_then(|f| f.layer)
+            {
+                let mut shadowed = false;
+                'shadow_check: for (pkg, rec) in check_packages {
+                    if pkg == &this_package {
+                        continue;
+                    }
+                    for (other_path, other_file) in &rec.files {
+                        if other_file.action.is_some()
+                            && other_file.layer.is_some_and(|l| l > prev_l)
+                            && shadcn::adapter::same_physical_manifest_file(
+                                &project_root_canonical,
+                                other_path,
+                                &manifest_path,
+                            )?
+                        {
+                            shadowed = true;
+                            break 'shadow_check;
+                        }
+                    }
+                }
+                shadowed
+            } else {
+                false
+            };
+            let is_unchanged = if !shadowed_by_higher_layer && let Some(previous) = previous_file {
+                let planned_digest_opt = if dry_run {
+                    swift_traversal.preview.planned_digest(dest_path)
+                } else {
+                    None
+                };
+                let current_digest_opt = if let Some(planned) = planned_digest_opt {
+                    planned.map(str::to_string)
+                } else if dest_path
+                    .symlink_metadata()
+                    .is_ok_and(|meta| !lpm_common::is_symlink_or_junction(&meta) && meta.is_file())
+                {
+                    Some(crate::added_sources_state::digest_file(dest_path)?)
+                } else {
+                    None
+                };
+                if let Some(current_digest) = current_digest_opt
+                    && plan::managed_file_matches(Some(previous), Some(current_digest.as_str()))
+                {
+                    let src_path = temp_dir.path().join(src_rel);
+                    let mut ignored_imports = HashSet::new();
+                    let prepared = source_content.prepare(
+                        &src_path,
+                        src_rel,
+                        rewrite_dest,
+                        is_template,
+                        &mut ignored_imports,
+                    )?;
+                    let incoming_digest = if let Some(text) = prepared.as_deref() {
+                        crate::added_sources_state::digest_bytes(text.as_bytes())
+                    } else {
+                        crate::added_sources_state::digest_file(&src_path)?
+                    };
+                    previous.installed_digest.as_deref() == Some(incoming_digest.as_str())
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if is_unchanged {
+                owned_unchanged_sensitive.insert(manifest_path);
+            } else {
+                paths::check_sensitive_root_action(
+                    &project_root_canonical,
+                    project_ctx.workspace_matcher.as_ref(),
+                    dest_path,
+                    "write",
+                    force,
+                )?;
+            }
+        }
+        // Refuse removing or restoring a previously owned sensitive root file
+        // on upgrade without `--force`, while allowing `Preserve` (user-edited)
+        // and `Forget` (already deleted) since neither mutates the file.
+        if let Some(previous) = existing_package_record {
+            let planned_manifest_paths: HashSet<PathBuf> = planned_destinations
+                .iter()
+                .map(|path| crate::added_sources_state::manifest_path_for_file(project_dir, path))
+                .collect();
+            let mut planned_by_id: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+            for p in &planned_manifest_paths {
+                planned_by_id
+                    .entry(shadcn::adapter::portable_manifest_identity(p))
+                    .or_default()
+                    .push(p);
+            }
+            let this_package = target.json_name();
+            for (stale_rel, previous_file) in &previous.files {
+                if planned_manifest_paths.contains(stale_rel) {
+                    continue;
+                }
+                let mut aliases_planned = false;
+                if let Some(cands) =
+                    planned_by_id.get(&shadcn::adapter::portable_manifest_identity(stale_rel))
+                {
+                    for planned_path in cands {
+                        if shadcn::adapter::same_physical_manifest_file(
+                            &project_root_canonical,
+                            planned_path,
+                            stale_rel,
+                        )? {
+                            aliases_planned = true;
+                            break;
+                        }
+                    }
+                }
+                if aliases_planned {
+                    continue;
+                }
+                let stale_abs = project_root_canonical.join(stale_rel);
+                if paths::sensitive_root_target_reason_with_workspace(
+                    &project_root_canonical,
+                    project_ctx.workspace_matcher.as_ref(),
+                    &stale_abs,
+                )
+                .is_none()
+                {
+                    continue;
+                }
+                let mut owned_elsewhere = false;
+                'other_pkgs: for (pkg, rec) in &added_sources_state.packages {
+                    if pkg == &this_package {
+                        continue;
+                    }
+                    for other_path in rec.files.keys() {
+                        if shadcn::adapter::same_physical_manifest_file(
+                            &project_root_canonical,
+                            other_path,
+                            stale_rel,
+                        )? {
+                            owned_elsewhere = true;
+                            break 'other_pkgs;
+                        }
+                    }
+                }
+                if owned_elsewhere || previous_file.installed_digest.is_none() {
+                    continue;
+                }
+                let current_digest = if dry_run
+                    && let Some(planned) = swift_traversal.preview.planned_digest(&stale_abs)
+                {
+                    planned.map(str::to_string)
+                } else {
+                    match std::fs::symlink_metadata(&stale_abs) {
+                        Ok(meta)
+                            if !lpm_common::is_symlink_or_junction(&meta) && meta.is_file() =>
+                        {
+                            Some(crate::added_sources_state::digest_file(&stale_abs)?)
+                        }
+                        Ok(_) => Some(String::new()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                        Err(error) => return Err(LpmError::Io(error)),
+                    }
+                };
+                match plan::stale_file_action(
+                    owned_elsewhere,
+                    previous_file,
+                    current_digest.as_deref(),
+                ) {
+                    plan::StaleFileAction::Remove => {
+                        paths::check_sensitive_root_action(
+                            &project_root_canonical,
+                            project_ctx.workspace_matcher.as_ref(),
+                            &stale_abs,
+                            "remove",
+                            force,
+                        )?;
+                    }
+                    plan::StaleFileAction::Restore => {
+                        let has_local_backup = if dry_run
+                            && let Some(v) = swift_traversal
+                                .preview
+                                .virtual_has_local_backup(&this_package, stale_rel)
+                        {
+                            v
+                        } else if let Some(bp) = previous_file.backup_path.as_deref()
+                            && let Ok(rel) =
+                                crate::added_sources_state::validate_recorded_backup_path(
+                                    &this_package,
+                                    stale_rel,
+                                    bp,
+                                )
+                        {
+                            crate::added_sources_state::local_backup(
+                                &project_root_canonical,
+                                &rel,
+                                previous_file.backup_digest.as_deref(),
+                            )?
+                            .is_some()
+                        } else {
+                            true
+                        };
+                        if has_local_backup {
+                            paths::check_sensitive_root_action(
+                                &project_root_canonical,
+                                project_ctx.workspace_matcher.as_ref(),
+                                &stale_abs,
+                                "restore",
+                                force,
+                            )?;
+                        }
+                    }
+                    plan::StaleFileAction::Preserve | plan::StaleFileAction::Forget => {}
+                }
+            }
+        }
+    }
     if dry_run {
+        let preview_recorded_install_path = if !needs_target_dir {
+            remembered_install_path.clone()
+        } else if lpm_config.is_none()
+            || target_dir != default_dir_without_memory
+            || remembered_install_path.is_some()
+        {
+            target_root_planned
+                .strip_prefix(&project_root_canonical)
+                .ok()
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        PathBuf::from(".")
+                    } else {
+                        p.to_path_buf()
+                    }
+                })
+        } else {
+            None
+        };
+        let mut preview_recorded_slot_paths: std::collections::BTreeMap<String, PathBuf> =
+            std::collections::BTreeMap::new();
+        for (&slot, (_, planned_root)) in &slot_base_dirs {
+            if let Ok(rel) = planned_root.strip_prefix(&project_root_canonical) {
+                let stored = if rel.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    rel.to_path_buf()
+                };
+                preview_recorded_slot_paths.insert(slot.as_str().to_string(), stored);
+            }
+        }
         preview::plan_package(
             project_dir,
             temp_dir.path(),
             &target_dir,
             &files,
+            &file_is_template,
+            &rewrite_dests,
+            &display_dests,
             &planned_destinations,
             &source_content,
             force,
@@ -1437,12 +3897,16 @@ async fn run_locked(
             no_install_deps,
             &planned_dependency_entries,
             &delivered_answers,
+            preview_recorded_install_path,
+            preview_recorded_slot_paths,
+            update_options,
             &mut swift_traversal.preview,
         )?;
         if ecosystem == "swift" {
             handle_swift_lpm_deps(
                 client,
                 project_dir,
+                project_ctx,
                 &ver_meta,
                 yes,
                 json_output,
@@ -1451,16 +3915,15 @@ async fn run_locked(
                 no_install_deps,
                 skills,
                 no_engine_strict,
-                pm,
+                update_options,
                 swift_traversal,
             )
             .await?
+            .completion
             .into_result(lpm_common::PoolAttributionRetry::ProjectInstall)?;
         }
         if emit_output {
             swift_traversal.preview.ensure_unchanged()?;
-            // The terminal already showed them; only the JSON document
-            // carries them.
             let warnings = if json_output {
                 swift_traversal.take_warnings()
             } else {
@@ -1474,8 +3937,37 @@ async fn run_locked(
                 firewall_bypass_report.take().security_json(),
                 warnings,
             )?;
+            return Ok(RunLockedOutcome {
+                completion: crate::commands::install::InstallCompletion::confirmed(),
+                item_json: None,
+                dry_run_preview: None,
+                needs_skill_reconciliation: false,
+                merge_conflicts: Vec::new(),
+            });
         }
-        return Ok(crate::commands::install::InstallCompletion::confirmed());
+        let mut dry_run_preview = None;
+        if matches!(request, AddRequest::CommandLine(_)) {
+            swift_traversal.preview.ensure_unchanged()?;
+            let mut previews = std::mem::take(&mut swift_traversal.preview.packages).into_iter();
+            if let Some(mut root) = previews.next() {
+                root.source_dependencies.extend(previews);
+                root.firewall = firewall_json;
+                root.socket_firewall = socket_firewall_json;
+                root.security = firewall_bypass_report.take().security_json();
+                dry_run_preview = Some(root);
+            }
+        }
+        return Ok(RunLockedOutcome {
+            completion: crate::commands::install::InstallCompletion::confirmed(),
+            item_json: None,
+            dry_run_preview,
+            needs_skill_reconciliation: false,
+            merge_conflicts: Vec::new(),
+        });
+    }
+
+    if !json_output && ver_meta.has_security_issues() {
+        print_security_warnings(&target.display(), &version, &ver_meta);
     }
 
     // Destination validation first runs without filesystem mutations.
@@ -1488,28 +3980,15 @@ async fn run_locked(
     let mut collected_external_imports = HashSet::new();
     let mut created_directories_this_run = BTreeSet::new();
 
-    let pkg_json_path = project_dir.join("package.json");
-    let lpm_lock_path =
-        crate::commands::install::workspace_lockfile::active_lockfile_path(project_dir);
-    let lpm_lock_bin_path = lpm_lock_path.with_extension("lockb");
     let added_sources_state_paths = crate::added_sources_state::state_paths(project_dir);
     let install_hash_path = project_dir.join(".lpm").join("install-hash");
-    let effective_pm = PackageManager::resolve(pm, project_dir);
-    let pm_lockfiles = pm_lockfile_paths(effective_pm, project_dir);
 
-    // The package manifest is optional because dependency-free source can be
-    // delivered before project initialization.
-    let mut optional_snapshot: Vec<&Path> = vec![
-        pkg_json_path.as_path(),
-        lpm_lock_path.as_path(),
-        lpm_lock_bin_path.as_path(),
-    ];
-    for p in &pm_lockfiles {
-        optional_snapshot.push(p.as_path());
-    }
+    // `package.json` and lockfiles are snapshotted lazily right before
+    // dependency reconciliation/install runs so dependency-free or early-failing
+    // targets never overwrite unrelated manifest or lockfile edits on rollback.
     let mut tx = crate::manifest_tx::ManifestTransaction::snapshot_install_state(
         &[],
-        &optional_snapshot,
+        &[],
         &[install_hash_path.as_path()],
     )
     .map_err(|e| {
@@ -1519,15 +3998,21 @@ async fn run_locked(
         ))
     })?;
     // The record was read before the questions, so a change made while
-    // they were open stops the add instead of being overwritten.
+    // they were open stops the add instead of being overwritten, and arming
+    // the guard immediately protects concurrent edits made during dependency
+    // installation or skill fetches.
+    let mut had_legacy_state = false;
     for (path, bytes) in added_sources_state_snapshot.files {
+        if path == added_sources_state_paths[1] && bytes.is_some() {
+            had_legacy_state = true;
+        }
         match bytes {
-            Some(bytes) => tx.snapshot_path_with_bytes_if_unchanged(&path, bytes),
-            None if path.symlink_metadata().is_ok() => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{} changed since it was read", path.display()),
-            )),
-            None => tx.snapshot_optional_path_with_bytes(&path, None),
+            Some(bytes) => {
+                let guard_bytes = bytes.clone();
+                tx.snapshot_path_with_bytes_if_unchanged(&path, bytes)
+                    .and_then(|()| tx.restore_only_if_unchanged(&path, &guard_bytes))
+            }
+            None => tx.snapshot_missing_path_if_unchanged(&path),
         }
         .map_err(|error| {
             LpmError::Io(std::io::Error::new(
@@ -1540,7 +4025,7 @@ async fn run_locked(
         })?;
     }
     let package_state_key = target.json_name();
-    let previous_package_record = added_sources_state.take_package(&package_state_key);
+    let mut previous_package_record = added_sources_state.take_package(&package_state_key);
     let mut created_directories = previous_package_record
         .as_ref()
         .map(|record| record.created_directories.clone())
@@ -1550,7 +4035,11 @@ async fn run_locked(
     crate::install_recovery::enable_source_recovery();
     let destination_directories: HashSet<PathBuf> = files
         .iter()
-        .filter_map(|(_, destination)| target_dir.join(destination).parent().map(Path::to_path_buf))
+        .enumerate()
+        .filter_map(|(idx, (_, destination))| {
+            let base_dir = planned_file_base_dirs[idx].0;
+            base_dir.join(destination).parent().map(Path::to_path_buf)
+        })
         .collect();
     let mut missing_directories: Vec<PathBuf> = destination_directories
         .iter()
@@ -1560,43 +4049,84 @@ async fn run_locked(
     missing_directories.dedup();
     crate::install_recovery::record_source_directories(&missing_directories)?;
     let prepared_destinations = (|| {
-        let target_root_canonical = prepare_safe_dest_parent_tracked(
-            &target_dir,
-            &project_root_canonical,
-            &mut created_directory_rollback,
-            |directory| {
-                created_directories_this_run.insert(
-                    crate::added_sources_state::manifest_path_for_file(project_dir, directory),
-                );
-            },
-        )?;
-        let mut canonical_parents = HashMap::<PathBuf, PathBuf>::new();
-        let validated_destinations = if target_root_canonical == target_root_planned {
+        let target_root_canonical = if has_unslotted_files {
+            prepare_safe_dest_parent_tracked(
+                &target_dir,
+                &project_root_canonical,
+                &mut created_directory_rollback,
+                |directory| {
+                    created_directories_this_run.insert(
+                        crate::added_sources_state::manifest_path_for_file(project_dir, directory),
+                    );
+                },
+            )?
+        } else {
+            target_root_planned.clone()
+        };
+        let mut slot_roots_canonical: std::collections::BTreeMap<
+            lpm_source_config::FileSlot,
+            PathBuf,
+        > = std::collections::BTreeMap::new();
+        let mut any_root_changed = target_root_canonical != target_root_planned;
+        for (&slot, (slot_dir, planned_slot_root)) in &slot_base_dirs {
+            let canonical_slot = prepare_safe_dest_parent_tracked(
+                slot_dir,
+                &project_root_canonical,
+                &mut created_directory_rollback,
+                |directory| {
+                    created_directories_this_run.insert(
+                        crate::added_sources_state::manifest_path_for_file(project_dir, directory),
+                    );
+                },
+            )?;
+            if canonical_slot != *planned_slot_root {
+                any_root_changed = true;
+            }
+            slot_roots_canonical.insert(slot, canonical_slot);
+        }
+        let canonical_file_base_dirs: Vec<(&Path, &Path)> = file_slots
+            .iter()
+            .map(|slot| match slot {
+                Some(s) => (
+                    slot_base_dirs[s].0.as_path(),
+                    slot_roots_canonical[s].as_path(),
+                ),
+                None => (target_dir.as_path(), target_root_canonical.as_path()),
+            })
+            .collect();
+        let mut canonical_parents = HashMap::<(PathBuf, PathBuf), PathBuf>::new();
+        let validated_destinations = if !any_root_changed {
             planned_destinations
         } else {
             validate_destination_plan(
+                project_dir,
                 &project_root_canonical,
-                &target_root_canonical,
-                &target_dir,
+                project_ctx.workspace_matcher.as_ref(),
+                &canonical_file_base_dirs,
                 &files,
+                previous_package_record.as_ref(),
                 None,
+                force,
             )?
         };
         let final_dest_paths = validated_destinations
             .into_iter()
-            .map(|validated| {
+            .enumerate()
+            .map(|(idx, validated)| {
+                let base_root_canonical = canonical_file_base_dirs[idx].1;
                 let parent = validated.parent().ok_or_else(|| {
                     LpmError::SourcePackage(format!(
                         "destination '{}' has no parent",
                         validated.display()
                     ))
                 })?;
-                let parent_canonical = if let Some(canonical) = canonical_parents.get(parent) {
+                let cache_key = (base_root_canonical.to_path_buf(), parent.to_path_buf());
+                let parent_canonical = if let Some(canonical) = canonical_parents.get(&cache_key) {
                     canonical.clone()
                 } else {
                     let canonical = prepare_safe_dest_parent_tracked(
                         parent,
-                        &target_root_canonical,
+                        base_root_canonical,
                         &mut created_directory_rollback,
                         |directory| {
                             created_directories_this_run.insert(
@@ -1607,7 +4137,7 @@ async fn run_locked(
                             );
                         },
                     )?;
-                    canonical_parents.insert(parent.to_path_buf(), canonical.clone());
+                    canonical_parents.insert(cache_key, canonical.clone());
                     canonical
                 };
                 let file_name = validated.file_name().ok_or_else(|| {
@@ -1628,55 +4158,224 @@ async fn run_locked(
                 Ok::<PathBuf, LpmError>(candidate)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok::<_, LpmError>((target_root_canonical, final_dest_paths))
+        let mut final_identities = HashSet::with_capacity(final_dest_paths.len());
+        for destination in &final_dest_paths {
+            validate_source_delivery_namespace(&project_root_canonical, destination)?;
+            let manifest_path =
+                crate::added_sources_state::manifest_path_for_file(project_dir, destination);
+            if !owned_unchanged_sensitive.contains(&manifest_path) {
+                paths::check_sensitive_root_action(
+                    &project_root_canonical,
+                    project_ctx.workspace_matcher.as_ref(),
+                    destination,
+                    "write",
+                    force,
+                )?;
+            }
+            let identity = portable_destination_identity(destination);
+            if !final_identities.insert(identity) {
+                return Err(LpmError::SourcePackage(format!(
+                    "source package resolves multiple files to destination '{}'",
+                    destination.display()
+                )));
+            }
+        }
+        Ok::<_, LpmError>((
+            target_root_canonical,
+            slot_roots_canonical,
+            final_dest_paths,
+        ))
     })();
-    let (_, final_dest_paths) = match prepared_destinations {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            created_directory_rollback.rollback_best_effort();
-            return Err(error);
-        }
-    };
-
-    let mut final_identities = HashSet::with_capacity(final_dest_paths.len());
-    for destination in &final_dest_paths {
-        validate_source_delivery_namespace(&project_root_canonical, destination)?;
-        let identity = portable_destination_identity(destination);
-        if !final_identities.insert(identity) {
-            return Err(LpmError::SourcePackage(format!(
-                "source package resolves multiple files to destination '{}'",
-                destination.display()
-            )));
-        }
-    }
+    let (target_root_canonical, slot_roots_canonical, final_dest_paths) =
+        match prepared_destinations {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                created_directory_rollback.rollback_best_effort();
+                return Err(error);
+            }
+        };
     let declared_manifest_paths: HashSet<PathBuf> = final_dest_paths
         .iter()
         .map(|path| crate::added_sources_state::manifest_path_for_file(project_dir, path))
         .collect();
 
+    let mut other_owners_by_id: HashMap<String, Vec<(String, PathBuf)>> = HashMap::new();
+    for (other_pkg, other_rec) in &added_sources_state.packages {
+        for other_path in other_rec.files.keys() {
+            other_owners_by_id
+                .entry(shadcn::adapter::portable_manifest_identity(other_path))
+                .or_default()
+                .push((other_pkg.clone(), other_path.clone()));
+        }
+    }
+    let previous_record_by_id = previous_package_record
+        .as_ref()
+        .map(index_record_files_by_id);
+    // If any declared file mixes layered (`Some(layer)`) and unlayered (`None`)
+    // active owners (e.g. merged legacy + v4 state), backfill layers on those
+    // touched files before computing shadowing or unwinding.
+    {
+        let mut mixed_ids: HashSet<String> = HashSet::new();
+        for mp in &declared_manifest_paths {
+            let id = shadcn::adapter::portable_manifest_identity(mp);
+            let mut has_layered = false;
+            let mut has_unlayered = false;
+            if let Some(prev_f) = previous_package_record
+                .as_ref()
+                .zip(previous_record_by_id.as_ref())
+                .map(|(rec, by_id)| {
+                    find_native_previous_file(
+                        &project_root_canonical,
+                        rec,
+                        by_id,
+                        &declared_manifest_paths,
+                        mp,
+                    )
+                })
+                .transpose()?
+                .flatten()
+                .map(|(_, f)| f)
+                .filter(|f| f.action.is_some())
+            {
+                if prev_f.layer.is_some() {
+                    has_layered = true;
+                } else {
+                    has_unlayered = true;
+                }
+            }
+            if let Some(cands) = other_owners_by_id.get(&id) {
+                for (other_pkg, other_path) in cands {
+                    let Some(other_f) = added_sources_state
+                        .packages
+                        .get(other_pkg)
+                        .and_then(|rec| rec.files.get(other_path))
+                    else {
+                        continue;
+                    };
+                    if other_f.action.is_some()
+                        && shadcn::adapter::same_physical_manifest_file(
+                            &project_root_canonical,
+                            other_path,
+                            mp,
+                        )?
+                    {
+                        if other_f.layer.is_some() {
+                            has_layered = true;
+                        } else {
+                            has_unlayered = true;
+                        }
+                    }
+                }
+            }
+            if has_layered && has_unlayered {
+                mixed_ids.insert(id);
+            }
+        }
+        if !mixed_ids.is_empty() {
+            shadcn::adapter::backfill_layers_for_touched_files(
+                &project_root_canonical,
+                &mixed_ids,
+                &mut added_sources_state.packages,
+                &[package_state_key.as_str()],
+                std::slice::from_mut(&mut previous_package_record),
+            )?;
+        }
+    }
+    let mut obsolete_transferred_backups: Vec<PathBuf> = Vec::new();
+
     // Writes use the prepared canonical paths. Re-resolving authored paths
     // here would reintroduce package-controlled link traversal.
-    for ((src_rel, dest_rel), dest_path) in files.iter().zip(final_dest_paths.iter()) {
+    let mut merge_conflicts: Vec<String> = Vec::new();
+    let mut had_unmerged_missing_base = false;
+    for (idx, ((src_rel, _), dest_path)) in files.iter().zip(final_dest_paths.iter()).enumerate() {
+        let rewrite_dest = rewrite_dests[idx].as_str();
+        let display_dest = display_dests[idx].as_str();
+        let is_template = file_is_template[idx];
         let src_path = temp_dir.path().join(src_rel);
 
         // A file kept because of a conflict leaves its imports out of the
         // notice: they never reach the project.
         let mut file_imports = HashSet::new();
-        let content = source_content.prepare(&src_path, src_rel, dest_rel, &mut file_imports)?;
+        let content = source_content.prepare(
+            &src_path,
+            src_rel,
+            rewrite_dest,
+            is_template,
+            &mut file_imports,
+        )?;
         let final_content = content.as_deref();
 
         let dest_existed = dest_path.exists();
         let manifest_path =
             crate::added_sources_state::manifest_path_for_file(project_dir, dest_path);
-        let previous_file = previous_package_record
+        let matched_prev = previous_package_record
             .as_ref()
-            .and_then(|record| record.files.get(&manifest_path))
-            .cloned();
-        let current_digest = (dest_existed && previous_file.is_some())
-            .then(|| crate::added_sources_state::digest_file(dest_path))
-            .transpose()?;
-        let previous_is_current =
-            plan::managed_file_matches(previous_file.as_ref(), current_digest.as_deref());
+            .zip(previous_record_by_id.as_ref())
+            .map(|(record, by_id)| {
+                find_native_previous_file(
+                    &project_root_canonical,
+                    record,
+                    by_id,
+                    &declared_manifest_paths,
+                    &manifest_path,
+                )
+            })
+            .transpose()?
+            .flatten()
+            .map(|(p, f)| (p.clone(), f.clone()));
+        let prev_manifest_path = matched_prev
+            .as_ref()
+            .map_or_else(|| manifest_path.clone(), |(p, _)| p.clone());
+        let previous_file = matched_prev.map(|(_, f)| f);
+        let manifest_id = shadcn::adapter::portable_manifest_identity(&manifest_path);
+        let mut other_max_layer: Option<u64> = None;
+        let mut physical_others: Vec<(String, PathBuf)> = Vec::new();
+        if let Some(cands) = other_owners_by_id.get(&manifest_id) {
+            for (other_pkg, other_path) in cands {
+                let Some(other_file) = added_sources_state
+                    .packages
+                    .get(other_pkg)
+                    .and_then(|rec| rec.files.get(other_path))
+                else {
+                    continue;
+                };
+                if other_file.action.is_none() {
+                    continue;
+                }
+                if shadcn::adapter::same_physical_manifest_file(
+                    &project_root_canonical,
+                    other_path,
+                    &manifest_path,
+                )? {
+                    if let Some(l) = other_file.layer {
+                        other_max_layer = Some(other_max_layer.map_or(l, |cur| cur.max(l)));
+                    }
+                    physical_others.push((other_pkg.clone(), other_path.clone()));
+                }
+            }
+        }
+        let prev_layer = previous_file
+            .as_ref()
+            .filter(|p| p.action.is_some())
+            .and_then(|p| p.layer);
+        let shadowed_by_higher_layer = prev_layer
+            .zip(other_max_layer)
+            .is_some_and(|(pl, other_max)| other_max > pl);
+        let has_other_at_prev_layer = prev_layer.is_some_and(|pl| {
+            physical_others.iter().any(|(other_pkg, other_path)| {
+                added_sources_state
+                    .packages
+                    .get(other_pkg)
+                    .and_then(|rec| rec.files.get(other_path))
+                    .is_some_and(|f| f.layer == Some(pl))
+            })
+        });
+        let current_digest = (dest_existed
+            && (previous_file.is_some() || !physical_others.is_empty()))
+        .then(|| crate::added_sources_state::digest_file(dest_path))
+        .transpose()?;
+        let previous_is_current = !shadowed_by_higher_layer
+            && plan::managed_file_matches(previous_file.as_ref(), current_digest.as_deref());
 
         if previous_is_current {
             let incoming_digest = if let Some(text) = final_content {
@@ -1686,113 +4385,385 @@ async fn run_locked(
             };
             let previous = previous_file.as_ref().expect("checked above");
             if previous.installed_digest.as_deref() == Some(incoming_digest.as_str()) {
-                validate_previous_file_provenance(
-                    project_dir,
-                    &package_state_key,
-                    &manifest_path,
-                    previous,
-                )?;
-                let mut tracked = previous.clone();
-                tracked.source = Some(PathBuf::from(src_rel));
+                let tracked = if prev_manifest_path != manifest_path {
+                    shadcn::adapter::transfer_file_provenance(
+                        &project_root_canonical,
+                        &package_state_key,
+                        &package_state_key,
+                        &prev_manifest_path,
+                        &manifest_path,
+                        Some(Path::new(src_rel)),
+                        previous,
+                        &mut tx,
+                        &mut obsolete_transferred_backups,
+                    )?
+                } else {
+                    validate_previous_file_provenance(
+                        project_dir,
+                        &package_state_key,
+                        &prev_manifest_path,
+                        previous,
+                    )?;
+                    let mut tracked = previous.clone();
+                    tracked.source = Some(PathBuf::from(src_rel));
+                    tracked
+                };
                 tracked_files.push((manifest_path, tracked));
                 collected_external_imports.extend(file_imports);
                 skipped += 1;
-                file_actions.push((src_rel.as_str(), dest_rel.as_str(), "skip"));
+                file_actions.push((src_rel.as_str(), display_dest, "skip"));
                 continue;
             }
         }
 
-        // Check for conflicts using diff-aware resolution
+        // Defense-in-depth TOCTOU check: an unchanged-only sensitive-root
+        // allowlist entry must never reach a write or interactive overwrite.
+        if !force && owned_unchanged_sensitive.contains(&manifest_path) {
+            paths::check_sensitive_root_action(
+                &project_root_canonical,
+                project_ctx.workspace_matcher.as_ref(),
+                dest_path,
+                "write",
+                force,
+            )?;
+        }
+
+        // Check for conflicts using 3-way merge (under `--update`) or diff-aware resolution.
+        let mut merged_write_override: Option<(Vec<u8>, Vec<u8>, &'static str)> = None;
+        let mut force_overwrite_binary = false;
         if dest_existed && !previous_is_current {
-            let action =
-                handle_file_conflict(&src_path, dest_path, final_content, force, yes, json_output)?;
-            match action {
-                ConflictAction::Unchanged | ConflictAction::Skip => {
-                    if matches!(action, ConflictAction::Unchanged) {
-                        collected_external_imports.extend(file_imports);
+            if update_options.enabled
+                && !force
+                && !shadowed_by_higher_layer
+                && let Some(prev_digest) = previous_file
+                    .as_ref()
+                    .and_then(|p| p.installed_digest.as_deref())
+            {
+                let theirs_opt = match final_content {
+                    Some(text) => Some(text.as_bytes().to_vec()),
+                    None => merge::read_bounded_text_file(&src_path),
+                };
+                let incoming_digest_for_merge = match &theirs_opt {
+                    Some(bytes) => crate::added_sources_state::digest_bytes(bytes),
+                    None => crate::added_sources_state::digest_file(&src_path)?,
+                };
+                let ours_opt = merge::read_bounded_text_file(dest_path);
+                if ours_opt
+                    .as_deref()
+                    .is_some_and(merge::contains_conflict_markers)
+                {
+                    merge_conflicts.push(display_dest.to_string());
+                    let warning = format!(
+                        "'{}' already contains unresolved conflict markers; resolve them or pass --force",
+                        display_dest
+                    );
+                    if !json_output {
+                        output::warn(&warning);
                     }
+                    swift_traversal.push_warning(warning);
+                    had_unmerged_missing_base = true;
                     skipped += 1;
-                    if let Some(previous) = previous_package_record
-                        .as_ref()
-                        .and_then(|record| record.files.get(&manifest_path))
-                    {
-                        tracked_files.push((manifest_path, previous.clone()));
+                    if let Some(previous) = previous_file.as_ref() {
+                        tracked_files.push((prev_manifest_path, previous.clone()));
                     }
-                    file_actions.push((src_rel.as_str(), dest_rel.as_str(), "skip"));
+                    file_actions.push((src_rel.as_str(), display_dest, "conflict"));
                     continue;
                 }
-                ConflictAction::Overwrite => {
-                    // Fall through to write
+                if incoming_digest_for_merge == prev_digest {
+                    if let Some(theirs_bytes) = &theirs_opt {
+                        let _ = merge::write_cached_base(&project_root_canonical, theirs_bytes);
+                    }
+                    collected_external_imports.extend(file_imports);
+                    skipped += 1;
+                    if let Some(previous) = previous_file.as_ref() {
+                        tracked_files.push((prev_manifest_path, previous.clone()));
+                    }
+                    file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                    continue;
+                }
+                if let Some(base_bytes) =
+                    merge::read_cached_base(&project_root_canonical, prev_digest)
+                {
+                    if let (Some(ours_bytes), Some(theirs_bytes)) = (ours_opt, theirs_opt) {
+                        match merge::three_way_merge(
+                            &base_bytes,
+                            &ours_bytes,
+                            &theirs_bytes,
+                            update_options.strategy,
+                        ) {
+                            merge::ThreeWayMergeResult::NoChange => {
+                                let _ = merge::write_cached_base(
+                                    &project_root_canonical,
+                                    &theirs_bytes,
+                                );
+                                collected_external_imports.extend(file_imports);
+                                skipped += 1;
+                                if let Some(previous) = previous_file.as_ref() {
+                                    let mut updated_prev = previous.clone();
+                                    updated_prev.installed_digest = Some(
+                                        crate::added_sources_state::digest_bytes(&theirs_bytes),
+                                    );
+                                    tracked_files.push((prev_manifest_path, updated_prev));
+                                }
+                                file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                                continue;
+                            }
+                            merge::ThreeWayMergeResult::Clean(merged) => {
+                                merged_write_override = Some((merged, theirs_bytes, "merged"));
+                            }
+                            merge::ThreeWayMergeResult::ResolvedOurs(ours) => {
+                                merged_write_override = Some((ours, theirs_bytes, "merged"));
+                            }
+                            merge::ThreeWayMergeResult::ResolvedTheirs(theirs) => {
+                                merged_write_override = Some((theirs, theirs_bytes, "overwrite"));
+                            }
+                            merge::ThreeWayMergeResult::Conflicted(marked) => {
+                                merge_conflicts.push(display_dest.to_string());
+                                merged_write_override = Some((marked, theirs_bytes, "conflict"));
+                            }
+                            merge::ThreeWayMergeResult::AlreadyConflicted => {
+                                merge_conflicts.push(display_dest.to_string());
+                                let warning = format!(
+                                    "'{}' already contains unresolved conflict markers; resolve them or pass --force",
+                                    display_dest
+                                );
+                                if !json_output {
+                                    output::warn(&warning);
+                                }
+                                swift_traversal.push_warning(warning);
+                                had_unmerged_missing_base = true;
+                                skipped += 1;
+                                if let Some(previous) = previous_file.as_ref() {
+                                    tracked_files.push((prev_manifest_path, previous.clone()));
+                                }
+                                file_actions.push((src_rel.as_str(), display_dest, "conflict"));
+                                continue;
+                            }
+                            merge::ThreeWayMergeResult::BinaryFallback => {
+                                match update_options.strategy {
+                                    merge::MergeStrategy::Theirs => {
+                                        force_overwrite_binary = true;
+                                    }
+                                    merge::MergeStrategy::Ours | merge::MergeStrategy::Markers => {
+                                        let warning = format!(
+                                            "cannot 3-way merge '{}' (binary or exceeds merge size limit); skipped — re-run with --update --theirs or --force to take upstream",
+                                            display_dest
+                                        );
+                                        if !json_output {
+                                            output::warn(&warning);
+                                        }
+                                        swift_traversal.push_warning(warning);
+                                        had_unmerged_missing_base = true;
+                                        skipped += 1;
+                                        if let Some(previous) = previous_file.as_ref() {
+                                            tracked_files
+                                                .push((prev_manifest_path, previous.clone()));
+                                        }
+                                        file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        match update_options.strategy {
+                            merge::MergeStrategy::Theirs => {
+                                force_overwrite_binary = true;
+                            }
+                            merge::MergeStrategy::Ours | merge::MergeStrategy::Markers => {
+                                let warning = format!(
+                                    "cannot 3-way merge '{}' (binary or exceeds merge size limit); skipped — re-run with --update --theirs or --force to take upstream",
+                                    display_dest
+                                );
+                                if !json_output {
+                                    output::warn(&warning);
+                                }
+                                swift_traversal.push_warning(warning);
+                                had_unmerged_missing_base = true;
+                                skipped += 1;
+                                if let Some(previous) = previous_file.as_ref() {
+                                    tracked_files.push((prev_manifest_path, previous.clone()));
+                                }
+                                file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                                continue;
+                            }
+                        }
+                    }
+                } else {
+                    match update_options.strategy {
+                        merge::MergeStrategy::Theirs => {
+                            if let Some(theirs_bytes) = theirs_opt {
+                                merged_write_override =
+                                    Some((theirs_bytes.clone(), theirs_bytes, "overwrite"));
+                            } else {
+                                force_overwrite_binary = true;
+                            }
+                        }
+                        merge::MergeStrategy::Ours | merge::MergeStrategy::Markers => {
+                            let warning = format!(
+                                "cannot 3-way merge '{}' (cached base unavailable); skipped — re-run with --update --theirs or --force to take upstream",
+                                display_dest
+                            );
+                            if !json_output {
+                                output::warn(&warning);
+                            }
+                            swift_traversal.push_warning(warning);
+                            had_unmerged_missing_base = true;
+                            skipped += 1;
+                            if let Some(previous) = previous_file.as_ref() {
+                                tracked_files.push((prev_manifest_path, previous.clone()));
+                            }
+                            file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                            continue;
+                        }
+                    }
+                }
+            }
+            if merged_write_override.is_none() && !force_overwrite_binary {
+                let action = handle_file_conflict(
+                    &src_path,
+                    dest_path,
+                    final_content,
+                    force,
+                    yes,
+                    json_output,
+                )?;
+                match action {
+                    ConflictAction::Unchanged | ConflictAction::Skip => {
+                        if matches!(action, ConflictAction::Unchanged) {
+                            collected_external_imports.extend(file_imports);
+                        }
+                        skipped += 1;
+                        if let Some(previous) = previous_file.as_ref() {
+                            tracked_files.push((prev_manifest_path, previous.clone()));
+                        }
+                        file_actions.push((src_rel.as_str(), display_dest, "skip"));
+                        continue;
+                    }
+                    ConflictAction::Overwrite => {
+                        // Fall through to write
+                    }
                 }
             }
         }
 
+        let mut relinked_to_top = false;
+        if let Some(previous) = previous_file.as_ref().filter(|p| p.action.is_some())
+            && prev_layer.is_some()
+            && (shadowed_by_higher_layer || (!previous_is_current && has_other_at_prev_layer))
+        {
+            shadcn::adapter::unwind_single_owner_layer_in_state(
+                &project_root_canonical,
+                &package_state_key,
+                &prev_manifest_path,
+                previous,
+                &physical_others,
+                &mut added_sources_state.packages,
+                &mut tx,
+                &mut obsolete_transferred_backups,
+            )?;
+            relinked_to_top = true;
+        }
+
+        let max_layer = other_max_layer.unwrap_or(0).max(prev_layer.unwrap_or(0));
         let (source_action, backup_path, backup_digest, backup_mode, destination_snapshot) =
-            if let Some(previous) = previous_file
-                .as_ref()
-                .filter(|previous| previous.action.is_some())
+            if !relinked_to_top
+                && let Some(previous) = previous_file
+                    .as_ref()
+                    .filter(|previous| previous.action.is_some())
             {
-                let (action, backup_path, backup_digest, backup_mode) =
-                    validate_previous_file_provenance(
-                        project_dir,
+                if prev_manifest_path != manifest_path {
+                    let adopted = shadcn::adapter::transfer_file_provenance(
+                        &project_root_canonical,
                         &package_state_key,
+                        &package_state_key,
+                        &prev_manifest_path,
                         &manifest_path,
+                        Some(Path::new(src_rel)),
                         previous,
+                        &mut tx,
+                        &mut obsolete_transferred_backups,
                     )?;
-                (action, backup_path, backup_digest, backup_mode, None)
-            } else if dest_existed {
-                let backup_path = crate::added_sources_state::backup_path_for_file(
-                    &package_state_key,
-                    &manifest_path,
-                );
-                let absolute_backup = project_root_canonical.join(&backup_path);
-                let backup_directories = absolute_backup
-                    .parent()
-                    .map(|directory| directories_to_create(&project_root_canonical, directory))
-                    .unwrap_or_default();
-                crate::install_recovery::record_source_directories(&backup_directories)?;
-                tx.remove_dirs_on_rollback(backup_directories);
-                tx.snapshot_optional_path(&absolute_backup)
-                    .map_err(|error| {
-                        LpmError::Io(std::io::Error::new(
-                            error.kind(),
-                            format!(
-                                "failed to snapshot source backup '{}': {error}",
-                                absolute_backup.display()
-                            ),
-                        ))
-                    })?;
-                let written_backup =
-                    crate::added_sources_state::write_backup(project_dir, &backup_path, dest_path)?;
-                tx.restore_only_if_current(&absolute_backup)
-                    .map_err(LpmError::Io)?;
-                let destination_snapshot =
-                    std::fs::File::open(&absolute_backup).map_err(LpmError::Io)?;
-                (
-                    crate::added_sources_state::AddedSourceFileAction::Overwrite,
-                    Some(backup_path),
-                    Some(written_backup.digest),
-                    written_backup.original_mode,
-                    Some(destination_snapshot),
-                )
+                    (
+                        adopted
+                            .action
+                            .unwrap_or(crate::added_sources_state::AddedSourceFileAction::Create),
+                        adopted.backup_path,
+                        adopted.backup_digest,
+                        adopted.backup_mode,
+                        None,
+                    )
+                } else {
+                    let (action, backup_path, backup_digest, backup_mode) =
+                        validate_previous_file_provenance(
+                            project_dir,
+                            &package_state_key,
+                            &manifest_path,
+                            previous,
+                        )?;
+                    (action, backup_path, backup_digest, backup_mode, None)
+                }
             } else {
-                if previous_file.as_ref().is_some_and(|previous| {
-                    previous.backup_path.is_some()
-                        || previous.backup_digest.is_some()
-                        || previous.backup_mode.is_some()
-                }) {
+                if !relinked_to_top
+                    && previous_file.as_ref().is_some_and(|previous| {
+                        previous.action.is_none()
+                            && (previous.backup_path.is_some()
+                                || previous.backup_digest.is_some()
+                                || previous.backup_mode.is_some())
+                    })
+                {
                     return Err(LpmError::SourcePackage(format!(
                         "source state for '{}' has backup metadata without overwrite ownership",
                         manifest_path.display()
                     )));
                 }
-                (
-                    crate::added_sources_state::AddedSourceFileAction::Create,
-                    None,
-                    None,
-                    None,
-                    None,
-                )
+                if dest_existed {
+                    let backup_path = crate::added_sources_state::backup_path_for_file(
+                        &package_state_key,
+                        &manifest_path,
+                    );
+                    let absolute_backup = project_root_canonical.join(&backup_path);
+                    let backup_directories = absolute_backup
+                        .parent()
+                        .map(|directory| directories_to_create(&project_root_canonical, directory))
+                        .unwrap_or_default();
+                    crate::install_recovery::record_source_directories(&backup_directories)?;
+                    tx.remove_dirs_on_rollback(backup_directories);
+                    tx.snapshot_optional_path(&absolute_backup)
+                        .map_err(|error| {
+                            LpmError::Io(std::io::Error::new(
+                                error.kind(),
+                                format!(
+                                    "failed to snapshot source backup '{}': {error}",
+                                    absolute_backup.display()
+                                ),
+                            ))
+                        })?;
+                    let written_backup = crate::added_sources_state::write_backup(
+                        project_dir,
+                        &backup_path,
+                        dest_path,
+                    )?;
+                    tx.restore_only_if_current(&absolute_backup)
+                        .map_err(LpmError::Io)?;
+                    let destination_snapshot =
+                        std::fs::File::open(&absolute_backup).map_err(LpmError::Io)?;
+                    (
+                        crate::added_sources_state::AddedSourceFileAction::Overwrite,
+                        Some(backup_path),
+                        Some(written_backup.digest),
+                        written_backup.original_mode,
+                        Some(destination_snapshot),
+                    )
+                } else {
+                    (
+                        crate::added_sources_state::AddedSourceFileAction::Create,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }
             };
         // Write (rewritten text or copy binary)
         let snapshot_result = if let Some(snapshot) = destination_snapshot {
@@ -1810,24 +4781,69 @@ async fn run_locked(
             ))
         })?;
         let source_mode = crate::added_sources_state::source_delivery_mode(&src_path)?;
-        let installed_digest = if let Some(text) = final_content {
-            use std::io::Write as _;
-            crate::install_recovery::write_source_with(dest_path, source_mode, |file| {
-                file.write_all(text.as_bytes())
-            })
-            .map_err(LpmError::Io)?;
-            crate::added_sources_state::digest_bytes(text.as_bytes())
-        } else {
-            crate::added_sources_state::copy_file_atomic_with_mode(
-                &src_path,
-                dest_path,
-                source_mode,
-            )?
-        };
+        let (installed_digest, action_label) =
+            if let Some((merged_bytes, upstream_bytes, merge_action)) = merged_write_override {
+                let _ = merge::write_cached_base(&project_root_canonical, &upstream_bytes);
+                use std::io::Write as _;
+                crate::install_recovery::write_source_with(dest_path, source_mode, |file| {
+                    file.write_all(&merged_bytes)
+                })
+                .map_err(LpmError::Io)?;
+                (
+                    crate::added_sources_state::digest_bytes(&upstream_bytes),
+                    merge_action,
+                )
+            } else if let Some(text) = final_content {
+                let _ = merge::write_cached_base(&project_root_canonical, text.as_bytes());
+                use std::io::Write as _;
+                crate::install_recovery::write_source_with(dest_path, source_mode, |file| {
+                    file.write_all(text.as_bytes())
+                })
+                .map_err(LpmError::Io)?;
+                (
+                    crate::added_sources_state::digest_bytes(text.as_bytes()),
+                    if dest_existed { "overwrite" } else { "create" },
+                )
+            } else {
+                let _ = merge::write_cached_base_from_file(&project_root_canonical, &src_path);
+                (
+                    crate::added_sources_state::copy_file_atomic_with_mode(
+                        &src_path,
+                        dest_path,
+                        source_mode,
+                    )?,
+                    if dest_existed { "overwrite" } else { "create" },
+                )
+            };
         tx.restore_only_if_current(dest_path)
             .map_err(LpmError::Io)?;
         collected_external_imports.extend(file_imports);
         copied += 1;
+        if previous_is_current
+            && !relinked_to_top
+            && let Some(pl) = prev_layer
+        {
+            for (other_pkg, other_path) in &physical_others {
+                if let Some(other_file) = added_sources_state
+                    .packages
+                    .get_mut(other_pkg)
+                    .and_then(|rec| rec.files.get_mut(other_path))
+                    && other_file.layer == Some(pl)
+                    && other_file.installed_digest == current_digest
+                {
+                    other_file.installed_digest = Some(installed_digest.clone());
+                }
+            }
+        }
+        let file_layer = if relinked_to_top {
+            Some(shadcn::adapter::checked_next_layer(max_layer)?)
+        } else if let Some(pl) = prev_layer {
+            Some(pl)
+        } else if let Some(other_max) = other_max_layer {
+            Some(shadcn::adapter::checked_next_layer(other_max)?)
+        } else {
+            None
+        };
         tracked_files.push((
             manifest_path,
             crate::added_sources_state::AddedSourceFile {
@@ -1837,21 +4853,22 @@ async fn run_locked(
                 backup_path,
                 backup_digest,
                 backup_mode,
+                layer: file_layer,
             },
         ));
-        file_actions.push((
-            src_rel.as_str(),
-            dest_rel.as_str(),
-            if dest_existed { "overwrite" } else { "create" },
-        ));
+        file_actions.push((src_rel.as_str(), display_dest, action_label));
     }
 
+    let empty_force_unshared = HashSet::new();
     let stale_changes = reconcile_stale_source_files(
-        project_dir,
+        &project_root_canonical,
+        project_ctx.workspace_matcher.as_ref(),
         &package_state_key,
         &added_sources_state,
         previous_package_record.as_ref(),
         &declared_manifest_paths,
+        &empty_force_unshared,
+        force,
         &mut tx,
         &mut tracked_files,
     )?;
@@ -1923,7 +4940,6 @@ async fn run_locked(
             json_output,
             no_engine_strict,
             skills,
-            effective_pm,
             &mut tx,
             &firewall_bypass_report,
         )
@@ -1937,6 +4953,7 @@ async fn run_locked(
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
             yielded: Vec::new(),
+            ran_install: false,
         }
     } else {
         let count = planned_dependency_entries.len();
@@ -1951,6 +4968,7 @@ async fn run_locked(
             completion: crate::commands::install::InstallCompletion::confirmed(),
             moved: Vec::new(),
             yielded: Vec::new(),
+            ran_install: false,
         }
     };
     // Every other record that lists an entry this add rewrote follows it,
@@ -1964,10 +4982,11 @@ async fn run_locked(
             }
         }
     }
-    let installed_with_lpm = effective_pm == PackageManager::Lpm
-        && (!removed_stale_dependencies.is_empty() || !dependency_outcome.requirements.is_empty());
+    let ran_dependency_install =
+        !removed_stale_dependencies.is_empty() || dependency_outcome.ran_install;
     let mut completion = dependency_outcome.completion;
-    if !removed_stale_dependencies.is_empty() && dependency_outcome.requirements.is_empty() {
+    if !removed_stale_dependencies.is_empty() && !dependency_outcome.ran_install {
+        let lockfile_paths = snapshot_lockfiles_for_install(project_dir, &mut tx)?;
         completion.merge(
             refresh_dependency_install(
                 client,
@@ -1975,11 +4994,11 @@ async fn run_locked(
                 json_output,
                 no_engine_strict,
                 skills,
-                effective_pm,
                 &firewall_bypass_report,
             )
             .await?,
         );
+        guard_lockfiles_after_install(&lockfile_paths, &mut tx)?;
     }
     removed_stale_dependencies.extend(dependency_outcome.yielded);
     let written_dependencies = &dependency_outcome.written;
@@ -2131,19 +5150,99 @@ async fn run_locked(
     }
     created_directories.extend(created_directories_this_run);
     created_directories.retain(|directory| tracked_ancestors.contains(directory));
+    let persisted_version = if had_unmerged_missing_base {
+        previous_package_record
+            .as_ref()
+            .and_then(|r| r.version.as_deref())
+            .unwrap_or(&version)
+    } else {
+        &version
+    };
     added_sources_state.record_package_delivery(
         &package_state_key,
-        &version,
+        persisted_version,
         tracked_files,
         created_directories,
         tracked_dependencies,
         tracked_skill_short,
         delivered_answers,
     );
-    crate::added_sources_state::write_state(project_dir, &added_sources_state)?;
-    for path in &added_sources_state_paths {
-        tx.restore_only_if_current(path).map_err(LpmError::Io)?;
+    // Record `installPath` whenever the package uses `target_dir` and either
+    // has no `lpm.config.json`, differs from the computed default, or already
+    // held a remembered `installPath`.
+    let recorded_install_path = if !needs_target_dir {
+        remembered_install_path.clone()
+    } else if lpm_config.is_none()
+        || target_dir != default_dir_without_memory
+        || remembered_install_path.is_some()
+    {
+        target_root_canonical
+            .strip_prefix(&project_root_canonical)
+            .ok()
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    p.to_path_buf()
+                }
+            })
+    } else {
+        None
+    };
+    let mut recorded_slot_paths: std::collections::BTreeMap<String, PathBuf> =
+        std::collections::BTreeMap::new();
+    for (slot_name, rel_path) in &remembered_slot_paths {
+        let still_referenced = added_sources_state
+            .package(&package_state_key)
+            .is_some_and(|rec| {
+                rec.files.keys().any(|file_rel| {
+                    if rel_path == Path::new(".") {
+                        true
+                    } else {
+                        file_rel.starts_with(rel_path)
+                    }
+                })
+            });
+        if still_referenced {
+            recorded_slot_paths.insert(slot_name.clone(), rel_path.clone());
+        }
     }
+    for (&slot, canonical_slot) in &slot_roots_canonical {
+        if let Ok(rel) = canonical_slot.strip_prefix(&project_root_canonical) {
+            let stored = if rel.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                rel.to_path_buf()
+            };
+            recorded_slot_paths.insert(slot.as_str().to_string(), stored);
+        }
+    }
+    added_sources_state.record_package_paths(
+        &package_state_key,
+        recorded_install_path,
+        recorded_slot_paths,
+    );
+    shadcn::adapter::delete_obsolete_backups(
+        &project_root_canonical,
+        &added_sources_state,
+        obsolete_transferred_backups,
+        &mut tx,
+    )?;
+    shadcn::adapter::strip_unneeded_native_layers(&mut added_sources_state);
+    for path in &added_sources_state_paths {
+        tx.verify_guarded_path(path).map_err(|error| {
+            LpmError::ProjectFile(format!(
+                "project files changed during the transaction: {error}"
+            ))
+        })?;
+    }
+    write_and_guard_source_state(
+        project_dir,
+        &added_sources_state,
+        &added_sources_state_paths,
+        &mut had_legacy_state,
+        &mut tx,
+    )?;
 
     let mut materialized_package_skills = false;
     if !no_skills && let AddTarget::Lpm(pkg) = &target {
@@ -2159,21 +5258,31 @@ async fn run_locked(
                 &response.skills,
                 &response.skill_directories,
             )?;
-            Ok::<_, LpmError>(result.installed)
+            Ok::<_, LpmError>(result)
         }
         .await;
         match skills_result {
-            Ok(installed) => {
+            Ok(result) => {
+                let installed = result.installed;
+                let rollback = result.rollback;
+                tx.on_rollback(move || rollback.restore());
                 materialized_package_skills = true;
                 added_sources_state
                     .record_package_skill_materialization(&package_state_key, &short_name);
-                let provenance_result =
-                    crate::added_sources_state::write_state(project_dir, &added_sources_state)
-                        .and_then(|()| {
-                            added_sources_state_paths.iter().try_for_each(|path| {
-                                tx.restore_only_if_current(path).map_err(LpmError::Io)
-                            })
-                        });
+                for path in &added_sources_state_paths {
+                    tx.verify_guarded_path(path).map_err(|error| {
+                        LpmError::ProjectFile(format!(
+                            "project files changed during the transaction: {error}"
+                        ))
+                    })?;
+                }
+                let provenance_result = write_and_guard_source_state(
+                    project_dir,
+                    &added_sources_state,
+                    &added_sources_state_paths,
+                    &mut had_legacy_state,
+                    &mut tx,
+                );
                 if let Err(error) = provenance_result {
                     let warning = format!(
                         "package skills for {short_name} were materialized, but their cleanup provenance could not be recorded: {error}"
@@ -2210,8 +5319,37 @@ async fn run_locked(
 
     // Source recovery remains active across recursive Swift delivery.
     crate::commands::install::workspace_lockfile::commit_manifest_transaction_checked(tx)?;
+
+    // For Swift, handle recursive LPM dependencies before reconciling skills so
+    // any dependency skills installed by recursive children are included too.
+    let mut swift_deps_needs_skill_reconciliation = false;
+    if ecosystem == "swift" {
+        let swift_deps_outcome = handle_swift_lpm_deps(
+            client,
+            project_dir,
+            project_ctx,
+            &ver_meta,
+            yes,
+            json_output,
+            force,
+            dry_run,
+            no_install_deps,
+            skills,
+            no_engine_strict,
+            update_options,
+            swift_traversal,
+        )
+        .await?;
+        completion.merge(swift_deps_outcome.completion);
+        swift_deps_needs_skill_reconciliation = swift_deps_outcome.needs_skill_reconciliation;
+        merge_conflicts.extend(swift_deps_outcome.merge_conflicts);
+    }
+
+    let needs_skill_reconciliation = ran_dependency_install
+        || materialized_package_skills
+        || swift_deps_needs_skill_reconciliation;
     let dependency_skills = (emit_output
-        && (installed_with_lpm || materialized_package_skills)
+        && needs_skill_reconciliation
         && !crate::commands::install::dependency_skills_deferred())
     .then(|| {
         crate::commands::install_host::reconcile_dependency_skills(
@@ -2227,46 +5365,37 @@ async fn run_locked(
         }
     }
 
-    // For Swift, handle recursive LPM dependencies.
-    if ecosystem == "swift" {
-        completion.merge(
-            handle_swift_lpm_deps(
-                client,
-                project_dir,
-                &ver_meta,
-                yes,
-                json_output,
-                force,
-                dry_run,
-                no_install_deps,
-                skills,
-                no_engine_strict,
-                pm,
-                swift_traversal,
-            )
-            .await?,
-        );
-    }
-
     // Output. An unconfirmed Pool attribution is the command's error, so
     // nothing reports success.
     if !completion.is_confirmed() {
-        return Ok(completion);
+        return Ok(RunLockedOutcome {
+            completion,
+            item_json: None,
+            dry_run_preview: None,
+            needs_skill_reconciliation,
+            merge_conflicts: Vec::new(),
+        });
     }
-    if json_output && emit_output {
+    let mut emitted_item_json = None;
+    if json_output && json_mode != JsonOutputMode::Suppress {
+        let item_warnings = swift_traversal.take_warnings();
+        let conflict_errors: Vec<String> = if merge_conflicts.is_empty() {
+            Vec::new()
+        } else {
+            vec![format!(
+                "3-way merge left conflict markers in: {}",
+                merge_conflicts.join(", ")
+            )]
+        };
         let output = AddJsonOutput {
-            success: true,
+            success: conflict_errors.is_empty(),
             package: AddJsonPackage {
                 name: target.json_name(),
                 version: &version,
                 ecosystem,
             },
             files: AddJsonFiles(&file_actions),
-            install_path: target_dir
-                .strip_prefix(project_dir)
-                .unwrap_or(&target_dir)
-                .display()
-                .to_string(),
+            install_path: display_install_path(project_dir, &target_dir),
             files_copied: copied,
             files_skipped: skipped,
             dependencies_installed: written_dependencies.len(),
@@ -2274,8 +5403,8 @@ async fn run_locked(
             unresolved_imports: &unresolved_imports,
             config: &inline_config,
             alias: &buyer_alias,
-            warnings: swift_traversal.warnings(),
-            errors: &[],
+            warnings: &item_warnings,
+            errors: &conflict_errors,
             firewall: firewall_json,
             socket_firewall: socket_firewall_json,
             security: firewall_bypass_report.take().security_json(),
@@ -2292,35 +5421,25 @@ async fn run_locked(
                 .collect(),
             dependencies_removed: removed_stale_dependencies,
         };
-        let mut output = serde_json::to_value(&output).map_err(|error| {
+        let mut value = serde_json::to_value(&output).map_err(|error| {
             crate::output::json_output_error(error, "failed to serialize add output")
         })?;
-        crate::commands::install::attach_lockfile_libc_report(&mut output);
-        crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
-        let rendered = serde_json::to_string_pretty(&output).map_err(|error| {
-            crate::output::json_output_error(error, "failed to serialize add output")
-        })?;
-        crate::output::write_stdout_line_ignoring_broken_pipe(
-            &mut std::io::stdout().lock(),
-            &rendered,
-        )
-        .map_err(LpmError::Io)?;
+        if let Some(msg) = conflict_errors.first() {
+            value["error"] = serde_json::json!(msg);
+            value["error_code"] = serde_json::json!("merge_conflict");
+        }
+        emitted_item_json = Some(value);
     } else if !json_output {
         if let Some(reconciled) = &dependency_skills {
             crate::dependency_skills::print_report(reconciled);
         }
-        if ver_meta.has_security_issues() {
-            print_security_warnings(&target.display(), &version, &ver_meta);
-        }
+        let files_added = file_actions
+            .iter()
+            .filter(|(_, _, action)| *action == "create")
+            .count();
         let counts = display::ChangeCounts {
-            files_added: file_actions
-                .iter()
-                .filter(|(_, _, action)| *action == "create")
-                .count(),
-            files_updated: file_actions
-                .iter()
-                .filter(|(_, _, action)| *action == "overwrite")
-                .count()
+            files_added,
+            files_updated: copied.saturating_sub(files_added)
                 + stale_changes
                     .iter()
                     .filter(|change| change.action == plan::StaleFileAction::Restore)
@@ -2347,7 +5466,13 @@ async fn run_locked(
         ));
     }
 
-    Ok(completion)
+    Ok(RunLockedOutcome {
+        completion,
+        item_json: emitted_item_json,
+        dry_run_preview: None,
+        needs_skill_reconciliation,
+        merge_conflicts,
+    })
 }
 
 #[cfg(test)]

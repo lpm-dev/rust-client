@@ -1191,6 +1191,205 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     matches!((path_identity(a), path_identity(b)), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Whether `a` and `b` both exist as directory entries (without following
+/// symlinks) and refer to the same entry on disk.
+pub fn same_entry(a: &Path, b: &Path) -> bool {
+    matches!((entry_identity(a), entry_identity(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Unicode-folded, NFC-normalized string helper matching APFS/ext4-casefold
+/// equivalence (folding `ẞ`/`ß`, `İ`/`i\u{0307}`, `ϴ`/`θ`, `ΐ`/`ΰ`, `ſ`/`s`
+/// while preserving Turkish dotless `ı`, which no filesystem folds to `i`/`I`).
+fn fold_unicode_name(input: &str, strip_ignored_marks: bool) -> String {
+    use unicode_normalization::UnicodeNormalization as _;
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
+    let normalized: String = input
+        .chars()
+        .filter(|c| !strip_ignored_marks || !crate::names::is_ignored_in_names(*c))
+        .nfc()
+        .collect();
+    let mut folded = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
+        if c == '\u{0131}' {
+            folded.push(c);
+        } else {
+            for lc in c.to_lowercase() {
+                for uc in lc.to_uppercase() {
+                    for flc in uc.to_lowercase() {
+                        folded.push(flc);
+                    }
+                }
+            }
+        }
+    }
+    folded.nfc().collect()
+}
+
+/// Case-folded, Unicode-NFC path key with `/` separators for O(1) candidate
+/// alias indexing across case-insensitive and NFD-normalizing filesystems.
+///
+/// This key is a superset bucket key only: callers must verify physical file
+/// identity when either path exists, or OS-level missing-name equivalence via
+/// [`missing_names_alias`] / [`missing_paths_alias`] when both are absent.
+pub fn folded_path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    fold_unicode_name(&raw, true)
+}
+
+/// Canonical comparison key for a single missing path component under a
+/// directory's case-folding and mark-ignoring rules. Two components have equal
+/// keys iff [`missing_names_alias`] returns `true` for them.
+pub fn canonical_missing_name(
+    name: &std::ffi::OsStr,
+    ignores_case: bool,
+    ignore_marks: bool,
+) -> std::ffi::OsString {
+    let Some(s) = name.to_str() else {
+        return name.to_os_string();
+    };
+    #[cfg(target_os = "macos")]
+    {
+        if ignores_case {
+            std::ffi::OsString::from(fold_unicode_name(s, ignore_marks))
+        } else {
+            use unicode_normalization::UnicodeNormalization as _;
+            let normalized: String = s
+                .chars()
+                .filter(|c| !ignore_marks || !crate::names::is_ignored_in_names(*c))
+                .nfc()
+                .collect();
+            std::ffi::OsString::from(normalized)
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = ignore_marks;
+        if !ignores_case {
+            return name.to_os_string();
+        }
+        let single_upper = |c: char| -> char {
+            // NTFS `$UpCase` operates on individual UTF-16 BMP code units and
+            // leaves supplementary surrogate pairs (> U+FFFF), dotless `ı`,
+            // and long `ſ` unmapped.
+            if c > '\u{FFFF}' || c == '\u{0131}' || c == '\u{017F}' {
+                return c;
+            }
+            let mut it = c.to_uppercase();
+            let Some(first) = it.next() else {
+                return c;
+            };
+            if it.next().is_none() { first } else { c }
+        };
+        std::ffi::OsString::from(s.chars().map(single_upper).collect::<String>())
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        if !ignores_case {
+            return name.to_os_string();
+        }
+        std::ffi::OsString::from(fold_unicode_name(s, ignore_marks))
+    }
+}
+
+/// Whether two missing filename components in the same directory refer to the
+/// same filesystem entry under this platform's lookup rules.
+pub fn missing_names_alias(
+    a: &std::ffi::OsStr,
+    b: &std::ffi::OsStr,
+    ignores_case: bool,
+    ignore_marks: bool,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    canonical_missing_name(a, ignores_case, ignore_marks)
+        == canonical_missing_name(b, ignores_case, ignore_marks)
+}
+
+/// Whether two paths that are both currently absent from disk refer to the same
+/// physical location on this filesystem (walking up past pruned directories to
+/// their nearest existing ancestor). Returns `false` if either path exists on
+/// disk (callers must decide existing paths with [`same_file`]).
+pub fn missing_paths_alias(a: &Path, b: &Path) -> bool {
+    if !matches!(std::fs::symlink_metadata(a), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return false;
+    }
+    if !matches!(std::fs::symlink_metadata(b), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return false;
+    }
+    let mut cur_a = a;
+    let mut cur_b = b;
+    let mut missing_pairs: Vec<(&std::ffi::OsStr, &std::ffi::OsStr)> = Vec::new();
+    loop {
+        let (Some(na), Some(nb)) = (cur_a.file_name(), cur_b.file_name()) else {
+            return false;
+        };
+        let (Some(pa), Some(pb)) = (cur_a.parent(), cur_b.parent()) else {
+            return false;
+        };
+        missing_pairs.push((na, nb));
+        let pa_meta = std::fs::symlink_metadata(pa);
+        let pb_meta = std::fs::symlink_metadata(pb);
+        match (pa_meta, pb_meta) {
+            (Ok(ma), Ok(mb)) => {
+                if !ma.is_dir()
+                    || crate::is_symlink_or_junction(&ma)
+                    || !mb.is_dir()
+                    || crate::is_symlink_or_junction(&mb)
+                {
+                    return false;
+                }
+                if pa != pb && !same_entry(pa, pb) {
+                    return false;
+                }
+                let ignores_case = directory_ignores_case(pa);
+                let ignore_marks = crate::names::names_ignore_marks(pa);
+                return missing_pairs
+                    .iter()
+                    .all(|&(ca, cb)| missing_names_alias(ca, cb, ignores_case, ignore_marks));
+            }
+            (Err(ea), Err(eb))
+                if ea.kind() == std::io::ErrorKind::NotFound
+                    && eb.kind() == std::io::ErrorKind::NotFound =>
+            {
+                cur_a = pa;
+                cur_b = pb;
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Whether `directory` looks up names without regard to case.
+pub fn directory_ignores_case(directory: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::io::AsRawFd as _;
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(directory)
+        {
+            // SAFETY: `file.as_raw_fd()` is a live open directory descriptor.
+            let val = unsafe { libc::fpathconf(file.as_raw_fd(), libc::_PC_CASE_SENSITIVE) };
+            if val >= 0 {
+                return val == 0;
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(casefold) = crate::names::dir_casefolds(directory) {
+        return casefold;
+    }
+    match ignores_case_in(directory) {
+        Ok(Some(value)) => value,
+        _ => cfg!(windows),
+    }
+}
+
 /// `name` in Unicode canonical decomposition, the form in which canonically
 /// equivalent names are equal.
 fn canonical(name: &str) -> String {
@@ -1204,10 +1403,7 @@ fn canonical(name: &str) -> String {
 /// ignores case, none or another one that it doesn't. `None` when no name
 /// tells.
 fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
-    let tells = |path: &Path| -> Result<Option<bool>, GitProbeError> {
-        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
-            return Ok(None);
-        };
+    let swap_ascii_case = |name: &str| -> Option<String> {
         let swapped: String = name
             .chars()
             .map(|character| {
@@ -1218,9 +1414,15 @@ fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
                 }
             })
             .collect();
-        if swapped == name {
+        (swapped != name).then_some(swapped)
+    };
+    let tells = |path: &Path| -> Result<Option<bool>, GitProbeError> {
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
             return Ok(None);
-        }
+        };
+        let Some(swapped) = swap_ascii_case(name) else {
+            return Ok(None);
+        };
         let failed = |error: std::io::Error| {
             GitProbeError::Failed(format!(
                 "could not tell whether {} ignores case: {error}",
@@ -1236,14 +1438,68 @@ fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
             Err(error) => Err(failed(error)),
         }
     };
+    let has_distinct_swapped_entry = |dir: &Path, swapped: &str| -> bool {
+        let swapped_os = std::ffi::OsStr::new(swapped);
+        std::fs::read_dir(dir)
+            .ok()
+            .is_some_and(|entries| entries.flatten().any(|e| e.file_name() == swapped_os))
+    };
     if let Ok(entries) = std::fs::read_dir(directory) {
         for entry in entries.flatten() {
-            if let Some(told) = tells(&entry.path())? {
-                return Ok(Some(told));
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(swapped) = swap_ascii_case(name_str) else {
+                continue;
+            };
+            let path = entry.path();
+            if let Some(told) = tells(&path)? {
+                if !told {
+                    return Ok(Some(false));
+                }
+                // On a case-sensitive directory, two hard links differing only
+                // by ASCII case share an inode and make `tells` return `true`;
+                // only scan `read_dir` when a hard link is actually possible.
+                #[cfg(unix)]
+                let maybe_hardlinked = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    std::fs::symlink_metadata(&path).map_or(true, |m| m.nlink() > 1)
+                };
+                #[cfg(not(unix))]
+                let maybe_hardlinked = true;
+                if maybe_hardlinked && has_distinct_swapped_entry(directory, &swapped) {
+                    return Ok(Some(false));
+                }
+                return Ok(Some(true));
             }
         }
     }
-    tells(directory)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(dir_dev) = std::fs::metadata(directory).map(|m| m.dev()) {
+            for ancestor in directory.ancestors() {
+                let Some(parent) = ancestor.parent() else {
+                    break;
+                };
+                let same_mount = std::fs::symlink_metadata(ancestor)
+                    .is_ok_and(|m| m.dev() == dir_dev)
+                    && std::fs::metadata(parent).is_ok_and(|m| m.dev() == dir_dev);
+                if !same_mount {
+                    break;
+                }
+                if let Some(told) = tells(ancestor)? {
+                    return Ok(Some(told));
+                }
+            }
+        }
+        Ok(None)
+    }
+    #[cfg(not(unix))]
+    {
+        tells(directory)
+    }
 }
 
 #[cfg(unix)]
@@ -2498,5 +2754,94 @@ mod tests {
         assert_eq!(shell_word("C:\\work\\app"), "C:\\work\\app");
         assert_eq!(shell_word("C:\\my work\\it's"), "'C:\\my work\\it''s'");
         assert_eq!(shell_word("$(calc)"), "'$(calc)'");
+    }
+
+    #[test]
+    fn folded_path_key_and_missing_names_alias_handle_unicode_case_and_dotless_i() {
+        use std::ffi::OsStr;
+
+        // APFS/ext4 Unicode case-equivalent spellings must share a folded bucket.
+        assert_eq!(
+            folded_path_key(Path::new("src/ui/\u{1E9E}.tsx")),
+            folded_path_key(Path::new("src/ui/\u{00DF}.tsx"))
+        );
+        assert_eq!(
+            folded_path_key(Path::new("src/ui/\u{0130}.tsx")),
+            folded_path_key(Path::new("src/ui/i\u{0307}.tsx"))
+        );
+        assert_eq!(
+            folded_path_key(Path::new("src/ui/\u{03F4}.tsx")),
+            folded_path_key(Path::new("src/ui/\u{03B8}.tsx"))
+        );
+        assert_eq!(
+            folded_path_key(Path::new("src/ui/caf\u{00E9}.tsx")),
+            folded_path_key(Path::new("src/ui/cafe\u{0301}.tsx"))
+        );
+
+        // Turkish dotless `ı` never aliases ASCII `i` or `I` on any OS.
+        assert_ne!(
+            folded_path_key(Path::new("src/ui/\u{0131}.tsx")),
+            folded_path_key(Path::new("src/ui/I.tsx"))
+        );
+        assert_ne!(
+            folded_path_key(Path::new("src/ui/\u{0131}.tsx")),
+            folded_path_key(Path::new("src/ui/i.tsx"))
+        );
+        assert!(!missing_names_alias(
+            OsStr::new("\u{0131}.tsx"),
+            OsStr::new("I.tsx"),
+            true,
+            false
+        ));
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target.tsx");
+            std::fs::write(&target, b"x").unwrap();
+            let link = dir.path().join("link.tsx");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert!(!same_entry(&target, &link));
+            let dangling = dir.path().join("Dangling.tsx");
+            std::os::unix::fs::symlink(dir.path().join("missing.tsx"), &dangling).unwrap();
+            if directory_ignores_case(dir.path()) {
+                assert!(same_entry(&dangling, &dir.path().join("dangling.tsx")));
+            } else {
+                // Hard-linked case-toggled siblings on a case-sensitive volume
+                // must never cause `directory_ignores_case` to return true.
+                let hl_dir = tempfile::tempdir().unwrap();
+                let lower = hl_dir.path().join("alpha.txt");
+                let upper = hl_dir.path().join("ALPHA.TXT");
+                std::fs::write(&lower, b"hl").unwrap();
+                std::fs::hard_link(&lower, &upper).unwrap();
+                assert!(!directory_ignores_case(hl_dir.path()));
+            }
+        }
+        assert!(missing_names_alias(
+            OsStr::new("Foo.tsx"),
+            OsStr::new("foo.tsx"),
+            true,
+            false
+        ));
+        assert!(!missing_names_alias(
+            OsStr::new("Foo.tsx"),
+            OsStr::new("foo.tsx"),
+            false,
+            false
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(missing_names_alias(
+                OsStr::new("\u{1E9E}.tsx"),
+                OsStr::new("\u{00DF}.tsx"),
+                true,
+                false
+            ));
+            assert!(missing_names_alias(
+                OsStr::new("caf\u{00E9}.tsx"),
+                OsStr::new("cafe\u{0301}.tsx"),
+                false,
+                false
+            ));
+        }
     }
 }
