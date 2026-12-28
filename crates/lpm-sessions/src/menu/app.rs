@@ -96,7 +96,6 @@ struct PendingRelaunch {
 
 struct ActiveRelaunchAttempt {
     child_pid: Option<u32>,
-    title: String,
     ever_became_active: bool,
 }
 
@@ -500,6 +499,7 @@ struct ViewState {
     scroll_inactive_sessions_to_bottom: bool,
     relaunching_sessions: HashMap<RelaunchKey, PendingRelaunch>,
     active_relaunch_attempts: HashMap<u64, ActiveRelaunchAttempt>,
+    starting_notice_attempt: Option<u64>,
     relaunch_attempt_seq: u64,
     profile: Option<ProfileSnapshot>,
     profile_was_disk_cached: bool,
@@ -2150,6 +2150,7 @@ impl Controller {
                             expanded,
                             relaunching_sessions,
                             active_relaunch_attempts,
+                            starting_notice_attempt,
                             managed_tunnels,
                             stopping_tunnels,
                             expanded_tunnel_cards,
@@ -2160,13 +2161,17 @@ impl Controller {
                         } = &mut *state;
                         if let Some(snapshot) = refresh.snapshot.as_ref() {
                             if let Some(pids) = new_lpm_pids.as_ref() {
-                                for attempt in active_relaunch_attempts.values_mut() {
+                                for (&attempt_id, attempt) in active_relaunch_attempts.iter_mut() {
                                     if attempt.child_pid.is_some_and(|pid| pids.contains(&pid)) {
                                         attempt.ever_became_active = true;
-                                        if notice.as_deref()
-                                            == Some(format!("Starting {}…", attempt.title).as_str())
-                                        {
-                                            *notice = None;
+                                        if *starting_notice_attempt == Some(attempt_id) {
+                                            *starting_notice_attempt = None;
+                                            if notice
+                                                .as_deref()
+                                                .is_some_and(|n| n.starts_with("Starting "))
+                                            {
+                                                *notice = None;
+                                            }
                                         }
                                     }
                                 }
@@ -2984,6 +2989,7 @@ impl Controller {
                             }
                             if is_current_pending && popover_shown {
                                 state.notice = Some(format!("Starting {title}…"));
+                                state.starting_notice_attempt = Some(attempt_id);
                             }
                             (is_current_pending, true)
                         }
@@ -2992,12 +2998,25 @@ impl Controller {
                             if is_current_pending {
                                 state.relaunching_sessions.remove(&key);
                             }
+                            if state.starting_notice_attempt == Some(attempt_id) {
+                                state.starting_notice_attempt = None;
+                                if state
+                                    .notice
+                                    .as_deref()
+                                    .is_some_and(|n| n.starts_with("Starting "))
+                                {
+                                    state.notice = None;
+                                }
+                            }
                             (is_current_pending, true)
                         }
                         Err(error) => {
                             state.active_relaunch_attempts.remove(&attempt_id);
                             if is_current_pending {
                                 state.relaunching_sessions.remove(&key);
+                            }
+                            if state.starting_notice_attempt == Some(attempt_id) {
+                                state.starting_notice_attempt = None;
                             }
                             let msg = lpm_common::sanitize_server_text(&error, 200);
                             if popover_shown {
@@ -3036,6 +3055,21 @@ impl Controller {
                     } else {
                         false
                     };
+                    let cleared_notice = if state.starting_notice_attempt == Some(attempt_id) {
+                        state.starting_notice_attempt = None;
+                        if state
+                            .notice
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with("Starting "))
+                        {
+                            state.notice = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
                     let ever_became_active = attempt.as_ref().is_some_and(|a| a.ever_became_active);
                     let is_failure = match exit_code {
                         Some(code) => code != 0 && code != 129 && code != 130 && code != 143,
@@ -3059,7 +3093,9 @@ impl Controller {
                             state.pending_closed_notice = Some(msg);
                         }
                     }
-                    removed_pending || (attempt.is_some() && !ever_became_active && is_failure)
+                    removed_pending
+                        || cleared_notice
+                        || (attempt.is_some() && !ever_became_active && is_failure)
                 };
                 if changed && self.popover_shown() {
                     self.render();
@@ -3069,7 +3105,7 @@ impl Controller {
             MainMessage::SessionRelaunchTimeout { key, attempt_id } => {
                 let changed = {
                     let mut state = self.ivars().state.borrow_mut();
-                    if state
+                    let removed_pending = if state
                         .relaunching_sessions
                         .get(&key)
                         .is_some_and(|pending| pending.attempt_id == attempt_id)
@@ -3078,7 +3114,23 @@ impl Controller {
                         true
                     } else {
                         false
-                    }
+                    };
+                    let cleared_notice = if state.starting_notice_attempt == Some(attempt_id) {
+                        state.starting_notice_attempt = None;
+                        if state
+                            .notice
+                            .as_deref()
+                            .is_some_and(|n| n.starts_with("Starting "))
+                        {
+                            state.notice = None;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    removed_pending || cleared_notice
                 };
                 if changed && self.popover_shown() {
                     self.render();
@@ -3609,11 +3661,11 @@ impl Controller {
                         id,
                         ActiveRelaunchAttempt {
                             child_pid: None,
-                            title: title.clone(),
                             ever_became_active: false,
                         },
                     );
                     state.notice = None;
+                    state.starting_notice_attempt = None;
                     id
                 };
                 self.render();

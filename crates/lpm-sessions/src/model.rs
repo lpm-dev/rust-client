@@ -600,6 +600,7 @@ fn snapshot_and_prune_with_pids_inner(
     let active_lpm_pids: HashSet<u32> = observation
         .sessions()
         .iter()
+        .filter(|observed| observed.state() == DevSessionState::Active)
         .map(|observed| observed.session().lpm_pid)
         .collect();
     let now = now_ms();
