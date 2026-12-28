@@ -323,7 +323,7 @@ jobs:
         run: cargo fmt --check
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-deny@0.22.2
           fallback: none
@@ -356,7 +356,7 @@ jobs:
         run: bash scripts/ci/test-with-hermetic-workflow-cli.sh
 
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: nextest
 
@@ -1764,7 +1764,7 @@ jobs:
           }
 
       - name: Azure login
-        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        uses: azure/login@dd104cccd42cbd608de2c6d3d0c5822097a29b4e # v3.1.1
         with:
           client-id: ${{ secrets.WINDOWS_SIGNING_AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.WINDOWS_SIGNING_AZURE_TENANT_ID }}
@@ -2281,7 +2281,7 @@ jobs:
 
       - name: Create draft GitHub Release
         if: needs.release-metadata.outputs.mode == 'full'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: binaries/*
@@ -3077,7 +3077,7 @@ jobs:
 
       - name: Create draft and upload exact assets
         if: steps.release-state.outputs.publish == 'true'
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ env.RELEASE_TAG }}
           files: promotion-github-release/*
@@ -3136,7 +3136,7 @@ jobs:
       - name: Create a token for release tags
         id: tag-token
         if: steps.release-state.outputs.publish == 'true'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_TAGS_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_TAGS_APP_PRIVATE_KEY }}
@@ -3286,7 +3286,7 @@ jobs:
 
       - name: Create a token for release tags
         id: tag-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.RELEASE_TAGS_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_TAGS_APP_PRIVATE_KEY }}
@@ -3758,7 +3758,7 @@ jobs:
       # the wait below need, and expires within the hour.
       - name: Create a token for the Homebrew tap
         id: tap-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.HOMEBREW_APP_CLIENT_ID }}
           private-key: ${{ secrets.HOMEBREW_APP_PRIVATE_KEY }}
