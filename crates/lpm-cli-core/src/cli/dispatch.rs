@@ -2417,7 +2417,6 @@ async fn async_main(
                 no_install_deps,
                 skills,
                 no_skills,
-                pm,
                 alias,
                 target,
                 no_engine_strict,
@@ -2445,7 +2444,6 @@ async fn async_main(
                 no_install_deps,
                 skills,
                 no_engine_strict,
-                &pm,
                 alias.as_deref(),
                 target.as_deref(),
             )

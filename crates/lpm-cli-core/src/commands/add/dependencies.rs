@@ -1,10 +1,9 @@
-use super::project::PackageManager;
 use crate::{install_ui, output};
 use futures::{StreamExt, TryStreamExt};
 use lpm_common::{LpmError, PackageName};
 use lpm_registry::{RegistryClient, RouteTable};
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub(super) struct DependencyRequirement {
@@ -94,8 +93,7 @@ pub(super) struct MovedDependency {
 /// `@lpm.dev/*` entries flow through unchanged: source-package deps
 /// install identically regardless of whether they resolve through npm,
 /// a private registry, or lpm.dev. Auth and access checks happen when
-/// the selected package manager (`--pm`) runs its install step; we
-/// don't pre-filter here.
+/// LPM runs its install step; we don't pre-filter here.
 ///
 /// Used by both [`handle_dependencies`] (the actual installer) and
 /// [`count_dependencies`] (the dry-run / `--no-install-deps` UX) so the
@@ -317,8 +315,8 @@ fn resolve_source_dependency_version(
 ///
 /// Source-package deps install identically regardless of registry origin
 /// — npm, private, or `@lpm.dev/*` all flow through `package.json` ➜
-/// install via the selected package manager (`--pm`). Auth and access
-/// checks happen at the install step, not here.
+/// install via LPM. Auth and access checks happen at the install step,
+/// not here.
 ///
 /// Save-spec policy mirrors `lpm install`:
 /// - Author-provided ranges (`"react@^18"`, `"lodash@4.17.21"`) are
@@ -343,9 +341,6 @@ fn resolve_source_dependency_version(
 /// files alongside the manifest + lockfiles. This function therefore does
 /// not own a tx of its own — every error path returns `Err`, which
 /// the caller's `?` propagates and the caller's tx Drops.
-///
-/// `effective_pm` is pre-resolved at the call site (handles
-/// `--pm auto`), so this function doesn't re-run detection.
 #[expect(
     clippy::too_many_arguments,
     reason = "dependency delivery requires explicit registry, policy, output, and install context"
@@ -361,7 +356,6 @@ pub(super) async fn handle_dependencies(
     json_output: bool,
     no_engine_strict: bool,
     lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
-    effective_pm: PackageManager,
     transaction: &mut crate::manifest_tx::ManifestTransaction,
     firewall_bypass_report: &std::sync::Arc<crate::commands::install::FirewallBypassReport>,
 ) -> Result<DependencyOutcome, LpmError> {
@@ -640,8 +634,8 @@ pub(super) async fn handle_dependencies(
     // [`ManifestTransaction`] owns the rollback boundary — any `?`
     // error from here on propagates up and the caller's `tx` drops
     // without `commit()`, restoring every snapshotted path (manifest,
-    // LPM lockfiles, the selected PM's lockfile, every Step-8 dest
-    // file) and invalidating `.lpm/install-hash`.
+    // LPM lockfiles, every Step-8 dest file) and invalidating
+    // `.lpm/install-hash`.
     let mut requirements = Vec::with_capacity(planned.len());
     let mut written = Vec::with_capacity(entries_needing_spec.len());
     let mut moved = Vec::new();
@@ -836,26 +830,22 @@ pub(super) async fn handle_dependencies(
         }
     }
 
-    // Snapshot lockfiles right before invoking the package manager so
+    // Snapshot lockfiles right before invoking LPM's install pipeline so
     // dependency-free or early-failing targets never disturb unrelated
     // lockfiles, while a failed install still rolls back any partial lockfile
     // it wrote. Post-install guards are armed right after refresh succeeds.
-    let lockfile_paths =
-        super::snapshot_lockfiles_for_install(project_dir, effective_pm, transaction)?;
+    let lockfile_paths = super::snapshot_lockfiles_for_install(project_dir, transaction)?;
 
-    // Dispatch to the selected package manager. EVERY failure path
-    // returns `Err`, which drops the caller's tx and rolls back the
-    // manifest + lockfiles + dest files + invalidates
+    // Every failure path returns `Err`, which drops the caller's tx and rolls
+    // back the manifest + lockfiles + dest files + invalidates
     // `.lpm/install-hash`. Warning and continuing here would leave users with a
-    // half-applied manifest the trailing install never finished
-    // filling in.
+    // half-applied manifest the trailing install never finished filling in.
     let completion = refresh_dependency_install(
         client,
         project_dir,
         json_output,
         no_engine_strict,
         lpm_skills_preference,
-        effective_pm,
         firewall_bypass_report,
     )
     .await?;
@@ -891,127 +881,64 @@ pub(super) async fn refresh_dependency_install(
     json_output: bool,
     no_engine_strict: bool,
     lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
-    effective_pm: PackageManager,
     firewall_bypass_report: &std::sync::Arc<crate::commands::install::FirewallBypassReport>,
 ) -> Result<crate::commands::install::InstallCompletion, LpmError> {
-    match effective_pm {
-        PackageManager::Lpm => {
-            // Use the injected client so post-add `lpm install` carries
-            // the selected registry and shared session.
-            let lpm_root = lpm_common::LpmRoot::from_env()?;
-            // The add reconciles dependency skills itself once it commits.
-            crate::commands::install::defer_dependency_skills(
-                crate::commands::install::run_with_options_with_lpm_root(
-                    client,
-                    project_dir,
-                    json_output,
-                    false, // offline
-                    crate::commands::install::FrozenLockfileMode::Never,
-                    false, // force
-                    false, // allow_new
-                    false, // strict_integrity
-                    no_engine_strict,
-                    None, // strict_peer_dependencies_override
-                    None, // linker_override
-                    lpm_skills_preference,
-                    true,  // no_security_summary
-                    false, // auto_build
-                    None,  // target_set: shadcn-style add never targets multiple workspace members
-                    None,  // direct_versions_out: shadcn-style add does not finalize placeholders
-                    None, // requested_add_count: `lpm add` is source-copy, not install add-path reporting
-                    None, // script_policy_override: `lpm add` does not expose policy flags
-                    None, // advisor_override: `lpm add` does not expose `--advisor`
-                    None, // min_release_age_override: shadcn-style add uses the chain
-                    &[],
-                    crate::provenance_fetch::DriftIgnorePolicy::default(), // drift-ignore: `lpm add` does not expose drift-override flags
-                    // verify-policy: `lpm add` does not expose its own
-                    // `--unverified-provenance{,-all}` flags; honors the
-                    // operator-persistent posture chain (env +
-                    // `[sigstore] verify` config) for uniformity with
-                    // `lpm install`.
-                    crate::provenance_fetch::resolve_verify_policy_no_cli(),
-                    crate::commands::install::InstallOmitPolicy::default(),
-                    // `lpm add` does not surface its
-                    // own sandbox-mode flags. The env / config / default
-                    // chain inside `rebuild::run` still applies.
-                    false, // strict_sandbox
-                    false, // no_sandbox
-                    false, // verbose: internal pipeline, no user-facing Done footer
-                    false, // audit_after_install: internal pipeline never runs audit
-                    false, // timing: add does not expose install's --timing flag
-                    &[],
-                    false, // the enclosing add command owns stdout reporting
-                    json_output,
-                    Some(
-                        crate::commands::install::InstallCallerContext::reporting_firewall_bypasses(
-                            std::sync::Arc::clone(firewall_bypass_report),
-                        ),
-                    ),
-                    lpm_root,
+    // Use the injected client so post-add `lpm install` carries
+    // the selected registry and shared session.
+    let lpm_root = lpm_common::LpmRoot::from_env()?;
+    // The add reconciles dependency skills itself once it commits.
+    crate::commands::install::defer_dependency_skills(
+        crate::commands::install::run_with_options_with_lpm_root(
+            client,
+            project_dir,
+            json_output,
+            false, // offline
+            crate::commands::install::FrozenLockfileMode::Never,
+            false, // force
+            false, // allow_new
+            false, // strict_integrity
+            no_engine_strict,
+            None, // strict_peer_dependencies_override
+            None, // linker_override
+            lpm_skills_preference,
+            true,  // no_security_summary
+            false, // auto_build
+            None,  // target_set: shadcn-style add never targets multiple workspace members
+            None,  // direct_versions_out: shadcn-style add does not finalize placeholders
+            None,  // requested_add_count: `lpm add` is source-copy, not install add-path reporting
+            None,  // script_policy_override: `lpm add` does not expose policy flags
+            None,  // advisor_override: `lpm add` does not expose `--advisor`
+            None,  // min_release_age_override: shadcn-style add uses the chain
+            &[],
+            crate::provenance_fetch::DriftIgnorePolicy::default(), // drift-ignore: `lpm add` does not expose drift-override flags
+            // verify-policy: `lpm add` does not expose its own
+            // `--unverified-provenance{,-all}` flags; honors the
+            // operator-persistent posture chain (env +
+            // `[sigstore] verify` config) for uniformity with
+            // `lpm install`.
+            crate::provenance_fetch::resolve_verify_policy_no_cli(),
+            crate::commands::install::InstallOmitPolicy::default(),
+            // `lpm add` does not surface its
+            // own sandbox-mode flags. The env / config / default
+            // chain inside `rebuild::run` still applies.
+            false, // strict_sandbox
+            false, // no_sandbox
+            false, // verbose: internal pipeline, no user-facing Done footer
+            false, // audit_after_install: internal pipeline never runs audit
+            false, // timing: add does not expose install's --timing flag
+            &[],
+            false, // the enclosing add command owns stdout reporting
+            json_output,
+            Some(
+                crate::commands::install::InstallCallerContext::reporting_firewall_bypasses(
+                    std::sync::Arc::clone(firewall_bypass_report),
                 ),
-            )
-            .await
-            .map_err(nested_install_failure)
-        }
-        PackageManager::Npm | PackageManager::Pnpm | PackageManager::Yarn | PackageManager::Bun => {
-            let pm_name = effective_pm.command();
-            let mut command = std::process::Command::new(pm_name);
-            command.arg("install").current_dir(project_dir);
-            if json_output {
-                command.stdout(std::process::Stdio::null());
-            }
-            let status = command.status().map_err(|e| {
-                LpmError::Script(format!(
-                    "{pm_name} install failed to spawn: {e}. \
-                         package.json + lockfile rolled back to pre-add state."
-                ))
-            })?;
-            if !status.success() {
-                return Err(LpmError::Script(format!(
-                    "{pm_name} install exited with non-zero status. \
-                     package.json + lockfile rolled back to pre-add state."
-                )));
-            }
-            Ok(crate::commands::install::InstallCompletion::confirmed())
-        }
-    }
-}
-
-/// Lockfile paths to snapshot for the selected package manager.
-///
-/// Returns the per-PM lockfile(s) so a partial install — the install
-/// step that fails after writing a partial lockfile — gets rolled back
-/// alongside `package.json`. Without this, rolling back the manifest
-/// alone would leave a manifest/lockfile split-brain on `--pm npm`,
-/// `--pm pnpm`, `--pm yarn`, or `--pm bun`.
-///
-/// Returns an empty vec for `lpm`: its lockfiles `lpm.lock` and
-/// `lpm.lockb` are already snapshotted by the caller.
-pub(super) fn pm_lockfile_paths(pm: PackageManager, project_dir: &Path) -> Vec<PathBuf> {
-    let names: &[&str] = match pm {
-        PackageManager::Npm => &["package-lock.json", "npm-shrinkwrap.json"],
-        PackageManager::Pnpm => &["pnpm-lock.yaml"],
-        PackageManager::Yarn => &["yarn.lock"],
-        PackageManager::Bun => &["bun.lock", "bun.lockb"],
-        PackageManager::Lpm => return Vec::new(),
-    };
-    let mut roots = Vec::with_capacity(2);
-    roots.push(project_dir.to_path_buf());
-    if let Some(location) = lpm_workspace::find_workspace_location(project_dir)
-        .ok()
-        .flatten()
-        && location.undeclared_project.is_none()
-        && !lpm_workspace::is_same_directory(&location.root, project_dir)
-    {
-        roots.push(location.root);
-    }
-    let mut paths = Vec::with_capacity(roots.len() * names.len());
-    for root in roots {
-        for name in names {
-            paths.push(root.join(name));
-        }
-    }
-    paths
+            ),
+            lpm_root,
+        ),
+    )
+    .await
+    .map_err(nested_install_failure)
 }
 
 /// The registry's error for a source-package dependency it couldn't resolve,
@@ -1076,8 +1003,7 @@ mod tests {
     //
     // Source packages can declare deps from any registry — npm, private,
     // or `@lpm.dev/*`. The collector must NOT pre-filter by name; auth
-    // and access checks happen when the selected package manager (`--pm`)
-    // runs its install step.
+    // and access checks happen when LPM runs its install step.
     // -----------------------------------------------------------------
 
     mod source_pkg_deps {
@@ -1793,87 +1719,6 @@ mod tests {
 
             preflight_no_manifest_with_deps(project.path(), false, 0)
                 .expect("simple-path with no lpm.config.json must pass");
-        }
-
-        // ── pm_lockfile_paths ─────────────────────────────────────────
-        //
-        // The per-PM lockfile snapshot list governs how broad the
-        // rollback boundary is. Each arm needs its own lockfile in the
-        // snapshot or an `npm install` (or pnpm/yarn/bun) partial-write
-        // followed by failure leaves a manifest/lockfile split-brain.
-
-        #[test]
-        fn pm_lockfile_paths_lpm_returns_empty() {
-            // `lpm.lock` and `lpm.lockb` are already snapshotted by the
-            // caller (the LPM lockfiles are the manifest-tx defaults);
-            // returning them here would double-list and is needless.
-            let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths(PackageManager::Lpm, dir.path());
-            assert!(paths.is_empty(), "{paths:?}");
-        }
-
-        #[test]
-        fn pm_lockfile_paths_npm_returns_package_lock() {
-            let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths(PackageManager::Npm, dir.path());
-            assert_eq!(
-                paths,
-                vec![
-                    dir.path().join("package-lock.json"),
-                    dir.path().join("npm-shrinkwrap.json"),
-                ]
-            );
-        }
-
-        #[test]
-        fn pm_lockfile_paths_include_workspace_root_lockfiles() {
-            let directory = tempfile::tempdir().unwrap();
-            let member = directory.path().join("packages/app");
-            std::fs::create_dir_all(&member).unwrap();
-            std::fs::write(
-                directory.path().join("package.json"),
-                r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
-            )
-            .unwrap();
-            std::fs::write(member.join("package.json"), r#"{"name":"app"}"#).unwrap();
-
-            let paths = pm_lockfile_paths(PackageManager::Pnpm, &member);
-
-            assert_eq!(
-                paths,
-                vec![
-                    member.join("pnpm-lock.yaml"),
-                    directory.path().join("pnpm-lock.yaml"),
-                ]
-            );
-        }
-
-        #[test]
-        fn pm_lockfile_paths_pnpm_returns_pnpm_lock_yaml() {
-            let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths(PackageManager::Pnpm, dir.path());
-            assert_eq!(paths, vec![dir.path().join("pnpm-lock.yaml")]);
-        }
-
-        #[test]
-        fn pm_lockfile_paths_yarn_returns_yarn_lock() {
-            let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths(PackageManager::Yarn, dir.path());
-            assert_eq!(paths, vec![dir.path().join("yarn.lock")]);
-        }
-
-        #[test]
-        fn pm_lockfile_paths_bun_returns_both_text_and_binary_lockfiles() {
-            // bun ships both `.lock` (newer text format) and `.lockb`
-            // (older binary format); which one bun writes depends on
-            // version + flags. Snapshot both as optional so whichever
-            // bun touches is rolled back.
-            let dir = tempfile::tempdir().unwrap();
-            let paths = pm_lockfile_paths(PackageManager::Bun, dir.path());
-            assert_eq!(
-                paths,
-                vec![dir.path().join("bun.lock"), dir.path().join("bun.lockb"),]
-            );
         }
 
         #[tokio::test]

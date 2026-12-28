@@ -133,7 +133,6 @@ pub(super) async fn handle_swift_lpm_deps(
     no_install_deps: bool,
     skills: crate::lpm_skills_config::LpmSkillsPreference,
     no_engine_strict: bool,
-    pm: super::PackageManagerChoice,
     traversal: &mut SwiftTraversal,
 ) -> Result<SwiftDepsOutcome, LpmError> {
     let mut completion = crate::commands::install::InstallCompletion::confirmed();
@@ -195,7 +194,6 @@ pub(super) async fn handle_swift_lpm_deps(
             no_install_deps,
             skills,
             no_engine_strict,
-            pm,
             None,
             None,
             traversal,
