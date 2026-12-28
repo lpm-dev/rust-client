@@ -1494,8 +1494,12 @@ fn ignores_case_in(directory: &Path) -> Result<Option<bool>, GitProbeError> {
                 }
             }
         }
+        Ok(None)
     }
-    Ok(None)
+    #[cfg(not(unix))]
+    {
+        tells(directory)
+    }
 }
 
 #[cfg(unix)]
