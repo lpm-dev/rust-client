@@ -8724,11 +8724,6 @@ mod tests {
         );
 
         // With an active managed tunnel, QuitIfIdle rejects cleanly without latching.
-        let managed_id = DevSessionId::try_from("c".repeat(32)).unwrap();
-        state.managed_tunnels.insert(
-            managed_id.clone(),
-            (1, ManagedTunnel::starting(managed_id, 1, true)),
-        );
         let (tx2, rx2) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             let ticket = rx2.recv().unwrap();

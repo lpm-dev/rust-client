@@ -262,17 +262,19 @@ fn heal_missing_executable_at(label: &str, path: &Path, root: &LpmRoot) -> Resul
     if !plist_present {
         return Ok(false);
     }
-    let existing_content = read_plist_utf8(path).ok();
-    let registered_exists = existing_content
-        .as_deref()
-        .and_then(parse_plist_first_arg)
-        .is_some_and(|exe| exe.is_file());
-    if registered_exists {
+    // Never overwrite a binary, transiently unreadable, or unparseable plist.
+    let Ok(existing_content) = read_plist_utf8(path) else {
         return Ok(false);
+    };
+    let Some(registered_exe) = parse_plist_first_arg(&existing_content) else {
+        return Ok(false);
+    };
+    // Only heal when the registered executable explicitly returns NotFound.
+    match std::fs::metadata(&registered_exe) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Ok(false),
     }
-    let existing_no_update_check = existing_content
-        .as_deref()
-        .is_some_and(plist_has_no_update_check);
+    let existing_no_update_check = plist_has_no_update_check(&existing_content);
     let exe = resolve_launch_agent_executable(root, None)?;
     let canonical_home = root.identity();
     write_plist_at(label, path, &exe, &canonical_home, existing_no_update_check)
@@ -899,6 +901,12 @@ mod tests {
             parse_plist_first_arg(&after_repair).as_deref(),
             Some(registered_exe.as_path())
         );
+
+        // A binary or unparseable plist must never be overwritten by startup heal.
+        let binary_plist = b"bplist00\x00\x01\x02\x03not-utf8-\xff";
+        std::fs::write(&plist_path, binary_plist).unwrap();
+        assert!(!heal_missing_executable_at(SERVICE_LABEL, &plist_path, &root).unwrap());
+        assert_eq!(std::fs::read(&plist_path).unwrap(), binary_plist);
     }
 
     #[test]

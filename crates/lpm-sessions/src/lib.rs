@@ -68,6 +68,39 @@ pub fn resolve_live_executable(
     }
 }
 
+/// Checks whether `path` is a native `lpm` / `lpm-rs` executable (not a
+/// `#!` shell/Node wrapper shim such as pnpm/bun/npm-without-scripts, nor a
+/// multiplexer like `volta-shim` that loses argv[0] dispatch when canonicalized).
+#[cfg(target_os = "macos")]
+pub fn is_native_lpm_binary(path: &std::path::Path) -> bool {
+    use std::io::Read as _;
+
+    let name_ok = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| matches!(name, "lpm" | "lpm-rs"));
+    if !name_ok {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    // 32/64-bit Mach-O or universal (fat) Mach-O headers.
+    matches!(
+        magic,
+        [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+    )
+}
+
 /// Checks whether `path` is a regular executable file owned by the current
 /// user or root, not group- or world-writable, inside a parent directory owned
 /// by the current user or root and not world-writable.

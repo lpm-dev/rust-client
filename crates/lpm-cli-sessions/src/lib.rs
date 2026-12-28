@@ -139,10 +139,14 @@ fn resolve_post_update_executable(
     installed_executable: Option<&Path>,
     exe_before_update: Option<&Path>,
 ) -> Option<PathBuf> {
-    // 1. Prefer the verified replacement path returned directly by the updater.
+    // 1. Prefer the verified replacement path returned directly by the updater,
+    //    provided it resolves to a native Mach-O `lpm`/`lpm-rs` binary (never a
+    //    `#!/usr/bin/env node` wrapper shim or `volta-shim`, which fail under
+    //    launchd's minimal PATH).
     if let Some(installed) = installed_executable
         && let Ok(canonical) = std::fs::canonicalize(installed)
         && lpm_sessions::is_safe_executable_file(&canonical)
+        && lpm_sessions::is_native_lpm_binary(&canonical)
     {
         return Some(canonical);
     }
@@ -151,6 +155,7 @@ fn resolve_post_update_executable(
     if let Some(before) = exe_before_update
         && let Ok(canonical) = std::fs::canonicalize(before)
         && lpm_sessions::is_safe_executable_file(&canonical)
+        && lpm_sessions::is_native_lpm_binary(&canonical)
     {
         return Some(canonical);
     }
@@ -822,8 +827,15 @@ fn autostart(
             if also_start
                 && desktop::graphical_login_session()
                 && let Ok(exe) = lpm_sessions::resolve_live_executable(Some(root))
+                && let Err(_) = lpm_sessions::menu::hand_over_if_running(root, &exe)
+                && !json
             {
-                let _ = lpm_sessions::menu::hand_over_if_running(root, &exe);
+                eprintln!(
+                    "    {}",
+                    install_ui::dim(
+                        "Could not restart the running Sessions menu automatically; run `lpm sessions` to reopen it."
+                    )
+                );
             }
             Some(("opted_out", None, None))
         } else if also_start {
@@ -1578,16 +1590,32 @@ mod tests {
         let stale_bundle = home.join("libexec/LPM CLI.app/Contents/MacOS/lpm-rs");
         let brew_bin = temp_path.join("homebrew/bin/lpm");
         let verified_standalone = temp_path.join("verified/lpm-rs");
-        for path in [&stale_bundle, &brew_bin, &verified_standalone] {
+        let pnpm_shim = temp_path.join("pnpm/bin/lpm");
+        let volta_shim = temp_path.join("volta/bin/volta-shim");
+
+        // 64-bit little-endian Mach-O header for genuine native binary fixtures.
+        let macho_bytes = b"\xCF\xFA\xED\xFE\x0C\x00\x00\x01";
+        for path in [&stale_bundle, &brew_bin, &verified_standalone, &volta_shim] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, b"#!/bin/sh\n").unwrap();
+            std::fs::write(path, macho_bytes).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        std::fs::create_dir_all(pnpm_shim.parent().unwrap()).unwrap();
+        std::fs::write(&pnpm_shim, b"#!/usr/bin/env node\nconsole.log('lpm');\n").unwrap();
+        std::fs::set_permissions(&pnpm_shim, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // When updater gives a verified replacement path, use it directly.
+        // When updater gives a verified native replacement binary, use it directly.
         assert_eq!(
             resolve_post_update_executable(Some(&verified_standalone), Some(&brew_bin)),
             Some(std::fs::canonicalize(&verified_standalone).unwrap())
+        );
+
+        // A verified script shim (pnpm/bun/npm --ignore-scripts) or a renamed
+        // multiplexer (volta-shim) must NEVER be selected for LaunchAgent/handover.
+        assert_eq!(resolve_post_update_executable(Some(&pnpm_shim), None), None);
+        assert_eq!(
+            resolve_post_update_executable(Some(&volta_shim), None),
+            None
         );
 
         // For package-manager updates (installed_executable = None), prefer
