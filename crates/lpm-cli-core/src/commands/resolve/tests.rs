@@ -125,8 +125,7 @@ fn dependency_and_aliased_peer_with_the_same_local_name_keep_distinct_targets() 
     let dependency = node(1, "dependency");
     let provider = node(2, "peer-provider");
     edge(&mut root, "slot", &dependency);
-    std::sync::Arc::make_mut(&mut root.peer_targets)
-        .insert("slot".into(), provider.resolution_id);
+    std::sync::Arc::make_mut(&mut root.peer_targets).insert("slot".into(), provider.resolution_id);
     root.peers = std::sync::Arc::from(vec![lpm_common::PeerEdge::registry(
         "slot",
         "peer-provider",

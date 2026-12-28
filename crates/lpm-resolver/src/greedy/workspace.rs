@@ -658,10 +658,11 @@ fn reconcile_union_versions(
         if peer_referenced_families.contains(name) {
             continue;
         }
-        if indices
-            .iter()
-            .any(|&i| union.local_override_nodes.contains(&union.packages[i].resolution_id))
-        {
+        if indices.iter().any(|&i| {
+            union
+                .local_override_nodes
+                .contains(&union.packages[i].resolution_id)
+        }) {
             continue;
         }
         if !overrides.is_empty() && overrides.may_match_package(name) {
@@ -790,37 +791,38 @@ fn reconcile_union_versions(
     // Determine whether an edge to `dst_id` with declared range `raw_range`
     // is flexible (can be satisfied by another non-optional, non-deprecated
     // existing node in `families`, without pruning any peer provider).
-    let flexible_range_for_edge = |raw_range: Option<&str>, dst_id: ResolutionNodeId| -> Option<NpmRange> {
-        if peer_provider_protected.contains(&dst_id) {
-            return None;
-        }
-        let raw = raw_range?;
-        let &dst_idx = id_to_idx.get(&dst_id)?;
-        let dst_pkg = &union.packages[dst_idx];
-        let ResolverPackage::Npm {
-            name,
-            context: None,
-        } = &dst_pkg.package
-        else {
-            return None;
+    let flexible_range_for_edge =
+        |raw_range: Option<&str>, dst_id: ResolutionNodeId| -> Option<NpmRange> {
+            if peer_provider_protected.contains(&dst_id) {
+                return None;
+            }
+            let raw = raw_range?;
+            let &dst_idx = id_to_idx.get(&dst_id)?;
+            let dst_pkg = &union.packages[dst_idx];
+            let ResolverPackage::Npm {
+                name,
+                context: None,
+            } = &dst_pkg.package
+            else {
+                return None;
+            };
+            let candidates = families.get(name.as_str())?;
+            let range = parse_registry_range(raw)?;
+            if range.exact_version_ref().is_some() || range.dist_tag().is_some() {
+                return None;
+            }
+            if is_lock_preferred(name, &dst_pkg.version) {
+                return None;
+            }
+            let has_other_candidate = candidates.iter().any(|(cand_ver, cand_id, cand_idx)| {
+                *cand_id != dst_id
+                    && !union.packages[*cand_idx].optional
+                    && range.satisfies(cand_ver)
+                    && !is_deprecated(name, cand_ver)
+                    && peer_compatible(dst_id, *cand_id)
+            });
+            has_other_candidate.then_some(range)
         };
-        let candidates = families.get(name.as_str())?;
-        let range = parse_registry_range(raw)?;
-        if range.exact_version_ref().is_some() || range.dist_tag().is_some() {
-            return None;
-        }
-        if is_lock_preferred(name, &dst_pkg.version) {
-            return None;
-        }
-        let has_other_candidate = candidates.iter().any(|(cand_ver, cand_id, cand_idx)| {
-            *cand_id != dst_id
-                && !union.packages[*cand_idx].optional
-                && range.satisfies(cand_ver)
-                && !is_deprecated(name, cand_ver)
-                && peer_compatible(dst_id, *cand_id)
-        });
-        has_other_candidate.then_some(range)
-    };
 
     // Step 2: Classify all root and package edges as rigid vs flexible.
     let mut flexible_root_edges: HashMap<String, NpmRange> = HashMap::new();
@@ -899,32 +901,33 @@ fn reconcile_union_versions(
 
     // Step 4: Deterministically choose the highest-semver required alternative
     // for every flexible edge whose current target is NOT independently required.
-    let pick_required_target = |dst_id: ResolutionNodeId, range: &NpmRange| -> Option<(ResolutionNodeId, String)> {
-        if required_nodes.contains(&dst_id) {
-            return None;
-        }
-        let &dst_idx = id_to_idx.get(&dst_id)?;
-        let dst_pkg = &union.packages[dst_idx];
-        let ResolverPackage::Npm {
-            name,
-            context: None,
-        } = &dst_pkg.package
-        else {
-            return None;
+    let pick_required_target =
+        |dst_id: ResolutionNodeId, range: &NpmRange| -> Option<(ResolutionNodeId, String)> {
+            if required_nodes.contains(&dst_id) {
+                return None;
+            }
+            let &dst_idx = id_to_idx.get(&dst_id)?;
+            let dst_pkg = &union.packages[dst_idx];
+            let ResolverPackage::Npm {
+                name,
+                context: None,
+            } = &dst_pkg.package
+            else {
+                return None;
+            };
+            let candidates = families.get(name.as_str())?;
+            // `candidates` is sorted descending by version, so the first match is
+            // the unique highest-semver required non-deprecated candidate.
+            candidates.iter().find_map(|(cand_ver, cand_id, cand_idx)| {
+                (*cand_id != dst_id
+                    && !union.packages[*cand_idx].optional
+                    && required_nodes.contains(cand_id)
+                    && range.satisfies(cand_ver)
+                    && !is_deprecated(name, cand_ver)
+                    && peer_compatible(dst_id, *cand_id))
+                .then(|| (*cand_id, cand_ver.to_string()))
+            })
         };
-        let candidates = families.get(name.as_str())?;
-        // `candidates` is sorted descending by version, so the first match is
-        // the unique highest-semver required non-deprecated candidate.
-        candidates.iter().find_map(|(cand_ver, cand_id, cand_idx)| {
-            (*cand_id != dst_id
-                && !union.packages[*cand_idx].optional
-                && required_nodes.contains(cand_id)
-                && range.satisfies(cand_ver)
-                && !is_deprecated(name, cand_ver)
-                && peer_compatible(dst_id, *cand_id))
-            .then(|| (*cand_id, cand_ver.to_string()))
-        })
-    };
 
     let mut root_rewrites: Vec<(String, ResolutionNodeId, String)> = Vec::new();
     for (local, range) in &flexible_root_edges {
@@ -960,7 +963,10 @@ fn reconcile_union_versions(
                         new_ver: String| {
         map.entry(old_id)
             .and_modify(|slot| {
-                if slot.as_ref().is_some_and(|(existing, _)| *existing != new_id) {
+                if slot
+                    .as_ref()
+                    .is_some_and(|(existing, _)| *existing != new_id)
+                {
                     *slot = None;
                 }
             })
@@ -1046,11 +1052,7 @@ fn reconcile_union_versions(
         }
         // Keep union peer_targets free of dangling pruned node IDs.
         for pkg in &mut union.packages {
-            if pkg
-                .peer_targets
-                .values()
-                .any(|id| !reachable.contains(id))
-            {
+            if pkg.peer_targets.values().any(|id| !reachable.contains(id)) {
                 let mut new_targets = (*pkg.peer_targets).clone();
                 let mut new_peers: Vec<lpm_common::PeerEdge> = pkg.peers.to_vec();
                 let mut dropped_locals: HashSet<String> = HashSet::new();
@@ -1870,13 +1872,12 @@ fn project_importer(
                     ResolvedPackage::empty_peer_targets(),
                 )
             } else if projected_peers.len() == union_pkg.peers.len()
-                && projected_peers
-                    .iter()
-                    .zip(union_pkg.peers.iter())
-                    .all(|((edge, target), union_edge)| {
+                && projected_peers.iter().zip(union_pkg.peers.iter()).all(
+                    |((edge, target), union_edge)| {
                         edge == union_edge
                             && union_pkg.peer_targets.get(&edge.local_name) == Some(target)
-                    })
+                    },
+                )
             {
                 (
                     Arc::clone(&union_pkg.peers),
@@ -1887,12 +1888,11 @@ fn project_importer(
                 .and_then(Option::as_ref)
                 .filter(|(edges, targets)| {
                     projected_peers.len() == edges.len()
-                        && projected_peers
-                            .iter()
-                            .zip(edges.iter())
-                            .all(|((edge, target), cached_edge)| {
+                        && projected_peers.iter().zip(edges.iter()).all(
+                            |((edge, target), cached_edge)| {
                                 edge == cached_edge && targets.get(&edge.local_name) == Some(target)
-                            })
+                            },
+                        )
                 })
             {
                 (Arc::clone(cached_edges), Arc::clone(cached_targets))
@@ -5660,69 +5660,69 @@ mod tests {
 
         let packages = vec![
             ResolvedPackage::from_parts(
-    debug_id,
-    ResolverPackage::npm("debug"),
-    NpmVersion::parse("4.0.0").unwrap(),
-    vec![("ms".to_string(), "2.1.98".to_string())],
-    HashMap::from([("ms".to_string(), local_ms_id)]),
-    HashSet::new(),
-    HashMap::new(),
-    Vec::new(),
-    HashMap::new(),
-    None,
-    None,
-    None,
-    None,
-    false,
-),
+                debug_id,
+                ResolverPackage::npm("debug"),
+                NpmVersion::parse("4.0.0").unwrap(),
+                vec![("ms".to_string(), "2.1.98".to_string())],
+                HashMap::from([("ms".to_string(), local_ms_id)]),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
             ResolvedPackage::from_parts(
-    local_ms_id,
-    ResolverPackage::npm("ms"),
-    NpmVersion::parse("2.1.98").unwrap(),
-    Vec::new(),
-    HashMap::new(),
-    HashSet::new(),
-    HashMap::new(),
-    Vec::new(),
-    HashMap::new(),
-    None,
-    None,
-    None,
-    None,
-    false,
-),
+                local_ms_id,
+                ResolverPackage::npm("ms"),
+                NpmVersion::parse("2.1.98").unwrap(),
+                Vec::new(),
+                HashMap::new(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
             ResolvedPackage::from_parts(
-    peer_consumer_id,
-    ResolverPackage::npm("peer-consumer"),
-    NpmVersion::parse("1.0.0").unwrap(),
-    Vec::new(),
-    HashMap::new(),
-    HashSet::new(),
-    HashMap::new(),
-    Vec::new(),
-    HashMap::new(),
-    None,
-    None,
-    None,
-    None,
-    false,
-),
+                peer_consumer_id,
+                ResolverPackage::npm("peer-consumer"),
+                NpmVersion::parse("1.0.0").unwrap(),
+                Vec::new(),
+                HashMap::new(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
             ResolvedPackage::from_parts(
-    reg_ms_id,
-    ResolverPackage::npm("ms"),
-    NpmVersion::parse("2.1.3").unwrap(),
-    Vec::new(),
-    HashMap::new(),
-    HashSet::new(),
-    HashMap::new(),
-    Vec::new(),
-    HashMap::new(),
-    None,
-    None,
-    None,
-    None,
-    false,
-),
+                reg_ms_id,
+                ResolverPackage::npm("ms"),
+                NpmVersion::parse("2.1.3").unwrap(),
+                Vec::new(),
+                HashMap::new(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
         ];
 
         let cache = Arc::new(HashMap::from([
@@ -5906,10 +5906,30 @@ mod tests {
                     ("metro-config", "0.83.8", config_8),
                 ],
             ),
-            make_pkg(metro_3, "metro", "0.83.3", &[("metro-config", "0.83.3", config_3)]),
-            make_pkg(config_3, "metro-config", "0.83.3", &[("metro", "0.83.3", metro_3)]),
-            make_pkg(metro_8, "metro", "0.83.8", &[("metro-config", "0.83.8", config_8)]),
-            make_pkg(config_8, "metro-config", "0.83.8", &[("metro", "0.83.8", metro_8)]),
+            make_pkg(
+                metro_3,
+                "metro",
+                "0.83.3",
+                &[("metro-config", "0.83.3", config_3)],
+            ),
+            make_pkg(
+                config_3,
+                "metro-config",
+                "0.83.3",
+                &[("metro", "0.83.3", metro_3)],
+            ),
+            make_pkg(
+                metro_8,
+                "metro",
+                "0.83.8",
+                &[("metro-config", "0.83.8", config_8)],
+            ),
+            make_pkg(
+                config_8,
+                "metro-config",
+                "0.83.8",
+                &[("metro", "0.83.8", metro_8)],
+            ),
         ];
 
         let cache = Arc::new(HashMap::from([
@@ -6048,15 +6068,16 @@ mod tests {
         };
 
         // Case 1: deprecated exact pin must NOT pull a fresh flexible edge onto it (#19).
-        let raw_dep_meta: lpm_registry::PackageMetadata = serde_json::from_value(serde_json::json!({
-            "name": "lib",
-            "dist-tags": { "latest": "1.2.0" },
-            "versions": {
-                "1.0.0": { "name": "lib", "version": "1.0.0", "deprecated": "old" },
-                "1.2.0": { "name": "lib", "version": "1.2.0" }
-            }
-        }))
-        .unwrap();
+        let raw_dep_meta: lpm_registry::PackageMetadata =
+            serde_json::from_value(serde_json::json!({
+                "name": "lib",
+                "dist-tags": { "latest": "1.2.0" },
+                "versions": {
+                    "1.0.0": { "name": "lib", "version": "1.0.0", "deprecated": "old" },
+                    "1.2.0": { "name": "lib", "version": "1.2.0" }
+                }
+            }))
+            .unwrap();
         let dep_info = Arc::new(crate::provider::parse_owned_full_metadata_to_cache_info(
             raw_dep_meta,
         ));
@@ -6242,8 +6263,14 @@ mod tests {
 
         let res_a = project(0, &mut parsed_peers_cache, &mut last_peer_bindings);
         let res_b = project(1, &mut parsed_peers_cache, &mut last_peer_bindings);
-        assert!(Arc::ptr_eq(&res_a.packages[0].shared, &res_b.packages[0].shared));
-        assert!(Arc::ptr_eq(&res_a.packages[0].peers, &res_b.packages[0].peers));
+        assert!(Arc::ptr_eq(
+            &res_a.packages[0].shared,
+            &res_b.packages[0].shared
+        ));
+        assert!(Arc::ptr_eq(
+            &res_a.packages[0].peers,
+            &res_b.packages[0].peers
+        ));
         assert!(Arc::ptr_eq(
             &res_a.packages[0].peer_targets,
             &res_b.packages[0].peer_targets
@@ -6482,17 +6509,20 @@ mod tests {
         let mut union_anc = ResolveResult {
             packages: vec![
                 make_pkg(wrap_old, "wrapper", "1.0.0", &[], false),
-                make_pkg(wrap_new, "wrapper", "1.9.0", &[("runtime", "2.0.0", rt_v2)], false),
+                make_pkg(
+                    wrap_new,
+                    "wrapper",
+                    "1.9.0",
+                    &[("runtime", "2.0.0", rt_v2)],
+                    false,
+                ),
                 make_pkg(rt_v2, "runtime", "2.0.0", &[], false),
                 make_pkg(plugin_v2, "plugin", "1.0.0", &[], false),
             ],
             cache: Arc::new(HashMap::from([
                 (
                     CanonicalKey::npm("wrapper"),
-                    cached_package(&[
-                        ("1.0.0", &[], &[]),
-                        ("1.9.0", &[("runtime", "2.0.0")], &[]),
-                    ]),
+                    cached_package(&[("1.0.0", &[], &[]), ("1.9.0", &[("runtime", "2.0.0")], &[])]),
                 ),
                 (
                     CanonicalKey::npm("runtime"),

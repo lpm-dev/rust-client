@@ -4199,10 +4199,10 @@ impl Store {
                 if os_junk_only {
                     strip_root_os_junk_files(&pkg_dir);
                 } else {
-                    let restored_trusted = trust_restored_store_enabled(
-                        self.object_integrity_policy,
-                    ) && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
-                        == Some(actual_metadata.metadata_no_ctime.as_str());
+                    let restored_trusted =
+                        trust_restored_store_enabled(self.object_integrity_policy)
+                            && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
+                                == Some(actual_metadata.metadata_no_ctime.as_str());
                     if restored_trusted {
                         record.tree_snapshot.reset_to_strict_metadata(
                             actual_metadata.metadata,
@@ -4579,7 +4579,9 @@ impl Store {
                             &adopted_dir,
                             record.tree_snapshot.content_schema(),
                         )
-                        .is_ok_and(|actual| actual.content == record.tree_snapshot.content_integrity)
+                        .is_ok_and(|actual| {
+                            actual.content == record.tree_snapshot.content_integrity
+                        })
                     } else {
                         false
                     }

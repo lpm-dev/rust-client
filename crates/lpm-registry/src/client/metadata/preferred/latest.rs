@@ -225,7 +225,11 @@ impl RegistryClient {
                     }
                     Selection::CompleteHistory => {
                         let mut fetched = self
-                            .get_npm_metadata_direct_inner(name, MetadataCachePolicy::UseFresh, access)
+                            .get_npm_metadata_direct_inner(
+                                name,
+                                MetadataCachePolicy::UseFresh,
+                                access,
+                            )
                             .await?;
                         self.invalidate_metadata_cache_key(
                             &self.npm_preferred_metadata_cache_key(name, access),
@@ -345,13 +349,15 @@ impl RegistryClient {
         timings.cache_read_ms += started.elapsed().as_millis();
         match probe {
             PreferenceProbe::Hit(preference) => {
-                return Ok(match select_preference(name, preference, range_raw, &accepts) {
-                    Selection::Ready(selected) => {
-                        timings.cache_hit = true;
-                        Some(selected.with_timings(timings))
-                    }
-                    Selection::CompleteHistory | Selection::History => None,
-                });
+                return Ok(
+                    match select_preference(name, preference, range_raw, &accepts) {
+                        Selection::Ready(selected) => {
+                            timings.cache_hit = true;
+                            Some(selected.with_timings(timings))
+                        }
+                        Selection::CompleteHistory | Selection::History => None,
+                    },
+                );
             }
             PreferenceProbe::Miss {
                 has_stale_complete_validator,
@@ -608,12 +614,7 @@ impl RegistryClient {
                             CachedResolution::Document { value, source } => {
                                 if batch_metadata_entry_matches_name(&target_name, &value.0) {
                                     return PreferenceProbe::Hit(Preference::History(Box::new(
-                                        CachedHistory::document(
-                                            value.0,
-                                            true,
-                                            Vec::new(),
-                                            source,
-                                        ),
+                                        CachedHistory::document(value.0, true, Vec::new(), source),
                                     )));
                                 }
                             }

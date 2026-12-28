@@ -455,9 +455,7 @@ impl WorkspaceLockfileCoordinator {
         }
         let existing = (!union.as_lockfile().importers.is_empty()).then_some(union);
         let mut fixed_point_already_verified = false;
-        if !migration_pending
-            && let Some(existing_union) = existing.as_ref()
-        {
+        if !migration_pending && let Some(existing_union) = existing.as_ref() {
             if lpm_lockfile::verify_frozen_fixed_point_for_layout(
                 existing_union.as_lockfile(),
                 Some(true),

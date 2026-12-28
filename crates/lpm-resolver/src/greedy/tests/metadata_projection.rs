@@ -180,13 +180,21 @@ async fn stored_projections_resolve_to_the_manifests_their_documents_parse_to() 
     assert_eq!(discard_cached_documents(cache.path()), 1);
 
     let sliced_v1 = fetch(&client, "^1.0.0").await;
-    assert!(sliced_v1.info.contains_version(&NpmVersion::parse("1.159.0").unwrap()));
+    assert!(
+        sliced_v1
+            .info
+            .contains_version(&NpmVersion::parse("1.159.0").unwrap())
+    );
     assert!(!sliced_v1.info.versions_complete);
     client.flush_pending_cache_writes().await;
 
     // A second different range must still read from the complete on-disk `.projection`
     // without network traffic (proving partial slice did not overwrite it).
     let sliced_v2 = fetch(&client, "^2.0.0").await;
-    assert!(sliced_v2.info.contains_version(&NpmVersion::parse("2.0.0").unwrap()));
+    assert!(
+        sliced_v2
+            .info
+            .contains_version(&NpmVersion::parse("2.0.0").unwrap())
+    );
     server.verify().await;
 }

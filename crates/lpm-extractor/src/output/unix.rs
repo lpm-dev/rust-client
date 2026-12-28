@@ -250,14 +250,8 @@ fn dir_may_have_posix_default_acl(dir: &File) -> bool {
         File::from_raw_fd(ro_fd)
     };
     // SAFETY: `ro_file` is a valid open `O_RDONLY` directory fd and `NAME` is NUL-terminated.
-    let res = unsafe {
-        libc::fgetxattr(
-            ro_file.as_raw_fd(),
-            NAME.as_ptr(),
-            std::ptr::null_mut(),
-            0,
-        )
-    };
+    let res =
+        unsafe { libc::fgetxattr(ro_file.as_raw_fd(), NAME.as_ptr(), std::ptr::null_mut(), 0) };
     if res >= 0 {
         return true;
     }

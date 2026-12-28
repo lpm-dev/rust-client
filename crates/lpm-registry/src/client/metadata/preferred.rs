@@ -91,7 +91,12 @@ pub(super) fn read_stale_preferred_coverage_from_entry(
                     .is_some_and(|version| !version.is_deprecated())
             })
             .cloned();
-        let covered_ranges = if header.metadata.versions.values().any(|v| !v.is_deprecated()) {
+        let covered_ranges = if header
+            .metadata
+            .versions
+            .values()
+            .any(|v| !v.is_deprecated())
+        {
             header.covered_ranges
         } else {
             Vec::new()
@@ -2134,8 +2139,7 @@ mod tests {
     #[test]
     fn preferred_projection_preserves_latest_preference_and_newest_stable_summary() {
         let body = br#"{"name":"pkg","versions":{"1.0.0":{"name":"pkg","version":"1.0.0"},"2.0.0":false,"3.0.0":{"name":"pkg","version":"3.0.0"},"4.0.0-beta.1":42},"dist-tags":{"latest":"1.0.0"}}"#;
-        let selected =
-            parse_preferred(body, "pkg", None, &|version| version == "1.0.0").unwrap();
+        let selected = parse_preferred(body, "pkg", None, &|version| version == "1.0.0").unwrap();
         assert!(!selected.versions_complete);
         assert_eq!(selected.metadata.versions.len(), 2);
         assert!(selected.metadata.versions.contains_key("1.0.0"));
@@ -3539,7 +3543,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn selective_raw_body_stash_serves_second_range_with_one_http_get_and_honors_invalidation() {
+    async fn selective_raw_body_stash_serves_second_range_with_one_http_get_and_honors_invalidation()
+     {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 

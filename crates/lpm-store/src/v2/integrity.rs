@@ -356,11 +356,7 @@ impl TreeSnapshot {
         )
     }
 
-    pub(crate) fn reset_to_strict_metadata(
-        &mut self,
-        metadata: String,
-        metadata_no_ctime: String,
-    ) {
+    pub(crate) fn reset_to_strict_metadata(&mut self, metadata: String, metadata_no_ctime: String) {
         self.metadata_integrity = metadata;
         self.metadata_integrity_no_ctime = Some(metadata_no_ctime);
         self.metadata_basis = MetadataBasis::Strict;

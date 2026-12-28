@@ -731,11 +731,9 @@ pub(super) async fn fetch_preferred_metadata_for_resolver(
         .await?;
     }
     if !versions_complete {
-        if info
-            .latest_version
-            .as_ref()
-            .is_some_and(|latest| info.contains_version(latest) && !info.is_version_deprecated(latest))
-        {
+        if info.latest_version.as_ref().is_some_and(|latest| {
+            info.contains_version(latest) && !info.is_version_deprecated(latest)
+        }) {
             info.preferred_latest = info.latest_version.clone();
         }
         if range.dist_tag().is_none()

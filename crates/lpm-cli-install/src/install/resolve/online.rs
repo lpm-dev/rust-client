@@ -868,8 +868,9 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             for sdep in sdeps {
                                 if sdep.role == SourceDepRole::Peer {
                                     external_peer_providers.insert(sdep.local_name.clone());
-                                    if let Ok(lpm_resolver::Specifier::NpmAlias { target, .. }) =
-                                        lpm_resolver::Specifier::parse(&sdep.raw_spec)
+                                    if let Ok(lpm_resolver::Specifier::NpmAlias {
+                                        target, ..
+                                    }) = lpm_resolver::Specifier::parse(&sdep.raw_spec)
                                     {
                                         external_peer_providers.insert(target);
                                     }

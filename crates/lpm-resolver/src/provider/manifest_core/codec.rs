@@ -433,7 +433,10 @@ fn parse_signature_record(slice: &[u8], string_count: usize) -> Option<Signature
     let mut reader = Reader(slice);
     let keyid = reader.optional_id(string_count)?;
     let sig = reader.optional_id(string_count)?;
-    reader.0.is_empty().then_some(SignatureRecord { keyid, sig })
+    reader
+        .0
+        .is_empty()
+        .then_some(SignatureRecord { keyid, sig })
 }
 
 struct CoreStringReader<'a> {
@@ -486,8 +489,10 @@ impl<'a> CoreStringReader<'a> {
             return None;
         }
         let mut text_bytes = vec![0u8; len as usize];
-        self.source
-            .read_exact_at(self.data_offset.checked_add(u64::from(start))?, &mut text_bytes)?;
+        self.source.read_exact_at(
+            self.data_offset.checked_add(u64::from(start))?,
+            &mut text_bytes,
+        )?;
         String::from_utf8(text_bytes).ok()
     }
 }
@@ -498,8 +503,11 @@ fn read_version_text_at(
     strings: &CoreStringReader<'_>,
     version_id: usize,
 ) -> Option<String> {
-    let rec_off = u64::from(dir.sections[SEC_VERSION_RECORDS].offset)
-        .checked_add(u64::try_from(version_id).ok()?.checked_mul(VERSION_RECORD_STRIDE as u64)?)?;
+    let rec_off = u64::from(dir.sections[SEC_VERSION_RECORDS].offset).checked_add(
+        u64::try_from(version_id)
+            .ok()?
+            .checked_mul(VERSION_RECORD_STRIDE as u64)?,
+    )?;
     let mut id_buf = [0u8; 4];
     source.read_exact_at(rec_off, &mut id_buf)?;
     let raw_id = u32::from_le_bytes(id_buf);
@@ -817,8 +825,11 @@ fn materialize_sparse_v8(
         any_release |= (entry.flags & VFLAG_HAS_RELEASE) != 0;
         any_trust |= (entry.flags & VFLAG_HAS_TRUST) != 0;
 
-        let rec_off = u64::from(dir.sections[SEC_VERSION_RECORDS].offset)
-            .checked_add(u64::try_from(old_id).ok()?.checked_mul(VERSION_RECORD_STRIDE as u64)?)?;
+        let rec_off = u64::from(dir.sections[SEC_VERSION_RECORDS].offset).checked_add(
+            u64::try_from(old_id)
+                .ok()?
+                .checked_mul(VERSION_RECORD_STRIDE as u64)?,
+        )?;
         let mut rec_buf = [0u8; VERSION_RECORD_STRIDE];
         source.read_exact_at(rec_off, &mut rec_buf)?;
         let old_rec = parse_version_record(
@@ -842,7 +853,10 @@ fn materialize_sparse_v8(
         } else {
             NpmVersion::parse(&text_str).ok()?
         };
-        if versions.last().is_some_and(|newer| *newer <= parsed_version) {
+        if versions
+            .last()
+            .is_some_and(|newer| *newer <= parsed_version)
+        {
             return None;
         }
         let new_text = intern_old(old_rec.text)?;
@@ -1059,7 +1073,10 @@ fn filter_release_overlay(full: &ReleaseOverlay, chosen_ids: &[usize]) -> Option
     let max_bytes = full.strings.data.len() as u64;
     let mut records = Vec::new();
     for (new_idx, &old_id) in chosen_ids.iter().enumerate() {
-        if let Ok(pos) = full.records.binary_search_by_key(&(old_id as u32), |r| r.version) {
+        if let Ok(pos) = full
+            .records
+            .binary_search_by_key(&(old_id as u32), |r| r.version)
+        {
             let old = full.records[pos];
             let published_at = if let Some(&mapped) = id_remap.get(&old.published_at) {
                 mapped
@@ -1086,7 +1103,10 @@ fn filter_release_overlay(full: &ReleaseOverlay, chosen_ids: &[usize]) -> Option
     })
 }
 
-fn filter_platform_overlay(full: &PlatformOverlay, chosen_ids: &[usize]) -> Option<PlatformOverlay> {
+fn filter_platform_overlay(
+    full: &PlatformOverlay,
+    chosen_ids: &[usize],
+) -> Option<PlatformOverlay> {
     let mut strings = StringPoolBuilder::default();
     let mut id_remap: HashMap<StringId, StringId> = HashMap::new();
     let mut copied_bytes: u64 = 0;
@@ -1095,7 +1115,10 @@ fn filter_platform_overlay(full: &PlatformOverlay, chosen_ids: &[usize]) -> Opti
     let mut values = Vec::new();
     let mut records = Vec::new();
     for (new_idx, &old_id) in chosen_ids.iter().enumerate() {
-        if let Ok(pos) = full.records.binary_search_by_key(&(old_id as u32), |r| r.version) {
+        if let Ok(pos) = full
+            .records
+            .binary_search_by_key(&(old_id as u32), |r| r.version)
+        {
             let old = full.records[pos];
             let mut copy_span = |span: RecordSpan| -> Option<RecordSpan> {
                 let start = u32::try_from(values.len()).ok()?;
@@ -1235,9 +1258,7 @@ fn decode_core_strings(bytes: &[u8]) -> Option<StringPool> {
         let start = u32::from_le_bytes(chunk[0..4].try_into().ok()?);
         let len = u32::from_le_bytes(chunk[4..8].try_into().ok()?);
         let end = (start as usize).checked_add(len as usize)?;
-        if end > data.len()
-            || !data.is_char_boundary(start as usize)
-            || !data.is_char_boundary(end)
+        if end > data.len() || !data.is_char_boundary(start as usize) || !data.is_char_boundary(end)
         {
             return None;
         }
@@ -1447,14 +1468,16 @@ impl CachedPackageInfo {
         out.resize(base_len + HEADER_BYTES, 0);
 
         let mut dir = [SectionSpan { offset: 0, len: 0 }; SECTION_COUNT];
-        let record_section =
-            |out: &mut Vec<u8>, dir: &mut [SectionSpan; SECTION_COUNT], sec: usize, start: usize| {
-                let offset = u32::try_from(start - base_len)
-                    .expect("snapshot section offset bounded by u32");
-                let len = u32::try_from(out.len() - start)
-                    .expect("snapshot section length bounded by u32");
-                dir[sec] = SectionSpan { offset, len };
-            };
+        let record_section = |out: &mut Vec<u8>,
+                              dir: &mut [SectionSpan; SECTION_COUNT],
+                              sec: usize,
+                              start: usize| {
+            let offset =
+                u32::try_from(start - base_len).expect("snapshot section offset bounded by u32");
+            let len =
+                u32::try_from(out.len() - start).expect("snapshot section length bounded by u32");
+            dir[sec] = SectionSpan { offset, len };
+        };
 
         // Section 0: Metadata Header
         let s0 = out.len();
@@ -2106,15 +2129,28 @@ mod tests {
             range: NpmRange::parse("^5.22.0").unwrap(),
             prefer_lowest: false,
         };
-        let (sliced, is_partial) = decode_v8_with_query_min_bytes(&source, &range_query, 0).unwrap();
+        let (sliced, is_partial) =
+            decode_v8_with_query_min_bytes(&source, &range_query, 0).unwrap();
         assert!(is_partial);
         assert!(!sliced.info.versions_complete);
         assert!(sliced.info.covered_ranges.contains("^5.22.0"));
         // Selected 5.22.0 (skipping deprecated 5.22.1) + non-deprecated latest 7.0.0.
         assert_eq!(sliced.info.versions.len(), 2);
-        assert!(sliced.info.contains_version(&NpmVersion::parse("5.22.0").unwrap()));
-        assert!(sliced.info.contains_version(&NpmVersion::parse("7.0.0").unwrap()));
-        assert!(!sliced.info.contains_version(&NpmVersion::parse("5.22.1").unwrap()));
+        assert!(
+            sliced
+                .info
+                .contains_version(&NpmVersion::parse("5.22.0").unwrap())
+        );
+        assert!(
+            sliced
+                .info
+                .contains_version(&NpmVersion::parse("7.0.0").unwrap())
+        );
+        assert!(
+            !sliced
+                .info
+                .contains_version(&NpmVersion::parse("5.22.1").unwrap())
+        );
         assert!(sliced.info.has_platform_metadata());
 
         // Exact query for deprecated 5.22.1 preserves deprecation flag.
@@ -2218,7 +2254,10 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(!dep_partial, "deprecated in-range latest must fall back to full decode");
+        assert!(
+            !dep_partial,
+            "deprecated in-range latest must fall back to full decode"
+        );
         assert!(dep_proj.info.versions_complete);
 
         // Multiple versions sharing identical interned platform tokens (`os: ["linux"]`,

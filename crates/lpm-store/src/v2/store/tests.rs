@@ -14916,6 +14916,7 @@ fn source_policy_readonly_hardlink_writes_structural_window_snapshot_and_verifie
         ),
     ]);
 
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (extracted, sri, _) = store
         .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
         .unwrap();
@@ -14978,6 +14979,7 @@ fn structural_window_rejects_same_length_tamper_extra_removed_symlink_and_invali
         ("package.json", br#"{"name":"sw-tamper","version":"1.0.0"}"#),
         ("lib/index.js", orig),
     ]);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (extracted, sri, _) = store
         .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
         .unwrap();
@@ -15173,14 +15175,15 @@ fn structural_window_disables_fused_cold_extract_and_validates_strict_invariants
         ("package.json", br#"{"name":"mode-pkg","version":"1.0.0"}"#),
         ("lib/index.js", b"module.exports = 1;\n"),
     ]);
+    #[cfg_attr(not(unix), allow(unused_variables))]
     let (extracted, sri, _) = store
         .extract_object_from_bytes_with_policy(&tgz, None, ObjectIntegrityPolicy::Source)
         .unwrap();
-    let seg = extracted.path.file_name().unwrap().to_str().unwrap();
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
+        let seg = extracted.path.file_name().unwrap().to_str().unwrap();
         // World-writable directory fails closed.
         let lib_dir = extracted.path.join("lib");
         std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
@@ -15200,8 +15203,11 @@ fn structural_window_disables_fused_cold_extract_and_validates_strict_invariants
             .unwrap()
             .permissions()
             .mode();
-        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(orig_mode | 0o001))
-            .unwrap();
+        std::fs::set_permissions(
+            &index_js,
+            std::fs::Permissions::from_mode(orig_mode | 0o001),
+        )
+        .unwrap();
         assert!(
             store
                 .verify_object_dir_deep(&extracted.path, seg)
