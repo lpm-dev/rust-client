@@ -1509,12 +1509,12 @@ impl Store {
     ) -> (bool, u64) {
         #[cfg(unix)]
         {
-            if has_local_source_sentinel(object_dir) {
-                return (false, 0);
-            }
             let Some(preclones) = self.link_preclones() else {
                 return (false, 0);
             };
+            if has_local_source_sentinel(object_dir) {
+                return (false, 0);
+            }
             let (Some(taken), wait_ns) = preclones.take(object_dir) else {
                 return (false, 0);
             };
@@ -3832,7 +3832,9 @@ impl Store {
             None => (read_tree_snapshot(link_dir), false),
         };
         if clone_trust.non_racy_guard
+            && record.tree_snapshot.metadata_basis == MetadataBasis::Strict
             && let Some(snapshot) = snapshot_opt
+            && snapshot.metadata_basis == MetadataBasis::Strict
             && snapshot.metadata_integrity == record.tree_snapshot.metadata_integrity
             && let Some(recorded_guard) = snapshot.shallow_guard()
             && let Some(current_guard) = read_shallow_package_guard(adopted)
@@ -3871,6 +3873,16 @@ impl Store {
             }
             return true;
         }
+        if record.tree_snapshot.metadata_basis == MetadataBasis::StructuralWindow {
+            if verify_structural_window_record(adopted, record, policy, true).unwrap_or(false) {
+                return true;
+            }
+            let lock = self.acquire_build_entry_read_lock_or_readonly(adopted_key_digest);
+            if !super::integrity::is_real_directory(object_dir) && matches!(lock, Ok(Some(_))) {
+                remove_object_record_best_effort(object_dir);
+            }
+            return false;
+        }
         let Ok(actual) = compute_tree_metadata_integrities(adopted) else {
             return false;
         };
@@ -3896,9 +3908,9 @@ impl Store {
             if let Ok(actual_tree) = compute_object_tree_integrities_for_schema(adopted, schema)
                 && actual_tree.content == record.tree_snapshot.content_integrity
             {
-                record.tree_snapshot.metadata_integrity = actual_tree.metadata;
-                record.tree_snapshot.metadata_integrity_no_ctime =
-                    Some(actual_tree.metadata_no_ctime);
+                record
+                    .tree_snapshot
+                    .reset_to_strict_metadata(actual_tree.metadata, actual_tree.metadata_no_ctime);
                 let _ = replace_object_record(object_dir, record);
                 return true;
             }
@@ -4166,41 +4178,59 @@ impl Store {
         };
         // Verify the adopted link directory has not been tampered with before
         // promoting it back into `objects/<segment>`.
-        let actual_metadata = compute_tree_metadata_integrities(&pkg_dir)?;
-        if actual_metadata.metadata != record.tree_snapshot.metadata_integrity {
-            let os_junk_only =
-                super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(&pkg_dir)
-                    .is_ok_and(|clean| clean == record.tree_snapshot.metadata_integrity);
-            if os_junk_only {
-                strip_root_os_junk_files(&pkg_dir);
-            } else {
-                let restored_trusted = trust_restored_store_enabled(self.object_integrity_policy)
-                    && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
-                        == Some(actual_metadata.metadata_no_ctime.as_str());
-                if restored_trusted {
-                    record.tree_snapshot.metadata_integrity = actual_metadata.metadata;
-                    record.tree_snapshot.metadata_integrity_no_ctime =
-                        Some(actual_metadata.metadata_no_ctime);
+        if record.tree_snapshot.metadata_basis == MetadataBasis::StructuralWindow {
+            if !verify_structural_window_record(
+                &pkg_dir,
+                &record,
+                self.object_integrity_policy,
+                true,
+            )? {
+                return Err(LpmError::Store(format!(
+                    "cache prune: refusing to promote unverifiable adopted object at {}",
+                    pkg_dir.display()
+                )));
+            }
+        } else {
+            let actual_metadata = compute_tree_metadata_integrities(&pkg_dir)?;
+            if actual_metadata.metadata != record.tree_snapshot.metadata_integrity {
+                let os_junk_only =
+                    super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(&pkg_dir)
+                        .is_ok_and(|clean| clean == record.tree_snapshot.metadata_integrity);
+                if os_junk_only {
+                    strip_root_os_junk_files(&pkg_dir);
                 } else {
-                    let has_tree_content_baseline = record.tree_snapshot.content_integrity
-                        != source_object_integrity(&record.source_sri);
-                    if !has_tree_content_baseline {
-                        return Err(LpmError::Store(format!(
-                            "cache prune: refusing to promote unverifiable adopted object at {}",
-                            pkg_dir.display()
-                        )));
+                    let restored_trusted =
+                        trust_restored_store_enabled(self.object_integrity_policy)
+                            && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
+                                == Some(actual_metadata.metadata_no_ctime.as_str());
+                    if restored_trusted {
+                        record.tree_snapshot.reset_to_strict_metadata(
+                            actual_metadata.metadata,
+                            actual_metadata.metadata_no_ctime,
+                        );
+                    } else {
+                        let has_tree_content_baseline = record.tree_snapshot.content_integrity
+                            != source_object_integrity(&record.source_sri);
+                        if !has_tree_content_baseline {
+                            return Err(LpmError::Store(format!(
+                                "cache prune: refusing to promote unverifiable adopted object at {}",
+                                pkg_dir.display()
+                            )));
+                        }
+                        let schema = record.tree_snapshot.content_schema();
+                        let actual_tree =
+                            compute_object_tree_integrities_for_schema(&pkg_dir, schema)?;
+                        if actual_tree.content != record.tree_snapshot.content_integrity {
+                            return Err(LpmError::Store(format!(
+                                "cache prune: refusing to promote tampered adopted object at {}",
+                                pkg_dir.display()
+                            )));
+                        }
+                        record.tree_snapshot.reset_to_strict_metadata(
+                            actual_tree.metadata,
+                            actual_tree.metadata_no_ctime,
+                        );
                     }
-                    let schema = record.tree_snapshot.content_schema();
-                    let actual_tree = compute_object_tree_integrities_for_schema(&pkg_dir, schema)?;
-                    if actual_tree.content != record.tree_snapshot.content_integrity {
-                        return Err(LpmError::Store(format!(
-                            "cache prune: refusing to promote tampered adopted object at {}",
-                            pkg_dir.display()
-                        )));
-                    }
-                    record.tree_snapshot.metadata_integrity = actual_tree.metadata;
-                    record.tree_snapshot.metadata_integrity_no_ctime =
-                        Some(actual_tree.metadata_no_ctime);
                 }
             }
         }
@@ -4250,9 +4280,10 @@ impl Store {
                         canonical.display()
                     )));
                 }
-                record.tree_snapshot.metadata_integrity = promoted_meta.metadata;
-                record.tree_snapshot.metadata_integrity_no_ctime =
-                    Some(promoted_meta.metadata_no_ctime);
+                record.tree_snapshot.reset_to_strict_metadata(
+                    promoted_meta.metadata,
+                    promoted_meta.metadata_no_ctime,
+                );
             }
             Err(e) => {
                 return Err(LpmError::Store(format!(
@@ -4528,23 +4559,32 @@ impl Store {
                 if matches!(policy, ObjectIntegrityPolicy::Tree) && !has_tree_baseline {
                     return Ok(false);
                 }
-                let Ok(actual_meta) = compute_tree_metadata_integrities(&adopted_dir) else {
-                    return Ok(false);
-                };
-                let valid = if actual_meta.metadata == record.tree_snapshot.metadata_integrity
-                    || (trust_restored_store_enabled(policy)
-                        && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
-                            == Some(actual_meta.metadata_no_ctime.as_str()))
+                let valid = if record.tree_snapshot.metadata_basis
+                    == MetadataBasis::StructuralWindow
                 {
-                    true
-                } else if has_tree_baseline {
-                    compute_object_tree_integrities_for_schema(
-                        &adopted_dir,
-                        record.tree_snapshot.content_schema(),
-                    )
-                    .is_ok_and(|actual| actual.content == record.tree_snapshot.content_integrity)
+                    verify_structural_window_record(&adopted_dir, &record, policy, false)
+                        .unwrap_or(false)
                 } else {
-                    false
+                    let Ok(actual_meta) = compute_tree_metadata_integrities(&adopted_dir) else {
+                        return Ok(false);
+                    };
+                    if actual_meta.metadata == record.tree_snapshot.metadata_integrity
+                        || (trust_restored_store_enabled(policy)
+                            && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
+                                == Some(actual_meta.metadata_no_ctime.as_str()))
+                    {
+                        true
+                    } else if has_tree_baseline {
+                        compute_object_tree_integrities_for_schema(
+                            &adopted_dir,
+                            record.tree_snapshot.content_schema(),
+                        )
+                        .is_ok_and(|actual| {
+                            actual.content == record.tree_snapshot.content_integrity
+                        })
+                    } else {
+                        false
+                    }
                 };
                 if !valid {
                     return Ok(false);
@@ -4902,18 +4942,26 @@ impl Store {
         }
         let promote_tmp = tmp_sibling(object_dir);
         let _ = lpm_common::remove_path_entry(&promote_tmp);
-        if materialize_into_with_integrity(
+        let promoted_meta = match materialize_into_with_integrity(
             adopted_dir,
             &promote_tmp,
             false,
             false,
             !self.uses_serialized_volume_metadata(),
-        )
-        .is_err()
-        {
-            let _ = lpm_common::remove_path_entry(&promote_tmp);
-            return false;
-        }
+        ) {
+            Ok(Some(digests)) => digests,
+            Ok(None) => match compute_tree_metadata_integrities(&promote_tmp) {
+                Ok(digests) => digests,
+                Err(_) => {
+                    let _ = lpm_common::remove_path_entry(&promote_tmp);
+                    return false;
+                }
+            },
+            Err(_) => {
+                let _ = lpm_common::remove_path_entry(&promote_tmp);
+                return false;
+            }
+        };
         match rename_entry_with_retry(&promote_tmp, object_dir, &[5, 15, 50, 150]) {
             Ok(()) => {
                 self.warm_index
@@ -4925,6 +4973,10 @@ impl Store {
                 restored.adopted_link_pkg_dir = None;
                 restored.adopted_link_graph_key_digest = None;
                 restored.clean_package_root = false;
+                restored.tree_snapshot.reset_to_strict_metadata(
+                    promoted_meta.metadata,
+                    promoted_meta.metadata_no_ctime,
+                );
                 let _ = replace_object_record(object_dir, &restored);
                 true
             }
@@ -5489,6 +5541,7 @@ impl Store {
     /// per-package spec checks).
     pub fn fused_cold_extract_supported(&self) -> bool {
         !self.force_reverify
+            && !self.readonly_hardlink_objects
             && self.uses_direct_link_rename()
             && self.file_cas.is_none()
             && self.object_integrity_policy == ObjectIntegrityPolicy::Source
@@ -5847,6 +5900,7 @@ impl Store {
                         content_schema: staged.integrities.content_schema,
                     },
                     clone_preserved: None,
+                    structural_window: None,
                     readonly_files: false,
                     clean_package_root: false,
                     root_package_json: staged.root_package_json,
@@ -6485,12 +6539,19 @@ impl Store {
         let use_read_only_hardlink_objects = false;
         let compute_entry_digests =
             self.file_cas.is_some() || policy != ObjectIntegrityPolicy::Source;
+        let use_lazy_structural_snapshot = self.file_cas.is_none()
+            && policy == ObjectIntegrityPolicy::Source
+            && self.readonly_hardlink_objects
+            && !self.force_reverify;
+        let needs_source_stamp = compute_entry_digests || !use_lazy_structural_snapshot;
+        let wall_before_extract_nanos = populate_window_start_nanos();
         let extract_result = lpm_extractor::with_read_only_file_mode(
             use_read_only_hardlink_objects,
             || {
-                if !source_analysis_enabled {
-                    let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
-                    match &mut tarball_input {
+                lpm_extractor::with_source_stamp_collection(needs_source_stamp, || {
+                    if !source_analysis_enabled {
+                        let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
+                        match &mut tarball_input {
                 TarballInput::Bytes(bytes) => {
                     lpm_extractor::extract_tarball_private_staging_with_digest_mode(
                         bytes,
@@ -6558,9 +6619,9 @@ impl Store {
                     cancel_input,
                 ),
             }
-                } else {
-                    let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
-                    match &mut tarball_input {
+                    } else {
+                        let pipeline_file = matches!(&tarball_input, TarballInput::File(reader) if file_takes_pipelined_decoder(reader));
+                        match &mut tarball_input {
                 TarballInput::Bytes(bytes) => {
                     lpm_extractor::extract_tarball_private_staging_with_in_memory_inspector_and_digest_mode(
                         bytes,
@@ -6644,7 +6705,8 @@ impl Store {
                     cancel_input,
                 ),
             }
-                }
+                    }
+                })
             },
         );
         let mut extracted = match extract_result {
@@ -6739,7 +6801,83 @@ impl Store {
         let source_content_override = (!compute_entry_digests)
             .then(|| effective_source_sri.map(source_object_integrity))
             .flatten();
-        let recorded_integrities = (self.file_cas.is_none()
+        let lazy_structural_digests = if use_lazy_structural_snapshot
+            && extracted.directories.is_none()
+            && let Some(source_content) = source_content_override.as_ref()
+        {
+            #[cfg(unix)]
+            let touch_ok = touch_dir_now_nofollow(tmp_dir);
+            #[cfg(windows)]
+            let touch_ok = super::fs_util::windows_copy::dir_is_local_ntfs(tmp_dir);
+            #[cfg(not(any(unix, windows)))]
+            let touch_ok = false;
+            let wall_after_extract_nanos = super::integrity::now_nanos();
+            let fs_start = extracted.root_created_at_nanos;
+            let fs_end = if touch_ok {
+                std::fs::symlink_metadata(tmp_dir).ok().and_then(|meta| {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .and_then(|d| i128::try_from(d.as_nanos()).ok());
+                    #[cfg(unix)]
+                    let ctime = {
+                        use std::os::unix::fs::MetadataExt as _;
+                        i128::from(meta.ctime())
+                            .checked_mul(1_000_000_000)?
+                            .checked_add(i128::from(meta.ctime_nsec()))
+                    };
+                    #[cfg(not(unix))]
+                    let ctime: Option<i128> = None;
+                    match (mtime, ctime) {
+                        (Some(m), Some(c)) => Some(m.max(c)),
+                        (Some(m), None) => Some(m),
+                        (None, Some(c)) => Some(c),
+                        (None, None) => None,
+                    }
+                })
+            } else {
+                None
+            };
+            let clock_sane = touch_ok
+                && fs_start.zip(fs_end).is_some_and(|(start, end)| {
+                    #[cfg(unix)]
+                    let end_skew_ok = (end - wall_after_extract_nanos).abs() <= 1_000_000_000;
+                    #[cfg(not(unix))]
+                    let end_skew_ok = end <= wall_after_extract_nanos + 1_000_000_000;
+                    end >= start
+                        && wall_after_extract_nanos >= wall_before_extract_nanos
+                        && (start - wall_before_extract_nanos).abs() <= 1_000_000_000
+                        && end_skew_ok
+                });
+            if clock_sane
+                && let (Some(fs_start), Some(fs_end)) = (fs_start, fs_end)
+                && let Some((structural_digest, stats)) =
+                    super::tree_hash::extracted_tree_structural_digest(
+                        &extracted,
+                        use_read_only_hardlink_objects,
+                    )
+            {
+                let window_start = wall_before_extract_nanos.min(fs_start);
+                let window_end = wall_after_extract_nanos.max(fs_end);
+                (window_start <= window_end).then_some((
+                    TreeIntegrities {
+                        content: source_content.clone(),
+                        metadata: structural_digest,
+                        metadata_no_ctime: String::new(),
+                        stats,
+                        content_schema: TreeContentSchema::SequentialV1,
+                    },
+                    (window_start, window_end),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let recorded_integrities = (lazy_structural_digests.is_none()
+            && self.file_cas.is_none()
             && (compute_entry_digests || source_content_override.is_some()))
         .then(|| {
             extracted_tree_integrities_with_source_content(
@@ -6752,20 +6890,30 @@ impl Store {
         let clean_package_root = self.file_cas.is_none() && !source_analysis_enabled;
         let root_package_json = extracted.root_package_json;
         let has_root_binding_gyp = Some(extracted.has_root_binding_gyp);
-        let streamed_integrities = match recorded_integrities {
-            Some((integrities, clone_preserved)) => Ok(StagedTreeDigests {
+        let streamed_integrities = match (lazy_structural_digests, recorded_integrities) {
+            (Some((integrities, window)), _) => Ok(StagedTreeDigests {
                 integrities,
-                clone_preserved,
+                clone_preserved: None,
+                structural_window: Some(window),
                 readonly_files: use_read_only_hardlink_objects,
                 clean_package_root,
                 root_package_json,
                 has_root_binding_gyp,
             }),
-            None if !compute_entry_digests => {
-                // Fallback (e.g. Windows where `extracted.directories` is `None`,
-                // duplicate tar paths, or missing stamps): per-file BLAKE3 was
-                // skipped, so walk metadata + stats from disk (or full tree
-                // integrity if no source SRI is available).
+            (None, Some((integrities, clone_preserved))) => Ok(StagedTreeDigests {
+                integrities,
+                clone_preserved,
+                structural_window: None,
+                readonly_files: use_read_only_hardlink_objects,
+                clean_package_root,
+                root_package_json,
+                has_root_binding_gyp,
+            }),
+            (None, None) if !compute_entry_digests => {
+                // Fallback (e.g. non-private staging, clock skew, duplicate
+                // tar paths, or missing stamps): per-file BLAKE3 was skipped,
+                // so walk metadata + stats from disk (or full tree integrity
+                // if no source SRI is available).
                 if let Some(source_content) = source_content_override {
                     compute_tree_metadata_integrities_with_stats(tmp_dir).map(|(meta, stats)| {
                         StagedTreeDigests {
@@ -6777,6 +6925,7 @@ impl Store {
                                 content_schema: TreeContentSchema::SequentialV1,
                             },
                             clone_preserved: None,
+                            structural_window: None,
                             readonly_files: use_read_only_hardlink_objects,
                             clean_package_root,
                             root_package_json,
@@ -6787,6 +6936,7 @@ impl Store {
                     compute_object_tree_integrities(tmp_dir).map(|integrities| StagedTreeDigests {
                         integrities,
                         clone_preserved: None,
+                        structural_window: None,
                         readonly_files: use_read_only_hardlink_objects,
                         clean_package_root,
                         root_package_json,
@@ -6794,11 +6944,12 @@ impl Store {
                     })
                 }
             }
-            None => StreamedTreeBuilder::from_extraction(extracted.files)
+            (None, None) => StreamedTreeBuilder::from_extraction(extracted.files)
                 .finish(tmp_dir)
                 .map(|integrities| StagedTreeDigests {
                     integrities,
                     clone_preserved: None,
+                    structural_window: None,
                     readonly_files: use_read_only_hardlink_objects,
                     clean_package_root,
                     root_package_json,
@@ -6910,6 +7061,7 @@ impl Store {
         let StagedTreeDigests {
             integrities: streamed_integrities,
             clone_preserved,
+            structural_window,
             readonly_files,
             clean_package_root,
             root_package_json,
@@ -6991,14 +7143,20 @@ impl Store {
                     Err(()) => (false, false),
                 }
             };
-            let record = ObjectRecord::new(
-                sri,
-                object_identity.clone(),
+            let tree_snapshot = if let Some((window_start, window_end)) = structural_window {
+                super::integrity::TreeSnapshot::for_structural_window(
+                    &object_identity,
+                    &streamed_integrities.metadata,
+                    window_start,
+                    window_end,
+                )
+            } else {
                 super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
-                    .with_clone_preserved(clone_preserved.clone()),
-            )
-            .with_materialization_flags(readonly_files, clean_package_root, no_optional_peers)
-            .with_no_lifecycle_scripts(no_lifecycle_scripts);
+                    .with_clone_preserved(clone_preserved.clone())
+            };
+            let record = ObjectRecord::new(sri, object_identity.clone(), tree_snapshot)
+                .with_materialization_flags(readonly_files, clean_package_root, no_optional_peers)
+                .with_no_lifecycle_scripts(no_lifecycle_scripts);
             let prepared_record = if self.force_reverify {
                 None
             } else {
@@ -8226,6 +8384,7 @@ impl Store {
         let original_adopt_record = if move_write_guard.is_some() && adopt_process_lock.is_some() {
             if let Some((fresh_rec, fresh_id)) = fresh_object_record
                 && fresh_rec.adopted_link_pkg_dir.is_none()
+                && fresh_rec.tree_snapshot.metadata_basis == MetadataBasis::Strict
                 && fresh_rec.source_sri == source_sri
                 && fresh_rec.object_integrity == source_object_integrity(&source_sri)
                 && super::integrity::is_real_directory(&object_dir)
@@ -8235,6 +8394,7 @@ impl Store {
             } else {
                 read_object_record(&object_dir).filter(|record| {
                     record.adopted_link_pkg_dir.is_none()
+                        && record.tree_snapshot.metadata_basis == MetadataBasis::Strict
                         && record.source_sri == source_sri
                         && record.object_integrity == source_object_integrity(&source_sri)
                         && super::integrity::is_real_directory(&object_dir)
@@ -8360,50 +8520,64 @@ impl Store {
                     }
                     self.note_force_verified_sri(&source_sri);
                 }
-                let actual_metadata = compute_tree_metadata_integrities(&adopted_dir)?;
-                if actual_metadata.metadata != record.tree_snapshot.metadata_integrity {
-                    let os_junk_only =
-                        super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(
-                            &adopted_dir,
-                        )
-                        .is_ok_and(|clean| clean == record.tree_snapshot.metadata_integrity);
-                    if os_junk_only {
-                        strip_root_os_junk_files(&adopted_dir);
-                    } else {
-                        // Support `actions/cache` / tar restores that bump `st_ctime`
-                        // without modifying file bytes: verify against `metadata_no_ctime`
-                        // (when trusted) or full cryptographic `content_integrity`
-                        // (when a tree content baseline exists).
-                        let restored_trusted = trust_restored_store_enabled(policy)
-                            && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
-                                == Some(actual_metadata.metadata_no_ctime.as_str());
-                        if !restored_trusted {
-                            let has_tree_content_baseline = record.tree_snapshot.content_integrity
-                                != source_object_integrity(&record.source_sri);
-                            if !has_tree_content_baseline {
-                                remove_object_record_best_effort(&object_dir);
-                                return Err(LpmError::Store(format!(
-                                    "virtual-store adopted object metadata mismatch at {}",
-                                    adopted_dir.display()
-                                )));
+                if record.tree_snapshot.metadata_basis == MetadataBasis::StructuralWindow {
+                    if !verify_structural_window_record(&adopted_dir, &record, policy, true)? {
+                        remove_object_record_best_effort(&object_dir);
+                        return Err(LpmError::Store(format!(
+                            "virtual-store adopted object metadata mismatch at {}",
+                            adopted_dir.display()
+                        )));
+                    }
+                } else {
+                    let actual_metadata = compute_tree_metadata_integrities(&adopted_dir)?;
+                    if actual_metadata.metadata != record.tree_snapshot.metadata_integrity {
+                        let os_junk_only =
+                            super::tree_hash::compute_tree_metadata_integrity_ignoring_os_junk(
+                                &adopted_dir,
+                            )
+                            .is_ok_and(|clean| clean == record.tree_snapshot.metadata_integrity);
+                        if os_junk_only {
+                            strip_root_os_junk_files(&adopted_dir);
+                        } else {
+                            // Support `actions/cache` / tar restores that bump `st_ctime`
+                            // without modifying file bytes: verify against `metadata_no_ctime`
+                            // (when trusted) or full cryptographic `content_integrity`
+                            // (when a tree content baseline exists).
+                            let restored_trusted = trust_restored_store_enabled(policy)
+                                && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
+                                    == Some(actual_metadata.metadata_no_ctime.as_str());
+                            if !restored_trusted {
+                                let has_tree_content_baseline =
+                                    record.tree_snapshot.content_integrity
+                                        != source_object_integrity(&record.source_sri);
+                                if !has_tree_content_baseline {
+                                    remove_object_record_best_effort(&object_dir);
+                                    return Err(LpmError::Store(format!(
+                                        "virtual-store adopted object metadata mismatch at {}",
+                                        adopted_dir.display()
+                                    )));
+                                }
+                                let schema = record.tree_snapshot.content_schema();
+                                let actual_tree = compute_object_tree_integrities_for_schema(
+                                    &adopted_dir,
+                                    schema,
+                                )?;
+                                if actual_tree.content != record.tree_snapshot.content_integrity {
+                                    remove_object_record_best_effort(&object_dir);
+                                    return Err(LpmError::Store(format!(
+                                        "virtual-store adopted object metadata mismatch at {}",
+                                        adopted_dir.display()
+                                    )));
+                                }
+                                // Content matches bit-for-bit (pure ctime/metadata shift);
+                                // heal `record.tree_snapshot` metadata digest so future
+                                // copies hit the fast metadata check.
+                                record.tree_snapshot.reset_to_strict_metadata(
+                                    actual_tree.metadata,
+                                    actual_tree.metadata_no_ctime,
+                                );
+                                let _ = replace_object_record(&object_dir, &record);
                             }
-                            let schema = record.tree_snapshot.content_schema();
-                            let actual_tree =
-                                compute_object_tree_integrities_for_schema(&adopted_dir, schema)?;
-                            if actual_tree.content != record.tree_snapshot.content_integrity {
-                                remove_object_record_best_effort(&object_dir);
-                                return Err(LpmError::Store(format!(
-                                    "virtual-store adopted object metadata mismatch at {}",
-                                    adopted_dir.display()
-                                )));
-                            }
-                            // Content matches bit-for-bit (pure ctime/metadata shift);
-                            // heal `record.tree_snapshot` metadata digest so future
-                            // copies hit the fast metadata check.
-                            record.tree_snapshot.metadata_integrity = actual_tree.metadata;
-                            record.tree_snapshot.metadata_integrity_no_ctime =
-                                Some(actual_tree.metadata_no_ctime);
-                            let _ = replace_object_record(&object_dir, &record);
                         }
                     }
                 }
@@ -8741,9 +8915,10 @@ impl Store {
             if rename_entry_with_retry(&promote_tmp, &object_dir, &[5, 15, 50, 150]).is_ok() {
                 self_record.adopted_link_pkg_dir = None;
                 self_record.adopted_link_graph_key_digest = None;
-                self_record.tree_snapshot.metadata_integrity = promoted_meta.metadata;
-                self_record.tree_snapshot.metadata_integrity_no_ctime =
-                    Some(promoted_meta.metadata_no_ctime);
+                self_record.tree_snapshot.reset_to_strict_metadata(
+                    promoted_meta.metadata,
+                    promoted_meta.metadata_no_ctime,
+                );
                 let _ = replace_object_record(&object_dir, &self_record);
             } else {
                 let _ = lpm_common::remove_path_entry(&promote_tmp);
@@ -8785,9 +8960,9 @@ impl Store {
                     // copied inodes with new `st_ctime`s; update `ObjectRecord`
                     // while still holding `_entry_lock` so future copies and
                     // `cache prune` observe the new tree metadata integrity.
-                    self_record.tree_snapshot.metadata_integrity = new_meta.metadata;
-                    self_record.tree_snapshot.metadata_integrity_no_ctime =
-                        Some(new_meta.metadata_no_ctime);
+                    self_record
+                        .tree_snapshot
+                        .reset_to_strict_metadata(new_meta.metadata, new_meta.metadata_no_ctime);
                     let _ = replace_object_record(&object_dir, &self_record);
                 }
                 if !local_source
@@ -9187,6 +9362,15 @@ impl Store {
             // `links/<key>/node_modules` can forge that file too. Verify
             // against the external `ObjectRecord.tree_snapshot` under
             // `objects/.lpm-object-meta/`.
+            if record.tree_snapshot.metadata_basis == MetadataBasis::StructuralWindow {
+                let valid = verify_structural_window_record(
+                    &package_dir,
+                    &record,
+                    self.object_integrity_policy,
+                    false,
+                )?;
+                return Ok(Some(kept_or_changed(valid)));
+            }
             let actual_meta = compute_tree_metadata_integrities(&package_dir)?;
             if actual_meta.metadata == record.tree_snapshot.metadata_integrity
                 || (trust_restored_store_enabled(self.object_integrity_policy)
@@ -9228,6 +9412,7 @@ impl Store {
                     None,
                 )?
                 .is_some(),
+                MetadataBasis::StructuralWindow => false,
             };
             // The snapshot of another object says nothing about these files.
             let is_of_object = || {
@@ -9255,6 +9440,15 @@ impl Store {
                     // Self-adopted link entry whose snapshot check above did not
                     // pass: check against `ObjectRecord.tree_snapshot` instead
                     // of comparing the directory to itself.
+                    if record.tree_snapshot.metadata_basis == MetadataBasis::StructuralWindow {
+                        let valid = verify_structural_window_record(
+                            &package_dir,
+                            &record,
+                            self.object_integrity_policy,
+                            false,
+                        )?;
+                        return Ok(Some(kept_or_changed(valid)));
+                    }
                     let actual_meta = compute_tree_metadata_integrity(&package_dir)?;
                     if actual_meta == record.tree_snapshot.metadata_integrity {
                         return Ok(Some(LinkEntryFiles::Kept));
@@ -9490,6 +9684,46 @@ impl Store {
                 });
             }
             return Ok(V2ObjectVerifyOutcome::ok(true));
+        }
+
+        if snapshot.metadata_basis == MetadataBasis::StructuralWindow {
+            let Some((window_start, window_end)) = snapshot
+                .extracted_after_nanos
+                .zip(snapshot.snapshot_captured_at_nanos)
+                .filter(|(start, end)| start <= end)
+            else {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — invalid structural window snapshot metadata"
+                )));
+            };
+            let allow_restored_ctime = trust_restored_store_enabled(self.object_integrity_policy);
+            let linux_readonly_hardlink_ctime_ok =
+                cfg!(target_os = "linux") && record_readonly_files;
+            let matches = super::tree_hash::verify_tree_structural_window(
+                tree_dir,
+                &snapshot.metadata_integrity,
+                record_readonly_files,
+                window_start,
+                window_end,
+                allow_restored_ctime,
+                linux_readonly_hardlink_ctime_ok,
+                false,
+            )? || super::tree_hash::verify_tree_structural_window(
+                tree_dir,
+                &snapshot.metadata_integrity,
+                record_readonly_files,
+                window_start,
+                window_end,
+                allow_restored_ctime,
+                linux_readonly_hardlink_ctime_ok,
+                true,
+            )?;
+            if !matches {
+                return Ok(V2ObjectVerifyOutcome::corrupted(format!(
+                    "objects/{segment} — object files modified after extraction"
+                )));
+            }
+            return Ok(V2ObjectVerifyOutcome::ok(false));
         }
 
         let actual_meta = compute_tree_metadata_integrities(tree_dir)?;
@@ -10611,6 +10845,7 @@ struct PopulateObject<'a> {
 struct StagedTreeDigests {
     integrities: TreeIntegrities,
     clone_preserved: Option<ClonePreservedDigests>,
+    structural_window: Option<(i128, i128)>,
     readonly_files: bool,
     clean_package_root: bool,
     root_package_json: Option<Vec<u8>>,
@@ -11680,6 +11915,7 @@ fn link_entry_is_reusable(
                     && current_guard
                         .matches_clone_capture(&recorded_guard, snapshot.cloned_after_nanos)
             }
+            MetadataBasis::StructuralWindow => false,
         } {
             return Ok(Some(LinkEntryReuseHit::clean(sidecar_mtime)));
         }
@@ -12566,18 +12802,19 @@ fn strip_root_os_junk_files(dir: &Path) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(super) fn acquire_volume_populate_permit() -> VolumePopulatePermit {
-    // APFS metadata/clonefile benchmarks scale through 4 concurrent writers
-    // (-23% at 3T, -36% at 4T on Apple Silicon) before volume lock contention
-    // flattens gains; Linux btrfs still peaks at 2 concurrent writers.
+    // On macOS APFS, cap concurrent mutating link populates to the host CPU
+    // count in [2, 4] (3 on 3-vCPU runners to avoid oversubscribing APFS volume
+    // metadata locks alongside extractors, 4 on 4+ CPU Apple Silicon). Linux
+    // btrfs peaks at 2 concurrent writers.
     #[cfg(target_os = "macos")]
-    const MAX_SERIALIZED_VOLUME_POPULATE_WRITERS: usize = 4;
+    let max_writers: usize = lpm_common::resources::effective_cpu_count().clamp(2, 4);
     #[cfg(target_os = "linux")]
-    const MAX_SERIALIZED_VOLUME_POPULATE_WRITERS: usize = 2;
+    let max_writers: usize = 2;
     let (lock, cvar) = volume_populate_gate();
     let mut active = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    while *active >= MAX_SERIALIZED_VOLUME_POPULATE_WRITERS {
+    while *active >= max_writers {
         active = cvar
             .wait(active)
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -13377,6 +13614,78 @@ fn linux_path_needs_populate_cap(path: &Path) -> bool {
         guard.insert(dev_id, needs_cap);
     }
     needs_cap
+}
+
+#[cfg(unix)]
+fn touch_dir_now_nofollow(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let Ok(c_path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    loop {
+        // SAFETY: `c_path` is NUL-terminated; `NULL` times sets mtime/atime
+        // to the filesystem's current clock without following symlinks.
+        let rc = unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                std::ptr::null(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            return true;
+        }
+        if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+fn verify_structural_window_record(
+    tree_dir: &Path,
+    record: &ObjectRecord,
+    policy: ObjectIntegrityPolicy,
+    strip_junk: bool,
+) -> Result<bool, LpmError> {
+    let Some((window_start, window_end)) = record
+        .tree_snapshot
+        .extracted_after_nanos
+        .zip(record.tree_snapshot.snapshot_captured_at_nanos)
+        .filter(|(start, end)| start <= end)
+    else {
+        return Ok(false);
+    };
+    let allow_restored_ctime = trust_restored_store_enabled(policy);
+    let linux_readonly_hardlink_ctime_ok = cfg!(target_os = "linux") && record.readonly_files;
+    if super::tree_hash::verify_tree_structural_window(
+        tree_dir,
+        &record.tree_snapshot.metadata_integrity,
+        record.readonly_files,
+        window_start,
+        window_end,
+        allow_restored_ctime,
+        linux_readonly_hardlink_ctime_ok,
+        false,
+    )? {
+        return Ok(true);
+    }
+    if super::tree_hash::verify_tree_structural_window(
+        tree_dir,
+        &record.tree_snapshot.metadata_integrity,
+        record.readonly_files,
+        window_start,
+        window_end,
+        allow_restored_ctime,
+        linux_readonly_hardlink_ctime_ok,
+        true,
+    )? {
+        if strip_junk {
+            strip_root_os_junk_files(tree_dir);
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 mod checked_pins;

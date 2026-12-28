@@ -454,15 +454,18 @@ impl WorkspaceLockfileCoordinator {
             migration_pending = true;
         }
         let existing = (!union.as_lockfile().importers.is_empty()).then_some(union);
-        if !migration_pending
-            && let Some(existing_union) = existing.as_ref()
-            && lpm_lockfile::verify_frozen_fixed_point_for_layout(
+        let mut fixed_point_already_verified = false;
+        if !migration_pending && let Some(existing_union) = existing.as_ref() {
+            if lpm_lockfile::verify_frozen_fixed_point_for_layout(
                 existing_union.as_lockfile(),
                 Some(true),
             )
             .is_err()
-        {
-            migration_pending = true;
+            {
+                migration_pending = true;
+            } else {
+                fixed_point_already_verified = true;
+            }
         }
         let mut valid_importers = BTreeSet::from([".".to_string()]);
         valid_importers.extend(
@@ -485,7 +488,7 @@ impl WorkspaceLockfileCoordinator {
             staged: Mutex::new(BTreeMap::new()),
             non_persisting_importers: Mutex::new(BTreeSet::new()),
             frozen: std::sync::atomic::AtomicBool::new(false),
-            fixed_point_verified: std::sync::atomic::AtomicBool::new(false),
+            fixed_point_verified: std::sync::atomic::AtomicBool::new(fixed_point_already_verified),
             committed_sync_noop_flags: Mutex::new(None),
             auto_frozen: std::sync::OnceLock::new(),
             #[cfg(test)]

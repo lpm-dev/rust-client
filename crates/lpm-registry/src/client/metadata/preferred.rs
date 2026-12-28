@@ -14,6 +14,8 @@ use std::borrow::Cow;
 struct PreferredCoverageHeader {
     metadata: PreferredCoverageMetadata,
     versions_complete: bool,
+    #[serde(default)]
+    covered_ranges: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -43,14 +45,23 @@ struct PreferredCoverageMetadata {
 
 pub(super) enum StalePreferredCoverage {
     Complete,
-    LatestOnly(String),
+    Partial {
+        latest: Option<String>,
+        covered_ranges: Vec<String>,
+    },
 }
 
 impl StalePreferredCoverage {
-    pub(super) fn covers(&self, accepts: &impl Fn(&str) -> bool) -> bool {
+    pub(super) fn covers(&self, range_raw: Option<&str>, accepts: &impl Fn(&str) -> bool) -> bool {
         match self {
             Self::Complete => true,
-            Self::LatestOnly(latest) => accepts(latest),
+            Self::Partial {
+                latest,
+                covered_ranges,
+            } => {
+                latest.as_deref().is_some_and(accepts)
+                    || range_raw.is_some_and(|raw| covered_ranges.iter().any(|r| r == raw))
+            }
         }
     }
 }
@@ -68,7 +79,7 @@ pub(super) fn read_stale_preferred_coverage_from_entry(
     if header.versions_complete {
         Some(StalePreferredCoverage::Complete)
     } else {
-        header
+        let latest = header
             .metadata
             .dist_tags
             .get("latest")
@@ -79,8 +90,25 @@ pub(super) fn read_stale_preferred_coverage_from_entry(
                     .get(*latest)
                     .is_some_and(|version| !version.is_deprecated())
             })
-            .cloned()
-            .map(StalePreferredCoverage::LatestOnly)
+            .cloned();
+        let covered_ranges = if header
+            .metadata
+            .versions
+            .values()
+            .any(|v| !v.is_deprecated())
+        {
+            header.covered_ranges
+        } else {
+            Vec::new()
+        };
+        if latest.is_none() && covered_ranges.is_empty() {
+            None
+        } else {
+            Some(StalePreferredCoverage::Partial {
+                latest,
+                covered_ranges,
+            })
+        }
     }
 }
 
@@ -109,12 +137,16 @@ fn read_stale_preferred_validator_and_coverage(
 struct PreferredMetadata {
     metadata: PackageMetadata,
     versions_complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    covered_ranges: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
 struct ResolverPreferred {
     metadata: resolver_cache::ResolverMetadata,
     versions_complete: bool,
+    #[serde(default)]
+    covered_ranges: Vec<String>,
 }
 
 impl From<ResolverPreferred> for PreferredMetadata {
@@ -122,6 +154,7 @@ impl From<ResolverPreferred> for PreferredMetadata {
         Self {
             metadata: value.metadata.0,
             versions_complete: value.versions_complete,
+            covered_ranges: value.covered_ranges,
         }
     }
 }
@@ -134,10 +167,11 @@ impl PreferredMetadata {
                     self.metadata.versions.get(latest).is_some_and(|manifest| {
                         manifest.name == name && manifest.version == *latest
                     })
-                }))
+                })
+                || (!self.covered_ranges.is_empty() && !self.metadata.versions.is_empty()))
     }
 
-    fn covers(&self, accepts: &impl Fn(&str) -> bool) -> bool {
+    fn covers(&self, range_raw: Option<&str>, accepts: &impl Fn(&str) -> bool) -> bool {
         self.versions_complete
             || self.metadata.dist_tags.get("latest").is_some_and(|latest| {
                 accepts(latest)
@@ -147,19 +181,26 @@ impl PreferredMetadata {
                         .get(latest)
                         .is_some_and(|manifest| !manifest.is_deprecated())
             })
+            || range_raw.is_some_and(|raw| {
+                self.covered_ranges.iter().any(|covered| covered == raw)
+                    && self.metadata.versions.values().any(|m| !m.is_deprecated())
+            })
     }
 }
 
-struct PreferredVersions<'a> {
-    latest: &'a str,
+struct PreferredVersions<'a, F> {
+    latest: Option<&'a str>,
+    accepts: &'a F,
+    collect_matching: bool,
 }
 
 struct SelectedRecords<'a> {
     latest: Option<&'a RawValue>,
     newest_stable: Option<(String, &'a RawValue)>,
+    matching: Vec<(lpm_semver::Version, String, &'a RawValue)>,
 }
 
-impl<'de> DeserializeSeed<'de> for PreferredVersions<'_> {
+impl<'de, F: Fn(&str) -> bool> DeserializeSeed<'de> for PreferredVersions<'_, F> {
     type Value = SelectedRecords<'de>;
 
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -170,7 +211,7 @@ impl<'de> DeserializeSeed<'de> for PreferredVersions<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for PreferredVersions<'_> {
+impl<'de, F: Fn(&str) -> bool> Visitor<'de> for PreferredVersions<'_, F> {
     type Value = SelectedRecords<'de>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -180,37 +221,54 @@ impl<'de> Visitor<'de> for PreferredVersions<'_> {
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut latest = None;
         let mut newest: Option<(lpm_semver::Version, Cow<'de, str>, &'de RawValue)> = None;
+        let mut matching = Vec::new();
         while let Some(version) = map.next_key_seed(super::version_selection::StringSeed)? {
             let record = map.next_value::<&RawValue>()?;
-            if version == self.latest {
+            if self.latest == Some(version.as_ref()) {
                 latest = Some(record);
             }
             let is_prerelease_candidate = version
                 .split_once('+')
                 .map_or(version.as_ref(), |(core, _)| core)
                 .contains('-');
+            let mut parsed_stable: Option<lpm_semver::Version> = None;
             if !is_prerelease_candidate
                 && let Ok(parsed) = lpm_semver::Version::parse(&version)
                 && !parsed.is_prerelease()
-                && newest
+            {
+                if newest
                     .as_ref()
                     .is_none_or(|(current, _, _)| &parsed >= current)
-            {
-                newest = Some((parsed, version, record));
+                {
+                    newest = Some((parsed.clone(), version.clone(), record));
+                }
+                parsed_stable = Some(parsed);
+            }
+            if self.collect_matching && (self.accepts)(&version) {
+                let parsed = match parsed_stable {
+                    Some(parsed) => Some(parsed),
+                    None => lpm_semver::Version::parse(&version).ok(),
+                };
+                if let Some(parsed) = parsed {
+                    matching.push((parsed, version.into_owned(), record));
+                }
             }
         }
         Ok(SelectedRecords {
             latest,
             newest_stable: newest.map(|(_, name, record)| (name.into_owned(), record)),
+            matching,
         })
     }
 }
 
-struct OptionalPreferredVersions<'a> {
-    latest: &'a str,
+struct OptionalPreferredVersions<'a, F> {
+    latest: Option<&'a str>,
+    accepts: &'a F,
+    collect_matching: bool,
 }
 
-impl<'de> DeserializeSeed<'de> for OptionalPreferredVersions<'_> {
+impl<'de, F: Fn(&str) -> bool> DeserializeSeed<'de> for OptionalPreferredVersions<'_, F> {
     type Value = Option<SelectedRecords<'de>>;
 
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -221,7 +279,7 @@ impl<'de> DeserializeSeed<'de> for OptionalPreferredVersions<'_> {
     }
 }
 
-impl<'de> Visitor<'de> for OptionalPreferredVersions<'_> {
+impl<'de, F: Fn(&str) -> bool> Visitor<'de> for OptionalPreferredVersions<'_, F> {
     type Value = Option<SelectedRecords<'de>>;
 
     fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -242,6 +300,8 @@ impl<'de> Visitor<'de> for OptionalPreferredVersions<'_> {
     ) -> Result<Self::Value, D::Error> {
         PreferredVersions {
             latest: self.latest,
+            accepts: self.accepts,
+            collect_matching: self.collect_matching,
         }
         .deserialize(deserializer)
         .map(Some)
@@ -250,12 +310,14 @@ impl<'de> Visitor<'de> for OptionalPreferredVersions<'_> {
 
 struct SinglePassCatalog<'a, F> {
     expected_name: &'a str,
+    range_raw: Option<&'a str>,
     accepts: &'a F,
 }
 
 enum SinglePassVersions<'a> {
     Selected {
-        latest: String,
+        latest: Option<String>,
+        latest_accepted: bool,
         selected: SelectedRecords<'a>,
     },
     Raw(&'a RawValue),
@@ -307,6 +369,7 @@ impl<'de, F: Fn(&str) -> bool> Visitor<'de> for SinglePassCatalog<'_, F> {
         const SEEN_ECOSYSTEM: u16 = 1 << 10;
 
         let mut seen: u16 = 0;
+        let mut saw_dist_tags = false;
         let mut mark = |bit: u16, field: &'static str| -> Result<(), M::Error> {
             if seen & bit != 0 {
                 return Err(serde::de::Error::duplicate_field(field));
@@ -351,6 +414,7 @@ impl<'de, F: Fn(&str) -> bool> Visitor<'de> for SinglePassCatalog<'_, F> {
                 "dist-tags" => {
                     mark(SEEN_DIST_TAGS, "dist-tags")?;
                     out.dist_tags = map.next_value()?;
+                    saw_dist_tags = true;
                 }
                 "versions" => {
                     mark(SEEN_VERSIONS, "versions")?;
@@ -358,15 +422,28 @@ impl<'de, F: Fn(&str) -> bool> Visitor<'de> for SinglePassCatalog<'_, F> {
                     // `versions`. Stream `versions` directly through
                     // `PreferredVersions` in a single pass instead of scanning
                     // the multi-megabyte map twice via `&RawValue`.
-                    if let Some(latest) = out
-                        .dist_tags
-                        .get("latest")
-                        .filter(|latest| (self.accepts)(latest))
-                        .cloned()
-                    {
-                        out.versions = map
-                            .next_value_seed(OptionalPreferredVersions { latest: &latest })?
-                            .map(|selected| SinglePassVersions::Selected { latest, selected });
+                    if saw_dist_tags {
+                        let latest = out.dist_tags.get("latest").cloned();
+                        let latest_accepted = latest
+                            .as_deref()
+                            .is_some_and(|latest| (self.accepts)(latest));
+                        if latest_accepted || self.range_raw.is_some() {
+                            out.versions = map
+                                .next_value_seed(OptionalPreferredVersions {
+                                    latest: latest.as_deref(),
+                                    accepts: self.accepts,
+                                    collect_matching: !latest_accepted && self.range_raw.is_some(),
+                                })?
+                                .map(|selected| SinglePassVersions::Selected {
+                                    latest,
+                                    latest_accepted,
+                                    selected,
+                                });
+                        } else {
+                            out.versions = map
+                                .next_value::<Option<&'de RawValue>>()?
+                                .map(SinglePassVersions::Raw);
+                        }
                     } else {
                         out.versions = map
                             .next_value::<Option<&'de RawValue>>()?
@@ -406,14 +483,42 @@ impl<'de, F: Fn(&str) -> bool> Visitor<'de> for SinglePassCatalog<'_, F> {
     }
 }
 
+/// Minimum raw packument body size (256 KiB) required before non-`latest`
+/// range requests use selective partial decoding instead of storing complete
+/// history on the single HTTP GET. Small multi-major packuments (e.g.,
+/// `semver`, `ms`, `debug`) decode completely in <1 ms so subsequent ranges
+/// never pay a second network round-trip, while large multi-MB packuments
+/// (`@prisma/client`, `next`, `typescript`, `storybook`) skip decoding
+/// thousands of unreferenced versions.
+const SELECTIVE_RANGE_MIN_BYTES: usize = 256 * 1024;
+
 fn parse_preferred(
     bytes: &[u8],
     name: &str,
+    range_raw: Option<&str>,
     accepts: &impl Fn(&str) -> bool,
 ) -> Result<PreferredMetadata, serde_json::Error> {
+    parse_preferred_with_selective_min_bytes(
+        bytes,
+        name,
+        range_raw,
+        accepts,
+        SELECTIVE_RANGE_MIN_BYTES,
+    )
+}
+
+fn parse_preferred_with_selective_min_bytes(
+    bytes: &[u8],
+    name: &str,
+    range_raw: Option<&str>,
+    accepts: &impl Fn(&str) -> bool,
+    selective_min_bytes: usize,
+) -> Result<PreferredMetadata, serde_json::Error> {
+    let effective_range_raw = range_raw.filter(|_| bytes.len() >= selective_min_bytes);
     let mut deserializer = serde_json::Deserializer::from_slice(bytes);
     let parsed = SinglePassCatalog {
         expected_name: name,
+        range_raw: effective_range_raw,
         accepts,
     }
     .deserialize(&mut deserializer)?;
@@ -483,33 +588,37 @@ fn parse_preferred(
         Ok(PreferredMetadata {
             metadata,
             versions_complete: true,
+            covered_ranges: Vec::new(),
         })
     };
 
-    let (latest, selected, raw_fallback) = match parsed.versions {
-        Some(SinglePassVersions::Selected { latest, selected }) => {
-            (Some(latest), Some(selected), None)
-        }
+    let (latest, latest_accepted, selected, raw_fallback) = match parsed.versions {
+        Some(SinglePassVersions::Selected {
+            latest,
+            latest_accepted,
+            selected,
+        }) => (latest, latest_accepted, Some(selected), None),
         Some(SinglePassVersions::Raw(records)) => {
-            if let Some(latest) = parsed
-                .dist_tags
-                .get("latest")
-                .filter(|latest| accepts(latest))
-                .cloned()
-            {
+            let latest = parsed.dist_tags.get("latest").cloned();
+            let latest_accepted = latest.as_deref().is_some_and(accepts);
+            if latest_accepted || effective_range_raw.is_some() {
                 let mut v_deserializer = serde_json::Deserializer::from_str(records.get());
-                let selected =
-                    PreferredVersions { latest: &latest }.deserialize(&mut v_deserializer)?;
+                let selected = PreferredVersions {
+                    latest: latest.as_deref(),
+                    accepts,
+                    collect_matching: !latest_accepted && effective_range_raw.is_some(),
+                }
+                .deserialize(&mut v_deserializer)?;
                 v_deserializer.end()?;
-                (Some(latest), Some(selected), Some(records))
+                (latest, latest_accepted, Some(selected), Some(records))
             } else {
-                (None, None, Some(records))
+                (None, false, None, Some(records))
             }
         }
-        None => (None, None, None),
+        None => (None, false, None, None),
     };
 
-    let (Some(latest), Some(selected)) = (latest, selected) else {
+    let Some(mut selected) = selected else {
         return full(
             raw_fallback,
             parsed_name,
@@ -524,7 +633,94 @@ fn parse_preferred(
             parsed.ecosystem,
         );
     };
-    let Some(latest_record) = selected.latest else {
+
+    if latest_accepted {
+        let (Some(latest), Some(latest_record)) = (latest, selected.latest) else {
+            return full(
+                raw_fallback,
+                parsed_name,
+                parsed.modified,
+                parsed.dist_tags,
+                parsed.description,
+                parsed.time,
+                parsed.downloads,
+                parsed.distribution_mode,
+                parsed.package_type,
+                parsed.latest_version,
+                parsed.ecosystem,
+            );
+        };
+        let mut versions = HashMap::with_capacity(2);
+        for (version, record) in std::iter::once((latest.clone(), latest_record)).chain(
+            selected
+                .newest_stable
+                .filter(|(version, _)| version != &latest),
+        ) {
+            let manifest: VersionMetadata =
+                serde_json::from_str::<resolver_cache::ResolverVersion>(record.get())?.0;
+            if manifest.name != name
+                || manifest.version != version
+                || (version == latest && manifest.is_deprecated())
+            {
+                return full(
+                    raw_fallback,
+                    parsed_name,
+                    parsed.modified,
+                    parsed.dist_tags,
+                    parsed.description,
+                    parsed.time,
+                    parsed.downloads,
+                    parsed.distribution_mode,
+                    parsed.package_type,
+                    parsed.latest_version,
+                    parsed.ecosystem,
+                );
+            }
+            versions.insert(version, manifest);
+        }
+        let result = PreferredMetadata {
+            metadata: PackageMetadata {
+                name: name.to_owned(),
+                description: None,
+                modified: parsed.modified,
+                dist_tags: parsed.dist_tags,
+                versions,
+                time: HashMap::new(),
+                downloads: None,
+                distribution_mode: None,
+                package_type: None,
+                latest_version: None,
+                latest_hint: Default::default(),
+                ecosystem: None,
+            },
+            versions_complete: false,
+            covered_ranges: Vec::new(),
+        };
+        if result.metadata.dist_tags.get("latest").map(String::as_str) != Some(latest.as_str())
+            || !result.is_valid(name)
+        {
+            return full(
+                raw_fallback,
+                parsed_name,
+                result.metadata.modified,
+                result.metadata.dist_tags,
+                parsed.description,
+                parsed.time,
+                parsed.downloads,
+                parsed.distribution_mode,
+                parsed.package_type,
+                parsed.latest_version,
+                parsed.ecosystem,
+            );
+        }
+        return Ok(result);
+    }
+
+    // Non-matching `latest` with an explicit semver range on a large packument:
+    // decode matching versions lazily in descending semver order until we find
+    // the highest non-deprecated match (preserving DECISIONS.md #19 & Trap #9).
+    // If no non-deprecated match exists, fall back to complete history.
+    let Some(range_raw) = effective_range_raw else {
         return full(
             raw_fallback,
             parsed_name,
@@ -539,18 +735,20 @@ fn parse_preferred(
             parsed.ecosystem,
         );
     };
-    let mut versions = HashMap::with_capacity(2);
-    for (version, record) in std::iter::once((latest.clone(), latest_record)).chain(
-        selected
-            .newest_stable
-            .filter(|(version, _)| version != &latest),
-    ) {
+    // Reverse before stable descending sort so duplicate JSON keys resolve
+    // last-wins identically to full `HashMap` deserialization.
+    selected.matching.reverse();
+    selected.matching.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut seen_raw_keys: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(selected.matching.len());
+    selected
+        .matching
+        .retain(|(_, key, _)| seen_raw_keys.insert(key.clone()));
+    let mut chosen: Option<(String, VersionMetadata)> = None;
+    for (_, version, record) in selected.matching {
         let manifest: VersionMetadata =
             serde_json::from_str::<resolver_cache::ResolverVersion>(record.get())?.0;
-        if manifest.name != name
-            || manifest.version != version
-            || (version == latest && manifest.is_deprecated())
-        {
+        if manifest.name != name || manifest.version != version {
             return full(
                 raw_fallback,
                 parsed_name,
@@ -565,7 +763,73 @@ fn parse_preferred(
                 parsed.ecosystem,
             );
         }
-        versions.insert(version, manifest);
+        if !manifest.is_deprecated() {
+            chosen = Some((version, manifest));
+            break;
+        }
+    }
+    let Some((chosen_version, chosen_manifest)) = chosen else {
+        return full(
+            raw_fallback,
+            parsed_name,
+            parsed.modified,
+            parsed.dist_tags,
+            parsed.description,
+            parsed.time,
+            parsed.downloads,
+            parsed.distribution_mode,
+            parsed.package_type,
+            parsed.latest_version,
+            parsed.ecosystem,
+        );
+    };
+    let mut versions = HashMap::with_capacity(3);
+    versions.insert(chosen_version.clone(), chosen_manifest);
+    if let (Some(latest_ver), Some(latest_rec)) = (latest, selected.latest)
+        && latest_ver != chosen_version
+    {
+        let manifest: VersionMetadata =
+            serde_json::from_str::<resolver_cache::ResolverVersion>(latest_rec.get())?.0;
+        if manifest.name != name || manifest.version != latest_ver {
+            return full(
+                raw_fallback,
+                parsed_name,
+                parsed.modified,
+                parsed.dist_tags,
+                parsed.description,
+                parsed.time,
+                parsed.downloads,
+                parsed.distribution_mode,
+                parsed.package_type,
+                parsed.latest_version,
+                parsed.ecosystem,
+            );
+        }
+        if !manifest.is_deprecated() {
+            versions.insert(latest_ver, manifest);
+        }
+    }
+    if let Some((newest_ver, newest_rec)) = selected.newest_stable
+        && !versions.contains_key(&newest_ver)
+    {
+        let manifest: VersionMetadata =
+            serde_json::from_str::<resolver_cache::ResolverVersion>(newest_rec.get())?.0;
+        if manifest.name != name || manifest.version != newest_ver {
+            return full(
+                raw_fallback,
+                parsed_name,
+                parsed.modified,
+                parsed.dist_tags,
+                parsed.description,
+                parsed.time,
+                parsed.downloads,
+                parsed.distribution_mode,
+                parsed.package_type,
+                parsed.latest_version,
+                parsed.ecosystem,
+            );
+        }
+        versions.insert(newest_ver, manifest);
     }
     let result = PreferredMetadata {
         metadata: PackageMetadata {
@@ -583,10 +847,9 @@ fn parse_preferred(
             ecosystem: None,
         },
         versions_complete: false,
+        covered_ranges: vec![range_raw.to_owned()],
     };
-    if result.metadata.dist_tags.get("latest").map(String::as_str) != Some(latest.as_str())
-        || !result.is_valid(name)
-    {
+    if !result.is_valid(name) {
         return full(
             raw_fallback,
             parsed_name,
@@ -608,20 +871,28 @@ fn parse_preferred(
 pub(super) struct CachedHistory<P> {
     pub(super) metadata: ResolutionMetadata<P>,
     facts: ProjectionFacts,
+    is_partial_slice: bool,
 }
 
 impl<P: MetadataProjection> CachedHistory<P> {
     fn document(
         metadata: PackageMetadata,
         versions_complete: bool,
+        covered_ranges: Vec<String>,
         source: Option<ProjectionSource>,
     ) -> Self {
-        Self::document_arc(std::sync::Arc::new(metadata), versions_complete, source)
+        Self::document_arc(
+            std::sync::Arc::new(metadata),
+            versions_complete,
+            covered_ranges,
+            source,
+        )
     }
 
     fn document_arc(
         metadata: std::sync::Arc<PackageMetadata>,
         versions_complete: bool,
+        covered_ranges: Vec<String>,
         source: Option<ProjectionSource>,
     ) -> Self {
         let latest = metadata
@@ -635,9 +906,15 @@ impl<P: MetadataProjection> CachedHistory<P> {
                         .is_some_and(|manifest| !manifest.is_deprecated())
             })
             .cloned();
+        let covered_ranges = if versions_complete {
+            Vec::new()
+        } else {
+            covered_ranges
+        };
         let facts = ProjectionFacts {
             versions_complete,
             latest,
+            covered_ranges,
         };
         let projection = source.and_then(|source| source.slot::<P>(facts.clone()));
         Self {
@@ -646,48 +923,64 @@ impl<P: MetadataProjection> CachedHistory<P> {
                 projection,
             },
             facts,
+            is_partial_slice: false,
         }
     }
 
-    fn projected(value: P, facts: ProjectionFacts) -> Self {
+    fn projected(value: P, facts: ProjectionFacts, is_partial_slice: bool) -> Self {
         Self {
             metadata: ResolutionMetadata::Projected(value),
             facts,
+            is_partial_slice,
         }
     }
 
     fn from_preferred(resolution: CachedResolution<PreferredMetadata, P>) -> Self {
         match resolution {
-            CachedResolution::Document { value, source } => {
-                Self::document(value.metadata, value.versions_complete, source)
-            }
-            CachedResolution::Projected { value, facts, .. } => Self::projected(value, facts),
+            CachedResolution::Document { value, source } => Self::document(
+                value.metadata,
+                value.versions_complete,
+                value.covered_ranges,
+                source,
+            ),
+            CachedResolution::Projected {
+                value,
+                facts,
+                source,
+            } => Self::projected(value, facts, source.is_none()),
         }
     }
 
     fn from_complete(resolution: CachedResolution<PackageMetadata, P>) -> Self {
         match resolution {
-            CachedResolution::Document { value, source } => Self::document(value, true, source),
-            CachedResolution::Projected { value, facts, .. } => Self::projected(value, facts),
+            CachedResolution::Document { value, source } => {
+                Self::document(value, true, Vec::new(), source)
+            }
+            CachedResolution::Projected {
+                value,
+                facts,
+                source,
+            } => Self::projected(value, facts, source.is_none()),
         }
     }
 
-    pub(super) fn covers(&self, accepts: &impl Fn(&str) -> bool) -> bool {
-        self.facts.covers(accepts)
+    pub(super) fn covers(&self, range_raw: Option<&str>, accepts: &impl Fn(&str) -> bool) -> bool {
+        self.facts.covers(range_raw, accepts)
     }
 
     pub(super) fn versions_complete(&self) -> bool {
-        self.facts.versions_complete
+        self.facts.versions_complete && !self.is_partial_slice
     }
 
     pub(super) fn with_timings(
         self,
         timings: PackageMetadataFetchTimings,
     ) -> TimedPreferredResolution<P> {
+        let versions_complete = self.versions_complete();
         TimedPreferredResolution {
             metadata: self.metadata,
             timings,
-            versions_complete: self.facts.versions_complete,
+            versions_complete,
             platform_metadata_complete: false,
         }
     }
@@ -695,9 +988,12 @@ impl<P: MetadataProjection> CachedHistory<P> {
 
 impl ProjectionFacts {
     /// Whether the history can answer a range: complete histories answer any
-    /// range, partial ones only a range that accepts their latest version.
-    fn covers(&self, accepts: &impl Fn(&str) -> bool) -> bool {
-        self.versions_complete || self.latest.as_deref().is_some_and(accepts)
+    /// range, partial ones answer ranges matching their non-deprecated latest
+    /// version or explicitly covered ranges.
+    fn covers(&self, range_raw: Option<&str>, accepts: &impl Fn(&str) -> bool) -> bool {
+        self.versions_complete
+            || self.latest.as_deref().is_some_and(accepts)
+            || range_raw.is_some_and(|raw| self.covered_ranges.iter().any(|r| r == raw))
     }
 }
 
@@ -733,7 +1029,12 @@ impl RegistryClient {
                 .read_metadata_cache_entry_as_async::<PreferredMetadata>(key)
                 .await?;
             return cached.value.is_valid(name).then(|| {
-                CachedHistory::document(cached.value.metadata, cached.value.versions_complete, None)
+                CachedHistory::document(
+                    cached.value.metadata,
+                    cached.value.versions_complete,
+                    cached.value.covered_ranges,
+                    None,
+                )
             });
         }
         match self
@@ -741,13 +1042,20 @@ impl RegistryClient {
             .await?
             .value
         {
-            CachedResolution::Projected { value, facts, .. } => {
-                Some(CachedHistory::projected(value, facts))
-            }
+            CachedResolution::Projected {
+                value,
+                facts,
+                source,
+            } => Some(CachedHistory::projected(value, facts, source.is_none())),
             CachedResolution::Document { value, source } => {
                 let preferred = PreferredMetadata::from(value);
                 preferred.is_valid(name).then(|| {
-                    CachedHistory::document(preferred.metadata, preferred.versions_complete, source)
+                    CachedHistory::document(
+                        preferred.metadata,
+                        preferred.versions_complete,
+                        preferred.covered_ranges,
+                        source,
+                    )
                 })
             }
         }
@@ -764,19 +1072,21 @@ impl RegistryClient {
         if !RESOLVER {
             let (metadata, _) = self.read_metadata_cache_async(key).await?;
             return batch_metadata_entry_matches_name(name, &metadata)
-                .then(|| CachedHistory::document(metadata, true, None));
+                .then(|| CachedHistory::document(metadata, true, Vec::new(), None));
         }
         match self
             .read_metadata_cache_resolution_async::<resolver_cache::ResolverMetadata, P>(key)
             .await?
             .value
         {
-            CachedResolution::Projected { value, facts, .. } => {
-                Some(CachedHistory::projected(value, facts))
-            }
+            CachedResolution::Projected {
+                value,
+                facts,
+                source,
+            } => Some(CachedHistory::projected(value, facts, source.is_none())),
             CachedResolution::Document { value, source } => {
                 batch_metadata_entry_matches_name(name, &value.0)
-                    .then(|| CachedHistory::document(value.0, true, source))
+                    .then(|| CachedHistory::document(value.0, true, Vec::new(), source))
             }
         }
     }
@@ -840,7 +1150,7 @@ impl RegistryClient {
             .read_preferred_cache_for_use::<false, NoProjection>(name, &cache_key)
             .await
         {
-            if cached.covers(&accepts) {
+            if cached.covers(None, &accepts) {
                 timings.cache_read_ms = read_start.elapsed().as_millis();
                 timings.cache_hit = true;
                 crate::timing::record_metadata_cache_hit();
@@ -866,9 +1176,11 @@ impl RegistryClient {
         }
         timings.cache_read_ms = read_start.elapsed().as_millis();
         crate::timing::record_metadata_cache_miss();
-        self.fetch_npm_preferred_history::<_, false, NoProjection>(name, access, accepts, timings)
-            .await
-            .map(into_document_result)
+        self.fetch_npm_preferred_history::<_, false, NoProjection>(
+            name, access, None, accepts, timings,
+        )
+        .await
+        .map(into_document_result)
     }
 
     /// Fetch preferred history after the caller has recorded the request and its cache miss.
@@ -877,6 +1189,7 @@ impl RegistryClient {
         &self,
         name: &str,
         access: PublicNpmAccess<'_>,
+        range_raw: Option<String>,
         accepts: F,
         mut timings: PackageMetadataFetchTimings,
     ) -> Result<TimedPreferredResolution<P>, LpmError>
@@ -894,7 +1207,7 @@ impl RegistryClient {
         if let Some(cached) = self
             .read_preferred_cache_for_use::<RESOLVER, P>(name, &cache_key)
             .await
-            && cached.covers(&accepts)
+            && cached.covers(range_raw.as_deref(), &accepts)
         {
             timings.cache_hit = true;
             timings.cache_read_ms += coalesced_start.elapsed().as_millis();
@@ -909,6 +1222,26 @@ impl RegistryClient {
             return Ok(cached.with_timings(timings));
         }
         timings.cache_read_ms += coalesced_start.elapsed().as_millis();
+        // If a sibling or earlier selective range fetch already downloaded the
+        // full raw packument body in this process, promote it to complete
+        // history from RAM with zero second HTTP GET.
+        let complete_memory_key = self.direct_metadata_memory_cache_key(&complete_key);
+        if let Some(promoted) = self
+            .materialize_selective_raw_body_if_present::<P>(
+                name,
+                &complete_key,
+                &complete_memory_key,
+            )
+            .await?
+        {
+            timings.add_attempt(&promoted.timings);
+            return Ok(TimedPreferredResolution {
+                metadata: promoted.metadata,
+                timings,
+                versions_complete: true,
+                platform_metadata_complete: false,
+            });
+        }
         let validator_start = std::time::Instant::now();
         // Only send a stale partial preferred ETag when that cached record
         // actually covers `accepts`; otherwise a 304 would miss and force a
@@ -932,7 +1265,9 @@ impl RegistryClient {
                 _ => (None, None),
             };
         let (validator, revalidates_complete) = match preferred_validator {
-            Some((validator, coverage)) if coverage.covers(&accepts) => (Some(validator), false),
+            Some((validator, coverage)) if coverage.covers(range_raw.as_deref(), &accepts) => {
+                (Some(validator), false)
+            }
             _ => (complete_validator, true),
         };
         timings.validator_read_ms = validator_start.elapsed().as_millis();
@@ -980,8 +1315,8 @@ impl RegistryClient {
                             &response,
                             validator.as_ref(),
                             PreferredMetadata::from,
-                            |cached| cached.is_valid(name) && cached.covers(&accepts),
-                            |facts| facts.covers(&accepts),
+                            |cached| cached.is_valid(name) && cached.covers(range_raw.as_deref(), &accepts),
+                            |facts| facts.covers(range_raw.as_deref(), &accepts),
                         )
                         .await
                     } else {
@@ -990,8 +1325,8 @@ impl RegistryClient {
                             &response,
                             validator.as_ref(),
                             std::convert::identity,
-                            |cached| cached.is_valid(name) && cached.covers(&accepts),
-                            |facts| facts.covers(&accepts),
+                            |cached| cached.is_valid(name) && cached.covers(range_raw.as_deref(), &accepts),
+                            |facts| facts.covers(range_raw.as_deref(), &accepts),
                         )
                         .await
                     }
@@ -1024,18 +1359,58 @@ impl RegistryClient {
             let etag = Self::response_etag(&response);
             let directive = Self::metadata_cache_directive(response.headers());
             let selected_name = name.to_owned();
-            let (selected, body) = super::super::body::parse_capped_metadata_with_timing_using(
-                response,
-                MAX_METADATA_BYTES,
-                &format!("preferred npm history {name}"),
-                move |bytes| parse_preferred(bytes, &selected_name, &accepts),
-            )
-            .await?;
+            // When refreshing an expired complete entry (`revalidates_complete
+            // && validator.is_some()`), decode complete history on the 200
+            // response so the on-disk complete entry is refreshed rather than
+            // left stale behind a partial slice.
+            let selected_range = if revalidates_complete && validator.is_some() {
+                None
+            } else {
+                range_raw.clone()
+            };
+            let ((selected, stashed_raw), body) =
+                super::super::body::parse_capped_metadata_with_timing_using(
+                    response,
+                    MAX_METADATA_BYTES,
+                    &format!("preferred npm history {name}"),
+                    move |bytes| {
+                        let parsed = parse_preferred(
+                            bytes,
+                            &selected_name,
+                            selected_range.as_deref(),
+                            &accepts,
+                        )?;
+                        let stashed = (!parsed.versions_complete
+                            && !parsed.covered_ranges.is_empty()
+                            && bytes.len() <= super::super::state::SELECTIVE_RAW_BODY_MAX_BYTES)
+                            .then(|| std::sync::Arc::<[u8]>::from(bytes));
+                        Ok((parsed, stashed))
+                    },
+                )
+                .await?;
+            if !self.force_revalidate_metadata
+                && let Some(raw_bytes) = stashed_raw
+                && let Some(fresh_for) = directive
+                    .local_freshness()
+                    .filter(|duration| !duration.is_zero())
+            {
+                let mut cache = self
+                    .selective_raw_bodies
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.insert(super::super::state::SelectiveRawBodyEntry {
+                    complete_key: complete_key.clone(),
+                    etag: etag.clone(),
+                    directive,
+                    expires_at: std::time::Instant::now() + fresh_for,
+                    bytes: raw_bytes,
+                });
+            }
             timings.body_read_ms = body.body_read_ms;
             timings.json_decode_ms = body.json_parse_ms;
             timings.body_bytes = body.body_bytes;
             let write_start = std::time::Instant::now();
-            let (metadata, versions_complete, written) =
+            let (metadata, versions_complete, covered_ranges, written) =
                 if directive == super::super::cache::MetadataCacheDirective::NoStore {
                     self.write_metadata_cache_with_directive(&cache_key, &selected, None, directive);
                     self.write_metadata_cache_with_directive(
@@ -1047,6 +1422,7 @@ impl RegistryClient {
                     (
                         std::sync::Arc::new(selected.metadata),
                         selected.versions_complete,
+                        selected.covered_ranges,
                         None,
                     )
                 } else if selected.versions_complete {
@@ -1060,7 +1436,7 @@ impl RegistryClient {
                             None,
                         )
                         .await?;
-                    (metadata, true, written)
+                    (metadata, true, Vec::new(), written)
                 } else {
                     let (selected, written) = self
                         .write_metadata_cache_entry_async(
@@ -1074,6 +1450,7 @@ impl RegistryClient {
                     (
                         std::sync::Arc::new(selected.metadata),
                         selected.versions_complete,
+                        selected.covered_ranges,
                         written,
                     )
                 };
@@ -1081,6 +1458,7 @@ impl RegistryClient {
             Ok(CachedHistory::<P>::document_arc(
                 metadata,
                 versions_complete,
+                covered_ranges,
                 written.and_then(|write| write.source),
             )
             .with_timings(timings))
@@ -1093,6 +1471,97 @@ impl RegistryClient {
     /// Fetch complete direct npm history, answering from its stored projection
     /// `P` when present and returning the projection slot so callers can write
     /// or upgrade the projection (for example after hydrating release times).
+    /// If an earlier selective range fetch in this process stashed a still-fresh
+    /// raw packument body for `complete_key`, decode complete history from RAM,
+    /// write the complete cache entry, and return it with zero HTTP traffic.
+    pub(super) async fn materialize_selective_raw_body_if_present<P: MetadataProjection>(
+        &self,
+        name: &str,
+        complete_key: &str,
+        memory_cache_key: &str,
+    ) -> Result<Option<TimedDirectResolution<P>>, LpmError> {
+        let stashed_raw_body = (!self.force_revalidate_metadata)
+            .then(|| {
+                self.selective_raw_bodies
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take(complete_key)
+            })
+            .flatten();
+        let Some(stashed) = stashed_raw_body else {
+            return Ok(None);
+        };
+        let mut timings = PackageMetadataFetchTimings::default();
+        let parse_start = std::time::Instant::now();
+        let raw_bytes = stashed.bytes;
+        let raw_len = raw_bytes.len() as u64;
+        let parsed_res = tokio::task::spawn_blocking(move || {
+            serde_json::from_slice::<resolver_cache::ResolverMetadata>(&raw_bytes)
+                .map(|wrapped| wrapped.0)
+        })
+        .await;
+        let Ok(Ok(metadata)) = parsed_res else {
+            return Ok(None);
+        };
+        let Ok(metadata) =
+            Self::validate_package_metadata_identity(name, metadata, "direct npm registry")
+        else {
+            return Ok(None);
+        };
+        timings.json_decode_ms = parse_start.elapsed().as_millis();
+        timings.body_bytes = raw_len;
+        let remaining = std::time::Duration::from_secs(
+            stashed
+                .expires_at
+                .saturating_duration_since(std::time::Instant::now())
+                .as_secs(),
+        );
+        let clamped_directive = match stashed.directive {
+            super::super::cache::MetadataCacheDirective::StoreUntilStale { .. }
+            | super::super::cache::MetadataCacheDirective::UnspecifiedUntilStale => {
+                super::super::cache::MetadataCacheDirective::StoreUntilStale {
+                    fresh_for: remaining,
+                }
+            }
+            _ => super::super::cache::MetadataCacheDirective::Store {
+                fresh_for: remaining,
+            },
+        };
+        let cache_write_start = std::time::Instant::now();
+        let (metadata, written) = self
+            .write_metadata_cache_entry_arc_async(
+                complete_key,
+                std::sync::Arc::new(metadata),
+                stashed.etag.as_deref(),
+                clamped_directive,
+                None,
+            )
+            .await?;
+        timings.cache_write_dispatch_ms = cache_write_start.elapsed().as_millis();
+        self.remember_metadata_for_command_arc(
+            memory_cache_key,
+            std::sync::Arc::clone(&metadata),
+            remaining,
+        );
+        let facts = ProjectionFacts {
+            versions_complete: true,
+            latest: metadata.dist_tags.get("latest").cloned(),
+            covered_ranges: Vec::new(),
+        };
+        let projection_slot = written
+            .and_then(|write| write.source)
+            .and_then(|source| source.slot::<P>(facts));
+        Ok(Some(TimedDirectResolution {
+            metadata: ResolutionMetadata::Document {
+                metadata,
+                projection: projection_slot.clone(),
+            },
+            projection_slot,
+            timings,
+            expired_within_window: false,
+        }))
+    }
+
     pub async fn get_npm_metadata_direct_resolution_with_timings<P: MetadataProjection>(
         &self,
         name: &str,
@@ -1210,6 +1679,20 @@ impl RegistryClient {
             }};
         }
 
+        // Escalation fast path: if a selective partial parse for this package
+        // already downloaded the raw packument body in this process, decode
+        // complete history from the bounded RAM buffer without a second HTTP GET.
+        if let Some(mut promoted) = match self
+            .materialize_selective_raw_body_if_present::<P>(name, &cache_key, &memory_cache_key)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => return finish!(Err(error)),
+        } {
+            promoted.timings.add_attempt(&timings);
+            return finish!(Ok(promoted));
+        }
+
         let validator_start = std::time::Instant::now();
         let cache_validator = self.read_cache_validator_async(&cache_key).await;
         timings.validator_read_ms = validator_start.elapsed().as_millis();
@@ -1257,12 +1740,13 @@ impl RegistryClient {
                         source,
                     } => (
                         ResolutionMetadata::Projected(value),
-                        source.slot::<P>(facts),
+                        source.and_then(|s| s.slot::<P>(facts)),
                     ),
                     CachedResolution::Document { value, source } => {
                         let facts = ProjectionFacts {
                             versions_complete: true,
                             latest: value.dist_tags.get("latest").cloned(),
+                            covered_ranges: Vec::new(),
                         };
                         let slot = source.and_then(|s| s.slot::<P>(facts));
                         (
@@ -1344,6 +1828,7 @@ impl RegistryClient {
         let facts = ProjectionFacts {
             versions_complete: true,
             latest: metadata.dist_tags.get("latest").cloned(),
+            covered_ranges: Vec::new(),
         };
         let projection_slot = written
             .and_then(|write| write.source)
@@ -1399,13 +1884,14 @@ impl RegistryClient {
                 source,
             } => Some((
                 ResolutionMetadata::Projected(value),
-                source.slot::<P>(facts),
+                source.and_then(|s| s.slot::<P>(facts)),
             )),
             CachedResolution::Document { value, source } => {
                 batch_metadata_entry_matches_name(name, &value.0).then(|| {
                     let facts = ProjectionFacts {
                         versions_complete: true,
                         latest: value.0.dist_tags.get("latest").cloned(),
+                        covered_ranges: Vec::new(),
                     };
                     let slot = source.and_then(|s| s.slot::<P>(facts));
                     (
@@ -1627,6 +2113,7 @@ mod tests {
                         rmp_serde::to_vec_named(&PreferredMetadata {
                             metadata: original.metadata,
                             versions_complete: false,
+                            covered_ranges: Vec::new(),
                         })
                         .unwrap()
                     };
@@ -1652,7 +2139,7 @@ mod tests {
     #[test]
     fn preferred_projection_preserves_latest_preference_and_newest_stable_summary() {
         let body = br#"{"name":"pkg","versions":{"1.0.0":{"name":"pkg","version":"1.0.0"},"2.0.0":false,"3.0.0":{"name":"pkg","version":"3.0.0"},"4.0.0-beta.1":42},"dist-tags":{"latest":"1.0.0"}}"#;
-        let selected = parse_preferred(body, "pkg", &|version| version == "1.0.0").unwrap();
+        let selected = parse_preferred(body, "pkg", None, &|version| version == "1.0.0").unwrap();
         assert!(!selected.versions_complete);
         assert_eq!(selected.metadata.versions.len(), 2);
         assert!(selected.metadata.versions.contains_key("1.0.0"));
@@ -1668,7 +2155,7 @@ mod tests {
             let body = format!(
                 r#"{{"name":"pkg","dist-tags":{{"latest":"2.0.0"}},"versions":{{{records}}}}}"#
             );
-            let selected = parse_preferred(body.as_bytes(), "pkg", &|_| true).unwrap();
+            let selected = parse_preferred(body.as_bytes(), "pkg", None, &|_| true).unwrap();
             assert!(!selected.versions_complete);
             assert_eq!(selected.metadata.versions.len(), 2);
             assert!(selected.metadata.versions.contains_key("2.0.0"));
@@ -1679,7 +2166,7 @@ mod tests {
     #[test]
     fn nonmatching_latest_reuses_the_body_as_complete_history() {
         let body = br#"{"name":"pkg","dist-tags":{"latest":"2.0.0"},"versions":{"1.0.0":{"name":"pkg","version":"1.0.0"},"2.0.0":{"name":"pkg","version":"2.0.0"}}}"#;
-        let selected = parse_preferred(body, "pkg", &|_| false).unwrap();
+        let selected = parse_preferred(body, "pkg", None, &|_| false).unwrap();
         assert!(selected.versions_complete);
         assert_eq!(selected.metadata.versions.len(), 2);
     }
@@ -1690,13 +2177,13 @@ mod tests {
             let body = format!(
                 r#"{{"name":"pkg","dist-tags":{tags},"versions":{{"1.0.0":{{"name":"other","version":"1.0.0"}}}}}}"#
             );
-            assert!(parse_preferred(body.as_bytes(), "pkg", &|_| false).is_err());
+            assert!(parse_preferred(body.as_bytes(), "pkg", None, &|_| false).is_err());
         }
     }
 
     #[test]
     fn preferred_projection_accepts_empty_history_without_versions() {
-        let parsed = parse_preferred(br#"{"name":"pkg"}"#, "pkg", &|_| true).unwrap();
+        let parsed = parse_preferred(br#"{"name":"pkg"}"#, "pkg", None, &|_| true).unwrap();
         assert!(parsed.versions_complete);
         assert!(parsed.metadata.versions.is_empty());
     }
@@ -2712,7 +3199,8 @@ mod tests {
         let cache = tempfile::tempdir().unwrap();
         let client = preferred_test_client(&server, cache.path()).await;
         let key = client.npm_preferred_metadata_cache_key("pkg", PublicNpmAccess::ANONYMOUS);
-        let selected = parse_preferred(history().to_string().as_bytes(), "pkg", &|_| true).unwrap();
+        let selected =
+            parse_preferred(history().to_string().as_bytes(), "pkg", None, &|_| true).unwrap();
         client.write_metadata_cache_with_directive(
             &key,
             &selected,
@@ -2830,9 +3318,10 @@ mod tests {
             }
         });
         let bytes = serde_json::to_vec(&raw).unwrap();
-        let parsed = parse_preferred(&bytes, "odd-pkg", &|version| version == "1.0.0").expect(
-            "selective preferred parse must ignore unexpected types in unused top-level fields",
-        );
+        let parsed = parse_preferred(&bytes, "odd-pkg", None, &|version| version == "1.0.0")
+            .expect(
+                "selective preferred parse must ignore unexpected types in unused top-level fields",
+            );
         assert!(!parsed.versions_complete);
         assert!(parsed.metadata.versions.contains_key("1.0.0"));
     }
@@ -2841,7 +3330,7 @@ mod tests {
     fn preferred_single_pass_rejects_duplicate_dist_tags() {
         let raw = br#"{"name":"pkg","dist-tags":{"latest":"1.0.0"},"versions":{"1.0.0":{"name":"pkg","version":"1.0.0"}},"dist-tags":{"latest":"9.9.9"}}"#;
         assert!(
-            parse_preferred(raw, "pkg", &|_| true).is_err(),
+            parse_preferred(raw, "pkg", None, &|_| true).is_err(),
             "duplicate top-level dist-tags key must be rejected"
         );
     }
@@ -2849,7 +3338,7 @@ mod tests {
     #[test]
     fn preferred_single_pass_delegates_null_versions_to_full_fallback() {
         let raw = br#"{"name":"pkg","dist-tags":{"latest":"1.0.0"},"versions":null}"#;
-        let err = parse_preferred(raw, "pkg", &|_| true)
+        let err = parse_preferred(raw, "pkg", None, &|_| true)
             .err()
             .expect("ResolverMetadata rejects versions: null");
         assert!(
@@ -2857,7 +3346,7 @@ mod tests {
             "SinglePassCatalog must delegate versions: null to full ResolverMetadata fallback, got: {err}"
         );
         let missing = br#"{"name":"pkg","dist-tags":{"latest":"1.0.0"}}"#;
-        let parsed = parse_preferred(missing, "pkg", &|_| true)
+        let parsed = parse_preferred(missing, "pkg", None, &|_| true)
             .expect("missing versions field should fall back cleanly");
         assert!(parsed.versions_complete);
         assert!(parsed.metadata.versions.is_empty());
@@ -2911,7 +3400,7 @@ mod tests {
             }
         });
         let bytes = serde_json::to_vec(&raw).unwrap();
-        let parsed = parse_preferred(&bytes, "pkg", &|_| true).unwrap();
+        let parsed = parse_preferred(&bytes, "pkg", None, &|_| true).unwrap();
         assert!(
             parsed.versions_complete,
             "deprecated latest must fall back to complete history instead of writing a deprecated-only partial record"
@@ -2938,16 +3427,317 @@ mod tests {
         let partial = PreferredMetadata {
             metadata: metadata.clone(),
             versions_complete: false,
+            covered_ranges: Vec::new(),
         };
         assert!(
-            !partial.covers(&|_| true),
+            !partial.covers(None, &|_| true),
             "partial preferred record whose latest is deprecated must not cover range queries"
         );
-        let cached_history = CachedHistory::<NoProjection>::document(metadata, false, None);
+        let cached_history =
+            CachedHistory::<NoProjection>::document(metadata, false, Vec::new(), None);
         assert!(
-            !cached_history.covers(&|_| true),
+            !cached_history.covers(None, &|_| true),
             "CachedHistory built from a deprecated-only partial record must not cover range queries"
         );
+    }
+
+    #[test]
+    fn selective_range_preferred_skips_prereleases_and_picks_highest_non_deprecated() {
+        let raw = serde_json::json!({
+            "name": "pkg",
+            "dist-tags": { "latest": "7.0.0" },
+            "versions": {
+                "5.20.0": { "name": "pkg", "version": "5.20.0", "dependencies": {} },
+                "5.22.0": { "name": "pkg", "version": "5.22.0", "dependencies": {} },
+                "5.22.1": {
+                    "name": "pkg",
+                    "version": "5.22.1",
+                    "deprecated": "broken patch",
+                    "dependencies": {}
+                },
+                "5.23.0-dev.1": false,
+                "6.0.0": false,
+                "7.0.0": { "name": "pkg", "version": "7.0.0", "dependencies": {} }
+            }
+        });
+        // Small valid packuments (< 256 KiB) store complete history on one GET
+        // when `latest` does not match, avoiding a second GET for other majors.
+        let small_valid = serde_json::json!({
+            "name": "pkg",
+            "dist-tags": { "latest": "7.0.0" },
+            "versions": {
+                "5.22.0": { "name": "pkg", "version": "5.22.0", "dependencies": {} },
+                "6.0.0": { "name": "pkg", "version": "6.0.0", "dependencies": {} },
+                "7.0.0": { "name": "pkg", "version": "7.0.0", "dependencies": {} }
+            }
+        });
+        let small_bytes = serde_json::to_vec(&small_valid).unwrap();
+        let small = parse_preferred(&small_bytes, "pkg", Some("^5.22.0"), &|version| {
+            version == "5.22.0"
+        })
+        .unwrap();
+        assert!(small.versions_complete);
+
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        // Large packuments (simulated with threshold = 0) use selective decode
+        // and never deserialize unreferenced poison entries.
+        let parsed = parse_preferred_with_selective_min_bytes(
+            &bytes,
+            "pkg",
+            Some("^5.22.0"),
+            &|version| version == "5.22.0" || version == "5.22.1",
+            0,
+        )
+        .unwrap();
+        assert!(!parsed.versions_complete);
+        assert_eq!(parsed.covered_ranges, vec!["^5.22.0".to_string()]);
+        assert!(parsed.metadata.versions.contains_key("5.22.0"));
+        assert!(parsed.metadata.versions.contains_key("7.0.0"));
+        assert!(!parsed.metadata.versions.contains_key("5.22.1"));
+        assert!(!parsed.metadata.versions.contains_key("5.20.0"));
+        assert!(parsed.covers(Some("^5.22.0"), &|_| false));
+        assert!(!parsed.covers(Some("^6.0.0"), &|_| false));
+        assert!(parsed.covers(Some("^7.0.0"), &|v| v == "7.0.0"));
+    }
+
+    #[test]
+    fn selective_range_preferred_falls_back_to_complete_when_all_matches_deprecated() {
+        let raw = serde_json::json!({
+            "name": "pkg",
+            "dist-tags": { "latest": "7.0.0" },
+            "versions": {
+                "5.22.0": {
+                    "name": "pkg",
+                    "version": "5.22.0",
+                    "deprecated": "old",
+                    "dependencies": {}
+                },
+                "7.0.0": { "name": "pkg", "version": "7.0.0", "dependencies": {} }
+            }
+        });
+        let bytes = serde_json::to_vec(&raw).unwrap();
+        let parsed = parse_preferred_with_selective_min_bytes(
+            &bytes,
+            "pkg",
+            Some("^5.22.0"),
+            &|v| v == "5.22.0",
+            0,
+        )
+        .unwrap();
+        assert!(parsed.versions_complete);
+        assert!(parsed.covered_ranges.is_empty());
+        assert_eq!(parsed.metadata.versions.len(), 2);
+
+        // Duplicate JSON version keys resolve last-wins identically to full HashMap parse.
+        let dup_raw = br#"{"name":"pkg","dist-tags":{"latest":"7.0.0"},"versions":{"5.22.0":{"name":"pkg","version":"5.22.0","deprecated":"old","dependencies":{}},"5.22.0":{"name":"pkg","version":"5.22.0","dependencies":{}},"7.0.0":{"name":"pkg","version":"7.0.0","dependencies":{}}}}"#;
+        let dup_parsed = parse_preferred_with_selective_min_bytes(
+            dup_raw,
+            "pkg",
+            Some("^5.22.0"),
+            &|v| v == "5.22.0",
+            0,
+        )
+        .unwrap();
+        assert!(!dup_parsed.versions_complete);
+        assert!(!dup_parsed.metadata.versions["5.22.0"].is_deprecated());
+    }
+
+    #[tokio::test]
+    async fn selective_raw_body_stash_serves_second_range_with_one_http_get_and_honors_invalidation()
+     {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Build a > 256 KiB packument with latest = 7.0.0 and older 5.x + 6.x versions.
+        let mut versions = serde_json::Map::new();
+        for minor in 0..1200u32 {
+            let ver = format!("4.{minor}.0");
+            versions.insert(
+                ver.clone(),
+                serde_json::json!({
+                    "name": "big-pkg",
+                    "version": ver,
+                    "description": "padding-text-to-push-packument-well-over-256-kibibytes-threshold",
+                    "dependencies": { "a": "^1.0.0", "b": "^2.0.0", "c": "^3.0.0" },
+                    "dist": {
+                        "tarball": format!("{}/big-pkg-{ver}.tgz", server.uri()),
+                        "integrity": format!("sha512-pad-{minor}")
+                    }
+                }),
+            );
+        }
+        for ver in ["5.22.0", "6.1.0", "7.0.0"] {
+            versions.insert(
+                ver.to_owned(),
+                serde_json::json!({
+                    "name": "big-pkg",
+                    "version": ver,
+                    "dependencies": {},
+                    "dist": {
+                        "tarball": format!("{}/big-pkg-{ver}.tgz", server.uri()),
+                        "integrity": format!("sha512-{ver}")
+                    }
+                }),
+            );
+        }
+        let body = serde_json::to_vec(&serde_json::json!({
+            "name": "big-pkg",
+            "dist-tags": { "latest": "7.0.0" },
+            "versions": versions
+        }))
+        .unwrap();
+        assert!(body.len() >= SELECTIVE_RANGE_MIN_BYTES);
+
+        // Sequential: `^5` (selective partial) followed by `^6` (escalates via stash) -> 1 GET.
+        Mock::given(method("GET"))
+            .and(path("/big-pkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("cache-control", "public, max-age=300")
+                    .set_body_raw(body.clone(), "application/json"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/big-pkg/latest"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let cache = tempfile::tempdir().unwrap();
+        let client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()));
+        let access = PublicNpmAccess::ANONYMOUS;
+
+        let first = client
+            .get_npm_preferred_resolution_for_range_with_timings::<NoProjection, _>(
+                "big-pkg",
+                access,
+                Some("^5.0.0"),
+                |v| v == "5.22.0",
+            )
+            .await
+            .unwrap();
+        assert!(!first.versions_complete);
+
+        let second = client
+            .get_npm_preferred_resolution_for_range_with_timings::<NoProjection, _>(
+                "big-pkg",
+                access,
+                Some("^6.0.0"),
+                |v| v == "6.1.0",
+            )
+            .await
+            .unwrap();
+        assert!(second.versions_complete);
+
+        // Flush the async disk write from `second`, then verify a fresh client
+        // immediately reading from disk sees the promoted complete entry as fresh
+        // (sub-second remaining TTL must not exceed whole-second header fresh_for).
+        client.flush_pending_cache_writes().await;
+        let fresh_disk_client = RegistryClient::new()
+            .with_npm_registry_url(server.uri())
+            .with_cache_dir(Some(cache.path().to_path_buf()));
+        let third = fresh_disk_client
+            .get_npm_preferred_resolution_for_range_with_timings::<NoProjection, _>(
+                "big-pkg",
+                access,
+                Some("^4.0.0"),
+                |v| v == "4.1199.0",
+            )
+            .await
+            .unwrap();
+        assert!(third.versions_complete);
+        server.verify().await;
+
+        // Concurrent: `^5` and `^6` racing on a cold cache still issue only 1 GET.
+        let server_conc = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/big-pkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("cache-control", "public, max-age=300")
+                    .set_body_raw(body.clone(), "application/json"),
+            )
+            .expect(1)
+            .mount(&server_conc)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/big-pkg/latest"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server_conc)
+            .await;
+        let cache_conc = tempfile::tempdir().unwrap();
+        let client_conc = RegistryClient::new()
+            .with_npm_registry_url(server_conc.uri())
+            .with_cache_dir(Some(cache_conc.path().to_path_buf()));
+        let (r5, r6) = tokio::join!(
+            client_conc.get_npm_preferred_resolution_for_range_with_timings::<NoProjection, _>(
+                "big-pkg",
+                access,
+                Some("^5.0.0"),
+                |v| v == "5.22.0",
+            ),
+            client_conc.get_npm_preferred_resolution_for_range_with_timings::<NoProjection, _>(
+                "big-pkg",
+                access,
+                Some("^6.0.0"),
+                |v| v == "6.1.0",
+            )
+        );
+        let (r5, r6) = (r5.unwrap(), r6.unwrap());
+        assert!(r5.versions_complete || r6.versions_complete);
+        server_conc.verify().await;
+
+        // Invalidation evicts the stash and forces a fresh GET.
+        let server2 = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/big-pkg"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("cache-control", "public, max-age=300")
+                    .set_body_raw(body, "application/json"),
+            )
+            .expect(2)
+            .mount(&server2)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/big-pkg/latest"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server2)
+            .await;
+        let cache2 = tempfile::tempdir().unwrap();
+        let client2 = RegistryClient::new()
+            .with_npm_registry_url(server2.uri())
+            .with_cache_dir(Some(cache2.path().to_path_buf()));
+        let p1 = client2
+            .get_npm_preferred_resolution_for_range_with_timings::<NoProjection, _>(
+                "big-pkg",
+                access,
+                Some("^5.0.0"),
+                |v| v == "5.22.0",
+            )
+            .await
+            .unwrap();
+        assert!(!p1.versions_complete);
+        let complete_key = client2.npm_direct_metadata_cache_key("big-pkg", access);
+        let pref_key = client2.npm_preferred_metadata_cache_key("big-pkg", access);
+        client2.invalidate_metadata_cache_key(&complete_key);
+        client2.invalidate_metadata_cache_key(&pref_key);
+        let p2 = client2
+            .get_npm_preferred_resolution_for_range_with_timings::<NoProjection, _>(
+                "big-pkg",
+                access,
+                Some("^6.0.0"),
+                |v| v == "6.1.0",
+            )
+            .await
+            .unwrap();
+        assert!(!p2.versions_complete);
+        server2.verify().await;
     }
 
     #[tokio::test]

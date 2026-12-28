@@ -7,6 +7,7 @@ struct Label(String);
 
 impl MetadataProjection for Label {
     const FORMAT: &'static str = "test-label/1";
+    type Query = ();
 
     fn decode(bytes: &[u8]) -> Option<Self> {
         std::str::from_utf8(bytes)
@@ -21,6 +22,7 @@ struct OtherLabel;
 
 impl MetadataProjection for OtherLabel {
     const FORMAT: &'static str = "test-label/2";
+    type Query = ();
 
     fn decode(_: &[u8]) -> Option<Self> {
         Some(Self)
@@ -35,6 +37,7 @@ fn written_slot(client: &RegistryClient, key: &str, metadata: &PackageMetadata) 
             source.slot::<Label>(ProjectionFacts {
                 versions_complete: true,
                 latest: None,
+                covered_ranges: Vec::new(),
             })
         })
         .expect("a persisted document yields a projection slot")

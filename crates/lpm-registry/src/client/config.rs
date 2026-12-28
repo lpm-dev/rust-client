@@ -545,6 +545,9 @@ impl RegistryClient {
                 super::state::WeakEntryMap::new(),
             )),
             history_cache: Arc::new(super::history_cache::HistoryCache::default()),
+            selective_raw_bodies: Arc::new(std::sync::Mutex::new(
+                super::state::SelectiveRawBodyCache::default(),
+            )),
             metadata_memory_cache: None,
             release_time_memory_cache: None,
             metadata_route_overrides: None,
@@ -725,6 +728,9 @@ impl RegistryClient {
             tracing::warn!("failed to secure metadata cache directory: {error}");
         }
         self.history_cache = Arc::new(super::history_cache::HistoryCache::default());
+        self.selective_raw_bodies = Arc::new(std::sync::Mutex::new(
+            super::state::SelectiveRawBodyCache::default(),
+        ));
         self.cache_dir = dir;
         self
     }
@@ -932,6 +938,9 @@ impl RegistryClient {
             firewall_connection: super::http::FirewallConnection::default(),
         });
         self.history_cache = Arc::new(super::history_cache::HistoryCache::default());
+        self.selective_raw_bodies = Arc::new(std::sync::Mutex::new(
+            super::state::SelectiveRawBodyCache::default(),
+        ));
         self.http = http;
         self.worker_metadata_http3_client = Arc::new(tokio::sync::Mutex::new(None));
         self.share_tls_settings_with_session();
@@ -1271,6 +1280,7 @@ impl RegistryClient {
             pending_cache_write_bytes: Arc::clone(&self.pending_cache_write_bytes),
             metadata_cache_mutations: Arc::clone(&self.metadata_cache_mutations),
             history_cache: Arc::clone(&self.history_cache),
+            selective_raw_bodies: Arc::clone(&self.selective_raw_bodies),
             metadata_memory_cache: self.metadata_memory_cache.as_ref().map(Arc::clone),
             release_time_memory_cache: self.release_time_memory_cache.as_ref().map(Arc::clone),
             metadata_route_overrides: self.metadata_route_overrides.as_ref().map(Arc::clone),
@@ -1302,6 +1312,9 @@ impl RegistryClient {
         let clears_prefer_offline = enabled && self.prefer_offline_max_staleness.is_some();
         if self.force_revalidate_metadata != enabled || clears_prefer_offline {
             self.history_cache = Arc::new(super::history_cache::HistoryCache::default());
+            self.selective_raw_bodies = Arc::new(std::sync::Mutex::new(
+                super::state::SelectiveRawBodyCache::default(),
+            ));
             if self.metadata_memory_cache.is_some() {
                 self.metadata_memory_cache = Some(Arc::new(std::sync::Mutex::new(HashMap::new())));
             }
@@ -1343,6 +1356,9 @@ impl RegistryClient {
         if self.prefer_offline_max_staleness != normalized || clears_force_revalidate {
             if clears_force_revalidate {
                 self.history_cache = Arc::new(super::history_cache::HistoryCache::default());
+                self.selective_raw_bodies = Arc::new(std::sync::Mutex::new(
+                    super::state::SelectiveRawBodyCache::default(),
+                ));
             }
             if self.metadata_memory_cache.is_some() {
                 self.metadata_memory_cache = Some(Arc::new(std::sync::Mutex::new(HashMap::new())));

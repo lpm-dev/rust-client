@@ -699,7 +699,7 @@ async fn catalog_migrate_skips_lockfile_update_when_importers_lock_different_ver
         "packages/b/package.json",
         r#"{
   "name": "@ws/b",
-  "dependencies": { "drift-pkg": "^1.0.0" }
+  "dependencies": { "drift-pkg": "^1.1.0" }
 }
 "#,
     );
@@ -710,7 +710,7 @@ async fn catalog_migrate_skips_lockfile_update_when_importers_lock_different_ver
         .unwrap();
     assert!(install.status.success());
 
-    // Now make packages/a declare "^1.0.0" and update its importer snapshot in lpm.lock
+    // Now make both packages declare "^1.0.0" and update their importer snapshots in lpm.lock
     // to simulate staggered installs where a locked 1.0.0 and b locked 1.1.0 under "^1.0.0".
     project.write_file(
         "packages/a/package.json",
@@ -720,9 +720,19 @@ async fn catalog_migrate_skips_lockfile_update_when_importers_lock_different_ver
 }
 "#,
     );
+    project.write_file(
+        "packages/b/package.json",
+        r#"{
+  "name": "@ws/b",
+  "dependencies": { "drift-pkg": "^1.0.0" }
+}
+"#,
+    );
     let lock_path = project.path().join("lpm.lock");
     let mut lock_text = std::fs::read_to_string(&lock_path).unwrap();
-    lock_text = lock_text.replace("drift-pkg = \"1.0.0\"", "drift-pkg = \"^1.0.0\"");
+    lock_text = lock_text
+        .replace("drift-pkg = \"1.0.0\"", "drift-pkg = \"^1.0.0\"")
+        .replace("drift-pkg = \"^1.1.0\"", "drift-pkg = \"^1.0.0\"");
     std::fs::write(&lock_path, &lock_text).unwrap();
 
     let migrated = lpm(&project)

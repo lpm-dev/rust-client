@@ -4086,7 +4086,15 @@ async fn run_with_options_under_store_lock(
                 store_v2_handle.as_ref(),
             )
         {
-            coordinator.start_union_object_validation(Arc::clone(store_v2));
+            let (virtual_store_root, is_shared_store) =
+                lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
+            if !crate::linker_config::should_trust_existing_local_store(
+                project_dir,
+                &virtual_store_root,
+                is_shared_store,
+            ) {
+                coordinator.start_union_object_validation(Arc::clone(store_v2));
+            }
         }
         Some(
             fetch_overlap_join
@@ -4119,12 +4127,14 @@ async fn run_with_options_under_store_lock(
         }
     }
     let mut background_source_scan = {
-        let strict_deps_mode = pkg
-            .lpm
-            .as_ref()
-            .and_then(|l| l.strict_deps.as_deref())
-            .unwrap_or("warn");
-        if strict_deps_mode != "loose" && !json_output && strict_deps_imports.is_none() {
+        let explicit_strict_deps = pkg.lpm.as_ref().and_then(|l| l.strict_deps.as_deref());
+        let strict_deps_mode = explicit_strict_deps.unwrap_or("warn");
+        let skip_phantom_scan_in_frozen = frozen_lockfile_active && explicit_strict_deps.is_none();
+        if strict_deps_mode != "loose"
+            && !skip_phantom_scan_in_frozen
+            && !json_output
+            && strict_deps_imports.is_none()
+        {
             let scan_dir = project_dir.to_path_buf();
             let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let cancel_worker = Arc::clone(&cancel);
@@ -4545,13 +4555,11 @@ async fn run_with_options_under_store_lock(
     install_warnings.extend(git_prepare_warnings);
 
     // Read strictness from package.json "lpm" config
-    let strict_deps = pkg
-        .lpm
-        .as_ref()
-        .and_then(|l| l.strict_deps.as_deref())
-        .unwrap_or("warn");
+    let explicit_strict_deps = pkg.lpm.as_ref().and_then(|l| l.strict_deps.as_deref());
+    let strict_deps = explicit_strict_deps.unwrap_or("warn");
 
-    if strict_deps != "loose" && !json_output {
+    let skip_phantom_scan_in_frozen = frozen_lockfile_active && explicit_strict_deps.is_none();
+    if strict_deps != "loose" && !skip_phantom_scan_in_frozen && !json_output {
         let installed_names: std::collections::HashSet<String> = packages
             .iter()
             .map(|p| p.name.clone())
@@ -4696,8 +4704,11 @@ async fn run_with_options_under_store_lock(
                 }
             }
         }
+    }
 
-        // Quality warnings for LPM packages
+    if strict_deps != "loose" && !json_output {
+        // Quality warnings for LPM packages (always active outside loose/json mode,
+        // even when advisory phantom source scanning is skipped in frozen installs).
         let lpm_packages: Vec<(String, String)> = packages
             .iter()
             .filter(|p| p.is_lpm)

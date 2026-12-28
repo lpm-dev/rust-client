@@ -509,6 +509,7 @@ impl Job {
 pub(super) struct Written {
     pub output: CompletedFile,
     pub size: u64,
+    pub exec_bits: u8,
     pub digest: Option<[u8; 32]>,
 }
 
@@ -596,7 +597,7 @@ impl PendingEntries {
         &mut self,
         pool: &mut WriterPool,
         records: &mut Vec<E>,
-        identities: &mut Vec<Identity>,
+        identities: &mut Vec<Option<Identity>>,
     ) -> Result<(), LpmError> {
         while let Some(completion) = pool.try_receive()? {
             self.store(completion)?;
@@ -610,7 +611,7 @@ impl PendingEntries {
         pool: &mut WriterPool,
         bytes: usize,
         records: &mut Vec<E>,
-        identities: &mut Vec<Identity>,
+        identities: &mut Vec<Option<Identity>>,
     ) -> Result<(), LpmError> {
         self.accept_ready(pool, records, identities)?;
         if self.has_capacity(bytes) {
@@ -631,7 +632,7 @@ impl PendingEntries {
         &mut self,
         pool: &mut WriterPool,
         records: &mut Vec<E>,
-        identities: &mut Vec<Identity>,
+        identities: &mut Vec<Option<Identity>>,
     ) -> Result<(), LpmError> {
         pool.flush()?;
         #[cfg(test)]
@@ -660,7 +661,7 @@ impl PendingEntries {
     fn accept_front<E: crate::ExtractionRecord>(
         &mut self,
         records: &mut Vec<E>,
-        identities: &mut Vec<Identity>,
+        identities: &mut Vec<Option<Identity>>,
     ) -> Result<(), LpmError> {
         while let Some(Slot {
             path,
@@ -672,7 +673,13 @@ impl PendingEntries {
             self.bytes -= bytes;
             let written = result?;
             let stamp = written.output.verify_for_commit()?;
-            let record = E::from_extracted_file(path, written.size, written.digest, stamp)?;
+            let record = E::from_extracted_file(
+                path,
+                written.size,
+                written.exec_bits,
+                written.digest,
+                stamp,
+            )?;
             let identity = written.output.finish_commit();
             records.push(record);
             identities.push(identity);
@@ -1015,9 +1022,11 @@ fn write(mut job: OpenedJob) -> Result<Written, LpmError> {
     let desired_mode =
         (job.exec_bits != 0 || job.base_mode != 0o644).then_some(job.base_mode | job.exec_bits);
     let size = job.bytes.len() as u64;
+    let exec_bits = (job.exec_bits & 0o111) as u8;
     Ok(Written {
         output: job.output.complete_with_mode(desired_mode)?,
         size,
+        exec_bits,
         digest,
     })
 }

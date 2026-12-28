@@ -702,6 +702,75 @@ where
     }
 }
 
+pub(super) const SELECTIVE_RAW_BODY_MAX_ENTRIES: usize = 8;
+pub(super) const SELECTIVE_RAW_BODY_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) struct SelectiveRawBodyEntry {
+    pub(super) complete_key: String,
+    pub(super) etag: Option<String>,
+    pub(super) directive: super::cache::MetadataCacheDirective,
+    pub(super) expires_at: std::time::Instant,
+    pub(super) bytes: Arc<[u8]>,
+}
+
+/// Bounded in-process FIFO buffer holding the raw packument bytes of a recent
+/// selective range decode (`>= 256 KiB` and `<= 16 MiB`) so a second range
+/// spelling on the same package escalates to complete history from RAM with
+/// zero second HTTP GET.
+#[derive(Default)]
+pub(super) struct SelectiveRawBodyCache {
+    entries: std::collections::VecDeque<SelectiveRawBodyEntry>,
+    total_bytes: usize,
+}
+
+impl SelectiveRawBodyCache {
+    pub(super) fn insert(&mut self, entry: SelectiveRawBodyEntry) {
+        let len = entry.bytes.len();
+        if len > SELECTIVE_RAW_BODY_MAX_BYTES {
+            return;
+        }
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|existing| existing.complete_key == entry.complete_key)
+            && let Some(removed) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+        }
+        while self.entries.len() >= SELECTIVE_RAW_BODY_MAX_ENTRIES
+            || self.total_bytes.saturating_add(len) > SELECTIVE_RAW_BODY_MAX_BYTES
+        {
+            let Some(evicted) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        self.entries.push_back(entry);
+    }
+
+    pub(super) fn take(&mut self, complete_key: &str) -> Option<SelectiveRawBodyEntry> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|entry| entry.complete_key == complete_key)?;
+        let entry = self.entries.remove(pos)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes.len());
+        (entry.expires_at > std::time::Instant::now()).then_some(entry)
+    }
+
+    pub(super) fn evict(&mut self, complete_key: &str) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.complete_key == complete_key)
+            && let Some(removed) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.bytes.len());
+        }
+    }
+}
+
 /// Client for communicating with the LPM registry.
 pub struct RegistryClient {
     /// Bundle of HTTP clients keyed by origin. Default client + eager +
@@ -738,6 +807,7 @@ pub struct RegistryClient {
     /// importer resolvers can reuse one parsed registry response without
     /// sharing resolver state.
     pub(super) history_cache: Arc<super::history_cache::HistoryCache>,
+    pub(super) selective_raw_bodies: Arc<std::sync::Mutex<SelectiveRawBodyCache>>,
     pub(super) metadata_memory_cache: Option<MetadataMemoryCache>,
     pub(super) release_time_memory_cache: Option<ReleaseTimeMemoryCache>,
     pub(super) metadata_route_overrides: Option<MetadataRouteOverrides>,

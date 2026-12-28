@@ -247,7 +247,10 @@ pub(super) fn process_edge_with_preferred(
                     &forced,
                     parent.as_deref(),
                 )
-                .map(|h| h.with_parent_version(parent_version));
+                .map(|h| {
+                    h.with_parent_version(parent_version)
+                        .with_root_slot((edge.parent == 0).then_some(edge.local_name.as_str()))
+                });
                 return process_edge_inner(
                     edge,
                     info,
@@ -455,7 +458,8 @@ pub(super) fn process_edge_with_preferred(
             }
             let hit =
                 OverrideHit::aliased(entry, canonical.as_ref().to_owned(), natural, hit_parent)
-                    .with_parent_version(parent_version);
+                    .with_parent_version(parent_version)
+                    .with_root_slot((edge.parent == 0).then_some(edge.local_name.as_str()));
             state.overrides.record_hit(hit);
             if edge.parent == 0 {
                 if alias_pkg != edge.local_name {
@@ -517,7 +521,10 @@ pub(super) fn process_edge_with_preferred(
                     &forced,
                     hit_parent,
                 )
-                .map(|h| h.with_parent_version(parent_version));
+                .map(|h| {
+                    h.with_parent_version(parent_version)
+                        .with_root_slot((edge.parent == 0).then_some(edge.local_name.as_str()))
+                });
                 return process_edge_inner(
                     edge,
                     info,

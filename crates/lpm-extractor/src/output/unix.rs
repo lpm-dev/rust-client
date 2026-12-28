@@ -208,11 +208,65 @@ pub(crate) struct OutputTree {
     visible_root_path: PathBuf,
     root: Arc<File>,
     root_identity: Identity,
+    root_created_at_nanos: Option<i128>,
     directories: BytePathMap<DirectoryRecord>,
     directory_identities: HashMap<Identity, PathBuf>,
     parent: Option<Parent>,
     recent_parents: Arc<Mutex<ParentCache>>,
     private_staging: bool,
+    skip_source_stamp: bool,
+    #[cfg(target_os = "linux")]
+    process_umask: Option<u32>,
+}
+
+#[cfg(target_os = "linux")]
+fn dir_may_have_posix_default_acl(dir: &File) -> bool {
+    use std::os::fd::AsRawFd as _;
+    const DOT: &CStr = c".";
+    const NAME: &CStr = c"system.posix_acl_default";
+    // `dir` is opened with `O_PATH`, on which `fgetxattr` always fails with
+    // `EBADF`. Re-open `.` relative to `dir` with `O_RDONLY | O_DIRECTORY`
+    // so `fgetxattr` queries the real directory inode, and treat ONLY
+    // `ENODATA` as definitively "no default ACL" (failing closed on `ENOTSUP`
+    // for NFSv4/CIFS/FUSE mounts that may enforce non-POSIX inherited ACLs).
+    let ro_fd = loop {
+        // SAFETY: `dir` is a valid open directory fd and `DOT` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                DOT.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            break fd;
+        }
+        if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+            return true;
+        }
+    };
+    let ro_file = unsafe {
+        // SAFETY: `ro_fd` is a newly opened owned descriptor.
+        File::from_raw_fd(ro_fd)
+    };
+    // SAFETY: `ro_file` is a valid open `O_RDONLY` directory fd and `NAME` is NUL-terminated.
+    let res =
+        unsafe { libc::fgetxattr(ro_file.as_raw_fd(), NAME.as_ptr(), std::ptr::null_mut(), 0) };
+    if res >= 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(libc::ENODATA)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_process_umask() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Umask:") {
+            return u32::from_str_radix(rest.trim(), 8).ok();
+        }
+    }
+    None
 }
 
 impl OutputTree {
@@ -225,17 +279,31 @@ impl OutputTree {
         root_path: PathBuf,
         visible_root_path: PathBuf,
         private_staging: bool,
-        _needs_source_stamp: bool,
+        needs_source_stamp: bool,
     ) -> Result<Self, LpmError> {
         let root = open_directory(libc::AT_FDCWD, &c_path(&root_path)?)?;
         let root_meta = root.metadata()?;
         let root_identity = Identity::from_metadata(&root_meta);
+        let root_created_at_nanos = match (
+            unix_timespec_to_ns(root_meta.mtime(), root_meta.mtime_nsec()),
+            unix_timespec_to_ns(root_meta.ctime(), root_meta.ctime_nsec()),
+        ) {
+            (Some(m), Some(c)) => Some(i128::from(m.min(c))),
+            (Some(m), None) => Some(i128::from(m)),
+            (None, Some(c)) => Some(i128::from(c)),
+            (None, None) => None,
+        };
         // Only trust caller-declared private staging when the staging root is
         // owned by the current effective user and has no group/other bits.
         // SAFETY: `geteuid` is thread-safe and has no preconditions.
         let effective_private_staging = private_staging
             && (root_meta.mode() & 0o077 == 0)
             && root_meta.uid() == unsafe { libc::geteuid() };
+        let skip_source_stamp = effective_private_staging && !needs_source_stamp;
+        #[cfg(target_os = "linux")]
+        let process_umask = (skip_source_stamp && !dir_may_have_posix_default_acl(&root))
+            .then(read_linux_process_umask)
+            .flatten();
         let mut directory_identities = HashMap::with_capacity(16);
         directory_identities.insert(root_identity, PathBuf::new());
         Ok(Self {
@@ -243,6 +311,7 @@ impl OutputTree {
             visible_root_path,
             root: Arc::new(root),
             root_identity,
+            root_created_at_nanos,
             directories: BytePathMap::with_capacity(16),
             directory_identities,
             parent: None,
@@ -250,7 +319,21 @@ impl OutputTree {
                 parent_cache_capacity(),
             ))),
             private_staging: effective_private_staging,
+            skip_source_stamp,
+            #[cfg(target_os = "linux")]
+            process_umask,
         })
+    }
+
+    pub(crate) fn directory_paths(&self) -> Vec<PathBuf> {
+        self.directories
+            .keys()
+            .map(|bytes| path_from_bytes(bytes).to_path_buf())
+            .collect()
+    }
+
+    pub(crate) fn root_created_at_nanos(&self) -> Option<i128> {
+        self.root_created_at_nanos
     }
 
     fn park_current_parent(&mut self) {
@@ -508,6 +591,9 @@ impl OutputTree {
             path: path.to_path_buf(),
             recent_parents: Arc::downgrade(&self.recent_parents),
             private_staging: self.private_staging,
+            skip_source_stamp: self.skip_source_stamp,
+            #[cfg(target_os = "linux")]
+            process_umask: self.process_umask,
         })
     }
 
@@ -571,6 +657,9 @@ impl OutputTree {
             recent.capacity
         };
         self.validate_root()?;
+        if self.skip_source_stamp {
+            return Ok(None);
+        }
         let mut sorted: Vec<(&[u8], Identity)> = self
             .directories
             .iter()
@@ -706,7 +795,11 @@ impl OutputTree {
         Ok(Identity::from_stat(&metadata))
     }
 
-    pub(crate) fn cleanup<E: ExtractionRecord>(&mut self, files: &[E], identities: &[Identity]) {
+    pub(crate) fn cleanup<E: ExtractionRecord>(
+        &mut self,
+        files: &[E],
+        identities: &[Option<Identity>],
+    ) {
         self.parent = None;
         self.recent_parents
             .lock()
@@ -715,6 +808,7 @@ impl OutputTree {
         if files.len() != identities.len() {
             return;
         }
+        let root_intact_for_unpinned = self.private_staging && self.validate_root().is_ok();
         for (record, identity) in files.iter().zip(identities).rev() {
             let path = record.relative_path();
             let Some(parent) = path.parent() else {
@@ -727,9 +821,17 @@ impl OutputTree {
                 && let Ok(name) = CString::new(leaf.as_bytes())
             {
                 let base = directory.as_ref().unwrap_or(&self.root).as_raw_fd();
-                if stat_at(base, &name)
-                    .is_ok_and(|metadata| *identity == Identity::from_stat(&metadata))
-                {
+                let should_unlink = match identity {
+                    Some(expected) => stat_at(base, &name)
+                        .is_ok_and(|metadata| *expected == Identity::from_stat(&metadata)),
+                    None => {
+                        root_intact_for_unpinned
+                            && stat_at(base, &name).is_ok_and(|metadata| {
+                                metadata.st_mode & libc::S_IFMT == libc::S_IFREG
+                            })
+                    }
+                };
+                if should_unlink {
                     let _ = unlink(base, &name, 0);
                 }
             }
@@ -772,6 +874,9 @@ pub(crate) struct NewFile {
     path: PathBuf,
     recent_parents: Weak<Mutex<ParentCache>>,
     private_staging: bool,
+    skip_source_stamp: bool,
+    #[cfg(target_os = "linux")]
+    process_umask: Option<u32>,
 }
 
 impl NewFile {
@@ -835,6 +940,9 @@ impl NewFile {
             name: self.name,
             committed: false,
             private_staging: self.private_staging,
+            skip_source_stamp: self.skip_source_stamp,
+            #[cfg(target_os = "linux")]
+            process_umask: self.process_umask,
         })
     }
 }
@@ -907,6 +1015,9 @@ pub(crate) struct PendingFile {
     name: CString,
     committed: bool,
     private_staging: bool,
+    skip_source_stamp: bool,
+    #[cfg(target_os = "linux")]
+    process_umask: Option<u32>,
 }
 impl PendingFile {
     pub(crate) fn validate(&self) -> Result<(), LpmError> {
@@ -929,6 +1040,26 @@ impl PendingFile {
         self,
         desired_mode: Option<u32>,
     ) -> Result<CompletedFile, LpmError> {
+        if self.skip_source_stamp {
+            if let Some(desired) = desired_mode {
+                use std::os::unix::fs::PermissionsExt;
+                #[cfg(target_os = "linux")]
+                let needs_chmod = self
+                    .process_umask
+                    .is_none_or(|umask| (desired & umask) != 0);
+                #[cfg(not(target_os = "linux"))]
+                let needs_chmod = true;
+                if needs_chmod {
+                    self.file
+                        .set_permissions(std::fs::Permissions::from_mode(desired))?;
+                }
+            }
+            return Ok(CompletedFile {
+                pending: self,
+                identity: None,
+                prechecked_stamp: Some(None),
+            });
+        }
         let mut meta = self.file.metadata()?;
         if let Some(desired) = desired_mode {
             use std::os::unix::fs::PermissionsExt;
@@ -944,7 +1075,7 @@ impl PendingFile {
             .then(|| unix_stamp_from_metadata(&meta));
         Ok(CompletedFile {
             pending: self,
-            identity,
+            identity: Some(identity),
             prechecked_stamp,
         })
     }
@@ -994,7 +1125,7 @@ fn c_path(path: &Path) -> io::Result<CString> {
 pub(crate) struct CompletedFile {
     // Pin the original file identity until ordered acceptance or rollback.
     pending: PendingFile,
-    identity: Identity,
+    identity: Option<Identity>,
     prechecked_stamp: Option<Option<ExtractedFileStamp>>,
 }
 
@@ -1005,7 +1136,7 @@ impl CompletedFile {
         }
         let current = stat_at(self.pending.directory.as_raw_fd(), &self.pending.name)?;
         if current.st_mode & libc::S_IFMT != libc::S_IFREG
-            || self.identity != Identity::from_stat(&current)
+            || self.identity != Some(Identity::from_stat(&current))
         {
             return Err(LpmError::Archive(
                 "tarball output file changed before acceptance".into(),
@@ -1014,14 +1145,14 @@ impl CompletedFile {
         Ok(unix_stamp_from_stat(&current))
     }
 
-    pub(crate) fn finish_commit(self) -> Identity {
+    pub(crate) fn finish_commit(self) -> Option<Identity> {
         let identity = self.identity;
         self.pending.commit();
         identity
     }
 
     #[cfg(test)]
-    pub(crate) fn commit(self) -> Result<(Identity, Option<ExtractedFileStamp>), LpmError> {
+    pub(crate) fn commit(self) -> Result<(Option<Identity>, Option<ExtractedFileStamp>), LpmError> {
         let stamp = self.verify_for_commit()?;
         Ok((self.finish_commit(), stamp))
     }
@@ -1153,7 +1284,7 @@ fn open_known_parent(_root: &File, _path: &Path) -> io::Result<Option<(File, CSt
 fn mkdir(base: RawFd, name: &CStr) -> io::Result<()> {
     retry_syscall(|| unsafe {
         // SAFETY: The base descriptor is live and name is NUL-terminated.
-        libc::mkdirat(base, name.as_ptr(), 0o777)
+        libc::mkdirat(base, name.as_ptr(), 0o755)
     })
 }
 fn unlink(base: RawFd, name: &CStr, flags: i32) -> io::Result<()> {

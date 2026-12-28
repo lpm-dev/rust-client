@@ -1581,6 +1581,8 @@ pub struct ExtractedFileDigest {
     pub relative_path: PathBuf,
     /// Final byte length written for this archive entry.
     pub size: u64,
+    /// Tar header execute permission bits (`mode & 0o111`).
+    pub exec_bits: u8,
     /// BLAKE3 digest of the final bytes written for this archive entry.
     pub blake3_digest: [u8; 32],
     /// Handle-bound file stamp captured at extraction acceptance, when available.
@@ -1605,8 +1607,14 @@ pub struct ExtractedTree {
     pub files: Vec<ExtractedFileDigest>,
     /// Every directory the extraction created below its root, stamped as it
     /// stood once extraction ended; `None` where that isn't recorded (off
-    /// Unix, or a time a stamp can't hold).
+    /// Unix, lazy stamp-free extraction, or a time a stamp can't hold).
     pub directories: Option<Vec<ExtractedDirStamp>>,
+    /// Relative paths of every directory the extraction created below its
+    /// root, populated even when `directories` is `None`.
+    pub directory_paths: Vec<PathBuf>,
+    /// Filesystem timestamp (Unix nanos) captured from the staging root when
+    /// extraction opened it (for `MetadataBasis::StructuralWindow` lower bound).
+    pub root_created_at_nanos: Option<i128>,
     /// Whether `files[*].blake3_digest` holds real per-file BLAKE3 digests
     /// (`true`) or zeroed placeholders from metadata-only extraction (`false`).
     pub digests_computed: bool,
@@ -1624,6 +1632,8 @@ pub struct ExtractedTree {
 struct Extraction<E> {
     records: Vec<E>,
     directories: Option<Vec<ExtractedDirStamp>>,
+    directory_paths: Vec<PathBuf>,
+    root_created_at_nanos: Option<i128>,
     root_package_json: Option<Vec<u8>>,
     has_root_binding_gyp: bool,
 }
@@ -1633,6 +1643,8 @@ impl From<Extraction<ExtractedFileDigest>> for ExtractedTree {
         Self {
             files: extraction.records,
             directories: extraction.directories,
+            directory_paths: extraction.directory_paths,
+            root_created_at_nanos: extraction.root_created_at_nanos,
             digests_computed: true,
             root_package_json: extraction.root_package_json,
             has_root_binding_gyp: extraction.has_root_binding_gyp,
@@ -1646,6 +1658,7 @@ trait ExtractionRecord: Sized {
     fn from_extracted_file(
         relative_path: PathBuf,
         size: u64,
+        exec_bits: u8,
         blake3_digest: Option<[u8; 32]>,
         source_stamp: Option<ExtractedFileStamp>,
     ) -> Result<Self, LpmError>;
@@ -1659,6 +1672,7 @@ impl ExtractionRecord for PathBuf {
     fn from_extracted_file(
         relative_path: PathBuf,
         _size: u64,
+        _exec_bits: u8,
         _blake3_digest: Option<[u8; 32]>,
         _source_stamp: Option<ExtractedFileStamp>,
     ) -> Result<Self, LpmError> {
@@ -1682,12 +1696,14 @@ impl ExtractionRecord for ExtractedFileMetadata {
     fn from_extracted_file(
         relative_path: PathBuf,
         size: u64,
+        exec_bits: u8,
         blake3_digest: Option<[u8; 32]>,
         source_stamp: Option<ExtractedFileStamp>,
     ) -> Result<Self, LpmError> {
         Ok(Self(ExtractedFileDigest {
             relative_path,
             size,
+            exec_bits: exec_bits & 0o111,
             blake3_digest: blake3_digest.unwrap_or([0u8; 32]),
             source_stamp,
         }))
@@ -1707,6 +1723,8 @@ impl ExtractedTree {
                 .map(|entry| entry.0)
                 .collect(),
             directories: extraction.directories,
+            directory_paths: extraction.directory_paths,
+            root_created_at_nanos: extraction.root_created_at_nanos,
             digests_computed: false,
             root_package_json: extraction.root_package_json,
             has_root_binding_gyp: extraction.has_root_binding_gyp,
@@ -1720,6 +1738,7 @@ impl ExtractionRecord for ExtractedFileDigest {
     fn from_extracted_file(
         relative_path: PathBuf,
         size: u64,
+        exec_bits: u8,
         blake3_digest: Option<[u8; 32]>,
         source_stamp: Option<ExtractedFileStamp>,
     ) -> Result<Self, LpmError> {
@@ -1732,6 +1751,7 @@ impl ExtractionRecord for ExtractedFileDigest {
         Ok(Self {
             relative_path,
             size,
+            exec_bits: exec_bits & 0o111,
             blake3_digest,
             source_stamp,
         })
@@ -3085,6 +3105,7 @@ enum ArchiveEnd {
 
 thread_local! {
     static READ_ONLY_EXTRACTED_FILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static COLLECT_SOURCE_STAMPS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Run `f` with regular files extracted as `0o444 | exec_bits` on Unix
@@ -3102,12 +3123,33 @@ pub fn with_read_only_file_mode<R>(read_only: bool, f: impl FnOnce() -> R) -> R 
     f()
 }
 
+/// Control whether private-staging extractions collect per-file/per-directory
+/// filesystem stamps (`true` by default). Setting `false` lets callers using
+/// `MetadataBasis::StructuralWindow` skip per-file `fstat` /
+/// `GetFileInformationByHandle` and per-directory `OutputTree::validate`
+/// walks when the staging root is verified owner-only.
+pub fn with_source_stamp_collection<R>(collect: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            COLLECT_SOURCE_STAMPS.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = COLLECT_SOURCE_STAMPS.with(|cell| cell.replace(collect));
+    let _guard = Guard(previous);
+    f()
+}
+
 fn current_extracted_file_base_mode() -> u32 {
     if READ_ONLY_EXTRACTED_FILES.with(std::cell::Cell::get) {
         0o444
     } else {
         0o644
     }
+}
+
+fn current_collect_source_stamps() -> bool {
+    COLLECT_SOURCE_STAMPS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -3324,11 +3366,13 @@ where
         target_dir.canonicalize().map_err(LpmError::Io)?
     };
     let mut path_ledger_budget = PathLedgerBudget::new(limits.max_path_ledger_bytes);
+    let needs_source_stamp =
+        compute_blake3 || !inspection_mode.is_private_staging() || current_collect_source_stamps();
     let mut output = OutputTree::new_with_private_staging(
         extraction_root,
         target_dir.to_path_buf(),
         inspection_mode.is_private_staging(),
-        compute_blake3 || !inspection_mode.is_private_staging(),
+        needs_source_stamp,
     )?;
     let mut seen_archive_paths = CaseFoldPathIndex::new();
     let file_base_mode = current_extracted_file_base_mode();
@@ -3465,6 +3509,7 @@ where
                         writers::Written {
                             output: completed,
                             size,
+                            exec_bits: (exec_bits & 0o111) as u8,
                             digest,
                         },
                     );
@@ -3583,7 +3628,7 @@ where
                         bytes: wants_inspect.then_some(slice_for_write).flatten(),
                         blake3_digest,
                     });
-                    (output.accepted_file_identity(&relative_path)?, stamp)
+                    (Some(output.accepted_file_identity(&relative_path)?), stamp)
                 }
                 InspectionMode::PrivateStagingInMemory => {
                     let completed = pending.complete_with_mode(desired_mode)?;
@@ -3603,11 +3648,17 @@ where
                     (completed.finish_commit(), stamp)
                 }
                 InspectionMode::WithoutCallback => {
-                    pending.commit_with_stamp_and_mode(desired_mode)?
+                    let (identity, stamp) = pending.commit_with_stamp_and_mode(desired_mode)?;
+                    (Some(identity), stamp)
                 }
             };
-            let extracted_file =
-                E::from_extracted_file(relative_path, size, blake3_digest, source_stamp)?;
+            let extracted_file = E::from_extracted_file(
+                relative_path,
+                size,
+                (exec_bits & 0o111) as u8,
+                blake3_digest,
+                source_stamp,
+            )?;
 
             match path_match {
                 ArchivePathMatch::New { folded_hash } => {
@@ -3653,6 +3704,8 @@ where
         Ok(directories) => Ok(Extraction {
             records: extracted_files,
             directories,
+            directory_paths: output.directory_paths(),
+            root_created_at_nanos: output.root_created_at_nanos(),
             root_package_json,
             has_root_binding_gyp,
         }),
@@ -6118,7 +6171,7 @@ mod tests {
             )
             .unwrap();
         let identity = output.accepted_file_identity(&extracted_files[0]).unwrap();
-        output.cleanup(&extracted_files, &[identity]);
+        output.cleanup(&extracted_files, &[Some(identity)]);
 
         assert!(existing.exists());
         assert!(!existing.join("written-by-extraction.js").exists());
@@ -7217,5 +7270,120 @@ mod tests {
             err.to_string().contains("truncated") || err.to_string().contains("unexpected EOF"),
             "unexpected error for truncated tar slice: {err}"
         );
+    }
+
+    #[test]
+    fn private_staging_skip_source_stamp_returns_directory_paths_and_none_stamps() {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (path, body, mode) in [
+                (
+                    "package/package.json",
+                    br#"{"name":"lazy","version":"1.0.0"}"#.as_slice(),
+                    0o644,
+                ),
+                (
+                    "package/bin/cli.js",
+                    b"#!/usr/bin/env node\n".as_slice(),
+                    0o755,
+                ),
+                (
+                    "package/lib/nested/util.js",
+                    b"module.exports = 1;\n".as_slice(),
+                    0o644,
+                ),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(mode);
+                header.set_cksum();
+                builder.append_data(&mut header, path, body).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+            enc.write_all(&tar_bytes).unwrap();
+            enc.finish().unwrap();
+        }
+
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("stage");
+        std::fs::create_dir(&target).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let tree = with_source_stamp_collection(false, || {
+            extract_tarball_private_staging_with_digest_mode(&gz, &target, false)
+        })
+        .unwrap();
+
+        assert!(!tree.digests_computed);
+        assert!(tree.directories.is_none());
+        assert!(tree.root_created_at_nanos.is_some());
+        assert!(tree.files.iter().all(|f| f.source_stamp.is_none()));
+        assert!(tree.directory_paths.contains(&PathBuf::from("bin")));
+        assert!(tree.directory_paths.contains(&PathBuf::from("lib")));
+        assert!(tree.directory_paths.contains(&PathBuf::from("lib/nested")));
+        let cli = tree
+            .files
+            .iter()
+            .find(|f| f.relative_path == Path::new("bin/cli.js"))
+            .unwrap();
+        assert_eq!(cli.exec_bits, 0o111);
+        let util = tree
+            .files
+            .iter()
+            .find(|f| f.relative_path == Path::new("lib/nested/util.js"))
+            .unwrap();
+        assert_eq!(util.exec_bits, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_staging_skip_source_stamp_non_owner_only_root_still_collects_stamps() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let body = br#"{"name":"open-root","version":"1.0.0"}"#;
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "package/package.json", &body[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let mut gz = Vec::new();
+        {
+            use std::io::Write as _;
+            let mut enc = flate2::write::GzEncoder::new(&mut gz, flate2::Compression::fast());
+            enc.write_all(&tar_bytes).unwrap();
+            enc.finish().unwrap();
+        }
+
+        let parent = tempfile::tempdir().unwrap();
+        let target = parent.path().join("stage-0755");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tree = with_source_stamp_collection(false, || {
+            extract_tarball_private_staging_with_digest_mode(&gz, &target, false)
+        })
+        .unwrap();
+
+        assert!(
+            tree.directories.is_some(),
+            "non-owner-only root must disable private_staging fast path and retain stamps"
+        );
+        assert!(tree.files.iter().all(|f| f.source_stamp.is_some()));
     }
 }

@@ -776,28 +776,13 @@ pub(crate) fn strip_object_metadata_names(
     for file in &tree.files {
         note_object_metadata_root(&file.relative_path, &mut names, &mut may_fold);
     }
-    match &tree.directories {
-        Some(directories) => {
-            for directory in directories {
-                note_object_metadata_root(&directory.relative_path, &mut names, &mut may_fold);
-            }
+    if let Some(directories) = &tree.directories {
+        for directory in directories {
+            note_object_metadata_root(&directory.relative_path, &mut names, &mut may_fold);
         }
-        None => {
-            let entries = std::fs::read_dir(tmp_dir).map_err(|error| {
-                LpmError::Store(format!(
-                    "failed to list extracted object at {}: {error}",
-                    tmp_dir.display()
-                ))
-            })?;
-            for entry in entries {
-                let entry = entry.map_err(|error| {
-                    LpmError::Store(format!(
-                        "failed to list extracted object at {}: {error}",
-                        tmp_dir.display()
-                    ))
-                })?;
-                note_object_metadata_root(Path::new(&entry.file_name()), &mut names, &mut may_fold);
-            }
+    } else {
+        for directory in &tree.directory_paths {
+            note_object_metadata_root(directory, &mut names, &mut may_fold);
         }
     }
     for name in &names {
@@ -820,6 +805,7 @@ pub(crate) fn strip_object_metadata_names(
                     .flatten()
                     .map(|directory| directory.relative_path.as_path()),
             )
+            .chain(tree.directory_paths.iter().map(PathBuf::as_path))
             .filter_map(root_name)
             .collect();
         roots.sort_unstable();
@@ -844,6 +830,8 @@ pub(crate) fn strip_object_metadata_names(
     if let Some(directories) = &mut tree.directories {
         directories.retain(|directory| !under_any_root(&directory.relative_path, &names));
     }
+    tree.directory_paths
+        .retain(|directory| !under_any_root(directory, &names));
     Ok(())
 }
 

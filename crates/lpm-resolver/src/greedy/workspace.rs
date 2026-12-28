@@ -9,8 +9,9 @@ use super::{
     SharedMetadataConcurrency,
     resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots,
 };
+use crate::npm_version::NpmVersion;
 use crate::overrides::{OverrideHit, OverrideSet};
-use crate::package::CanonicalKey;
+use crate::package::{CanonicalKey, ResolverPackage};
 use crate::policy::ResolverPolicy;
 use crate::provider::{
     CachedPackageInfo, SharedCache, select_override_target, version_allowed_by_policy,
@@ -200,23 +201,25 @@ pub fn resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_eve
         };
         let mut histories = PeerHistories::default();
         loop {
-            let union = resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
-                Arc::clone(&client),
-                dependencies.clone(),
-                overrides.clone(),
-                route_table.clone(),
-                npm_fanout,
-                None,
-                Arc::clone(&shared_cache),
-                auto_install_peers,
-                include_optional_dependencies,
-                union_policy.clone(),
-                selected_package_tx.clone(),
-                shared_fact_cache.as_ref().map(Arc::clone),
-                shared_metadata_concurrency.clone(),
-            )
-            .await
-            .map_err(|error| naming_member_dependencies(error, &slots))?;
+            let mut union =
+                resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots(
+                    Arc::clone(&client),
+                    dependencies.clone(),
+                    overrides.clone(),
+                    route_table.clone(),
+                    npm_fanout,
+                    None,
+                    Arc::clone(&shared_cache),
+                    auto_install_peers,
+                    include_optional_dependencies,
+                    union_policy.clone(),
+                    selected_package_tx.clone(),
+                    shared_fact_cache.as_ref().map(Arc::clone),
+                    shared_metadata_concurrency.clone(),
+                )
+                .await
+                .map_err(|error| naming_member_dependencies(error, &slots))?;
+            reconcile_union_versions(&mut union, &dependencies, &overrides, &union_policy);
             let indexes = UnionIndexes::new(&union, &slots);
             let mut parsed_peers_cache: Vec<Option<Vec<ParsedUnionPeer>>> =
                 (0..union.packages.len()).map(|_| None).collect();
@@ -551,6 +554,570 @@ async fn project_hydrating_peer_histories(
     }
 }
 
+/// Deterministic workspace-union version deduplication.
+///
+/// When multiple versions of the same registry package appear in the union
+/// graph (for example `@expo/metro` exact-pinning `metro@0.83.3` while
+/// `react-native` asks for `metro@^0.83.1` and selects `0.83.8`, whose sibling
+/// `metro-*@0.83.8` packages mutually pin each other), this pass computes the
+/// set of nodes independently required via rigid edges from workspace roots
+/// and deterministically redirects flexible edges onto the highest-semver
+/// non-deprecated required version that satisfies the edge range without
+/// adding new required peers. Unreachable duplicate subtrees are then pruned.
+///
+/// Preserves DECISIONS.md #4/#13 (locked preferred versions stay immovable),
+/// #19 (never redirects a flexible edge onto a deprecated version), overrides,
+/// local overrides, release-age/trust policy packages, and `LowestDirect` mode.
+fn reconcile_union_versions(
+    union: &mut ResolveResult,
+    root_deps: &RootDependencies,
+    overrides: &OverrideSet,
+    policy: &ResolverPolicy,
+) {
+    if policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect
+        || union.packages.len() < 2
+    {
+        return;
+    }
+
+    // Collect package families referenced as peer providers anywhere in the
+    // union (including external/injected workspace or local source manifests)
+    // so reconciliation never downgrades a provider or prunes an ancestor
+    // providing a peer out of an incoming peer range.
+    let mut peer_referenced_families: HashSet<String> =
+        root_deps.external_peer_providers.iter().cloned().collect();
+    for pkg in &union.packages {
+        for peer in pkg.peers.iter() {
+            peer_referenced_families.insert(peer.target_name.clone());
+        }
+        let canonical = CanonicalKey::from(&pkg.package);
+        if let Some(info) = union.cache.get(&canonical) {
+            let effective_info = if union.local_override_nodes.contains(&pkg.resolution_id) {
+                info.local_override_info().unwrap_or(info.as_ref())
+            } else {
+                info.as_ref()
+            };
+            if let Some(peer_deps) =
+                crate::effective_deps::effective_peer_dependencies(effective_info, &pkg.version)
+            {
+                for peer in peer_deps {
+                    peer_referenced_families.insert(peer.alias.unwrap_or(peer.name).to_owned());
+                }
+            }
+        }
+    }
+
+    // Reverse-BFS from peer-provider nodes over dependency edges so rewriting
+    // an ancestor can never prune a peer provider out of an importer's closure.
+    let mut peer_provider_protected: HashSet<ResolutionNodeId> = HashSet::new();
+    if !peer_referenced_families.is_empty() {
+        let mut reverse_parents: HashMap<ResolutionNodeId, Vec<ResolutionNodeId>> = HashMap::new();
+        let mut rev_q: VecDeque<ResolutionNodeId> = VecDeque::new();
+        for pkg in &union.packages {
+            let cname = pkg.package.canonical_name();
+            if peer_referenced_families.contains(cname.as_str())
+                && peer_provider_protected.insert(pkg.resolution_id)
+            {
+                rev_q.push_back(pkg.resolution_id);
+            }
+            for &child_id in pkg.dependency_targets.values() {
+                reverse_parents
+                    .entry(child_id)
+                    .or_default()
+                    .push(pkg.resolution_id);
+            }
+        }
+        while let Some(node_id) = rev_q.pop_front() {
+            if let Some(parents) = reverse_parents.get(&node_id) {
+                for &parent_id in parents {
+                    if peer_provider_protected.insert(parent_id) {
+                        rev_q.push_back(parent_id);
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 1: Collect candidate multi-version npm families.
+    let mut all_by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, pkg) in union.packages.iter().enumerate() {
+        if let ResolverPackage::Npm {
+            name,
+            context: None,
+        } = &pkg.package
+        {
+            all_by_name.entry(name.as_str()).or_default().push(idx);
+        }
+    }
+
+    let mut families: HashMap<String, Vec<(NpmVersion, ResolutionNodeId, usize)>> = HashMap::new();
+    for (name, indices) in all_by_name {
+        if indices.len() < 2 {
+            continue;
+        }
+        if peer_referenced_families.contains(name) {
+            continue;
+        }
+        if indices.iter().any(|&i| {
+            union
+                .local_override_nodes
+                .contains(&union.packages[i].resolution_id)
+        }) {
+            continue;
+        }
+        if !overrides.is_empty() && overrides.may_match_package(name) {
+            continue;
+        }
+        if union
+            .applied_overrides
+            .iter()
+            .any(|hit| hit.package == name || hit.via_parent.as_deref() == Some(name))
+        {
+            continue;
+        }
+        let canonical = CanonicalKey::npm(name);
+        if policy.time_cutoff_applies_to_package(&canonical)
+            || policy.release_times_needed_for_package(&canonical)
+            || policy.trust_policy_applies_to_package(&canonical)
+        {
+            continue;
+        }
+        let Some(info) = union.cache.get(&canonical) else {
+            continue;
+        };
+        if !info.workspace_versions.is_empty() {
+            continue;
+        }
+        let mut versions: Vec<(NpmVersion, ResolutionNodeId, usize)> = indices
+            .into_iter()
+            .map(|i| {
+                let p = &union.packages[i];
+                (p.version.clone(), p.resolution_id, i)
+            })
+            .collect();
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        // Require distinct versions so ambiguous same-version nodes are never conflated.
+        if versions.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            continue;
+        }
+        families.insert(name.to_owned(), versions);
+    }
+    if families.is_empty() {
+        return;
+    }
+
+    let id_to_idx: HashMap<ResolutionNodeId, usize> = union
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(idx, pkg)| (pkg.resolution_id, idx))
+        .collect();
+
+    let parse_registry_range = |raw: &str| -> Option<NpmRange> {
+        match Specifier::parse(raw).ok()? {
+            Specifier::SemverRange(range) | Specifier::NpmAlias { range, .. } => {
+                NpmRange::parse(&range).ok()
+            }
+            _ => None,
+        }
+    };
+
+    let is_deprecated = |canonical: &str, version: &NpmVersion| -> bool {
+        union
+            .cache
+            .get(&CanonicalKey::npm(canonical))
+            .is_none_or(|info| info.is_version_deprecated(version))
+    };
+
+    let is_lock_preferred = |canonical: &str, version: &NpmVersion| -> bool {
+        policy
+            .preferred_versions_for(&CanonicalKey::npm(canonical))
+            .is_some_and(|prefs| prefs.contains(version))
+    };
+
+    // Collect ALL transitive peer declarations (both required and optional,
+    // preserving manifest-local alias identity, target canonical name, range,
+    // and optionality) across a node's dependency closure, failing closed on
+    // any missing version or local-override metadata.
+    let collect_transitive_peers =
+        |root_id: ResolutionNodeId| -> Option<HashSet<(String, String, String, bool)>> {
+            let mut declared: HashSet<(String, String, String, bool)> = HashSet::new();
+            let mut visited: HashSet<ResolutionNodeId> = HashSet::new();
+            let mut q: VecDeque<ResolutionNodeId> = VecDeque::new();
+            visited.insert(root_id);
+            q.push_back(root_id);
+            while let Some(node_id) = q.pop_front() {
+                let &idx = id_to_idx.get(&node_id)?;
+                let pkg = &union.packages[idx];
+                let canonical = CanonicalKey::from(&pkg.package);
+                let info = union.cache.get(&canonical)?;
+                let effective_info = if union.local_override_nodes.contains(&pkg.resolution_id) {
+                    info.local_override_info()?
+                } else {
+                    info.as_ref()
+                };
+                let peer_deps = crate::effective_deps::effective_peer_dependencies(
+                    effective_info,
+                    &pkg.version,
+                )?;
+                for p in peer_deps {
+                    let target = p.alias.unwrap_or(p.name);
+                    declared.insert((
+                        p.name.to_owned(),
+                        target.to_owned(),
+                        p.range.to_owned(),
+                        p.optional,
+                    ));
+                }
+                for &child_id in pkg.dependency_targets.values() {
+                    if visited.insert(child_id) {
+                        q.push_back(child_id);
+                    }
+                }
+            }
+            Some(declared)
+        };
+
+    let peer_compatible = |from_id: ResolutionNodeId, to_id: ResolutionNodeId| -> bool {
+        let (Some(to_declared), Some(from_declared)) = (
+            collect_transitive_peers(to_id),
+            collect_transitive_peers(from_id),
+        ) else {
+            return false;
+        };
+        to_declared.is_subset(&from_declared)
+    };
+
+    // Determine whether an edge to `dst_id` with declared range `raw_range`
+    // is flexible (can be satisfied by another non-optional, non-deprecated
+    // existing node in `families`, without pruning any peer provider).
+    let flexible_range_for_edge =
+        |raw_range: Option<&str>, dst_id: ResolutionNodeId| -> Option<NpmRange> {
+            if peer_provider_protected.contains(&dst_id) {
+                return None;
+            }
+            let raw = raw_range?;
+            let &dst_idx = id_to_idx.get(&dst_id)?;
+            let dst_pkg = &union.packages[dst_idx];
+            let ResolverPackage::Npm {
+                name,
+                context: None,
+            } = &dst_pkg.package
+            else {
+                return None;
+            };
+            let candidates = families.get(name.as_str())?;
+            let range = parse_registry_range(raw)?;
+            if range.exact_version_ref().is_some() || range.dist_tag().is_some() {
+                return None;
+            }
+            if is_lock_preferred(name, &dst_pkg.version) {
+                return None;
+            }
+            let has_other_candidate = candidates.iter().any(|(cand_ver, cand_id, cand_idx)| {
+                *cand_id != dst_id
+                    && !union.packages[*cand_idx].optional
+                    && range.satisfies(cand_ver)
+                    && !is_deprecated(name, cand_ver)
+                    && peer_compatible(dst_id, *cand_id)
+            });
+            has_other_candidate.then_some(range)
+        };
+
+    // Step 2: Classify all root and package edges as rigid vs flexible.
+    let mut flexible_root_edges: HashMap<String, NpmRange> = HashMap::new();
+    let mut rigid_roots: Vec<ResolutionNodeId> = Vec::new();
+    for (local, res) in &union.root_resolutions {
+        let raw = root_deps.dependencies.get(local).map(String::as_str);
+        if let Some(range) = flexible_range_for_edge(raw, res.target) {
+            flexible_root_edges.insert(local.clone(), range);
+        } else if !root_deps.optional_names.contains(local) {
+            rigid_roots.push(res.target);
+        }
+    }
+
+    let mut flexible_pkg_edges: HashMap<(ResolutionNodeId, String), NpmRange> = HashMap::new();
+    for pkg in &union.packages {
+        if union.local_override_nodes.contains(&pkg.resolution_id) {
+            continue;
+        }
+        let ResolverPackage::Npm {
+            name: parent_name, ..
+        } = &pkg.package
+        else {
+            continue;
+        };
+        let Some(parent_info) = union.cache.get(&CanonicalKey::npm(parent_name.as_str())) else {
+            continue;
+        };
+        let parent_ver_str = pkg.version.to_string();
+        for (local, &child_id) in &pkg.dependency_targets {
+            let raw = parent_info
+                .dependency(&parent_ver_str, local)
+                .filter(|dep| !dep.bundled)
+                .map(|dep| dep.range);
+            if let Some(range) = flexible_range_for_edge(raw, child_id) {
+                flexible_pkg_edges.insert((pkg.resolution_id, local.clone()), range);
+            }
+        }
+    }
+
+    if flexible_root_edges.is_empty() && flexible_pkg_edges.is_empty() {
+        return;
+    }
+
+    // Step 3: BFS from non-optional roots over ONLY rigid non-optional edges
+    // to identify nodes independently required by the graph (excluding
+    // originally optional-only nodes and mutually-pinned redundant cycles).
+    let mut required_nodes: HashSet<ResolutionNodeId> = HashSet::new();
+    let mut queue: VecDeque<ResolutionNodeId> = VecDeque::new();
+    for target in rigid_roots {
+        if let Some(&idx) = id_to_idx.get(&target)
+            && !union.packages[idx].optional
+            && required_nodes.insert(target)
+        {
+            queue.push_back(target);
+        }
+    }
+    while let Some(node_id) = queue.pop_front() {
+        let Some(&idx) = id_to_idx.get(&node_id) else {
+            continue;
+        };
+        let pkg = &union.packages[idx];
+        for (local, &child_id) in &pkg.dependency_targets {
+            if pkg.optional_dependencies.contains(local)
+                || flexible_pkg_edges.contains_key(&(node_id, local.clone()))
+            {
+                continue;
+            }
+            if let Some(&child_idx) = id_to_idx.get(&child_id)
+                && !union.packages[child_idx].optional
+                && required_nodes.insert(child_id)
+            {
+                queue.push_back(child_id);
+            }
+        }
+    }
+
+    // Step 4: Deterministically choose the highest-semver required alternative
+    // for every flexible edge whose current target is NOT independently required.
+    let pick_required_target =
+        |dst_id: ResolutionNodeId, range: &NpmRange| -> Option<(ResolutionNodeId, String)> {
+            if required_nodes.contains(&dst_id) {
+                return None;
+            }
+            let &dst_idx = id_to_idx.get(&dst_id)?;
+            let dst_pkg = &union.packages[dst_idx];
+            let ResolverPackage::Npm {
+                name,
+                context: None,
+            } = &dst_pkg.package
+            else {
+                return None;
+            };
+            let candidates = families.get(name.as_str())?;
+            // `candidates` is sorted descending by version, so the first match is
+            // the unique highest-semver required non-deprecated candidate.
+            candidates.iter().find_map(|(cand_ver, cand_id, cand_idx)| {
+                (*cand_id != dst_id
+                    && !union.packages[*cand_idx].optional
+                    && required_nodes.contains(cand_id)
+                    && range.satisfies(cand_ver)
+                    && !is_deprecated(name, cand_ver)
+                    && peer_compatible(dst_id, *cand_id))
+                .then(|| (*cand_id, cand_ver.to_string()))
+            })
+        };
+
+    let mut root_rewrites: Vec<(String, ResolutionNodeId, String)> = Vec::new();
+    for (local, range) in &flexible_root_edges {
+        if let Some(res) = union.root_resolutions.get(local)
+            && let Some((new_id, new_ver)) = pick_required_target(res.target, range)
+        {
+            root_rewrites.push((local.clone(), new_id, new_ver));
+        }
+    }
+
+    let mut pkg_rewrites: Vec<(usize, String, ResolutionNodeId, String)> = Vec::new();
+    for ((parent_id, local), range) in &flexible_pkg_edges {
+        let Some(&parent_idx) = id_to_idx.get(parent_id) else {
+            continue;
+        };
+        if let Some(&child_id) = union.packages[parent_idx].dependency_targets.get(local)
+            && let Some((new_id, new_ver)) = pick_required_target(child_id, range)
+        {
+            pkg_rewrites.push((parent_idx, local.clone(), new_id, new_ver));
+        }
+    }
+
+    if root_rewrites.is_empty() && pkg_rewrites.is_empty() {
+        return;
+    }
+
+    // Step 5: Apply rewrites, prune unreachable packages, and recompute optionality.
+    let mut remapped_ids: HashMap<ResolutionNodeId, Option<(ResolutionNodeId, String)>> =
+        HashMap::new();
+    let record_remap = |map: &mut HashMap<ResolutionNodeId, Option<(ResolutionNodeId, String)>>,
+                        old_id: ResolutionNodeId,
+                        new_id: ResolutionNodeId,
+                        new_ver: String| {
+        map.entry(old_id)
+            .and_modify(|slot| {
+                if slot
+                    .as_ref()
+                    .is_some_and(|(existing, _)| *existing != new_id)
+                {
+                    *slot = None;
+                }
+            })
+            .or_insert_with(|| Some((new_id, new_ver)));
+    };
+    for (local, new_id, new_ver) in root_rewrites {
+        if let Some(res) = union.root_resolutions.get_mut(&local) {
+            record_remap(&mut remapped_ids, res.target, new_id, new_ver.clone());
+            res.target = new_id;
+            res.version = new_ver;
+        }
+    }
+    for (parent_idx, local, new_id, new_ver) in pkg_rewrites {
+        let core = Arc::make_mut(&mut union.packages[parent_idx].shared);
+        if let Some(old_id) = core.dependency_targets.insert(local.clone(), new_id) {
+            record_remap(&mut remapped_ids, old_id, new_id, new_ver.clone());
+        }
+        if let Some((_, ver_slot)) = core.dependencies.iter_mut().find(|(k, _)| k == &local) {
+            *ver_slot = new_ver;
+        }
+    }
+
+    // Reachability BFS from updated root_resolutions.
+    let mut reachable: HashSet<ResolutionNodeId> = HashSet::new();
+    let mut reach_q: VecDeque<ResolutionNodeId> = VecDeque::new();
+    for res in union.root_resolutions.values() {
+        if reachable.insert(res.target) {
+            reach_q.push_back(res.target);
+        }
+    }
+    while let Some(node_id) = reach_q.pop_front() {
+        let Some(&idx) = id_to_idx.get(&node_id) else {
+            continue;
+        };
+        for &child_id in union.packages[idx].dependency_targets.values() {
+            if reachable.insert(child_id) {
+                reach_q.push_back(child_id);
+            }
+        }
+    }
+
+    let pruned_count = union
+        .packages
+        .iter()
+        .filter(|pkg| !reachable.contains(&pkg.resolution_id))
+        .count();
+    if pruned_count > 0 {
+        union
+            .packages
+            .retain(|pkg| reachable.contains(&pkg.resolution_id));
+        union
+            .local_override_nodes
+            .retain(|id| reachable.contains(id));
+        if !union.applied_overrides.is_empty() {
+            let mut surviving_by_name: HashMap<String, HashSet<String>> = HashMap::new();
+            for pkg in &union.packages {
+                surviving_by_name
+                    .entry(pkg.package.canonical_name())
+                    .or_default()
+                    .insert(pkg.version.to_string());
+            }
+            union.applied_overrides.retain_mut(|hit| {
+                if let Some(via_parent) = hit.via_parent.as_deref() {
+                    let Some(parent_versions) = surviving_by_name.get(via_parent) else {
+                        return false;
+                    };
+                    if !hit.via_parent_versions.is_empty() {
+                        hit.via_parent_versions
+                            .retain(|ver| parent_versions.contains(ver));
+                        if hit.via_parent_versions.is_empty() {
+                            return false;
+                        }
+                    }
+                }
+                if hit.to_version == "-" {
+                    true
+                } else if let Some(alias) = crate::ranges::parse_npm_alias(&hit.to_version) {
+                    surviving_by_name.contains_key(alias.target.as_str())
+                } else {
+                    surviving_by_name.contains_key(hit.package.as_str())
+                }
+            });
+        }
+        // Keep union peer_targets free of dangling pruned node IDs.
+        for pkg in &mut union.packages {
+            if pkg.peer_targets.values().any(|id| !reachable.contains(id)) {
+                let mut new_targets = (*pkg.peer_targets).clone();
+                let mut new_peers: Vec<lpm_common::PeerEdge> = pkg.peers.to_vec();
+                let mut dropped_locals: HashSet<String> = HashSet::new();
+                for (local, target_id) in new_targets.iter_mut() {
+                    if !reachable.contains(target_id) {
+                        if let Some(Some((replacement_id, replacement_ver))) =
+                            remapped_ids.get(target_id)
+                            && reachable.contains(replacement_id)
+                        {
+                            *target_id = *replacement_id;
+                            if let Some(edge) =
+                                new_peers.iter_mut().find(|p| p.local_name == *local)
+                            {
+                                edge.target_version = replacement_ver.clone();
+                            }
+                        } else {
+                            dropped_locals.insert(local.clone());
+                        }
+                    }
+                }
+                if !dropped_locals.is_empty() {
+                    new_targets.retain(|local, _| !dropped_locals.contains(local));
+                    new_peers.retain(|edge| !dropped_locals.contains(&edge.local_name));
+                }
+                pkg.peer_targets = Arc::new(new_targets);
+                pkg.peers = Arc::from(new_peers);
+            }
+        }
+    }
+
+    // Recompute required vs optional reachability from non-optional roots.
+    let updated_idx: HashMap<ResolutionNodeId, usize> = union
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(idx, pkg)| (pkg.resolution_id, idx))
+        .collect();
+    let mut required_reach: HashSet<ResolutionNodeId> = HashSet::new();
+    let mut req_q: VecDeque<ResolutionNodeId> = VecDeque::new();
+    for (local, res) in &union.root_resolutions {
+        if !root_deps.optional_names.contains(local) && required_reach.insert(res.target) {
+            req_q.push_back(res.target);
+        }
+    }
+    while let Some(node_id) = req_q.pop_front() {
+        let Some(&idx) = updated_idx.get(&node_id) else {
+            continue;
+        };
+        let pkg = &union.packages[idx];
+        for (local, &child_id) in &pkg.dependency_targets {
+            if !pkg.optional_dependencies.contains(local) && required_reach.insert(child_id) {
+                req_q.push_back(child_id);
+            }
+        }
+    }
+    for pkg in &mut union.packages {
+        pkg.optional = !required_reach.contains(&pkg.resolution_id);
+    }
+
+    tracing::debug!(
+        pruned_packages = pruned_count,
+        "workspace union deduplication collapsed redundant multi-version packages"
+    );
+}
+
 /// Indexes over one union resolution's packages, shared by every
 /// projection of it.
 struct UnionIndexes {
@@ -558,6 +1125,7 @@ struct UnionIndexes {
     artifact_index: HashMap<(String, String), Vec<ResolutionNodeId>>,
     packages_by_canonical: HashMap<String, Vec<usize>>,
     declared_by_canonical: HashMap<String, Vec<usize>>,
+    union_sorted: bool,
 }
 
 impl UnionIndexes {
@@ -565,6 +1133,13 @@ impl UnionIndexes {
         let package_index = package_indices_by_id(&union.packages);
         let declared_by_canonical =
             declared_package_indices_by_canonical(union, slots, &package_index);
+        let union_sorted = union.packages.windows(2).all(|pair| {
+            pair[0]
+                .package
+                .cmp_display(&pair[1].package)
+                .then_with(|| pair[0].version.cmp(&pair[1].version))
+                .is_le()
+        });
         Self {
             artifact_index: package_ids_by_artifact(&union.packages, &union.local_override_nodes),
             packages_by_canonical: package_indices_by_canonical(
@@ -573,6 +1148,7 @@ impl UnionIndexes {
             ),
             package_index,
             declared_by_canonical,
+            union_sorted,
         }
     }
 }
@@ -652,8 +1228,13 @@ fn union_root_dependencies(roots: &[RootDependencies]) -> Result<UnionRoots, Res
     }
 
     let eligible_importer_count = all_slots.iter().filter(|slots| slots.is_some()).count();
+    let mut external_peer_providers: HashSet<String> = HashSet::new();
+    for root in roots {
+        external_peer_providers.extend(root.external_peer_providers.iter().cloned());
+    }
     let mut union = RootDependencies::with_optional_names(dependencies, optional_names)
-        .with_workspace_specs(union_workspace_specs(roots));
+        .with_workspace_specs(union_workspace_specs(roots))
+        .with_external_peer_providers(external_peer_providers);
     union.union_declarations = Some(crate::resolve::UnionDeclarations {
         by_root: declarations,
         importer_count: eligible_importer_count,
@@ -920,6 +1501,7 @@ struct ImporterProjectionContext<'a> {
     packages_by_canonical: &'a HashMap<String, Vec<usize>>,
     /// The union packages some importer declares as a dependency, by name.
     declared_by_canonical: &'a HashMap<String, Vec<usize>>,
+    union_sorted: bool,
     overrides: &'a OverrideSet,
     auto_install_peers: bool,
     policy: &'a ResolverPolicy,
@@ -928,6 +1510,11 @@ struct ImporterProjectionContext<'a> {
     importer_index: usize,
     root_package: Option<&'a (String, crate::NpmVersion)>,
 }
+
+type SharedPeerBindingSlot = Option<(
+    Arc<[lpm_common::PeerEdge]>,
+    Arc<HashMap<String, ResolutionNodeId>>,
+)>;
 
 #[allow(clippy::too_many_arguments)]
 fn project_union_result(
@@ -955,6 +1542,7 @@ fn project_union_result(
     let mut release_age_policy_isolated_count = 0usize;
     let mut projection_isolated_count = 0usize;
     let mut ambient_peer_pending_importer_count = 0usize;
+    let mut last_peer_bindings: Vec<SharedPeerBindingSlot> = vec![None; union.packages.len()];
     for (root_index, root_slots) in slots.iter().enumerate() {
         let Some(root_slots) = root_slots else {
             continue;
@@ -968,6 +1556,7 @@ fn project_union_result(
             artifact_index: &indexes.artifact_index,
             packages_by_canonical: &indexes.packages_by_canonical,
             declared_by_canonical: &indexes.declared_by_canonical,
+            union_sorted: indexes.union_sorted,
             overrides,
             auto_install_peers,
             policy: &policies[root_index],
@@ -978,7 +1567,12 @@ fn project_union_result(
                 .get(root_index)
                 .and_then(|root| root.root_package.as_ref()),
         };
-        let result = project_importer(root_slots, &context, parsed_peers_cache)?;
+        let result = project_importer(
+            root_slots,
+            &context,
+            parsed_peers_cache,
+            &mut last_peer_bindings,
+        )?;
         match result {
             ImporterProjection::Projected(result)
                 if projection_satisfies_release_age_policy(&result, &policies[root_index]) =>
@@ -1158,6 +1752,7 @@ fn project_importer(
     slots: &[RootSlot],
     context: &ImporterProjectionContext<'_>,
     parsed_peers_cache: &mut [Option<Vec<ParsedUnionPeer>>],
+    last_peer_bindings: &mut [SharedPeerBindingSlot],
 ) -> Result<ImporterProjection, ResolveError> {
     let union = context.union;
     let package_index = context.package_index;
@@ -1261,23 +1856,75 @@ fn project_importer(
     }
     ambient_peer_installs.sort_unstable();
 
+    if context.union_sorted {
+        subset.included_indices.sort_unstable();
+    }
     let mut packages = subset
         .included_indices
         .iter()
         .copied()
         .map(|index| {
-            let mut package = union.packages[index].clone();
-            package.optional = !subset.is_required(index);
+            let union_pkg = &union.packages[index];
             let projected_peers = peer_bindings.remove(&index).unwrap_or_default();
-            package.peer_targets = projected_peers
-                .iter()
-                .map(|(edge, target)| (edge.local_name.clone(), *target))
-                .collect();
-            package.peers = projected_peers.into_iter().map(|(edge, _)| edge).collect();
-            package
+            let (peers, peer_targets) = if projected_peers.is_empty() {
+                (
+                    ResolvedPackage::empty_peers(),
+                    ResolvedPackage::empty_peer_targets(),
+                )
+            } else if projected_peers.len() == union_pkg.peers.len()
+                && projected_peers.iter().zip(union_pkg.peers.iter()).all(
+                    |((edge, target), union_edge)| {
+                        edge == union_edge
+                            && union_pkg.peer_targets.get(&edge.local_name) == Some(target)
+                    },
+                )
+            {
+                (
+                    Arc::clone(&union_pkg.peers),
+                    Arc::clone(&union_pkg.peer_targets),
+                )
+            } else if let Some((cached_edges, cached_targets)) = last_peer_bindings
+                .get(index)
+                .and_then(Option::as_ref)
+                .filter(|(edges, targets)| {
+                    projected_peers.len() == edges.len()
+                        && projected_peers.iter().zip(edges.iter()).all(
+                            |((edge, target), cached_edge)| {
+                                edge == cached_edge && targets.get(&edge.local_name) == Some(target)
+                            },
+                        )
+                })
+            {
+                (Arc::clone(cached_edges), Arc::clone(cached_targets))
+            } else {
+                let mut targets = HashMap::with_capacity(projected_peers.len());
+                let mut edges = Vec::with_capacity(projected_peers.len());
+                for (edge, target) in projected_peers {
+                    targets.insert(edge.local_name.clone(), target);
+                    edges.push(edge);
+                }
+                let edges: Arc<[lpm_common::PeerEdge]> = Arc::from(edges);
+                let targets = Arc::new(targets);
+                if let Some(slot) = last_peer_bindings.get_mut(index) {
+                    *slot = Some((Arc::clone(&edges), Arc::clone(&targets)));
+                }
+                (edges, targets)
+            };
+            ResolvedPackage {
+                shared: Arc::clone(&union_pkg.shared),
+                peers,
+                peer_targets,
+                optional: !subset.is_required(index),
+            }
         })
         .collect::<Vec<_>>();
-    if !all_projected_packages_reachable(&packages, &root_resolutions) {
+    if !all_projected_packages_reachable(
+        &packages,
+        &subset.included_indices,
+        union.packages.len(),
+        context.package_index,
+        &root_resolutions,
+    ) {
         tracing::debug!(
             importer_index,
             reason = "unreachable-projected-package",
@@ -1285,53 +1932,123 @@ fn project_importer(
         );
         return Ok(ImporterProjection::RequiresIsolatedResolution);
     }
-    packages.sort_by(|left, right| {
-        left.package
-            .cmp_display(&right.package)
-            .then_with(|| left.version.cmp(&right.version))
-    });
+    if !context.union_sorted {
+        packages.sort_by(|left, right| {
+            left.package
+                .cmp_display(&right.package)
+                .then_with(|| left.version.cmp(&right.version))
+        });
+    }
     let owned_hits = owned_overrides
         .as_ref()
         .map(OverrideSet::take_hits)
         .unwrap_or_default();
-    let needs_package_names = union
-        .applied_overrides
-        .iter()
-        .chain(owned_hits.iter())
-        .any(|hit| hit.to_version != "-");
-    let package_names: HashSet<std::borrow::Cow<'_, str>> = if !needs_package_names {
-        HashSet::new()
-    } else {
-        packages
+    let mut applied_overrides = Vec::new();
+    if !union.applied_overrides.is_empty() || !owned_hits.is_empty() {
+        let projected_by_id: HashMap<ResolutionNodeId, usize> = packages
             .iter()
-            .map(|package| package.package.as_canonical_cow())
-            .collect()
-    };
-    let hit_applies = |hit: &OverrideHit| {
-        if hit.to_version == "-" {
-            true
-        } else if let Some(alias) = crate::ranges::parse_npm_alias(&hit.to_version) {
-            package_names.contains(alias.target.as_str())
-        } else {
-            package_names.contains(hit.package.as_str())
+            .enumerate()
+            .map(|(i, pkg)| (pkg.resolution_id, i))
+            .collect();
+        let target_matches_pkg = |target_name: &str, expected_ver: &str, pkg: &ResolvedPackage| {
+            if pkg.package.canonical_name() != target_name {
+                return false;
+            }
+            match NpmVersion::parse(expected_ver) {
+                Ok(parsed) => pkg.version == parsed,
+                Err(_) => true,
+            }
+        };
+        let filter_and_trim_hit = |hit: &OverrideHit| -> Option<OverrideHit> {
+            let is_removal = hit.to_version == "-";
+            let (target_name, expected_ver): (String, String) = if is_removal {
+                (hit.package.clone(), String::new())
+            } else if let Some(alias) = crate::ranges::parse_npm_alias(&hit.to_version) {
+                (alias.target, alias.range)
+            } else {
+                (hit.package.clone(), hit.to_version.clone())
+            };
+            if let Some(via_parent) = hit.via_parent.as_deref() {
+                let mut surviving_parent_versions: Vec<String> = Vec::new();
+                let mut matched_parent = false;
+                for pkg in &packages {
+                    if pkg.package.canonical_name() != via_parent {
+                        continue;
+                    }
+                    let ver_str = pkg.version.to_string();
+                    if !hit.via_parent_versions.is_empty()
+                        && !hit.via_parent_versions.contains(&ver_str)
+                    {
+                        continue;
+                    }
+                    if !is_removal {
+                        let edge_matches = pkg
+                            .dependency_targets
+                            .values()
+                            .chain(pkg.peer_targets.values())
+                            .filter_map(|id| projected_by_id.get(id).map(|&i| &packages[i]))
+                            .any(|child| target_matches_pkg(&target_name, &expected_ver, child));
+                        if !edge_matches {
+                            continue;
+                        }
+                    }
+                    matched_parent = true;
+                    if !hit.via_parent_versions.is_empty()
+                        && !surviving_parent_versions.contains(&ver_str)
+                    {
+                        surviving_parent_versions.push(ver_str);
+                    }
+                }
+                if !matched_parent {
+                    return None;
+                }
+                let mut trimmed = hit.clone();
+                if !hit.via_parent_versions.is_empty() {
+                    trimmed.via_parent_versions = surviving_parent_versions;
+                }
+                Some(trimmed)
+            } else if !hit.via_root_slots.is_empty() {
+                let matching_slots: Vec<String> = slots
+                    .iter()
+                    .filter(|slot| hit.via_root_slots.contains(&slot.synthetic))
+                    .map(|slot| slot.synthetic.clone())
+                    .collect();
+                if matching_slots.is_empty() {
+                    return None;
+                }
+                if !is_removal
+                    && !packages
+                        .iter()
+                        .any(|pkg| target_matches_pkg(&target_name, &expected_ver, pkg))
+                {
+                    return None;
+                }
+                let mut trimmed = hit.clone();
+                trimmed.via_root_slots = matching_slots;
+                Some(trimmed)
+            } else if is_removal {
+                Some(hit.clone())
+            } else {
+                packages
+                    .iter()
+                    .any(|pkg| target_matches_pkg(&target_name, &expected_ver, pkg))
+                    .then(|| hit.clone())
+            }
+        };
+        for hit in &union.applied_overrides {
+            if let Some(trimmed) = filter_and_trim_hit(hit) {
+                applied_overrides.push(trimmed);
+            }
         }
-    };
-    let mut applied_overrides = if union.applied_overrides.is_empty() {
-        Vec::new()
-    } else {
-        union
-            .applied_overrides
-            .iter()
-            .filter(|hit| hit_applies(hit))
-            .cloned()
-            .collect::<Vec<_>>()
-    };
-    for hit in owned_hits {
-        if hit_applies(&hit) && !applied_overrides.contains(&hit) {
-            applied_overrides.push(hit);
+        for hit in &owned_hits {
+            if let Some(trimmed) = filter_and_trim_hit(hit)
+                && !applied_overrides.contains(&trimmed)
+            {
+                applied_overrides.push(trimmed);
+            }
         }
+        crate::overrides::sort_override_hits(&mut applied_overrides);
     }
-    crate::overrides::sort_override_hits(&mut applied_overrides);
 
     let local_override_nodes: HashSet<lpm_common::ResolutionNodeId> =
         if union.local_override_nodes.is_empty() {
@@ -1369,37 +2086,50 @@ fn usize_to_u64_saturating(value: usize) -> u64 {
 
 fn all_projected_packages_reachable(
     packages: &[ResolvedPackage],
+    included_indices: &[usize],
+    union_len: usize,
+    package_index: &HashMap<ResolutionNodeId, usize>,
     root_resolutions: &HashMap<String, RootResolution>,
 ) -> bool {
-    let mut by_id = HashMap::with_capacity(packages.len());
-    for (index, package) in packages.iter().enumerate() {
-        by_id.insert(package.resolution_id, index);
+    let mut pos_by_union = vec![usize::MAX; union_len];
+    for (pos, &union_idx) in included_indices.iter().enumerate() {
+        pos_by_union[union_idx] = pos;
     }
     let mut visited = vec![false; packages.len()];
     let mut visited_count = 0usize;
     let mut queue = VecDeque::with_capacity(root_resolutions.len());
     for root in root_resolutions.values() {
-        if let Some(&index) = by_id.get(&root.target)
-            && !visited[index]
-        {
-            visited[index] = true;
+        let Some(&union_idx) = package_index.get(&root.target) else {
+            return false;
+        };
+        let pos = pos_by_union[union_idx];
+        if pos == usize::MAX {
+            return false;
+        }
+        if !visited[pos] {
+            visited[pos] = true;
             visited_count += 1;
-            queue.push_back(index);
+            queue.push_back(pos);
         }
     }
-    while let Some(index) = queue.pop_front() {
-        let package = &packages[index];
+    while let Some(pos) = queue.pop_front() {
+        let package = &packages[pos];
         for target in package
             .dependency_targets
             .values()
             .chain(package.peer_targets.values())
         {
-            if let Some(&child_index) = by_id.get(target)
-                && !visited[child_index]
-            {
-                visited[child_index] = true;
+            let Some(&union_idx) = package_index.get(target) else {
+                return false;
+            };
+            let child_pos = pos_by_union[union_idx];
+            if child_pos == usize::MAX {
+                return false;
+            }
+            if !visited[child_pos] {
+                visited[child_pos] = true;
                 visited_count += 1;
-                queue.push_back(child_index);
+                queue.push_back(child_pos);
             }
         }
     }
@@ -2709,8 +3439,8 @@ mod tests {
                 .find(|package| package.package.canonical_name() == "consumer")
                 .expect("projection should contain consumer");
             assert_eq!(
-                consumer.peers,
-                vec![lpm_common::PeerEdge::registry(
+                consumer.peers.as_ref(),
+                &[lpm_common::PeerEdge::registry(
                     "runtime", "runtime", "1.0.0"
                 )]
             );
@@ -2769,8 +3499,8 @@ mod tests {
                 .find(|package| package.package.canonical_name() == "consumer")
                 .expect("projection should contain consumer");
             assert_eq!(
-                consumer.peers,
-                vec![lpm_common::PeerEdge::registry(
+                consumer.peers.as_ref(),
+                &[lpm_common::PeerEdge::registry(
                     "runtime", "runtime", "1.0.0"
                 )]
             );
@@ -4175,8 +4905,8 @@ mod tests {
             .find(|package| package.package.canonical_name() == "consumer")
             .expect("consumer must be projected");
         assert_eq!(
-            peer_consumer.peers,
-            vec![lpm_common::PeerEdge::registry(
+            peer_consumer.peers.as_ref(),
+            &[lpm_common::PeerEdge::registry(
                 "runtime", "runtime", "3.1.0"
             )]
         );
@@ -4929,70 +5659,70 @@ mod tests {
         let reg_ms_id = ResolutionNodeId::new(4);
 
         let packages = vec![
-            ResolvedPackage {
-                resolution_id: debug_id,
-                package: ResolverPackage::npm("debug"),
-                version: NpmVersion::parse("4.0.0").unwrap(),
-                dependencies: vec![("ms".to_string(), "2.1.98".to_string())],
-                dependency_targets: HashMap::from([("ms".to_string(), local_ms_id)]),
-                optional_dependencies: HashSet::new(),
-                aliases: HashMap::new(),
-                peers: Vec::new(),
-                peer_targets: HashMap::new(),
-                tarball_url: None,
-                integrity: None,
-                platform: None,
-                node_engine: None,
-                optional: false,
-            },
-            ResolvedPackage {
-                resolution_id: local_ms_id,
-                package: ResolverPackage::npm("ms"),
-                version: NpmVersion::parse("2.1.98").unwrap(),
-                dependencies: Vec::new(),
-                dependency_targets: HashMap::new(),
-                optional_dependencies: HashSet::new(),
-                aliases: HashMap::new(),
-                peers: Vec::new(),
-                peer_targets: HashMap::new(),
-                tarball_url: None,
-                integrity: None,
-                platform: None,
-                node_engine: None,
-                optional: false,
-            },
-            ResolvedPackage {
-                resolution_id: peer_consumer_id,
-                package: ResolverPackage::npm("peer-consumer"),
-                version: NpmVersion::parse("1.0.0").unwrap(),
-                dependencies: Vec::new(),
-                dependency_targets: HashMap::new(),
-                optional_dependencies: HashSet::new(),
-                aliases: HashMap::new(),
-                peers: Vec::new(),
-                peer_targets: HashMap::new(),
-                tarball_url: None,
-                integrity: None,
-                platform: None,
-                node_engine: None,
-                optional: false,
-            },
-            ResolvedPackage {
-                resolution_id: reg_ms_id,
-                package: ResolverPackage::npm("ms"),
-                version: NpmVersion::parse("2.1.3").unwrap(),
-                dependencies: Vec::new(),
-                dependency_targets: HashMap::new(),
-                optional_dependencies: HashSet::new(),
-                aliases: HashMap::new(),
-                peers: Vec::new(),
-                peer_targets: HashMap::new(),
-                tarball_url: None,
-                integrity: None,
-                platform: None,
-                node_engine: None,
-                optional: false,
-            },
+            ResolvedPackage::from_parts(
+                debug_id,
+                ResolverPackage::npm("debug"),
+                NpmVersion::parse("4.0.0").unwrap(),
+                vec![("ms".to_string(), "2.1.98".to_string())],
+                HashMap::from([("ms".to_string(), local_ms_id)]),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
+            ResolvedPackage::from_parts(
+                local_ms_id,
+                ResolverPackage::npm("ms"),
+                NpmVersion::parse("2.1.98").unwrap(),
+                Vec::new(),
+                HashMap::new(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
+            ResolvedPackage::from_parts(
+                peer_consumer_id,
+                ResolverPackage::npm("peer-consumer"),
+                NpmVersion::parse("1.0.0").unwrap(),
+                Vec::new(),
+                HashMap::new(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
+            ResolvedPackage::from_parts(
+                reg_ms_id,
+                ResolverPackage::npm("ms"),
+                NpmVersion::parse("2.1.3").unwrap(),
+                Vec::new(),
+                HashMap::new(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            ),
         ];
 
         let cache = Arc::new(HashMap::from([
@@ -5085,6 +5815,7 @@ mod tests {
             artifact_index: &indexes.artifact_index,
             packages_by_canonical: &indexes.packages_by_canonical,
             declared_by_canonical: &indexes.declared_by_canonical,
+            union_sorted: indexes.union_sorted,
             overrides: &overrides,
             auto_install_peers: true,
             policy: &policy,
@@ -5093,10 +5824,12 @@ mod tests {
             importer_index: 1,
             root_package: None,
         };
+        let mut last_peer_bindings: Vec<SharedPeerBindingSlot> = vec![None; union.packages.len()];
         let projected = project_importer(
             slots[1].as_deref().unwrap(),
             &context,
             &mut parsed_peers_cache,
+            &mut last_peer_bindings,
         )
         .expect("projection succeeds");
         let ImporterProjection::Projected(result) = projected else {
@@ -5115,6 +5848,799 @@ mod tests {
         assert!(
             result.local_override_nodes.is_empty(),
             "unrelated importer projection must not contain scoped local_override_nodes"
+        );
+    }
+
+    #[test]
+    fn reconcile_union_versions_collapses_metro_mutual_pin_cycle_onto_exact_pin() {
+        // Reproduces create-t3-turbo:
+        // - @expo/metro exact-pins metro@0.83.3 and metro-config@0.83.3
+        // - react-native asks for metro@^0.83.1 and metro-config@^0.83.1 (initially 0.83.8)
+        // - metro@0.83.8 and metro-config@0.83.8 mutually exact-pin each other!
+        let expo_id = ResolutionNodeId::new(1);
+        let rn_id = ResolutionNodeId::new(2);
+        let metro_3 = ResolutionNodeId::new(3);
+        let config_3 = ResolutionNodeId::new(4);
+        let metro_8 = ResolutionNodeId::new(5);
+        let config_8 = ResolutionNodeId::new(6);
+
+        let make_pkg = |id, name, ver, deps: &[(&str, &str, ResolutionNodeId)]| {
+            ResolvedPackage::from_parts(
+                id,
+                ResolverPackage::npm(name),
+                NpmVersion::parse(ver).unwrap(),
+                deps.iter()
+                    .map(|(k, v, _)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                deps.iter()
+                    .map(|(k, _, tid)| ((*k).to_string(), *tid))
+                    .collect(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+        };
+
+        let packages = vec![
+            make_pkg(
+                expo_id,
+                "@expo/metro",
+                "54.2.0",
+                &[
+                    ("metro", "0.83.3", metro_3),
+                    ("metro-config", "0.83.3", config_3),
+                ],
+            ),
+            make_pkg(
+                rn_id,
+                "react-native",
+                "0.81.6",
+                &[
+                    ("metro", "0.83.8", metro_8),
+                    ("metro-config", "0.83.8", config_8),
+                ],
+            ),
+            make_pkg(
+                metro_3,
+                "metro",
+                "0.83.3",
+                &[("metro-config", "0.83.3", config_3)],
+            ),
+            make_pkg(
+                config_3,
+                "metro-config",
+                "0.83.3",
+                &[("metro", "0.83.3", metro_3)],
+            ),
+            make_pkg(
+                metro_8,
+                "metro",
+                "0.83.8",
+                &[("metro-config", "0.83.8", config_8)],
+            ),
+            make_pkg(
+                config_8,
+                "metro-config",
+                "0.83.8",
+                &[("metro", "0.83.8", metro_8)],
+            ),
+        ];
+
+        let cache = Arc::new(HashMap::from([
+            (
+                CanonicalKey::npm("@expo/metro"),
+                cached_package(&[(
+                    "54.2.0",
+                    &[("metro", "0.83.3"), ("metro-config", "0.83.3")],
+                    &[],
+                )]),
+            ),
+            (
+                CanonicalKey::npm("react-native"),
+                cached_package(&[(
+                    "0.81.6",
+                    &[("metro", "^0.83.1"), ("metro-config", "^0.83.1")],
+                    &[],
+                )]),
+            ),
+            (
+                CanonicalKey::npm("metro"),
+                cached_package(&[
+                    ("0.83.3", &[("metro-config", "0.83.3")], &[]),
+                    ("0.83.8", &[("metro-config", "0.83.8")], &[]),
+                ]),
+            ),
+            (
+                CanonicalKey::npm("metro-config"),
+                cached_package(&[
+                    ("0.83.3", &[("metro", "0.83.3")], &[]),
+                    ("0.83.8", &[("metro", "0.83.8")], &[]),
+                ]),
+            ),
+        ]));
+
+        let mut union = ResolveResult {
+            packages,
+            cache,
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::from([
+                (
+                    "slot-0-expo".to_string(),
+                    RootResolution {
+                        target: expo_id,
+                        package: "@expo/metro".to_string(),
+                        version: "54.2.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-1-rn".to_string(),
+                    RootResolution {
+                        target: rn_id,
+                        package: "react-native".to_string(),
+                        version: "0.81.6".to_string(),
+                    },
+                ),
+            ]),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        };
+
+        let root_deps = RootDependencies {
+            dependencies: HashMap::from([
+                ("slot-0-expo".to_string(), "54.2.0".to_string()),
+                ("slot-1-rn".to_string(), "0.81.6".to_string()),
+            ]),
+            ..Default::default()
+        };
+
+        reconcile_union_versions(
+            &mut union,
+            &root_deps,
+            &OverrideSet::empty(),
+            &ResolverPolicy::default(),
+        );
+
+        let metro_versions: Vec<String> = union
+            .packages
+            .iter()
+            .filter(|p| p.package.canonical_name() == "metro")
+            .map(|p| p.version.to_string())
+            .collect();
+        let config_versions: Vec<String> = union
+            .packages
+            .iter()
+            .filter(|p| p.package.canonical_name() == "metro-config")
+            .map(|p| p.version.to_string())
+            .collect();
+        assert_eq!(metro_versions, vec!["0.83.3"]);
+        assert_eq!(config_versions, vec!["0.83.3"]);
+        let rn = union
+            .packages
+            .iter()
+            .find(|p| p.package.canonical_name() == "react-native")
+            .unwrap();
+        assert_eq!(rn.dependency_targets.get("metro").copied(), Some(metro_3));
+        assert_eq!(
+            rn.dependency_targets.get("metro-config").copied(),
+            Some(config_3)
+        );
+    }
+
+    #[test]
+    fn reconcile_union_versions_respects_deprecated_pin_and_locked_preferred_version() {
+        let pin_id = ResolutionNodeId::new(1);
+        let fresh_id = ResolutionNodeId::new(2);
+        let old_dep_id = ResolutionNodeId::new(3);
+        let new_dep_id = ResolutionNodeId::new(4);
+
+        let make_pkg = |id, name, ver, deps: &[(&str, &str, ResolutionNodeId)]| {
+            ResolvedPackage::from_parts(
+                id,
+                ResolverPackage::npm(name),
+                NpmVersion::parse(ver).unwrap(),
+                deps.iter()
+                    .map(|(k, v, _)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                deps.iter()
+                    .map(|(k, _, tid)| ((*k).to_string(), *tid))
+                    .collect(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                false,
+            )
+        };
+
+        // Case 1: deprecated exact pin must NOT pull a fresh flexible edge onto it (#19).
+        let raw_dep_meta: lpm_registry::PackageMetadata =
+            serde_json::from_value(serde_json::json!({
+                "name": "lib",
+                "dist-tags": { "latest": "1.2.0" },
+                "versions": {
+                    "1.0.0": { "name": "lib", "version": "1.0.0", "deprecated": "old" },
+                    "1.2.0": { "name": "lib", "version": "1.2.0" }
+                }
+            }))
+            .unwrap();
+        let dep_info = Arc::new(crate::provider::parse_owned_full_metadata_to_cache_info(
+            raw_dep_meta,
+        ));
+        let packages = vec![
+            make_pkg(pin_id, "pinner", "1.0.0", &[("lib", "1.0.0", old_dep_id)]),
+            make_pkg(fresh_id, "fresh", "1.0.0", &[("lib", "1.2.0", new_dep_id)]),
+            make_pkg(old_dep_id, "lib", "1.0.0", &[]),
+            make_pkg(new_dep_id, "lib", "1.2.0", &[]),
+        ];
+        let cache = Arc::new(HashMap::from([
+            (
+                CanonicalKey::npm("pinner"),
+                cached_package(&[("1.0.0", &[("lib", "1.0.0")], &[])]),
+            ),
+            (
+                CanonicalKey::npm("fresh"),
+                cached_package(&[("1.0.0", &[("lib", "^1.0.0")], &[])]),
+            ),
+            (CanonicalKey::npm("lib"), dep_info),
+        ]));
+        let mut union = ResolveResult {
+            packages,
+            cache,
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::from([
+                (
+                    "slot-0-pinner".to_string(),
+                    RootResolution {
+                        target: pin_id,
+                        package: "pinner".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-1-fresh".to_string(),
+                    RootResolution {
+                        target: fresh_id,
+                        package: "fresh".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+            ]),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        };
+        let root_deps = RootDependencies {
+            dependencies: HashMap::from([
+                ("slot-0-pinner".to_string(), "1.0.0".to_string()),
+                ("slot-1-fresh".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        reconcile_union_versions(
+            &mut union,
+            &root_deps,
+            &OverrideSet::empty(),
+            &ResolverPolicy::default(),
+        );
+        let fresh = union
+            .packages
+            .iter()
+            .find(|p| p.package.canonical_name() == "fresh")
+            .unwrap();
+        assert_eq!(
+            fresh.dependency_targets.get("lib").copied(),
+            Some(new_dep_id),
+            "fresh flexible edge must not be redirected onto a deprecated exact pin"
+        );
+    }
+
+    #[test]
+    fn project_importer_shares_arc_resolved_package_core_and_empty_peers() {
+        let shared_id = ResolutionNodeId::new(1);
+        let union = ResolveResult {
+            packages: vec![ResolvedPackage::from_parts(
+                shared_id,
+                ResolverPackage::npm("shared-lib"),
+                NpmVersion::parse("1.0.0").unwrap(),
+                Vec::new(),
+                HashMap::new(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                Some("https://registry.invalid/shared-lib-1.0.0.tgz".to_string()),
+                Some("sha512-abc".to_string()),
+                None,
+                None,
+                false,
+            )],
+            cache: Arc::new(HashMap::from([(
+                CanonicalKey::npm("shared-lib"),
+                cached_package(&[("1.0.0", &[], &[])]),
+            )])),
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::from([
+                (
+                    "slot-0-shared".to_string(),
+                    RootResolution {
+                        target: shared_id,
+                        package: "shared-lib".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-1-shared".to_string(),
+                    RootResolution {
+                        target: shared_id,
+                        package: "shared-lib".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+            ]),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        };
+        let slots = vec![
+            Some(vec![RootSlot {
+                synthetic: "slot-0-shared".to_string(),
+                local: "shared-lib".to_string(),
+                target: "shared-lib".to_string(),
+                optional: false,
+                alias: false,
+                declared: true,
+            }]),
+            Some(vec![RootSlot {
+                synthetic: "slot-1-shared".to_string(),
+                local: "shared-lib".to_string(),
+                target: "shared-lib".to_string(),
+                optional: true,
+                alias: false,
+                declared: true,
+            }]),
+        ];
+        let indexes = UnionIndexes::new(&union, &slots);
+        let mut parsed_peers_cache: Vec<Option<Vec<ParsedUnionPeer>>> =
+            std::iter::repeat_with(|| None).take(1).collect();
+        let mut last_peer_bindings: Vec<SharedPeerBindingSlot> = vec![None; 1];
+        let histories = PeerHistories::default();
+        let policy = ResolverPolicy::default();
+        let overrides = OverrideSet::empty();
+
+        let project = |importer_index: usize,
+                       parsed_peers_cache: &mut Vec<Option<Vec<ParsedUnionPeer>>>,
+                       last_peer_bindings: &mut Vec<SharedPeerBindingSlot>| {
+            let ctx = ImporterProjectionContext {
+                union: &union,
+                package_index: &indexes.package_index,
+                artifact_index: &indexes.artifact_index,
+                packages_by_canonical: &indexes.packages_by_canonical,
+                declared_by_canonical: &indexes.declared_by_canonical,
+                union_sorted: indexes.union_sorted,
+                overrides: &overrides,
+                auto_install_peers: true,
+                policy: &policy,
+                workspace_specs: None,
+                histories: &histories,
+                importer_index,
+                root_package: None,
+            };
+            match project_importer(
+                slots[importer_index].as_deref().unwrap(),
+                &ctx,
+                parsed_peers_cache,
+                last_peer_bindings,
+            )
+            .unwrap()
+            {
+                ImporterProjection::Projected(res) => res,
+                _ => panic!("expected projected"),
+            }
+        };
+
+        let res_a = project(0, &mut parsed_peers_cache, &mut last_peer_bindings);
+        let res_b = project(1, &mut parsed_peers_cache, &mut last_peer_bindings);
+        assert!(Arc::ptr_eq(
+            &res_a.packages[0].shared,
+            &res_b.packages[0].shared
+        ));
+        assert!(Arc::ptr_eq(
+            &res_a.packages[0].peers,
+            &res_b.packages[0].peers
+        ));
+        assert!(Arc::ptr_eq(
+            &res_a.packages[0].peer_targets,
+            &res_b.packages[0].peer_targets
+        ));
+        assert!(!res_a.packages[0].optional);
+        assert!(res_b.packages[0].optional);
+    }
+
+    #[test]
+    fn reconcile_union_versions_preserves_optional_only_peer_providers_and_locked_versions() {
+        let make_pkg = |id: ResolutionNodeId,
+                        name: &str,
+                        ver: &str,
+                        deps: &[(&str, &str, ResolutionNodeId)],
+                        optional: bool| {
+            ResolvedPackage::from_parts(
+                id,
+                ResolverPackage::npm(name),
+                NpmVersion::parse(ver).unwrap(),
+                deps.iter()
+                    .map(|(k, v, _)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                deps.iter()
+                    .map(|(k, _, tid)| ((*k).to_string(), *tid))
+                    .collect(),
+                HashSet::new(),
+                HashMap::new(),
+                Vec::new(),
+                HashMap::new(),
+                None,
+                None,
+                None,
+                None,
+                optional,
+            )
+        };
+
+        // 1. Optional-only exact pin must NOT be promoted to replace a required flexible node.
+        let opt_pin_id = ResolutionNodeId::new(1);
+        let req_new_id = ResolutionNodeId::new(2);
+        let mut union_opt = ResolveResult {
+            packages: vec![
+                make_pkg(opt_pin_id, "lib", "1.0.0", &[], true),
+                make_pkg(req_new_id, "lib", "1.9.0", &[], false),
+            ],
+            cache: Arc::new(HashMap::from([(
+                CanonicalKey::npm("lib"),
+                cached_package(&[("1.0.0", &[], &[]), ("1.9.0", &[], &[])]),
+            )])),
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::from([
+                (
+                    "slot-opt".to_string(),
+                    RootResolution {
+                        target: opt_pin_id,
+                        package: "lib".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-req".to_string(),
+                    RootResolution {
+                        target: req_new_id,
+                        package: "lib".to_string(),
+                        version: "1.9.0".to_string(),
+                    },
+                ),
+            ]),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        };
+        let root_deps_opt = RootDependencies {
+            dependencies: HashMap::from([
+                ("slot-opt".to_string(), "1.0.0".to_string()),
+                ("slot-req".to_string(), "^1.0.0".to_string()),
+            ]),
+            optional_names: HashSet::from(["slot-opt".to_string()]),
+            ..Default::default()
+        };
+        reconcile_union_versions(
+            &mut union_opt,
+            &root_deps_opt,
+            &OverrideSet::empty(),
+            &ResolverPolicy::default(),
+        );
+        assert_eq!(
+            union_opt.root_resolutions["slot-req"].target, req_new_id,
+            "optional-only exact pin must never replace a required flexible target"
+        );
+
+        // 2. Package family referenced as a peer provider must NOT be downgraded.
+        let rt_old = ResolutionNodeId::new(10);
+        let rt_new = ResolutionNodeId::new(11);
+        let plugin_id = ResolutionNodeId::new(12);
+        let mut union_peer = ResolveResult {
+            packages: vec![
+                make_pkg(rt_old, "runtime", "1.0.0", &[], false),
+                make_pkg(rt_new, "runtime", "1.9.0", &[], false),
+                make_pkg(plugin_id, "plugin", "1.0.0", &[], false),
+            ],
+            cache: Arc::new(HashMap::from([
+                (
+                    CanonicalKey::npm("runtime"),
+                    cached_package(&[("1.0.0", &[], &[]), ("1.9.0", &[], &[])]),
+                ),
+                (
+                    CanonicalKey::npm("plugin"),
+                    cached_package(&[("1.0.0", &[], &[("runtime", "^1.5.0")])]),
+                ),
+            ])),
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::from([
+                (
+                    "slot-pin".to_string(),
+                    RootResolution {
+                        target: rt_old,
+                        package: "runtime".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-flex".to_string(),
+                    RootResolution {
+                        target: rt_new,
+                        package: "runtime".to_string(),
+                        version: "1.9.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-plugin".to_string(),
+                    RootResolution {
+                        target: plugin_id,
+                        package: "plugin".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+            ]),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        };
+        let root_deps_peer = RootDependencies {
+            dependencies: HashMap::from([
+                ("slot-pin".to_string(), "1.0.0".to_string()),
+                ("slot-flex".to_string(), "^1.0.0".to_string()),
+                ("slot-plugin".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        reconcile_union_versions(
+            &mut union_peer,
+            &root_deps_peer,
+            &OverrideSet::empty(),
+            &ResolverPolicy::default(),
+        );
+        assert_eq!(
+            union_peer.root_resolutions["slot-flex"].target, rt_new,
+            "peer-provider family must not be downgraded out of incoming peer ranges"
+        );
+
+        // 3. Lockfile-preferred version must NOT be downgraded.
+        let mut union_locked = ResolveResult {
+            packages: vec![
+                make_pkg(rt_old, "lib", "1.0.0", &[], false),
+                make_pkg(rt_new, "lib", "1.9.0", &[], false),
+            ],
+            cache: Arc::new(HashMap::from([(
+                CanonicalKey::npm("lib"),
+                cached_package(&[("1.0.0", &[], &[]), ("1.9.0", &[], &[])]),
+            )])),
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::from([
+                (
+                    "slot-pin".to_string(),
+                    RootResolution {
+                        target: rt_old,
+                        package: "lib".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-flex".to_string(),
+                    RootResolution {
+                        target: rt_new,
+                        package: "lib".to_string(),
+                        version: "1.9.0".to_string(),
+                    },
+                ),
+            ]),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        };
+        let root_deps_locked = RootDependencies {
+            dependencies: HashMap::from([
+                ("slot-pin".to_string(), "1.0.0".to_string()),
+                ("slot-flex".to_string(), "^1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let locked_policy = ResolverPolicy::default().with_preferred_versions(Arc::new(
+            crate::PreferredVersionSet::new(ahash::AHashMap::from([(
+                CanonicalKey::npm("lib"),
+                vec![NpmVersion::parse("1.9.0").unwrap()],
+            )])),
+        ));
+        reconcile_union_versions(
+            &mut union_locked,
+            &root_deps_locked,
+            &OverrideSet::empty(),
+            &locked_policy,
+        );
+        assert_eq!(
+            union_locked.root_resolutions["slot-flex"].target, rt_new,
+            "lockfile-preferred version must not be overwritten by reconciliation"
+        );
+
+        // 4. Ancestor of a peer provider must NOT be rewritten if rewriting would prune the provider.
+        let wrap_old = ResolutionNodeId::new(20);
+        let wrap_new = ResolutionNodeId::new(21);
+        let rt_v2 = ResolutionNodeId::new(22);
+        let plugin_v2 = ResolutionNodeId::new(23);
+        let mut union_anc = ResolveResult {
+            packages: vec![
+                make_pkg(wrap_old, "wrapper", "1.0.0", &[], false),
+                make_pkg(
+                    wrap_new,
+                    "wrapper",
+                    "1.9.0",
+                    &[("runtime", "2.0.0", rt_v2)],
+                    false,
+                ),
+                make_pkg(rt_v2, "runtime", "2.0.0", &[], false),
+                make_pkg(plugin_v2, "plugin", "1.0.0", &[], false),
+            ],
+            cache: Arc::new(HashMap::from([
+                (
+                    CanonicalKey::npm("wrapper"),
+                    cached_package(&[("1.0.0", &[], &[]), ("1.9.0", &[("runtime", "2.0.0")], &[])]),
+                ),
+                (
+                    CanonicalKey::npm("runtime"),
+                    cached_package(&[("2.0.0", &[], &[])]),
+                ),
+                (
+                    CanonicalKey::npm("plugin"),
+                    cached_package(&[("1.0.0", &[], &[("runtime", "^2.0.0")])]),
+                ),
+            ])),
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::from([
+                (
+                    "slot-pin".to_string(),
+                    RootResolution {
+                        target: wrap_old,
+                        package: "wrapper".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-flex".to_string(),
+                    RootResolution {
+                        target: wrap_new,
+                        package: "wrapper".to_string(),
+                        version: "1.9.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-plugin".to_string(),
+                    RootResolution {
+                        target: plugin_v2,
+                        package: "plugin".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+            ]),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        };
+        let root_deps_anc = RootDependencies {
+            dependencies: HashMap::from([
+                ("slot-pin".to_string(), "1.0.0".to_string()),
+                ("slot-flex".to_string(), "^1.0.0".to_string()),
+                ("slot-plugin".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        reconcile_union_versions(
+            &mut union_anc,
+            &root_deps_anc,
+            &OverrideSet::empty(),
+            &ResolverPolicy::default(),
+        );
+        assert_eq!(
+            union_anc.root_resolutions["slot-flex"].target, wrap_new,
+            "ancestor providing a peer provider must not be rewritten"
+        );
+
+        // 5. External (injected workspace member) peer provider must NOT be downgraded.
+        let mut union_ext = ResolveResult {
+            packages: vec![
+                make_pkg(rt_old, "runtime", "1.0.0", &[], false),
+                make_pkg(rt_new, "runtime", "1.9.0", &[], false),
+            ],
+            cache: Arc::new(HashMap::from([(
+                CanonicalKey::npm("runtime"),
+                cached_package(&[("1.0.0", &[], &[]), ("1.9.0", &[], &[])]),
+            )])),
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::from([
+                (
+                    "slot-pin".to_string(),
+                    RootResolution {
+                        target: rt_old,
+                        package: "runtime".to_string(),
+                        version: "1.0.0".to_string(),
+                    },
+                ),
+                (
+                    "slot-flex".to_string(),
+                    RootResolution {
+                        target: rt_new,
+                        package: "runtime".to_string(),
+                        version: "1.9.0".to_string(),
+                    },
+                ),
+            ]),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        };
+        let root_deps_ext = RootDependencies {
+            dependencies: HashMap::from([
+                ("slot-pin".to_string(), "1.0.0".to_string()),
+                ("slot-flex".to_string(), "^1.0.0".to_string()),
+            ]),
+            external_peer_providers: HashSet::from(["runtime".to_string()]),
+            ..Default::default()
+        };
+        reconcile_union_versions(
+            &mut union_ext,
+            &root_deps_ext,
+            &OverrideSet::empty(),
+            &ResolverPolicy::default(),
+        );
+        assert_eq!(
+            union_ext.root_resolutions["slot-flex"].target, rt_new,
+            "external/injected workspace member peer provider must not be downgraded"
         );
     }
 }

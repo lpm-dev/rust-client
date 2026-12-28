@@ -24,6 +24,7 @@ pub fn is_up_to_date(
         return Ok(false);
     };
     if cached_engine.key != "none"
+        && cached_engine.key != "0:disabled"
         && crate::engine_check::constrained_freshness_key_version(cached_engine.key).is_none()
     {
         return Ok(false);
@@ -388,7 +389,7 @@ pub fn is_up_to_date(
         return Ok(false);
     }
     let mut node_fp_refreshed = false;
-    if cached_engine.key != "none" {
+    if !matches!(cached_engine.key, "none" | "0:disabled") {
         let runtime_fingerprint = engine_policy.resolved_node_runtime_fingerprint();
         if runtime_fingerprint != cached_engine.runtime_fingerprint
             && let Ok(Some(_install_lock)) = lpm_common::try_acquire_exclusive_lock(

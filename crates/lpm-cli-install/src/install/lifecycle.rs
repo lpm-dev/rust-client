@@ -458,6 +458,7 @@ pub(super) async fn run_online_lifecycle_prepare_phase(
                 packages,
                 &capture_packages,
                 blocked_set_prefetch,
+                scriptless_store,
             ),
         )
         .await;
@@ -1527,6 +1528,7 @@ pub(super) async fn build_blocked_set_metadata(
     packages: &[InstallPackage],
     capture_packages: &[crate::build_state::BlockedCapturePackage],
     prefetch: Option<&BlockedSetMetadataPrefetch>,
+    scriptless_store: Option<&lpm_store::v2::Store>,
 ) -> crate::build_state::BlockedSetMetadata {
     let mut out = crate::build_state::BlockedSetMetadata::default();
 
@@ -1565,36 +1567,47 @@ pub(super) async fn build_blocked_set_metadata(
     // directories linking just created, so the scan runs in parallel.
     let coordinator = workspace_materialization::current();
     const PARALLEL_METADATA_SCAN_THRESHOLD: usize = 32;
-    let metadata_packages: Vec<&InstallPackage> =
-        if packages.len() >= PARALLEL_METADATA_SCAN_THRESHOLD {
-            let coordinator_ref = coordinator.as_deref();
-            packages
-                .par_iter()
-                .zip(capture_packages)
-                .filter(|(package, capture)| {
-                    package_requires_blocked_set_metadata_with_coordinator(
-                        package,
-                        &capture.package_dir,
-                        coordinator_ref,
-                    )
-                })
-                .map(|(package, _)| package)
-                .collect()
-        } else {
-            let coordinator_ref = coordinator.as_deref();
-            packages
-                .iter()
-                .zip(capture_packages)
-                .filter(|(package, capture)| {
-                    package_requires_blocked_set_metadata_with_coordinator(
-                        package,
-                        &capture.package_dir,
-                        coordinator_ref,
-                    )
-                })
-                .map(|(package, _)| package)
-                .collect()
-        };
+    let coordinator_ref = coordinator.as_deref();
+    let needs_parallel = packages
+        .iter()
+        .zip(capture_packages)
+        .filter(|(package, capture)| {
+            install_package_is_registry_source(package)
+                && !scriptless_store
+                    .is_some_and(|store| store.is_verified_scriptless_pkg_dir(&capture.package_dir))
+        })
+        .take(PARALLEL_METADATA_SCAN_THRESHOLD)
+        .count()
+        >= PARALLEL_METADATA_SCAN_THRESHOLD;
+    let metadata_packages: Vec<&InstallPackage> = if needs_parallel {
+        packages
+            .par_iter()
+            .zip(capture_packages)
+            .filter(|(package, capture)| {
+                package_requires_blocked_set_metadata_with_coordinator(
+                    package,
+                    &capture.package_dir,
+                    coordinator_ref,
+                    scriptless_store,
+                )
+            })
+            .map(|(package, _)| package)
+            .collect()
+    } else {
+        packages
+            .iter()
+            .zip(capture_packages)
+            .filter(|(package, capture)| {
+                package_requires_blocked_set_metadata_with_coordinator(
+                    package,
+                    &capture.package_dir,
+                    coordinator_ref,
+                    scriptless_store,
+                )
+            })
+            .map(|(package, _)| package)
+            .collect()
+    };
 
     let mut groups: HashMap<(&str, bool), Vec<&str>> =
         HashMap::with_capacity(metadata_packages.len());
@@ -1723,8 +1736,12 @@ pub(super) fn package_requires_blocked_set_metadata_with_coordinator(
     package: &InstallPackage,
     package_dir: &Path,
     coordinator: Option<&workspace_materialization::WorkspaceMaterializationCoordinator>,
+    scriptless_store: Option<&lpm_store::v2::Store>,
 ) -> bool {
     if !install_package_is_registry_source(package) {
+        return false;
+    }
+    if scriptless_store.is_some_and(|store| store.is_verified_scriptless_pkg_dir(package_dir)) {
         return false;
     }
     if let Some(coordinator) = coordinator {
@@ -1747,6 +1764,7 @@ pub(super) fn package_requires_blocked_set_metadata(
         package,
         package_dir,
         coordinator.as_deref(),
+        None,
     )
 }
 

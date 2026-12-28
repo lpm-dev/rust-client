@@ -144,22 +144,22 @@ fn fake_resolved_at(
         Some(ctx) => ResolverPackage::npm(name).with_context(ctx),
         None => ResolverPackage::npm(name),
     };
-    ResolvedPackage {
-        resolution_id: lpm_common::ResolutionNodeId::new(resolution_id),
-        dependency_targets: HashMap::new(),
-        optional_dependencies: HashSet::new(),
-        peer_targets: HashMap::new(),
-        package: pkg,
-        version: NpmVersion::parse(version).expect("valid version"),
-        dependencies: Vec::new(),
-        aliases: HashMap::new(),
-        peers: Vec::new(),
-        tarball_url: None,
-        integrity: None,
-        platform: None,
-        node_engine: None,
-        optional: false,
-    }
+    ResolvedPackage::from_parts(
+        lpm_common::ResolutionNodeId::new(resolution_id),
+        pkg,
+        NpmVersion::parse(version).expect("valid version"),
+        Vec::new(),
+        HashMap::new(),
+        HashSet::new(),
+        HashMap::new(),
+        Vec::new(),
+        HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1959,6 +1959,7 @@ fn catalog_snapshot_skips_override_catalog_entry_when_package_not_installed() {
         source: lpm_resolver::OverrideSource::Resolutions,
         via_parent: None,
         via_parent_versions: Vec::new(),
+        via_root_slots: Vec::new(),
     }];
     let selected = super::catalog_resolutions_for_lockfile(
         &[],
@@ -1992,19 +1993,21 @@ fn catalog_snapshot_skips_override_catalog_entry_when_package_not_installed() {
 #[test]
 fn resolved_to_install_packages_preserves_same_artifact_siblings_with_exact_targets() {
     let mut left_parent = fake_resolved_at(1, "left-parent", "1.0.0", None);
-    left_parent
-        .dependencies
-        .push(("plugin".to_string(), "1.0.0".to_string()));
-    left_parent
-        .dependency_targets
-        .insert("plugin".to_string(), lpm_common::ResolutionNodeId::new(3));
+    {
+        let core = std::sync::Arc::make_mut(&mut left_parent.shared);
+        core.dependencies
+            .push(("plugin".to_string(), "1.0.0".to_string()));
+        core.dependency_targets
+            .insert("plugin".to_string(), lpm_common::ResolutionNodeId::new(3));
+    }
     let mut right_parent = fake_resolved_at(2, "right-parent", "1.0.0", None);
-    right_parent
-        .dependencies
-        .push(("plugin".to_string(), "1.0.0".to_string()));
-    right_parent
-        .dependency_targets
-        .insert("plugin".to_string(), lpm_common::ResolutionNodeId::new(4));
+    {
+        let core = std::sync::Arc::make_mut(&mut right_parent.shared);
+        core.dependencies
+            .push(("plugin".to_string(), "1.0.0".to_string()));
+        core.dependency_targets
+            .insert("plugin".to_string(), lpm_common::ResolutionNodeId::new(4));
+    }
     let resolved = vec![
         left_parent,
         right_parent,
@@ -3107,12 +3110,13 @@ fn resolved_to_install_packages_preserves_resolver_order_for_exact_nodes() {
 #[test]
 fn lockfile_alias_dependencies_are_sorted_by_local_name() {
     let mut resolved = fake_resolved("alias-parent", "1.0.0", None);
-    for index in (0..32).rev() {
-        let local = format!("local-{index:02}");
-        resolved
-            .dependencies
-            .push((local.clone(), "1.0.0".to_string()));
-        resolved.aliases.insert(local, format!("target-{index:02}"));
+    {
+        let core = std::sync::Arc::make_mut(&mut resolved.shared);
+        for index in (0..32).rev() {
+            let local = format!("local-{index:02}");
+            core.dependencies.push((local.clone(), "1.0.0".to_string()));
+            core.aliases.insert(local, format!("target-{index:02}"));
+        }
     }
     let dependencies = HashMap::from([("alias-parent".to_string(), "1.0.0".to_string())]);
     let installed = resolved_to_install_packages(

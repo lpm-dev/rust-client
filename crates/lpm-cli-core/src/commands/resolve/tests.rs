@@ -4,33 +4,31 @@ use lpm_resolver::{NpmVersion, ResolvedPackage, ResolverPackage, RootResolution}
 use std::collections::HashSet;
 
 fn node(id: u32, name: &str) -> ResolvedPackage {
-    ResolvedPackage {
-        resolution_id: ResolutionNodeId::new(id),
-        package: ResolverPackage::npm(name),
-        version: NpmVersion::parse("1.0.0").unwrap(),
-        dependencies: Vec::new(),
-        dependency_targets: HashMap::new(),
-        optional_dependencies: HashSet::new(),
-        aliases: HashMap::new(),
-        peers: Vec::new(),
-        peer_targets: HashMap::new(),
-        tarball_url: None,
-        integrity: None,
-        platform: None,
-        node_engine: None,
-        optional: false,
-    }
+    ResolvedPackage::from_parts(
+        ResolutionNodeId::new(id),
+        ResolverPackage::npm(name),
+        NpmVersion::parse("1.0.0").unwrap(),
+        Vec::new(),
+        HashMap::new(),
+        HashSet::new(),
+        HashMap::new(),
+        Vec::new(),
+        HashMap::new(),
+        None,
+        None,
+        None,
+        None,
+        false,
+    )
 }
 fn edge(parent: &mut ResolvedPackage, local: &str, target: &ResolvedPackage) {
-    parent
-        .dependencies
+    let core = std::sync::Arc::make_mut(&mut parent.shared);
+    core.dependencies
         .push((local.into(), target.version.to_string()));
-    parent
-        .dependency_targets
+    core.dependency_targets
         .insert(local.into(), target.resolution_id);
     if local != target.package.canonical_name() {
-        parent
-            .aliases
+        core.aliases
             .insert(local.into(), target.package.canonical_name());
     }
 }
@@ -66,8 +64,10 @@ fn tree_uses_exact_edge_target_when_two_nodes_share_name_and_version() {
     let mut root = node(0, "root");
     let mut wrong = node(1, "shared");
     let mut correct = node(2, "shared");
-    wrong.package = wrong.package.with_context("wrong");
-    correct.package = correct.package.with_context("correct");
+    let wrong_pkg = wrong.package.with_context("wrong");
+    std::sync::Arc::make_mut(&mut wrong.shared).package = wrong_pkg;
+    let correct_pkg = correct.package.with_context("correct");
+    std::sync::Arc::make_mut(&mut correct.shared).package = correct_pkg;
     let wrong_child = node(3, "wrong-child");
     let right_child = node(4, "right-child");
     edge(&mut wrong, "wrong-child", &wrong_child);
@@ -125,13 +125,12 @@ fn dependency_and_aliased_peer_with_the_same_local_name_keep_distinct_targets() 
     let dependency = node(1, "dependency");
     let provider = node(2, "peer-provider");
     edge(&mut root, "slot", &dependency);
-    root.peer_targets
-        .insert("slot".into(), provider.resolution_id);
-    root.peers.push(lpm_common::PeerEdge::registry(
+    std::sync::Arc::make_mut(&mut root.peer_targets).insert("slot".into(), provider.resolution_id);
+    root.peers = std::sync::Arc::from(vec![lpm_common::PeerEdge::registry(
         "slot",
         "peer-provider",
         "1.0.0",
-    ));
+    )]);
     let nodes = [root, dependency, provider];
     let text = rendered(&nodes, 0);
     assert!(text.contains("slot → dependency@1.0.0"), "{text}");
@@ -148,8 +147,10 @@ fn dependency_and_aliased_peer_with_the_same_local_name_keep_distinct_targets() 
 fn graph_json_uses_canonical_names_and_distinct_ids_for_contexts() {
     let mut first = node(0, "shared");
     let mut second = node(1, "shared");
-    first.package = first.package.with_context("first");
-    second.package = second.package.with_context("second");
+    let first_pkg = first.package.with_context("first");
+    std::sync::Arc::make_mut(&mut first.shared).package = first_pkg;
+    let second_pkg = second.package.with_context("second");
+    std::sync::Arc::make_mut(&mut second.shared).package = second_pkg;
     edge(&mut first, "shared", &second);
     let nodes = [first, second];
     let json = Graph::new(&nodes).unwrap().packages_json();
@@ -165,15 +166,18 @@ fn graph_json_uses_canonical_names_and_distinct_ids_for_contexts() {
 fn graph_rejects_duplicate_ids_and_dangling_explicit_edges() {
     assert!(Graph::new(&[node(0, "a"), node(0, "b")]).is_err());
     let mut root = node(0, "root");
-    root.dependency_targets
+    std::sync::Arc::make_mut(&mut root.shared)
+        .dependency_targets
         .insert("missing".into(), ResolutionNodeId::new(1));
     assert!(Graph::new(&[root]).is_err());
     let mut root = node(0, "root");
-    root.peer_targets
+    std::sync::Arc::make_mut(&mut root.peer_targets)
         .insert("missing".into(), ResolutionNodeId::new(1));
     assert!(Graph::new(&[root]).is_err());
     let mut root = node(0, "root");
-    root.dependencies.push(("missing".into(), "1.0.0".into()));
+    std::sync::Arc::make_mut(&mut root.shared)
+        .dependencies
+        .push(("missing".into(), "1.0.0".into()));
     assert!(Graph::new(&[root]).is_err());
 }
 

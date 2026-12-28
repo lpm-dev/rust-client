@@ -114,12 +114,16 @@ use self::reconcile::{
 /// so project-local linking avoids a second `<sri>.json` read on warm hits and
 /// hidden-fallback reconciliation can skip `package.json` scans for packages
 /// without `peerDependenciesMeta`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WarmObjectHints {
     pub readonly_files: bool,
     pub clean_package_root: bool,
     pub no_optional_peers: bool,
     pub no_lifecycle_scripts: bool,
+    /// Prevalidated object directory path (from `ReusableObject::path`),
+    /// allowing `resolve_package_source_dir` to skip redundant SRI decoding,
+    /// `global_object_move_lock` acquisition, and directory probes on warm hits.
+    pub source_dir: Option<PathBuf>,
     /// Present ONLY when this object was freshly published into canonical
     /// `objects/<sri>` by the current process (e.g. workspace replay prefetch).
     /// Linkers MUST re-verify `identity.matches_object_dir(&source_dir)` at
@@ -1039,6 +1043,7 @@ fn link_v2_one_inner(
     {
         if target
             .warm_object_hints
+            .as_ref()
             .is_some_and(|h| h.no_optional_peers)
             || target
                 .fresh_object
@@ -1052,6 +1057,7 @@ fn link_v2_one_inner(
         }
         if target
             .warm_object_hints
+            .as_ref()
             .is_some_and(|h| h.no_lifecycle_scripts)
             || target
                 .fresh_object

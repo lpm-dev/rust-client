@@ -56,14 +56,16 @@ impl RegistryClient {
                     mutation,
                     content_revision,
                 )? {
-                    CachedResolution::Projected { value, facts, .. } => {
-                        CachedHistory::projected(value, facts)
-                    }
+                    CachedResolution::Projected {
+                        value,
+                        facts,
+                        source,
+                    } => CachedHistory::projected(value, facts, source.is_none()),
                     CachedResolution::Document { value, source } => {
                         if !batch_metadata_entry_matches_name(&target_name, &value.0) {
                             return None;
                         }
-                        CachedHistory::document(value.0, true, source)
+                        CachedHistory::document(value.0, true, Vec::new(), source)
                     }
                 };
                 return Some(StaleResolverView::History {
@@ -81,9 +83,11 @@ impl RegistryClient {
                     mutation,
                     content_revision,
                 )? {
-                    CachedResolution::Projected { value, facts, .. } => {
-                        CachedHistory::projected(value, facts)
-                    }
+                    CachedResolution::Projected {
+                        value,
+                        facts,
+                        source,
+                    } => CachedHistory::projected(value, facts, source.is_none()),
                     CachedResolution::Document { value, source } => {
                         let preferred = PreferredMetadata::from(value);
                         if !preferred.is_valid(&target_name) {
@@ -92,6 +96,7 @@ impl RegistryClient {
                         CachedHistory::document(
                             preferred.metadata,
                             preferred.versions_complete,
+                            preferred.covered_ranges,
                             source,
                         )
                     }

@@ -13,6 +13,85 @@ use super::*;
 const PROJECTION_MAGIC: &[u8] = b"LPM-MP-V1\n";
 const VERSIONS_COMPLETE: u8 = 1;
 const LATEST_PRESENT: u8 = 1 << 1;
+const COVERED_RANGES_PRESENT: u8 = 1 << 2;
+
+/// Bounded random-access reader over a projection file's body bytes (after the
+/// validated `LPM-MP-V1` header).
+pub struct ProjectionBodyReader<'a> {
+    file: &'a std::fs::File,
+    body_offset: u64,
+    body_len: u64,
+}
+
+impl<'a> ProjectionBodyReader<'a> {
+    #[inline]
+    pub fn body_len(&self) -> u64 {
+        self.body_len
+    }
+
+    /// Read `buf.len()` bytes starting at `offset` within the projection body.
+    /// Returns `None` on out-of-bounds offsets, EOF, or I/O error.
+    pub fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> Option<()> {
+        let len = u64::try_from(buf.len()).ok()?;
+        let end = offset.checked_add(len)?;
+        if end > self.body_len {
+            return None;
+        }
+        if buf.is_empty() {
+            return Some(());
+        }
+        let abs = self.body_offset.checked_add(offset)?;
+        read_file_exact_at(self.file, abs, buf)
+    }
+
+    /// Allocate and read `len` bytes starting at `offset` within the body.
+    pub fn read_vec_at(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let end = offset.checked_add(u64::try_from(len).ok()?)?;
+        if end > self.body_len {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        self.read_exact_at(offset, &mut buf)?;
+        Some(buf)
+    }
+
+    /// Read the entire projection body into a newly allocated buffer.
+    pub fn read_all(&self) -> Option<Vec<u8>> {
+        let len = usize::try_from(self.body_len).ok()?;
+        if u64::try_from(len).ok()? > cache::METADATA_CACHE_FILE_CAP {
+            return None;
+        }
+        self.read_vec_at(0, len)
+    }
+}
+
+#[cfg(unix)]
+fn read_file_exact_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> Option<()> {
+    use std::os::unix::fs::FileExt as _;
+    file.read_exact_at(buf, offset).ok()
+}
+
+#[cfg(windows)]
+fn read_file_exact_at(file: &std::fs::File, mut offset: u64, mut buf: &mut [u8]) -> Option<()> {
+    use std::os::windows::fs::FileExt as _;
+    while !buf.is_empty() {
+        let n = file.seek_read(buf, offset).ok()?;
+        if n == 0 {
+            return None;
+        }
+        offset = offset.checked_add(n as u64)?;
+        buf = &mut buf[n..];
+    }
+    Some(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_file_exact_at(file: &std::fs::File, offset: u64, buf: &mut [u8]) -> Option<()> {
+    use std::io::{Read as _, Seek as _};
+    let mut handle = file.try_clone().ok()?;
+    handle.seek(std::io::SeekFrom::Start(offset)).ok()?;
+    handle.read_exact(buf).ok()
+}
 
 /// A consumer's encoding of one cached metadata document.
 pub trait MetadataProjection: Sized + Send + 'static {
@@ -21,7 +100,25 @@ pub trait MetadataProjection: Sized + Send + 'static {
     /// whenever either changes.
     const FORMAT: &'static str;
 
+    /// Query parameter for selective decoding (e.g., exact version or semver
+    /// range). Defaults to `()` for full-decode-only projections.
+    type Query: Default + Send + Sync + 'static;
+
     fn decode(bytes: &[u8]) -> Option<Self>;
+
+    /// Decode from an open projection file using `query`.
+    ///
+    /// Returns `(value, is_partial_slice)`. When `is_partial_slice` is `true`,
+    /// the registry withholds any [`ProjectionSlot`] so a partial view cannot
+    /// overwrite a complete on-disk projection.
+    fn decode_from_reader(
+        reader: &ProjectionBodyReader<'_>,
+        query: &Self::Query,
+    ) -> Option<(Self, bool)> {
+        let _ = query;
+        let body = reader.read_all()?;
+        Some((Self::decode(&body)?, false))
+    }
 }
 
 /// Reads documents only.
@@ -29,6 +126,7 @@ pub enum NoProjection {}
 
 impl MetadataProjection for NoProjection {
     const FORMAT: &'static str = "";
+    type Query = ();
 
     fn decode(_: &[u8]) -> Option<Self> {
         None
@@ -109,6 +207,7 @@ pub(super) struct PendingProjection {
 pub(super) struct ProjectionFacts {
     pub(super) versions_complete: bool,
     pub(super) latest: Option<String>,
+    pub(super) covered_ranges: Vec<String>,
 }
 
 /// The entry that holds a decoded document, for binding its projection.
@@ -142,15 +241,30 @@ pub(super) fn projection_path(entry: &std::path::Path) -> std::path::PathBuf {
     entry.with_extension("projection")
 }
 
-/// Read the projection bound to `content_id` in `format`.
-///
-/// Validates the bounded header from the open file before allocating or reading
-/// the projection body, so stale or format-mismatched files avoid reading large
-/// sidecar payloads into memory.
+/// Read the projection bound to `content_id` in `format` using the default query.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn read_projection<P: MetadataProjection>(
     entry: &std::path::Path,
     content_id: u128,
 ) -> Option<(P, ProjectionFacts)> {
+    let (value, facts, _) =
+        read_projection_with_query::<P>(entry, content_id, &P::Query::default())?;
+    Some((value, facts))
+}
+
+/// Read the projection bound to `content_id` in `format` using `query`.
+///
+/// Validates the bounded header from the open file before reading or decoding
+/// the body, and delegates body I/O to [`MetadataProjection::decode_from_reader`]
+/// so indexed projections can answer range/exact queries via `pread` without
+/// reading multi-megabyte string pools.
+///
+/// Returns `(value, facts, is_partial_slice)`.
+pub(super) fn read_projection_with_query<P: MetadataProjection>(
+    entry: &std::path::Path,
+    content_id: u128,
+    query: &P::Query,
+) -> Option<(P, ProjectionFacts, bool)> {
     use std::io::Read as _;
 
     if P::FORMAT.is_empty() {
@@ -161,14 +275,37 @@ pub(super) fn read_projection<P: MetadataProjection>(
     if file_len > cache::METADATA_CACHE_FILE_CAP {
         return None;
     }
-    let mut reader = std::io::BufReader::new(file.take(cache::METADATA_CACHE_FILE_CAP));
-    let (facts, header_bytes) = read_projection_header(&mut reader, content_id, P::FORMAT)?;
-    let remaining_est = usize::try_from(file_len.saturating_sub(header_bytes as u64))
-        .unwrap_or(0)
-        .min(cache::METADATA_CACHE_FILE_CAP as usize);
-    let mut body = Vec::with_capacity(remaining_est);
-    reader.read_to_end(&mut body).ok()?;
-    Some((P::decode(&body)?, facts))
+    // Fast path: read up to 512 bytes of header onto the stack to avoid
+    // BufReader's 8 KiB heap allocation for standard small headers.
+    let probe_len = usize::try_from(file_len).unwrap_or(512).min(512);
+    let mut stack_buf = [0u8; 512];
+    read_file_exact_at(&file, 0, &mut stack_buf[..probe_len])?;
+    let (facts, header_bytes) = {
+        let mut cursor = std::io::Cursor::new(&stack_buf[..probe_len]);
+        match read_projection_header(&mut cursor, content_id, P::FORMAT) {
+            Some(parsed) => parsed,
+            None if probe_len == 512 && file_len > 512 => {
+                // Header may be larger than 512 bytes (e.g., many covered_ranges);
+                // rewind to offset 0 (Windows `seek_read` advances the file
+                // cursor) and retry with a streaming BufReader.
+                use std::io::Seek as _;
+                (&file).seek(std::io::SeekFrom::Start(0)).ok()?;
+                let mut reader =
+                    std::io::BufReader::new((&file).take(cache::METADATA_CACHE_FILE_CAP));
+                read_projection_header(&mut reader, content_id, P::FORMAT)?
+            }
+            None => return None,
+        }
+    };
+    let body_offset = u64::try_from(header_bytes).ok()?;
+    let body_len = file_len.checked_sub(body_offset)?;
+    let body_reader = ProjectionBodyReader {
+        file: &file,
+        body_offset,
+        body_len,
+    };
+    let (value, is_partial) = P::decode_from_reader(&body_reader, query)?;
+    Some((value, facts, is_partial))
 }
 
 fn read_projection_header<R: std::io::Read>(
@@ -189,7 +326,7 @@ fn read_projection_header<R: std::io::Read>(
     let mut flags_buf = [0u8; 1];
     reader.read_exact(&mut flags_buf).ok()?;
     let flags = flags_buf[0];
-    if flags & !(VERSIONS_COMPLETE | LATEST_PRESENT) != 0 {
+    if flags & !(VERSIONS_COMPLETE | LATEST_PRESENT | COVERED_RANGES_PRESENT) != 0 {
         return None;
     }
     let mut header_bytes = PROJECTION_MAGIC.len() + 16 + 1;
@@ -205,10 +342,29 @@ fn read_projection_header<R: std::io::Read>(
     if stored_format != format {
         return None;
     }
+    let covered_ranges = if flags & COVERED_RANGES_PRESENT != 0 {
+        let mut count_buf = [0u8; 2];
+        reader.read_exact(&mut count_buf).ok()?;
+        header_bytes += 2;
+        let count = usize::from(u16::from_le_bytes(count_buf));
+        if count > 64 {
+            return None;
+        }
+        let mut ranges = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (range, consumed) = read_text(reader)?;
+            header_bytes += consumed;
+            ranges.push(range);
+        }
+        ranges
+    } else {
+        Vec::new()
+    };
     Some((
         ProjectionFacts {
             versions_complete: flags & VERSIONS_COMPLETE != 0,
             latest,
+            covered_ranges,
         },
         header_bytes,
     ))
@@ -237,10 +393,23 @@ fn parse_projection<'a>(
 
 fn projection_header(slot: &ProjectionSlot) -> Option<Vec<u8>> {
     let latest = slot.facts.latest.as_deref();
+    let covered_ranges = &slot.facts.covered_ranges;
+    if covered_ranges.len() > 64 {
+        return None;
+    }
     let text_len = |text: &str| u16::try_from(text.len()).ok().map(u16::to_le_bytes);
     let format_len = text_len(slot.format)?;
+    let covered_extra: usize = if covered_ranges.is_empty() {
+        0
+    } else {
+        2 + covered_ranges.iter().map(|r| 2 + r.len()).sum::<usize>()
+    };
     let mut header = Vec::with_capacity(
-        PROJECTION_MAGIC.len() + 21 + slot.format.len() + latest.map_or(0, str::len),
+        PROJECTION_MAGIC.len()
+            + 21
+            + slot.format.len()
+            + latest.map_or(0, str::len)
+            + covered_extra,
     );
     header.extend_from_slice(PROJECTION_MAGIC);
     header.extend_from_slice(&slot.content_id.to_le_bytes());
@@ -251,6 +420,9 @@ fn projection_header(slot: &ProjectionSlot) -> Option<Vec<u8>> {
     if latest.is_some() {
         flags |= LATEST_PRESENT;
     }
+    if !covered_ranges.is_empty() {
+        flags |= COVERED_RANGES_PRESENT;
+    }
     header.push(flags);
     if let Some(latest) = latest {
         header.extend_from_slice(&text_len(latest)?);
@@ -258,6 +430,13 @@ fn projection_header(slot: &ProjectionSlot) -> Option<Vec<u8>> {
     }
     header.extend_from_slice(&format_len);
     header.extend_from_slice(slot.format.as_bytes());
+    if !covered_ranges.is_empty() {
+        header.extend_from_slice(&u16::try_from(covered_ranges.len()).ok()?.to_le_bytes());
+        for range in covered_ranges {
+            header.extend_from_slice(&text_len(range)?);
+            header.extend_from_slice(range.as_bytes());
+        }
+    }
     Some(header)
 }
 
@@ -582,6 +761,7 @@ mod tests {
             facts: ProjectionFacts {
                 versions_complete: latest.is_none(),
                 latest: latest.map(str::to_owned),
+                covered_ranges: Vec::new(),
             },
         }
     }
@@ -637,6 +817,7 @@ mod tests {
             facts: ProjectionFacts {
                 versions_complete: true,
                 latest: None,
+                covered_ranges: Vec::new(),
             },
         };
         drop(opened);
@@ -680,6 +861,7 @@ mod tests {
         struct PanicOnDecode;
         impl MetadataProjection for PanicOnDecode {
             const FORMAT: &'static str = "format/1";
+            type Query = ();
 
             fn decode(_bytes: &[u8]) -> Option<Self> {
                 panic!("projection body must not be decoded when header content_id mismatches");
@@ -701,6 +883,7 @@ mod tests {
 
     impl MetadataProjection for RawBody {
         const FORMAT: &'static str = "raw-body/1";
+        type Query = ();
 
         fn decode(bytes: &[u8]) -> Option<Self> {
             Some(Self(bytes.to_vec()))
@@ -744,6 +927,7 @@ mod tests {
             .slot::<RawBody>(ProjectionFacts {
                 versions_complete: true,
                 latest: None,
+                covered_ranges: Vec::new(),
             })
             .expect("projection slot");
 
@@ -790,6 +974,7 @@ mod tests {
                 source.slot::<RawBody>(ProjectionFacts {
                     versions_complete: true,
                     latest: Some("1.0.0".to_string()),
+                    covered_ranges: Vec::new(),
                 })
             })
             .expect("v1 slot");
@@ -812,6 +997,7 @@ mod tests {
             .slot::<RawBody>(ProjectionFacts {
                 versions_complete: true,
                 latest: Some("2.0.0".to_string()),
+                covered_ranges: Vec::new(),
             })
             .expect("v2 slot");
         client.store_metadata_projection(v2_slot, b"v2-body".to_vec());
@@ -864,6 +1050,7 @@ mod tests {
             .slot::<RawBody>(ProjectionFacts {
                 versions_complete: true,
                 latest: None,
+                covered_ranges: Vec::new(),
             })
             .expect("projection slot");
 
@@ -955,6 +1142,7 @@ mod tests {
                 .slot::<RawBody>(ProjectionFacts {
                     versions_complete: true,
                     latest: Some("1.0.0".to_string()),
+                    covered_ranges: Vec::new(),
                 })
                 .expect("v1 read slot"),
             cache::CachedResolution::Projected { .. } => panic!("expected unprojected document"),
@@ -971,6 +1159,7 @@ mod tests {
             .slot::<RawBody>(ProjectionFacts {
                 versions_complete: true,
                 latest: Some("2.0.0".to_string()),
+                covered_ranges: Vec::new(),
             })
             .expect("v2 slot");
         client.synchronous_cache_writes = true;
@@ -1036,6 +1225,7 @@ mod tests {
                 .slot::<RawBody>(ProjectionFacts {
                     versions_complete: true,
                     latest: Some("1.0.0".to_string()),
+                    covered_ranges: Vec::new(),
                 })
                 .expect("v1 read slot"),
             cache::CachedResolution::Projected { .. } => panic!("expected unprojected document"),
@@ -1051,6 +1241,7 @@ mod tests {
             .slot::<RawBody>(ProjectionFacts {
                 versions_complete: true,
                 latest: Some("2.0.0".to_string()),
+                covered_ranges: Vec::new(),
             })
             .expect("v2 slot");
 

@@ -112,6 +112,9 @@ impl FetchExtractCapacity {
         let ready_in_memory_extract_slots = Arc::new(tokio::sync::Semaphore::new(
             permits.saturating_mul(2).max(2),
         ));
+        #[cfg(target_os = "macos")]
+        let inline_link_slots = Arc::new(tokio::sync::Semaphore::new(permits.clamp(1, 2)));
+        #[cfg(not(target_os = "macos"))]
         let inline_link_slots = Arc::new(tokio::sync::Semaphore::new(permits.clamp(2, 4)));
         let critical_stream_pinned = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
@@ -1413,9 +1416,16 @@ pub(super) async fn run_online_fetch_phase(
     if !force
         && let (Some(coordinator), Some(store_v2)) =
             (workspace_coordinator.as_ref(), store_v2_handle.as_ref())
-        && !store_v2.warm_link_index_file_exists()
     {
-        coordinator.start_union_object_validation(Arc::clone(store_v2));
+        let (virtual_store_root, is_shared_store) =
+            lpm_linker::v2::resolve_installed_virtual_store_root(project_dir);
+        if !crate::linker_config::should_trust_existing_local_store(
+            project_dir,
+            &virtual_store_root,
+            is_shared_store,
+        ) {
+            coordinator.start_union_object_validation(Arc::clone(store_v2));
+        }
     }
     let preclassification_overlap_drain = match pre_drained_overlap.take() {
         Some(drain) => Some(drain),
@@ -2250,7 +2260,12 @@ pub(super) async fn run_online_fetch_phase(
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
             if !is_unified_provider {
                 cached += 1;
-                if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
+                if blocked_set_prefetch.is_some()
+                    && !store_v2_handle.as_deref().is_some_and(|s| {
+                        s.is_verified_scriptless_pkg_dir(&ready.materialized.destination)
+                    })
+                    && install_package_is_registry_source(p)
+                {
                     cached_blocked_prefetch.push((
                         p.name.clone(),
                         p.is_lpm,
@@ -2289,7 +2304,10 @@ pub(super) async fn run_online_fetch_phase(
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
             if !is_unified_provider {
                 cached += 1;
-                if blocked_set_prefetch.is_some() && install_package_is_registry_source(p) {
+                if blocked_set_prefetch.is_some()
+                    && !reusable_object.no_lifecycle_scripts
+                    && install_package_is_registry_source(p)
+                {
                     let prefetch_dir = if reusable_object.path.is_dir() {
                         reusable_object.path.clone()
                     } else if let (Some(store_v2), Some(sri)) =
@@ -2335,6 +2353,7 @@ pub(super) async fn run_online_fetch_phase(
                         clean_package_root: reusable_object.clean_package_root,
                         no_optional_peers: reusable_object.no_optional_peers,
                         no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
+                        source_dir: Some(reusable_object.path.clone()),
                         published_record_identity: reusable_object.published_record_identity,
                     });
                     cached_link_jobs.push(p.unpacked_size, Arc::new(target));
@@ -2372,6 +2391,7 @@ pub(super) async fn run_online_fetch_phase(
                     clean_package_root: reusable_object.clean_package_root,
                     no_optional_peers: reusable_object.no_optional_peers,
                     no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
+                    source_dir: Some(reusable_object.path.clone()),
                     published_record_identity: reusable_object.published_record_identity,
                 });
                 cached_link_jobs.push(p.unpacked_size, Arc::new(target));
@@ -3657,6 +3677,7 @@ pub(super) async fn run_online_fetch_phase(
                         };
                     if let Some(reusable_object) = reusable_object {
                         if let Some(prefetch) = blocked_set_prefetch_c.as_ref()
+                            && !reusable_object.no_lifecycle_scripts
                             && install_package_is_registry_source(&p)
                         {
                             prefetch.check_dir_and_trigger(
@@ -3689,6 +3710,7 @@ pub(super) async fn run_online_fetch_phase(
                                             no_optional_peers: reusable_object.no_optional_peers,
                                             no_lifecycle_scripts: reusable_object
                                                 .no_lifecycle_scripts,
+                                            source_dir: Some(reusable_object.path.clone()),
                                             published_record_identity: reusable_object
                                                 .published_record_identity,
                                         });
@@ -3908,6 +3930,9 @@ pub(super) async fn run_online_fetch_phase(
                     }
                 }
                 if let Some(prefetch) = blocked_set_prefetch_c.as_ref()
+                    && !fresh_object
+                        .as_ref()
+                        .is_some_and(|obj| obj.no_lifecycle_scripts())
                     && install_package_is_registry_source(&p)
                 {
                     let package_dir = fused_pkg_dir

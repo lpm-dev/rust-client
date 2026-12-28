@@ -2584,6 +2584,31 @@ impl RegistryClient {
             }};
         }
 
+        if cache_policy != MetadataCachePolicy::UseFresh {
+            self.selective_raw_bodies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .evict(&cache_key);
+        } else if let Some(promoted) = match self
+            .materialize_selective_raw_body_if_present::<super::projection::NoProjection>(
+                name,
+                &cache_key,
+                &memory_cache_key,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => return finish!(Err(error)),
+        } && let super::projection::ResolutionMetadata::Document { metadata, .. } =
+            promoted.metadata
+        {
+            timings.add_attempt(&promoted.timings);
+            return finish!(Ok(TimedPackageMetadata {
+                metadata: std::sync::Arc::unwrap_or_clone(metadata),
+                timings,
+            }));
+        }
+
         let validator_start = std::time::Instant::now();
         let cache_validator = self.read_cache_validator_async(&cache_key).await;
         timings.validator_read_ms = validator_start.elapsed().as_millis();

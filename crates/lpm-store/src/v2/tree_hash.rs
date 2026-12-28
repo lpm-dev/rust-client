@@ -713,6 +713,346 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
     ))
 }
 
+/// Compute an in-memory structural SHA-256 digest and tree stats directly from
+/// the tar extraction ledger without touching any extracted files or
+/// directories on disk. Used with [`MetadataBasis::StructuralWindow`] under
+/// default `ObjectIntegrityPolicy::Source` private-staging extraction.
+pub(crate) fn extracted_tree_structural_digest(
+    tree: &ExtractedTree,
+    use_read_only_hardlink_objects: bool,
+) -> Option<(String, ObjectTreeStats)> {
+    enum Entry<'a> {
+        Directory,
+        File(&'a ExtractedFileDigest),
+    }
+
+    let mut entries: Vec<(&Path, Entry<'_>)> =
+        Vec::with_capacity(tree.files.len() + tree.directory_paths.len());
+    for directory in &tree.directory_paths {
+        if !starts_with_object_metadata_name(directory) {
+            entries.push((directory.as_path(), Entry::Directory));
+        }
+    }
+    for file in &tree.files {
+        if starts_with_object_metadata_name(&file.relative_path) {
+            if file.relative_path.components().nth(1).is_some() {
+                return None;
+            }
+            continue;
+        }
+        entries.push((&file.relative_path, Entry::File(file)));
+    }
+    #[cfg(unix)]
+    entries.sort_unstable_by(|(a, _), (b, _)| cmp_unix_relative_path_bytes(a, b));
+    #[cfg(not(unix))]
+    entries.sort_unstable_by_key(|(path, _)| *path);
+    if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-tree-structural-v1\0");
+    let mut stats = ObjectTreeStats::default();
+    let mut relative = Vec::with_capacity(128);
+    #[cfg(unix)]
+    let readonly_flag = u8::from(use_read_only_hardlink_objects);
+    #[cfg(not(unix))]
+    let _ = use_read_only_hardlink_objects;
+
+    for (path, entry) in entries {
+        let rel_bytes: &[u8] = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                let raw = path.as_os_str().as_bytes();
+                let already_canonical = !raw.is_empty()
+                    && raw[0] != b'/'
+                    && raw[raw.len() - 1] != b'/'
+                    && !raw.windows(2).any(|w| w == b"//")
+                    && !raw
+                        .split(|&b| b == b'/')
+                        .any(|seg| seg == b"." || seg == b"..");
+                if already_canonical {
+                    raw
+                } else {
+                    relative.clear();
+                    for component in path.components() {
+                        let std::path::Component::Normal(name) = component else {
+                            return None;
+                        };
+                        if !relative.is_empty() {
+                            relative.push(b'/');
+                        }
+                        push_os_str_bytes(&mut relative, name);
+                    }
+                    &relative
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                relative.clear();
+                for component in path.components() {
+                    let std::path::Component::Normal(name) = component else {
+                        return None;
+                    };
+                    if !relative.is_empty() {
+                        relative.push(b'/');
+                    }
+                    push_os_str_bytes(&mut relative, name);
+                }
+                &relative
+            }
+        };
+        match entry {
+            Entry::Directory => {
+                stats.dir_count = stats.dir_count.saturating_add(1);
+                hasher.update(b"dir\0");
+                hasher.update((rel_bytes.len() as u64).to_le_bytes());
+                hasher.update(rel_bytes);
+            }
+            Entry::File(file) => {
+                stats.file_count = stats.file_count.saturating_add(1);
+                stats.unpacked_bytes = stats.unpacked_bytes.saturating_add(file.size);
+                #[cfg(unix)]
+                let flags = [readonly_flag, file.exec_bits & 0o111];
+                #[cfg(not(unix))]
+                let flags = [0u8, 0u8];
+                hasher.update(b"file\0");
+                hasher.update((rel_bytes.len() as u64).to_le_bytes());
+                hasher.update(rel_bytes);
+                hasher.update(file.size.to_le_bytes());
+                hasher.update(flags);
+            }
+        }
+    }
+
+    Some((format!("sha256-{}", hex::encode(hasher.finalize())), stats))
+}
+
+/// Walk an extracted object tree on disk and verify that:
+/// 1. Every entry is a regular file or directory (no symlinks/specials).
+/// 2. Every entry's timestamps lie inside `[window_start, window_end]` (with
+///    whole-second mtime floor under `allow_restored_ctime` and ctime exemption
+///    for verified read-only Linux hardlink files).
+/// 3. Read-only immutability bits (Unix `(mode & 0o222) == 0`) or NTFS
+///    No-Write-Data DACLs (Windows) remain intact when `record_readonly_files`.
+/// 4. The resulting `lpm-tree-structural-v1` SHA-256 matches `expected_digest`.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn verify_tree_structural_window(
+    dir: &Path,
+    expected_digest: &str,
+    record_readonly_files: bool,
+    window_start: i128,
+    window_end: i128,
+    allow_restored_ctime: bool,
+    linux_readonly_hardlink_ctime_ok: bool,
+    ignore_os_junk: bool,
+) -> Result<bool, LpmError> {
+    if window_start > window_end {
+        return Ok(false);
+    }
+    let min_mtime = if allow_restored_ctime {
+        window_start
+            .div_euclid(1_000_000_000)
+            .saturating_mul(1_000_000_000)
+    } else {
+        window_start
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(b"lpm-tree-structural-v1\0");
+    let mut relative = Vec::with_capacity(128);
+    let mut bulk_buffer = if cfg!(target_os = "macos") {
+        vec![0; 64 * 1024]
+    } else {
+        Vec::new()
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let root_fd = has_persistent_root_fd_headroom()
+        .then(|| open_root_dir_fd(dir).ok())
+        .flatten();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let root_identity =
+        dir_identity_before_walk(dir, root_fd.as_ref().map(std::os::fd::AsFd::as_fd));
+
+    #[expect(clippy::too_many_arguments)]
+    fn walk_dir(
+        root: &Path,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] root_fd: Option<
+            std::os::fd::BorrowedFd<'_>,
+        >,
+        dir: &Path,
+        relative: &mut Vec<u8>,
+        hasher: &mut Sha256,
+        record_readonly_files: bool,
+        min_mtime: i128,
+        window_start: i128,
+        window_end: i128,
+        allow_restored_ctime: bool,
+        linux_readonly_hardlink_ctime_ok: bool,
+        ignore_os_junk: bool,
+        bulk_buffer: &mut Vec<u8>,
+    ) -> Result<bool, LpmError> {
+        let entries = read_object_tree_entries_for_walk(
+            root,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            root_fd,
+            dir,
+            bulk_buffer,
+        )?;
+        let mut path = dir.to_path_buf();
+        for entry in entries {
+            if ignore_os_junk
+                && dir == root
+                && entry.kind == ObjectTreeEntryKind::File
+                && entry
+                    .name
+                    .to_str()
+                    .is_some_and(|name| matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini"))
+            {
+                continue;
+            }
+            let relative_len = relative.len();
+            if relative_len != 0 {
+                relative.push(b'/');
+            }
+            push_os_str_bytes(relative, &entry.name);
+            let ok = match entry.kind {
+                ObjectTreeEntryKind::Directory => {
+                    #[cfg(unix)]
+                    let mode_ok = (entry.mode & 0o5022) == 0 && (entry.mode & 0o500) == 0o500;
+                    #[cfg(not(unix))]
+                    let mode_ok = true;
+                    let mtime_ok = entry.modified_time_nanos >= min_mtime
+                        && entry.modified_time_nanos <= window_end;
+                    #[cfg(unix)]
+                    let ctime_ok = allow_restored_ctime
+                        || (entry.change_time_nanos >= window_start
+                            && entry.change_time_nanos <= window_end);
+                    #[cfg(not(unix))]
+                    let ctime_ok = true;
+                    if !mode_ok || !mtime_ok || !ctime_ok {
+                        false
+                    } else {
+                        hasher.update(b"dir\0");
+                        hasher.update((relative.len() as u64).to_le_bytes());
+                        hasher.update(relative.as_slice());
+                        path.push(&entry.name);
+                        let child_ok = walk_dir(
+                            root,
+                            #[cfg(any(target_os = "linux", target_os = "macos"))]
+                            root_fd,
+                            &path,
+                            relative,
+                            hasher,
+                            record_readonly_files,
+                            min_mtime,
+                            window_start,
+                            window_end,
+                            allow_restored_ctime,
+                            linux_readonly_hardlink_ctime_ok,
+                            false,
+                            bulk_buffer,
+                        )?;
+                        path.pop();
+                        child_ok
+                    }
+                }
+                ObjectTreeEntryKind::File => {
+                    #[cfg(unix)]
+                    let mode_ok = if record_readonly_files {
+                        (entry.mode & 0o7777) == (0o444 | (entry.mode & 0o111))
+                    } else {
+                        (entry.mode & 0o7022) == 0 && (entry.mode & 0o400) != 0
+                    };
+                    #[cfg(windows)]
+                    let mode_ok = if record_readonly_files {
+                        if entry.mode != 0 {
+                            false
+                        } else {
+                            path.push(&entry.name);
+                            let writable = lpm_common::windows_file_is_writable_nofollow(&path);
+                            path.pop();
+                            !writable
+                        }
+                    } else {
+                        true
+                    };
+                    #[cfg(not(any(unix, windows)))]
+                    let mode_ok = true;
+
+                    let mtime_ok = entry.modified_time_nanos >= min_mtime
+                        && entry.modified_time_nanos <= window_end;
+                    #[cfg(unix)]
+                    let ctime_ok = allow_restored_ctime
+                        || linux_readonly_hardlink_ctime_ok
+                        || (entry.change_time_nanos >= window_start
+                            && entry.change_time_nanos <= window_end);
+                    #[cfg(not(unix))]
+                    let ctime_ok = {
+                        let _ = (
+                            allow_restored_ctime,
+                            linux_readonly_hardlink_ctime_ok,
+                            window_start,
+                        );
+                        true
+                    };
+                    if !mode_ok || !mtime_ok || !ctime_ok {
+                        false
+                    } else {
+                        #[cfg(unix)]
+                        let flags = [
+                            if record_readonly_files {
+                                u8::from((entry.mode & 0o222) == 0)
+                            } else {
+                                0u8
+                            },
+                            (entry.mode & 0o111) as u8,
+                        ];
+                        #[cfg(not(unix))]
+                        let flags = [0u8, 0u8];
+                        hasher.update(b"file\0");
+                        hasher.update((relative.len() as u64).to_le_bytes());
+                        hasher.update(relative.as_slice());
+                        hasher.update(entry.len.to_le_bytes());
+                        hasher.update(flags);
+                        true
+                    }
+                }
+                ObjectTreeEntryKind::Symlink | ObjectTreeEntryKind::Unsupported => false,
+            };
+            relative.truncate(relative_len);
+            if !ok {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    let walked_ok = walk_dir(
+        dir,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        root_fd.as_ref().map(std::os::fd::AsFd::as_fd),
+        dir,
+        &mut relative,
+        &mut hasher,
+        record_readonly_files,
+        min_mtime,
+        window_start,
+        window_end,
+        allow_restored_ctime,
+        linux_readonly_hardlink_ctime_ok,
+        ignore_os_junk,
+        &mut bulk_buffer,
+    )?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    verify_root_identity_after_walk(dir, root_identity)?;
+    if !walked_ok {
+        return Ok(false);
+    }
+    let actual_digest = format!("sha256-{}", hex::encode(hasher.finalize()));
+    Ok(actual_digest == expected_digest)
+}
+
 /// Whether `relative` is, or is inside, an object-root entry named like
 /// store metadata, which the walk leaves out with everything beneath it.
 fn starts_with_object_metadata_name(relative: &Path) -> bool {
@@ -868,10 +1208,11 @@ pub(crate) fn compute_tree_metadata_integrity_ignoring_os_junk(
     )?;
     let mut path = dir.to_path_buf();
     for entry in entries {
-        if entry
-            .name
-            .to_str()
-            .is_some_and(|name| matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini"))
+        if entry.kind == ObjectTreeEntryKind::File
+            && entry
+                .name
+                .to_str()
+                .is_some_and(|name| matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini"))
         {
             continue;
         }
@@ -2515,6 +2856,7 @@ mod tests {
         ExtractedFileDigest {
             relative_path: path.into(),
             size: content.len() as u64,
+            exec_bits: 0,
             blake3_digest: *blake3::hash(content).as_bytes(),
             source_stamp: None,
         }
@@ -2739,6 +3081,7 @@ mod tests {
         files.push(ExtractedFileDigest {
             relative_path: unicode_path,
             size: b"unicode".len() as u64,
+            exec_bits: 0,
             blake3_digest: *blake3::hash(b"unicode").as_bytes(),
             source_stamp: None,
         });

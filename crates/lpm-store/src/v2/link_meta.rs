@@ -824,7 +824,7 @@ fn store_index_write_lock() -> &'static Mutex<()> {
 /// hole between concurrent flushers and preserving unflushed entries on error.
 #[derive(Debug, Default)]
 pub struct PendingStoreIndex {
-    entries: Mutex<HashMap<String, LinkMeta>>,
+    entries: Mutex<HashMap<String, Arc<LinkMeta>>>,
     flush_lock: Mutex<()>,
 }
 
@@ -837,7 +837,7 @@ impl PendingStoreIndex {
         self.entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key_dir, meta);
+            .insert(key_dir, Arc::new(meta));
     }
 
     pub fn get_cloned(&self, key_dir: &str) -> Option<LinkMeta> {
@@ -845,7 +845,7 @@ impl PendingStoreIndex {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(key_dir)
-            .cloned()
+            .map(|meta| (**meta).clone())
     }
 
     pub fn flush_to(&self, store_root: &Path) -> Result<(), LpmError> {
@@ -853,7 +853,7 @@ impl PendingStoreIndex {
             .flush_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let snapshot: HashMap<String, LinkMeta> = self
+        let snapshot: HashMap<String, Arc<LinkMeta>> = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -861,13 +861,20 @@ impl PendingStoreIndex {
         if snapshot.is_empty() {
             return Ok(());
         }
-        ProjectStoreIndex::merge_and_write_ref(store_root, &snapshot, None)?;
+        ProjectStoreIndex::merge_and_write_with_max_bytes_ref(
+            store_root,
+            &snapshot,
+            None,
+            PROJECT_STORE_INDEX_MAX_BYTES,
+        )?;
         let mut guard = self
             .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         for (key_dir, flushed_meta) in snapshot {
-            if guard.get(&key_dir) == Some(&flushed_meta) {
+            if guard.get(&key_dir).is_some_and(|current| {
+                Arc::ptr_eq(current, &flushed_meta) || **current == *flushed_meta
+            }) {
                 guard.remove(&key_dir);
             }
         }
@@ -924,21 +931,22 @@ struct LegacyStoreIndex {
 }
 
 #[derive(Serialize)]
-struct CompactStoreIndexRef<'a> {
+#[serde(bound(serialize = ""))]
+struct CompactStoreIndexRef<'a, V: std::borrow::Borrow<LinkMeta>> {
     schema: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     platform: Option<&'a LinkMetaPlatform>,
-    entries: CompactEntriesSerializer<'a>,
+    entries: CompactEntriesSerializer<'a, V>,
 }
 
-struct CompactEntriesSerializer<'a> {
+struct CompactEntriesSerializer<'a, V: std::borrow::Borrow<LinkMeta>> {
     base: &'a HashMap<String, LinkMeta>,
-    upserts: &'a HashMap<String, LinkMeta>,
+    upserts: &'a HashMap<String, V>,
     retain_keys: Option<&'a HashSet<&'a str>>,
     shared_platform: Option<&'a LinkMetaPlatform>,
 }
 
-impl serde::Serialize for CompactEntriesSerializer<'_> {
+impl<V: std::borrow::Borrow<LinkMeta>> serde::Serialize for CompactEntriesSerializer<'_, V> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap as _;
         let mut map = serializer.serialize_map(None)?;
@@ -964,7 +972,7 @@ impl serde::Serialize for CompactEntriesSerializer<'_> {
             }
             map.serialize_entry(
                 key_dir,
-                &CompactLinkMetaEntryRef::from_meta(meta, self.shared_platform),
+                &CompactLinkMetaEntryRef::from_meta(meta.borrow(), self.shared_platform),
             )?;
         }
         map.end()
@@ -1189,16 +1197,17 @@ enum StreamWriteOutcome {
     ExceededCap(u64),
 }
 
-fn stream_compact_store_index(
+fn stream_compact_store_index<V: std::borrow::Borrow<LinkMeta>>(
     final_path: &Path,
     base: &HashMap<String, LinkMeta>,
-    upserts: &HashMap<String, LinkMeta>,
+    upserts: &HashMap<String, V>,
     retain_keys: Option<&HashSet<&str>>,
     max_bytes: u64,
 ) -> Result<StreamWriteOutcome, LpmError> {
     let shared_platform = upserts
         .values()
         .next()
+        .map(std::borrow::Borrow::borrow)
         .or_else(|| base.values().next())
         .map(|meta| meta.platform.as_ref());
     let wire = CompactStoreIndexRef {
@@ -1493,7 +1502,7 @@ impl ProjectStoreIndex {
             )));
         }
         let final_path = store_root.join(PROJECT_STORE_INDEX_FILENAME);
-        let empty = HashMap::new();
+        let empty: HashMap<String, LinkMeta> = HashMap::new();
         match stream_compact_store_index(&final_path, &self.entries, &empty, None, max_bytes)? {
             StreamWriteOutcome::Written => {
                 STORE_INDEX_WRITE_GEN.fetch_add(1, Ordering::AcqRel);
@@ -1545,9 +1554,9 @@ impl ProjectStoreIndex {
         Self::merge_and_write_with_max_bytes_ref(store_root, &upserts, retain_keys, max_bytes)
     }
 
-    fn merge_and_write_with_max_bytes_ref(
+    fn merge_and_write_with_max_bytes_ref<V: std::borrow::Borrow<LinkMeta>>(
         store_root: &Path,
-        upserts: &HashMap<String, LinkMeta>,
+        upserts: &HashMap<String, V>,
         retain_keys: Option<&HashSet<&str>>,
         max_bytes: u64,
     ) -> Result<(), LpmError> {
@@ -1658,7 +1667,7 @@ impl ProjectStoreIndex {
                     entry_dir.display()
                 )));
             }
-            meta.write_to(&entry_dir)?;
+            meta.borrow().write_to(&entry_dir)?;
         }
         if pruned_existing || healed_malformed {
             let _ = index.write_to_with_max_bytes(store_root, max_bytes);

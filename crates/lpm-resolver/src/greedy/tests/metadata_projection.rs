@@ -118,4 +118,83 @@ async fn stored_projections_resolve_to_the_manifests_their_documents_parse_to() 
         );
         server.verify().await;
     }
+
+    // Complete history projection (> 16 KiB) answers different selective range
+    // queries via sparse slicing without overwriting the complete on-disk `.projection`.
+    let server = MockServer::start().await;
+    let mut big_versions = serde_json::Map::new();
+    for minor in 0..160u32 {
+        let ver = format!("1.{minor}.0");
+        big_versions.insert(
+            ver.clone(),
+            serde_json::json!({
+                "name": "pkg",
+                "version": ver,
+                "dependencies": { "left": "^1.0.0" },
+                "dist": {
+                    "tarball": format!("{}/pkg-{ver}.tgz", server.uri()),
+                    "integrity": format!("sha512-big-{minor}")
+                }
+            }),
+        );
+    }
+    big_versions.insert(
+        "2.0.0".to_owned(),
+        serde_json::json!({
+            "name": "pkg",
+            "version": "2.0.0",
+            "dist": {
+                "tarball": format!("{}/pkg-2.0.0.tgz", server.uri()),
+                "integrity": "sha512-big-2"
+            }
+        }),
+    );
+    let big_history = serde_json::json!({
+        "name": "pkg",
+        "modified": "2026-01-02T03:04:05.000Z",
+        "dist-tags": { "latest": "2.0.0" },
+        "versions": big_versions,
+    });
+    Mock::given(method("GET"))
+        .and(path("/pkg"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(big_history))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let cache = tempfile::tempdir().unwrap();
+    let client = RegistryClient::new()
+        .with_npm_registry_url(server.uri())
+        .with_cache_dir(Some(cache.path().to_path_buf()));
+
+    let full = fetch_metadata_for_resolver(
+        &client,
+        &RouteTable::from_mode_only(RouteMode::Direct),
+        &CanonicalKey::npm("pkg"),
+        &ResolverPolicy::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    client.flush_pending_cache_writes().await;
+    assert!(full.info.versions_complete);
+    assert_eq!(discard_cached_documents(cache.path()), 1);
+
+    let sliced_v1 = fetch(&client, "^1.0.0").await;
+    assert!(
+        sliced_v1
+            .info
+            .contains_version(&NpmVersion::parse("1.159.0").unwrap())
+    );
+    assert!(!sliced_v1.info.versions_complete);
+    client.flush_pending_cache_writes().await;
+
+    // A second different range must still read from the complete on-disk `.projection`
+    // without network traffic (proving partial slice did not overwrite it).
+    let sliced_v2 = fetch(&client, "^2.0.0").await;
+    assert!(
+        sliced_v2
+            .info
+            .contains_version(&NpmVersion::parse("2.0.0").unwrap())
+    );
+    server.verify().await;
 }
