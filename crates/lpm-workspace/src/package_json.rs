@@ -1743,6 +1743,18 @@ pub struct LpmConfig {
     #[serde(default, rename = "autoInstallPeers")]
     pub auto_install_peers: Option<bool>,
 
+    /// Whether workspace resolution merges peer-dependent package instances
+    /// that differ only by conflict-free optional peers (default `true`,
+    /// matching pnpm's `dedupePeerDependents`).
+    ///
+    /// Precedence:
+    ///   `package.json > lpm > dedupePeerDependents` (project, then workspace root)
+    ///   → `.npmrc` `dedupe-peer-dependents`
+    ///   → `~/.lpm/config.toml > dedupe-peer-dependents`
+    ///   → default (`true`).
+    #[serde(default, rename = "dedupePeerDependents")]
+    pub dedupe_peer_dependents: Option<bool>,
+
     /// Fail installs when peer-dependency warnings or best-effort peer
     /// conflicts are detected.
     ///

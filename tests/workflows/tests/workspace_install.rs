@@ -10906,14 +10906,15 @@ async fn a_registry_peer_the_project_declares_reaches_no_member_once_nothing_ins
         r#"{
   "name": "@fixture/app",
   "version": "1.0.0",
-  "peerDependencies": { "req-peer": "1.0.0" }
+  "peerDependencies": { "req-peer": "1.0.0" },
+  "peerDependenciesMeta": { "req-peer": { "optional": true } }
 }"#,
     );
     break_the_helper(&project, "@fixture/helper");
 
     assert_install_succeeded(
         &install_with(&project, &mock, "packages/app", "v2", &[]),
-        "the app's own peer is never installed for itself",
+        "the app's optional peer is not installed on its own",
     );
 }
 
@@ -12848,4 +12849,518 @@ async fn frozen_lockfile_rejects_silent_clean_git_merge_with_ghost_workspace_imp
     );
     let frozen_json: serde_json::Value = serde_json::from_slice(&frozen.stdout).unwrap();
     assert_eq!(frozen_json["error_code"], "lockfile", "{frozen_json}");
+}
+
+#[tokio::test]
+async fn member_only_and_filtered_installs_borrow_locked_sibling_optional_peers_and_skip_member_overrides()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-core",
+            "version": "19.1.0",
+            "main": "index.js"
+        }),
+        &[("index.js", b"module.exports = 'rx@19.1.0';\n".as_slice())],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-dom",
+            "version": "19.1.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "19.1.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = 'dom+' + require('rx-core');\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-router",
+            "version": "7.0.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "^19.0.0", "rx-dom": "^19.0.0" },
+            "peerDependenciesMeta": { "rx-dom": { "optional": true } }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = 'router+' + require('rx-core');\n".as_slice(),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+  "name": "locked-donor-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &project,
+        &[
+            (
+                "m1",
+                r#"{ "name": "@ws/m1", "version": "1.0.0", "dependencies": { "rx-core": "19.1.0", "rx-dom": "19.1.0", "rx-router": "7.0.0" } }"#,
+                "module.exports = 'm1';\n",
+            ),
+            (
+                "m2",
+                r#"{ "name": "@ws/m2", "version": "1.0.0", "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" } }"#,
+                "module.exports = 'm2';\n",
+            ),
+            (
+                "m3",
+                r#"{ "name": "@ws/m3", "version": "1.0.0", "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" } }"#,
+                "module.exports = 'm3';\n",
+            ),
+        ],
+    );
+
+    // 1. Seed full recursive lockfile: all 3 members dedupe rx-router with rx-dom
+    //    into a single virtual store entry.
+    install_in(&project, &mock, "", &["--recursive"]);
+    let full_lock =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    for member in ["packages/m1", "packages/m2", "packages/m3"] {
+        let proj = full_lock.project_importer(member).unwrap();
+        let router = proj
+            .packages
+            .iter()
+            .find(|p| p.name == "rx-router")
+            .unwrap();
+        assert!(
+            router.peer_targets.contains_key("rx-dom"),
+            "full install must dedupe rx-router with optional peer rx-dom for {member}"
+        );
+    }
+    let count_router_vstore_entries = || -> usize {
+        std::fs::read_dir(project.path().join("node_modules/.lpm"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("rx-router@7.0.0+"))
+            .count()
+    };
+    assert_eq!(
+        count_router_vstore_entries(),
+        1,
+        "full install must unify rx-router into 1 virtual store entry"
+    );
+
+    // Strip tarball URL on rx-dom in lpm.lock (re-absorbing importers so
+    // content-addressed workspace package keys remain valid) to verify borrowed
+    // rows with `tarball == None` still pass verification and resolve cleanly.
+    let mut rebuilt = lpm_lockfile::Lockfile::new();
+    for importer in full_lock.importers.keys() {
+        let mut proj = full_lock.project_importer(importer).unwrap();
+        for pkg in &mut proj.packages {
+            if pkg.name == "rx-dom" {
+                pkg.tarball = None;
+            }
+        }
+        rebuilt.absorb_importer(importer, proj).unwrap();
+    }
+    rebuilt.write_all(&project.path().join("lpm.lock")).unwrap();
+
+    // 2. Member-only install inside `packages/m2` with `--force` must borrow rx-dom from locked m1.
+    install_in(&project, &mock, "packages/m2", &["--force"]);
+    let after_member =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    let m2_proj = after_member.project_importer("packages/m2").unwrap();
+    let m2_router = m2_proj
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        m2_router.peer_targets.contains_key("rx-dom"),
+        "member-only install inside packages/m2 must borrow optional peer rx-dom from locked m1"
+    );
+    let m2_dom = m2_proj
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-dom")
+        .unwrap();
+    assert!(
+        m2_dom.registry_published_at.is_some(),
+        "borrowed rx-dom must preserve registry-published-at"
+    );
+
+    // 3. Single `--filter @ws/m2 --force` AND multi-target `--filter @ws/m2 --filter @ws/m3 --force`
+    //    must keep 1 shared rx-router instance across all 3 members.
+    install_in(
+        &project,
+        &mock,
+        "",
+        &["--recursive", "--filter", "@ws/m2", "--force"],
+    );
+    install_in(
+        &project,
+        &mock,
+        "",
+        &[
+            "--recursive",
+            "--filter",
+            "@ws/m2",
+            "--filter",
+            "@ws/m3",
+            "--force",
+        ],
+    );
+    let after_multi =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    for member in ["packages/m1", "packages/m2", "packages/m3"] {
+        let proj = after_multi.project_importer(member).unwrap();
+        let router = proj
+            .packages
+            .iter()
+            .find(|p| p.name == "rx-router")
+            .unwrap();
+        assert!(
+            router.peer_targets.contains_key("rx-dom"),
+            "multi-target --filter must borrow locked sibling m1 so {member} keeps rx-router bound to rx-dom"
+        );
+    }
+    assert_eq!(
+        count_router_vstore_entries(),
+        1,
+        "multi-target --filter must keep rx-router unified into 1 virtual store entry"
+    );
+
+    // 4. Negative security check: a locked sibling with member-local overrides must NOT donate.
+    let override_ws = TempProject::empty(
+        r#"{
+  "name": "override-donor-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &override_ws,
+        &[
+            (
+                "m1",
+                r#"{
+  "name": "@ws/m1",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-dom": "19.1.0", "rx-router": "7.0.0" },
+  "overrides": { "rx-core": "19.1.0" }
+}"#,
+                "module.exports = 'm1';\n",
+            ),
+            (
+                "m2",
+                r#"{ "name": "@ws/m2", "version": "1.0.0", "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" } }"#,
+                "module.exports = 'm2';\n",
+            ),
+        ],
+    );
+    install_in(&override_ws, &mock, "packages/m1", &[]);
+    install_in(&override_ws, &mock, "packages/m2", &[]);
+    let ov_lock =
+        lpm_lockfile::Lockfile::read_from_file(&override_ws.path().join("lpm.lock")).unwrap();
+    let ov_m2 = ov_lock.project_importer("packages/m2").unwrap();
+    let ov_m2_router = ov_m2
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        !ov_m2_router.peer_targets.contains_key("rx-dom"),
+        "member-only install must not borrow from a locked sibling that has member-local overrides"
+    );
+}
+
+#[tokio::test]
+async fn legacy_workspace_lockfile_with_package_row_peers_refreshes_and_peerless_ci_catches_dedupe_drift()
+ {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-core",
+            "version": "18.3.1",
+            "main": "index.js"
+        }),
+        &[("index.js", b"module.exports = '18.3.1';\n".as_slice())],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-hooks",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "^18.0.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = require('rx-core');\n".as_slice(),
+        )],
+    )
+    .await;
+    mount_registry_packages(&mock, &[("leaf-plain", "1.0.0")]).await;
+
+    // Part A: Legacy workspace lockfile where peer state exists ONLY on package
+    // rows (no importer peerDependencies) and all `scoped-peers = true` markers
+    // are absent must refresh on `lpm install --recursive`, write `scoped-peers = true`,
+    // and hit workspace-sync-noop (`up_to_date: true`) on repeat install.
+    let ws = TempProject::empty(
+        r#"{
+  "name": "legacy-ws-rows",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &ws,
+        &[
+            (
+                "app",
+                r#"{ "name": "@ws/app", "version": "1.0.0", "dependencies": { "rx-core": "18.3.1", "rx-hooks": "1.0.0" } }"#,
+                "module.exports = require('rx-hooks');\n",
+            ),
+            (
+                "plain",
+                r#"{ "name": "@ws/plain", "version": "1.0.0", "dependencies": { "leaf-plain": "1.0.0" } }"#,
+                "module.exports = require('leaf-plain');\n",
+            ),
+        ],
+    );
+    install_in(&ws, &mock, "", &["--recursive"]);
+    let orig_lock = ws.read_file("lpm.lock");
+    assert!(
+        orig_lock.contains("scoped-peers = true"),
+        "fresh workspace lockfile must contain scoped-peers = true:\n{orig_lock}"
+    );
+
+    let legacy_lock = orig_lock.replace("scoped-peers = true\n", "");
+    assert!(!legacy_lock.contains("scoped-peers"));
+    ws.write_file("lpm.lock", &legacy_lock);
+    let _ = std::fs::remove_file(ws.path().join(".lpm/workspace-sync-noop.json"));
+
+    install_in(&ws, &mock, "", &["--recursive"]);
+    let refreshed_lock = ws.read_file("lpm.lock");
+    assert!(
+        refreshed_lock.contains("scoped-peers = true"),
+        "mutable recursive install must refresh legacy workspace lockfile with package-row peers:\n{refreshed_lock}"
+    );
+    assert!(
+        ws.path().join(".lpm/workspace-sync-noop.json").is_file(),
+        "workspace sync-noop state must be written once scoped-peers is refreshed"
+    );
+    let repeat = install_output(&ws, &mock, "", &["--recursive", "--json"]);
+    assert_install_succeeded(&repeat, "repeat recursive install after refresh");
+    let repeat_json: serde_json::Value = serde_json::from_slice(&repeat.stdout).unwrap();
+    assert_eq!(
+        repeat_json["up_to_date"], true,
+        "repeat recursive install must hit workspace sync-noop: {repeat_json}"
+    );
+
+    // Part B: Modern peerless project adding explicit `lpm.dedupePeerDependents = false`
+    // without refreshing `lpm.lock` must fail `lpm ci` until refreshed.
+    let peerless = TempProject::empty(
+        r#"{
+  "name": "peerless-app",
+  "version": "1.0.0",
+  "dependencies": { "leaf-plain": "1.0.0" }
+}"#,
+    );
+    install_in(&peerless, &mock, "", &[]);
+    peerless.write_file(
+        "package.json",
+        r#"{
+  "name": "peerless-app",
+  "version": "1.0.0",
+  "dependencies": { "leaf-plain": "1.0.0" },
+  "lpm": { "dedupePeerDependents": false }
+}"#,
+    );
+    let ci_drift = lpm_with_registry(&peerless, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run ci after adding dedupePeerDependents=false");
+    assert!(
+        !ci_drift.status.success(),
+        "lpm ci must reject adding explicit dedupePeerDependents=false on a modern peerless project without lockfile refresh"
+    );
+    install_in(&peerless, &mock, "", &[]);
+    let ci_after = lpm_with_registry(&peerless, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run ci after refreshing lockfile");
+    assert_install_succeeded(&ci_after, "lpm ci must succeed after refreshing lockfile");
+}
+
+#[tokio::test]
+async fn locked_sibling_donor_borrowing_respects_recipient_overrides_and_release_age_policies() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({ "name": "rx-core", "version": "19.1.0", "main": "index.js" }),
+        &[("index.js", b"module.exports = '19.1.0';\n".as_slice())],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-dom",
+            "version": "19.1.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "^19.0.0" }
+        }),
+        &[("index.js", b"module.exports = 'dom-19';\n".as_slice())],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "rx-router",
+            "version": "7.0.0",
+            "main": "index.js",
+            "peerDependencies": { "rx-core": "^19.0.0", "rx-dom": ">=18" },
+            "peerDependenciesMeta": { "rx-dom": { "optional": true } }
+        }),
+        &[("index.js", b"module.exports = 'router-7';\n".as_slice())],
+    )
+    .await;
+
+    // Part A: Recipient member with overrides (`rx-dom: 18.0.0`) must NOT borrow
+    // `rx-dom@19.1.0` from locked sibling `m1` on `--filter` or direct member install.
+    let ws_ov = TempProject::empty(
+        r#"{
+  "name": "recipient-override-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &ws_ov,
+        &[
+            (
+                "m1",
+                r#"{
+  "name": "@ws/m1",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-dom": "19.1.0", "rx-router": "7.0.0" }
+}"#,
+                "module.exports = 'm1';\n",
+            ),
+            (
+                "m2",
+                r#"{
+  "name": "@ws/m2",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" },
+  "overrides": { "rx-dom": "18.0.0" }
+}"#,
+                "module.exports = 'm2';\n",
+            ),
+            (
+                "m3",
+                r#"{
+  "name": "@ws/m3",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" }
+}"#,
+                "module.exports = 'm3';\n",
+            ),
+        ],
+    );
+    install_in(&ws_ov, &mock, "packages/m1", &[]);
+    // Positive control: plain m3 borrows rx-dom@19.1.0 from locked sibling m1.
+    install_in(&ws_ov, &mock, "packages/m3", &[]);
+    install_in(
+        &ws_ov,
+        &mock,
+        "",
+        &["--recursive", "--filter", "@ws/m2", "--force"],
+    );
+    let ov_lock = lpm_lockfile::Lockfile::read_from_file(&ws_ov.path().join("lpm.lock")).unwrap();
+    let ov_m3 = ov_lock.project_importer("packages/m3").unwrap();
+    let ov_m3_router = ov_m3
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        ov_m3_router.peer_targets.contains_key("rx-dom"),
+        "positive control: plain member m3 must borrow rx-dom from locked sibling m1"
+    );
+    let ov_m2 = ov_lock.project_importer("packages/m2").unwrap();
+    let ov_m2_router = ov_m2
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        !ov_m2_router.peer_targets.contains_key("rx-dom"),
+        "recipient with overrides must not borrow rx-dom@19.1.0 from locked sibling m1"
+    );
+
+    // Part B: Recipient member installed with `--before` (active time cutoff)
+    // must skip locked-sibling donor borrowing instead of pulling rx-dom from m1.
+    let ws_before = TempProject::empty(
+        r#"{
+  "name": "recipient-before-ws",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": ["packages/*"]
+}"#,
+    );
+    write_members(
+        &ws_before,
+        &[
+            (
+                "m1",
+                r#"{
+  "name": "@ws/m1",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-dom": "19.1.0", "rx-router": "7.0.0" }
+}"#,
+                "module.exports = 'm1';\n",
+            ),
+            (
+                "m2",
+                r#"{
+  "name": "@ws/m2",
+  "version": "1.0.0",
+  "dependencies": { "rx-core": "19.1.0", "rx-router": "7.0.0" }
+}"#,
+                "module.exports = 'm2';\n",
+            ),
+        ],
+    );
+    install_in(&ws_before, &mock, "packages/m1", &[]);
+    install_in(
+        &ws_before,
+        &mock,
+        "packages/m2",
+        &["--before", "2026-01-01T00:00:00Z", "--force"],
+    );
+    let before_lock =
+        lpm_lockfile::Lockfile::read_from_file(&ws_before.path().join("lpm.lock")).unwrap();
+    let before_m2 = before_lock.project_importer("packages/m2").unwrap();
+    let before_m2_router = before_m2
+        .packages
+        .iter()
+        .find(|p| p.name == "rx-router")
+        .unwrap();
+    assert!(
+        !before_m2_router.peer_targets.contains_key("rx-dom"),
+        "recipient with --before time cutoff must not borrow post-cutoff rx-dom@19.1.0 from locked sibling m1"
+    );
 }

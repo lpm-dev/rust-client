@@ -937,11 +937,17 @@ pub(super) async fn run_install_freshness_phase(
                                             == catalog_resolutions.pnpm_overrides()
                                     },
                                 );
+                            let scoped_peers_current = input.frozen_lockfile
+                                || !super::lockfile::lockfile_needs_scoped_peer_refresh_with_install_packages(
+                                    &fast.lockfile,
+                                    &fast.packages,
+                                );
                             if expected.as_deref().map(AsRef::as_ref) == locked
                                 && locked_ext
                                     == catalog_resolutions.package_extensions_fingerprint()
                                 && locked_pnpm_overrides_match
                                 && keeps_only_recordable_urls
+                                && scoped_peers_current
                             {
                                 Some((fast.packages, Some(fast.lockfile)))
                             } else {
@@ -1630,6 +1636,7 @@ pub(super) fn materialize_empty_install_artifacts(
         .importers
         .insert(".".to_string(), current_importer_snapshot.clone());
     lockfile.patches = current_lockfile_patches.clone();
+    lockfile.metadata.scoped_peers = lockfile.has_peer_or_local_directory_state();
     let wrote_lockfile = if workspace_lockfile::stage(&lockfile) {
         false
     } else if lpm_lockfile::Lockfile::read_shared(&lockfile_path)

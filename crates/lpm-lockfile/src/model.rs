@@ -330,6 +330,20 @@ pub struct ImporterSnapshot {
         skip_serializing_if = "Option::is_none"
     )]
     pub auto_install_peers: Option<bool>,
+    /// Peer names marked `optional = true` in `package.json > peerDependenciesMeta`.
+    #[serde(
+        default,
+        rename = "optional-peer-dependencies",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub optional_peer_dependencies: Vec<String>,
+    /// Effective `dedupePeerDependents` / `dedupe-peer-dependents` value used for this graph.
+    #[serde(
+        default,
+        rename = "dedupe-peer-dependents",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub dedupe_peer_dependents: Option<bool>,
     /// Fingerprint of the workspace root's exact provider graph used to
     /// satisfy peers for this importer during a recursive install.
     #[serde(
@@ -391,6 +405,10 @@ pub struct ImporterSnapshot {
         skip_serializing_if = "is_false"
     )]
     pub auto_isolated_peer_conflicts: bool,
+    /// Importer-local marker indicating this importer was resolved with scoped
+    /// peer resolution and isolated local `directory+` roots.
+    #[serde(default, rename = "scoped-peers", skip_serializing_if = "is_false")]
+    pub scoped_peers: bool,
 }
 
 impl ImporterSnapshot {
@@ -411,6 +429,8 @@ impl ImporterSnapshot {
             package_extensions_fingerprint,
             resolution_mode,
             auto_install_peers,
+            optional_peer_dependencies,
+            dedupe_peer_dependents,
             workspace_root_peer_providers_fingerprint,
             locked_packages: _,
             root_aliases: _,
@@ -421,6 +441,7 @@ impl ImporterSnapshot {
             provenance: _,
             removed_peers: _,
             auto_isolated_peer_conflicts: _,
+            scoped_peers: _,
         } = self;
         Self {
             dependencies: dependencies.clone(),
@@ -438,6 +459,8 @@ impl ImporterSnapshot {
             package_extensions_fingerprint: package_extensions_fingerprint.clone(),
             resolution_mode: resolution_mode.clone(),
             auto_install_peers: *auto_install_peers,
+            optional_peer_dependencies: optional_peer_dependencies.clone(),
+            dedupe_peer_dependents: *dedupe_peer_dependents,
             workspace_root_peer_providers_fingerprint: workspace_root_peer_providers_fingerprint
                 .clone(),
             locked_packages: Vec::new(),
@@ -449,8 +472,19 @@ impl ImporterSnapshot {
             provenance: BTreeMap::new(),
             removed_peers: BTreeMap::new(),
             auto_isolated_peer_conflicts: false,
+            scoped_peers: false,
         }
     }
+}
+
+fn locked_package_has_peer_or_local_directory_state(pkg: &LockedPackage) -> bool {
+    !pkg.peers.is_empty()
+        || !pkg.peer_edges.is_empty()
+        || !pkg.peer_targets.is_empty()
+        || pkg
+            .source
+            .as_deref()
+            .is_some_and(|s| s.starts_with("directory+"))
 }
 
 pub(crate) fn validate_importer_path(importer: &str) -> Result<(), LockfileError> {
@@ -851,6 +885,14 @@ pub struct LockfileMetadata {
         skip_serializing_if = "is_false"
     )]
     pub auto_isolated_peer_conflicts: bool,
+    /// True when this lockfile was resolved with scoped ancestor-first peer
+    /// resolution and isolated local `file:`-folder synthetic roots.
+    ///
+    /// Written only when the lockfile contains peer edges, ambient peer
+    /// installs, importer `peerDependencies`, or `directory+` sources so
+    /// lockfiles without peer/local-folder state stay byte-identical.
+    #[serde(default, rename = "scoped-peers", skip_serializing_if = "is_false")]
+    pub scoped_peers: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1308,6 +1350,7 @@ impl Lockfile {
                 lockfile_version: LOCKFILE_VERSION,
                 resolved_with: Some(resolver.to_string()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: ImporterSnapshots::new(),
             patches: LockfilePatches::new(),
@@ -1326,6 +1369,45 @@ impl Lockfile {
             removed_peers: BTreeMap::new(),
             runtimes: BTreeMap::new(),
         }
+    }
+
+    /// True when the lockfile records any peer bindings, ambient peer installs,
+    /// importer `peerDependencies`, or local `directory+` packages across the
+    /// supplied package rows.
+    pub fn has_peer_or_local_directory_state_with_rows<'a>(
+        &self,
+        packages: impl IntoIterator<Item = &'a LockedPackage>,
+    ) -> bool {
+        !self.ambient_peer_installs.is_empty()
+            || self.importers.values().any(|imp| {
+                !imp.peer_dependencies.is_empty() || !imp.ambient_peer_installs.is_empty()
+            })
+            || packages
+                .into_iter()
+                .any(locked_package_has_peer_or_local_directory_state)
+    }
+
+    /// True when the lockfile records any peer bindings, ambient peer installs,
+    /// importer `peerDependencies`, or local `directory+` packages.
+    pub fn has_peer_or_local_directory_state(&self) -> bool {
+        self.has_peer_or_local_directory_state_with_rows(
+            self.packages.iter().chain(self.workspace_packages.values()),
+        )
+    }
+
+    /// True when a specific workspace importer has any peer bindings, ambient
+    /// peer installs, `peerDependencies`, or local `directory+` packages.
+    pub fn importer_has_peer_or_local_directory_state(&self, importer: &str) -> bool {
+        let Some(imp) = self.importers.get(importer) else {
+            return false;
+        };
+        !imp.peer_dependencies.is_empty()
+            || !imp.ambient_peer_installs.is_empty()
+            || imp.locked_packages.iter().any(|id| {
+                self.workspace_packages
+                    .get(id)
+                    .is_some_and(locked_package_has_peer_or_local_directory_state)
+            })
     }
 
     /// Add a resolved package. Maintains sorted order by
@@ -1455,6 +1537,7 @@ impl Lockfile {
         snapshot.provenance = standalone.provenance;
         snapshot.removed_peers = standalone.removed_peers;
         snapshot.auto_isolated_peer_conflicts = standalone.metadata.auto_isolated_peer_conflicts;
+        snapshot.scoped_peers = standalone.metadata.scoped_peers;
         if importer == "." {
             self.runtimes = standalone.runtimes;
         }
@@ -1505,6 +1588,10 @@ impl Lockfile {
             )?;
         }
         self.metadata.lockfile_version = union_version;
+        self.metadata.scoped_peers = self.importers.values().any(|imp| imp.scoped_peers)
+            && self.importers.iter().all(|(key, imp)| {
+                imp.scoped_peers || !self.importer_has_peer_or_local_directory_state(key)
+            });
         Ok(readdressed)
     }
 
@@ -1863,7 +1950,7 @@ impl Lockfile {
         projected.packages = packages;
         projected.validate_peer_edge_targets()?;
         if projected.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
-            Self::validate_instance_graph_in_packages(
+            projected.validate_instance_graph_in_packages(
                 None,
                 &projected.packages,
                 &projected.root_resolutions,
@@ -1936,6 +2023,7 @@ impl Lockfile {
         );
         projected.metadata.lockfile_version = self.metadata.lockfile_version;
         projected.metadata.auto_isolated_peer_conflicts = snapshot.auto_isolated_peer_conflicts;
+        projected.metadata.scoped_peers = snapshot.scoped_peers;
         projected.runtimes = self.runtimes.clone();
         projected.root_aliases = snapshot.root_aliases.clone();
         projected.root_resolutions = snapshot.root_resolutions.clone();
@@ -2076,7 +2164,7 @@ impl Lockfile {
                 importer_packages.iter().copied(),
             )?;
             if self.metadata.lockfile_version >= LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
-                Self::validate_instance_graph_in_packages(
+                self.validate_instance_graph_in_packages(
                     Some(importer),
                     &importer_packages,
                     &snapshot.root_resolutions,
@@ -2584,7 +2672,7 @@ impl Lockfile {
         if self.metadata.lockfile_version < LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES {
             return Ok(());
         }
-        Self::validate_instance_graph_in_packages(
+        self.validate_instance_graph_in_packages(
             None,
             &self.packages,
             &self.root_resolutions,
@@ -2595,7 +2683,9 @@ impl Lockfile {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_instance_graph_in_packages<P: std::borrow::Borrow<LockedPackage>>(
+        &self,
         importer: Option<&str>,
         packages: &[P],
         root_resolutions: &RootResolutions,
@@ -2771,6 +2861,57 @@ impl Lockfile {
             )));
         }
 
+        let is_own_required_peer = |local_name: &str| {
+            importer_snapshot.is_some_and(|snapshot| {
+                if snapshot.peer_dependencies.contains_key(local_name)
+                    && !snapshot
+                        .optional_peer_dependencies
+                        .iter()
+                        .any(|opt| opt == local_name)
+                {
+                    return true;
+                }
+                snapshot.peer_dependencies.iter().any(|(peer_key, spec)| {
+                    if snapshot
+                        .optional_peer_dependencies
+                        .iter()
+                        .any(|opt| opt == peer_key)
+                    {
+                        return false;
+                    }
+                    let effective_spec: &str = if let Some(catalog_tail) =
+                        spec.strip_prefix("catalog:")
+                    {
+                        let cat_name = if catalog_tail.is_empty() {
+                            "default"
+                        } else {
+                            catalog_tail
+                        };
+                        snapshot
+                            .catalog_resolutions
+                            .get(cat_name)
+                            .and_then(|c| c.get(peer_key))
+                            .or_else(|| self.catalogs.get(cat_name).and_then(|c| c.get(peer_key)))
+                            .map_or(spec.as_str(), |entry| entry.specifier.as_str())
+                    } else {
+                        spec.as_str()
+                    };
+                    effective_spec.strip_prefix("npm:").is_some_and(|rest| {
+                        let target = match rest.rfind('@') {
+                            Some(pos) if pos > 0 => &rest[..pos],
+                            _ => rest,
+                        };
+                        target == local_name
+                    })
+                })
+            })
+        };
+        let track_peer_targets = !ambient_peer_installs.is_empty();
+        let mut peer_targeted = if track_peer_targets {
+            vec![false; packages.len()]
+        } else {
+            Vec::new()
+        };
         let ambient_roots: Option<HashSet<&str>> = (!ambient_peer_installs.is_empty())
             .then(|| ambient_peer_installs.iter().map(String::as_str).collect());
         let mut pending: Vec<usize> = Vec::with_capacity(root_resolutions.len());
@@ -2797,21 +2938,21 @@ impl Lockfile {
                     importer_context()
                 )));
             }
-            if (is_declared_root(local_name) || is_own_workspace_peer(local_name, target))
-                && ambient_roots
-                    .as_ref()
-                    .is_none_or(|roots| !roots.contains(local_name.as_str()))
+            let is_ambient = ambient_roots
+                .as_ref()
+                .is_some_and(|roots| roots.contains(local_name.as_str()));
+            if is_ambient && is_own_required_peer(local_name) {
+                pending.push(target_idx);
+                if track_peer_targets {
+                    peer_targeted[target_idx] = true;
+                }
+            } else if (is_declared_root(local_name) || is_own_workspace_peer(local_name, target))
+                && !is_ambient
             {
                 pending.push(target_idx);
             }
         }
         let mut reachable = vec![false; packages.len()];
-        let track_peer_targets = !ambient_peer_installs.is_empty();
-        let mut peer_targeted = if track_peer_targets {
-            vec![false; packages.len()]
-        } else {
-            Vec::new()
-        };
         while let Some(idx) = pending.pop() {
             if reachable[idx] {
                 continue;
@@ -3272,6 +3413,7 @@ impl ValidatedLockfile {
                     .unwrap_or_else(|| DEFAULT_RESOLVED_WITH.to_string()),
             ),
             auto_isolated_peer_conflicts: snapshot.auto_isolated_peer_conflicts,
+            scoped_peers: snapshot.scoped_peers,
         };
         Ok(crate::toml_writer::serialize_projected_importer_to_toml(
             &metadata,
@@ -3325,6 +3467,7 @@ impl ValidatedLockfile {
                     .unwrap_or_else(|| DEFAULT_RESOLVED_WITH.to_string()),
             ),
             auto_isolated_peer_conflicts: snapshot.auto_isolated_peer_conflicts,
+            scoped_peers: snapshot.scoped_peers,
         };
         crate::toml_writer::serialize_projected_importer_to_sink(
             &metadata,
@@ -3743,6 +3886,105 @@ mod tarball_hint_tests {
         assert!(
             super::Lockfile::from_toml(&broken_toml).is_err(),
             "aliased slot whose target package name disagrees must be rejected on parse"
+        );
+    }
+
+    #[test]
+    fn catalog_aliased_own_required_peer_passes_validation_and_scoped_peers_is_per_importer() {
+        let valid_integrity = format!("sha512-{}", "A".repeat(86) + "==");
+        let source = "registry+https://registry.npmjs.org";
+
+        // 1. Standalone lockfile with a `catalog:` aliased own required peer must validate.
+        let mut standalone = super::Lockfile::new();
+        let react_id = lpm_common::PackageInstanceId::derive("react", "18.3.1", source, "root");
+        standalone.set_packages(vec![super::LockedPackage {
+            instance_id: Some(react_id),
+            name: "react".to_string(),
+            version: "18.3.1".to_string(),
+            source: Some(source.to_string()),
+            integrity: Some(valid_integrity),
+            ..super::LockedPackage::default()
+        }]);
+        standalone.root_resolutions.insert(
+            "react".to_string(),
+            super::LockedRootResolution {
+                instance_id: Some(react_id),
+                package: "react".to_string(),
+                version: "18.3.1".to_string(),
+                source: Some(source.to_string()),
+            },
+        );
+        standalone.ambient_peer_installs = vec!["react".to_string()];
+        standalone.catalogs.insert(
+            "default".to_string(),
+            std::collections::BTreeMap::from([(
+                "my-react".to_string(),
+                super::CatalogSnapshotEntry {
+                    specifier: "npm:react@^18.0.0".to_string(),
+                    version: "18.3.1".to_string(),
+                    reference: "catalog:".to_string(),
+                },
+            )]),
+        );
+        standalone.importers.insert(
+            ".".to_string(),
+            super::ImporterSnapshot {
+                peer_dependencies: std::collections::BTreeMap::from([(
+                    "my-react".to_string(),
+                    "catalog:".to_string(),
+                )]),
+                ..super::ImporterSnapshot::default()
+            },
+        );
+        standalone.metadata.scoped_peers = standalone.has_peer_or_local_directory_state();
+        assert!(standalone.metadata.scoped_peers);
+        let toml = standalone
+            .to_toml()
+            .expect("catalog-aliased own required peer must validate and serialize");
+        assert!(super::Lockfile::from_toml(&toml).is_ok());
+
+        // 2. Per-importer `scoped_peers` in a workspace union: refreshing member A must
+        //    NOT mark untouched member B (or the workspace union metadata) as scoped_peers.
+        let mut member_a = standalone.clone();
+        member_a.metadata.scoped_peers = true;
+
+        let mut member_b = standalone.clone();
+        member_b.metadata.scoped_peers = false;
+
+        let mut union = super::Lockfile::new();
+        union.absorb_importer("packages/a", member_a).unwrap();
+        union.absorb_importer("packages/b", member_b).unwrap();
+
+        assert!(
+            !union.metadata.scoped_peers,
+            "union metadata.scoped_peers must stay false while packages/b still lacks scoped_peers"
+        );
+        assert!(
+            union
+                .project_importer("packages/a")
+                .unwrap()
+                .metadata
+                .scoped_peers,
+            "packages/a projection must preserve scoped_peers = true"
+        );
+        assert!(
+            !union
+                .project_importer("packages/b")
+                .unwrap()
+                .metadata
+                .scoped_peers,
+            "packages/b projection must remain scoped_peers = false until refreshed"
+        );
+
+        // Once packages/b is refreshed too, union metadata.scoped_peers becomes true.
+        let mut member_b_refreshed = standalone;
+        member_b_refreshed.metadata.scoped_peers = true;
+        union
+            .absorb_importer("packages/b", member_b_refreshed)
+            .unwrap();
+        assert!(
+            union.metadata.scoped_peers,
+            "union metadata.scoped_peers must become true once all peer-bearing importers are refreshed"
         );
     }
 }

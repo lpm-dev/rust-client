@@ -15,8 +15,9 @@ use super::manifest::{
 };
 use super::peer::{
     declared_roots, drain_peer_requirements_one_pass, pick_peer_prefetch_candidates_from,
-    root_provides_peer,
+    rebind_deferred_optional_peers, root_provides_peer,
 };
+use super::peer_scope::split_peer_context_nodes;
 use super::prelude::*;
 use super::state::{PendingRootConstraints, ResolveState, selected_package_cardinality};
 use super::tree_policy::{TreeManifestProvider, preferred_tree_compatible_version_for_edge};
@@ -3841,7 +3842,8 @@ pub(super) async fn resolve_fused_pass(
     );
     state.set_selected_package_tx(selected_package_tx);
     state.seed_root_edges()?;
-    let mut pending_root_constraints = PendingRootConstraints::from_task_queue(&state.task_queue);
+    let mut pending_root_constraints =
+        PendingRootConstraints::from_task_queue(&state.task_queue, &state.undeclared_root_names);
     let worker_batch_disabled = AtomicBool::new(false);
     let release_age_all_packages = policy.release_age_checks_all_packages();
     let release_age_package_names = if release_age_all_packages {
@@ -5518,6 +5520,10 @@ pub(super) async fn resolve_fused_pass(
             (key, info)
         })
         .collect();
+    rebind_deferred_optional_peers(&mut state, &cache);
+    if state.union_declarations.is_none() {
+        split_peer_context_nodes(&mut state, &cache);
+    }
     let platform_skipped = state.platform_skipped;
     let root_aliases = std::mem::take(&mut state.root_aliases);
     let root_resolutions = state.root_resolutions();

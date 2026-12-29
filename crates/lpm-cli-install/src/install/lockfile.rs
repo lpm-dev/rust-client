@@ -257,6 +257,41 @@ pub(super) fn lockfile_needs_peer_state_repair(
                 .any(|package| !package.peers.is_empty()))
 }
 
+pub(super) fn lockfile_needs_scoped_peer_refresh_with_rows<'a>(
+    lockfile: &lpm_lockfile::Lockfile,
+    packages: impl IntoIterator<Item = &'a lpm_lockfile::LockedPackage>,
+) -> bool {
+    !lockfile.metadata.scoped_peers
+        && lockfile.metadata.resolved_with.as_deref()
+            != Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
+        && lockfile.has_peer_or_local_directory_state_with_rows(packages)
+}
+
+pub(super) fn lockfile_needs_scoped_peer_refresh_with_install_packages(
+    lockfile: &lpm_lockfile::Lockfile,
+    packages: &[InstallPackage],
+) -> bool {
+    !lockfile.metadata.scoped_peers
+        && lockfile.metadata.resolved_with.as_deref()
+            != Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
+        && (lockfile.has_peer_or_local_directory_state()
+            || packages.iter().any(|pkg| {
+                !pkg.peers.is_empty()
+                    || !pkg.peer_targets.is_empty()
+                    || pkg.source.starts_with("directory+")
+            }))
+}
+
+pub(super) fn lockfile_needs_scoped_peer_refresh(lockfile: &lpm_lockfile::Lockfile) -> bool {
+    lockfile_needs_scoped_peer_refresh_with_rows(
+        lockfile,
+        lockfile
+            .packages
+            .iter()
+            .chain(lockfile.workspace_packages.values()),
+    )
+}
+
 pub(super) fn importer_snapshot_is_authoritative(
     snapshot: &lpm_lockfile::ImporterSnapshot,
 ) -> bool {
@@ -869,6 +904,15 @@ pub(super) fn select_lockfile_install_plan(
             input.block_exotic_subdeps,
         )?;
         enforce_before_cutoff_on_install_packages(&candidate.packages, input.before_cutoff_nanos)?;
+        if lockfile_needs_scoped_peer_refresh_with_install_packages(
+            &candidate.lockfile,
+            &candidate.packages,
+        ) && !input.json_output
+        {
+            output::info(
+                "Lockfile was written before scoped peer resolution; replaying recorded bindings. Run `lpm install` locally to refresh peer bindings.",
+            );
+        }
         return Ok(Some(candidate));
     }
 
@@ -943,6 +987,19 @@ pub(super) fn select_lockfile_install_plan(
                 output::info(
                     "Lockfile is in an older format; rebuilding to capture \
                      peer auto-install state. Subsequent installs will be fast.",
+                );
+            }
+            Ok(None)
+        }
+        Some(fast)
+            if lockfile_needs_scoped_peer_refresh_with_install_packages(
+                &fast.lockfile,
+                &fast.packages,
+            ) =>
+        {
+            if !input.json_output {
+                output::info(
+                    "Lockfile was written before scoped peer resolution; re-binding peers with locked versions. Subsequent installs will be fast.",
                 );
             }
             Ok(None)
@@ -1256,6 +1313,7 @@ fn fresh_resolved_lockfile(
     lockfile
         .importers
         .insert(".".to_string(), input.current_importer_snapshot.clone());
+    lockfile.metadata.scoped_peers = lockfile.has_peer_or_local_directory_state();
 
     Ok(lockfile)
 }
@@ -6512,14 +6570,34 @@ pub(super) fn filter_omitted_packages(
         );
     }
     if omit_policy.optional {
-        filter_optional_packages_for_install(packages, roots.optional, ambient_peer_installs);
+        filter_optional_packages_for_install_with_production_roots(
+            packages,
+            roots.optional,
+            ambient_peer_installs,
+            Some(roots.production),
+        );
     }
 }
 
+#[cfg(test)]
 pub(super) fn filter_optional_packages_for_install(
     packages: &mut Vec<InstallPackage>,
     optional_roots: &HashSet<String>,
     ambient_peer_installs: &[String],
+) -> usize {
+    filter_optional_packages_for_install_with_production_roots(
+        packages,
+        optional_roots,
+        ambient_peer_installs,
+        None,
+    )
+}
+
+fn filter_optional_packages_for_install_with_production_roots(
+    packages: &mut Vec<InstallPackage>,
+    optional_roots: &HashSet<String>,
+    ambient_peer_installs: &[String],
+    production_roots: Option<&HashSet<String>>,
 ) -> usize {
     if packages.is_empty() {
         return 0;
@@ -6539,13 +6617,19 @@ pub(super) fn filter_optional_packages_for_install(
     let ambient_names: HashSet<&str> = ambient_peer_installs.iter().map(String::as_str).collect();
     let traversal = PackageTraversalIndex::new(packages);
     let keep_closure = required_closure(packages, &traversal, &ambient_names, |package| {
-        !package.optional
+        (!package.optional
             && (package.is_direct
                 || package.root_link_names.as_ref().is_some_and(|names| {
                     names
                         .iter()
                         .any(|name| !ambient_names.contains(name.as_str()))
-                }))
+                })))
+            || package.root_link_names.as_ref().is_some_and(|names| {
+                names.iter().any(|name| {
+                    ambient_names.contains(name.as_str())
+                        && production_roots.is_some_and(|prod| prod.contains(name))
+                })
+            })
     });
 
     for (package, _) in packages
@@ -6582,6 +6666,9 @@ fn required_closure(
     for (idx, package) in packages.iter().enumerate() {
         if is_root(package) {
             keep_closure[idx] = true;
+            if package.optional && package.optional_dependencies.is_none() {
+                promote_children[idx] = true;
+            }
             queue.push_back(idx);
         }
     }
@@ -9037,16 +9124,24 @@ fn resolved_to_unfinalized_install_packages(
             let name = r.package.canonical_name();
             let version = r.version.to_string();
             let canonical = CanonicalKey::from(&r.package);
-            let (registry_signatures, registry_published_at, unpacked_size) = resolver_cache
-                .get(&canonical)
-                .map(|info| {
-                    (
-                        info.signatures(&version),
-                        info.published_at(&version).map(str::to_owned),
-                        info.unpacked_size(&version),
-                    )
-                })
-                .unwrap_or_default();
+            let has_cached_metadata = resolver_cache.contains_key(&canonical);
+            let (registry_signatures, registry_published_at, unpacked_size) =
+                resolver_cache.get(&canonical).map_or_else(
+                    || {
+                        (
+                            r.registry_signatures.clone(),
+                            r.registry_published_at.clone(),
+                            None,
+                        )
+                    },
+                    |info| {
+                        (
+                            info.signatures(&version),
+                            info.published_at(&version).map(str::to_owned),
+                            info.unpacked_size(&version),
+                        )
+                    },
+                );
             let is_lpm = r.package.is_lpm();
             // Derive the wire-format source string from the active
             // route table, so a `.npmrc`-mapped
@@ -9087,7 +9182,7 @@ fn resolved_to_unfinalized_install_packages(
                 node_engine: r.node_engine.clone(),
                 optional: r.optional,
                 tarball_url: r.tarball_url.clone(),
-                metadata_checked_for_tarball: true,
+                metadata_checked_for_tarball: has_cached_metadata,
                 manifest_fingerprint: None,
             }
         })

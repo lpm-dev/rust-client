@@ -13,8 +13,9 @@ use serde::{Deserialize, Serialize};
 use super::super::lockfile::{
     LockedRows, RegistrySourceContext, build_latest_versions, locked_package_to_install_package,
     locked_registry_source_matches_active_route, lockfile_needs_dependency_engine_repair,
-    lockfile_needs_peer_state_repair, resolved_to_install_packages,
-    select_locked_ambient_root_package_from_rows, select_locked_root_package_from_rows,
+    lockfile_needs_peer_state_repair, lockfile_needs_scoped_peer_refresh,
+    resolved_to_install_packages, select_locked_ambient_root_package_from_rows,
+    select_locked_root_package_from_rows,
 };
 use super::super::{
     GateStats, InstallPackage, V2WorkspaceRootPreResolveResult, WorkspaceMemberLink,
@@ -399,6 +400,7 @@ pub(super) struct IncrementalResolutionInput<'a> {
     pub(super) dependency_catalog_resolution_count: usize,
     pub(super) constrained_deps: &'a HashMap<String, String>,
     pub(super) optional_registry_roots: &'a HashSet<String>,
+    pub(super) own_required_registry_peers: &'a HashMap<String, String>,
     pub(super) pkg: &'a lpm_workspace::PackageJson,
     pub(super) arc_client: &'a Arc<RegistryClient>,
     pub(super) route_table: &'a RouteTable,
@@ -637,6 +639,10 @@ fn is_eligible(input: &IncrementalResolutionInput<'_>) -> bool {
         return false;
     }
 
+    if !input.own_required_registry_peers.is_empty() {
+        return false;
+    }
+
     if input.pkg.lpm.as_ref().is_some_and(|lpm| {
         !lpm.peer_dependency_rules.ignore_missing.is_empty()
             || !lpm.peer_dependency_rules.allowed_versions.is_empty()
@@ -739,6 +745,7 @@ fn extract_kept_subgraph_spec_from_rows(
     if lockfile.metadata.lockfile_version < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
         || lockfile_needs_peer_state_repair(lockfile, input.auto_install_peers)
         || lockfile_needs_dependency_engine_repair(lockfile)
+        || lockfile_needs_scoped_peer_refresh(lockfile)
         || lockfile.metadata.resolved_with.as_deref()
             == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
         || lockfile.metadata.auto_isolated_peer_conflicts
@@ -2140,6 +2147,7 @@ mod tests {
             (lpm_name.to_string(), "1.0.0".to_string()),
             ("added".to_string(), "1.0.0".to_string()),
         ]);
+        let empty_own_peers = HashMap::new();
         let input_lpm = IncrementalResolutionInput {
             lockfile_path: &lockfile_path,
             current_importer_snapshot: &current_lpm_snapshot,
@@ -2147,6 +2155,7 @@ mod tests {
             dependency_catalog_resolution_count: 0,
             constrained_deps: &constrained_lpm,
             optional_registry_roots: &empty_set,
+            own_required_registry_peers: &empty_own_peers,
             pkg: &pkg,
             arc_client: &client,
             route_table: &route_table,

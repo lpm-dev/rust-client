@@ -3346,12 +3346,18 @@ fn workspace_targets_are_lockfile_replay_ready(
     ) else {
         return false;
     };
+    let dedupe_policy_batch = super::setup::WorkspaceDedupePolicyBatch::from_workspace(
+        &workspace.root,
+        &workspace.root_package,
+        global_config,
+    );
     let context = ReplayReadinessContext {
         client,
         workspace,
         members: &members,
         global_auto_install_peers,
         resolution_mode_base: &resolution_mode_base,
+        dedupe_policy_batch: &dedupe_policy_batch,
         root_provider_fingerprint,
         root_route_table: &root_route_table,
     };
@@ -3377,6 +3383,7 @@ struct ReplayReadinessContext<'a> {
     /// records.
     global_auto_install_peers: Option<bool>,
     resolution_mode_base: &'a crate::resolution_mode_config::WorkspaceResolutionModeBase,
+    dedupe_policy_batch: &'a super::setup::WorkspaceDedupePolicyBatch,
     root_provider_fingerprint: Option<&'a str>,
     root_route_table: &'a RouteTable,
 }
@@ -3408,6 +3415,7 @@ fn target_lockfile_is_replay_ready(
         members,
         global_auto_install_peers,
         resolution_mode_base,
+        dedupe_policy_batch,
         root_provider_fingerprint,
         root_route_table,
     } = context;
@@ -3427,6 +3435,10 @@ fn target_lockfile_is_replay_ready(
         .unwrap_or(true);
     if lockfile_needs_peer_state_repair(lockfile, auto_install_peers)
         || lockfile_needs_dependency_engine_repair(lockfile)
+        || super::lockfile::lockfile_needs_scoped_peer_refresh_with_rows(
+            lockfile,
+            packages.iter().copied(),
+        )
     {
         return false;
     }
@@ -3475,6 +3487,8 @@ fn target_lockfile_is_replay_ready(
         crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
     );
+    let dedupe_peers = dedupe_policy_batch.resolve_dedupe_for_member(project_dir, package);
+    current_importer.dedupe_peer_dependents = (!dedupe_peers).then_some(false);
     let locked_uses_root_providers = lockfile
         .importers
         .get(".")
@@ -5469,6 +5483,8 @@ mod tests {
                 None,
             )
             .unwrap();
+        let dedupe_policy_batch =
+            super::setup::WorkspaceDedupePolicyBatch::load(Some(directory.path()));
         assert!(!target_lockfile_is_replay_ready(
             ReplayReadinessContext {
                 client: &RegistryClient::new(),
@@ -5478,6 +5494,7 @@ mod tests {
                 ),
                 global_auto_install_peers: None,
                 resolution_mode_base: &resolution_mode_base,
+                dedupe_policy_batch: &dedupe_policy_batch,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
             },
@@ -5518,6 +5535,8 @@ mod tests {
                 None,
             )
             .unwrap();
+        let dedupe_policy_batch =
+            super::setup::WorkspaceDedupePolicyBatch::load(Some(directory.path()));
 
         assert!(target_lockfile_is_replay_ready(
             ReplayReadinessContext {
@@ -5528,6 +5547,7 @@ mod tests {
                 ),
                 global_auto_install_peers: None,
                 resolution_mode_base: &resolution_mode_base,
+                dedupe_policy_batch: &dedupe_policy_batch,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
             },
@@ -5575,6 +5595,8 @@ mod tests {
                 None,
             )
             .unwrap();
+        let dedupe_policy_batch =
+            super::setup::WorkspaceDedupePolicyBatch::load(Some(directory.path()));
         let replay_ready = |client: &RegistryClient| {
             target_lockfile_is_replay_ready(
                 ReplayReadinessContext {
@@ -5585,6 +5607,7 @@ mod tests {
                     ),
                     global_auto_install_peers: None,
                     resolution_mode_base: &resolution_mode_base,
+                    dedupe_policy_batch: &dedupe_policy_batch,
                     root_provider_fingerprint: None,
                     root_route_table: &root_route_table,
                 },
@@ -5638,6 +5661,8 @@ mod tests {
                 None,
             )
             .unwrap();
+        let dedupe_policy_batch =
+            super::setup::WorkspaceDedupePolicyBatch::load(Some(directory.path()));
 
         assert!(target_lockfile_is_replay_ready(
             ReplayReadinessContext {
@@ -5648,6 +5673,7 @@ mod tests {
                 ),
                 global_auto_install_peers: None,
                 resolution_mode_base: &resolution_mode_base,
+                dedupe_policy_batch: &dedupe_policy_batch,
                 root_provider_fingerprint: None,
                 root_route_table: &root_route_table,
             },

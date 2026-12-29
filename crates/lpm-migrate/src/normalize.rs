@@ -264,6 +264,7 @@ pub fn to_lockfile_with_registries(
             lockfile_version: LOCKFILE_VERSION_WITH_STRUCTURED_PEERS,
             resolved_with: Some(crate::MIGRATED_LOCKFILE_RESOLVER.to_owned()),
             auto_isolated_peer_conflicts: false,
+            scoped_peers: false,
         },
         importers: lpm_lockfile::ImporterSnapshots::new(),
         patches: lpm_lockfile::LockfilePatches::new(),

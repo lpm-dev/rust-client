@@ -1536,10 +1536,12 @@ impl WorkspaceLockfileCoordinator {
                 resolution_mode_base.resolve_for_member(&target_dir, Some(package))?;
             super::validation::validate_frozen_importer_manifest_preflight(
                 importer,
+                Some(&target_dir),
                 package,
                 workspace_root,
                 Some(workspace),
                 locked,
+                lockfile.metadata.scoped_peers || locked.scoped_peers,
                 global_auto_install_peers,
                 resolution_mode,
             )?;
@@ -3287,6 +3289,7 @@ fn lockfiles_equal_ignoring_version(
                 lockfile_version: _,
                 resolved_with: left_resolved_with,
                 auto_isolated_peer_conflicts: left_auto_isolated,
+                scoped_peers: left_scoped_peers,
             },
         importers: left_importers,
         patches: left_patches,
@@ -3306,6 +3309,7 @@ fn lockfiles_equal_ignoring_version(
                 lockfile_version: _,
                 resolved_with: right_resolved_with,
                 auto_isolated_peer_conflicts: right_auto_isolated,
+                scoped_peers: right_scoped_peers,
             },
         importers: right_importers,
         patches: right_patches,
@@ -3321,6 +3325,7 @@ fn lockfiles_equal_ignoring_version(
     } = right;
     left_resolved_with == right_resolved_with
         && left_auto_isolated == right_auto_isolated
+        && left_scoped_peers == right_scoped_peers
         && left_importers == right_importers
         && left_patches == right_patches
         && left_catalogs == right_catalogs

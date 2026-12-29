@@ -1247,6 +1247,23 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
         }
         return;
     }
+    if key == "dedupe-peer-dependents" {
+        match parse_npmrc_bool_value(value) {
+            Some(parsed) => {
+                cfg.dedupe_peer_dependents = Some(TaggedBool {
+                    value: parsed,
+                    source: source_label.to_string(),
+                    line: lineno,
+                });
+            }
+            None => cfg.push_warning(source_label, || {
+                format!(
+                    "{source_label}:{lineno}: dedupe-peer-dependents expects true or false; skipped"
+                )
+            }),
+        }
+        return;
+    }
 
     if !is_known_npm_config_key(key) {
         cfg.push_unknown_config(shown().as_deref(), source_label, lineno);

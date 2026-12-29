@@ -42,6 +42,7 @@ async fn catalog_migrate_hoists_shared_deps_preserving_format_idempotency_and_fr
     let mock = MockRegistry::start().await;
     mount_pkg(&mock, "shared-pkg", "1.0.0").await;
     mount_pkg(&mock, "single-ws-pkg", "1.0.0").await;
+    mount_pkg(&mock, "peer-shared", "1.0.0").await;
     let tarball_2 = make_tarball_from_pkg_json(
         serde_json::json!({ "name": "conflict-pkg", "version": "2.0.0", "main": "index.js" }),
         &[("index.js", b"module.exports = 'conflict-pkg@2.0.0';\n")],

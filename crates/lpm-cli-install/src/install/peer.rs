@@ -72,22 +72,26 @@ pub(super) fn strict_peer_dependency_error(
 /// Keep the peer issues of packages this install keeps. `resolver_providers`
 /// holds the `install_pkg_key` of every package the resolver produced, the
 /// only providers a warning can name.
-pub(super) fn retain_peer_issues_for_packages(
+pub(super) fn retain_peer_issues_for_packages_with_root(
     peer_warnings: &mut Vec<PeerWarning>,
     peer_conflicts: &mut Vec<PeerConflictReport>,
     packages: &[InstallPackage],
     resolver_providers: &HashSet<String>,
+    root_identity: Option<(&str, &str)>,
 ) {
     if peer_warnings.is_empty() && peer_conflicts.is_empty() {
         return;
     }
     if !peer_warnings.is_empty() {
-        let mut identities = HashSet::with_capacity(packages.len());
+        let mut identities = HashSet::with_capacity(packages.len() + 1);
         identities.extend(
             packages
                 .iter()
                 .map(|package| (package.name.as_str(), package.version.as_str())),
         );
+        if let Some(root) = root_identity {
+            identities.insert(root);
+        }
         // An optional peer whose provider was left out is just missing, which
         // an optional peer may be. A package of the same name and version from
         // another source isn't that provider.
@@ -109,15 +113,104 @@ pub(super) fn retain_peer_issues_for_packages(
         });
     }
     if !peer_conflicts.is_empty() {
-        let mut consumer_names = HashSet::with_capacity(packages.len());
+        let mut consumer_names = HashSet::with_capacity(packages.len() + 1);
         consumer_names.extend(packages.iter().map(|package| package.name.as_str()));
+        if let Some((root_name, _)) = root_identity {
+            consumer_names.insert(root_name);
+        }
         for conflict in peer_conflicts.iter_mut() {
+            if conflict.canonical == "<peer-context-clone-cap>" {
+                continue;
+            }
             conflict
                 .unsatisfied_consumers
                 .retain(|(consumer, _)| consumer_names.contains(consumer.as_str()));
         }
         peer_conflicts.retain(|conflict| !conflict.unsatisfied_consumers.is_empty());
     }
+}
+
+/// Check the project's own required `peerDependencies` against the resolved
+/// install packages, emitting `PeerWarning`s when a required own peer is
+/// missing (e.g. under `autoInstallPeers = false`) or resolved out of range.
+pub(super) fn check_own_required_peers_for_install(
+    pkg: &lpm_workspace::PackageJson,
+    own_required_peers: &HashMap<String, String>,
+    packages: &[InstallPackage],
+    peer_rules: &CompiledPeerRules,
+) -> Vec<PeerWarning> {
+    if own_required_peers.is_empty() {
+        return Vec::new();
+    }
+    let root_name = pkg.name.as_deref().unwrap_or("<root>");
+    let root_version = pkg.version.as_deref().unwrap_or("0.0.0");
+    let root_parsed_ver = lpm_resolver::NpmVersion::parse(root_version).ok();
+    let mut warnings = Vec::new();
+    let mut entries: Vec<(&String, &String)> = own_required_peers.iter().collect();
+    entries.sort_by_key(|(name, _)| *name);
+
+    for (peer_name, raw_spec) in entries {
+        let (target_name, range_str) = match lpm_resolver::ranges::parse_npm_alias(raw_spec) {
+            Some(alias) => (alias.target, alias.range),
+            None => (peer_name.clone(), raw_spec.clone()),
+        };
+        let parsed_range = lpm_resolver::NpmRange::parse_registry_spec(&range_str).ok();
+        // Check only packages linked at the project root under the requested
+        // peer name so an unlinked private transitive copy never silences a
+        // missing or mismatched own required peer warning.
+        let root_match = packages.iter().find(|p| {
+            p.name == target_name
+                && p.root_link_names
+                    .as_ref()
+                    .is_some_and(|names| names.iter().any(|n| n == peer_name))
+        });
+
+        match root_match {
+            None => {
+                if peer_rules.ignore_missing_matches(peer_name) {
+                    continue;
+                }
+                warnings.push(PeerWarning {
+                    package: root_name.to_string(),
+                    version: root_version.to_string(),
+                    peer: peer_name.clone(),
+                    target: target_name,
+                    required_range: range_str,
+                    resolved_version: None,
+                    optional: false,
+                });
+            }
+            Some(provider) => {
+                let satisfies = match (
+                    &parsed_range,
+                    lpm_resolver::NpmVersion::parse(&provider.version),
+                ) {
+                    (Some(range), Ok(ver)) => range.satisfies(&ver),
+                    _ => true,
+                };
+                if satisfies || peer_rules.allow_any_matches(peer_name) {
+                    continue;
+                }
+                if let (Some(rv), Ok(pv)) = (
+                    root_parsed_ver.as_ref(),
+                    lpm_resolver::NpmVersion::parse(&provider.version),
+                ) && peer_rules.allowed_versions_satisfies(root_name, rv, peer_name, &pv)
+                {
+                    continue;
+                }
+                warnings.push(PeerWarning {
+                    package: root_name.to_string(),
+                    version: root_version.to_string(),
+                    peer: peer_name.clone(),
+                    target: target_name,
+                    required_range: range_str,
+                    resolved_version: Some(provider.version.clone()),
+                    optional: false,
+                });
+            }
+        }
+    }
+    warnings
 }
 
 pub(super) fn peer_warning_json_value(warning: &PeerWarning) -> serde_json::Value {
@@ -427,5 +520,32 @@ mod tests {
         let found = reader_has_auto_isolated_peer_conflicts(&mut reader);
         assert!(!found);
         assert_eq!(reader.reads, 1);
+    }
+
+    #[test]
+    fn retain_peer_issues_preserves_peer_context_clone_cap_conflict() {
+        let mut warnings = Vec::new();
+        let mut conflicts = vec![lpm_resolver::PeerConflictReport {
+            canonical: "<peer-context-clone-cap>".to_string(),
+            chosen_version: "4096".to_string(),
+            unsatisfied_consumers: vec![(
+                "<graph>".to_string(),
+                "peer context splitting exceeded 4096 clones".to_string(),
+            )],
+        }];
+        retain_peer_issues_for_packages_with_root(
+            &mut warnings,
+            &mut conflicts,
+            &[],
+            &HashSet::new(),
+            Some(("my-app", "1.0.0")),
+        );
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "synthetic <peer-context-clone-cap> conflict must not be stripped"
+        );
+        assert_eq!(conflicts[0].canonical, "<peer-context-clone-cap>");
+        assert_eq!(conflicts[0].unsatisfied_consumers.len(), 1);
     }
 }

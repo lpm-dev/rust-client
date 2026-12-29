@@ -602,6 +602,7 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
     let pre_resolve = V2WorkspaceRootPreResolveResult::default();
     let mut workspace_dependencies = Vec::new();
     let no_names = HashSet::new();
+    let no_own_peers = HashMap::new();
     let policy =
         Arc::new(crate::engine_check::prepare_dependency_policy(root.path(), true, true).unwrap());
     let importer_snapshot = lpm_lockfile::ImporterSnapshot::default();
@@ -657,6 +658,7 @@ async fn assert_online_phase_cancellation(pubgrub_opt_out: bool) {
         root_optional_dependency_names: &no_names,
         production_dependency_names: &no_names,
         own_peer_links: &[],
+        own_required_registry_peers: &no_own_peers,
         pubgrub_opt_out,
         auto_install_peers: false,
         resolver_policy: Default::default(),

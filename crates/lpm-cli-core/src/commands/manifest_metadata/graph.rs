@@ -90,6 +90,7 @@ mod legacy_peer_tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![
                 LockedPackage {

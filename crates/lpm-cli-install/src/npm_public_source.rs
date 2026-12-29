@@ -395,6 +395,7 @@ mod tests {
                 lockfile_version: 2,
                 resolved_with: Some("greedy-fusion".into()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: Default::default(),
             patches: Default::default(),

@@ -60,6 +60,8 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::install) production_dependency_names: &'a HashSet<String>,
     /// The project's own workspace peers linked to their members.
     pub(in crate::install) own_peer_links: &'a [WorkspaceMemberLink],
+    /// Unshadowed required registry `peerDependencies` declared by the project itself.
+    pub(in crate::install) own_required_registry_peers: &'a HashMap<String, String>,
     pub(in crate::install) pubgrub_opt_out: bool,
     pub(in crate::install) auto_install_peers: bool,
     pub(in crate::install) resolver_policy: lpm_resolver::ResolverPolicy,
@@ -185,6 +187,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         root_optional_dependency_names,
         production_dependency_names,
         own_peer_links,
+        own_required_registry_peers,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy,
@@ -370,6 +373,9 @@ pub(in crate::install) async fn run_online_resolution_phase(
     let mut linker_mode = linker_mode;
     let resolve_ahead = workspace_resolution::active();
     let mut synthetic_override_roots: HashSet<String> = HashSet::new();
+    let mut v2_resolve_cache: Option<
+        Arc<HashMap<lpm_resolver::CanonicalKey, Arc<lpm_resolver::CachedPackageInfo>>>,
+    > = None;
 
     let (mut packages, resolve_ms, used_lockfile, mut platform_skipped, latest_versions) =
         match lockfile_result {
@@ -460,6 +466,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 dependency_catalog_resolution_count,
                                 constrained_deps: &constrained_deps,
                                 optional_registry_roots: &optional_registry_roots,
+                                own_required_registry_peers,
                                 pkg,
                                 arc_client: &arc_client,
                                 route_table: &route_table,
@@ -919,16 +926,64 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 }
                             }
                         }
+                        let active_v2_source_deps = bound_v2_source_deps
+                            .as_ref()
+                            .unwrap_or(&v2_workspace_root_pre_resolve.source_deps);
+                        let mut undeclared_names = promoted_workspace_registry_roots.clone();
+                        for sdeps in non_registry_source_deps
+                            .values()
+                            .chain(active_v2_source_deps.values())
+                        {
+                            for sdep in sdeps {
+                                if let Some(root_key) = &sdep.registry_root {
+                                    undeclared_names.insert(root_key.clone());
+                                }
+                            }
+                        }
+                        for key in &synthetic_override_roots {
+                            undeclared_names.insert(key.clone());
+                        }
+                        let mut own_peers: std::collections::BTreeMap<String, Vec<String>> =
+                            std::collections::BTreeMap::new();
+                        for (peer_name, spec) in own_required_registry_peers {
+                            own_peers
+                                .entry(peer_name.clone())
+                                .or_default()
+                                .push(spec.clone());
+                        }
+                        let mut sorted_source_deps: Vec<(&str, &[SourceDep])> =
+                            non_registry_source_deps
+                                .iter()
+                                .chain(active_v2_source_deps.iter())
+                                .map(|(source, sdeps)| (source.as_str(), sdeps.as_slice()))
+                                .collect();
+                        sorted_source_deps.sort_by_key(|(source, _)| *source);
+                        for (_, sdeps) in sorted_source_deps {
+                            for sdep in sdeps {
+                                if matches!(sdep.kind, DepKind::Registry)
+                                    && matches!(sdep.role, SourceDepRole::Peer)
+                                    && !sdep.optional
+                                    && !constrained_deps.contains_key(&sdep.local_name)
+                                {
+                                    let ranges =
+                                        own_peers.entry(sdep.local_name.clone()).or_default();
+                                    if !ranges.contains(&sdep.raw_spec) {
+                                        ranges.push(sdep.raw_spec.clone());
+                                    }
+                                }
+                            }
+                        }
                         let mut resolver_root_dependencies =
                             lpm_resolver::RootDependencies::with_optional_names(
                                 constrained_deps,
                                 optional_registry_roots,
                             )
                             .with_workspace_specs(workspace_specs)
-                            .with_undeclared_names(promoted_workspace_registry_roots.clone())
+                            .with_undeclared_names(undeclared_names)
                             .with_promoted_source_parents(promoted_source_parents)
                             .with_promoted_non_direct_names(promoted_non_direct_names)
-                            .with_external_peer_providers(external_peer_providers);
+                            .with_external_peer_providers(external_peer_providers)
+                            .with_own_peers(own_peers);
                         if let Some((ref name, ref version)) = root_package_identity {
                             resolver_root_dependencies = resolver_root_dependencies
                                 .with_root_package(name.clone(), version.clone());
@@ -1492,10 +1547,44 @@ pub(in crate::install) async fn run_online_resolution_phase(
                         };
                         initial_batch_ms = initial_batch_ms_measured;
 
-                        let held_resolution = HeldResolution {
+                        let mut held_resolution = HeldResolution {
                             result: resolve_res?,
                             _union_release: union_release,
                         };
+                        if held_resolution._union_release.is_none()
+                            && omit_policy.is_default()
+                            && !resolver_policy.has_time_cutoff()
+                            && !resolver_policy.requires_trust_history()
+                            && !resolver_policy.has_package_extensions()
+                            && override_set.is_empty()
+                            && pkg
+                                .lpm
+                                .as_ref()
+                                .is_none_or(|l| l.patched_dependencies.is_empty())
+                            && let Some(ws_root) = workspace_lockfile::active_workspace_root()
+                                .or_else(|| {
+                                    lockfile_path
+                                        .parent()
+                                        .filter(|p| {
+                                            !lpm_workspace::is_same_directory(p, project_dir)
+                                        })
+                                        .map(Path::to_path_buf)
+                                })
+                            && !crate::linker_config::resolve_effective_strict_hoist_for_project(
+                                project_dir,
+                            )
+                            && super::super::setup::resolve_dedupe_peer_dependents_for_project(
+                                project_dir,
+                            )
+                        {
+                            workspace_resolution::dedupe_single_importer_against_locked_siblings(
+                                &mut held_resolution.result,
+                                &ws_root,
+                                project_dir,
+                                &route_table,
+                                arc_client.as_ref(),
+                            );
+                        }
                         let resolve_result = &held_resolution.result;
                         let ms = resolve_start.elapsed().as_millis();
 
@@ -1580,7 +1669,6 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             );
                         }
                         let latest = build_latest_versions(&resolve_result.cache);
-                        drop(held_resolution);
                         packages.extend(tarball_url_install_pkgs.iter().cloned());
                         apply_post_resolve_directory_link_fixup_with_overrides(
                             &mut packages,
@@ -1590,6 +1678,17 @@ pub(in crate::install) async fn run_online_resolution_phase(
                             (!synthetic_override_roots.is_empty())
                                 .then_some(&synthetic_override_roots),
                         )?;
+                        apply_local_folder_sibling_peer_scope(
+                            &mut packages,
+                            &non_registry_source_deps,
+                            Some(&resolve_result.cache),
+                        );
+                        if requested_v2_mode
+                            && !v2_workspace_root_pre_resolve.install_pkgs.is_empty()
+                        {
+                            v2_resolve_cache = Some(Arc::clone(&resolve_result.cache));
+                        }
+                        drop(held_resolution);
                         (packages, ms, false, platform_skipped, latest)
                     }
                 }
@@ -1619,6 +1718,15 @@ pub(in crate::install) async fn run_online_resolution_phase(
             &applied_overrides,
             (!synthetic_override_roots.is_empty()).then_some(&synthetic_override_roots),
         )?;
+        let v2_cache = v2_resolve_cache.take();
+        if !used_lockfile {
+            apply_local_folder_sibling_peer_scope(
+                &mut packages,
+                filtered_v2_source_deps.as_ref().unwrap_or(v2_source_deps),
+                v2_cache.as_deref(),
+            );
+        }
+        drop(v2_cache);
     }
     strip_internal_source_override_roots(&mut packages, &synthetic_override_roots);
     if requested_v2_mode && !used_lockfile && !promoted_workspace_registry_roots.is_empty() {
@@ -1827,12 +1935,47 @@ pub(in crate::install) async fn run_online_resolution_phase(
         engine_check_timing,
         &ambient_peer_installs_for_lockfile,
     )?;
-    retain_peer_issues_for_packages(
+    let root_identity = Some((
+        pkg.name.as_deref().unwrap_or("<root>"),
+        pkg.version.as_deref().unwrap_or("0.0.0"),
+    ));
+    retain_peer_issues_for_packages_with_root(
         &mut peer_warnings,
         &mut peer_conflicts,
         &packages,
         &resolver_providers,
+        root_identity,
     );
+    if !own_required_registry_peers.is_empty() {
+        let compiled_peer_rules = match pkg.lpm.as_ref().map(|l| &l.peer_dependency_rules) {
+            Some(r) => {
+                CompiledPeerRules::compile(&r.ignore_missing, &r.allowed_versions, &r.allow_any)
+                    .map_err(|e| {
+                        LpmError::PackageJson(format!("invalid lpm.peerDependencyRules: {e}"))
+                    })?
+            }
+            None => CompiledPeerRules::default(),
+        };
+        let own_warnings = check_own_required_peers_for_install(
+            pkg,
+            own_required_registry_peers,
+            &packages,
+            &compiled_peer_rules,
+        );
+        for warning in own_warnings {
+            let duplicate = peer_warnings.iter().any(|existing| {
+                existing.package == warning.package
+                    && existing.version == warning.version
+                    && existing.peer == warning.peer
+                    && existing.target == warning.target
+                    && existing.required_range == warning.required_range
+                    && existing.resolved_version == warning.resolved_version
+            });
+            if !duplicate {
+                peer_warnings.push(warning);
+            }
+        }
+    }
 
     if !used_lockfile && peer_conflict_auto_isolation_allowed {
         auto_isolated_peer_conflicts = !peer_conflicts.is_empty();

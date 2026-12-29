@@ -273,6 +273,7 @@ mod tests {
                 lockfile_version: LOCKFILE_VERSION,
                 resolved_with: Some("migrate".to_string()),
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             importers: lpm_lockfile::ImporterSnapshots::new(),
             patches: lpm_lockfile::LockfilePatches::new(),

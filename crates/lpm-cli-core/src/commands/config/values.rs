@@ -20,6 +20,7 @@ const KNOWN_SCALAR_KEYS: &[&str] = &[
     "pm-on-fail",
     "strict-peer-dependencies",
     "auto-install-peers",
+    "dedupe-peer-dependents",
     "audit-after-install",
     "prefer-offline",
     "verify-deps-before-run",
@@ -65,6 +66,7 @@ const ALL_SUGGESTABLE_KEYS: &[&str] = &[
     "pm-on-fail",
     "strict-peer-dependencies",
     "auto-install-peers",
+    "dedupe-peer-dependents",
     "audit-after-install",
     "prefer-offline",
     "verify-deps-before-run",
@@ -209,6 +211,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
         | "strict-peer-dependencies"
         | "strict-hoist"
         | "auto-install-peers"
+        | "dedupe-peer-dependents"
         | "audit-after-install"
         | "force-security-floor"
         | "runtime-auto-download"

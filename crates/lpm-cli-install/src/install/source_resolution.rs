@@ -3729,6 +3729,35 @@ pub(super) fn collect_archive_source_dependencies(
     )
 }
 
+const LPM_ARCHIVE_ROOT_PREFIX: &str = "lpm-archive-";
+pub(super) const LPM_LOCAL_ROOT_PREFIX: &str = "lpm-local-";
+
+fn allocate_synthetic_registry_root(
+    prefix: &str,
+    parent_source: &str,
+    spec: &mut SourceDep,
+    resolver_dependencies: &mut HashMap<String, String>,
+) {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(
+        format!("{parent_source}\0{}\0{}", spec.local_name, spec.raw_spec).as_bytes(),
+    );
+    let base = format!("{prefix}{}", hex::encode(digest));
+    let mut key = base.clone();
+    let mut suffix = 0usize;
+    while resolver_dependencies.contains_key(&key) {
+        suffix += 1;
+        key = format!("{base}-{suffix}");
+    }
+    let request = if lpm_resolver::ranges::parse_npm_alias(&spec.raw_spec).is_some() {
+        spec.raw_spec.clone()
+    } else {
+        format!("npm:{}@{}", spec.local_name, spec.raw_spec)
+    };
+    resolver_dependencies.insert(key.clone(), request);
+    spec.registry_root = Some(key);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_archive_source_dependencies_from_value(
     package_dir: &Path,
@@ -3796,24 +3825,12 @@ fn collect_archive_source_dependencies_from_value(
                         .get(&spec.local_name)
                         .is_some_and(|existing| existing != &spec.raw_spec));
             if needs_synthetic_root {
-                use sha2::{Digest, Sha256};
-                let digest = Sha256::digest(
-                    format!("{parent_source}\0{}\0{}", spec.local_name, spec.raw_spec).as_bytes(),
+                allocate_synthetic_registry_root(
+                    LPM_ARCHIVE_ROOT_PREFIX,
+                    parent_source,
+                    spec,
+                    resolver_dependencies,
                 );
-                let base = format!("lpm-archive-{}", hex::encode(digest));
-                let mut key = base.clone();
-                let mut suffix = 0usize;
-                while resolver_dependencies.contains_key(&key) {
-                    suffix += 1;
-                    key = format!("{base}-{suffix}");
-                }
-                let request = if lpm_resolver::ranges::parse_npm_alias(&spec.raw_spec).is_some() {
-                    spec.raw_spec.clone()
-                } else {
-                    format!("npm:{}@{}", spec.local_name, spec.raw_spec)
-                };
-                resolver_dependencies.insert(key.clone(), request);
-                spec.registry_root = Some(key);
                 continue;
             }
             resolver_dependencies
@@ -4570,9 +4587,17 @@ fn recurse_local_source_deps_with_index(
                 if !spec.auto_install {
                     continue;
                 }
-                consumer_deps_map
-                    .entry(spec.local_name.clone())
-                    .or_insert_with(|| spec.raw_spec.clone());
+                if matches!(spec.role, SourceDepRole::Dependency) {
+                    allocate_synthetic_registry_root(
+                        LPM_LOCAL_ROOT_PREFIX,
+                        parent_source_string,
+                        spec,
+                        consumer_deps_map,
+                    );
+                }
+                // `SourceDepRole::Peer` is routed through consumer-0 `own_peers`
+                // so required folder peers auto-install as ambient peers rather
+                // than leaking as direct roots.
             }
             DepKind::Git => {
                 if !spec.auto_install {
@@ -5123,6 +5148,7 @@ fn select_registry_peer_version(
     spec: &SourceDep,
     target_name: &str,
     candidates: &[String],
+    preferred_root_versions: &[String],
 ) -> Result<Option<String>, LpmError> {
     let range = match local_source_peer_range(spec) {
         Ok(Some(range)) => range,
@@ -5134,6 +5160,16 @@ fn select_registry_peer_version(
     for version in candidates {
         if peer_version_satisfies_range(consumer, spec, version, &range)? {
             matching.push(version.as_str());
+        }
+    }
+    if matching.len() > 1 && !preferred_root_versions.is_empty() {
+        let root_matching: Vec<&str> = matching
+            .iter()
+            .copied()
+            .filter(|ver| preferred_root_versions.iter().any(|rv| rv == ver))
+            .collect();
+        if root_matching.len() == 1 {
+            return Ok(Some(root_matching[0].to_string()));
         }
     }
     match matching.as_slice() {
@@ -5328,8 +5364,15 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
         (String, String, String, lpm_common::PackageInstanceId),
     > = HashMap::new();
     let mut source_instance_by_wrapper = HashMap::new();
-    let is_synthetic_root =
-        |name: &str| synthetic_override_roots.is_some_and(|roots| roots.contains(name));
+    let internal_source_roots: HashSet<&str> = source_deps
+        .values()
+        .flatten()
+        .filter_map(|spec| spec.registry_root.as_deref())
+        .collect();
+    let is_synthetic_root = |name: &str| {
+        synthetic_override_roots.is_some_and(|roots| roots.contains(name))
+            || internal_source_roots.contains(name)
+    };
     for p in packages.iter() {
         if let Ok(s) = p.source_kind() {
             let instance_id = p
@@ -5550,7 +5593,9 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                     }
                                 });
                             if let Some(version) = version {
-                                if p.source.starts_with("tarball+") {
+                                if p.source.starts_with("tarball+")
+                                    || p.source.starts_with("directory+")
+                                {
                                     let requested_range =
                                         alias.as_ref().map_or(spec.raw_spec.as_str(), |alias| {
                                             alias.range.as_str()
@@ -5572,8 +5617,14 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                             if spec.optional {
                                                 continue;
                                             }
+                                            let source_label =
+                                                if p.source.starts_with("tarball+file:") {
+                                                    "archive"
+                                                } else {
+                                                    "local package"
+                                                };
                                             return Err(LpmError::DependencySource(format!(
-                                                "archive {}@{} requires {}@{}, but resolved {}",
+                                                "{source_label} {}@{} requires {}@{}, but resolved {}",
                                                 p.name,
                                                 p.version,
                                                 spec.local_name,
@@ -5647,9 +5698,25 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                 let candidates = peer_candidates
                                     .get(lookup_name)
                                     .map_or(&[][..], Vec::as_slice);
-                                if let Some(version) =
-                                    select_registry_peer_version(p, spec, lookup_name, candidates)?
-                                {
+                                let mut preferred_root_versions: Vec<String> = peer_root_providers
+                                    .get(&spec.local_name)
+                                    .into_iter()
+                                    .flatten()
+                                    .chain(
+                                        peer_root_providers.get(lookup_name).into_iter().flatten(),
+                                    )
+                                    .filter(|prov| prov.name == lookup_name)
+                                    .map(|prov| prov.version.clone())
+                                    .collect();
+                                preferred_root_versions.sort();
+                                preferred_root_versions.dedup();
+                                if let Some(version) = select_registry_peer_version(
+                                    p,
+                                    spec,
+                                    lookup_name,
+                                    candidates,
+                                    &preferred_root_versions,
+                                )? {
                                     let root_selection = select_local_source_peer_root(
                                         &peer_root_providers,
                                         &spec.local_name,
@@ -5770,7 +5837,7 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
         .values()
         .flatten()
         .filter_map(|spec| spec.registry_root.as_deref())
-        .filter(|name| !is_synthetic_root(name))
+        .filter(|name| !synthetic_override_roots.is_some_and(|roots| roots.contains(*name)))
         .collect();
     if internal_roots.is_empty() {
         return Ok(());
@@ -5785,6 +5852,1233 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
         }
     }
     Ok(())
+}
+
+/// Re-binds peers of direct and transitive registry dependencies of local
+/// `file:` folders and injected workspace copies so a folder's own
+/// dependencies act as sibling peer scope (e.g. `folder -> { rx@1, bridge }`
+/// or `folder -> uikit -> bridge` or chained `folder -> { react@17, react-redux,
+/// @reduxjs/toolkit }`). Clones shared dependency instances with a
+/// deterministic `PackageInstanceId` when another consumer also references them.
+pub(super) fn apply_local_folder_sibling_peer_scope(
+    packages: &mut Vec<InstallPackage>,
+    source_deps: &HashMap<String, Vec<SourceDep>>,
+    resolve_cache: Option<
+        &HashMap<lpm_resolver::CanonicalKey, Arc<lpm_resolver::CachedPackageInfo>>,
+    >,
+) {
+    if source_deps.is_empty() || packages.is_empty() {
+        return;
+    }
+    ensure_install_package_instance_ids(packages);
+
+    let mut folder_indices: Vec<usize> = packages
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| source_deps.contains_key(&p.source) && p.dependency_targets.len() >= 2)
+        .map(|(idx, _)| idx)
+        .collect();
+    if folder_indices.is_empty() {
+        return;
+    }
+    folder_indices.sort_by(|&a, &b| packages[a].source.cmp(&packages[b].source));
+
+    let mut idx_by_id: HashMap<lpm_common::PackageInstanceId, usize> =
+        HashMap::with_capacity(packages.len());
+    for (idx, p) in packages.iter().enumerate() {
+        if let Some(id) = p.instance_id {
+            idx_by_id.insert(id, idx);
+        }
+    }
+
+    // Count incoming references to each instance so we know when a dependency
+    // can be re-bound in-place vs cloned for isolation from other consumers.
+    let mut ref_counts: HashMap<lpm_common::PackageInstanceId, usize> =
+        HashMap::with_capacity(packages.len());
+    for p in packages.iter() {
+        if p.root_link_names.as_ref().is_some_and(|n| !n.is_empty())
+            && let Some(id) = p.instance_id
+        {
+            *ref_counts.entry(id).or_insert(0) += 1;
+        }
+        for &tid in p.dependency_targets.values().chain(p.peer_targets.values()) {
+            *ref_counts.entry(tid).or_insert(0) += 1;
+        }
+    }
+
+    let folder_ids: Vec<lpm_common::PackageInstanceId> = folder_indices
+        .iter()
+        .filter_map(|&idx| packages[idx].instance_id)
+        .collect();
+
+    // Precompute bottom-up `needed_peer_names` per instance so memo keys
+    // include ONLY the scope entries relevant to each node's subtree.
+    let mut needed_peer_names: HashMap<lpm_common::PackageInstanceId, HashSet<String>> =
+        HashMap::with_capacity(packages.len());
+    for p in packages.iter() {
+        if source_deps.contains_key(&p.source) {
+            continue;
+        }
+        if let Some(id) = p.instance_id {
+            let set: HashSet<String> = p.peers.iter().map(|e| e.local_name.clone()).collect();
+            needed_peer_names.insert(id, set);
+        }
+    }
+    let mut needed_changed = true;
+    while needed_changed {
+        needed_changed = false;
+        for p in packages.iter() {
+            if source_deps.contains_key(&p.source) {
+                continue;
+            }
+            let Some(id) = p.instance_id else {
+                continue;
+            };
+            let mut to_add: Vec<String> = Vec::new();
+            for &child_id in p.dependency_targets.values() {
+                if let Some(child_needed) = needed_peer_names.get(&child_id) {
+                    let cur = needed_peer_names.get(&id);
+                    for name in child_needed {
+                        if !cur.is_some_and(|s| s.contains(name)) {
+                            to_add.push(name.clone());
+                        }
+                    }
+                }
+            }
+            if !to_add.is_empty() {
+                let entry = needed_peer_names.entry(id).or_default();
+                for name in to_add {
+                    if entry.insert(name) {
+                        needed_changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    type ProviderEntry = (
+        String,
+        String,
+        lpm_common::PackageInstanceId,
+        Option<String>,
+    );
+    type ScopeMemoKey = (
+        lpm_common::PackageInstanceId,
+        Vec<(String, lpm_common::PackageInstanceId)>,
+    );
+
+    fn relevant_scope_key(
+        dep_id: lpm_common::PackageInstanceId,
+        scope: &HashMap<String, ProviderEntry>,
+        needed_peer_names: &HashMap<lpm_common::PackageInstanceId, HashSet<String>>,
+    ) -> ScopeMemoKey {
+        let mut relevant: Vec<(String, lpm_common::PackageInstanceId)> = needed_peer_names
+            .get(&dep_id)
+            .map(|needed| {
+                scope
+                    .iter()
+                    .filter(|(local, _)| needed.contains(*local))
+                    .map(|(local, (_, _, pid, _))| (local.clone(), *pid))
+                    .collect()
+            })
+            .unwrap_or_default();
+        relevant.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        (dep_id, relevant)
+    }
+
+    type PeerRebind = (
+        String,
+        String,
+        String,
+        lpm_common::PackageInstanceId,
+        Option<String>,
+    );
+
+    fn compute_peer_rebinds(
+        dep_idx: usize,
+        scope: &HashMap<String, ProviderEntry>,
+        resolve_cache: Option<
+            &HashMap<lpm_resolver::CanonicalKey, Arc<lpm_resolver::CachedPackageInfo>>,
+        >,
+        packages: &[InstallPackage],
+    ) -> Vec<PeerRebind> {
+        let mut rebinds: Vec<PeerRebind> = Vec::new();
+        if packages[dep_idx].peers.is_empty() {
+            return rebinds;
+        }
+        let dep_name = &packages[dep_idx].name;
+        let dep_ver = &packages[dep_idx].version;
+        let manifest_peer_ranges: HashMap<String, String> = resolve_cache
+            .and_then(|cache| cache.get(&lpm_resolver::CanonicalKey::from_dep_name(dep_name)))
+            .and_then(|info| info.peer_dependencies(dep_ver))
+            .map(|peers| {
+                peers
+                    .map(|p| (p.name.to_owned(), p.range.to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for edge in &packages[dep_idx].peers {
+            let Some((sib_name, sib_ver, sib_id, sib_wrapper)) = scope.get(&edge.local_name) else {
+                continue;
+            };
+            if *sib_name != edge.target_name {
+                continue;
+            }
+            if packages[dep_idx].peer_targets.get(&edge.local_name) == Some(sib_id) {
+                continue;
+            }
+            let compatible = match (
+                manifest_peer_ranges.get(&edge.local_name),
+                lpm_resolver::NpmVersion::parse(sib_ver),
+            ) {
+                (Some(raw_range), Ok(parsed_ver)) => {
+                    let parsed_alias = lpm_resolver::ranges::parse_npm_alias(raw_range);
+                    let effective_range = parsed_alias
+                        .as_ref()
+                        .map_or(raw_range.as_str(), |alias| alias.range.as_str());
+                    lpm_resolver::NpmRange::parse_registry_spec(effective_range)
+                        .is_ok_and(|r| r.satisfies(&parsed_ver))
+                }
+                _ => false,
+            };
+            if compatible {
+                rebinds.push((
+                    edge.local_name.clone(),
+                    sib_name.clone(),
+                    sib_ver.clone(),
+                    *sib_id,
+                    sib_wrapper.clone(),
+                ));
+            }
+        }
+        rebinds.sort_by(|a, b| a.0.cmp(&b.0));
+        rebinds
+    }
+
+    /// Order sibling slots into provider-first topological SCCs via iterative
+    /// Tarjan's algorithm so acyclic sibling chains converge in one pass and
+    /// mutually peering sibling cycles (`a <-> b`) are grouped into a cohort.
+    fn order_folder_sibling_sccs(
+        entries: &[(String, lpm_common::PackageInstanceId)],
+        needed_peer_names: &HashMap<lpm_common::PackageInstanceId, HashSet<String>>,
+    ) -> Vec<Vec<usize>> {
+        let n = entries.len();
+        if n <= 1 {
+            return (0..n).map(|i| vec![i]).collect();
+        }
+        let mut idx_by_local: HashMap<&str, Vec<usize>> = HashMap::with_capacity(n);
+        for (i, (local, _)) in entries.iter().enumerate() {
+            idx_by_local.entry(local.as_str()).or_default().push(i);
+        }
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (i, (_, id)) in entries.iter().enumerate() {
+            let Some(needed) = needed_peer_names.get(id) else {
+                continue;
+            };
+            for peer_name in needed {
+                if let Some(targets) = idx_by_local.get(peer_name.as_str()) {
+                    for &j in targets {
+                        if j != i && !adj[i].contains(&j) {
+                            adj[i].push(j);
+                        }
+                    }
+                }
+            }
+            adj[i].sort_unstable();
+        }
+
+        let mut index_counter = 0usize;
+        let mut indices = vec![usize::MAX; n];
+        let mut lowlink = vec![0usize; n];
+        let mut on_stack = vec![false; n];
+        let mut tarjan_stack: Vec<usize> = Vec::with_capacity(n);
+        let mut call_stack: Vec<(usize, usize)> = Vec::new();
+        let mut sccs: Vec<Vec<usize>> = Vec::new();
+
+        for start in 0..n {
+            if indices[start] != usize::MAX {
+                continue;
+            }
+            indices[start] = index_counter;
+            lowlink[start] = index_counter;
+            index_counter += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+            call_stack.push((start, 0));
+
+            while let Some((v, next_edge)) = call_stack.last_mut() {
+                let v_val = *v;
+                if *next_edge < adj[v_val].len() {
+                    let w = adj[v_val][*next_edge];
+                    *next_edge += 1;
+                    if indices[w] == usize::MAX {
+                        indices[w] = index_counter;
+                        lowlink[w] = index_counter;
+                        index_counter += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        call_stack.push((w, 0));
+                    } else if on_stack[w] {
+                        lowlink[v_val] = lowlink[v_val].min(indices[w]);
+                    }
+                } else {
+                    if lowlink[v_val] == indices[v_val] {
+                        let mut scc = Vec::new();
+                        while let Some(w) = tarjan_stack.pop() {
+                            on_stack[w] = false;
+                            scc.push(w);
+                            if w == v_val {
+                                break;
+                            }
+                        }
+                        scc.sort_unstable();
+                        sccs.push(scc);
+                    }
+                    call_stack.pop();
+                    if let Some((parent, _)) = call_stack.last() {
+                        lowlink[*parent] = lowlink[*parent].min(lowlink[v_val]);
+                    }
+                }
+            }
+        }
+        sccs
+    }
+
+    /// Allocate and wire a mutually peering sibling SCC cohort (`a <-> b`)
+    /// atomically so every cohort member points at its cohort siblings instead
+    /// of unwinding across passes into an alternating chain.
+    #[allow(clippy::too_many_arguments)]
+    fn specialize_sibling_scc_cohort(
+        scc: &[usize],
+        orig_entries: &[(String, lpm_common::PackageInstanceId)],
+        current_entries: &mut [(String, lpm_common::PackageInstanceId)],
+        parent_is_shared: bool,
+        folder_source: &str,
+        scope: &mut HashMap<String, ProviderEntry>,
+        source_deps: &HashMap<String, Vec<SourceDep>>,
+        resolve_cache: Option<
+            &HashMap<lpm_resolver::CanonicalKey, Arc<lpm_resolver::CachedPackageInfo>>,
+        >,
+        packages: &mut Vec<InstallPackage>,
+        idx_by_id: &mut HashMap<lpm_common::PackageInstanceId, usize>,
+        ref_counts: &mut HashMap<lpm_common::PackageInstanceId, usize>,
+        needed_peer_names: &mut HashMap<lpm_common::PackageInstanceId, HashSet<String>>,
+        memo: &mut HashMap<ScopeMemoKey, lpm_common::PackageInstanceId>,
+        created_any_clone: &mut bool,
+    ) -> bool {
+        let scc_locals: HashSet<&str> = scc
+            .iter()
+            .map(|&idx| orig_entries[idx].0.as_str())
+            .collect();
+        let mut scc_external_needed: HashSet<String> = HashSet::new();
+        let mut eligible: Vec<(usize, lpm_common::PackageInstanceId, usize)> =
+            Vec::with_capacity(scc.len());
+        for &idx in scc {
+            let orig_id = orig_entries[idx].1;
+            let Some(&orig_idx) = idx_by_id.get(&orig_id) else {
+                continue;
+            };
+            if source_deps.contains_key(&packages[orig_idx].source) {
+                continue;
+            }
+            eligible.push((idx, orig_id, orig_idx));
+            if let Some(needed) = needed_peer_names.get(&orig_id) {
+                for name in needed {
+                    if !scc_locals.contains(name.as_str()) {
+                        scc_external_needed.insert(name.clone());
+                    }
+                }
+            }
+        }
+        if eligible.is_empty() {
+            return false;
+        }
+
+        // Compute one uniform `scc_is_shared` across all eligible members so a
+        // mutual-peer cohort never mixes in-place and cloned instances.
+        let scc_is_shared = parent_is_shared
+            || eligible.iter().any(|&(idx, orig_id, orig_idx)| {
+                let cur_id = current_entries[idx].1;
+                let external_refs = ref_counts
+                    .get(&orig_id)
+                    .copied()
+                    .unwrap_or(0)
+                    .saturating_sub(usize::from(cur_id == orig_id));
+                external_refs > 0
+                    || packages[orig_idx]
+                        .root_link_names
+                        .as_ref()
+                        .is_some_and(|n| !n.is_empty())
+            });
+
+        // Before allocating any cohort clones or mutating `scope`, verify that
+        // at least one eligible member actually has a direct peer rebind OR an
+        // actual dependency child specialization under `scope`. Conflict-free
+        // mutual peer cohorts return immediately with zero duplicate clones.
+        let mut needs_specialization = eligible.iter().any(|&(_, _, orig_idx)| {
+            !compute_peer_rebinds(orig_idx, scope, resolve_cache, packages).is_empty()
+        });
+        if !needs_specialization {
+            for &(_, _, orig_idx) in &eligible {
+                let child_entries: Vec<(String, lpm_common::PackageInstanceId)> = {
+                    let mut list: Vec<(String, lpm_common::PackageInstanceId)> = packages[orig_idx]
+                        .dependency_targets
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
+                    list.sort_by(|a, b| a.0.cmp(&b.0));
+                    list
+                };
+                if child_entries.is_empty() {
+                    continue;
+                }
+                let mut probe_scope = scope.clone();
+                for (clocal, cid) in &child_entries {
+                    if let Some(&tidx) = idx_by_id.get(cid) {
+                        let tp = &packages[tidx];
+                        probe_scope.insert(
+                            clocal.clone(),
+                            (
+                                tp.name.clone(),
+                                tp.version.clone(),
+                                *cid,
+                                tp.wrapper_id_for_source(),
+                            ),
+                        );
+                    }
+                }
+                for (_, orig_cid) in &child_entries {
+                    if needed_peer_names
+                        .get(orig_cid)
+                        .is_none_or(HashSet::is_empty)
+                    {
+                        continue;
+                    }
+                    let (new_cid, child_mutated) = specialize_under_scope_iterative(
+                        *orig_cid,
+                        scc_is_shared,
+                        folder_source,
+                        &probe_scope,
+                        source_deps,
+                        resolve_cache,
+                        packages,
+                        idx_by_id,
+                        ref_counts,
+                        needed_peer_names,
+                        memo,
+                        created_any_clone,
+                    );
+                    if new_cid != *orig_cid || child_mutated {
+                        needs_specialization = true;
+                        break;
+                    }
+                }
+                if needs_specialization {
+                    break;
+                }
+            }
+        }
+        if !needs_specialization {
+            return false;
+        }
+
+        let mut external_scope_key: Vec<(String, lpm_common::PackageInstanceId)> = scope
+            .iter()
+            .filter(|(local, _)| scc_external_needed.contains(*local))
+            .map(|(local, (_, _, pid, _))| (local.clone(), *pid))
+            .collect();
+        external_scope_key.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        // Include the sorted `(local, orig_id)` signature of all eligible SCC
+        // members in the cohort digest so two parents sharing `cyc-a` with
+        // different `cyc-b` versions never collide on the same instance ID.
+        let mut scc_member_sig: Vec<(&str, lpm_common::PackageInstanceId)> = eligible
+            .iter()
+            .map(|&(idx, orig_id, _)| (orig_entries[idx].0.as_str(), orig_id))
+            .collect();
+        scc_member_sig.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+
+        // Step 1: Allocate deterministic cohort IDs (or mark in-place) for all
+        // eligible SCC members and publish them into `scope` together.
+        struct CohortMember {
+            slot_idx: usize,
+            orig_idx: usize,
+            cohort_id: lpm_common::PackageInstanceId,
+            needs_wire: bool,
+        }
+        let mut members: Vec<CohortMember> = Vec::with_capacity(eligible.len());
+        for &(idx, orig_id, orig_idx) in &eligible {
+            let (cohort_id, needs_wire) = if !scc_is_shared {
+                (orig_id, true)
+            } else {
+                use sha2::{Digest, Sha256};
+                let mut hasher = Sha256::new();
+                hasher.update(b"lpm-folder-sibling-peer-scc-ctx\0");
+                hasher.update(orig_id.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(folder_source.as_bytes());
+                for &(mlocal, mid) in &scc_member_sig {
+                    hasher.update(b"\0scc:");
+                    hasher.update(mlocal.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(mid.as_bytes());
+                }
+                for (local, pid) in &external_scope_key {
+                    hasher.update(b"\0ext:");
+                    hasher.update(local.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(pid.as_bytes());
+                }
+                let digest = hasher.finalize();
+                let mut bytes = [0u8; 32];
+                bytes.copy_from_slice(&digest);
+                let new_id = lpm_common::PackageInstanceId::derive_from_path_digest(
+                    &packages[orig_idx].name,
+                    &packages[orig_idx].version,
+                    &packages[orig_idx].source,
+                    bytes,
+                );
+                let newly_inserted = if let std::collections::hash_map::Entry::Vacant(vacant) =
+                    idx_by_id.entry(new_id)
+                {
+                    let mut cloned = packages[orig_idx].clone();
+                    cloned.instance_id = Some(new_id);
+                    cloned.is_direct = false;
+                    cloned.root_link_names = None;
+                    let new_idx = packages.len();
+                    packages.push(cloned);
+                    vacant.insert(new_idx);
+                    if let Some(needed) = needed_peer_names.get(&orig_id).cloned() {
+                        needed_peer_names.insert(new_id, needed);
+                    }
+                    *created_any_clone = true;
+                    true
+                } else {
+                    false
+                };
+                (new_id, newly_inserted)
+            };
+            members.push(CohortMember {
+                slot_idx: idx,
+                orig_idx,
+                cohort_id,
+                needs_wire,
+            });
+        }
+
+        // Publish every member's cohort ID into `scope` before wiring so mutual
+        // peers (`a <-> b`) bind directly to each other's cohort instance.
+        for member in &members {
+            let local = &orig_entries[member.slot_idx].0;
+            if let Some(&cidx) = idx_by_id.get(&member.cohort_id) {
+                let tp = &packages[cidx];
+                scope.insert(
+                    local.clone(),
+                    (
+                        tp.name.clone(),
+                        tp.version.clone(),
+                        member.cohort_id,
+                        tp.wrapper_id_for_source(),
+                    ),
+                );
+            }
+        }
+
+        // Step 2: Specialize any dependency children (updating `member_child_scope`
+        // across bounded fixed-point passes so nested sibling chains converge) and
+        // apply peer rebinds against the published cohort `scope`.
+        let mut any_changed = false;
+        for member in &members {
+            if member.needs_wire {
+                let child_entries: Vec<(String, lpm_common::PackageInstanceId)> = {
+                    let mut list: Vec<(String, lpm_common::PackageInstanceId)> = packages
+                        [member.orig_idx]
+                        .dependency_targets
+                        .iter()
+                        .map(|(k, &v)| (k.clone(), v))
+                        .collect();
+                    list.sort_by(|a, b| a.0.cmp(&b.0));
+                    list
+                };
+                let mut child_changes: Vec<(String, lpm_common::PackageInstanceId)> = Vec::new();
+                if !child_entries.is_empty() {
+                    let mut current_member_children = child_entries.clone();
+                    let mut member_child_scope = scope.clone();
+                    for (clocal, cid) in &child_entries {
+                        if let Some(&tidx) = idx_by_id.get(cid) {
+                            let tp = &packages[tidx];
+                            member_child_scope.insert(
+                                clocal.clone(),
+                                (
+                                    tp.name.clone(),
+                                    tp.version.clone(),
+                                    *cid,
+                                    tp.wrapper_id_for_source(),
+                                ),
+                            );
+                        }
+                    }
+                    let child_max_passes = child_entries.len().min(4) + 1;
+                    for _ in 0..child_max_passes {
+                        let mut pass_changed = false;
+                        for (cidx, (clocal, orig_cid)) in child_entries.iter().enumerate() {
+                            if needed_peer_names
+                                .get(orig_cid)
+                                .is_none_or(HashSet::is_empty)
+                            {
+                                continue;
+                            }
+                            let cur_cid = current_member_children[cidx].1;
+                            let child_external_refs = ref_counts
+                                .get(orig_cid)
+                                .copied()
+                                .unwrap_or(0)
+                                .saturating_sub(usize::from(cur_cid == *orig_cid));
+                            let child_shared = scc_is_shared || child_external_refs > 0;
+                            let (new_cid, child_mutated) = specialize_under_scope_iterative(
+                                *orig_cid,
+                                child_shared,
+                                folder_source,
+                                &member_child_scope,
+                                source_deps,
+                                resolve_cache,
+                                packages,
+                                idx_by_id,
+                                ref_counts,
+                                needed_peer_names,
+                                memo,
+                                created_any_clone,
+                            );
+                            if new_cid != cur_cid {
+                                current_member_children[cidx].1 = new_cid;
+                                if let Some(&tidx) = idx_by_id.get(&new_cid) {
+                                    let tp = &packages[tidx];
+                                    member_child_scope.insert(
+                                        clocal.clone(),
+                                        (
+                                            tp.name.clone(),
+                                            tp.version.clone(),
+                                            new_cid,
+                                            tp.wrapper_id_for_source(),
+                                        ),
+                                    );
+                                }
+                                pass_changed = true;
+                            } else if child_mutated {
+                                pass_changed = true;
+                            }
+                        }
+                        if !pass_changed {
+                            break;
+                        }
+                    }
+                    for ((clocal, orig_cid), (_, cur_cid)) in
+                        child_entries.iter().zip(current_member_children.iter())
+                    {
+                        if cur_cid != orig_cid {
+                            child_changes.push((clocal.clone(), *cur_cid));
+                        }
+                    }
+                }
+                let rebinds = compute_peer_rebinds(member.orig_idx, scope, resolve_cache, packages);
+                let cohort_idx = idx_by_id[&member.cohort_id];
+                if !scc_is_shared {
+                    let pkg = &mut packages[cohort_idx];
+                    for (child_local, new_child_id) in child_changes {
+                        if let Some(old_child_id) =
+                            pkg.dependency_targets.insert(child_local, new_child_id)
+                            && let Some(c) = ref_counts.get_mut(&old_child_id)
+                        {
+                            *c = c.saturating_sub(1);
+                        }
+                        *ref_counts.entry(new_child_id).or_insert(0) += 1;
+                        any_changed = true;
+                    }
+                    for (local_name, _, sib_ver, sib_id, sib_wrapper) in rebinds {
+                        if let Some(edge) =
+                            pkg.peers.iter_mut().find(|e| e.local_name == local_name)
+                        {
+                            edge.target_version = sib_ver;
+                            edge.target_wrapper_id = sib_wrapper;
+                        }
+                        if let Some(old_peer_id) = pkg.peer_targets.insert(local_name, sib_id)
+                            && let Some(c) = ref_counts.get_mut(&old_peer_id)
+                        {
+                            *c = c.saturating_sub(1);
+                        }
+                        *ref_counts.entry(sib_id).or_insert(0) += 1;
+                        any_changed = true;
+                    }
+                } else {
+                    let pkg = &mut packages[cohort_idx];
+                    for (child_local, new_child_id) in child_changes {
+                        pkg.dependency_targets.insert(child_local, new_child_id);
+                    }
+                    for (local_name, _, sib_ver, sib_id, sib_wrapper) in rebinds {
+                        if let Some(edge) =
+                            pkg.peers.iter_mut().find(|e| e.local_name == local_name)
+                        {
+                            edge.target_version = sib_ver;
+                            edge.target_wrapper_id = sib_wrapper;
+                        }
+                        pkg.peer_targets.insert(local_name, sib_id);
+                    }
+                    for &tid in pkg
+                        .dependency_targets
+                        .values()
+                        .chain(pkg.peer_targets.values())
+                    {
+                        *ref_counts.entry(tid).or_insert(0) += 1;
+                    }
+                }
+            }
+            if current_entries[member.slot_idx].1 != member.cohort_id {
+                current_entries[member.slot_idx].1 = member.cohort_id;
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+
+    struct SpecializeFrame {
+        dep_id: lpm_common::PackageInstanceId,
+        this_is_shared: bool,
+        scope: HashMap<String, ProviderEntry>,
+        memo_key: ScopeMemoKey,
+        orig_child_entries: Vec<(String, lpm_common::PackageInstanceId)>,
+        current_children: Vec<(String, lpm_common::PackageInstanceId)>,
+        child_sccs: Vec<Vec<usize>>,
+        child_scope: HashMap<String, ProviderEntry>,
+        pass: usize,
+        max_passes: usize,
+        next_scc_idx: usize,
+        waiting_for_child_slot: Option<usize>,
+        pass_changed: bool,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn specialize_under_scope_iterative(
+        root_dep_id: lpm_common::PackageInstanceId,
+        root_parent_is_shared: bool,
+        folder_source: &str,
+        root_scope: &HashMap<String, ProviderEntry>,
+        source_deps: &HashMap<String, Vec<SourceDep>>,
+        resolve_cache: Option<
+            &HashMap<lpm_resolver::CanonicalKey, Arc<lpm_resolver::CachedPackageInfo>>,
+        >,
+        packages: &mut Vec<InstallPackage>,
+        idx_by_id: &mut HashMap<lpm_common::PackageInstanceId, usize>,
+        ref_counts: &mut HashMap<lpm_common::PackageInstanceId, usize>,
+        needed_peer_names: &mut HashMap<lpm_common::PackageInstanceId, HashSet<String>>,
+        memo: &mut HashMap<ScopeMemoKey, lpm_common::PackageInstanceId>,
+        created_any_clone: &mut bool,
+    ) -> (lpm_common::PackageInstanceId, bool) {
+        let mut active: HashSet<lpm_common::PackageInstanceId> = HashSet::new();
+        let mut stack: Vec<SpecializeFrame> = Vec::new();
+        let mut last_result: Option<(lpm_common::PackageInstanceId, bool)> = None;
+
+        let make_frame =
+            |dep_id: lpm_common::PackageInstanceId,
+             parent_is_shared: bool,
+             scope: &HashMap<String, ProviderEntry>,
+             packages: &[InstallPackage],
+             idx_by_id: &HashMap<lpm_common::PackageInstanceId, usize>,
+             ref_counts: &HashMap<lpm_common::PackageInstanceId, usize>,
+             needed_peer_names: &HashMap<lpm_common::PackageInstanceId, HashSet<String>>,
+             memo: &HashMap<ScopeMemoKey, lpm_common::PackageInstanceId>,
+             active: &mut HashSet<lpm_common::PackageInstanceId>|
+             -> Result<SpecializeFrame, (lpm_common::PackageInstanceId, bool)> {
+                // Fast-skip peer-free subtrees before allocating memo keys or
+                // cloning scope maps.
+                if needed_peer_names.get(&dep_id).is_none_or(HashSet::is_empty) {
+                    return Err((dep_id, false));
+                }
+                let memo_key = relevant_scope_key(dep_id, scope, needed_peer_names);
+                if let Some(&cached) = memo.get(&memo_key) {
+                    return Err((cached, false));
+                }
+                if active.contains(&dep_id) {
+                    return Err((dep_id, false));
+                }
+                let Some(&dep_idx) = idx_by_id.get(&dep_id) else {
+                    return Err((dep_id, false));
+                };
+                // Never rewrite nested folder/local-copy nodes themselves; their
+                // own outer folder pass handles their children with their own scope.
+                if source_deps.contains_key(&packages[dep_idx].source) {
+                    return Err((dep_id, false));
+                }
+                active.insert(dep_id);
+
+                let this_is_shared = parent_is_shared
+                    || ref_counts.get(&dep_id).copied().unwrap_or(0) > 1
+                    || packages[dep_idx]
+                        .root_link_names
+                        .as_ref()
+                        .is_some_and(|n| !n.is_empty());
+
+                let mut orig_child_entries: Vec<(String, lpm_common::PackageInstanceId)> = packages
+                    [dep_idx]
+                    .dependency_targets
+                    .iter()
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect();
+                orig_child_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+                let mut child_scope = scope.clone();
+                for (local_name, target_id) in &orig_child_entries {
+                    if let Some(&tidx) = idx_by_id.get(target_id) {
+                        let tp = &packages[tidx];
+                        child_scope.insert(
+                            local_name.clone(),
+                            (
+                                tp.name.clone(),
+                                tp.version.clone(),
+                                *target_id,
+                                tp.wrapper_id_for_source(),
+                            ),
+                        );
+                    }
+                }
+                let child_sccs = order_folder_sibling_sccs(&orig_child_entries, needed_peer_names);
+                let max_passes = orig_child_entries.len().clamp(1, 16);
+                let current_children = orig_child_entries.clone();
+                Ok(SpecializeFrame {
+                    dep_id,
+                    this_is_shared,
+                    scope: scope.clone(),
+                    memo_key,
+                    orig_child_entries,
+                    current_children,
+                    child_sccs,
+                    child_scope,
+                    pass: 0,
+                    max_passes,
+                    next_scc_idx: 0,
+                    waiting_for_child_slot: None,
+                    pass_changed: false,
+                })
+            };
+
+        match make_frame(
+            root_dep_id,
+            root_parent_is_shared,
+            root_scope,
+            packages,
+            idx_by_id,
+            ref_counts,
+            needed_peer_names,
+            memo,
+            &mut active,
+        ) {
+            Ok(frame) => stack.push(frame),
+            Err(res) => return res,
+        }
+
+        while let Some(frame) = stack.last_mut() {
+            if let Some(slot_idx) = frame.waiting_for_child_slot.take() {
+                if let Some((new_child_id, child_mutated)) = last_result.take() {
+                    let (child_local, cur_child_id) = &mut frame.current_children[slot_idx];
+                    if new_child_id != *cur_child_id {
+                        *cur_child_id = new_child_id;
+                        if let Some(&tidx) = idx_by_id.get(&new_child_id) {
+                            let tp = &packages[tidx];
+                            frame.child_scope.insert(
+                                child_local.clone(),
+                                (
+                                    tp.name.clone(),
+                                    tp.version.clone(),
+                                    new_child_id,
+                                    tp.wrapper_id_for_source(),
+                                ),
+                            );
+                        }
+                        frame.pass_changed = true;
+                    } else if child_mutated {
+                        frame.pass_changed = true;
+                    }
+                }
+                frame.next_scc_idx += 1;
+                continue;
+            }
+
+            if frame.next_scc_idx < frame.child_sccs.len() {
+                let scc_idx = frame.next_scc_idx;
+                if frame.child_sccs[scc_idx].len() == 1 {
+                    let slot_idx = frame.child_sccs[scc_idx][0];
+                    let orig_child_id = frame.orig_child_entries[slot_idx].1;
+                    let cur_child_id = frame.current_children[slot_idx].1;
+                    let external_refs = ref_counts
+                        .get(&orig_child_id)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(usize::from(cur_child_id == orig_child_id));
+                    let child_parent_shared = frame.this_is_shared || external_refs > 0;
+                    match make_frame(
+                        orig_child_id,
+                        child_parent_shared,
+                        &frame.child_scope,
+                        packages,
+                        idx_by_id,
+                        ref_counts,
+                        needed_peer_names,
+                        memo,
+                        &mut active,
+                    ) {
+                        Ok(child_frame) => {
+                            frame.waiting_for_child_slot = Some(slot_idx);
+                            stack.push(child_frame);
+                        }
+                        Err((new_child_id, child_mutated)) => {
+                            let (child_local, cur_child_id) = &mut frame.current_children[slot_idx];
+                            if new_child_id != *cur_child_id {
+                                *cur_child_id = new_child_id;
+                                if let Some(&tidx) = idx_by_id.get(&new_child_id) {
+                                    let tp = &packages[tidx];
+                                    frame.child_scope.insert(
+                                        child_local.clone(),
+                                        (
+                                            tp.name.clone(),
+                                            tp.version.clone(),
+                                            new_child_id,
+                                            tp.wrapper_id_for_source(),
+                                        ),
+                                    );
+                                }
+                                frame.pass_changed = true;
+                            } else if child_mutated {
+                                frame.pass_changed = true;
+                            }
+                            frame.next_scc_idx += 1;
+                        }
+                    }
+                } else {
+                    let scc = frame.child_sccs[scc_idx].clone();
+                    let changed = specialize_sibling_scc_cohort(
+                        &scc,
+                        &frame.orig_child_entries,
+                        &mut frame.current_children,
+                        frame.this_is_shared,
+                        folder_source,
+                        &mut frame.child_scope,
+                        source_deps,
+                        resolve_cache,
+                        packages,
+                        idx_by_id,
+                        ref_counts,
+                        needed_peer_names,
+                        memo,
+                        created_any_clone,
+                    );
+                    if changed {
+                        frame.pass_changed = true;
+                    }
+                    frame.next_scc_idx += 1;
+                }
+                continue;
+            }
+
+            if frame.pass_changed && frame.pass + 1 < frame.max_passes {
+                frame.pass += 1;
+                frame.next_scc_idx = 0;
+                frame.pass_changed = false;
+                continue;
+            }
+
+            // All children converged for this frame: compute final child & peer
+            // rebinds and either mutate in-place or emit a deterministic clone.
+            let frame = stack.pop().expect("frame present");
+            let dep_id = frame.dep_id;
+            let Some(&dep_idx) = idx_by_id.get(&dep_id) else {
+                active.remove(&dep_id);
+                last_result = Some((dep_id, false));
+                continue;
+            };
+
+            let mut child_changes: Vec<(String, lpm_common::PackageInstanceId)> = frame
+                .orig_child_entries
+                .iter()
+                .zip(frame.current_children.iter())
+                .filter(|((_, orig_id), (_, cur_id))| cur_id != orig_id)
+                .map(|(_, (local, cur_id))| (local.clone(), *cur_id))
+                .collect();
+
+            let rebinds = compute_peer_rebinds(dep_idx, &frame.scope, resolve_cache, packages);
+
+            if rebinds.is_empty() && child_changes.is_empty() {
+                active.remove(&dep_id);
+                memo.insert(frame.memo_key, dep_id);
+                last_result = Some((dep_id, false));
+                continue;
+            }
+            child_changes.sort_by(|a, b| a.0.cmp(&b.0));
+
+            let (result_id, mutated_in_place) = if !frame.this_is_shared {
+                let pkg = &mut packages[dep_idx];
+                for (child_local, new_child_id) in child_changes {
+                    if let Some(old_child_id) =
+                        pkg.dependency_targets.insert(child_local, new_child_id)
+                        && let Some(c) = ref_counts.get_mut(&old_child_id)
+                    {
+                        *c = c.saturating_sub(1);
+                    }
+                    *ref_counts.entry(new_child_id).or_insert(0) += 1;
+                }
+                for (local_name, _, sib_ver, sib_id, sib_wrapper) in rebinds {
+                    if let Some(edge) = pkg.peers.iter_mut().find(|e| e.local_name == local_name) {
+                        edge.target_version = sib_ver;
+                        edge.target_wrapper_id = sib_wrapper;
+                    }
+                    if let Some(old_peer_id) = pkg.peer_targets.insert(local_name, sib_id)
+                        && let Some(c) = ref_counts.get_mut(&old_peer_id)
+                    {
+                        *c = c.saturating_sub(1);
+                    }
+                    *ref_counts.entry(sib_id).or_insert(0) += 1;
+                }
+                (dep_id, true)
+            } else {
+                use sha2::{Digest, Sha256};
+                let mut hasher = Sha256::new();
+                hasher.update(b"lpm-folder-sibling-peer-ctx\0");
+                hasher.update(dep_id.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(folder_source.as_bytes());
+                for (child_local, new_child_id) in &child_changes {
+                    hasher.update(b"\0d:");
+                    hasher.update(child_local.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(new_child_id.as_bytes());
+                }
+                for (local_name, _, _, sib_id, _) in &rebinds {
+                    hasher.update(b"\0p:");
+                    hasher.update(local_name.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(sib_id.as_bytes());
+                }
+                let digest = hasher.finalize();
+                let mut bytes = [0u8; 32];
+                bytes.copy_from_slice(&digest);
+                let new_id = lpm_common::PackageInstanceId::derive_from_path_digest(
+                    &packages[dep_idx].name,
+                    &packages[dep_idx].version,
+                    &packages[dep_idx].source,
+                    bytes,
+                );
+                if let std::collections::hash_map::Entry::Vacant(vacant) = idx_by_id.entry(new_id) {
+                    let mut cloned = packages[dep_idx].clone();
+                    cloned.instance_id = Some(new_id);
+                    cloned.is_direct = false;
+                    cloned.root_link_names = None;
+                    for (child_local, new_child_id) in child_changes {
+                        cloned.dependency_targets.insert(child_local, new_child_id);
+                    }
+                    for (local_name, _, sib_ver, sib_id, sib_wrapper) in rebinds {
+                        if let Some(edge) =
+                            cloned.peers.iter_mut().find(|e| e.local_name == local_name)
+                        {
+                            edge.target_version = sib_ver;
+                            edge.target_wrapper_id = sib_wrapper;
+                        }
+                        cloned.peer_targets.insert(local_name, sib_id);
+                    }
+                    for &tid in cloned
+                        .dependency_targets
+                        .values()
+                        .chain(cloned.peer_targets.values())
+                    {
+                        *ref_counts.entry(tid).or_insert(0) += 1;
+                    }
+                    let idx = packages.len();
+                    packages.push(cloned);
+                    vacant.insert(idx);
+                    if let Some(needed) = needed_peer_names.get(&dep_id).cloned() {
+                        needed_peer_names.insert(new_id, needed);
+                    }
+                    *created_any_clone = true;
+                }
+                (new_id, false)
+            };
+
+            active.remove(&dep_id);
+            memo.insert(frame.memo_key, result_id);
+            last_result = Some((result_id, mutated_in_place));
+        }
+
+        last_result.unwrap_or((root_dep_id, false))
+    }
+
+    let mut created_any_clone = false;
+    for folder_idx in folder_indices {
+        let folder_source = packages[folder_idx].source.clone();
+        let orig_dep_entries: Vec<(String, lpm_common::PackageInstanceId)> = {
+            let mut entries: Vec<(String, lpm_common::PackageInstanceId)> = packages[folder_idx]
+                .dependency_targets
+                .iter()
+                .map(|(k, &v)| (k.clone(), v))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries
+        };
+        let mut current_dep_entries = orig_dep_entries.clone();
+        let folder_sccs = order_folder_sibling_sccs(&orig_dep_entries, &needed_peer_names);
+        let max_passes = orig_dep_entries.len().clamp(1, 16);
+        let mut sibling_providers: HashMap<String, ProviderEntry> =
+            HashMap::with_capacity(orig_dep_entries.len());
+        for (local_name, target_id) in &orig_dep_entries {
+            if let Some(&tidx) = idx_by_id.get(target_id) {
+                let tp = &packages[tidx];
+                sibling_providers.insert(
+                    local_name.clone(),
+                    (
+                        tp.name.clone(),
+                        tp.version.clone(),
+                        *target_id,
+                        tp.wrapper_id_for_source(),
+                    ),
+                );
+            }
+        }
+        let mut memo: HashMap<ScopeMemoKey, lpm_common::PackageInstanceId> = HashMap::new();
+        for _ in 0..max_passes {
+            let mut any_folder_child_changed = false;
+            for scc in &folder_sccs {
+                if scc.len() == 1 {
+                    let slot_idx = scc[0];
+                    let (dep_local, orig_dep_id) = &orig_dep_entries[slot_idx];
+                    let cur_dep_id = current_dep_entries[slot_idx].1;
+                    // Preserve external references on Pass 1+: if `cur_dep_id`
+                    // already moved to a clone, any remaining reference on
+                    // `orig_dep_id` belongs to an external consumer (e.g. host).
+                    let external_refs = ref_counts
+                        .get(orig_dep_id)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_sub(usize::from(cur_dep_id == *orig_dep_id));
+                    let root_parent_is_shared = external_refs > 0;
+                    let (new_id, mutated_in_place) = specialize_under_scope_iterative(
+                        *orig_dep_id,
+                        root_parent_is_shared,
+                        &folder_source,
+                        &sibling_providers,
+                        source_deps,
+                        resolve_cache,
+                        packages,
+                        &mut idx_by_id,
+                        &mut ref_counts,
+                        &mut needed_peer_names,
+                        &mut memo,
+                        &mut created_any_clone,
+                    );
+                    if new_id != cur_dep_id {
+                        current_dep_entries[slot_idx].1 = new_id;
+                        packages[folder_idx]
+                            .dependency_targets
+                            .insert(dep_local.clone(), new_id);
+                        if let Some(c) = ref_counts.get_mut(&cur_dep_id) {
+                            *c = c.saturating_sub(1);
+                        }
+                        *ref_counts.entry(new_id).or_insert(0) += 1;
+                        if let Some(&new_idx) = idx_by_id.get(&new_id) {
+                            let tp = &packages[new_idx];
+                            sibling_providers.insert(
+                                dep_local.clone(),
+                                (
+                                    tp.name.clone(),
+                                    tp.version.clone(),
+                                    new_id,
+                                    tp.wrapper_id_for_source(),
+                                ),
+                            );
+                        }
+                        any_folder_child_changed = true;
+                    } else if mutated_in_place {
+                        any_folder_child_changed = true;
+                    }
+                } else {
+                    let prev_ids: Vec<lpm_common::PackageInstanceId> =
+                        scc.iter().map(|&i| current_dep_entries[i].1).collect();
+                    let changed = specialize_sibling_scc_cohort(
+                        scc,
+                        &orig_dep_entries,
+                        &mut current_dep_entries,
+                        false,
+                        &folder_source,
+                        &mut sibling_providers,
+                        source_deps,
+                        resolve_cache,
+                        packages,
+                        &mut idx_by_id,
+                        &mut ref_counts,
+                        &mut needed_peer_names,
+                        &mut memo,
+                        &mut created_any_clone,
+                    );
+                    for (&slot_idx, prev_id) in scc.iter().zip(prev_ids) {
+                        let new_id = current_dep_entries[slot_idx].1;
+                        if new_id != prev_id {
+                            let dep_local = &orig_dep_entries[slot_idx].0;
+                            packages[folder_idx]
+                                .dependency_targets
+                                .insert(dep_local.clone(), new_id);
+                            if let Some(c) = ref_counts.get_mut(&prev_id) {
+                                *c = c.saturating_sub(1);
+                            }
+                            *ref_counts.entry(new_id).or_insert(0) += 1;
+                        }
+                    }
+                    if changed {
+                        any_folder_child_changed = true;
+                    }
+                }
+            }
+            if !any_folder_child_changed {
+                break;
+            }
+        }
+    }
+
+    // Compact any orphaned intermediate clones produced during multi-pass
+    // sibling specialization so lockfile reachability validation always passes.
+    if created_any_clone {
+        let mut reachable: HashSet<lpm_common::PackageInstanceId> =
+            HashSet::with_capacity(packages.len());
+        let mut queue: std::collections::VecDeque<lpm_common::PackageInstanceId> =
+            std::collections::VecDeque::new();
+        for &fid in &folder_ids {
+            if reachable.insert(fid) {
+                queue.push_back(fid);
+            }
+        }
+        for pkg in packages.iter() {
+            let is_root_entry = pkg.is_direct
+                || pkg
+                    .root_link_names
+                    .as_ref()
+                    .is_some_and(|names| !names.is_empty());
+            if is_root_entry
+                && let Some(id) = pkg.instance_id
+                && reachable.insert(id)
+            {
+                queue.push_back(id);
+            }
+        }
+        while let Some(id) = queue.pop_front() {
+            if let Some(&idx) = idx_by_id.get(&id) {
+                for &tid in packages[idx]
+                    .dependency_targets
+                    .values()
+                    .chain(packages[idx].peer_targets.values())
+                {
+                    if reachable.insert(tid) {
+                        queue.push_back(tid);
+                    }
+                }
+            }
+        }
+        packages.retain(|pkg| pkg.instance_id.is_none_or(|id| reachable.contains(&id)));
+    }
 }
 
 fn select_local_source_registry_root(

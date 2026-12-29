@@ -3932,16 +3932,30 @@ async fn peer_drain_never_takes_a_root_alias_of_another_package_for_the_peer() {
     ));
     let synthesized = drain_with_info(&mut state, react).await;
 
-    assert_ne!(
+    assert_eq!(
+        declared_roots(&state).get("react").map(|r| r.node),
+        Some(compat),
+        "an auto-installed react must not replace the project's preact-compat alias declaration"
+    );
+    assert!(
+        synthesized.is_empty(),
+        "an established ambient react singleton must not synthesize a second major silently"
+    );
+    assert_eq!(
         state
             .peer_bindings
             .get(&second)
             .and_then(|bindings| bindings.get("react")),
         Some(&ambient),
-        "an auto-installed react is no declaration of the project's"
+        "conflicting consumer reuses the established ambient singleton"
     );
-    assert_eq!(synthesized.len(), 1);
-    assert_eq!(synthesized[0].range.raw(), "18.3.1");
+    assert!(
+        state
+            .peer_conflicts
+            .iter()
+            .any(|c| c.canonical == "react" && c.chosen_version == "19.3.1"),
+        "reusing an incompatible ambient singleton must emit a PeerConflictReport"
+    );
 }
 
 #[tokio::test]
@@ -13608,5 +13622,2840 @@ async fn scoped_local_peer_override_resolves_locally_without_leaking_to_unrelate
     assert!(
         !result.local_override_nodes.contains(&host_b_ms),
         "unrelated peer host-b must not bind to a local_override_node"
+    );
+}
+
+type PeerTestVersionSpec<'a> = (
+    &'a str,
+    &'a [(&'a str, &'a str)],
+    &'a [(&'a str, &'a str, bool)],
+);
+
+fn peer_test_manifest(versions: &[PeerTestVersionSpec<'_>]) -> Arc<CachedPackageInfo> {
+    let mut parsed_versions = Vec::with_capacity(versions.len());
+    for &(ver, deps, peers) in versions {
+        let dependencies = deps
+            .iter()
+            .map(|&(name, range)| {
+                let (alias, effective_range) = match crate::ranges::parse_npm_alias(range) {
+                    Some(a) => (Some(a.target), a.range),
+                    None => (None, range.to_string()),
+                };
+                crate::provider::ManifestDependency {
+                    name: name.to_string(),
+                    range: effective_range,
+                    alias,
+                    optional: false,
+                    bundled: false,
+                }
+            })
+            .collect();
+        let peer_dependencies = peers
+            .iter()
+            .map(|&(name, range, optional)| {
+                let (alias, effective_range) = match crate::ranges::parse_npm_alias(range) {
+                    Some(a) => (Some(a.target), a.range),
+                    None => (None, range.to_string()),
+                };
+                crate::provider::ManifestPeerDependency {
+                    name: name.to_string(),
+                    range: effective_range,
+                    alias,
+                    optional,
+                }
+            })
+            .collect();
+        parsed_versions.push(crate::provider::ManifestVersion {
+            version: NpmVersion::parse(ver).unwrap(),
+            dependencies,
+            peer_dependencies,
+            node_engine: None,
+            platform: None,
+            dist: Default::default(),
+        });
+    }
+    Arc::new(CachedPackageInfo::from_manifest_versions(
+        None,
+        true,
+        true,
+        HashSet::new(),
+        HashSet::new(),
+        false,
+        None,
+        parsed_versions,
+    ))
+}
+
+async fn resolve_cached_graph(
+    roots: &[(&str, &str)],
+    packages: &[(&str, Arc<CachedPackageInfo>)],
+) -> ResolveResult {
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    for (name, info) in packages {
+        shared_cache.insert(CanonicalKey::npm(name), Arc::clone(info));
+    }
+    let root_map: HashMap<String, String> = roots
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+    resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        root_map,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        4,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("cached graph resolves")
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn peer_binds_to_project_declared_copy_over_newer_unrelated_copy_in_tree() {
+    let result = resolve_cached_graph(
+        &[
+            ("react", "^18.0.0"),
+            ("hooks", "1.0.0"),
+            ("widget", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "hooks",
+                peer_test_manifest(&[("1.0.0", &[], &[("react", ">=18", false)])]),
+            ),
+            (
+                "widget",
+                peer_test_manifest(&[("1.0.0", &[("react", "^19.0.0")], &[])]),
+            ),
+        ],
+    )
+    .await;
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let hooks = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "hooks")
+        .unwrap();
+    let bound = by_id[&hooks.peer_targets["react"]];
+    assert_eq!(
+        bound.version.to_string(),
+        "18.3.1",
+        "direct dependency peer must bind to project's react@18.3.1 instead of widget's react@19.1.0"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn peer_binds_to_nearest_ancestor_copy_over_root_copy_and_splits_shared_consumer() {
+    // bundle brings react@18.3.1, root brings react@19.1.0, and BOTH root and bundle depend on hooks.
+    let result = resolve_cached_graph(
+        &[
+            ("react", "^19.0.0"),
+            ("hooks", "1.0.0"),
+            ("bundle", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "hooks",
+                peer_test_manifest(&[("1.0.0", &[], &[("react", ">=18", false)])]),
+            ),
+            (
+                "bundle",
+                peer_test_manifest(&[("1.0.0", &[("react", "^18.0.0"), ("hooks", "1.0.0")], &[])]),
+            ),
+        ],
+    )
+    .await;
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let root_hooks = by_id[&result.root_resolutions["hooks"].target];
+    let bundle = by_id[&result.root_resolutions["bundle"].target];
+    let bundle_hooks = by_id[&bundle.dependency_targets["hooks"]];
+
+    assert_eq!(
+        by_id[&root_hooks.peer_targets["react"]].version.to_string(),
+        "19.1.0",
+        "root's hooks must bind to root's react@19.1.0"
+    );
+    assert_eq!(
+        by_id[&bundle_hooks.peer_targets["react"]]
+            .version
+            .to_string(),
+        "18.3.1",
+        "bundle's hooks must bind to bundle's nearest-ancestor react@18.3.1"
+    );
+    assert_ne!(
+        root_hooks.resolution_id, bundle_hooks.resolution_id,
+        "shared consumer reached under conflicting ancestor peer contexts must split into distinct nodes"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn optional_peer_rebinds_when_provider_enters_graph_via_later_ambient_peer_pass() {
+    let result = resolve_cached_graph(
+        &[("ts-jest", "29.4.16")],
+        &[
+            (
+                "ts-jest",
+                peer_test_manifest(&[(
+                    "29.4.16",
+                    &[],
+                    &[
+                        ("jest", "^29.0.0 || ^30.0.0", false),
+                        ("jest-util", "^29.0.0 || ^30.0.0", true),
+                    ],
+                )]),
+            ),
+            (
+                "jest",
+                peer_test_manifest(&[("30.5.2", &[("jest-util", "^30.5.1")], &[])]),
+            ),
+            ("jest-util", peer_test_manifest(&[("30.5.1", &[], &[])])),
+        ],
+    )
+    .await;
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let ts_jest = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "ts-jest")
+        .unwrap();
+    let bound = ts_jest
+        .peer_targets
+        .get("jest-util")
+        .map(|id| by_id[id].version.to_string());
+    assert_eq!(
+        bound.as_deref(),
+        Some("30.5.1"),
+        "optional peer jest-util must re-bind once jest brings jest-util@30.5.1 into the graph"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn aliased_optional_peer_does_not_bind_to_incompatible_version() {
+    let result = resolve_cached_graph(
+        &[("ts-estree", "8.79.0")],
+        &[
+            (
+                "ts-estree",
+                peer_test_manifest(&[(
+                    "8.79.0",
+                    &[],
+                    &[
+                        ("typescript", ">=4.8.4 <6.1.0", false),
+                        ("@typescript/native", "npm:typescript@>=7.1.2 <7.2.0", true),
+                    ],
+                )]),
+            ),
+            ("typescript", peer_test_manifest(&[("6.0.3", &[], &[])])),
+        ],
+    )
+    .await;
+
+    let estree = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "ts-estree")
+        .unwrap();
+    assert!(
+        estree.peer_targets.contains_key("typescript"),
+        "required peer typescript must bind"
+    );
+    assert!(
+        !estree.peer_targets.contains_key("@typescript/native"),
+        "aliased optional peer @typescript/native must NOT bind to incompatible typescript@6.0.3"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn auto_installed_interdependent_peers_align_on_single_major_even_in_reverse_alpha_order() {
+    // a-dom (sorts BEFORE z-core) requires z-core@^18 or ^19 matching its own major.
+    // consumer-pin constrains z-core to ^18.0.0.
+    // Resolution must defer a-dom until z-core resolves to 18.3.1, then pick a-dom@18.3.1!
+    let result = resolve_cached_graph(
+        &[("host-pkg", "1.0.0")],
+        &[
+            (
+                "host-pkg",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("pin-18", "1.0.0")],
+                    &[("a-dom", ">=18.0.0", false), ("z-core", ">=18.0.0", false)],
+                )]),
+            ),
+            (
+                "pin-18",
+                peer_test_manifest(&[("1.0.0", &[], &[("z-core", "^17.0.0 || ^18.0.0", false)])]),
+            ),
+            (
+                "z-core",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.3.1", &[], &[])]),
+            ),
+            (
+                "a-dom",
+                peer_test_manifest(&[
+                    ("18.3.1", &[], &[("z-core", "^18.3.1", false)]),
+                    ("19.3.1", &[], &[("z-core", "^19.3.1", false)]),
+                ]),
+            ),
+        ],
+    )
+    .await;
+
+    let z_versions: Vec<String> = result
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "z-core")
+        .map(|p| p.version.to_string())
+        .collect();
+    assert_eq!(
+        z_versions,
+        vec!["18.3.1"],
+        "auto-installed interdependent peers must converge on a single z-core major"
+    );
+    let a_dom = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "a-dom")
+        .unwrap();
+    assert_eq!(
+        a_dom.version.to_string(),
+        "18.3.1",
+        "a-dom must defer until z-core resolves and pick compatible 18.3.1"
+    );
+    assert!(
+        result.peer_conflicts.is_empty(),
+        "conflict-free solution must emit zero peer conflicts: {:?}",
+        result.peer_conflicts
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn conflicting_auto_installed_peer_majors_across_passes_keep_singleton_and_report_conflict() {
+    // Pass 1: host-a requires peer core@^7.0.0 (installs core@7.2.0) and requires peer plugin-v8@^8.0.0.
+    // Pass 2: plugin-v8@8.1.0 requires peer core@^8.0.0.
+    // Must NOT silently install core@8.0.0; must keep single core@7.2.0 and emit a PeerConflictReport.
+    let result = resolve_cached_graph(
+        &[("host-a", "1.0.0")],
+        &[
+            (
+                "host-a",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[
+                        ("core-peer", "^7.0.0", false),
+                        ("plugin-v8", "^8.0.0", false),
+                    ],
+                )]),
+            ),
+            (
+                "plugin-v8",
+                peer_test_manifest(&[("8.1.0", &[], &[("core-peer", "^8.0.0", false)])]),
+            ),
+            (
+                "core-peer",
+                peer_test_manifest(&[("7.2.0", &[], &[]), ("8.0.0", &[], &[])]),
+            ),
+        ],
+    )
+    .await;
+
+    let core_versions: Vec<String> = result
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "core-peer")
+        .map(|p| p.version.to_string())
+        .collect();
+    assert_eq!(
+        core_versions,
+        vec!["7.2.0"],
+        "conflicting auto-installed peer majors must keep a single singleton instance"
+    );
+    assert!(
+        result
+            .peer_conflicts
+            .iter()
+            .any(|c| c.canonical == "core-peer" && c.chosen_version == "7.2.0"),
+        "conflicting auto-installed peer major must emit a PeerConflictReport: {:?}",
+        result.peer_conflicts
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_splitting_propagates_through_transitive_peer_providers() {
+    let result = resolve_cached_graph(
+        &[
+            ("react", "19.1.0"),
+            ("emotion-react", "11.0.0"),
+            ("emotion-styled", "11.0.0"),
+            ("legacy-bundle", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "emotion-react",
+                peer_test_manifest(&[("11.0.0", &[], &[("react", ">=18", false)])]),
+            ),
+            (
+                "emotion-styled",
+                peer_test_manifest(&[(
+                    "11.0.0",
+                    &[],
+                    &[
+                        ("emotion-react", "^11.0.0", false),
+                        ("react", ">=18", false),
+                    ],
+                )]),
+            ),
+            (
+                "legacy-bundle",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "18.3.1"),
+                        ("emotion-react", "11.0.0"),
+                        ("emotion-styled", "11.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let root_styled = by_id[&result.root_resolutions["emotion-styled"].target];
+    let root_er = by_id[&root_styled.peer_targets["emotion-react"]];
+    let root_react = by_id[&root_er.peer_targets["react"]];
+    assert_eq!(
+        root_react.version.to_string(),
+        "19.1.0",
+        "root emotion-styled must bind to the emotion-react instance paired with react@19.1.0"
+    );
+
+    let bundle = by_id[&result.root_resolutions["legacy-bundle"].target];
+    let bundle_styled = by_id[&bundle.dependency_targets["emotion-styled"]];
+    let bundle_er = by_id[&bundle_styled.peer_targets["emotion-react"]];
+    let bundle_react = by_id[&bundle_er.peer_targets["react"]];
+    assert_eq!(
+        bundle_react.version.to_string(),
+        "18.3.1",
+        "legacy-bundle emotion-styled must bind to the specialized emotion-react paired with react@18.3.1"
+    );
+    assert_ne!(
+        root_er.resolution_id, bundle_er.resolution_id,
+        "emotion-react must split into distinct instances per react peer context"
+    );
+    assert_ne!(
+        root_styled.resolution_id, bundle_styled.resolution_id,
+        "emotion-styled must split into distinct instances per emotion-react peer context"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_splitting_keeps_compatible_grandparent_when_nearer_parent_is_incompatible() {
+    let result = resolve_cached_graph(
+        &[
+            ("react", "18.3.1"),
+            ("mid", "1.0.0"),
+            ("branch-v19", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "leaf",
+                peer_test_manifest(&[("1.0.0", &[], &[("react", "^18.0.0", false)])]),
+            ),
+            (
+                "mid",
+                peer_test_manifest(&[("1.0.0", &[("react", "19.1.0"), ("leaf", "1.0.0")], &[])]),
+            ),
+            (
+                "branch-v19",
+                peer_test_manifest(&[("1.0.0", &[("react", "19.1.0"), ("hooks", "1.0.0")], &[])]),
+            ),
+            (
+                "hooks",
+                peer_test_manifest(&[("1.0.0", &[], &[("react", ">=18", false)])]),
+            ),
+        ],
+    )
+    .await;
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let mid = by_id[&result.root_resolutions["mid"].target];
+    let leaf = by_id[&mid.dependency_targets["leaf"]];
+    let bound_react = by_id[&leaf.peer_targets["react"]];
+    assert_eq!(
+        bound_react.version.to_string(),
+        "18.3.1",
+        "incompatible nearer parent react@19.1.0 must not shadow compatible grandparent react@18.3.1"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_splitting_clears_absent_optional_peer_and_deduplicates_identical_clones() {
+    // Part A: branch-a provides opt-lib@1 (compatible with consumer's optional ^1 peer),
+    // branch-b provides opt-lib@2 (incompatible). branch-b's consumer must NOT inherit
+    // branch-a's opt-lib@1 binding.
+    let result_a = resolve_cached_graph(
+        &[("branch-a", "1.0.0"), ("branch-b", "1.0.0")],
+        &[
+            (
+                "opt-lib",
+                peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+            ),
+            (
+                "consumer",
+                peer_test_manifest(&[("1.0.0", &[], &[("opt-lib", "^1.0.0", true)])]),
+            ),
+            (
+                "branch-a",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("opt-lib", "1.0.0"), ("consumer", "1.0.0")],
+                    &[],
+                )]),
+            ),
+            (
+                "branch-b",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("opt-lib", "2.0.0"), ("consumer", "1.0.0")],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+
+    let by_id_a: HashMap<_, _> = result_a
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let branch_a = by_id_a[&result_a.root_resolutions["branch-a"].target];
+    let branch_b = by_id_a[&result_a.root_resolutions["branch-b"].target];
+    let consumer_a = by_id_a[&branch_a.dependency_targets["consumer"]];
+    let consumer_b = by_id_a[&branch_b.dependency_targets["consumer"]];
+    assert!(
+        consumer_a.peer_targets.contains_key("opt-lib"),
+        "branch-a consumer must bind compatible opt-lib@1.0.0"
+    );
+    assert!(
+        !consumer_b.peer_targets.contains_key("opt-lib"),
+        "branch-b consumer must not inherit branch-a's optional opt-lib@1.0.0 binding"
+    );
+
+    // Part B: two branches with different irrelevant contexts both resolve shared-leaf to peer-lib@1.
+    // Identical clones must be deduplicated to a single package row.
+    let result_b = resolve_cached_graph(
+        &[
+            ("peer-lib", "1.0.0"),
+            ("branch-1", "1.0.0"),
+            ("branch-2", "1.0.0"),
+        ],
+        &[
+            (
+                "peer-lib",
+                peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+            ),
+            (
+                "shared-leaf",
+                peer_test_manifest(&[("1.0.0", &[], &[("peer-lib", "^1.0.0", false)])]),
+            ),
+            (
+                "branch-1",
+                peer_test_manifest(&[("1.0.0", &[("shared-leaf", "1.0.0")], &[])]),
+            ),
+            (
+                "branch-2",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("peer-lib", "2.0.0"), ("shared-leaf", "1.0.0")],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+    let shared_count = result_b
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "shared-leaf")
+        .count();
+    assert_eq!(
+        shared_count, 1,
+        "clones that resolve to identical final peer bindings and children must be deduplicated"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn existing_private_transitive_copies_satisfy_distinct_peer_majors_without_false_conflict() {
+    // Two transitive dependencies already bring peer-core@1.0.0 and peer-core@2.0.0.
+    // Unrelated peer consumers requiring ^1 and ^2 should bind to the already-present
+    // compatible copies rather than letting one private copy hijack an ambient singleton
+    // and report a false PeerConflictReport.
+    let result = resolve_cached_graph(
+        &[
+            ("holder-v1", "1.0.0"),
+            ("holder-v2", "1.0.0"),
+            ("peer-user-v1", "1.0.0"),
+            ("peer-user-v2", "1.0.0"),
+        ],
+        &[
+            (
+                "peer-core",
+                peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+            ),
+            (
+                "holder-v1",
+                peer_test_manifest(&[("1.0.0", &[("peer-core", "1.0.0")], &[])]),
+            ),
+            (
+                "holder-v2",
+                peer_test_manifest(&[("1.0.0", &[("peer-core", "2.0.0")], &[])]),
+            ),
+            (
+                "peer-user-v1",
+                peer_test_manifest(&[("1.0.0", &[], &[("peer-core", "^1.0.0", false)])]),
+            ),
+            (
+                "peer-user-v2",
+                peer_test_manifest(&[("1.0.0", &[], &[("peer-core", "^2.0.0", false)])]),
+            ),
+        ],
+    )
+    .await;
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let u1 = by_id[&result.root_resolutions["peer-user-v1"].target];
+    let u2 = by_id[&result.root_resolutions["peer-user-v2"].target];
+    assert_eq!(
+        by_id[&u1.peer_targets["peer-core"]].version.to_string(),
+        "1.0.0"
+    );
+    assert_eq!(
+        by_id[&u2.peer_targets["peer-core"]].version.to_string(),
+        "2.0.0"
+    );
+    assert!(
+        result.peer_conflicts.is_empty(),
+        "existing compatible copies must not emit a false PeerConflictReport: {:?}",
+        result.peer_conflicts
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn overridden_peer_requirement_bypasses_established_ambient_singleton() {
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    shared_cache.insert(
+        CanonicalKey::npm("core-peer"),
+        peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+    );
+    shared_cache.insert(
+        CanonicalKey::npm("host"),
+        peer_test_manifest(&[(
+            "1.0.0",
+            &[],
+            &[("core-peer", "^1.0.0", false), ("plugin", "^1.0.0", false)],
+        )]),
+    );
+    shared_cache.insert(
+        CanonicalKey::npm("plugin"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "^1.0.0", false)])]),
+    );
+
+    let overrides = OverrideSet::parse(
+        &HashMap::from([("plugin>core-peer".to_string(), "2.0.0".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let root_map = HashMap::from([("host".to_string(), "1.0.0".to_string())]);
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        root_map,
+        overrides,
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve with peer override");
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let plugin = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "plugin")
+        .unwrap();
+    let plugin_core = by_id[&plugin.peer_targets["core-peer"]];
+    assert_eq!(
+        plugin_core.version.to_string(),
+        "2.0.0",
+        "overridden peer requirement must bypass established ambient singleton 1.0.0"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn aliased_own_required_peer_links_under_local_name_and_stays_required() {
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("react"),
+        peer_test_manifest(&[("18.3.1", &[], &[])]),
+    );
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("helper"),
+        peer_test_manifest(&[("1.0.0", &[("react", "18.3.1")], &[])]),
+    );
+
+    let roots = crate::RootDependencies::required(HashMap::from([(
+        "helper".to_string(),
+        "1.0.0".to_string(),
+    )]))
+    .with_own_peers(std::collections::BTreeMap::from([(
+        "my-react".to_string(),
+        vec!["npm:react@^18.0.0".to_string()],
+    )]));
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+    let result = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        client,
+        roots,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve with aliased own required peer");
+
+    assert!(
+        result.root_resolutions.contains_key("my-react"),
+        "aliased own required peer must link at root under requested local name: {:?}",
+        result.root_resolutions
+    );
+    assert_eq!(
+        result.root_aliases.get("my-react").map(String::as_str),
+        Some("react"),
+        "aliased own required peer must record root alias mapping"
+    );
+    assert!(
+        result.ambient_peer_installs.iter().any(|n| n == "my-react"),
+        "aliased own required peer must be recorded in ambient_peer_installs"
+    );
+    let react_pkg = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "react")
+        .unwrap();
+    assert!(
+        !react_pkg.optional,
+        "own required peer must remain non-optional"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_splitting_handles_deep_chain_without_stack_overflow() {
+    // 3,000-node chain shared under react@18 and react@19 must not overflow
+    // a 2 MB thread stack.
+    let handle = std::thread::Builder::new()
+        .name("deep-peer-chain".to_string())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                const DEPTH: usize = 3000;
+                let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+                shared_cache.insert(
+                    CanonicalKey::from_dep_name("react"),
+                    peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+                );
+                shared_cache.insert(
+                    CanonicalKey::from_dep_name("branch-18"),
+                    peer_test_manifest(&[(
+                        "1.0.0",
+                        &[("react", "18.3.1"), ("chain-0", "1.0.0")],
+                        &[],
+                    )]),
+                );
+                shared_cache.insert(
+                    CanonicalKey::from_dep_name("branch-19"),
+                    peer_test_manifest(&[(
+                        "1.0.0",
+                        &[("react", "19.1.0"), ("chain-0", "1.0.0")],
+                        &[],
+                    )]),
+                );
+                for i in 0..DEPTH {
+                    let name = format!("chain-{i}");
+                    if i + 1 < DEPTH {
+                        let next = format!("chain-{}", i + 1);
+                        shared_cache.insert(
+                            CanonicalKey::from_dep_name(&name),
+                            peer_test_manifest(&[("1.0.0", &[(next.as_str(), "1.0.0")], &[])]),
+                        );
+                    } else {
+                        shared_cache.insert(
+                            CanonicalKey::from_dep_name(&name),
+                            peer_test_manifest(&[("1.0.0", &[], &[("react", ">=18", false)])]),
+                        );
+                    }
+                }
+                let root_map = HashMap::from([
+                    ("branch-18".to_string(), "1.0.0".to_string()),
+                    ("branch-19".to_string(), "1.0.0".to_string()),
+                ]);
+                let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+                let result = resolve_greedy_fused_with_cache_options_and_policy(
+                    client,
+                    root_map,
+                    OverrideSet::empty(),
+                    RouteTable::from_mode_only(RouteMode::Direct),
+                    16,
+                    None,
+                    shared_cache,
+                    true,
+                    true,
+                    ResolverPolicy::default(),
+                )
+                .await
+                .expect("3000-depth chain must resolve without stack overflow");
+
+                let by_id: HashMap<_, _> = result
+                    .packages
+                    .iter()
+                    .map(|p| (p.resolution_id, p))
+                    .collect();
+                let walk_leaf = |branch_name: &str| -> String {
+                    let mut cur = by_id[&result.root_resolutions[branch_name].target];
+                    for i in 0..DEPTH {
+                        let key = format!("chain-{i}");
+                        cur = by_id[&cur.dependency_targets[&key]];
+                    }
+                    by_id[&cur.peer_targets["react"]].version.to_string()
+                };
+                assert_eq!(walk_leaf("branch-18"), "18.3.1");
+                assert_eq!(walk_leaf("branch-19"), "19.1.0");
+            });
+        })
+        .expect("spawn bounded-stack thread");
+    handle.join().expect("deep chain test thread panicked");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_splitting_preserves_compatible_original_required_and_optional_peers_with_unrelated_second_major()
+ {
+    // Part A: required peer `plugin-a(rx ^17)` bound to `holder17`'s rx@17.0.2
+    // must NOT be overwritten by an incompatible ambient rx@18.0.0 synthesized
+    // for `plugin-h -> helper(rx ^18)`.
+    let result_req = resolve_cached_graph(
+        &[
+            ("holder17", "1.0.0"),
+            ("plugin-a", "1.0.0"),
+            ("plugin-h", "1.0.0"),
+        ],
+        &[
+            (
+                "rx",
+                peer_test_manifest(&[("17.0.2", &[], &[]), ("18.0.0", &[], &[])]),
+            ),
+            (
+                "holder17",
+                peer_test_manifest(&[("1.0.0", &[("rx", "17.0.2")], &[])]),
+            ),
+            (
+                "plugin-a",
+                peer_test_manifest(&[("1.0.0", &[], &[("rx", "^17.0.0", false)])]),
+            ),
+            (
+                "plugin-h",
+                peer_test_manifest(&[("1.0.0", &[("helper", "1.0.0")], &[])]),
+            ),
+            (
+                "helper",
+                peer_test_manifest(&[("1.0.0", &[], &[("rx", "^18.0.0", false)])]),
+            ),
+        ],
+    )
+    .await;
+    let by_id_req: HashMap<_, _> = result_req
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let plugin_a = by_id_req[&result_req.root_resolutions["plugin-a"].target];
+    assert_eq!(
+        by_id_req[&plugin_a.peer_targets["rx"]].version.to_string(),
+        "17.0.2",
+        "compatible original required peer rx@17.0.2 must not be overwritten by incompatible ambient rx@18.0.0"
+    );
+
+    // Part B: optional peer `tool(rx ^17)` stays bound to `17.0.2` even when
+    // an unrelated `holder18` adds `rx@18.0.0` to the tree.
+    let result_opt = resolve_cached_graph(
+        &[
+            ("holder17", "1.0.0"),
+            ("holder18", "1.0.0"),
+            ("tool", "1.0.0"),
+        ],
+        &[
+            (
+                "rx",
+                peer_test_manifest(&[("17.0.2", &[], &[]), ("18.0.0", &[], &[])]),
+            ),
+            (
+                "holder17",
+                peer_test_manifest(&[("1.0.0", &[("rx", "17.0.2")], &[])]),
+            ),
+            (
+                "holder18",
+                peer_test_manifest(&[("1.0.0", &[("rx", "18.0.0")], &[])]),
+            ),
+            (
+                "tool",
+                peer_test_manifest(&[("1.0.0", &[], &[("rx", "^17.0.0", true)])]),
+            ),
+        ],
+    )
+    .await;
+    let by_id_opt: HashMap<_, _> = result_opt
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let tool = by_id_opt[&result_opt.root_resolutions["tool"].target];
+    assert_eq!(
+        by_id_opt[&tool.peer_targets["rx"]].version.to_string(),
+        "17.0.2",
+        "unshadowed optional peer tool(rx ^17) must stay bound to 17.0.2 when holder18 adds 18.0.0"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn context_splitting_specializes_four_deep_sibling_chain_mutual_peer_cycles_and_self_context()
+{
+    // Part A: 4-deep sibling chain `leaf -> a -> b -> c -> react` specializes completely.
+    let result_chain = resolve_cached_graph(
+        &[
+            ("react", "19.1.0"),
+            ("a", "1.0.0"),
+            ("b", "1.0.0"),
+            ("c", "1.0.0"),
+            ("leaf", "1.0.0"),
+            ("legacy", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "c",
+                peer_test_manifest(&[("1.0.0", &[], &[("react", ">=18", false)])]),
+            ),
+            (
+                "b",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[("c", "^1.0.0", false), ("react", ">=18", false)],
+                )]),
+            ),
+            (
+                "a",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[("b", "^1.0.0", false), ("react", ">=18", false)],
+                )]),
+            ),
+            (
+                "leaf",
+                peer_test_manifest(&[("1.0.0", &[], &[("a", "^1.0.0", false)])]),
+            ),
+            (
+                "legacy",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "18.3.1"),
+                        ("a", "1.0.0"),
+                        ("b", "1.0.0"),
+                        ("c", "1.0.0"),
+                        ("leaf", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+    let by_id_chain: HashMap<_, _> = result_chain
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let root_leaf = by_id_chain[&result_chain.root_resolutions["leaf"].target];
+    let root_a = by_id_chain[&root_leaf.peer_targets["a"]];
+    let root_b = by_id_chain[&root_a.peer_targets["b"]];
+    let root_c = by_id_chain[&root_b.peer_targets["c"]];
+    assert_eq!(
+        by_id_chain[&root_c.peer_targets["react"]]
+            .version
+            .to_string(),
+        "19.1.0"
+    );
+    let legacy = by_id_chain[&result_chain.root_resolutions["legacy"].target];
+    let leg_leaf = by_id_chain[&legacy.dependency_targets["leaf"]];
+    let leg_a = by_id_chain[&leg_leaf.peer_targets["a"]];
+    let leg_b = by_id_chain[&leg_a.peer_targets["b"]];
+    let leg_c = by_id_chain[&leg_b.peer_targets["c"]];
+    assert_eq!(
+        by_id_chain[&leg_c.peer_targets["react"]]
+            .version
+            .to_string(),
+        "18.3.1",
+        "4-deep sibling peer chain must propagate specialized React 18 context end-to-end"
+    );
+
+    // Part B: Mutually peering siblings `a <-> b` on React 18 & React 19 must
+    // converge to 2 consistent pairs (not 3 mismatched copies), and every
+    // package must be reachable from root_resolutions.
+    let result_cycle = resolve_cached_graph(
+        &[
+            ("react", "19.1.0"),
+            ("a", "1.0.0"),
+            ("b", "1.0.0"),
+            ("legacy", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "a",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[("react", ">=18", false), ("b", "^1.0.0", false)],
+                )]),
+            ),
+            (
+                "b",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[("react", ">=18", false), ("a", "^1.0.0", false)],
+                )]),
+            ),
+            (
+                "legacy",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("react", "18.3.1"), ("a", "1.0.0"), ("b", "1.0.0")],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+    let a_count = result_cycle
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "a")
+        .count();
+    let b_count = result_cycle
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "b")
+        .count();
+    assert_eq!(
+        a_count, 2,
+        "mutual peer cycle must produce exactly 2 `a` instances"
+    );
+    assert_eq!(
+        b_count, 2,
+        "mutual peer cycle must produce exactly 2 `b` instances"
+    );
+    let by_id_cyc: HashMap<_, _> = result_cycle
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let root_a = by_id_cyc[&result_cycle.root_resolutions["a"].target];
+    let root_b = by_id_cyc[&result_cycle.root_resolutions["b"].target];
+    assert_eq!(root_a.peer_targets["b"], root_b.resolution_id);
+    assert_eq!(root_b.peer_targets["a"], root_a.resolution_id);
+    assert_eq!(
+        by_id_cyc[&root_a.peer_targets["react"]].version.to_string(),
+        "19.1.0"
+    );
+    let legacy_cyc = by_id_cyc[&result_cycle.root_resolutions["legacy"].target];
+    let leg_a = by_id_cyc[&legacy_cyc.dependency_targets["a"]];
+    let leg_b = by_id_cyc[&legacy_cyc.dependency_targets["b"]];
+    assert_eq!(leg_a.peer_targets["b"], leg_b.resolution_id);
+    assert_eq!(leg_b.peer_targets["a"], leg_a.resolution_id);
+    assert_eq!(
+        by_id_cyc[&leg_a.peer_targets["react"]].version.to_string(),
+        "18.3.1"
+    );
+    // Verify reachability of every single package in `result_cycle.packages`.
+    let mut reachable = HashSet::new();
+    let mut q: std::collections::VecDeque<_> = result_cycle
+        .root_resolutions
+        .values()
+        .map(|r| r.target)
+        .collect();
+    while let Some(id) = q.pop_front() {
+        if reachable.insert(id) {
+            let pkg = by_id_cyc[&id];
+            for &t in pkg
+                .dependency_targets
+                .values()
+                .chain(pkg.peer_targets.values())
+            {
+                q.push_back(t);
+            }
+        }
+    }
+    assert_eq!(
+        reachable.len(),
+        result_cycle.packages.len(),
+        "no unreachable original or clone nodes may survive compaction"
+    );
+
+    // Part C: A cloned provider places ITSELF in its own children's context
+    // (`webpack -> terser-plugin` where `webpack` peers on `react` and
+    // `terser-plugin` peers on `webpack`).
+    let result_self = resolve_cached_graph(
+        &[
+            ("react", "19.1.0"),
+            ("webpack", "5.0.0"),
+            ("legacy", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "webpack",
+                peer_test_manifest(&[(
+                    "5.0.0",
+                    &[("terser-plugin", "1.0.0")],
+                    &[("react", ">=18", false)],
+                )]),
+            ),
+            (
+                "terser-plugin",
+                peer_test_manifest(&[("1.0.0", &[], &[("webpack", "^5.0.0", false)])]),
+            ),
+            (
+                "legacy",
+                peer_test_manifest(&[("1.0.0", &[("react", "18.3.1"), ("webpack", "5.0.0")], &[])]),
+            ),
+        ],
+    )
+    .await;
+    let by_id_self: HashMap<_, _> = result_self
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let root_wp = by_id_self[&result_self.root_resolutions["webpack"].target];
+    let root_terser = by_id_self[&root_wp.dependency_targets["terser-plugin"]];
+    assert_eq!(
+        root_terser.peer_targets["webpack"], root_wp.resolution_id,
+        "root terser-plugin must bind to root webpack instance"
+    );
+    let leg_wp = by_id_self
+        [&by_id_self[&result_self.root_resolutions["legacy"].target].dependency_targets["webpack"]];
+    let leg_terser = by_id_self[&leg_wp.dependency_targets["terser-plugin"]];
+    assert_ne!(root_wp.resolution_id, leg_wp.resolution_id);
+    assert_eq!(
+        leg_terser.peer_targets["webpack"], leg_wp.resolution_id,
+        "cloned webpack's child terser-plugin must bind to the cloned webpack instance"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn scoped_peer_override_resolves_target_without_prior_ambient_provider() {
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("core-peer"),
+        peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+    );
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("consumer-a"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "^2.0.0", false)])]),
+    );
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("consumer-b"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "^2.0.0", false)])]),
+    );
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("plugin"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "^2.0.0", false)])]),
+    );
+
+    let overrides = OverrideSet::parse(
+        &HashMap::from([("plugin>core-peer".to_string(), "1.0.0".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let root_map = HashMap::from([
+        ("consumer-a".to_string(), "1.0.0".to_string()),
+        ("consumer-b".to_string(), "1.0.0".to_string()),
+        ("plugin".to_string(), "1.0.0".to_string()),
+    ]);
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        root_map,
+        overrides,
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve scoped peer override with no prior ambient provider");
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let consumer_a = by_id[&result.root_resolutions["consumer-a"].target];
+    let consumer_b = by_id[&result.root_resolutions["consumer-b"].target];
+    let plugin = by_id[&result.root_resolutions["plugin"].target];
+    assert_eq!(
+        by_id[&consumer_a.peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "2.0.0"
+    );
+    assert_eq!(
+        by_id[&consumer_b.peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "2.0.0"
+    );
+    assert_eq!(
+        by_id[&plugin.peer_targets["core-peer"]].version.to_string(),
+        "1.0.0",
+        "scoped override plugin>core-peer=1.0.0 must resolve 1.0.0 even when no prior ambient provider existed"
+    );
+    assert_eq!(
+        result.root_resolutions["core-peer"].version, "2.0.0",
+        "scoped override subgroup must not overwrite the normal root resolution for core-peer"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn own_required_peer_respects_auto_install_false_shares_with_downstream_and_keeps_alias_single_root()
+ {
+    // Part A: With auto_install_peers = false, a private transitive copy
+    // `helper -> react@18.3.1` must NOT be promoted to root for own peer `react`.
+    let cache_a: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache_a.insert(
+        CanonicalKey::from_dep_name("react"),
+        peer_test_manifest(&[("18.3.1", &[], &[])]),
+    );
+    cache_a.insert(
+        CanonicalKey::from_dep_name("helper"),
+        peer_test_manifest(&[("1.0.0", &[("react", "18.3.1")], &[])]),
+    );
+    let roots_a = crate::RootDependencies::required(HashMap::from([(
+        "helper".to_string(),
+        "1.0.0".to_string(),
+    )]))
+    .with_own_peers(std::collections::BTreeMap::from([(
+        "react".to_string(),
+        vec!["^18.0.0".to_string()],
+    )]));
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+    let res_a = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        Arc::clone(&client),
+        roots_a,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache_a,
+        false,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve with auto_install_peers=false");
+    assert!(
+        !res_a.root_resolutions.contains_key("react"),
+        "auto_install_peers=false must not promote private transitive react to root: {:?}",
+        res_a.root_resolutions
+    );
+    assert!(
+        !res_a.ambient_peer_installs.iter().any(|n| n == "react"),
+        "auto_install_peers=false must not record react in ambient_peer_installs"
+    );
+
+    // Part B: With auto_install_peers = true, project's own required peer
+    // `react@^18` (18.3.1) is shared by downstream auto-installed peer
+    // `plugin-n -> helper-n(react@>=18)` instead of pulling a second 19.1.0.
+    let cache_b: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache_b.insert(
+        CanonicalKey::from_dep_name("react"),
+        peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+    );
+    cache_b.insert(
+        CanonicalKey::from_dep_name("plugin-n"),
+        peer_test_manifest(&[("1.0.0", &[], &[("helper-n", "^1.0.0", false)])]),
+    );
+    cache_b.insert(
+        CanonicalKey::from_dep_name("helper-n"),
+        peer_test_manifest(&[("1.0.0", &[], &[("react", ">=18", false)])]),
+    );
+    let roots_b = crate::RootDependencies::required(HashMap::from([(
+        "plugin-n".to_string(),
+        "1.0.0".to_string(),
+    )]))
+    .with_own_peers(std::collections::BTreeMap::from([(
+        "react".to_string(),
+        vec!["^18.0.0".to_string()],
+    )]));
+    let res_b = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        Arc::clone(&client),
+        roots_b,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache_b,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve own peer shared with downstream auto-installed peer");
+    let react_versions: Vec<String> = res_b
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "react")
+        .map(|p| p.version.to_string())
+        .collect();
+    assert_eq!(
+        react_versions,
+        vec!["18.3.1"],
+        "downstream auto-installed peer must share project's own required react@18.3.1"
+    );
+
+    // Part C: Freshly synthesized aliased own required peer `"my-react": "npm:react@^18"`
+    // links ONLY `my-react` at root (not an undeclared `react`) and records `root_aliases`.
+    let cache_c: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache_c.insert(
+        CanonicalKey::from_dep_name("react"),
+        peer_test_manifest(&[("18.3.1", &[], &[])]),
+    );
+    let roots_c = crate::RootDependencies::required(HashMap::new()).with_own_peers(
+        std::collections::BTreeMap::from([(
+            "my-react".to_string(),
+            vec!["npm:react@^18.0.0".to_string()],
+        )]),
+    );
+    let res_c = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        client,
+        roots_c,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache_c,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve freshly synthesized aliased own peer");
+    assert!(res_c.root_resolutions.contains_key("my-react"));
+    assert!(
+        !res_c.root_resolutions.contains_key("react"),
+        "aliased own peer must not also link undeclared canonical `react` at root: {:?}",
+        res_c.root_resolutions
+    );
+    assert_eq!(
+        res_c.root_aliases.get("my-react").map(String::as_str),
+        Some("react")
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dependency_cycles_with_peer_consumers_do_not_explode_clones() {
+    // Part A: `a -> b -> {a, c}` where `c` peers on `a`, plus another version of `a`.
+    let res_a = resolve_cached_graph(
+        &[("cyc-a", "1.0.0"), ("other", "1.0.0")],
+        &[
+            (
+                "cyc-a",
+                peer_test_manifest(&[("1.0.0", &[("cyc-b", "1.0.0")], &[]), ("2.0.0", &[], &[])]),
+            ),
+            (
+                "cyc-b",
+                peer_test_manifest(&[("1.0.0", &[("cyc-a", "1.0.0"), ("cyc-c", "1.0.0")], &[])]),
+            ),
+            (
+                "cyc-c",
+                peer_test_manifest(&[("1.0.0", &[], &[("cyc-a", ">=1.0.0", false)])]),
+            ),
+            (
+                "other",
+                peer_test_manifest(&[("1.0.0", &[("cyc-a", "2.0.0"), ("cyc-c", "1.0.0")], &[])]),
+            ),
+        ],
+    )
+    .await;
+    assert!(
+        res_a.packages.len() <= 10,
+        "cyclic dependency graph must not explode clones (got {} packages)",
+        res_a.packages.len()
+    );
+    assert!(
+        res_a.peer_conflicts.is_empty(),
+        "cyclic dependency graph must not hit clone cap: {:?}",
+        res_a.peer_conflicts
+    );
+    let by_id_a: HashMap<_, _> = res_a
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let root_a = by_id_a[&res_a.root_resolutions["cyc-a"].target];
+    let root_b = by_id_a[&root_a.dependency_targets["cyc-b"]];
+    let root_c = by_id_a[&root_b.dependency_targets["cyc-c"]];
+    assert_eq!(
+        by_id_a[&root_c.peer_targets["cyc-a"]].version.to_string(),
+        "1.0.0"
+    );
+    let other_pkg = by_id_a[&res_a.root_resolutions["other"].target];
+    let other_c = by_id_a[&other_pkg.dependency_targets["cyc-c"]];
+    assert_eq!(
+        by_id_a[&other_c.peer_targets["cyc-a"]].version.to_string(),
+        "2.0.0"
+    );
+
+    // Part B: 2-node dependency cycle `cfg -> rt -> cfg` + `rt -> res` where `res`
+    // peers on BOTH `cfg` and `rt`, alongside a second branch with `cfg@2.0.0` + `rt@2.0.0`.
+    let res_b = resolve_cached_graph(
+        &[("cfg", "1.0.0"), ("alt-branch", "1.0.0")],
+        &[
+            (
+                "cfg",
+                peer_test_manifest(&[("1.0.0", &[("rt", "1.0.0")], &[]), ("2.0.0", &[], &[])]),
+            ),
+            (
+                "rt",
+                peer_test_manifest(&[
+                    ("1.0.0", &[("cfg", "1.0.0"), ("res", "1.0.0")], &[]),
+                    ("2.0.0", &[("res", "1.0.0")], &[]),
+                ]),
+            ),
+            (
+                "res",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[("cfg", ">=1.0.0", false), ("rt", ">=1.0.0", false)],
+                )]),
+            ),
+            (
+                "alt-branch",
+                peer_test_manifest(&[("1.0.0", &[("cfg", "2.0.0"), ("rt", "2.0.0")], &[])]),
+            ),
+        ],
+    )
+    .await;
+    assert!(
+        res_b.packages.len() <= 10,
+        "2-node cycle cfg -> rt -> cfg must stay compact (got {} packages)",
+        res_b.packages.len()
+    );
+    assert!(
+        res_b.peer_conflicts.is_empty(),
+        "2-node cycle must not hit clone cap: {:?}",
+        res_b.peer_conflicts
+    );
+    let by_id_b: HashMap<_, _> = res_b
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let cfg1 = by_id_b[&res_b.root_resolutions["cfg"].target];
+    let rt1 = by_id_b[&cfg1.dependency_targets["rt"]];
+    let res1 = by_id_b[&rt1.dependency_targets["res"]];
+    assert_eq!(
+        by_id_b[&res1.peer_targets["cfg"]].version.to_string(),
+        "1.0.0"
+    );
+    assert_eq!(
+        by_id_b[&res1.peer_targets["rt"]].version.to_string(),
+        "1.0.0"
+    );
+    let alt = by_id_b[&res_b.root_resolutions["alt-branch"].target];
+    let rt2 = by_id_b[&alt.dependency_targets["rt"]];
+    let res2 = by_id_b[&rt2.dependency_targets["res"]];
+    assert_eq!(
+        by_id_b[&res2.peer_targets["cfg"]].version.to_string(),
+        "2.0.0"
+    );
+    assert_eq!(
+        by_id_b[&res2.peer_targets["rt"]].version.to_string(),
+        "2.0.0"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn asymmetric_mutual_peer_scc_and_identical_cyclic_or_diamond_clones_converge() {
+    // Part A: Asymmetric mutual peer SCC (`a` peers on `react` + `b`, `b` peers ONLY on `a`).
+    // Both `a` and `b` must split cleanly between root (`react@19`) and `legacy` (`react@18`).
+    let res_asym = resolve_cached_graph(
+        &[
+            ("react", "19.1.0"),
+            ("peer-a", "1.0.0"),
+            ("peer-b", "1.0.0"),
+            ("legacy", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "peer-a",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[("react", ">=18", false), ("peer-b", "^1.0.0", false)],
+                )]),
+            ),
+            (
+                "peer-b",
+                peer_test_manifest(&[("1.0.0", &[], &[("peer-a", "^1.0.0", false)])]),
+            ),
+            (
+                "legacy",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "18.3.1"),
+                        ("peer-a", "1.0.0"),
+                        ("peer-b", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+    let by_id_asym: HashMap<_, _> = res_asym
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let root_a = by_id_asym[&res_asym.root_resolutions["peer-a"].target];
+    let root_b = by_id_asym[&res_asym.root_resolutions["peer-b"].target];
+    let legacy = by_id_asym[&res_asym.root_resolutions["legacy"].target];
+    let leg_a = by_id_asym[&legacy.dependency_targets["peer-a"]];
+    let leg_b = by_id_asym[&legacy.dependency_targets["peer-b"]];
+    assert_eq!(
+        by_id_asym[&root_a.peer_targets["react"]]
+            .version
+            .to_string(),
+        "19.1.0"
+    );
+    assert_eq!(root_b.peer_targets["peer-a"], root_a.resolution_id);
+    assert_eq!(
+        by_id_asym[&leg_a.peer_targets["react"]].version.to_string(),
+        "18.3.1"
+    );
+    assert_eq!(
+        leg_b.peer_targets["peer-a"], leg_a.resolution_id,
+        "asymmetric peer-b in legacy must bind to legacy's peer-a (react@18), not root's peer-a"
+    );
+    assert_eq!(leg_a.peer_targets["peer-b"], leg_b.resolution_id);
+
+    // Part B: Two separate branches with identical mutual peer cycles on `react@19.1.0`
+    // must merge via bisimulation to ONE copy of `peer-a` and ONE copy of `peer-b` for 19.1.0.
+    let res_cyc_merge = resolve_cached_graph(
+        &[
+            ("branch-1", "1.0.0"),
+            ("branch-2", "1.0.0"),
+            ("legacy", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "peer-a",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[("react", ">=18", false), ("peer-b", "^1.0.0", false)],
+                )]),
+            ),
+            (
+                "peer-b",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[("react", ">=18", false), ("peer-a", "^1.0.0", false)],
+                )]),
+            ),
+            (
+                "branch-1",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "19.1.0"),
+                        ("peer-a", "1.0.0"),
+                        ("peer-b", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+            (
+                "branch-2",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "19.1.0"),
+                        ("peer-a", "1.0.0"),
+                        ("peer-b", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+            (
+                "legacy",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "18.3.1"),
+                        ("peer-a", "1.0.0"),
+                        ("peer-b", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+    let a_count = res_cyc_merge
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "peer-a")
+        .count();
+    let b_count = res_cyc_merge
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "peer-b")
+        .count();
+    assert_eq!(
+        a_count, 2,
+        "identical cyclic peer-a copies on react@19 must collapse to 1 (+1 for react@18)"
+    );
+    assert_eq!(
+        b_count, 2,
+        "identical cyclic peer-b copies on react@19 must collapse to 1 (+1 for react@18)"
+    );
+
+    // Part C: Diamond `legacy -> {react@18, webpack, other -> webpack}` (`webpack -> terser-plugin`)
+    // alongside root `react@19` + `webpack`: legacy's two paths to `webpack` must collapse to 1 copy.
+    let res_diamond = resolve_cached_graph(
+        &[
+            ("react", "19.1.0"),
+            ("webpack", "5.0.0"),
+            ("legacy", "1.0.0"),
+        ],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+            ),
+            (
+                "webpack",
+                peer_test_manifest(&[(
+                    "5.0.0",
+                    &[("terser-plugin", "1.0.0")],
+                    &[("react", ">=18", false)],
+                )]),
+            ),
+            (
+                "terser-plugin",
+                peer_test_manifest(&[("1.0.0", &[], &[("webpack", "^5.0.0", false)])]),
+            ),
+            (
+                "other",
+                peer_test_manifest(&[("1.0.0", &[("webpack", "5.0.0")], &[])]),
+            ),
+            (
+                "legacy",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "18.3.1"),
+                        ("webpack", "5.0.0"),
+                        ("other", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+    let wp_count = res_diamond
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "webpack")
+        .count();
+    let terser_count = res_diamond
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "terser-plugin")
+        .count();
+    assert_eq!(
+        wp_count, 2,
+        "diamond legacy -> webpack & other -> webpack must collapse to 1 legacy webpack (+1 root)"
+    );
+    assert_eq!(
+        terser_count, 2,
+        "diamond terser-plugin must collapse to 1 legacy copy (+1 root)"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn root_self_provides_peer_yields_to_nearer_ancestor_during_context_split() {
+    let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("host-lib"),
+        peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+    );
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("consumer"),
+        peer_test_manifest(&[("1.0.0", &[], &[("host-lib", ">=1.0.0", false)])]),
+    );
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("wrapper-v1"),
+        peer_test_manifest(&[(
+            "1.0.0",
+            &[("host-lib", "1.0.0"), ("consumer", "1.0.0")],
+            &[],
+        )]),
+    );
+    shared_cache.insert(
+        CanonicalKey::from_dep_name("wrapper-v2"),
+        peer_test_manifest(&[(
+            "1.0.0",
+            &[("host-lib", "2.0.0"), ("consumer", "1.0.0")],
+            &[],
+        )]),
+    );
+    let roots = crate::RootDependencies::required(HashMap::from([
+        ("consumer".to_string(), "1.0.0".to_string()),
+        ("wrapper-v1".to_string(), "1.0.0".to_string()),
+        ("wrapper-v2".to_string(), "1.0.0".to_string()),
+    ]))
+    .with_root_package("host-lib", NpmVersion::parse("1.0.0").unwrap());
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+    let result = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        client,
+        roots,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        shared_cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve with root self-providing peer and nearer ancestor provider");
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let w2 = by_id[&result.root_resolutions["wrapper-v2"].target];
+    let w2_consumer = by_id[&w2.dependency_targets["consumer"]];
+    assert_eq!(
+        w2_consumer
+            .peer_targets
+            .get("host-lib")
+            .map(|id| by_id[id].version.to_string())
+            .as_deref(),
+        Some("2.0.0"),
+        "nearer ancestor host-lib@2.0.0 must take precedence over root self-provided host-lib@1.0.0"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn all_overridden_distinct_scoped_overrides_and_aliased_own_peer_and_optional_ambient_guard()
+{
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+
+    // Part A: All consumers of `core-peer` are overridden to two distinct ranges
+    // (`c1`/`c2` -> `2.0.0`, `plugin` -> `1.0.0`) with no normal required consumer.
+    let cache_a: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache_a.insert(
+        CanonicalKey::from_dep_name("core-peer"),
+        peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+    );
+    cache_a.insert(
+        CanonicalKey::from_dep_name("c1"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "*", false)])]),
+    );
+    cache_a.insert(
+        CanonicalKey::from_dep_name("c2"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "*", false)])]),
+    );
+    cache_a.insert(
+        CanonicalKey::from_dep_name("plugin"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "*", false)])]),
+    );
+    let overrides_a = OverrideSet::parse(
+        &HashMap::from([
+            ("c1>core-peer".to_string(), "2.0.0".to_string()),
+            ("c2>core-peer".to_string(), "2.0.0".to_string()),
+            ("plugin>core-peer".to_string(), "1.0.0".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let res_a = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([
+            ("c1".to_string(), "1.0.0".to_string()),
+            ("c2".to_string(), "1.0.0".to_string()),
+            ("plugin".to_string(), "1.0.0".to_string()),
+        ]),
+        overrides_a,
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache_a,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve all-overridden distinct scoped overrides");
+    let by_id_a: HashMap<_, _> = res_a
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    assert_eq!(
+        by_id_a[&by_id_a[&res_a.root_resolutions["c1"].target].peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "2.0.0"
+    );
+    assert_eq!(
+        by_id_a[&by_id_a[&res_a.root_resolutions["c2"].target].peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "2.0.0"
+    );
+    assert_eq!(
+        by_id_a[&by_id_a[&res_a.root_resolutions["plugin"].target].peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "1.0.0"
+    );
+    assert!(res_a.peer_conflicts.is_empty());
+
+    // Part B: Aliased own required peer `"my-react": "npm:react@^18"` must NOT
+    // populate canonical `ambient_peer_providers` / `provided_peers` for `react`,
+    // so a downstream peer consumer needing `react@^19` gets `19.1.0` cleanly.
+    let cache_b: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache_b.insert(
+        CanonicalKey::from_dep_name("react"),
+        peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+    );
+    cache_b.insert(
+        CanonicalKey::from_dep_name("wrapper"),
+        peer_test_manifest(&[("1.0.0", &[], &[("modern-plugin", "^1.0.0", false)])]),
+    );
+    cache_b.insert(
+        CanonicalKey::from_dep_name("modern-plugin"),
+        peer_test_manifest(&[("1.0.0", &[], &[("react", "^19.0.0", false)])]),
+    );
+    let roots_b = crate::RootDependencies::required(HashMap::from([(
+        "wrapper".to_string(),
+        "1.0.0".to_string(),
+    )]))
+    .with_own_peers(std::collections::BTreeMap::from([(
+        "my-react".to_string(),
+        vec!["npm:react@^18.0.0".to_string()],
+    )]));
+    let res_b = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        Arc::clone(&client),
+        roots_b,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache_b,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve aliased own peer alongside downstream canonical react@^19");
+    assert_eq!(res_b.root_resolutions["my-react"].version, "18.3.1");
+    assert_eq!(res_b.root_resolutions["react"].version, "19.1.0");
+    assert!(
+        res_b.peer_conflicts.is_empty(),
+        "aliased own peer my-react must not pollute canonical react ambient provider: {:?}",
+        res_b.peer_conflicts
+    );
+
+    // Part C: Optional-only peer group with an established ambient singleton binds
+    // via the ambient singleton guard cleanly without bypassing it vacuously.
+    let cache_c: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache_c.insert(
+        CanonicalKey::from_dep_name("core-peer"),
+        peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+    );
+    cache_c.insert(
+        CanonicalKey::from_dep_name("starter"),
+        peer_test_manifest(&[(
+            "1.0.0",
+            &[],
+            &[("core-peer", "^1.0.0", false), ("later", "^1.0.0", false)],
+        )]),
+    );
+    cache_c.insert(
+        CanonicalKey::from_dep_name("later"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "^1.0.0", true)])]),
+    );
+    let res_c = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        HashMap::from([("starter".to_string(), "1.0.0".to_string())]),
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache_c,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve optional-only peer group after ambient singleton");
+    let by_id_c: HashMap<_, _> = res_c
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let later = res_c
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "later")
+        .unwrap();
+    assert_eq!(
+        by_id_c[&later.peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "1.0.0"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn nested_provider_context_replaces_outer_clone_and_external_cycle_provider_terminates() {
+    // Part A: `root(react@18) -> host17(react@17, react-dom, mid(react@18, react-dom, consumer(peer: react-dom)))`.
+    // `mid`'s own `react-dom` (specialized back to react@18) must replace `host17`'s
+    // cloned `react-dom` (react@17) in `mid`'s child context so `consumer` gets react@18.
+    let res_a = resolve_cached_graph(
+        &[("react", "18.3.1"), ("host17", "1.0.0")],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("17.0.2", &[], &[]), ("18.3.1", &[], &[])]),
+            ),
+            (
+                "react-dom",
+                peer_test_manifest(&[("1.0.0", &[], &[("react", ">=17", false)])]),
+            ),
+            (
+                "consumer",
+                peer_test_manifest(&[("1.0.0", &[], &[("react-dom", "^1.0.0", false)])]),
+            ),
+            (
+                "mid",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "18.3.1"),
+                        ("react-dom", "1.0.0"),
+                        ("consumer", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+            (
+                "host17",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "17.0.2"),
+                        ("react-dom", "1.0.0"),
+                        ("mid", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+    let by_id_a: HashMap<_, _> = res_a
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let host17 = by_id_a[&res_a.root_resolutions["host17"].target];
+    let host17_rdom = by_id_a[&host17.dependency_targets["react-dom"]];
+    let mid = by_id_a[&host17.dependency_targets["mid"]];
+    let mid_rdom = by_id_a[&mid.dependency_targets["react-dom"]];
+    let mid_consumer = by_id_a[&mid.dependency_targets["consumer"]];
+    assert_eq!(
+        by_id_a[&host17_rdom.peer_targets["react"]]
+            .version
+            .to_string(),
+        "17.0.2"
+    );
+    assert_eq!(
+        by_id_a[&mid_rdom.peer_targets["react"]].version.to_string(),
+        "18.3.1"
+    );
+    assert_eq!(
+        mid_consumer.peer_targets["react-dom"], mid_rdom.resolution_id,
+        "consumer under mid must bind to mid's react-dom (react@18), not host17's outer clone"
+    );
+
+    // Part B: Nested mutual peer pair `peer-a` (`react >=17`, `peer-b`) & `peer-b` (`peer-a`)
+    // under `host17(react@17) -> mid(react@18)`.
+    let res_b = resolve_cached_graph(
+        &[("react", "18.3.1"), ("host17", "1.0.0")],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("17.0.2", &[], &[]), ("18.3.1", &[], &[])]),
+            ),
+            (
+                "peer-a",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[],
+                    &[("react", ">=17", false), ("peer-b", "^1.0.0", false)],
+                )]),
+            ),
+            (
+                "peer-b",
+                peer_test_manifest(&[("1.0.0", &[], &[("peer-a", "^1.0.0", false)])]),
+            ),
+            (
+                "mid",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "18.3.1"),
+                        ("peer-a", "1.0.0"),
+                        ("peer-b", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+            (
+                "host17",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "17.0.2"),
+                        ("peer-a", "1.0.0"),
+                        ("peer-b", "1.0.0"),
+                        ("mid", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+    let by_id_b: HashMap<_, _> = res_b
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let b_host17 = by_id_b[&res_b.root_resolutions["host17"].target];
+    let b_mid = by_id_b[&b_host17.dependency_targets["mid"]];
+    let b_mid_a = by_id_b[&b_mid.dependency_targets["peer-a"]];
+    let b_mid_b = by_id_b[&b_mid.dependency_targets["peer-b"]];
+    assert_eq!(
+        by_id_b[&b_mid_a.peer_targets["react"]].version.to_string(),
+        "18.3.1"
+    );
+    assert_eq!(
+        b_mid_b.peer_targets["peer-a"], b_mid_a.resolution_id,
+        "mid's peer-b must bind to mid's peer-a (react@18)"
+    );
+    assert_eq!(b_mid_a.peer_targets["peer-b"], b_mid_b.resolution_id);
+
+    // Part C: 3-level nesting `root(react@19) -> outer(react@18, redux) -> inner(react@17, redux, toolkit)`.
+    let res_c = resolve_cached_graph(
+        &[("react", "19.1.0"), ("outer", "1.0.0")],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[
+                    ("17.0.2", &[], &[]),
+                    ("18.3.1", &[], &[]),
+                    ("19.1.0", &[], &[]),
+                ]),
+            ),
+            (
+                "redux",
+                peer_test_manifest(&[("1.0.0", &[], &[("react", ">=17", false)])]),
+            ),
+            (
+                "toolkit",
+                peer_test_manifest(&[("1.0.0", &[], &[("redux", "^1.0.0", false)])]),
+            ),
+            (
+                "inner",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[
+                        ("react", "17.0.2"),
+                        ("redux", "1.0.0"),
+                        ("toolkit", "1.0.0"),
+                    ],
+                    &[],
+                )]),
+            ),
+            (
+                "outer",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("react", "18.3.1"), ("redux", "1.0.0"), ("inner", "1.0.0")],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+    let by_id_c: HashMap<_, _> = res_c
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let outer = by_id_c[&res_c.root_resolutions["outer"].target];
+    let inner = by_id_c[&outer.dependency_targets["inner"]];
+    let inner_redux = by_id_c[&inner.dependency_targets["redux"]];
+    let inner_toolkit = by_id_c[&inner.dependency_targets["toolkit"]];
+    assert_eq!(
+        by_id_c[&inner_redux.peer_targets["react"]]
+            .version
+            .to_string(),
+        "17.0.2"
+    );
+    assert_eq!(
+        inner_toolkit.peer_targets["redux"], inner_redux.resolution_id,
+        "inner's toolkit must bind to inner's redux (react@17), not outer's redux (react@18)"
+    );
+
+    // Part D: Dependency cycle `cyc-a -> {cyc-b, cyc-c}`, `cyc-b -> cyc-a` where
+    // `cyc-c` is outside the SCC (`cyc-b` peers `cyc-c`, `cyc-c` peers `cyc-a`),
+    // alongside another version `cyc-a@2.0.0`. Must terminate cleanly with zero clone-cap conflict.
+    let res_d = resolve_cached_graph(
+        &[("cyc-a", "1.0.0"), ("other", "1.0.0")],
+        &[
+            (
+                "cyc-a",
+                peer_test_manifest(&[
+                    ("1.0.0", &[("cyc-b", "1.0.0"), ("cyc-c", "1.0.0")], &[]),
+                    ("2.0.0", &[("cyc-c", "1.0.0")], &[]),
+                ]),
+            ),
+            (
+                "cyc-b",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("cyc-a", "1.0.0")],
+                    &[("cyc-c", "^1.0.0", false)],
+                )]),
+            ),
+            (
+                "cyc-c",
+                peer_test_manifest(&[("1.0.0", &[], &[("cyc-a", ">=1.0.0", false)])]),
+            ),
+            (
+                "other",
+                peer_test_manifest(&[("1.0.0", &[("cyc-a", "2.0.0")], &[])]),
+            ),
+        ],
+    )
+    .await;
+    assert!(
+        res_d.packages.len() <= 12,
+        "cycle with external peered child must terminate cleanly without clone explosion (got {} packages)",
+        res_d.packages.len()
+    );
+    assert!(
+        res_d.peer_conflicts.is_empty(),
+        "cycle with external peered child must not hit clone cap: {:?}",
+        res_d.peer_conflicts
+    );
+    let by_id_d: HashMap<_, _> = res_d
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let d_a1 = by_id_d[&res_d.root_resolutions["cyc-a"].target];
+    let d_b1 = by_id_d[&d_a1.dependency_targets["cyc-b"]];
+    let d_c1 = by_id_d[&d_a1.dependency_targets["cyc-c"]];
+    assert_eq!(
+        by_id_d[&d_c1.peer_targets["cyc-a"]].version.to_string(),
+        "1.0.0"
+    );
+    assert_eq!(d_b1.peer_targets["cyc-c"], d_c1.resolution_id);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn mixed_aliased_own_peer_and_cross_pass_scoped_override_root_ownership() {
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+
+    // Part A: Own aliased required peer `"my-react": "npm:react@^18"` alongside a
+    // direct plugin requiring canonical `react@^19` in the SAME peer-drain pass.
+    let cache_a: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache_a.insert(
+        CanonicalKey::from_dep_name("react"),
+        peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]),
+    );
+    cache_a.insert(
+        CanonicalKey::from_dep_name("modern-plugin"),
+        peer_test_manifest(&[("1.0.0", &[], &[("react", "^19.0.0", false)])]),
+    );
+    let roots_a = crate::RootDependencies::required(HashMap::from([(
+        "modern-plugin".to_string(),
+        "1.0.0".to_string(),
+    )]))
+    .with_own_peers(std::collections::BTreeMap::from([(
+        "my-react".to_string(),
+        vec!["npm:react@^18.0.0".to_string()],
+    )]));
+    let res_a = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        Arc::clone(&client),
+        roots_a,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache_a,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve mixed aliased own peer and direct canonical peer consumer");
+    let by_id_a: HashMap<_, _> = res_a
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    assert_eq!(res_a.root_resolutions["my-react"].version, "18.3.1");
+    assert_eq!(res_a.root_resolutions["react"].version, "19.1.0");
+    assert_eq!(
+        res_a.root_aliases.get("my-react").map(String::as_str),
+        Some("react")
+    );
+    let plugin_a = by_id_a[&res_a.root_resolutions["modern-plugin"].target];
+    assert_eq!(
+        by_id_a[&plugin_a.peer_targets["react"]].version.to_string(),
+        "19.1.0"
+    );
+    assert!(
+        res_a.peer_conflicts.is_empty(),
+        "aliased own peer must not conflict with canonical react peer consumer: {:?}",
+        res_a.peer_conflicts
+    );
+
+    // Part B: Cross-pass scoped override root reclamation — Pass 1 resolves
+    // `starter>core-peer = 1.0.0`; Pass 2 discovers `later` with normal required
+    // peer `core-peer@^2.0.0`. Normal 2.0.0 must reclaim root slot `core-peer`.
+    let cache_b: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache_b.insert(
+        CanonicalKey::from_dep_name("core-peer"),
+        peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+    );
+    cache_b.insert(
+        CanonicalKey::from_dep_name("starter"),
+        peer_test_manifest(&[(
+            "1.0.0",
+            &[],
+            &[("core-peer", "^2.0.0", false), ("later", "^1.0.0", false)],
+        )]),
+    );
+    cache_b.insert(
+        CanonicalKey::from_dep_name("later"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "^2.0.0", false)])]),
+    );
+    let overrides_b = OverrideSet::parse(
+        &HashMap::from([("starter>core-peer".to_string(), "1.0.0".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let res_b = resolve_greedy_fused_with_cache_options_and_policy(
+        Arc::clone(&client),
+        HashMap::from([("starter".to_string(), "1.0.0".to_string())]),
+        overrides_b,
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache_b,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve cross-pass scoped override followed by normal peer consumer");
+    let by_id_b: HashMap<_, _> = res_b
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let starter_b = by_id_b[&res_b.root_resolutions["starter"].target];
+    let later_b = res_b
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "later")
+        .unwrap();
+    assert_eq!(
+        by_id_b[&starter_b.peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "1.0.0"
+    );
+    assert_eq!(
+        by_id_b[&later_b.peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "2.0.0"
+    );
+    assert_eq!(
+        res_b.root_resolutions["core-peer"].version, "2.0.0",
+        "normal peer provider arriving in a later pass must reclaim the public root slot from an earlier scoped override"
+    );
+    assert!(res_b.peer_conflicts.is_empty());
+
+    // Part C: Cross-pass second scoped override (`starter>core-peer = 1.0.0` in pass 1,
+    // `later>core-peer = 2.0.0` in pass 2) keeps pass 1's root slot cleanly without
+    // claiming a second public root entry.
+    let cache_c: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache_c.insert(
+        CanonicalKey::from_dep_name("core-peer"),
+        peer_test_manifest(&[("1.0.0", &[], &[]), ("2.0.0", &[], &[])]),
+    );
+    cache_c.insert(
+        CanonicalKey::from_dep_name("starter"),
+        peer_test_manifest(&[(
+            "1.0.0",
+            &[],
+            &[("core-peer", "*", false), ("later", "^1.0.0", false)],
+        )]),
+    );
+    cache_c.insert(
+        CanonicalKey::from_dep_name("later"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "*", false)])]),
+    );
+    let overrides_c = OverrideSet::parse(
+        &HashMap::from([
+            ("starter>core-peer".to_string(), "1.0.0".to_string()),
+            ("later>core-peer".to_string(), "2.0.0".to_string()),
+        ]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let res_c = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        HashMap::from([("starter".to_string(), "1.0.0".to_string())]),
+        overrides_c,
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache_c,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve cross-pass distinct scoped overrides");
+    let by_id_c: HashMap<_, _> = res_c
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let starter_c = by_id_c[&res_c.root_resolutions["starter"].target];
+    let later_c = res_c
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "later")
+        .unwrap();
+    assert_eq!(
+        by_id_c[&starter_c.peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "1.0.0"
+    );
+    assert_eq!(
+        by_id_c[&later_c.peer_targets["core-peer"]]
+            .version
+            .to_string(),
+        "2.0.0"
+    );
+    assert_eq!(res_c.root_resolutions["core-peer"].version, "1.0.0");
+    assert!(res_c.peer_conflicts.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cycle_independent_provider_clone_stays_isolated_across_hosts_through_cyclic_scc() {
+    // Two hosts provide different React-specialized clones of `provider`
+    // (`react@18` vs `react@17`), and both reach `mid(react@17) -> cyc-a <-> cyc-b -> provider`,
+    // where `cyc-a` peers on `provider`, `cyc-b` depends on `provider`, and `provider`
+    // peers ONLY on `react` (independent of `{cyc-a, cyc-b}`).
+    // Cyclic-SCC normalization must NOT normalize `provider`, so `host18`'s `cyc-a`
+    // still receives `provider(react@18)` while `host17`'s `cyc-a` receives `provider(react@17)`.
+    let result = resolve_cached_graph(
+        &[("host18", "1.0.0"), ("host17", "1.0.0")],
+        &[
+            (
+                "react",
+                peer_test_manifest(&[("17.0.2", &[], &[]), ("18.3.1", &[], &[])]),
+            ),
+            (
+                "provider",
+                peer_test_manifest(&[("1.0.0", &[], &[("react", ">=17", false)])]),
+            ),
+            (
+                "cyc-a",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("cyc-b", "1.0.0")],
+                    &[("provider", "^1.0.0", false)],
+                )]),
+            ),
+            (
+                "cyc-b",
+                peer_test_manifest(&[("1.0.0", &[("cyc-a", "1.0.0"), ("provider", "1.0.0")], &[])]),
+            ),
+            (
+                "mid",
+                peer_test_manifest(&[("1.0.0", &[("react", "17.0.2"), ("cyc-a", "1.0.0")], &[])]),
+            ),
+            (
+                "host18",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("react", "18.3.1"), ("provider", "1.0.0"), ("mid", "1.0.0")],
+                    &[],
+                )]),
+            ),
+            (
+                "host17",
+                peer_test_manifest(&[(
+                    "1.0.0",
+                    &[("react", "17.0.2"), ("provider", "1.0.0"), ("mid", "1.0.0")],
+                    &[],
+                )]),
+            ),
+        ],
+    )
+    .await;
+
+    assert!(
+        result.peer_conflicts.is_empty(),
+        "must not hit clone cap: {:?}",
+        result.peer_conflicts
+    );
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let host18 = by_id[&result.root_resolutions["host18"].target];
+    let host18_mid = by_id[&host18.dependency_targets["mid"]];
+    let host18_a = by_id[&host18_mid.dependency_targets["cyc-a"]];
+    let host18_provider = by_id[&host18_a.peer_targets["provider"]];
+    assert_eq!(
+        by_id[&host18_provider.peer_targets["react"]]
+            .version
+            .to_string(),
+        "18.3.1",
+        "host18's cyc-a must bind to host18's provider(react@18), not collapse with host17's provider(react@17)"
+    );
+
+    let host17 = by_id[&result.root_resolutions["host17"].target];
+    let host17_mid = by_id[&host17.dependency_targets["mid"]];
+    let host17_a = by_id[&host17_mid.dependency_targets["cyc-a"]];
+    let host17_provider = by_id[&host17_a.peer_targets["provider"]];
+    assert_eq!(
+        by_id[&host17_provider.peer_targets["react"]]
+            .version
+            .to_string(),
+        "17.0.2",
+        "host17's cyc-a must bind to host17's provider(react@17)"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn local_override_scoped_peer_root_slot_is_demoted_by_later_normal_registry_peer() {
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+    let local_ver = NpmVersion::parse("1.0.0").unwrap();
+    let local_info = CachedPackageInfo::from_manifest_versions(
+        Some("1970-01-01T00:00:00.000Z".to_string()),
+        true,
+        false,
+        HashSet::new(),
+        HashSet::from([local_ver.clone()]),
+        true,
+        None,
+        vec![crate::provider::ManifestVersion {
+            version: local_ver,
+            dependencies: Vec::new(),
+            peer_dependencies: Vec::new(),
+            node_engine: None,
+            platform: None,
+            dist: Default::default(),
+        }],
+    );
+    let mut core_manifest = (*peer_test_manifest(&[("2.0.0", &[], &[])])).clone();
+    core_manifest.local_override_manifests = Some(Arc::new(local_info));
+
+    let cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache.insert(
+        CanonicalKey::from_dep_name("core-peer"),
+        Arc::new(core_manifest),
+    );
+    cache.insert(
+        CanonicalKey::from_dep_name("starter"),
+        peer_test_manifest(&[(
+            "1.0.0",
+            &[],
+            &[("core-peer", "^2.0.0", false), ("later", "^1.0.0", false)],
+        )]),
+    );
+    cache.insert(
+        CanonicalKey::from_dep_name("later"),
+        peer_test_manifest(&[("1.0.0", &[], &[("core-peer", "^2.0.0", false)])]),
+    );
+
+    let overrides = OverrideSet::parse(
+        &HashMap::from([(
+            "starter>core-peer".to_string(),
+            "local-override:1.0.0".to_string(),
+        )]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    let result = resolve_greedy_fused_with_cache_options_and_policy(
+        client,
+        HashMap::from([("starter".to_string(), "1.0.0".to_string())]),
+        overrides,
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve local-override scoped peer followed by normal registry peer");
+
+    let by_id: HashMap<_, _> = result
+        .packages
+        .iter()
+        .map(|p| (p.resolution_id, p))
+        .collect();
+    let starter = by_id[&result.root_resolutions["starter"].target];
+    let later = result
+        .packages
+        .iter()
+        .find(|p| p.package.canonical_name() == "later")
+        .unwrap();
+    let starter_core_id = starter.peer_targets["core-peer"];
+    let later_core_id = later.peer_targets["core-peer"];
+    assert_eq!(by_id[&starter_core_id].version.to_string(), "1.0.0");
+    assert!(
+        result.local_override_nodes.contains(&starter_core_id),
+        "starter's core-peer must be the local override node"
+    );
+    assert_eq!(by_id[&later_core_id].version.to_string(), "2.0.0");
+    assert!(
+        !result.local_override_nodes.contains(&later_core_id),
+        "later's core-peer must be the registry node"
+    );
+    assert_eq!(
+        result.root_resolutions["core-peer"].version, "2.0.0",
+        "normal registry peer arriving in a later pass must demote and replace a local-override scoped peer root slot"
+    );
+    assert!(
+        !result
+            .local_override_nodes
+            .contains(&result.root_resolutions["core-peer"].target),
+        "public root resolution for core-peer must point to the normal registry node"
+    );
+    assert!(result.peer_conflicts.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn aliased_own_peer_alongside_deferring_canonical_peer_synthesizes_once() {
+    // Root has aliased own required peer `"my-dom": "npm:rx-dom@^18.0.0"`,
+    // direct `plugin-a` requiring canonical `rx-dom@^19.0.0`, and direct
+    // `plugin-b` requiring `z-core@^19.0.0`. Because `"rx-dom" < "z-core"`,
+    // `rx-dom` is popped FIRST while `z-core` is still in `in_queue`, so
+    // `rx-dom`'s canonical subgroup returns `DeferToLaterInPass`. The aliased
+    // own peer `my-dom` must be synthesized exactly once and never duplicated.
+    let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+    let z_core_manifest = peer_test_manifest(&[("18.3.1", &[], &[]), ("19.1.0", &[], &[])]);
+    let rx_dom_manifest = peer_test_manifest(&[
+        ("18.3.1", &[], &[("z-core", "^18.0.0", false)]),
+        ("19.1.0", &[], &[("z-core", "^19.0.0", false)]),
+    ]);
+
+    // Direct single-pass drain assertion: verify `drain_peer_requirements_one_pass`
+    // emits exactly ONE synthesized edge for `my-dom` even when canonical `rx-dom`
+    // defers behind `z-core` in the same pass.
+    let mut state = super::state::ResolveState::new(HashMap::new(), OverrideSet::empty());
+    state.nodes.push(super::state::ResolvedNodeBuilder {
+        canonical: CanonicalKey::Root,
+        version: NpmVersion::new(0, 0, 0),
+        optional: false,
+        self_platform_compatible: true,
+        host_materializable: true,
+        deferred_selected_event: None,
+        children: Vec::new(),
+    });
+    state.nodes.push(super::state::ResolvedNodeBuilder {
+        canonical: CanonicalKey::from_dep_name("plugin-a"),
+        version: NpmVersion::new(1, 0, 0),
+        optional: false,
+        self_platform_compatible: true,
+        host_materializable: true,
+        deferred_selected_event: None,
+        children: Vec::new(),
+    });
+    state.nodes.push(super::state::ResolvedNodeBuilder {
+        canonical: CanonicalKey::from_dep_name("plugin-b"),
+        version: NpmVersion::new(1, 0, 0),
+        optional: false,
+        self_platform_compatible: true,
+        host_materializable: true,
+        deferred_selected_event: None,
+        children: Vec::new(),
+    });
+    state.peer_requirements.push(super::types::PeerRequirement {
+        consumer: 0,
+        peer_name: "my-dom".to_string(),
+        canonical: CanonicalKey::from_dep_name("rx-dom"),
+        range: NpmRange::parse_registry_spec("^18.0.0").unwrap(),
+        optional: false,
+        range_overridden: false,
+        from_local_override: false,
+    });
+    state.peer_requirements.push(super::types::PeerRequirement {
+        consumer: 1,
+        peer_name: "rx-dom".to_string(),
+        canonical: CanonicalKey::from_dep_name("rx-dom"),
+        range: NpmRange::parse_registry_spec("^19.0.0").unwrap(),
+        optional: false,
+        range_overridden: false,
+        from_local_override: false,
+    });
+    state.peer_requirements.push(super::types::PeerRequirement {
+        consumer: 2,
+        peer_name: "z-core".to_string(),
+        canonical: CanonicalKey::from_dep_name("z-core"),
+        range: NpmRange::parse_registry_spec("^19.0.0").unwrap(),
+        optional: false,
+        range_overridden: false,
+        from_local_override: false,
+    });
+    let z_core_for_fetch = Arc::clone(&z_core_manifest);
+    let rx_dom_for_fetch = Arc::clone(&rx_dom_manifest);
+    let synthesized = super::peer::drain_peer_requirements_one_pass(
+        &mut state,
+        true,
+        move |canonical: CanonicalKey| {
+            let z = Arc::clone(&z_core_for_fetch);
+            let d = Arc::clone(&rx_dom_for_fetch);
+            async move {
+                match canonical.as_canonical_cow().as_ref() {
+                    "z-core" => Ok(z),
+                    "rx-dom" => Ok(d),
+                    other => panic!("unexpected peer fetch: {other}"),
+                }
+            }
+        },
+    )
+    .await
+    .expect("drain peer requirements one pass");
+    assert_eq!(
+        synthesized
+            .iter()
+            .filter(|e| e.local_name == "my-dom")
+            .count(),
+        1,
+        "aliased own peer my-dom must be synthesized exactly once when canonical rx-dom defers: {synthesized:?}"
+    );
+    assert_eq!(
+        synthesized
+            .iter()
+            .filter(|e| e.local_name == "rx-dom")
+            .count(),
+        1,
+        "canonical rx-dom must be synthesized once after deferral: {synthesized:?}"
+    );
+
+    // End-to-end fused resolution assertion.
+    let cache: SharedCache = Arc::new(dashmap::DashMap::new());
+    cache.insert(CanonicalKey::from_dep_name("z-core"), z_core_manifest);
+    cache.insert(CanonicalKey::from_dep_name("rx-dom"), rx_dom_manifest);
+    cache.insert(
+        CanonicalKey::from_dep_name("plugin-a"),
+        peer_test_manifest(&[("1.0.0", &[], &[("rx-dom", "^19.0.0", false)])]),
+    );
+    cache.insert(
+        CanonicalKey::from_dep_name("plugin-b"),
+        peer_test_manifest(&[("1.0.0", &[], &[("z-core", "^19.0.0", false)])]),
+    );
+
+    let roots = crate::RootDependencies::required(HashMap::from([
+        ("plugin-a".to_string(), "1.0.0".to_string()),
+        ("plugin-b".to_string(), "1.0.0".to_string()),
+    ]))
+    .with_own_peers(std::collections::BTreeMap::from([(
+        "my-dom".to_string(),
+        vec!["npm:rx-dom@^18.0.0".to_string()],
+    )]));
+
+    let result = resolve_greedy_fused_with_cache_options_and_policy_roots(
+        client,
+        roots,
+        OverrideSet::empty(),
+        RouteTable::from_mode_only(RouteMode::Direct),
+        16,
+        None,
+        cache,
+        true,
+        true,
+        ResolverPolicy::default(),
+    )
+    .await
+    .expect("resolve aliased own peer alongside deferring canonical peer");
+
+    assert_eq!(result.root_resolutions["my-dom"].version, "18.3.1");
+    assert_eq!(result.root_resolutions["rx-dom"].version, "19.1.0");
+    assert_eq!(result.root_resolutions["z-core"].version, "19.1.0");
+    assert_eq!(
+        result
+            .ambient_peer_installs
+            .iter()
+            .filter(|n| n.as_str() == "my-dom")
+            .count(),
+        1,
+        "aliased own peer my-dom must be recorded exactly once in ambient_peer_installs"
+    );
+    let dom_18_count = result
+        .packages
+        .iter()
+        .filter(|p| p.package.canonical_name() == "rx-dom" && p.version.to_string() == "18.3.1")
+        .count();
+    assert_eq!(
+        dom_18_count, 1,
+        "aliased own peer rx-dom@18.3.1 must not be synthesized twice when canonical rx-dom defers"
     );
 }

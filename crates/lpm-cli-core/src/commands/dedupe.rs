@@ -221,10 +221,12 @@ fn lockfile_matches_current_manifests(
         };
         if !crate::commands::install::importer_matches_manifest_preflight(
             ".",
+            &ws.root,
             &ws.root_package,
             &ws.root_package,
             Some(ws),
             root_locked,
+            lockfile.metadata.scoped_peers || root_locked.scoped_peers,
             global_auto_install_peers,
             mode_base.root_resolution_mode(),
         ) {
@@ -252,10 +254,12 @@ fn lockfile_matches_current_manifests(
             };
             if !crate::commands::install::importer_matches_manifest_preflight(
                 &importer,
+                &member.path,
                 &member.package,
                 &ws.root_package,
                 Some(ws),
                 locked,
+                lockfile.metadata.scoped_peers || locked.scoped_peers,
                 global_auto_install_peers,
                 member_mode,
             ) {
@@ -286,10 +290,12 @@ fn lockfile_matches_current_manifests(
         lockfile.importers.len() == 1
             && crate::commands::install::importer_matches_manifest_preflight(
                 ".",
+                project_dir,
                 pkg,
                 pkg,
                 None,
                 locked,
+                lockfile.metadata.scoped_peers || locked.scoped_peers,
                 global_auto_install_peers,
                 resolution_mode,
             )

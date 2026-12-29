@@ -5538,3 +5538,225 @@ async fn missing_locked_version_json_error_contract() {
     }
     "###);
 }
+
+#[tokio::test]
+async fn install_json_reports_auto_installed_peer_conflict_and_own_missing_peer_contract() {
+    let mock = MockRegistry::start().await;
+    let core_1 = support::mock_registry::make_tarball_with_files(
+        "mini-core",
+        "1.5.0",
+        &[(
+            "index.js",
+            b"module.exports = { version: '1.5.0' };\n".as_slice(),
+        )],
+    );
+    let core_2 = support::mock_registry::make_tarball_with_files(
+        "mini-core",
+        "2.3.0",
+        &[(
+            "index.js",
+            b"module.exports = { version: '2.3.0' };\n".as_slice(),
+        )],
+    );
+    let core_meta = serde_json::json!({
+        "name": "mini-core",
+        "dist-tags": { "latest": "2.3.0" },
+        "versions": {
+            "1.5.0": {
+                "name": "mini-core",
+                "version": "1.5.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}/tarballs/mini-core/-/mini-core-1.5.0.tgz", mock.url()),
+                    "integrity": support::mock_registry::compute_integrity(&core_1)
+                }
+            },
+            "2.3.0": {
+                "name": "mini-core",
+                "version": "2.3.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}/tarballs/mini-core/-/mini-core-2.3.0.tgz", mock.url()),
+                    "integrity": support::mock_registry::compute_integrity(&core_2)
+                }
+            }
+        }
+    });
+    mock.with_package_metadata_and_tarballs(
+        "mini-core",
+        core_meta,
+        &[("1.5.0", core_1), ("2.3.0", core_2)],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "consumer-v1",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "mini-core": "^1.0.0" }
+        }),
+        &[("index.js", b"module.exports = {};\n".as_slice())],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "consumer-v2",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "mini-core": "^2.0.0" }
+        }),
+        &[("index.js", b"module.exports = {};\n".as_slice())],
+    )
+    .await;
+
+    // 1. Warn-only install reports peer_issues.conflicts in JSON.
+    let conflict_project = TempProject::empty(
+        r#"{
+            "name": "peer-conflict-json",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-v1": "1.0.0",
+                "consumer-v2": "1.0.0"
+            }
+        }"#,
+    );
+    let warn_out = lpm_with_registry(&conflict_project, &mock.url())
+        .args([
+            "install",
+            "--json",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run warn-only install --json");
+    assert!(
+        warn_out.status.success(),
+        "warn-only install must succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warn_out.stdout),
+        String::from_utf8_lossy(&warn_out.stderr)
+    );
+    let warn_json = parse_json_output(&warn_out.stdout);
+    assert_eq!(warn_json["success"], true);
+    assert_eq!(warn_json["peer_issues"]["conflicts_count"], 1);
+    assert_eq!(warn_json["peer_issues"]["bad_count"], 1);
+    assert_eq!(warn_json["peer_issues"]["missing_count"], 0);
+    insta::assert_json_snapshot!(warn_json["peer_issues"], @r###"
+    {
+      "missing": [],
+      "bad": [
+        {
+          "type": "bad",
+          "package": "consumer-v1",
+          "version": "1.0.0",
+          "peer": "mini-core",
+          "required_range": "^1.0.0",
+          "resolved_version": "2.3.0"
+        }
+      ],
+      "conflicts": [
+        {
+          "canonical": "mini-core",
+          "chosen_version": "2.3.0",
+          "unsatisfied_consumers": [
+            {
+              "consumer": "consumer-v1",
+              "range": "^1.0.0"
+            }
+          ]
+        }
+      ],
+      "intersections": [],
+      "missing_count": 0,
+      "bad_count": 1,
+      "conflicts_count": 1,
+      "intersections_count": 0,
+      "total_count": 2
+    }
+    "###);
+
+    // 2. `--strict-peer-dependencies` fails with a structured JSON error envelope.
+    let strict_out = lpm_with_registry(&conflict_project, &mock.url())
+        .args([
+            "install",
+            "--json",
+            "--strict-peer-dependencies",
+            "--force",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run strict install --json");
+    assert!(
+        !strict_out.status.success(),
+        "strict-peer-dependencies must fail:\n{}",
+        String::from_utf8_lossy(&strict_out.stdout)
+    );
+    let strict_json = parse_json_output(&strict_out.stdout);
+    assert_eq!(strict_json["success"], false);
+    assert_eq!(strict_json["error_code"], "peer_dependency");
+    insta::assert_json_snapshot!(strict_json, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "peer dependency check failed: strict-peer-dependencies failed with 2 issue(s)\n- consumer-v1@1.0.0 requires peer mini-core (^1.0.0), but mini-core@2.3.0 was resolved\n- peer conflict: mini-core pinned to 2.3.0 but 1 unsatisfied consumer(s): consumer-v1 wants ^1.0.0",
+      "error_code": "peer_dependency"
+    }
+    "###);
+
+    // 3. Project with own required peerDependencies and autoInstallPeers=false reports missing own peer in JSON.
+    let own_peer_project = TempProject::empty(
+        r#"{
+            "name": "own-peer-json-lib",
+            "version": "1.0.0",
+            "peerDependencies": {
+                "mini-core": "^2.0.0"
+            },
+            "lpm": {
+                "autoInstallPeers": false
+            }
+        }"#,
+    );
+    let own_out = lpm_with_registry(&own_peer_project, &mock.url())
+        .args([
+            "install",
+            "--json",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run own-peer install --json");
+    assert!(
+        own_out.status.success(),
+        "warn-only install with autoInstallPeers=false must succeed:\n{}",
+        String::from_utf8_lossy(&own_out.stdout)
+    );
+    let own_json = parse_json_output(&own_out.stdout);
+    assert_eq!(own_json["success"], true);
+    assert_eq!(own_json["peer_issues"]["missing_count"], 1);
+    assert_eq!(own_json["peer_issues"]["conflicts_count"], 0);
+    insta::assert_json_snapshot!(own_json["peer_issues"], @r###"
+    {
+      "missing": [
+        {
+          "type": "missing",
+          "package": "own-peer-json-lib",
+          "version": "1.0.0",
+          "peer": "mini-core",
+          "required_range": "^2.0.0",
+          "resolved_version": null
+        }
+      ],
+      "bad": [],
+      "conflicts": [],
+      "intersections": [],
+      "missing_count": 1,
+      "bad_count": 0,
+      "conflicts_count": 0,
+      "intersections_count": 0,
+      "total_count": 1
+    }
+    "###);
+}

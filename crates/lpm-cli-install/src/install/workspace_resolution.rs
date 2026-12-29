@@ -1131,6 +1131,16 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                 )
             })
             .collect::<Vec<_>>();
+        let policy_allows_locked_donors: Vec<bool> = indices
+            .iter()
+            .map(|&index| {
+                let req = &requests[index];
+                !req.policy.has_time_cutoff()
+                    && !req.policy.requires_trust_history()
+                    && !req.policy.has_package_extensions()
+                    && req.overrides.is_empty()
+            })
+            .collect();
         let policies = indices
             .iter()
             .map(|index| std::mem::take(&mut requests[*index].policy))
@@ -1190,9 +1200,45 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
         .await;
         match resolved {
             Ok(lpm_resolver::WorkspaceResolveOutcome::Projected {
-                results: projected,
+                results: mut projected,
                 timing,
             }) => {
+                let ws_root_opt = super::workspace_materialization::current()
+                    .and_then(|m| m.workspace_root().map(Path::to_path_buf))
+                    .or_else(super::workspace_lockfile::active_workspace_root);
+                let policy_batch =
+                    super::setup::WorkspaceDedupePolicyBatch::load(ws_root_opt.as_deref());
+                let dedupe_eligible: Vec<bool> = indices
+                    .iter()
+                    .map(|&index| {
+                        let req = &requests[index];
+                        req.omit_policy_is_default
+                            && !req.has_patches
+                            && policy_batch.member_dedupe_eligible(&req.project_dir)
+                    })
+                    .collect();
+                let locked_donor_eligible: Vec<bool> = dedupe_eligible
+                    .iter()
+                    .zip(policy_allows_locked_donors.iter())
+                    .map(|(&elig, &policy_ok)| elig && policy_ok)
+                    .collect();
+                let exclude_dirs: Vec<&Path> = indices
+                    .iter()
+                    .map(|&index| requests[index].project_dir.as_path())
+                    .collect();
+                let first_req = &requests[indices[0]];
+                lpm_common::platform::scope_target_platform(group_target_platform, async {
+                    dedupe_projected_importers_with_locked_siblings(
+                        &mut projected,
+                        &dedupe_eligible,
+                        &locked_donor_eligible,
+                        ws_root_opt.as_deref(),
+                        &exclude_dirs,
+                        &first_req.route_table,
+                        first_req.client.as_ref(),
+                    );
+                })
+                .await;
                 let projected_count = projected.iter().filter(|result| result.is_some()).count();
                 if let Some(materialization) = super::workspace_materialization::current() {
                     let union_candidates =
@@ -1222,9 +1268,7 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
                             requests[index].omit_policy_is_default && !requests[index].has_patches
                         })
                         && let Some(ws_root) = materialization.workspace_root()
-                        && !crate::linker_config::resolve_effective_strict_hoist_for_project(
-                            ws_root,
-                        )
+                        && policy_batch.workspace_dedupe_enabled()
                     {
                         let importer_refs: Vec<(&Path, &lpm_resolver::ResolveResult)> = indices
                             .iter()
@@ -1311,6 +1355,348 @@ async fn resolve_submitted_workspace_unions(coordinator: &Arc<WorkspaceResolutio
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = results;
     union.ready.notify_waiters();
+}
+
+pub(super) fn dedupe_single_importer_against_locked_siblings(
+    result: &mut lpm_resolver::ResolveResult,
+    workspace_root: &Path,
+    project_dir: &Path,
+    route_table: &lpm_registry::RouteTable,
+    registry_client: &lpm_registry::RegistryClient,
+) {
+    let mut single = [Some(std::mem::replace(
+        result,
+        lpm_resolver::ResolveResult {
+            packages: Vec::new(),
+            cache: Arc::new(HashMap::new()),
+            applied_overrides: Vec::new(),
+            platform_skipped: 0,
+            root_aliases: HashMap::new(),
+            root_resolutions: HashMap::new(),
+            local_override_nodes: HashSet::new(),
+            ambient_peer_installs: Vec::new(),
+            removed_peers: HashSet::new(),
+            peer_conflicts: Vec::new(),
+            stage_timing: Default::default(),
+        },
+    ))];
+    dedupe_projected_importers_with_locked_siblings(
+        &mut single,
+        &[true],
+        &[true],
+        Some(workspace_root),
+        &[project_dir],
+        route_table,
+        registry_client,
+    );
+    if let Some(updated) = single[0].take() {
+        *result = updated;
+    }
+}
+
+fn importers_have_borrowable_optional_peers(
+    projected: &[Option<lpm_resolver::ResolveResult>],
+    eligible: &[bool],
+) -> bool {
+    projected.iter().zip(eligible.iter()).any(|(slot, &elig)| {
+        if !elig {
+            return false;
+        }
+        let Some(res) = slot.as_ref() else {
+            return false;
+        };
+        res.packages.iter().any(|pkg| {
+            let key = lpm_resolver::CanonicalKey::from(&pkg.package);
+            let ver = pkg.version.to_string();
+            res.cache
+                .get(&key)
+                .and_then(|info| info.peer_dependencies(&ver))
+                .is_some_and(|mut peers| {
+                    peers.any(|p| p.optional && !pkg.peer_targets.contains_key(p.name))
+                })
+        })
+    })
+}
+
+fn dedupe_projected_importers_with_locked_siblings(
+    projected: &mut [Option<lpm_resolver::ResolveResult>],
+    eligible: &[bool],
+    locked_donor_eligible: &[bool],
+    workspace_root: Option<&Path>,
+    exclude_dirs: &[&Path],
+    route_table: &lpm_registry::RouteTable,
+    registry_client: &lpm_registry::RegistryClient,
+) {
+    if !eligible.iter().any(|&e| e) {
+        return;
+    }
+    // Pre-check before reading or converting locked sibling rows: skip donor
+    // loading entirely when no locked-donor-eligible mutable target has an
+    // unbound optional peer that could possibly be borrowed.
+    let all_locked_eligible = eligible == locked_donor_eligible;
+    let can_borrow_live =
+        projected.len() >= 2 && importers_have_borrowable_optional_peers(projected, eligible);
+    if !all_locked_eligible && can_borrow_live {
+        lpm_resolver::dedupe_peer_dependents_across_importers(projected, eligible);
+    }
+    let can_borrow_locked =
+        importers_have_borrowable_optional_peers(projected, locked_donor_eligible);
+    let locked_donors = if can_borrow_locked {
+        workspace_root
+            .map(|ws_root| {
+                load_locked_workspace_sibling_donors(
+                    ws_root,
+                    exclude_dirs,
+                    route_table,
+                    registry_client,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if locked_donors.is_empty() {
+        if all_locked_eligible && can_borrow_live {
+            lpm_resolver::dedupe_peer_dependents_across_importers(projected, eligible);
+        }
+        return;
+    }
+    let mutable_count = projected.len();
+    let mut combined: Vec<Option<lpm_resolver::ResolveResult>> =
+        Vec::with_capacity(mutable_count + locked_donors.len());
+    let mut combined_eligible: Vec<bool> = Vec::with_capacity(mutable_count + locked_donors.len());
+    for (slot, &elig) in projected.iter_mut().zip(locked_donor_eligible.iter()) {
+        combined.push(slot.take());
+        combined_eligible.push(elig);
+    }
+    for donor in locked_donors {
+        combined.push(Some(donor));
+        combined_eligible.push(true);
+    }
+    lpm_resolver::dedupe_peer_dependents_across_importers_with_readonly_tail(
+        &mut combined,
+        &combined_eligible,
+        mutable_count,
+    );
+    for (slot, updated) in projected
+        .iter_mut()
+        .zip(combined.into_iter().take(mutable_count))
+    {
+        *slot = updated;
+    }
+}
+
+fn load_locked_workspace_sibling_donors(
+    workspace_root: &Path,
+    exclude_dirs: &[&Path],
+    route_table: &lpm_registry::RouteTable,
+    registry_client: &lpm_registry::RegistryClient,
+) -> Vec<lpm_resolver::ResolveResult> {
+    let lockfile_path = workspace_root.join(lpm_lockfile::LOCKFILE_NAME);
+    // Read the full workspace union lockfile directly (not `workspace_lockfile::
+    // read_full_shared`, which projects only the active single importer).
+    let Ok(lockfile) = lpm_lockfile::Lockfile::read_shared(&lockfile_path) else {
+        return Vec::new();
+    };
+    if !lockfile.has_workspace_projections() || lockfile.importers.is_empty() {
+        return Vec::new();
+    }
+    let canon_root =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let excluded_importers: HashSet<String> = exclude_dirs
+        .iter()
+        .filter_map(|dir| {
+            let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| (*dir).to_path_buf());
+            let rel = canon_dir
+                .strip_prefix(&canon_root)
+                .or_else(|_| dir.strip_prefix(workspace_root))
+                .ok()?;
+            let key = rel.to_string_lossy().replace('\\', "/");
+            Some(if key.is_empty() { ".".to_string() } else { key })
+        })
+        .collect();
+
+    // Verify locked siblings still belong to the active workspace so stale
+    // deleted importers never donate packages.
+    let active_importers: Option<HashSet<String>> =
+        crate::workspace_discovery_cache::discover_workspace(workspace_root)
+            .ok()
+            .flatten()
+            .map(|ws| {
+                let mut set = HashSet::with_capacity(ws.members.len() + 1);
+                set.insert(".".to_string());
+                for member in &ws.members {
+                    let canon_member =
+                        std::fs::canonicalize(&member.path).unwrap_or_else(|_| member.path.clone());
+                    if let Ok(rel) = canon_member
+                        .strip_prefix(&canon_root)
+                        .or_else(|_| member.path.strip_prefix(workspace_root))
+                    {
+                        let key = rel.to_string_lossy().replace('\\', "/");
+                        if !key.is_empty() {
+                            set.insert(key);
+                        }
+                    }
+                }
+                set
+            });
+
+    let mut donors = Vec::new();
+    for (importer_key, snapshot) in &lockfile.importers {
+        if excluded_importers.contains(importer_key)
+            || active_importers
+                .as_ref()
+                .is_some_and(|active| !active.contains(importer_key))
+            || snapshot.dedupe_peer_dependents == Some(false)
+            || !snapshot.removed_peers.is_empty()
+            || !snapshot.patches.is_empty()
+            || !snapshot.overrides.is_empty()
+            || !snapshot.pnpm_overrides.is_empty()
+            || !snapshot.lpm_overrides.is_empty()
+            || !snapshot.resolutions.is_empty()
+            || snapshot.package_extensions_fingerprint.is_some()
+            || snapshot.locked_packages.is_empty()
+        {
+            continue;
+        }
+        if let Some(donor) =
+            locked_importer_as_donor_result(&lockfile, snapshot, route_table, registry_client)
+        {
+            donors.push(donor);
+        }
+    }
+    donors
+}
+
+fn locked_importer_as_donor_result(
+    lockfile: &lpm_lockfile::Lockfile,
+    snapshot: &lpm_lockfile::ImporterSnapshot,
+    route_table: &lpm_registry::RouteTable,
+    registry_client: &lpm_registry::RegistryClient,
+) -> Option<lpm_resolver::ResolveResult> {
+    let mut rows: Vec<&lpm_lockfile::LockedPackage> =
+        Vec::with_capacity(snapshot.locked_packages.len());
+    let mut id_map: HashMap<lpm_common::PackageInstanceId, lpm_common::ResolutionNodeId> =
+        HashMap::with_capacity(snapshot.locked_packages.len());
+    for (idx, pkg_key) in snapshot.locked_packages.iter().enumerate() {
+        let lp = lockfile.workspace_packages.get(pkg_key)?;
+        // Only pure registry instances whose source matches the target's active
+        // registry route can safely donate closures across importers.
+        let src = lp.source.as_deref()?;
+        if !src.starts_with("registry+") {
+            return None;
+        }
+        let expected_url = super::source_resolution::registry_source_url_for(
+            &lp.name,
+            route_table,
+            registry_client,
+        );
+        if src != format!("registry+{expected_url}") {
+            return None;
+        }
+        let instance_id = lp.instance_id?;
+        rows.push(lp);
+        id_map.insert(
+            instance_id,
+            lpm_common::ResolutionNodeId::new((idx + 1) as u32),
+        );
+    }
+
+    let mut packages = Vec::with_capacity(rows.len());
+    for lp in rows {
+        let resolution_id = id_map[&lp.instance_id?];
+        let version = lpm_resolver::NpmVersion::parse(&lp.version).ok()?;
+        let package = if let Some(rest) = lp.name.strip_prefix("@lpm.dev/") {
+            let (owner, name) = rest.split_once('.')?;
+            lpm_resolver::ResolverPackage::Lpm {
+                owner: owner.to_string(),
+                name: name.to_string(),
+                context: None,
+            }
+        } else {
+            lpm_resolver::ResolverPackage::Npm {
+                name: lp.name.clone(),
+                context: None,
+            }
+        };
+        let dependencies: Vec<(String, String)> = lp
+            .dependencies
+            .iter()
+            .filter_map(|entry| {
+                let pos = entry.rfind('@')?;
+                Some((entry[..pos].to_string(), entry[pos + 1..].to_string()))
+            })
+            .collect();
+        let mut dep_targets = HashMap::with_capacity(lp.dependency_targets.len());
+        for (local, tid) in &lp.dependency_targets {
+            dep_targets.insert(local.clone(), *id_map.get(tid)?);
+        }
+        let mut peer_targets = HashMap::with_capacity(lp.peer_targets.len());
+        for (local, tid) in &lp.peer_targets {
+            peer_targets.insert(local.clone(), *id_map.get(tid)?);
+        }
+        let peers: Vec<lpm_common::PeerEdge> = lp
+            .peer_edges
+            .iter()
+            .map(|e| {
+                lpm_common::PeerEdge::registry(&e.local_name, &e.target_name, &e.target_version)
+                    .optional(e.optional)
+            })
+            .collect();
+        let aliases: HashMap<String, String> = lp
+            .alias_dependencies
+            .iter()
+            .map(|[l, t]| (l.clone(), t.clone()))
+            .collect();
+        let optional_dependencies: HashSet<String> =
+            lp.optional_dependencies.iter().cloned().collect();
+        let platform =
+            (!lp.os.is_empty() || !lp.cpu.is_empty() || !lp.libc.is_empty()).then(|| {
+                lpm_resolver::PlatformMeta {
+                    os: lp.os.clone(),
+                    cpu: lp.cpu.clone(),
+                    libc: lp.libc.clone(),
+                }
+            });
+        let signatures = super::manifest::install_registry_signatures(&lp.registry_signatures);
+        packages.push(
+            lpm_resolver::ResolvedPackage::from_parts(
+                resolution_id,
+                package,
+                version,
+                dependencies,
+                dep_targets,
+                optional_dependencies,
+                aliases,
+                peers,
+                peer_targets,
+                lp.tarball.clone(),
+                lp.integrity.clone(),
+                platform,
+                lp.node_engine.clone(),
+                lp.optional,
+            )
+            .with_locked_provenance(signatures, lp.registry_published_at.clone()),
+        );
+    }
+
+    Some(lpm_resolver::ResolveResult {
+        packages,
+        cache: Arc::new(HashMap::new()),
+        applied_overrides: Vec::new(),
+        platform_skipped: 0,
+        root_aliases: snapshot
+            .root_aliases
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+        root_resolutions: HashMap::new(),
+        local_override_nodes: HashSet::new(),
+        ambient_peer_installs: snapshot.ambient_peer_installs.clone(),
+        removed_peers: HashSet::new(),
+        peer_conflicts: Vec::new(),
+        stage_timing: Default::default(),
+    })
 }
 
 pub(super) fn finish_resolution() {

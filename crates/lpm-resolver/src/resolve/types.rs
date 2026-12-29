@@ -34,6 +34,13 @@ pub struct RootDependencies {
     /// Prevents peer auto-install from fetching a second copy of the package
     /// itself from the registry when a devDependency lists it in `peerDependencies`.
     pub(crate) root_package: Option<(String, NpmVersion)>,
+    /// Unshadowed required registry `peerDependencies` declared by the project
+    /// itself (or promoted from local `file:`/`directory+` sources). Keyed by
+    /// requested peer local name with all required ranges in deterministic order.
+    /// Seeded as consumer-0 peer requirements so they auto-install as ambient
+    /// peers (`is_direct = false`) when `auto_install_peers` is enabled and
+    /// surface as unmet-peer warnings when disabled.
+    pub(crate) own_peers: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 /// The importers behind a workspace union's synthetic roots.
@@ -56,6 +63,14 @@ impl RootDependencies {
 
     pub fn with_root_package(mut self, name: impl Into<String>, version: NpmVersion) -> Self {
         self.root_package = Some((name.into(), version));
+        self
+    }
+
+    pub fn with_own_peers(
+        mut self,
+        own_peers: std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Self {
+        self.own_peers = own_peers;
         self
     }
 
@@ -230,6 +245,12 @@ pub struct ResolvedPackageCore {
     pub node_engine: Option<String>,
     /// Release-age publish-time evidence determined during resolution.
     pub publish_time_evidence: crate::PublishTimeEvidence,
+    /// Registry `dist.signatures` preserved when a package row is borrowed
+    /// from a locked sibling importer without a live packument cache entry.
+    pub registry_signatures: Vec<lpm_registry::RegistrySignature>,
+    /// Registry publish timestamp preserved when a package row is borrowed
+    /// from a locked sibling importer without a live packument cache entry.
+    pub registry_published_at: Option<String>,
     /// Packument-level `modified` timestamp observed during resolution, used
     /// to reject stale cached release-time documents during hydration.
     pub packument_modified: Option<String>,
@@ -334,6 +355,8 @@ impl ResolvedPackage {
                 platform,
                 node_engine,
                 publish_time_evidence: crate::PublishTimeEvidence::MissingTimestamp,
+                registry_signatures: Vec::new(),
+                registry_published_at: None,
                 packument_modified: None,
             }),
             peers,
@@ -349,6 +372,17 @@ impl ResolvedPackage {
 
     pub fn with_packument_modified(mut self, modified: Option<String>) -> Self {
         Arc::make_mut(&mut self.shared).packument_modified = modified;
+        self
+    }
+
+    pub fn with_locked_provenance(
+        mut self,
+        signatures: Vec<lpm_registry::RegistrySignature>,
+        published_at: Option<String>,
+    ) -> Self {
+        let core = Arc::make_mut(&mut self.shared);
+        core.registry_signatures = signatures;
+        core.registry_published_at = published_at;
         self
     }
 }

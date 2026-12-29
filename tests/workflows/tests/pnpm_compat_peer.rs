@@ -1692,3 +1692,1082 @@ async fn a_members_plugin_takes_its_own_peer_rather_than_a_workspace_dependencys
         assert_eq!(root_rx(), "2.0.0", "{label}: frozen replay");
     }
 }
+
+#[tokio::test]
+async fn project_own_required_peer_dependencies_auto_install_and_respect_optional_meta_and_opt_out()
+{
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "peer-react",
+            "version": "18.3.1",
+            "main": "index.js"
+        }),
+        &[("index.js", b"module.exports = '18.3.1';\n".as_slice())],
+    )
+    .await;
+
+    // 1. Project with ONLY peerDependencies (no dependencies/devDependencies) auto-installs required peer.
+    let project = TempProject::empty(
+        r#"{
+            "name": "my-lib",
+            "version": "1.0.0",
+            "peerDependencies": {
+                "peer-react": "^18.0.0"
+            }
+        }"#,
+    );
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("run lpm install on peer-only project");
+    assert!(
+        out.status.success(),
+        "peer-only install must succeed\n{}",
+        output_text(&out)
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/peer-react/package.json")
+            .is_file(),
+        "own required peer must be auto-installed into node_modules"
+    );
+
+    // `lpm ci` must reproduce node_modules/peer-react from the lockfile.
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let ci = lpm_with_registry(&project, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run lpm ci on peer-only project");
+    assert!(
+        ci.status.success(),
+        "lpm ci must replay own required peer\n{}",
+        output_text(&ci)
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/peer-react/package.json")
+            .is_file(),
+        "lpm ci must keep own required peer linked"
+    );
+
+    // 1b. `--omit=optional` (both `lpm install` and `lpm ci`) must retain own required peers.
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let omit_opt_install = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--omit", "optional"])
+        .output()
+        .expect("run install --omit=optional");
+    assert!(
+        omit_opt_install.status.success(),
+        "{}",
+        output_text(&omit_opt_install)
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/peer-react/package.json")
+            .is_file(),
+        "lpm install --omit=optional must keep own required peer linked"
+    );
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let omit_opt_ci = lpm_with_registry(&project, &mock.url())
+        .args([
+            "ci",
+            "--omit",
+            "optional",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run ci --omit=optional");
+    assert!(
+        omit_opt_ci.status.success(),
+        "{}",
+        output_text(&omit_opt_ci)
+    );
+    assert!(
+        project
+            .path()
+            .join("node_modules/peer-react/package.json")
+            .is_file(),
+        "lpm ci --omit=optional must keep own required peer linked"
+    );
+
+    // 2. Flipping peerDependenciesMeta.peer-react.optional = true must fail --frozen-lockfile and uninstall on fresh install.
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "my-lib",
+            "version": "1.0.0",
+            "peerDependencies": {
+                "peer-react": "^18.0.0"
+            },
+            "peerDependenciesMeta": {
+                "peer-react": { "optional": true }
+            }
+        }"#,
+    );
+    let frozen = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .arg("--frozen-lockfile")
+        .output()
+        .expect("run frozen install after optional meta flip");
+    assert!(
+        !frozen.status.success(),
+        "flipping peerDependenciesMeta.optional must fail --frozen-lockfile\n{}",
+        output_text(&frozen)
+    );
+
+    let after_opt = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("run install after marking own peer optional");
+    assert!(after_opt.status.success(), "{}", output_text(&after_opt));
+    assert!(
+        !project.path().join("node_modules/peer-react").exists(),
+        "optional own peer must not be auto-installed"
+    );
+
+    // 3. With autoInstallPeers: false, missing own required peer is NOT installed, reported in JSON, and fails --strict-peer-dependencies.
+    let opt_out = TempProject::empty(
+        r#"{
+            "name": "my-strict-lib",
+            "version": "1.0.0",
+            "peerDependencies": {
+                "peer-react": "^18.0.0"
+            },
+            "lpm": {
+                "autoInstallPeers": false
+            }
+        }"#,
+    );
+    let opt_out_json = lpm_with_registry(&opt_out, &mock.url())
+        .args(INSTALL_ARGS)
+        .arg("--json")
+        .output()
+        .expect("run install with autoInstallPeers=false");
+    assert!(
+        opt_out_json.status.success(),
+        "warn-only install with autoInstallPeers=false must succeed\n{}",
+        output_text(&opt_out_json)
+    );
+    assert!(
+        !opt_out.path().join("node_modules/peer-react").exists(),
+        "autoInstallPeers=false must not install own required peer"
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&opt_out_json.stdout).expect("parse json output");
+    assert_eq!(
+        parsed["peer_issues"]["missing_count"],
+        serde_json::json!(1),
+        "missing own required peer must be reported in peer_issues: {parsed}"
+    );
+    assert_eq!(parsed["peer_issues"]["missing"][0]["peer"], "peer-react");
+
+    let strict = lpm_with_registry(&opt_out, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--strict-peer-dependencies", "--force"])
+        .output()
+        .expect("run strict peer check with autoInstallPeers=false");
+    assert!(
+        !strict.status.success(),
+        "strict-peer-dependencies must fail when own required peer is missing\n{}",
+        output_text(&strict)
+    );
+}
+
+#[tokio::test]
+async fn workspace_dedupes_runtime_optional_peer_dependents_by_default_and_honors_opt_out() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-react",
+            "version": "19.1.0",
+            "main": "index.js"
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { version: '19.1.0' };\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-react-dom",
+            "version": "19.1.0",
+            "main": "index.js",
+            "peerDependencies": { "mini-react": "^19.1.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { react: require('mini-react') };\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-router",
+            "version": "7.6.2",
+            "main": "index.js",
+            "peerDependencies": {
+                "mini-react": "^19.0.0",
+                "mini-react-dom": "^19.0.0"
+            },
+            "peerDependenciesMeta": {
+                "mini-react-dom": { "optional": true }
+            }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { token: Symbol('router-context') };\n".as_slice(),
+        )],
+    )
+    .await;
+
+    let make_workspace = |extra_root_npmrc: Option<&str>| {
+        let project = TempProject::empty(
+            r#"{
+                "name": "dedupe-ws",
+                "version": "1.0.0",
+                "private": true,
+                "workspaces": ["packages/*"]
+            }"#,
+        );
+        if let Some(npmrc) = extra_root_npmrc {
+            project.write_file(".npmrc", npmrc);
+        }
+        project.write_file(
+            "packages/lib/package.json",
+            r#"{
+                "name": "lib",
+                "version": "1.0.0",
+                "main": "index.js",
+                "peerDependencies": {
+                    "mini-react": "*",
+                    "mini-router": "^7.0.0"
+                },
+                "devDependencies": {
+                    "mini-react": "19.1.0",
+                    "mini-router": "7.6.2"
+                }
+            }"#,
+        );
+        project.write_file(
+            "packages/lib/index.js",
+            "module.exports = require('mini-router');\n",
+        );
+        project.write_file(
+            "packages/app/package.json",
+            r#"{
+                "name": "app",
+                "version": "1.0.0",
+                "dependencies": {
+                    "lib": "workspace:*",
+                    "mini-react": "19.1.0",
+                    "mini-react-dom": "19.1.0",
+                    "mini-router": "7.6.2"
+                }
+            }"#,
+        );
+        project.write_file(
+            "packages/app/check.js",
+            "const a = require('mini-router'); const b = require('lib'); console.log(a === b ? 'SAME' : 'SPLIT');\n",
+        );
+        project
+    };
+
+    // 1. Default (`dedupePeerDependents = true`): app and lib share ONE mini-router instance.
+    let ws = make_workspace(None);
+    let out = lpm_with_registry(&ws, &mock.url())
+        .args(INSTALL_ARGS)
+        .arg("--recursive")
+        .output()
+        .expect("run recursive install");
+    assert!(out.status.success(), "{}", output_text(&out));
+
+    let router_copies: Vec<String> = std::fs::read_dir(ws.path().join("node_modules/.lpm"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("mini-router@7.6.2+"))
+        .collect();
+    assert_eq!(
+        router_copies.len(),
+        1,
+        "default dedupePeerDependents must unify mini-router into 1 virtual store entry, got: {router_copies:?}"
+    );
+    let check_out = std::process::Command::new("node")
+        .current_dir(ws.path().join("packages/app"))
+        .arg("check.js")
+        .output()
+        .expect("run node check");
+    assert_eq!(
+        String::from_utf8_lossy(&check_out.stdout).trim(),
+        "SAME",
+        "app and lib must load the exact same mini-router module instance"
+    );
+    assert!(
+        !ws.path()
+            .join("packages/lib/node_modules/mini-react-dom")
+            .exists(),
+        "borrowed optional peer must not leak into lib's top-level node_modules"
+    );
+
+    // `lpm ci` must preserve the single unified copy deterministically.
+    std::fs::remove_dir_all(ws.path().join("node_modules")).unwrap();
+    let _ = std::fs::remove_dir_all(ws.path().join("packages/app/node_modules"));
+    let _ = std::fs::remove_dir_all(ws.path().join("packages/lib/node_modules"));
+    let ci = lpm_with_registry(&ws, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run lpm ci on deduped workspace");
+    assert!(ci.status.success(), "{}", output_text(&ci));
+    let ci_check = std::process::Command::new("node")
+        .current_dir(ws.path().join("packages/app"))
+        .arg("check.js")
+        .output()
+        .expect("run node check after ci");
+    assert_eq!(
+        String::from_utf8_lossy(&ci_check.stdout).trim(),
+        "SAME",
+        "lpm ci must keep app and lib on the exact same mini-router instance"
+    );
+
+    // 2. `.npmrc` `dedupe-peer-dependents=false` opts out and splits into two instances.
+    let ws_opt_out = make_workspace(Some("dedupe-peer-dependents=false\n"));
+    let out_opt = lpm_with_registry(&ws_opt_out, &mock.url())
+        .args(INSTALL_ARGS)
+        .arg("--recursive")
+        .output()
+        .expect("run recursive install with dedupe-peer-dependents=false");
+    assert!(out_opt.status.success(), "{}", output_text(&out_opt));
+    let opt_out_copies: Vec<String> =
+        std::fs::read_dir(ws_opt_out.path().join("node_modules/.lpm"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("mini-router@7.6.2+"))
+            .collect();
+    assert_eq!(
+        opt_out_copies.len(),
+        2,
+        "dedupe-peer-dependents=false must keep separate mini-router entries: {opt_out_copies:?}"
+    );
+}
+
+#[tokio::test]
+async fn peer_loads_project_and_ancestor_copy_instead_of_unrelated_newer_version() {
+    let mock = MockRegistry::start().await;
+    let react_18 = support::mock_registry::make_tarball_with_files(
+        "mini-react",
+        "18.3.1",
+        &[(
+            "index.js",
+            b"module.exports = { version: '18.3.1', id: Symbol('react-18') };\n".as_slice(),
+        )],
+    );
+    let react_19 = support::mock_registry::make_tarball_with_files(
+        "mini-react",
+        "19.1.0",
+        &[(
+            "index.js",
+            b"module.exports = { version: '19.1.0', id: Symbol('react-19') };\n".as_slice(),
+        )],
+    );
+    let react_meta = serde_json::json!({
+        "name": "mini-react",
+        "dist-tags": { "latest": "19.1.0" },
+        "versions": {
+            "18.3.1": {
+                "name": "mini-react",
+                "version": "18.3.1",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}/tarballs/mini-react/-/mini-react-18.3.1.tgz", mock.url()),
+                    "integrity": support::mock_registry::compute_integrity(&react_18)
+                }
+            },
+            "19.1.0": {
+                "name": "mini-react",
+                "version": "19.1.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}/tarballs/mini-react/-/mini-react-19.1.0.tgz", mock.url()),
+                    "integrity": support::mock_registry::compute_integrity(&react_19)
+                }
+            }
+        }
+    });
+    mock.with_package_metadata_and_tarballs(
+        "mini-react",
+        react_meta,
+        &[("18.3.1", react_18), ("19.1.0", react_19)],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-hooks",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "mini-react": ">=18.0.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { react: require('mini-react') };\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "unrelated-widget",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "mini-react": "19.1.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { react: require('mini-react') };\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "legacy-bundle",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": {
+                "mini-react": "18.3.1",
+                "mini-hooks": "1.0.0"
+            }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { ownReact: require('mini-react'), hooksReact: require('mini-hooks').react };\n".as_slice(),
+        )],
+    )
+    .await;
+
+    // Case A: project declares mini-react@18.3.1; unrelated-widget brings 19.1.0.
+    // mini-hooks must bind project's 18.3.1 (exact same instance), not unrelated 19.1.0.
+    let project_a = TempProject::empty(
+        r#"{
+            "name": "app-with-react-18",
+            "version": "1.0.0",
+            "dependencies": {
+                "mini-react": "18.3.1",
+                "mini-hooks": "1.0.0",
+                "unrelated-widget": "1.0.0"
+            }
+        }"#,
+    );
+    project_a.write_file(
+        "check.js",
+        r#"
+        const rootReact = require('mini-react');
+        const hooks = require('mini-hooks');
+        const widget = require('unrelated-widget');
+        if (hooks.react !== rootReact || hooks.react.version !== '18.3.1') {
+          console.error('WRONG_HOOKS_REACT', hooks.react.version);
+          process.exit(1);
+        }
+        if (widget.react.version !== '19.1.0') {
+          console.error('WRONG_WIDGET_REACT', widget.react.version);
+          process.exit(1);
+        }
+        console.log('OK_A');
+        "#,
+    );
+    let out_a = lpm_with_registry(&project_a, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install project A");
+    assert!(out_a.status.success(), "{}", output_text(&out_a));
+    let node_a = std::process::Command::new("node")
+        .current_dir(project_a.path())
+        .arg("check.js")
+        .output()
+        .expect("run node check A");
+    assert!(
+        node_a.status.success() && String::from_utf8_lossy(&node_a.stdout).trim() == "OK_A",
+        "project A check failed:\n{}",
+        output_text(&node_a)
+    );
+
+    // `lpm ci` must replay the exact same binding.
+    std::fs::remove_dir_all(project_a.path().join("node_modules")).unwrap();
+    let ci_a = lpm_with_registry(&project_a, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("lpm ci project A");
+    assert!(ci_a.status.success(), "{}", output_text(&ci_a));
+    let node_a_ci = std::process::Command::new("node")
+        .current_dir(project_a.path())
+        .arg("check.js")
+        .output()
+        .expect("run node check A after ci");
+    assert!(
+        node_a_ci.status.success() && String::from_utf8_lossy(&node_a_ci.stdout).trim() == "OK_A",
+        "project A ci check failed:\n{}",
+        output_text(&node_a_ci)
+    );
+
+    // Case B: project declares mini-react@19.1.0 + mini-hooks + legacy-bundle (which carries
+    // mini-react@18.3.1 + mini-hooks). Context splitting must give project's mini-hooks 19.1.0
+    // and legacy-bundle's mini-hooks 18.3.1.
+    let project_b = TempProject::empty(
+        r#"{
+            "name": "app-with-split-contexts",
+            "version": "1.0.0",
+            "dependencies": {
+                "mini-react": "19.1.0",
+                "mini-hooks": "1.0.0",
+                "legacy-bundle": "1.0.0"
+            }
+        }"#,
+    );
+    project_b.write_file(
+        "check.js",
+        r#"
+        const rootReact = require('mini-react');
+        const rootHooks = require('mini-hooks');
+        const bundle = require('legacy-bundle');
+        if (rootHooks.react !== rootReact || rootHooks.react.version !== '19.1.0') {
+          console.error('WRONG_ROOT_HOOKS', rootHooks.react.version);
+          process.exit(1);
+        }
+        if (bundle.hooksReact !== bundle.ownReact || bundle.hooksReact.version !== '18.3.1') {
+          console.error('WRONG_BUNDLE_HOOKS', bundle.hooksReact.version);
+          process.exit(1);
+        }
+        console.log('OK_B');
+        "#,
+    );
+    let out_b = lpm_with_registry(&project_b, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install project B");
+    assert!(out_b.status.success(), "{}", output_text(&out_b));
+    let node_b = std::process::Command::new("node")
+        .current_dir(project_b.path())
+        .arg("check.js")
+        .output()
+        .expect("run node check B");
+    assert!(
+        node_b.status.success() && String::from_utf8_lossy(&node_b.stdout).trim() == "OK_B",
+        "project B split-context check failed:\n{}",
+        output_text(&node_b)
+    );
+}
+
+#[tokio::test]
+async fn deferred_optional_peer_installed_via_peer_subdep_binds_and_loads_at_runtime() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-jest-util",
+            "version": "29.7.0",
+            "main": "index.js"
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { ok: true, version: '29.7.0' };\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-jest",
+            "version": "29.7.0",
+            "main": "index.js",
+            "dependencies": { "mini-jest-util": "^29.7.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { util: require('mini-jest-util') };\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-ts-jest",
+            "version": "29.2.0",
+            "main": "index.js",
+            "peerDependencies": {
+                "mini-jest": "^29.0.0",
+                "mini-jest-util": "^29.0.0"
+            },
+            "peerDependenciesMeta": {
+                "mini-jest-util": { "optional": true }
+            }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { jest: require('mini-jest'), util: require('mini-jest-util') };\n"
+                .as_slice(),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "ts-jest-app",
+            "version": "1.0.0",
+            "devDependencies": {
+                "mini-ts-jest": "29.2.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "check.js",
+        r#"
+        const tsJest = require('mini-ts-jest');
+        if (!tsJest.util || tsJest.util.version !== '29.7.0') {
+          console.error('MISSING_UTIL');
+          process.exit(1);
+        }
+        console.log('OK_UTIL');
+        "#,
+    );
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install ts-jest project");
+    assert!(out.status.success(), "{}", output_text(&out));
+    let check = std::process::Command::new("node")
+        .current_dir(project.path())
+        .arg("check.js")
+        .output()
+        .expect("run node check");
+    assert!(
+        check.status.success() && String::from_utf8_lossy(&check.stdout).trim() == "OK_UTIL",
+        "deferred optional peer must bind and load cleanly:\n{}",
+        output_text(&check)
+    );
+
+    // `lpm ci` must replay identically.
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let ci = lpm_with_registry(&project, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run lpm ci");
+    assert!(ci.status.success(), "{}", output_text(&ci));
+    let ci_check = std::process::Command::new("node")
+        .current_dir(project.path())
+        .arg("check.js")
+        .output()
+        .expect("run node check after ci");
+    assert!(
+        ci_check.status.success() && String::from_utf8_lossy(&ci_check.stdout).trim() == "OK_UTIL",
+        "lpm ci must preserve deferred optional peer binding:\n{}",
+        output_text(&ci_check)
+    );
+}
+
+#[tokio::test]
+async fn aliased_optional_peer_outside_range_remains_unbound() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-ts",
+            "version": "5.9.3",
+            "main": "index.js"
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { version: '5.9.3' };\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-estree",
+            "version": "8.0.0",
+            "main": "index.js",
+            "peerDependencies": {
+                "mini-ts": ">=4.8.4 <6.0.0",
+                "@mini-ts/native": "npm:mini-ts@>=7.1.2 <7.2.0"
+            },
+            "peerDependenciesMeta": {
+                "@mini-ts/native": { "optional": true }
+            }
+        }),
+        &[(
+            "index.js",
+            b"let hasNative = false; try { require('@mini-ts/native'); hasNative = true; } catch {} module.exports = { ts: require('mini-ts').version, hasNative };\n".as_slice(),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "estree-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "mini-ts": "5.9.3",
+                "mini-estree": "8.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "check.js",
+        r#"
+        const estree = require('mini-estree');
+        if (estree.ts !== '5.9.3' || estree.hasNative !== false) {
+          console.error('UNEXPECTED', estree);
+          process.exit(1);
+        }
+        console.log('OK_ESTREE');
+        "#,
+    );
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install estree app");
+    assert!(out.status.success(), "{}", output_text(&out));
+    let check = std::process::Command::new("node")
+        .current_dir(project.path())
+        .arg("check.js")
+        .output()
+        .expect("run node check");
+    assert!(
+        check.status.success() && String::from_utf8_lossy(&check.stdout).trim() == "OK_ESTREE",
+        "aliased optional peer outside range must stay unbound:\n{}",
+        output_text(&check)
+    );
+    let lock = project.read_file("lpm.lock");
+    assert!(
+        !lock.contains("@mini-ts/native"),
+        "out-of-range aliased optional peer must not be written into lpm.lock:\n{lock}"
+    );
+}
+
+#[tokio::test]
+async fn conflicting_auto_installed_peer_majors_reuse_singleton_and_fail_strict_peers() {
+    let mock = MockRegistry::start().await;
+    let core_1 = support::mock_registry::make_tarball_with_files(
+        "mini-core",
+        "1.5.0",
+        &[(
+            "index.js",
+            b"module.exports = { version: '1.5.0' };\n".as_slice(),
+        )],
+    );
+    let core_2 = support::mock_registry::make_tarball_with_files(
+        "mini-core",
+        "2.3.0",
+        &[(
+            "index.js",
+            b"module.exports = { version: '2.3.0' };\n".as_slice(),
+        )],
+    );
+    let core_meta = serde_json::json!({
+        "name": "mini-core",
+        "dist-tags": { "latest": "2.3.0" },
+        "versions": {
+            "1.5.0": {
+                "name": "mini-core",
+                "version": "1.5.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}/tarballs/mini-core/-/mini-core-1.5.0.tgz", mock.url()),
+                    "integrity": support::mock_registry::compute_integrity(&core_1)
+                }
+            },
+            "2.3.0": {
+                "name": "mini-core",
+                "version": "2.3.0",
+                "main": "index.js",
+                "dist": {
+                    "tarball": format!("{}/tarballs/mini-core/-/mini-core-2.3.0.tgz", mock.url()),
+                    "integrity": support::mock_registry::compute_integrity(&core_2)
+                }
+            }
+        }
+    });
+    mock.with_package_metadata_and_tarballs(
+        "mini-core",
+        core_meta,
+        &[("1.5.0", core_1), ("2.3.0", core_2)],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "consumer-v1",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "mini-core": "^1.0.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = require('mini-core');\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "consumer-v2",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "mini-core": "^2.0.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = require('mini-core');\n".as_slice(),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "conflict-peer-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "consumer-v1": "1.0.0",
+                "consumer-v2": "1.0.0"
+            }
+        }"#,
+    );
+
+    let warn_out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .arg("--json")
+        .output()
+        .expect("install with conflicting auto-installed peers");
+    assert!(warn_out.status.success(), "{}", output_text(&warn_out));
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&warn_out.stdout).expect("parse install json");
+    assert_eq!(
+        parsed["peer_issues"]["conflicts_count"],
+        serde_json::json!(1),
+        "conflicting auto-installed peer majors must report a peer conflict: {parsed}"
+    );
+    let lock = project.read_file("lpm.lock");
+    let core_entry_count = lock
+        .lines()
+        .filter(|line| *line == "name = \"mini-core\"")
+        .count();
+    assert_eq!(
+        core_entry_count, 1,
+        "conflicting auto-installed peer majors must synthesize a single mini-core instance:\n{lock}"
+    );
+
+    let strict = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .args(["--strict-peer-dependencies", "--force"])
+        .output()
+        .expect("strict install on conflicting auto-installed peers");
+    assert!(
+        !strict.status.success(),
+        "strict-peer-dependencies must fail on conflicting auto-installed peer majors:\n{}",
+        output_text(&strict)
+    );
+}
+
+#[tokio::test]
+async fn file_folder_required_peer_auto_installs_without_leaking_direct_root_and_matches_ci() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-react",
+            "version": "18.3.1",
+            "main": "index.js"
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { version: '18.3.1' };\n".as_slice(),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "host-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "local-plugin": "file:./local-plugin"
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-plugin/package.json",
+        r#"{
+            "name": "local-plugin",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": {
+                "mini-react": "^18.0.0"
+            }
+        }"#,
+    );
+    project.write_file(
+        "local-plugin/index.js",
+        "module.exports = { react: require('mini-react') };\n",
+    );
+    project.write_file(
+        "check.js",
+        r#"
+        const plugin = require('local-plugin');
+        if (plugin.react.version !== '18.3.1') process.exit(1);
+        console.log('OK_FILE_PEER');
+        "#,
+    );
+
+    let out = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("install host-app with local file: plugin peer");
+    assert!(out.status.success(), "{}", output_text(&out));
+    let lock = project.read_file("lpm.lock");
+    assert!(
+        lock.contains("ambient-peer-installs = [\"mini-react\"]"),
+        "file: folder peer must be recorded in ambient-peer-installs:\n{lock}"
+    );
+    assert!(
+        lock.contains("scoped-peers = true"),
+        "lockfile with peer/directory state must record scoped-peers = true:\n{lock}"
+    );
+    let check = std::process::Command::new("node")
+        .current_dir(project.path())
+        .arg("check.js")
+        .output()
+        .expect("run check.js");
+    assert!(
+        check.status.success() && String::from_utf8_lossy(&check.stdout).trim() == "OK_FILE_PEER",
+        "{}",
+        output_text(&check)
+    );
+
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let ci = lpm_with_registry(&project, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("run lpm ci");
+    assert!(ci.status.success(), "{}", output_text(&ci));
+    let ci_check = std::process::Command::new("node")
+        .current_dir(project.path())
+        .arg("check.js")
+        .output()
+        .expect("run check.js after ci");
+    assert!(
+        ci_check.status.success()
+            && String::from_utf8_lossy(&ci_check.stdout).trim() == "OK_FILE_PEER",
+        "{}",
+        output_text(&ci_check)
+    );
+}
+
+#[tokio::test]
+async fn legacy_lockfile_without_scoped_peers_marker_refreshes_on_install_and_replays_on_ci() {
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-react",
+            "version": "18.3.1",
+            "main": "index.js"
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { version: '18.3.1' };\n".as_slice(),
+        )],
+    )
+    .await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "mini-hooks",
+            "version": "1.0.0",
+            "main": "index.js",
+            "peerDependencies": { "mini-react": "^18.0.0" }
+        }),
+        &[(
+            "index.js",
+            b"module.exports = { react: require('mini-react') };\n".as_slice(),
+        )],
+    )
+    .await;
+
+    let project = TempProject::empty(
+        r#"{
+            "name": "legacy-lock-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "mini-react": "18.3.1",
+                "mini-hooks": "1.0.0"
+            }
+        }"#,
+    );
+    let first = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("initial install");
+    assert!(first.status.success(), "{}", output_text(&first));
+    let original_lock = project.read_file("lpm.lock");
+    assert!(
+        original_lock.contains("scoped-peers = true"),
+        "fresh lockfile with peers must write scoped-peers = true:\n{original_lock}"
+    );
+
+    // Strip `scoped-peers = true` to simulate a pre-change v17 lockfile.
+    let legacy_lock = original_lock.replace("scoped-peers = true\n", "");
+    assert!(!legacy_lock.contains("scoped-peers"));
+    project.write_file("lpm.lock", &legacy_lock);
+    std::fs::remove_dir_all(project.path().join("node_modules")).unwrap();
+    let _ = std::fs::remove_dir_all(project.path().join(".lpm"));
+
+    // `lpm ci` must still replay cleanly (without failing CI) and emit a refresh notice.
+    let ci = lpm_with_registry(&project, &mock.url())
+        .args([
+            "ci",
+            "--no-security-summary",
+            "--no-skills",
+            "--no-audit-after-install",
+        ])
+        .output()
+        .expect("ci on legacy v17 lockfile");
+    assert!(ci.status.success(), "{}", output_text(&ci));
+    assert!(
+        output_text(&ci).contains("scoped peer resolution"),
+        "lpm ci should emit notice for legacy v17 lockfile:\n{}",
+        output_text(&ci)
+    );
+
+    // Writable `lpm install` must refresh the lockfile once and restore `scoped-peers = true`.
+    let refreshed = lpm_with_registry(&project, &mock.url())
+        .args(INSTALL_ARGS)
+        .output()
+        .expect("writable install on legacy v17 lockfile");
+    assert!(refreshed.status.success(), "{}", output_text(&refreshed));
+    let refreshed_lock = project.read_file("lpm.lock");
+    assert!(
+        refreshed_lock.contains("scoped-peers = true"),
+        "writable install must refresh legacy lockfile to scoped-peers = true:\n{refreshed_lock}"
+    );
+}

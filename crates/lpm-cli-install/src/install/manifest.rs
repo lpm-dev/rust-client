@@ -4240,7 +4240,7 @@ fn finalized_importer_snapshot(
 
     let allow_unused_patches =
         validation::resolve_allow_unused_patches(package, workspace_root_for_overrides.as_deref());
-    let snapshot = validation::importer_snapshot_for_current_manifest(
+    let mut snapshot = validation::importer_snapshot_for_current_manifest(
         package,
         &overrides.lpm_overrides,
         overrides.overrides.as_ref(),
@@ -4253,5 +4253,13 @@ fn finalized_importer_snapshot(
         resolution_mode,
         auto_install_peers,
     );
+    let global_config = lpm_cli_config::GlobalConfig::load();
+    let dedupe_peers = super::setup::resolve_dedupe_peer_dependents(
+        project_dir,
+        Some(package),
+        workspace_root_for_overrides.as_deref(),
+        &global_config,
+    );
+    snapshot.dedupe_peer_dependents = (!dedupe_peers).then_some(false);
     Ok((snapshot, overrides.override_set, catalog_resolutions))
 }

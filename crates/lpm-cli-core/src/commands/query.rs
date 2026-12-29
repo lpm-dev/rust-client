@@ -8012,6 +8012,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![good_pkg.clone(), tampered_pkg.clone()],
             ..Default::default()
@@ -8417,6 +8418,7 @@ mod tests {
                 lockfile_version: 1,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![pkg.clone()],
             ..Default::default()
@@ -8431,6 +8433,7 @@ mod tests {
                 lockfile_version: 13,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![pkg],
             ..Default::default()
@@ -8630,6 +8633,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![member_pkg.clone()],
             ..Default::default()
@@ -8654,6 +8658,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![ws_dev_pkg.clone()],
             ..Default::default()
@@ -8804,6 +8809,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![LockedPackage {
                 name: "workspace-lib".into(),
@@ -9141,6 +9147,7 @@ mod tests {
                 lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![parent_a, parent_b, leaf_a, leaf_b, pinned, ranged],
             ..Default::default()
@@ -9179,6 +9186,7 @@ mod tests {
                 lockfile_version: 9,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![
                 lpm_lockfile::LockedPackage {
@@ -9555,6 +9563,7 @@ mod tests {
                 lockfile_version: 9,
                 resolved_with: None,
                 auto_isolated_peer_conflicts: false,
+                scoped_peers: false,
             },
             packages: vec![
                 lpm_lockfile::LockedPackage {

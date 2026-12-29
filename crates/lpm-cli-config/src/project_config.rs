@@ -1490,6 +1490,8 @@ fn wrong_home_hint(section: Option<&str>, key: &str) -> Option<String> {
         | "triage-advisor"
         | "autoInstallPeers"
         | "auto-install-peers"
+        | "dedupePeerDependents"
+        | "dedupe-peer-dependents"
         | "strictPeerDependencies"
         | "strict-peer-dependencies"
         | "catalogMode"

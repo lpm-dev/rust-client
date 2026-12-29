@@ -254,6 +254,8 @@ pub fn is_up_to_date(
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_DEPENDENCY_ENGINES
             || requires_install_access(&project_lockfile.lockfile)
             || project_lockfile.lockfile.libc_upgrade_pending()
+            || (!frozen
+                && super::lockfile::lockfile_needs_scoped_peer_refresh(&project_lockfile.lockfile))
         {
             return Ok(false);
         }
@@ -622,6 +624,7 @@ pub(super) fn compute_sync_noop_proof(
         && !requires_install_access(lockfile)
         && !raw_lockfile_mentions_lpm_scope(lock_raw_bytes)
         && !lockfile_has_incompatible_required_platform_package(lockfile)
+        && !super::lockfile::lockfile_needs_scoped_peer_refresh(lockfile)
         && lockfile_roots_and_routes_match(project_dir, package, lockfile, routes, resolution_mode);
     let frozen_ok = lockfile_eligible
         && package
@@ -897,6 +900,7 @@ struct WorkspaceSyncNoopState {
     store_version: String,
     platform: String,
     auto_install_peers: bool,
+    dedupe_peer_dependents: bool,
     block_exotic_subdeps: bool,
     frozen_ok: bool,
     routes_fingerprint: String,
@@ -1198,6 +1202,12 @@ fn check_workspace_fresh_fast_inner(
         return WorkspaceFastFreshness::Stale;
     };
     let auto_install_peers = super::setup::resolve_auto_install_peers(root_package, global);
+    let dedupe_peer_dependents = super::setup::resolve_dedupe_peer_dependents(
+        workspace_root,
+        Some(root_package),
+        Some(root_package),
+        global,
+    );
     let strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
         crate::linker_config::current_strict_hoist_override(),
         Some(root_package),
@@ -1212,6 +1222,7 @@ fn check_workspace_fresh_fast_inner(
         || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
         || auto_install_peers != state.auto_install_peers
+        || dedupe_peer_dependents != state.dedupe_peer_dependents
     {
         return WorkspaceFastFreshness::Stale;
     }
@@ -1739,6 +1750,7 @@ fn member_has_custom_lpm_install_policy(package: &lpm_workspace::PackageJson) ->
     };
     lpm.linker.is_some()
         || lpm.auto_install_peers.is_some()
+        || lpm.dedupe_peer_dependents.is_some()
         || lpm.strict_peer_dependencies.is_some()
         || !lpm.patched_dependencies.is_empty()
         || lpm.minimum_release_age.is_some()
@@ -1949,6 +1961,9 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         if lockfile_has_incompatible_required_platform_package(&committed_lockfile) {
             return Err("lockfile has incompatible required platform packages".into());
         }
+        if super::lockfile::lockfile_needs_scoped_peer_refresh(&committed_lockfile) {
+            return Err("lockfile still requires scoped peer refresh".into());
+        }
         let (mentions_lpm_scope, has_node_engines) =
             if let Some((mentions, has_engines)) = precomputed_lockfile_flags {
                 (mentions, has_engines)
@@ -1990,6 +2005,12 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         let platform = current_platform_key();
         let auto_install_peers =
             super::setup::resolve_auto_install_peers(&workspace.root_package, &global);
+        let dedupe_peer_dependents = super::setup::resolve_dedupe_peer_dependents(
+            root,
+            Some(&workspace.root_package),
+            Some(&workspace.root_package),
+            &global,
+        );
         let routes = lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(
             root,
             lpm_registry_url,
@@ -2390,6 +2411,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             store_version: store_version.to_string(),
             platform,
             auto_install_peers,
+            dedupe_peer_dependents,
             block_exotic_subdeps,
             frozen_ok: true,
             routes_fingerprint: routes.routing_fingerprint(),
@@ -2673,6 +2695,12 @@ pub fn try_workspace_up_to_date(
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
     let platform = current_platform_key();
     let auto_install_peers = super::setup::resolve_auto_install_peers(&package, &global);
+    let dedupe_peer_dependents = super::setup::resolve_dedupe_peer_dependents(
+        workspace_root,
+        Some(&package),
+        Some(&package),
+        &global,
+    );
     let strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
         crate::linker_config::current_strict_hoist_override(),
         Some(&package),
@@ -2689,6 +2717,7 @@ pub fn try_workspace_up_to_date(
         || store_version.to_string() != state.store_version
         || platform != state.platform
         || auto_install_peers != state.auto_install_peers
+        || dedupe_peer_dependents != state.dedupe_peer_dependents
     {
         return Ok(None);
     }
@@ -3983,11 +4012,11 @@ mod tests {
 
         let after = std::fs::read_to_string(project.join(".lpm/install-hash")).unwrap();
         assert!(
-            after.lines().any(|line| line.starts_with("f:v5:")),
-            "slow-path verification should replace v2 proof with v5 stamps:\n{after}"
+            after.lines().any(|line| line.starts_with("f:v6:")),
+            "slow-path verification should replace v2 proof with v6 stamps:\n{after}"
         );
         let upgraded = crate::install_state::SyncNoopLockfileProof::parse_from_state(&after)
-            .expect("replaced v5 proof must parse");
+            .expect("replaced v6 proof must parse");
         assert!(upgraded.pkg_stamp.is_some());
         assert_eq!(upgraded.lock_stamp, lock_stamp);
 

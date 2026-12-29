@@ -758,21 +758,26 @@ pub struct ExpectedInstallRoot {
     pub integrity: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn importer_matches_manifest_preflight(
     importer: &str,
+    project_dir: &Path,
     package: &lpm_workspace::PackageJson,
     workspace_root: &lpm_workspace::PackageJson,
     workspace: Option<&lpm_workspace::Workspace>,
     locked: &lpm_lockfile::ImporterSnapshot,
+    lockfile_scoped_peers: bool,
     global_auto_install_peers: Option<bool>,
     resolution_mode: lpm_resolver::ResolutionMode,
 ) -> bool {
     validation::validate_frozen_importer_manifest_preflight(
         importer,
+        Some(project_dir),
         package,
         workspace_root,
         workspace,
         locked,
+        lockfile_scoped_peers,
         global_auto_install_peers,
         resolution_mode,
     )
@@ -2883,6 +2888,12 @@ async fn run_with_options_under_store_lock_inner(
     reject_remote_tarball_url_deps_with_policy_extensions(&policy_extension_configs, &deps)?;
 
     let direct_dependency_snapshot = deps.clone();
+    let own_required_registry_peers = collect_own_required_registry_peers(
+        &pkg,
+        &deps,
+        &own_workspace_peers,
+        workspace.as_deref(),
+    );
     let minimum_release_age_exclude: std::collections::HashSet<_> =
         crate::release_age_config::parse_release_age_exclusions(
             "resolved minimum-release-age exclusions",
@@ -3002,6 +3013,7 @@ async fn run_with_options_under_store_lock_inner(
     }
 
     if deps.is_empty()
+        && own_required_registry_peers.is_empty()
         && workspace_member_deps.is_empty()
         && direct_workspace_member_deps.is_empty()
     {
@@ -3065,6 +3077,8 @@ async fn run_with_options_under_store_lock_inner(
                 empty_lockfile
                     .importers
                     .insert(".".to_string(), current_importer_snapshot.clone());
+                empty_lockfile.metadata.scoped_peers =
+                    empty_lockfile.has_peer_or_local_directory_state();
                 if workspace_lockfile::active() || output_mode == InstallOutputMode::LockfileOnly {
                     let wrote = lockfile::persist_lockfile_without_linking(
                         &empty_lockfile,
@@ -3153,6 +3167,8 @@ async fn run_with_options_under_store_lock_inner(
                     .importers
                     .insert(".".to_string(), current_importer_snapshot.clone());
                 empty_lockfile.patches = current_lockfile_patches.clone();
+                empty_lockfile.metadata.scoped_peers =
+                    empty_lockfile.has_peer_or_local_directory_state();
                 *slot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) =
@@ -3805,6 +3821,7 @@ async fn run_with_options_under_store_lock_inner(
         root_optional_dependency_names: &root_optional_dependency_names,
         production_dependency_names: &production_dependency_names,
         own_peer_links: &own_workspace_peers.links,
+        own_required_registry_peers: &own_required_registry_peers,
         pubgrub_opt_out,
         auto_install_peers,
         resolver_policy: resolver_policy.clone(),
@@ -5717,6 +5734,50 @@ fn warn_lowest_direct_unbounded_ranges(
     output::warn(&format!(
         "resolution-mode=lowest-direct selects the lowest matching version for unbounded direct ranges: {preview}{suffix}"
     ));
+}
+
+fn collect_own_required_registry_peers(
+    pkg: &lpm_workspace::PackageJson,
+    deps: &HashMap<String, String>,
+    own_workspace_peers: &workspace::OwnWorkspacePeers,
+    workspace: Option<&lpm_workspace::Workspace>,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let self_name = pkg.name.as_deref();
+    let catalogs = workspace.map_or(&pkg.catalogs, |ws| &ws.root_package.catalogs);
+    for (peer_name, raw_spec) in &pkg.peer_dependencies {
+        if self_name == Some(peer_name.as_str())
+            || deps.contains_key(peer_name)
+            || pkg.dependencies.contains_key(peer_name)
+            || pkg.dev_dependencies.contains_key(peer_name)
+            || pkg.optional_dependencies.contains_key(peer_name)
+            || own_workspace_peers
+                .links
+                .iter()
+                .any(|link| link.link_name == *peer_name)
+            || pkg
+                .peer_dependencies_meta
+                .get(peer_name)
+                .is_some_and(|meta| meta.optional)
+        {
+            continue;
+        }
+        let resolved_spec = if raw_spec.trim().starts_with("catalog:") {
+            match lpm_workspace::resolve_catalog_reference(peer_name, raw_spec, catalogs) {
+                Ok(Some(resolved)) => resolved.to_owned(),
+                _ => continue,
+            }
+        } else {
+            raw_spec.clone()
+        };
+        if matches!(
+            lpm_resolver::Specifier::parse(&resolved_spec),
+            Ok(lpm_resolver::Specifier::SemverRange(_) | lpm_resolver::Specifier::NpmAlias { .. })
+        ) {
+            out.insert(peer_name.clone(), resolved_spec);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

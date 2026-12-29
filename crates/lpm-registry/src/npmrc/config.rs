@@ -67,6 +67,8 @@ pub struct NpmrcConfig {
     /// `hoist=true|false` parsed across merged `.npmrc` layers (`hoist=false` disables
     /// the hidden private fallback `node_modules/.lpm/node_modules/`).
     pub hoist: Option<TaggedBool>,
+    /// `dedupe-peer-dependents=true|false` parsed across merged `.npmrc` layers.
+    pub dedupe_peer_dependents: Option<TaggedBool>,
 
     /// Raw auth state across all merged layers, indexed by origin. Each
     /// `AuthBuffer` holds tagged subkeys (value + source label + line)
@@ -297,6 +299,9 @@ impl NpmrcConfig {
         }
         if other.hoist.is_some() {
             self.hoist = other.hoist;
+        }
+        if other.dedupe_peer_dependents.is_some() {
+            self.dedupe_peer_dependents = other.dedupe_peer_dependents;
         }
         let unknown_capacity =
             lpm_common::NPMRC_DIAGNOSTIC_LIMIT.saturating_sub(self.unknown_configs.len());

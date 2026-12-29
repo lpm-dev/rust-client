@@ -886,7 +886,8 @@ fn process_edge_inner(
             .overrides
             .split_targets()
             .contains(edge.canonical.as_canonical_cow().as_ref());
-    let must_exact_match = is_root_edge || override_selected || split_gate;
+    let is_undeclared_root = is_root_edge && state.undeclared_root_names.contains(&edge.local_name);
+    let must_exact_match = (is_root_edge && !is_undeclared_root) || override_selected || split_gate;
     let root_id = if must_exact_match {
         None
     } else {
@@ -1017,9 +1018,12 @@ fn process_edge_inner(
     state.nodes[edge.parent as usize]
         .children
         .push((edge.local_name.clone(), child_id));
+    state.record_parent_edge(edge.parent, child_id);
     if is_root_edge {
         state.root_children_set.insert(child_id);
-        if state.root_deps.contains_key(&edge.local_name) {
+        if state.root_deps.contains_key(&edge.local_name)
+            && !state.undeclared_root_names.contains(&edge.local_name)
+        {
             let ids = state
                 .declared_root_nodes
                 .entry(edge.canonical.clone())

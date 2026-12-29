@@ -1011,6 +1011,7 @@ fn query_from_lockfile_evaluates_scope_attributes_and_supply_chain_without_insta
             lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
             resolved_with: None,
             auto_isolated_peer_conflicts: false,
+            scoped_peers: false,
         },
         packages: vec![dev_pkg, prod_pkg.clone(), shared_v1, shared_v2],
         ..Default::default()
@@ -1410,6 +1411,7 @@ fn query_from_lockfile_refuses_node_modules_fallback_and_omits_unloaded_vulnerab
             lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
             resolved_with: None,
             auto_isolated_peer_conflicts: false,
+            scoped_peers: false,
         },
         packages: vec![lpm_lockfile::LockedPackage {
             instance_id: Some(instance_id),
@@ -1531,6 +1533,7 @@ fn query_graph_operators_traverse_transitively_and_survive_cycles() {
             lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
             resolved_with: None,
             auto_isolated_peer_conflicts: false,
+            scoped_peers: false,
         },
         packages: vec![pkg_a, pkg_b, pkg_c],
         ..Default::default()
@@ -1764,6 +1767,7 @@ fn query_against_file_and_git_ref_detects_added_and_changed_packages_and_rejects
                     lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
                     resolved_with: None,
                     auto_isolated_peer_conflicts: false,
+                    scoped_peers: false,
                 },
                 packages,
                 ..Default::default()
@@ -1989,6 +1993,7 @@ fn query_inventory_selectors_classify_overridden_missing_and_platform_skipped_pa
             lockfile_version: lpm_lockfile::LOCKFILE_VERSION,
             resolved_with: None,
             auto_isolated_peer_conflicts: false,
+            scoped_peers: false,
         },
         packages: vec![
             lpm_lockfile::LockedPackage {

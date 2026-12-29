@@ -424,10 +424,12 @@ pub(crate) fn mark_optional_reachability(
 
     let mut required = vec![false; packages.len()];
     let mut queue = VecDeque::new();
-    for local_name in root_dependencies.dependencies.keys() {
-        if root_dependencies.is_optional(local_name) {
-            continue;
-        }
+    for local_name in root_dependencies
+        .dependencies
+        .keys()
+        .filter(|name| !root_dependencies.is_optional(name))
+        .chain(root_dependencies.own_peers.keys())
+    {
         if let Some(root) = root_resolutions.get(local_name)
             && let Some(&idx) = by_id.get(&root.target)
             && !required[idx]
@@ -444,6 +446,20 @@ pub(crate) fn mark_optional_reachability(
                 continue;
             }
             let Some(&target) = package.dependency_targets.get(local_name) else {
+                continue;
+            };
+            if let Some(&next_idx) = by_id.get(&target)
+                && !required[next_idx]
+            {
+                required[next_idx] = true;
+                queue.push_back(next_idx);
+            }
+        }
+        for peer in package.peers.iter() {
+            if peer.optional {
+                continue;
+            }
+            let Some(&target) = package.peer_targets.get(&peer.local_name) else {
                 continue;
             };
             if let Some(&next_idx) = by_id.get(&target)

@@ -151,6 +151,13 @@ pub(super) fn importer_snapshot_for_current_manifest(
     resolution_mode: Option<&str>,
     auto_install_peers: bool,
 ) -> lpm_lockfile::ImporterSnapshot {
+    let mut optional_peer_dependencies: Vec<String> = pkg
+        .peer_dependencies_meta
+        .iter()
+        .filter(|(_, meta)| meta.optional)
+        .map(|(name, _)| name.clone())
+        .collect();
+    optional_peer_dependencies.sort();
     lpm_lockfile::ImporterSnapshot {
         dependencies: btree_from_hash_map(&pkg.dependencies),
         dev_dependencies: btree_from_hash_map(&pkg.dev_dependencies),
@@ -168,6 +175,7 @@ pub(super) fn importer_snapshot_for_current_manifest(
         package_extensions_fingerprint: package_extensions_fingerprint.map(str::to_string),
         resolution_mode: resolution_mode.map(str::to_string),
         auto_install_peers: Some(auto_install_peers),
+        optional_peer_dependencies,
         workspace_root_peer_providers_fingerprint: None,
         ..lpm_lockfile::ImporterSnapshot::default()
     }
@@ -207,7 +215,7 @@ fn current_importer_state(
     let patch_fingerprint = patch_state::compute_fingerprint(&patches);
     let importer_patch_fingerprint = (!patches.is_empty()).then_some(patch_fingerprint.as_str());
     let lockfile_patches = patch_state::lockfile_patches_from_manifest(project_dir, &patches)?;
-    let importer_snapshot = importer_snapshot_for_current_manifest(
+    let mut importer_snapshot = importer_snapshot_for_current_manifest(
         package,
         lpm_overrides,
         overrides,
@@ -220,6 +228,14 @@ fn current_importer_state(
         resolution_mode,
         auto_install_peers,
     );
+    let global_config = lpm_cli_config::GlobalConfig::load();
+    let dedupe_peers = super::setup::resolve_dedupe_peer_dependents(
+        project_dir,
+        Some(package),
+        workspace_root,
+        &global_config,
+    );
+    importer_snapshot.dedupe_peer_dependents = (!dedupe_peers).then_some(false);
     Ok(CurrentImporterState {
         patches,
         allow_unused_patches,
@@ -331,21 +347,25 @@ pub(super) fn frozen_install_accepts_lockfile_and_force(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_frozen_importer_manifest_preflight(
     importer: &str,
+    project_dir: Option<&Path>,
     package: &lpm_workspace::PackageJson,
     workspace_root: &lpm_workspace::PackageJson,
     workspace: Option<&lpm_workspace::Workspace>,
     locked: &lpm_lockfile::ImporterSnapshot,
+    lockfile_scoped_peers: bool,
     global_auto_install_peers: Option<bool>,
     resolution_mode: lpm_resolver::ResolutionMode,
 ) -> Result<(), LpmError> {
     let mut catalog_resolutions = Vec::new();
-    let importer_dir = workspace.map(|ws| {
-        if importer == "." || importer.is_empty() {
-            ws.root.clone()
-        } else {
-            ws.root.join(importer)
-        }
-    });
+    let importer_dir = workspace
+        .map(|ws| {
+            if importer == "." || importer.is_empty() {
+                ws.root.clone()
+            } else {
+                ws.root.join(importer)
+            }
+        })
+        .or_else(|| project_dir.map(Path::to_path_buf));
     let overrides = prepare_override_resolution_state(OverrideResolutionInput {
         package,
         workspace_root: Some(workspace_root),
@@ -380,10 +400,21 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode),
         auto_install_peers,
     );
+    let global_config = lpm_cli_config::GlobalConfig::load();
+    let dedupe_peers = super::setup::resolve_dedupe_peer_dependents(
+        importer_dir.as_deref().unwrap_or_else(|| Path::new(".")),
+        Some(package),
+        Some(workspace_root),
+        &global_config,
+    );
+    current.dedupe_peer_dependents = (!dedupe_peers).then_some(false);
     // Root-provider fingerprint is resolved per member from the projected lockfile later.
     current.workspace_root_peer_providers_fingerprint =
         locked.workspace_root_peer_providers_fingerprint.clone();
-    if let Some(diff) = first_importer_snapshot_diff(&current, locked) {
+    let tolerate_legacy_pre_scoped_peers = !lockfile_scoped_peers && !locked.scoped_peers;
+    if let Some(diff) =
+        first_importer_snapshot_diff_with_legacy(&current, locked, tolerate_legacy_pre_scoped_peers)
+    {
         return Err(LpmError::Lockfile(format!(
             "Frozen lockfile mismatch\n  importer    {importer}\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile",
             diff.kind, diff.name, diff.manifest, diff.lockfile,
@@ -701,7 +732,10 @@ fn validate_frozen_importer_snapshot(
         )));
     };
 
-    if let Some(diff) = first_importer_snapshot_diff(current, locked) {
+    let tolerate_legacy_pre_scoped_peers = !lockfile.metadata.scoped_peers && !locked.scoped_peers;
+    if let Some(diff) =
+        first_importer_snapshot_diff_with_legacy(current, locked, tolerate_legacy_pre_scoped_peers)
+    {
         return Err(LpmError::Lockfile(format!(
             "Frozen lockfile mismatch\n  {}  {}\n  manifest    {}\n  lockfile    {}\n  hint        run `lpm install` locally and commit lpm.lock, or pass --no-frozen-lockfile",
             diff.kind, diff.name, diff.manifest, diff.lockfile,
@@ -839,9 +873,10 @@ fn first_lockfile_patch_diff(
     None
 }
 
-fn first_importer_snapshot_diff(
+fn first_importer_snapshot_diff_with_legacy(
     current: &lpm_lockfile::ImporterSnapshot,
     locked: &lpm_lockfile::ImporterSnapshot,
+    tolerate_legacy_pre_scoped_peers: bool,
 ) -> Option<MapDiff> {
     compare_string_maps("dependency", &current.dependencies, &locked.dependencies)
         .or_else(|| {
@@ -864,6 +899,23 @@ fn first_importer_snapshot_diff(
                 &current.peer_dependencies,
                 &locked.peer_dependencies,
             )
+        })
+        .or_else(|| {
+            if tolerate_legacy_pre_scoped_peers && locked.optional_peer_dependencies.is_empty() {
+                return None;
+            }
+            let mut cur = current.optional_peer_dependencies.clone();
+            cur.sort();
+            cur.dedup();
+            let mut lck = locked.optional_peer_dependencies.clone();
+            lck.sort();
+            lck.dedup();
+            (cur != lck).then(|| MapDiff {
+                kind: "optional peer dependencies",
+                name: "peerDependenciesMeta".to_string(),
+                manifest: cur.join(", "),
+                lockfile: lck.join(", "),
+            })
         })
         .or_else(|| {
             compare_string_maps(
@@ -924,6 +976,19 @@ fn first_importer_snapshot_diff(
             let manifest = current.auto_install_peers.map(|value| value.to_string());
             let lockfile = locked.auto_install_peers.map(|value| value.to_string());
             compare_option("auto install peers", &manifest, &lockfile)
+        })
+        .or_else(|| {
+            let cur = current.dedupe_peer_dependents.unwrap_or(true);
+            let lck = locked.dedupe_peer_dependents.unwrap_or(true);
+            if tolerate_legacy_pre_scoped_peers && locked.dedupe_peer_dependents.is_none() && cur {
+                return None;
+            }
+            (cur != lck).then(|| MapDiff {
+                kind: "peer resolution policy",
+                name: "dedupePeerDependents".to_string(),
+                manifest: cur.to_string(),
+                lockfile: lck.to_string(),
+            })
         })
         .or_else(|| {
             compare_option(
@@ -1040,5 +1105,52 @@ mod tests {
                 "{label}: lpm.lock must remain untouched"
             );
         }
+    }
+
+    #[test]
+    fn legacy_pre_scoped_peers_lockfile_tolerates_missing_optional_peers_and_catches_dedupe_policy_drift()
+     {
+        let current_default_dedupe = lpm_lockfile::ImporterSnapshot {
+            peer_dependencies: BTreeMap::from([("react".to_string(), "^18.0.0".to_string())]),
+            optional_peer_dependencies: vec!["react".to_string()],
+            dedupe_peer_dependents: None,
+            ..Default::default()
+        };
+        let legacy_locked = lpm_lockfile::ImporterSnapshot {
+            peer_dependencies: BTreeMap::from([("react".to_string(), "^18.0.0".to_string())]),
+            optional_peer_dependencies: Vec::new(),
+            dedupe_peer_dependents: None,
+            ..Default::default()
+        };
+
+        assert!(
+            first_importer_snapshot_diff_with_legacy(&current_default_dedupe, &legacy_locked, true)
+                .is_none(),
+            "legacy v17 lockfile without scoped-peers must tolerate absent optional-peer-dependencies when dedupe policy is default"
+        );
+        assert!(
+            first_importer_snapshot_diff_with_legacy(
+                &current_default_dedupe,
+                &legacy_locked,
+                false
+            )
+            .is_some(),
+            "modern lockfile with scoped-peers must still detect optional-peer-dependencies drift"
+        );
+
+        let peerless_explicit_opt_out = lpm_lockfile::ImporterSnapshot {
+            dedupe_peer_dependents: Some(false),
+            ..Default::default()
+        };
+        let peerless_locked = lpm_lockfile::ImporterSnapshot::default();
+        assert!(
+            first_importer_snapshot_diff_with_legacy(
+                &peerless_explicit_opt_out,
+                &peerless_locked,
+                true
+            )
+            .is_some(),
+            "adding explicit dedupePeerDependents = false to a peerless project must be caught by frozen lockfile validation"
+        );
     }
 }

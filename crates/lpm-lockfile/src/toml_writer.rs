@@ -278,6 +278,9 @@ fn write_metadata(out: &mut String, metadata: &LockfileMetadata) {
     if metadata.auto_isolated_peer_conflicts {
         write_kv_bare_bool(out, "auto-isolated-peer-conflicts", true);
     }
+    if metadata.scoped_peers {
+        write_kv_bare_bool(out, "scoped-peers", true);
+    }
 }
 
 fn write_root_resolution(out: &mut String, path: &str, resolution: &LockedRootResolution) {
@@ -419,11 +422,14 @@ fn write_importer_snapshot(
         || snapshot.package_extensions_fingerprint.is_some()
         || snapshot.resolution_mode.is_some()
         || snapshot.auto_install_peers.is_some()
+        || !snapshot.optional_peer_dependencies.is_empty()
+        || snapshot.dedupe_peer_dependents.is_some()
         || snapshot.workspace_root_peer_providers_fingerprint.is_some()
         || (include_projection
             && (!snapshot.locked_packages.is_empty()
                 || !snapshot.ambient_peer_installs.is_empty()
-                || snapshot.auto_isolated_peer_conflicts));
+                || snapshot.auto_isolated_peer_conflicts
+                || snapshot.scoped_peers));
 
     let has_children = !snapshot.dependencies.is_empty()
         || !snapshot.dev_dependencies.is_empty()
@@ -463,6 +469,16 @@ fn write_importer_snapshot(
     if let Some(auto_install) = snapshot.auto_install_peers {
         write_kv_bare_bool(out, "auto-install-peers", auto_install);
     }
+    if !snapshot.optional_peer_dependencies.is_empty() {
+        write_kv_bare_str_array(
+            out,
+            "optional-peer-dependencies",
+            &snapshot.optional_peer_dependencies,
+        );
+    }
+    if let Some(dedupe_peers) = snapshot.dedupe_peer_dependents {
+        write_kv_bare_bool(out, "dedupe-peer-dependents", dedupe_peers);
+    }
     if let Some(fp) = &snapshot.workspace_root_peer_providers_fingerprint {
         write_kv_bare_str(out, "workspace-root-peer-providers-fingerprint", fp);
     }
@@ -487,6 +503,9 @@ fn write_importer_snapshot(
         }
         if snapshot.auto_isolated_peer_conflicts {
             write_kv_bare_bool(out, "auto-isolated-peer-conflicts", true);
+        }
+        if snapshot.scoped_peers {
+            write_kv_bare_bool(out, "scoped-peers", true);
         }
     }
 

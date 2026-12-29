@@ -3317,18 +3317,24 @@ async fn pre_resolve_appends_registry_transitives_to_consumer_deps() {
     .await
     .unwrap();
 
-    // a was consumed (file: dep removed from deps); lodash was
-    // appended (transitive registry dep).
     assert!(!deps.contains_key("a"));
-    assert_eq!(deps.get("lodash"), Some(&"^4.0.0".to_string()));
+    assert!(
+        !deps.contains_key("lodash"),
+        "file folder registry dependencies must use isolated synthetic roots rather than leaking to consumer root"
+    );
+    let source = &result.install_pkgs[0].source;
+    let dep = &result.source_deps[source][0];
+    let root_key = dep
+        .registry_root
+        .as_deref()
+        .expect("file folder registry dependency must allocate a synthetic root");
+    assert!(root_key.starts_with(LPM_LOCAL_ROOT_PREFIX));
+    assert_eq!(deps.get(root_key), Some(&"npm:lodash@^4.0.0".to_string()));
     assert_eq!(result.install_pkgs.len(), 1); // just A
 }
 
 #[tokio::test]
-async fn pre_resolve_consumer_decl_wins_over_transitive_registry_dep() {
-    // First-come-first-serve merge: the consumer's own
-    // declaration of `lodash@^5` wins over A's declaration of
-    // `lodash@^4`. Acceptable v1 (umbrella).
+async fn pre_resolve_isolates_folder_registry_dep_from_consumer_declaration() {
     let store_root = tempfile::tempdir().unwrap();
     let store = PackageStore::at(store_root.path());
     let client = Arc::new(RegistryClient::new());
@@ -3346,7 +3352,7 @@ async fn pre_resolve_consumer_decl_wins_over_transitive_registry_dep() {
         ("a".to_string(), "file:./packages/a".to_string()),
         ("lodash".to_string(), "^5.0.0".to_string()),
     ]);
-    pre_resolve_non_registry_deps(
+    let result = pre_resolve_non_registry_deps(
         &client,
         &store,
         project_dir.path(),
@@ -3358,8 +3364,14 @@ async fn pre_resolve_consumer_decl_wins_over_transitive_registry_dep() {
     .await
     .unwrap();
 
-    // Consumer's declaration wins.
     assert_eq!(deps.get("lodash"), Some(&"^5.0.0".to_string()));
+    let source = &result.install_pkgs[0].source;
+    let root_key = result.source_deps[source][0]
+        .registry_root
+        .as_deref()
+        .expect("folder dependency must get its own isolated synthetic root");
+    assert!(root_key.starts_with(LPM_LOCAL_ROOT_PREFIX));
+    assert_eq!(deps.get(root_key), Some(&"npm:lodash@^4.0.0".to_string()));
 }
 
 #[tokio::test]

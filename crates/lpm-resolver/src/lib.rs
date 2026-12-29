@@ -33,6 +33,8 @@ pub use greedy::WorkspaceResolveOutcome;
 pub use greedy::{
     ExperimentalMetadataFetchTimings, ExperimentalVersionSelection,
     ExperimentalVersionSelectionOutcome, SharedMetadataConcurrency,
+    dedupe_peer_dependents_across_importers,
+    dedupe_peer_dependents_across_importers_with_readonly_tail,
     experimental_fetch_cached_package_info_with_policy,
     experimental_fetch_cached_package_info_with_policy_and_timings,
     experimental_fetch_exact_cached_package_info_with_policy_and_timings,
