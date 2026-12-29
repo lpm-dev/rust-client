@@ -931,6 +931,9 @@ pub struct ReusableObject {
     /// blocked-set capture can skip `package.json` / `binding.gyp` probes on
     /// freshly materialized unpatched CAS packages.
     pub no_lifecycle_scripts: bool,
+    /// Cached `ObjectRecord::manifest_name` captured from `package.json` on
+    /// cold extraction so warm hits can detect name mismatches without extra I/O.
+    pub manifest_name: Option<String>,
     /// Present ONLY when this in-memory `ReusableObject` was converted from a
     /// canonical `objects/<sri>` `ExtractedObject` whose staging rename was won
     /// by THIS process (`DECISIONS.md` #10). Callers MUST re-verify
@@ -947,6 +950,108 @@ pub struct ReusableObjectValidationBatch {
     meta_dir_verified: Arc<std::sync::atomic::AtomicBool>,
 }
 
+fn parse_manifest_name_from_bytes(bytes: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct ManifestNameOnly {
+        #[serde(default)]
+        name: Option<String>,
+    }
+    let text = std::str::from_utf8(bytes).ok()?;
+    let stripped = lpm_common::strip_utf8_bom_str(text);
+    serde_json::from_str::<ManifestNameOnly>(stripped)
+        .ok()
+        .and_then(|m| m.name)
+        .map(super::object_record::clamp_manifest_name)
+        .filter(|name| !name.is_empty())
+}
+
+pub fn read_manifest_name_from_dir(dir: &Path) -> Option<String> {
+    let bytes = lpm_common::read_file_capped(&dir.join("package.json"), 1024 * 1024).ok()?;
+    parse_manifest_name_from_bytes(&bytes)
+}
+
+impl Store {
+    /// Verifies once per probe batch that `objects/.lpm-object-meta` is a real
+    /// non-symlink directory so per-target sidecar reads can skip repeating the
+    /// parent `lstat`.
+    pub fn verify_object_meta_parent(&self) -> bool {
+        if self.file_cas.is_some() {
+            return false;
+        }
+        let meta_dir = self
+            .paths
+            .objects_root
+            .join(super::integrity::OBJECT_METADATA_DIR);
+        std::fs::symlink_metadata(&meta_dir).is_ok_and(|metadata| {
+            metadata.is_dir() && !lpm_common::is_symlink_or_junction(&metadata)
+        })
+    }
+
+    /// Opportunistically backfills `manifest_name` into a canonical store
+    /// `ObjectRecord` under non-blocking in-process and cross-process object
+    /// locks. Callers holding `object_move_lock(sri).read()` must drop that
+    /// guard first to avoid self-deadlock.
+    fn try_backfill_manifest_name_locked(
+        &self,
+        sri: &str,
+        object_dir: &Path,
+        expected_record: &ObjectRecord,
+        manifest_name: &str,
+    ) {
+        if expected_record.manifest_name.is_some()
+            || expected_record.adopted_link_pkg_dir.is_some()
+            || manifest_name.is_empty()
+            || !super::integrity::is_real_directory(object_dir)
+        {
+            return;
+        }
+        let Ok(_move_write_guard) = self.object_move_lock(sri).try_write() else {
+            return;
+        };
+        let Ok(Some(_adopt_lock)) = self.try_acquire_object_adopt_lock(sri) else {
+            return;
+        };
+        super::object_record::backfill_manifest_name_if_unchanged(
+            object_dir,
+            expected_record,
+            manifest_name,
+        );
+    }
+
+    /// Reads the `manifest_name` for a warm-linked registry target using the
+    /// `ObjectRecord` sidecar when populated (zero `package.json` reads on
+    /// current v2 objects), falling back to `materialized_dir/package.json` for
+    /// legacy in-tree objects, pre-existing records without `manifest_name`,
+    /// missing sidecars, or file-CAS stores. Only names read from the canonical
+    /// `object_dir` are eligible for global sidecar backfill.
+    pub fn read_warm_manifest_name(
+        &self,
+        sri: &str,
+        materialized_dir: &Path,
+        meta_parent_verified: bool,
+    ) -> Option<String> {
+        if self.file_cas.is_none()
+            && meta_parent_verified
+            && let Ok(object_dir) = self.paths.object_dir(sri)
+            && let Some(record) =
+                super::object_record::read_object_record_with_parent_check(&object_dir, false)
+        {
+            if let Some(manifest_name) = record.manifest_name {
+                return Some(manifest_name);
+            }
+            if record.adopted_link_pkg_dir.is_none()
+                && super::integrity::is_real_directory(&object_dir)
+                && let Some(canonical_name) = read_manifest_name_from_dir(&object_dir)
+            {
+                self.try_backfill_manifest_name_locked(sri, &object_dir, &record, &canonical_name);
+                return Some(canonical_name);
+            }
+            return read_manifest_name_from_dir(materialized_dir);
+        }
+        read_manifest_name_from_dir(materialized_dir)
+    }
+}
+
 /// Object directory just produced or validated by an extraction call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedObject {
@@ -958,6 +1063,7 @@ pub struct ExtractedObject {
     /// direct-rename adoption verify via one `lstat` instead of re-reading JSON.
     published_record: Option<Arc<ObjectRecord>>,
     published_record_identity: Option<RecordFileIdentity>,
+    manifest_name: Option<String>,
 }
 
 impl ExtractedObject {
@@ -1013,14 +1119,24 @@ impl ExtractedObject {
             .is_some_and(|record| record.no_lifecycle_scripts)
     }
 
+    pub fn manifest_name(&self) -> Option<&str> {
+        self.manifest_name.as_deref().or_else(|| {
+            self.published_record
+                .as_ref()
+                .and_then(|record| record.manifest_name.as_deref())
+        })
+    }
+
     /// Convert a freshly extracted object into its `(source_sri, ReusableObject)`
     /// pair so callers in the same install can skip redundant disk re-validation.
     pub fn into_reusable(self) -> (String, ReusableObject) {
+        let fallback_manifest_name = self.manifest_name.clone();
         let (
             readonly_files,
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
+            manifest_name,
             published_record_identity,
         ) = if let Some((ro, clean)) = self.materialization_flags() {
             (
@@ -1028,6 +1144,7 @@ impl ExtractedObject {
                 clean,
                 self.no_optional_peers(),
                 self.no_lifecycle_scripts(),
+                self.manifest_name().map(str::to_string),
                 self.published_record_identity,
             )
         } else if !super::integrity::object_identity_is_in_tree(&self.path)
@@ -1039,10 +1156,11 @@ impl ExtractedObject {
                 record.clean_package_root,
                 record.no_optional_peers,
                 record.no_lifecycle_scripts,
+                record.manifest_name.or(fallback_manifest_name),
                 None,
             )
         } else {
-            (false, false, false, false, None)
+            (false, false, false, false, fallback_manifest_name, None)
         };
         (
             self.source_sri,
@@ -1053,6 +1171,7 @@ impl ExtractedObject {
                 clean_package_root,
                 no_optional_peers,
                 no_lifecycle_scripts,
+                manifest_name,
                 published_record_identity,
             },
         )
@@ -4833,17 +4952,12 @@ impl Store {
         lpm_common::try_acquire_single_file_exclusive_lock_from_file(file)
     }
 
-    /// Blocking shared cross-process lock on `adopt-<sri>.lock` (creating the
-    /// lock file on Linux when writable, degrading cleanly on read-only stores).
-    /// Prevents another process from direct-renaming `objects/<sri>` away while
-    /// this process copies from it or publishes & settles its `ObjectRecord`.
-    /// Because adopters only ever non-blocking `try_lock` exclusively, holding
-    /// this shared lock cannot form a deadlock cycle.
-    /// Blocking exclusive cross-process lock on `adopt-<sri>.lock` used only by
-    /// `force_reverify` object replacement. Because every caller acquires
-    /// `object_move_lock(sri)` before `adopt-<sri>.lock` and `publish_staged_object`
-    /// holds no `build_entry_lock`, this preserves the strict lock order while
-    /// excluding cross-process readers during object replacement and record settlement.
+    /// Blocking exclusive cross-process lock on `adopt-<sri>.lock` used by
+    /// `force_reverify` object replacement and `backfill_security_cache_if_enabled`.
+    /// Because every caller acquires `object_move_lock(sri)` before `adopt-<sri>.lock`
+    /// and neither holds a `build_entry_lock`, this preserves the strict lock order
+    /// while excluding cross-process readers during object replacement, security cache
+    /// backfill, and record settlement.
     fn acquire_object_adopt_write_lock(
         &self,
         sri: &str,
@@ -5012,6 +5126,9 @@ impl Store {
                         &record,
                     ) {
                         self.backfill_security_cache_if_enabled(&object_dir, sri);
+                        let manifest_name = record
+                            .manifest_name
+                            .or_else(|| read_manifest_name_from_dir(&object_dir));
                         return Ok(Some(ReusableObject {
                             path: object_dir,
                             object_integrity: VerifiedObjectIntegrity::new_source(
@@ -5021,12 +5138,16 @@ impl Store {
                             clean_package_root: false,
                             no_optional_peers: record.no_optional_peers,
                             no_lifecycle_scripts: record.no_lifecycle_scripts,
+                            manifest_name,
                             published_record_identity: None,
                         }));
                     }
                 }
                 // Never write `.lpm-security.json` inside `links/<key>/node_modules/<pkg>/`
                 // — writing into an adopted link dir would race with metadata integrity checks.
+                let manifest_name = record
+                    .manifest_name
+                    .or_else(|| read_manifest_name_from_dir(&adopted_dir));
                 return Ok(Some(ReusableObject {
                     path: adopted_dir,
                     object_integrity: VerifiedObjectIntegrity::new_source(record.object_integrity),
@@ -5034,6 +5155,7 @@ impl Store {
                     clean_package_root: record.clean_package_root,
                     no_optional_peers: record.no_optional_peers,
                     no_lifecycle_scripts: record.no_lifecycle_scripts,
+                    manifest_name,
                     published_record_identity: None,
                 }));
             }
@@ -5046,6 +5168,8 @@ impl Store {
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
+            manifest_name,
+            pending_manifest_name_backfill,
         }) = object_integrity_with_flags_or_remove_with_timings(
             &object_dir,
             "before cache reuse",
@@ -5071,6 +5195,15 @@ impl Store {
             }
         }
         let security_enabled = self.security_analysis_policy.is_enabled();
+        drop(move_read_guard);
+        if let Some(pending) = pending_manifest_name_backfill {
+            self.try_backfill_manifest_name_locked(
+                sri,
+                &object_dir,
+                &pending.expected_record,
+                &pending.manifest_name,
+            );
+        }
         self.backfill_security_cache_if_enabled(&object_dir, sri);
         Ok(Some(ReusableObject {
             path: object_dir,
@@ -5079,6 +5212,7 @@ impl Store {
             clean_package_root: clean_package_root && !security_enabled,
             no_optional_peers,
             no_lifecycle_scripts,
+            manifest_name,
             published_record_identity: None,
         }))
     }
@@ -5143,6 +5277,9 @@ impl Store {
                         &record,
                     ) {
                         self.backfill_security_cache_if_enabled(&object_dir, sri);
+                        let manifest_name = record
+                            .manifest_name
+                            .or_else(|| read_manifest_name_from_dir(&object_dir));
                         timings.total_ms = total_start.elapsed().as_millis();
                         return Ok((
                             Some(ReusableObject {
@@ -5154,12 +5291,16 @@ impl Store {
                                 clean_package_root: false,
                                 no_optional_peers: record.no_optional_peers,
                                 no_lifecycle_scripts: record.no_lifecycle_scripts,
+                                manifest_name,
                                 published_record_identity: None,
                             }),
                             timings,
                         ));
                     }
                 }
+                let manifest_name = record
+                    .manifest_name
+                    .or_else(|| read_manifest_name_from_dir(&adopted_dir));
                 timings.total_ms = total_start.elapsed().as_millis();
                 return Ok((
                     Some(ReusableObject {
@@ -5171,6 +5312,7 @@ impl Store {
                         clean_package_root: record.clean_package_root,
                         no_optional_peers: record.no_optional_peers,
                         no_lifecycle_scripts: record.no_lifecycle_scripts,
+                        manifest_name,
                         published_record_identity: None,
                     }),
                     timings,
@@ -5207,6 +5349,8 @@ impl Store {
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
+            manifest_name,
+            pending_manifest_name_backfill,
         }) = object_integrity_with_flags_or_remove_with_timings(
             &object_dir,
             "before cache reuse",
@@ -5241,6 +5385,15 @@ impl Store {
             }
         }
         let security_enabled = self.security_analysis_policy.is_enabled();
+        drop(move_read_guard);
+        if let Some(pending) = pending_manifest_name_backfill {
+            self.try_backfill_manifest_name_locked(
+                sri,
+                &object_dir,
+                &pending.expected_record,
+                &pending.manifest_name,
+            );
+        }
         self.backfill_security_cache_if_enabled(&object_dir, sri);
         timings.total_ms = total_start.elapsed().as_millis();
         Ok((
@@ -5251,6 +5404,7 @@ impl Store {
                 clean_package_root: clean_package_root && !security_enabled,
                 no_optional_peers,
                 no_lifecycle_scripts,
+                manifest_name,
                 published_record_identity: None,
             }),
             timings,
@@ -5664,6 +5818,7 @@ impl Store {
                     object_integrity: FreshObjectIntegrity::new(reusable.object_integrity),
                     published_record: None,
                     published_record_identity: None,
+                    manifest_name: reusable.manifest_name,
                 },
                 link_entry: None,
                 source_sri: sri.to_string(),
@@ -5938,8 +6093,12 @@ impl Store {
         let StagedTreeDigests {
             integrities: streamed_integrities,
             clone_preserved,
+            root_package_json,
             ..
         } = staged;
+        let fused_manifest_name = root_package_json
+            .as_deref()
+            .and_then(parse_manifest_name_from_bytes);
         let stats = streamed_integrities.stats;
         stage_timings.file_count = stats.file_count;
         stage_timings.dir_count = stats.dir_count;
@@ -5952,7 +6111,8 @@ impl Store {
             object_identity.clone(),
             super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
                 .with_clone_preserved(clone_preserved.clone()),
-        );
+        )
+        .with_manifest_name(fused_manifest_name.clone());
         adopted_record.adopted_link_pkg_dir = Some(format!(
             "{LINKS_DIR}/{}/{LINK_NODE_MODULES}/{}",
             spec.graph_key.dir_name(),
@@ -6126,6 +6286,7 @@ impl Store {
             object_integrity,
             published_record: adopted_record_ok.then(|| Arc::new(adopted_record)),
             published_record_identity,
+            manifest_name: fused_manifest_name,
         };
         let link_entry = LinkEntry {
             link_dir: final_dir,
@@ -6200,7 +6361,7 @@ impl Store {
         if self.force_reverify {
             return Ok(None);
         }
-        let _move_read_guard = self
+        let move_read_guard = self
             .object_move_lock(sri)
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -6234,14 +6395,41 @@ impl Store {
             return Ok(None);
         }
 
-        self.backfill_security_cache_if_enabled(object_dir, sri);
         tracing::debug!(target = %object_dir.display(), "virtual store: object hit");
+        let (cached_manifest_name, pending_manifest_name_backfill) =
+            if !super::integrity::object_identity_is_in_tree(object_dir) {
+                if let Some(record) = read_object_record(object_dir) {
+                    let (name, pending) =
+                        super::object_record::resolve_store_record_manifest_name_read_only(
+                            object_dir, record,
+                        );
+                    (
+                        name.or_else(|| read_manifest_name_from_dir(object_dir)),
+                        pending,
+                    )
+                } else {
+                    (read_manifest_name_from_dir(object_dir), None)
+                }
+            } else {
+                (read_manifest_name_from_dir(object_dir), None)
+            };
+        drop(move_read_guard);
+        if let Some(pending) = pending_manifest_name_backfill {
+            self.try_backfill_manifest_name_locked(
+                sri,
+                object_dir,
+                &pending.expected_record,
+                &pending.manifest_name,
+            );
+        }
+        self.backfill_security_cache_if_enabled(object_dir, sri);
         Ok(Some(ExtractedObject {
             path: object_dir.to_path_buf(),
             source_sri: sri.to_string(),
             object_integrity: FreshObjectIntegrity::new(object_integrity),
             published_record: None,
             published_record_identity: None,
+            manifest_name: cached_manifest_name,
         }))
     }
 
@@ -7046,12 +7234,12 @@ impl Store {
     ) -> Result<(ExtractedObject, StageTimings), LpmError> {
         let early_finalize_ms = timings.finalize_tree_integrity_ms;
         let finalize_start = std::time::Instant::now();
-        let _move_read_guard = (!self.force_reverify).then(|| {
+        let move_read_guard = (!self.force_reverify).then(|| {
             self.object_move_lock(sri)
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        let _move_write_guard = self.force_reverify.then(|| {
+        let move_write_guard = self.force_reverify.then(|| {
             self.object_move_lock(sri)
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -7086,6 +7274,17 @@ impl Store {
             let _ = clean_package_root;
             false
         };
+        // Extract `manifest_name` before branching on v2 vs v3 file-CAS so both
+        // store layouts carry the tarball's declared package name.
+        let pkg_json_bytes_once = match root_package_json {
+            Some(bytes) => Ok(bytes),
+            None => lpm_common::read_file_capped(&tmp_dir.join("package.json"), 1024 * 1024)
+                .map_err(|_| ()),
+        };
+        let extracted_manifest_name = pkg_json_bytes_once
+            .as_ref()
+            .ok()
+            .and_then(|bytes| parse_manifest_name_from_bytes(bytes));
         // The default store keeps an object's identity in one record beside
         // its tree. v3 keeps it in the tree, where its CAS source reads it.
         let (integrities, record) = if self.file_cas.is_none() {
@@ -7094,14 +7293,7 @@ impl Store {
                 ObjectIntegrityPolicy::Source => source_object_integrity(sri),
             };
             let (no_optional_peers, no_lifecycle_scripts) = {
-                let pkg_json_bytes = match root_package_json {
-                    Some(bytes) => Ok(bytes),
-                    None => {
-                        lpm_common::read_file_capped(&tmp_dir.join("package.json"), 1024 * 1024)
-                            .map_err(|_| ())
-                    }
-                };
-                match pkg_json_bytes {
+                match pkg_json_bytes_once {
                     Ok(bytes) => {
                         const PEER_META_KEY: &[u8] = b"peerDependenciesMeta";
                         const UNICODE_ESCAPE: &[u8] = b"\\u";
@@ -7156,7 +7348,8 @@ impl Store {
             };
             let record = ObjectRecord::new(sri, object_identity.clone(), tree_snapshot)
                 .with_materialization_flags(readonly_files, clean_package_root, no_optional_peers)
-                .with_no_lifecycle_scripts(no_lifecycle_scripts);
+                .with_no_lifecycle_scripts(no_lifecycle_scripts)
+                .with_manifest_name(extracted_manifest_name.clone());
             let prepared_record = if self.force_reverify {
                 None
             } else {
@@ -7214,12 +7407,12 @@ impl Store {
             .as_ref()
             .and_then(|(_, prepared)| prepared.as_ref())
             .is_some_and(|prepared| !prepared.has_exclusive_identity());
-        let _force_adopt_write_lock = if self.force_reverify {
+        let force_adopt_write_lock = if self.force_reverify {
             Some(self.acquire_object_adopt_write_lock(sri)?)
         } else {
             None
         };
-        let mut publish_adopt_read_lock = if _force_adopt_write_lock.is_some() {
+        let mut publish_adopt_read_lock = if force_adopt_write_lock.is_some() {
             None
         } else if needs_eager_adopt_lock {
             self.acquire_object_adopt_read_lock_or_readonly(sri)
@@ -7346,7 +7539,7 @@ impl Store {
                                     .and_then(|id| id.with_captured_dir(staged_dir_identity));
                             } else {
                                 if publish_adopt_read_lock.is_none()
-                                    && _force_adopt_write_lock.is_none()
+                                    && force_adopt_write_lock.is_none()
                                 {
                                     publish_adopt_read_lock = self
                                         .acquire_object_adopt_read_lock_or_readonly(sri)
@@ -7414,6 +7607,10 @@ impl Store {
                         super::link_preclone::sweep_abandoned_in_background(self.paths.root());
                     }
                 }
+                let published_manifest_name = record
+                    .as_ref()
+                    .and_then(|(record, _)| record.manifest_name.clone())
+                    .or(extracted_manifest_name);
                 Ok(ExtractedObject {
                     path: object_dir,
                     source_sri: sri.to_string(),
@@ -7422,6 +7619,7 @@ impl Store {
                         .then(|| record.map(|(record, _)| Arc::new(record)))
                         .flatten(),
                     published_record_identity,
+                    manifest_name: published_manifest_name,
                 })
             }
             Err(error) if self.force_reverify => {
@@ -7470,13 +7668,22 @@ impl Store {
                         )));
                     }
                 }
+                drop(publish_adopt_read_lock.take());
+                drop(force_adopt_write_lock);
+                drop(move_read_guard);
+                drop(move_write_guard);
                 self.backfill_security_cache_if_enabled(&object_dir, sri);
+                let collision_manifest_name = record
+                    .as_ref()
+                    .and_then(|(record, _)| record.manifest_name.clone())
+                    .or(extracted_manifest_name);
                 Ok(ExtractedObject {
                     path: object_dir,
                     source_sri: sri.to_string(),
                     object_integrity: FreshObjectIntegrity::new(object_integrity),
                     published_record: None,
                     published_record_identity: None,
+                    manifest_name: collision_manifest_name,
                 })
             }
         };
@@ -8429,8 +8636,10 @@ impl Store {
         // Hold the blocking shared per-SRI adopt lock whenever we are NOT
         // adopting `source_sri` ourselves — even if `objects/<sri>` currently
         // exists — so another process cannot direct-rename `objects/<sri>` away
-        // mid-copy, and so we wait cleanly if another process is mid-adoption.
-        // Adopters only non-blocking `try_lock`, so no deadlock is possible.
+        // mid-copy, and so we wait cleanly if another process is mid-adoption,
+        // `force_reverify` replacement, or `backfill_security_cache_if_enabled`.
+        // Exclusive `adopt-<sri>.lock` writers never hold a `build_entry_lock`
+        // (and adopters only non-blocking `try_lock`), so no deadlock is possible.
         let _adopt_wait_lock =
             if move_write_guard.is_none() && (self.file_cas.is_none() || needs_force_deep_verify) {
                 self.acquire_object_adopt_read_lock_or_readonly(&source_sri)?
@@ -10041,15 +10250,36 @@ impl Store {
         if !self.security_analysis_policy.is_enabled() {
             return;
         }
-        // Invalidate `clean_package_root` BEFORE writing `.lpm-security.json`
-        // so macOS `clonefile` callers never skip stripping the newly added
-        // internal marker file.
-        if let Some(mut record) = read_object_record(object_dir)
-            && record.clean_package_root
+        let has_clean_root =
+            read_object_record(object_dir).is_some_and(|record| record.clean_package_root);
+        if !has_clean_root
+            && lpm_security::behavioral::read_cached_analysis(object_dir, sri).is_some()
         {
-            record.clean_package_root = false;
-            if replace_object_record(object_dir, &record).is_err() {
+            return;
+        }
+        // Hold both `object_move_lock(sri)` and the cross-process `adopt-<sri>.lock`
+        // across `clean_package_root` invalidation and `.lpm-security.json` backfill
+        // so concurrent `force_reverify` replacements or `manifest_name` backfills
+        // can never leave a mismatched security cache paired with `clean_package_root = true`.
+        let _move_write_guard = self
+            .object_move_lock(sri)
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(_adopt_lock) = self.acquire_object_adopt_write_lock(sri) else {
+            return;
+        };
+        if !super::integrity::is_real_directory(object_dir) {
+            return;
+        }
+        if let Some(mut record) = read_object_record(object_dir) {
+            if record.source_sri != sri {
                 return;
+            }
+            if record.clean_package_root {
+                record.clean_package_root = false;
+                if replace_object_record(object_dir, &record).is_err() {
+                    return;
+                }
             }
         }
         match lpm_security::behavioral::backfill_cached_analysis(object_dir, sri) {

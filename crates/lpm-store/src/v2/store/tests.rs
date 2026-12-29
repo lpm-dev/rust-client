@@ -2056,6 +2056,7 @@ fn populate_link_entry_with_fresh_object_rejects_digest_transplant() {
         object_integrity: fresh_a.object_integrity.clone(),
         published_record: None,
         published_record_identity: None,
+        manifest_name: None,
     };
     assert!(!fresh_a.object_integrity.as_str().is_empty());
 
@@ -15251,4 +15252,392 @@ fn structural_window_disables_fused_cold_extract_and_validates_strict_invariants
     );
     sw_bad.package_json_size = Some(42);
     assert!(!sw_bad.is_valid());
+}
+
+#[test]
+fn extracted_and_reusable_objects_record_manifest_name_from_tarball_package_json() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"actual-pkg-name\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+    assert_eq!(extracted.manifest_name(), Some("actual-pkg-name"));
+
+    let (_, reusable_from_fresh) = extracted.into_reusable();
+    assert_eq!(
+        reusable_from_fresh.manifest_name.as_deref(),
+        Some("actual-pkg-name")
+    );
+
+    let reusable_from_disk = store.reusable_object(&sri).unwrap().expect("warm hit");
+    assert_eq!(
+        reusable_from_disk.manifest_name.as_deref(),
+        Some("actual-pkg-name")
+    );
+}
+
+#[test]
+fn oversized_and_heavily_escaped_manifest_name_is_bounded_and_readable_on_warm_hit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let oversized_escaped = "\\u0001".repeat(2000);
+    let pkg_json = format!("{{\"name\":\"{oversized_escaped}\",\"version\":\"1.0.0\"}}");
+    let tarball = build_test_tarball(&[
+        ("package.json", pkg_json.as_bytes()),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+    let recorded = extracted
+        .manifest_name()
+        .expect("oversized manifest name must still be recorded in bounded form");
+    assert!(
+        recorded.len() <= 256,
+        "recorded manifest_name must be bounded to <= 256 bytes, got {}",
+        recorded.len()
+    );
+
+    let reusable_from_disk = store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("bounded ObjectRecord must remain readable under 8 KiB cap");
+    assert_eq!(reusable_from_disk.manifest_name.as_deref(), Some(recorded));
+}
+
+#[test]
+fn schema1_object_record_without_manifest_name_backfills_sidecar_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"legacy-backfilled-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (_, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+
+    let object_dir = store.paths.object_dir(&sri).unwrap();
+    let record_path = super::super::object_record::object_record_path(&object_dir).unwrap();
+    let mut record_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record_json.as_object_mut().unwrap().remove("manifest_name");
+    std::fs::write(&record_path, serde_json::to_vec(&record_json).unwrap()).unwrap();
+
+    let empty_materialized = tempfile::tempdir().unwrap();
+    let first_read = store.read_warm_manifest_name(&sri, empty_materialized.path(), true);
+    assert_eq!(first_read.as_deref(), Some("legacy-backfilled-pkg"));
+
+    let updated_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    assert_eq!(
+        updated_json.get("manifest_name").and_then(|v| v.as_str()),
+        Some("legacy-backfilled-pkg"),
+        "warm read on schema-1 record without manifest_name must atomically backfill the sidecar"
+    );
+
+    // Subsequent warm read must succeed purely from the backfilled sidecar
+    // without touching package.json (empty materialized dir + missing object package.json).
+    let pkg_json = object_dir.join("package.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&object_dir).unwrap().permissions();
+        perms.set_mode(0o755);
+        let _ = std::fs::set_permissions(&object_dir, perms);
+        let mut file_perms = std::fs::metadata(&pkg_json).unwrap().permissions();
+        file_perms.set_mode(0o644);
+        let _ = std::fs::set_permissions(&pkg_json, file_perms);
+    }
+    std::fs::remove_file(&pkg_json).unwrap();
+
+    let second_read = store.read_warm_manifest_name(&sri, empty_materialized.path(), true);
+    assert_eq!(
+        second_read.as_deref(),
+        Some("legacy-backfilled-pkg"),
+        "subsequent warm read must use backfilled sidecar without reading package.json"
+    );
+}
+
+#[test]
+fn manifest_name_backfill_skips_when_record_changes_concurrently() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"concurrent-swap-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (_, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+
+    let object_dir = store.paths.object_dir(&sri).unwrap();
+    let record_path = super::super::object_record::object_record_path(&object_dir).unwrap();
+    let mut record_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record_json.as_object_mut().unwrap().remove("manifest_name");
+    std::fs::write(&record_path, serde_json::to_vec(&record_json).unwrap()).unwrap();
+
+    let initial_record = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert!(initial_record.manifest_name.is_none());
+
+    // Simulate concurrent adoption / clean_package_root mutation landing on disk
+    // between the initial read and the opportunistic backfill.
+    let mut newer_record = initial_record.clone();
+    newer_record.adopted_link_pkg_dir =
+        Some("links/adopted-key/node_modules/concurrent-swap-pkg".to_string());
+    newer_record.clean_package_root = false;
+    super::super::object_record::replace_object_record(&object_dir, &newer_record).unwrap();
+
+    store.try_backfill_manifest_name_locked(
+        &sri,
+        &object_dir,
+        &initial_record,
+        "concurrent-swap-pkg",
+    );
+
+    let after_adoption_swap = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        after_adoption_swap, newer_record,
+        "backfill must never clobber a concurrently updated adopted record"
+    );
+
+    // Also verify a non-adoption field mutation (e.g. clean_package_root toggled)
+    // prevents stale overwrite.
+    let mut clean_flipped = initial_record.clone();
+    clean_flipped.clean_package_root = !initial_record.clean_package_root;
+    super::super::object_record::replace_object_record(&object_dir, &clean_flipped).unwrap();
+
+    store.try_backfill_manifest_name_locked(
+        &sri,
+        &object_dir,
+        &initial_record,
+        "concurrent-swap-pkg",
+    );
+
+    let after_flag_swap = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        after_flag_swap, clean_flipped,
+        "backfill must skip when clean_package_root changed between read and write"
+    );
+
+    // Holding the in-process move read lock must also cause opportunistic backfill to skip.
+    super::super::object_record::replace_object_record(&object_dir, &initial_record).unwrap();
+    let _held_read = store.object_move_lock(&sri).read().unwrap();
+    store.try_backfill_manifest_name_locked(
+        &sri,
+        &object_dir,
+        &initial_record,
+        "concurrent-swap-pkg",
+    );
+    drop(_held_read);
+    let after_contended = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        after_contended, initial_record,
+        "backfill must skip immediately when object_move_lock is contended"
+    );
+}
+
+#[test]
+fn warm_manifest_name_materialized_fallback_does_not_mutate_global_object_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"canonical-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (_, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+
+    let object_dir = store.paths.object_dir(&sri).unwrap();
+    let record_path = super::super::object_record::object_record_path(&object_dir).unwrap();
+    let mut record_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
+    record_json.as_object_mut().unwrap().remove("manifest_name");
+    std::fs::write(&record_path, serde_json::to_vec(&record_json).unwrap()).unwrap();
+
+    // Remove canonical package.json so only the project-local materialized dir has a manifest.
+    let pkg_json = object_dir.join("package.json");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&object_dir).unwrap().permissions();
+        perms.set_mode(0o755);
+        let _ = std::fs::set_permissions(&object_dir, perms);
+        let mut file_perms = std::fs::metadata(&pkg_json).unwrap().permissions();
+        file_perms.set_mode(0o644);
+        let _ = std::fs::set_permissions(&pkg_json, file_perms);
+    }
+    std::fs::remove_file(&pkg_json).unwrap();
+
+    let materialized = tempfile::tempdir().unwrap();
+    std::fs::write(
+        materialized.path().join("package.json"),
+        r#"{"name":"project-local-tampered-name","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let observed = store.read_warm_manifest_name(&sri, materialized.path(), true);
+    assert_eq!(
+        observed.as_deref(),
+        Some("project-local-tampered-name"),
+        "caller should still receive the local materialized fallback name"
+    );
+
+    let record_after = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        record_after.manifest_name, None,
+        "materialized_dir fallback must never poison the shared global store ObjectRecord"
+    );
+}
+
+#[test]
+fn manifest_name_backfill_and_security_clean_package_root_update_do_not_clobber_each_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store_disabled = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"coordinated-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 1;" as &[u8]),
+    ]);
+    let (_, sri, _) = store_disabled
+        .extract_object_from_bytes_with_fresh_integrity(&tarball, None)
+        .unwrap();
+
+    let object_dir = store_disabled.paths.object_dir(&sri).unwrap();
+    let record_path = super::super::object_record::object_record_path(&object_dir).unwrap();
+    let mut record = super::super::object_record::read_object_record(&object_dir).unwrap();
+    record.manifest_name = None;
+    record.clean_package_root = true;
+    super::super::object_record::replace_object_record(&object_dir, &record).unwrap();
+
+    // Holding the cross-process adopt lock must block opportunistic manifest_name backfill
+    // AND wait out security cache backfill until the lock is released.
+    let adopt_lock = store_disabled
+        .acquire_object_adopt_write_lock(&sri)
+        .expect("acquire cross-process adopt lock");
+    store_disabled.try_backfill_manifest_name_locked(&sri, &object_dir, &record, "coordinated-pkg");
+    let while_locked = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        while_locked.manifest_name, None,
+        "opportunistic manifest_name backfill must skip when adopt lock is held"
+    );
+
+    let bg_store_root = tmp.path().to_path_buf();
+    let bg_object_dir = object_dir.clone();
+    let bg_sri = sri.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let bg_handle = std::thread::spawn(move || {
+        let store_enabled = Store::at_with_policies(
+            &bg_store_root,
+            ObjectIntegrityPolicy::Source,
+            crate::SecurityAnalysisPolicy::Enabled,
+        );
+        started_tx.send(()).unwrap();
+        store_enabled.backfill_security_cache_if_enabled(&bg_object_dir, &bg_sri);
+    });
+    started_rx.recv().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(60));
+    let during_adopt_lock = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert!(
+        during_adopt_lock.clean_package_root,
+        "security backfill must wait on adopt lock instead of mutating ObjectRecord while lock is held"
+    );
+    drop(adopt_lock);
+    bg_handle.join().unwrap();
+
+    let after_bg_security = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert!(
+        !after_bg_security.clean_package_root,
+        "security backfill must clear clean_package_root once adopt lock is released"
+    );
+
+    // Re-seed clean_package_root = true and verify reusable_object with security analysis
+    // enabled coordinates both manifest_name backfill and clean_package_root invalidation.
+    let mut fresh_record = after_bg_security;
+    fresh_record.manifest_name = None;
+    fresh_record.clean_package_root = true;
+    super::super::object_record::replace_object_record(&object_dir, &fresh_record).unwrap();
+
+    let store_enabled = Store::at_with_policies(
+        tmp.path(),
+        ObjectIntegrityPolicy::Source,
+        crate::SecurityAnalysisPolicy::Enabled,
+    );
+    let reused = store_enabled
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("object should be reusable");
+    assert_eq!(reused.manifest_name.as_deref(), Some("coordinated-pkg"));
+
+    let updated = super::super::object_record::read_object_record(&object_dir).unwrap();
+    assert_eq!(
+        updated.manifest_name.as_deref(),
+        Some("coordinated-pkg"),
+        "security clean_package_root update must preserve backfilled manifest_name"
+    );
+    assert!(
+        !updated.clean_package_root,
+        "manifest_name backfill must never revert clean_package_root back to true"
+    );
+    assert!(
+        std::fs::read(&record_path).is_ok(),
+        "object record must remain valid on disk"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_adopt_lock_does_not_delete_valid_object_during_identity_rewrite() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::at(tmp.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            b"{\"name\":\"readonly-lock-pkg\",\"version\":\"1.0.0\"}" as &[u8],
+        ),
+        ("index.js", b"module.exports = 42;" as &[u8]),
+    ]);
+    let (object, sri) = extract_source_object_with_tree_baseline(&store, &tarball);
+    let object_dir = object.path;
+    let lock_path = store.paths.object_adopt_lock_path(&sri).unwrap();
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    std::fs::write(&lock_path, b"").unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let reused = store
+        .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Tree)
+        .unwrap();
+
+    let _ = std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644));
+
+    assert!(
+        object_dir.is_dir(),
+        "readonly adopt lock failure must never delete a verified valid object"
+    );
+    assert!(
+        reused.is_some(),
+        "valid object must remain reusable when adopt lock is readonly"
+    );
 }

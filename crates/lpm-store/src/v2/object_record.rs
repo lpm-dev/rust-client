@@ -27,6 +27,19 @@ const OBJECT_RECORD_SCHEMA: u32 = 1;
 const OBJECT_RECORD_EXTENSION: &str = ".json";
 const OBJECT_RECORD_MAX_BYTES: u64 = 8 * 1024;
 const SOURCE_SRI_MAX_BYTES: usize = 512;
+pub(crate) const MAX_RECORDED_MANIFEST_NAME_BYTES: usize = 256;
+
+pub(crate) fn clamp_manifest_name(mut name: String) -> String {
+    if name.len() <= MAX_RECORDED_MANIFEST_NAME_BYTES {
+        return name;
+    }
+    let mut end = MAX_RECORDED_MANIFEST_NAME_BYTES;
+    while end > 0 && !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    name.truncate(end);
+    name
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ObjectRecord {
@@ -66,6 +79,11 @@ pub(crate) struct ObjectRecord {
     /// `package.json` and `stat`ing `binding.gyp` on unpatched CAS objects.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) no_lifecycle_scripts: bool,
+    /// `name` field parsed from the tarball's root `package.json` during cold
+    /// extraction, cached here so warm hits can verify requested-vs-manifest
+    /// identity without re-opening `package.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest_name: Option<String>,
 }
 
 const ADOPTED_LINK_PATH_MAX_BYTES: usize = 1024;
@@ -221,6 +239,7 @@ impl ObjectRecord {
             clean_package_root: false,
             no_optional_peers: false,
             no_lifecycle_scripts: false,
+            manifest_name: None,
         }
     }
 
@@ -241,6 +260,13 @@ impl ObjectRecord {
         self
     }
 
+    pub(crate) fn with_manifest_name(mut self, manifest_name: Option<String>) -> Self {
+        self.manifest_name = manifest_name
+            .map(clamp_manifest_name)
+            .filter(|name| !name.is_empty());
+        self
+    }
+
     fn is_valid(&self) -> bool {
         self.schema == OBJECT_RECORD_SCHEMA
             && !self.source_sri.is_empty()
@@ -248,6 +274,9 @@ impl ObjectRecord {
             && self.source_sri.trim() == self.source_sri
             && valid_sha256_integrity(&self.object_integrity)
             && self.tree_snapshot.is_valid()
+            && self.manifest_name.as_deref().is_none_or(|name| {
+                !name.is_empty() && name.len() <= MAX_RECORDED_MANIFEST_NAME_BYTES
+            })
             && self
                 .adopted_link_pkg_dir
                 .as_deref()
@@ -719,6 +748,69 @@ pub(crate) fn replace_object_record(
     let bytes = record.to_bytes()?;
     ensure_record_dir(&path)?;
     replace_record_bytes(&path, &bytes)
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingManifestNameBackfill {
+    pub(crate) expected_record: ObjectRecord,
+    pub(crate) manifest_name: String,
+}
+
+/// Caller must hold both `object_move_lock(sri)` exclusively and the
+/// cross-process `adopt-<sri>.lock` exclusively. Re-reads the sidecar under
+/// those locks and writes only when the canonical `object_dir` is still a real
+/// directory and the record on disk matches `expected_record` verbatim.
+pub(crate) fn backfill_manifest_name_if_unchanged(
+    object_dir: &Path,
+    expected_record: &ObjectRecord,
+    manifest_name: &str,
+) {
+    if expected_record.manifest_name.is_some()
+        || expected_record.adopted_link_pkg_dir.is_some()
+        || manifest_name.is_empty()
+        || !super::integrity::is_real_directory(object_dir)
+    {
+        return;
+    }
+    let Some(current) = read_object_record(object_dir) else {
+        return;
+    };
+    if current != *expected_record
+        || current.adopted_link_pkg_dir.is_some()
+        || current.manifest_name.is_some()
+    {
+        return;
+    }
+    let updated = current.with_manifest_name(Some(manifest_name.to_string()));
+    if !updated.is_valid() {
+        return;
+    }
+    let _ = replace_object_record(object_dir, &updated);
+}
+
+/// Return `record.manifest_name` when present, or read `object_dir/package.json`
+/// without mutating the sidecar so callers holding read locks can drop them
+/// before attempting a lock-coordinated backfill.
+pub(crate) fn resolve_store_record_manifest_name_read_only(
+    object_dir: &Path,
+    record: ObjectRecord,
+) -> (Option<String>, Option<PendingManifestNameBackfill>) {
+    if let Some(name) = record.manifest_name {
+        return (Some(name), None);
+    }
+    if record.adopted_link_pkg_dir.is_some() || !super::integrity::is_real_directory(object_dir) {
+        return (None, None);
+    }
+    let Some(name) = super::store::read_manifest_name_from_dir(object_dir) else {
+        return (None, None);
+    };
+    (
+        Some(name.clone()),
+        Some(PendingManifestNameBackfill {
+            expected_record: record,
+            manifest_name: name,
+        }),
+    )
 }
 
 /// Replace the record for `object_dir` atomically and return its on-disk file

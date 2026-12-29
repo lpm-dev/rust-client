@@ -57,8 +57,10 @@
 use crate::package_manager_release_age::PackageManagerReleaseAge;
 pub use lpm_cli_config::release_age_config::parse_duration;
 pub use lpm_cli_config::release_age_config::{
-    DEFAULT_MIN_RELEASE_AGE_SECS, GLOBAL_KEY, GLOBAL_POLICY_KEY, PackageReleaseAgeConfig,
-    ReleaseAgeConfig, ReleaseAgePolicy, describe_minimum_release_age, parse_strict_u64_string,
+    DEFAULT_MIN_RELEASE_AGE_SECS, GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY, GLOBAL_KEY,
+    GLOBAL_POLICY_KEY, PackageReleaseAgeConfig, ReleaseAgeConfig, ReleaseAgePolicy,
+    describe_minimum_release_age, parse_strict_u64_string, registry_host_label,
+    registry_url_matches_allowlist, validate_allow_unverifiable_registries,
     validate_release_age_excludes,
 };
 use lpm_cli_config::release_age_config::{
@@ -549,12 +551,85 @@ impl ReleaseAgeResolver {
         )?;
         extend_unique_excludes(&mut minimum_release_age_exclude, validated_cli_excludes);
 
+        let managed_allow_unverifiable = &effective_authorized
+            .managed_floors
+            .minimum_release_age_allow_unverifiable_registries;
+        let global_allow_unverifiable = global_release_age_config
+            .as_ref()
+            .map_or(&[][..], |cfg| cfg.allow_unverifiable_registries.as_slice());
+        if managed_cooldown_active && !global_allow_unverifiable.is_empty() {
+            let disallowed: Vec<String> = global_allow_unverifiable
+                .iter()
+                .filter(|entry| {
+                    !lpm_cli_config::release_age_config::allowlist_entry_covered_by(
+                        entry,
+                        managed_allow_unverifiable,
+                    )
+                })
+                .cloned()
+                .collect();
+            if !disallowed.is_empty() {
+                let enforced = effective_authorized
+                    .managed_floors
+                    .minimum_release_age_secs
+                    .map_or_else(|| "strict".to_string(), |secs| format!("{secs}s"));
+                return Err(managed_cooldown_denied(
+                    &effective_authorized,
+                    GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY,
+                    enforced,
+                    disallowed.join(", "),
+                    format!(
+                        "managed security policy controls release-age cooldown and does not allow unverifiable registry allowlist entries {} from ~/.lpm/config.toml.",
+                        disallowed.join(", "),
+                    ),
+                    "~/.lpm/config.toml",
+                ));
+            }
+        } else if !managed_cooldown_active && age_applies && !global_allow_unverifiable.is_empty() {
+            let approved_allow = &effective_authorized
+                .approved_posture
+                .minimum_release_age_allow_unverifiable_registries;
+            let unauthorized: Vec<String> = global_allow_unverifiable
+                .iter()
+                .filter(|entry| {
+                    !lpm_cli_config::release_age_config::allowlist_entry_covered_by(
+                        entry,
+                        approved_allow,
+                    ) && !lpm_cli_config::release_age_config::allowlist_entry_covered_by(
+                        entry,
+                        managed_allow_unverifiable,
+                    )
+                })
+                .cloned()
+                .collect();
+            if !unauthorized.is_empty() {
+                crate::security_approval::ensure_project_unlock(
+                    crate::security_approval::ApprovalScope::CooldownBypass,
+                    project_dir,
+                    json_output,
+                    crate::security_approval::ApprovalSource::GlobalConfig,
+                    "The persisted global `minimum-release-age-allow-unverifiable-registries` bypasses release-age timestamp verification for unapproved registries.",
+                    Some(0),
+                    &unauthorized,
+                )?;
+            }
+        }
+        let mut allow_unverifiable_registries = managed_allow_unverifiable.clone();
+        if !managed_cooldown_active {
+            extend_unique_excludes(
+                &mut allow_unverifiable_registries,
+                global_allow_unverifiable.to_vec(),
+            );
+        }
+
         let config = |secs, minimum_release_age_exclude| ReleaseAgeConfig {
             minimum_release_age_secs: secs,
             minimum_release_age_exclude,
             minimum_release_age_policy: effective_policy,
             release_age_strict: true,
             checks_locked_versions: effective_policy.is_strict(),
+            managed_cooldown_active,
+            allow_unverifiable_registries: allow_unverifiable_registries.clone(),
             package_manager_setting: None,
         };
 
@@ -740,6 +815,155 @@ impl ReleaseAgeResolver {
             ..config(age.secs, minimum_release_age_exclude)
         })
     }
+}
+
+pub async fn hydrate_missing_publish_times(
+    client: &lpm_registry::RegistryClient,
+    route_table: &lpm_registry::RouteTable,
+    packages: &std::collections::BTreeMap<String, Option<String>>,
+) -> Result<
+    std::collections::HashMap<String, std::sync::Arc<lpm_registry::ReleaseTimeMetadata>>,
+    LpmError,
+> {
+    use futures::StreamExt as _;
+    use futures::TryStreamExt as _;
+
+    if packages.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    const HYDRATION_CONCURRENCY: usize = 16;
+    let items: Vec<(String, Option<String>)> = packages
+        .iter()
+        .map(|(name, expected_modified)| (name.clone(), expected_modified.clone()))
+        .collect();
+    let fetched: Vec<(String, std::sync::Arc<lpm_registry::ReleaseTimeMetadata>)> =
+        futures::stream::iter(items)
+            .map(|(name, expected_modified)| {
+                let route = route_table.route_for_package(&name);
+                async move {
+                    let rt = client
+                        .get_npm_release_times_routed_full_with_hint(
+                            &name,
+                            route,
+                            expected_modified.as_deref(),
+                            None,
+                        )
+                        .await?;
+                    Ok::<_, LpmError>((name, rt))
+                }
+            })
+            .buffer_unordered(HYDRATION_CONCURRENCY)
+            .try_collect()
+            .await?;
+    Ok(fetched.into_iter().collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnverifiableReleaseAgeAction {
+    Allowlisted,
+    Warn { registry_host: String },
+}
+
+pub fn evaluate_unverifiable_release_age(
+    package_name: &str,
+    version: &str,
+    registry_url: &str,
+    release_age_policy: ReleaseAgePolicy,
+    managed_cooldown_active: bool,
+    allow_unverifiable_registries: &[String],
+    allow_install_cli_hints: bool,
+) -> Result<UnverifiableReleaseAgeAction, LpmError> {
+    let is_public_npm = lpm_common::is_public_npm_origin(registry_url);
+    if !is_public_npm && registry_url_matches_allowlist(registry_url, allow_unverifiable_registries)
+    {
+        return Ok(UnverifiableReleaseAgeAction::Allowlisted);
+    }
+    let registry_host = registry_host_label(registry_url);
+    let must_refuse = release_age_policy.is_strict() || managed_cooldown_active || is_public_npm;
+    if !must_refuse {
+        return Ok(UnverifiableReleaseAgeAction::Warn { registry_host });
+    }
+    let reason = if managed_cooldown_active {
+        "registry omitted publish timestamp while managed release-age policy is active"
+    } else if is_public_npm {
+        "public npm registry omitted publish timestamp required for minimumReleaseAge"
+    } else {
+        "registry omitted publish timestamp while strict release-age policy is active"
+    };
+    let key = GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY;
+    let allowed_opt_out = if is_public_npm {
+        if managed_cooldown_active {
+            "public npm cannot be allowlisted for unverifiable timestamps; wait for the registry to restore publish timestamps or ask your administrator to exclude this package in the managed security policy".to_string()
+        } else if allow_install_cli_hints {
+            format!(
+                "public npm cannot be allowlisted for unverifiable timestamps; wait for the registry to restore publish timestamps, or override with `--min-release-age-exclude {package_name}` or `--allow-new`"
+            )
+        } else {
+            "public npm cannot be allowlisted for unverifiable timestamps; wait for the registry to restore publish timestamps or configure an approved `minimum-release-age-exclude` entry".to_string()
+        }
+    } else if managed_cooldown_active {
+        format!(
+            "ask your administrator to add \"{registry_host}\" to `{key}` in the managed security policy"
+        )
+    } else if allow_install_cli_hints {
+        format!(
+            "allowlist this registry with `lpm config set {key} \"{registry_host}\"`, or override with `--min-release-age-exclude {package_name}` or `--allow-new`"
+        )
+    } else {
+        format!("allowlist this registry with `lpm config set {key} \"{registry_host}\"`")
+    };
+    Err(LpmError::ReleaseAgeUnverifiable(Box::new(
+        lpm_common::ReleaseAgeUnverifiableContext {
+            package: package_name.to_string(),
+            version: version.to_string(),
+            registry_url: lpm_common::safe_url_origin(registry_url),
+            registry_host,
+            reason: reason.to_string(),
+            allowed_opt_out,
+            managed: managed_cooldown_active,
+        },
+    )))
+}
+
+pub fn emit_unverifiable_release_age_warnings(
+    unverifiable_by_host: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    json_output: bool,
+) -> (Vec<String>, Vec<serde_json::Value>) {
+    let key = GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY;
+    let mut warnings = Vec::with_capacity(unverifiable_by_host.len());
+    let mut details = Vec::with_capacity(unverifiable_by_host.len());
+    for (host, packages) in unverifiable_by_host {
+        let pkg_list: Vec<String> = packages.iter().cloned().collect();
+        let summary = if pkg_list.len() <= 5 {
+            pkg_list.join(", ")
+        } else {
+            format!(
+                "{}, and {} more",
+                pkg_list[..5].join(", "),
+                pkg_list.len() - 5
+            )
+        };
+        let message = format!(
+            "registry {host} omitted publish timestamps; skipped minimumReleaseAge for {} package(s): {summary} (allowlist with `lpm config set {key} \"{host}\"`)",
+            pkg_list.len(),
+        );
+        if !json_output {
+            let safe_host = lpm_common::sanitize_terminal_inline(host);
+            let safe_summary = lpm_common::sanitize_terminal_inline(&summary);
+            crate::output::warn(&format!(
+                "registry {safe_host} omitted publish timestamps; skipped minimumReleaseAge for {} package(s): {safe_summary} (allowlist with `lpm config set {key} \"{safe_host}\"`)",
+                pkg_list.len(),
+            ));
+        }
+        warnings.push(message.clone());
+        details.push(serde_json::json!({
+            "code": "release_age_unverifiable",
+            "registry_host": host,
+            "packages": pkg_list,
+            "message": message,
+        }));
+    }
+    (warnings, details)
 }
 
 pub fn effective_package_manager_fallback_age(
@@ -2806,6 +3030,204 @@ minimum-release-age-exclude = ["global-pkg"]
                 .any(|entry| entry == "npm-excluded"),
             "npmrc exclusions must not bypass managed strict cooldown: {:?}",
             allowed.minimum_release_age_exclude
+        );
+    }
+
+    #[test]
+    fn unverifiable_release_age_refuses_strict_managed_and_public_npm_and_warns_private_direct() {
+        let strict_err = evaluate_unverifiable_release_age(
+            "internal-pkg",
+            "1.0.0",
+            "https://npm.internal.example.com",
+            ReleaseAgePolicy::Strict,
+            false,
+            &[],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(strict_err.error_code(), "release_age_unverifiable");
+        assert!(strict_err.to_string().contains("npm.internal.example.com"));
+
+        let managed_err = evaluate_unverifiable_release_age(
+            "internal-pkg",
+            "1.0.0",
+            "https://npm.internal.example.com",
+            ReleaseAgePolicy::Direct,
+            true,
+            &[],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(managed_err.error_code(), "release_age_unverifiable");
+
+        for public_url in [
+            "https://registry.npmjs.org",
+            "https://registry.npmjs.org./",
+            "https://registry.npmjs.com",
+            "https://registry.yarnpkg.com",
+            "https://registry.yarnpkg.com./",
+        ] {
+            let public_err = evaluate_unverifiable_release_age(
+                "left-pad",
+                "1.3.0",
+                public_url,
+                ReleaseAgePolicy::Direct,
+                false,
+                &["registry.npmjs.org".to_string()],
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(
+                public_err.error_code(),
+                "release_age_unverifiable",
+                "{public_url}"
+            );
+            assert!(
+                !public_err
+                    .to_string()
+                    .contains("minimum-release-age-allow-unverifiable-registries"),
+                "public npm refusal must never suggest allowlisting public npm: {public_err}"
+            );
+            assert!(
+                !public_err.to_string().contains("--allow-new"),
+                "non-install refusal must not suggest --allow-new: {public_err}"
+            );
+        }
+
+        let warn_action = evaluate_unverifiable_release_age(
+            "internal-pkg",
+            "1.0.0",
+            "https://npm.internal.example.com",
+            ReleaseAgePolicy::Direct,
+            false,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            warn_action,
+            UnverifiableReleaseAgeAction::Warn {
+                registry_host: "npm.internal.example.com".to_string()
+            }
+        );
+
+        let mut by_host = std::collections::BTreeMap::new();
+        by_host.insert(
+            "npm.internal.example.com".to_string(),
+            std::collections::BTreeSet::from([
+                "pkg-a@1.0.0".to_string(),
+                "pkg-b@2.0.0".to_string(),
+            ]),
+        );
+        let (warnings, details) = emit_unverifiable_release_age_warnings(&by_host, true);
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0]["code"], "release_age_unverifiable");
+        assert_eq!(details[0]["registry_host"], "npm.internal.example.com");
+        assert_eq!(
+            details[0]["packages"],
+            serde_json::json!(["pkg-a@1.0.0", "pkg-b@2.0.0"])
+        );
+
+        let allowlist = validate_allow_unverifiable_registries(
+            "test",
+            &["https://npm.internal.example.com/".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_unverifiable_release_age(
+                "internal-pkg",
+                "1.0.0",
+                "https://npm.internal.example.com",
+                ReleaseAgePolicy::Strict,
+                true,
+                &allowlist,
+                true,
+            )
+            .unwrap(),
+            UnverifiableReleaseAgeAction::Allowlisted
+        );
+    }
+
+    #[test]
+    fn allow_unverifiable_registries_is_rejected_in_package_json_and_governed_by_managed_policy() {
+        let project = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let policy_path = home.path().join("security-policy.toml");
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                policy_path.as_os_str().to_owned(),
+            ),
+        ]);
+
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0","lpm":{"minimumReleaseAgeAllowUnverifiableRegistries":["npm.internal.example.com"]}}"#,
+        )
+        .unwrap();
+        let repo_err =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert!(
+            repo_err
+                .to_string()
+                .contains("minimumReleaseAgeAllowUnverifiableRegistries"),
+            "unexpected error: {repo_err}"
+        );
+
+        std::fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "minimum-release-age-secs = 86400\nminimum-release-age-allow-unverifiable-registries = [\"https://npm.internal.example.com/\"]\n",
+        )
+        .unwrap();
+        let unapproved_err =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert_eq!(
+            unapproved_err.error_code(),
+            "security_approval_required",
+            "hand-edited user allowlist must require approval under active cooldown: {unapproved_err}"
+        );
+
+        // Managed allowlist is included even when cooldown is user-configured.
+        std::fs::write(
+            &policy_path,
+            "minimum-release-age-allow-unverifiable-registries = [\"https://npm.internal.example.com/\"]\n",
+        )
+        .unwrap();
+        let merged_cfg =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap();
+        assert!(!merged_cfg.managed_cooldown_active);
+        assert_eq!(
+            merged_cfg.allow_unverifiable_registries,
+            vec!["https://npm.internal.example.com".to_string()]
+        );
+
+        // Managed policy with cooldown refuses user-config allowlist entries not present in managed policy.
+        std::fs::write(&policy_path, "minimum-release-age-secs = 86400\n").unwrap();
+        let managed_err =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert_eq!(managed_err.error_code(), "managed_policy_denied");
+
+        // When managed policy explicitly lists the registry, it succeeds and exposes managed allowlist.
+        std::fs::write(
+            &policy_path,
+            "minimum-release-age-secs = 86400\nminimum-release-age-allow-unverifiable-registries = [\"https://npm.internal.example.com/\"]\n",
+        )
+        .unwrap();
+        let managed_cfg =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap();
+        assert!(managed_cfg.managed_cooldown_active);
+        assert_eq!(
+            managed_cfg.allow_unverifiable_registries,
+            vec!["https://npm.internal.example.com".to_string()]
         );
     }
 }

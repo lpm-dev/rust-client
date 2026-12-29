@@ -137,6 +137,8 @@ pub struct AuthorizedPosture {
     pub minimum_release_age_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub minimum_release_age_exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub minimum_release_age_allow_unverifiable_registries: Vec<String>,
     #[serde(default = "default_release_age_policy_string")]
     pub release_age_policy: String,
     pub sandbox_mode: String,
@@ -174,6 +176,8 @@ pub struct AuthorizedPostureView {
     pub minimum_release_age_secs: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub minimum_release_age_exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub minimum_release_age_allow_unverifiable_registries: Vec<String>,
     pub release_age_policy: String,
     pub sandbox_mode: String,
     pub sandbox_allow_degraded: bool,
@@ -228,6 +232,7 @@ impl Default for AuthorizedPosture {
             script_policy: ScriptPolicy::default().as_str().to_string(),
             minimum_release_age_secs: DEFAULT_MIN_RELEASE_AGE_SECS,
             minimum_release_age_exclude: Vec::new(),
+            minimum_release_age_allow_unverifiable_registries: Vec::new(),
             release_age_policy: default_release_age_policy_string(),
             sandbox_mode: ResolvedSandboxMode::Default.as_str().to_string(),
             sandbox_allow_degraded: false,
@@ -317,6 +322,9 @@ impl AuthorizedPosture {
             script_policy: self.script_policy.clone(),
             minimum_release_age_secs: self.minimum_release_age_secs,
             minimum_release_age_exclude: self.minimum_release_age_exclude.clone(),
+            minimum_release_age_allow_unverifiable_registries: self
+                .minimum_release_age_allow_unverifiable_registries
+                .clone(),
             release_age_policy: self.release_age_policy.clone(),
             sandbox_mode: self.sandbox_mode.clone(),
             sandbox_allow_degraded: self.sandbox_allow_degraded,
@@ -412,6 +420,7 @@ pub struct ManagedPolicyFloors {
     pub script_policy: Option<ScriptPolicy>,
     pub minimum_release_age_secs: Option<u64>,
     pub minimum_release_age_exclude: Vec<String>,
+    pub minimum_release_age_allow_unverifiable_registries: Vec<String>,
     pub release_age_policy: Option<ReleaseAgePolicy>,
     pub sandbox_mode: Option<ResolvedSandboxMode>,
     pub sandbox_allow_degraded: Option<bool>,
@@ -566,12 +575,22 @@ pub struct FirewallBypassStatus {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct TrustPolicyStatus {
+    pub mode: String,
+    pub source: String,
+    pub ignore_after_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SecurityStatus {
     pub target: UnlockTargetKind,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project_root: Option<String>,
     pub effective_floor: AuthorizedPostureView,
     pub floor_sources: EffectivePostureSources,
+    pub trust_policy: TrustPolicyStatus,
     pub approved_posture_path: String,
     pub approved_posture_source: PostureSourceKind,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -602,6 +621,7 @@ pub(super) struct ManagedPolicy {
     pub(super) script_policy: Option<ScriptPolicy>,
     pub(super) minimum_release_age_secs: Option<u64>,
     pub(super) minimum_release_age_exclude: Vec<String>,
+    pub(super) minimum_release_age_allow_unverifiable_registries: Vec<String>,
     pub(super) release_age_policy: Option<ReleaseAgePolicy>,
     pub(super) sandbox_mode: Option<ResolvedSandboxMode>,
     pub(super) sandbox_allow_degraded: Option<bool>,

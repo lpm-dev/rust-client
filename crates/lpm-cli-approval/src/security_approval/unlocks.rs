@@ -106,6 +106,41 @@ fn read_active_unlock_entries() -> Result<Vec<StoredUnlockGrant>, LpmError> {
     Ok(grants)
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static READONLY_UNLOCK_DIR_LOADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn readonly_unlock_dir_loads() -> usize {
+    READONLY_UNLOCK_DIR_LOADS.with(std::cell::Cell::get)
+}
+
+fn read_active_unlocks_readonly() -> Result<Vec<UnlockGrant>, LpmError> {
+    #[cfg(any(test, feature = "test-support"))]
+    READONLY_UNLOCK_DIR_LOADS.with(|count| count.set(count.get() + 1));
+    let dir = unlocks_dir()?;
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut grants = Vec::new();
+    let now = Timestamp::now();
+    for entry in std::fs::read_dir(&dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        match read_signed_json_readonly::<UnlockGrant>(&path) {
+            Ok(Some(grant)) if grant.expires_at > now => grants.push(grant),
+            Ok(Some(_)) | Ok(None) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(grants)
+}
+
 pub(super) fn read_active_unlocks() -> Result<Vec<UnlockGrant>, LpmError> {
     let _lock = lpm_common::acquire_exclusive_lock(super::paths::unlocks_lock_path()?)?;
     Ok(read_active_unlock_entries()?
@@ -563,6 +598,68 @@ pub fn has_active_project_unlock(
     packages: &[String],
 ) -> Result<bool, LpmError> {
     Ok(find_active_project_unlock(scope, project_dir, min_release_age_secs, packages)?.is_some())
+}
+
+/// Verified snapshot of active unlock grants loaded once for read-only
+/// workspace preflight checks. Matching checks `expires_at > Timestamp::now()`
+/// live on every call without re-reading or re-verifying grant files on disk.
+#[derive(Debug, Clone)]
+pub struct ReadonlyUnlockSnapshot {
+    grants: Vec<UnlockGrant>,
+}
+
+impl ReadonlyUnlockSnapshot {
+    pub fn has_active_project_unlock(
+        &self,
+        scope: ApprovalScope,
+        project_dir: Option<&Path>,
+        min_release_age_secs: Option<u64>,
+        packages: &[String],
+    ) -> bool {
+        let now = Timestamp::now();
+        let is_global = project_dir.is_none_or(project_dir_is_global_install);
+        if is_global {
+            return self.grants.iter().any(|grant| {
+                grant.expires_at > now
+                    && grant.target == UnlockTargetKind::Global
+                    && grant_covers_scope(grant, scope)
+                    && grant_covers_min_release_age(grant, scope, min_release_age_secs)
+                    && unlock_grant_covers_packages(grant, packages)
+            });
+        }
+        let root = ProjectRoot::of(project_dir.expect("checked non-global project_dir"));
+        self.grants.iter().any(|grant| {
+            grant.expires_at > now
+                && grant.target == UnlockTargetKind::Project
+                && project_grant_names(grant, &root)
+                && grant_covers_scope(grant, scope)
+                && grant_covers_min_release_age(grant, scope, min_release_age_secs)
+                && unlock_grant_covers_packages(grant, packages)
+        })
+    }
+}
+
+pub fn load_active_unlocks_readonly() -> Result<ReadonlyUnlockSnapshot, LpmError> {
+    Ok(ReadonlyUnlockSnapshot {
+        grants: read_active_unlocks_readonly()?,
+    })
+}
+
+/// Strictly read-only unlock check for preflight freshness paths: never takes
+/// exclusive locks, never prunes expired grant files, never prompts, and never
+/// appends audit events.
+pub fn has_active_project_unlock_readonly(
+    scope: ApprovalScope,
+    project_dir: Option<&Path>,
+    min_release_age_secs: Option<u64>,
+    packages: &[String],
+) -> Result<bool, LpmError> {
+    Ok(load_active_unlocks_readonly()?.has_active_project_unlock(
+        scope,
+        project_dir,
+        min_release_age_secs,
+        packages,
+    ))
 }
 
 pub(super) fn find_active_global_unlock(

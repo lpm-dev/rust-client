@@ -1911,6 +1911,7 @@ pub(super) struct EmptyDependencyInstallInput<'a> {
     pub(super) own_workspace_peers: &'a OwnWorkspacePeers,
     pub(super) omit_policy: InstallOmitPolicy,
     pub(super) release_age_policy_key: Option<&'a str>,
+    pub(super) security_verification_key: Option<&'a str>,
     pub(super) resolution_mode: lpm_resolver::ResolutionMode,
 }
 
@@ -1945,6 +1946,7 @@ pub(super) async fn run_empty_dependency_install_phase(
         own_workspace_peers,
         omit_policy,
         release_age_policy_key,
+        security_verification_key,
         resolution_mode,
     } = input;
 
@@ -2073,6 +2075,7 @@ pub(super) async fn run_empty_dependency_install_phase(
             security_analysis_policy,
             dependency_engine_policy,
             release_age_policy_key,
+            security_verification_key,
             None,
         );
         crate::install_state::remove_omit_install_state(project_dir);
@@ -2084,6 +2087,7 @@ pub(super) async fn run_empty_dependency_install_phase(
             object_integrity_policy,
             security_analysis_policy,
             resolution_mode,
+            security_verification_key,
         );
     }
     Ok(wrote_lockfile)
@@ -2255,6 +2259,8 @@ pub(super) struct OfflineInstallInput<'a> {
     pub(super) firewall_bypass_report: Option<&'a super::FirewallBypassReport>,
     pub(super) before_cutoff_nanos: Option<i128>,
     pub(super) skip_node_modules_mutation: bool,
+    pub(super) resolver_policy: &'a lpm_resolver::ResolverPolicy,
+    pub(super) security_verification_key: Option<&'a str>,
 }
 
 pub(super) async fn run_offline_install_phase(
@@ -2320,6 +2326,8 @@ pub(super) async fn run_offline_install_phase(
         firewall_bypass_report,
         before_cutoff_nanos,
         skip_node_modules_mutation,
+        resolver_policy,
+        security_verification_key,
     } = input;
 
     if override_drift.changed() {
@@ -2593,6 +2601,26 @@ pub(super) async fn run_offline_install_phase(
         dependency_engine_policy,
         &ambient_peer_installs,
     )?;
+    if resolver_policy.trust_policy().is_no_downgrade() {
+        let trust_candidates: Vec<crate::trust_policy_config::TrustPolicyCandidate> = locked
+            .iter()
+            .map(|p| crate::trust_policy_config::TrustPolicyCandidate {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                source: p.source.clone(),
+                published_at: p.registry_published_at.clone(),
+                is_lpm: p.is_lpm,
+            })
+            .collect();
+        crate::trust_policy_config::enforce_trust_policy_on_candidates(
+            Arc::clone(arc_client),
+            route_table,
+            &trust_candidates,
+            resolver_policy,
+            true,
+        )
+        .await?;
+    }
     if !json_output {
         output::info_line(crate::install_ui::terminal_line!(
             "Offline: using lockfile ({} packages)",
@@ -2915,6 +2943,7 @@ pub(super) async fn run_offline_install_phase(
                     dependency_engine_policy,
                     offline_mode_key.as_deref(),
                     None,
+                    None,
                 );
             }
             crate::install_state::remove_omit_install_state(project_dir);
@@ -2926,6 +2955,7 @@ pub(super) async fn run_offline_install_phase(
                 object_integrity_policy,
                 security_analysis_policy,
                 resolution_mode,
+                security_verification_key,
             );
         }
     }
@@ -8308,6 +8338,8 @@ pub(super) fn locked_package_to_install_package(
         unpacked_size: lp.unpacked_size,
         registry_signatures: install_registry_signatures(&lp.registry_signatures),
         registry_published_at: lp.registry_published_at.clone(),
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: platform_meta_from_lockfile(lp),
         node_engine: lp.node_engine.clone(),
         optional: lp.optional,
@@ -8680,6 +8712,11 @@ fn resolved_to_unfinalized_install_packages(
                 unpacked_size,
                 registry_signatures,
                 registry_published_at,
+                registry_publish_time_old_by_modified: matches!(
+                    r.publish_time_evidence,
+                    lpm_resolver::PublishTimeEvidence::OldEnoughByModified
+                ),
+                packument_modified: r.packument_modified.clone(),
                 platform: r.platform.clone(),
                 node_engine: r.node_engine.clone(),
                 optional: r.optional,
@@ -9005,6 +9042,8 @@ mod rewrite_notice_tests {
             unpacked_size: None,
             registry_signatures: Vec::new(),
             registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
             platform: None,
             node_engine: None,
             optional: false,

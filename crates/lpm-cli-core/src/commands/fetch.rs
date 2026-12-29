@@ -1,7 +1,9 @@
 use crate::commands::install::{
+    MaterializationCommand, MaterializationPolicyOptions, MaterializationPolicyPackage,
     NpmFirewallMaterializationPackage, SocketMaterialization,
-    begin_prepared_npm_firewall_materialization_preflight,
+    begin_prepared_npm_firewall_materialization_preflight, enforce_materialization_policies,
     prepare_npm_firewall_materialization_preflight, registry_materialization_route_is_public_npm,
+    registry_source_for_route,
 };
 use crate::install_ui;
 use futures::{StreamExt, TryStreamExt};
@@ -65,6 +67,9 @@ struct FetchTarget {
     version: String,
     integrity: String,
     source: FetchSource,
+    registry_signatures: Vec<lpm_registry::RegistrySignature>,
+    published_at: Option<String>,
+    is_direct: bool,
 }
 
 #[derive(Debug, Eq)]
@@ -131,6 +136,10 @@ struct FetchJsonSummary {
     firewall: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     socket_firewall: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warning_details: Vec<serde_json::Value>,
 }
 
 pub async fn run(
@@ -177,13 +186,36 @@ pub async fn run(
         .collect();
     let reachable_for_platform =
         platform_reachable_indices(&lockfile, &all_packages, &target_platform);
+    let all_root_resolutions = lockfile.root_resolutions.values().chain(
+        lockfile
+            .importers
+            .values()
+            .flat_map(|importer| importer.root_resolutions.values()),
+    );
+    let mut direct_root_ids: std::collections::HashSet<lpm_common::PackageInstanceId> =
+        std::collections::HashSet::new();
+    let mut direct_root_pairs: std::collections::HashSet<(&str, &str)> =
+        std::collections::HashSet::new();
+    let mut has_any_root_resolution = false;
+    for root in all_root_resolutions {
+        has_any_root_resolution = true;
+        if let Some(id) = root.instance_id {
+            direct_root_ids.insert(id);
+        }
+        direct_root_pairs.insert((root.package.as_str(), root.version.as_str()));
+    }
     let mut targets = Vec::with_capacity(all_packages.len());
     let mut results = Vec::new();
     for (idx, package) in all_packages.iter().enumerate() {
+        let is_direct = package
+            .instance_id
+            .is_some_and(|id| direct_root_ids.contains(&id))
+            || direct_root_pairs.contains(&(package.name.as_str(), package.version.as_str()))
+            || !has_any_root_resolution;
         let plan = if !reachable_for_platform[idx] {
             FetchPlan::Skip("platform".to_string())
         } else {
-            classify_compatible_package(package)?
+            classify_compatible_package(package, is_direct)?
         };
         match plan {
             FetchPlan::Fetch(target) => targets.push(target),
@@ -247,15 +279,13 @@ pub async fn run(
     let firewall_verdict = firewall_verdict?;
     let socket_firewall_json = socket_verdicts.report(json_output)?;
 
-    let work = coalesce_fetch_targets(targets);
-    let concurrency = max_concurrent_downloads();
-    let eager_package_names = work
+    let eager_package_names: Vec<String> = targets
         .iter()
-        .filter_map(|work| match &work.source {
-            FetchSource::Registry { .. } => work.targets.first().map(|target| target.name.clone()),
+        .filter_map(|target| match &target.source {
+            FetchSource::Registry { .. } => Some(target.name.clone()),
             FetchSource::RemoteTarball { .. } | FetchSource::GitHub { .. } => None,
         })
-        .collect::<Vec<_>>();
+        .collect();
     let eager_origins = route_table.effective_registry_origins(
         &eager_package_names,
         client.base_url(),
@@ -266,6 +296,48 @@ pub async fn run(
             .clone_with_config()
             .with_tls_overrides_for(route_table.tls_overrides(), &eager_origins)?,
     );
+
+    let policy_packages: Vec<MaterializationPolicyPackage> = targets
+        .iter()
+        .map(|target| {
+            let (source, resolved_url) = match &target.source {
+                FetchSource::Registry { tarball_url, .. } => (
+                    registry_source_for_route(&route_table, &client, &target.name),
+                    tarball_url.clone(),
+                ),
+                FetchSource::RemoteTarball { url } => (format!("tarball+{url}"), Some(url.clone())),
+                FetchSource::GitHub { url } => (format!("git+{url}"), Some(url.clone())),
+            };
+            MaterializationPolicyPackage {
+                name: target.name.clone(),
+                version: target.version.clone(),
+                source,
+                resolved_url,
+                integrity: Some(target.integrity.clone()),
+                registry_signatures: target.registry_signatures.clone(),
+                attestations: None,
+                published_at: target.published_at.clone(),
+                expected_modified: None,
+                is_lpm: lpm_common::package_name::is_lpm_package(&target.name),
+                is_direct: target.is_direct,
+            }
+        })
+        .collect();
+    let policy_report = enforce_materialization_policies(
+        Arc::clone(&client),
+        &route_table,
+        project_dir,
+        &policy_packages,
+        MaterializationPolicyOptions {
+            command: MaterializationCommand::Fetch,
+            json_output,
+            enforce_release_age: true,
+        },
+    )
+    .await?;
+
+    let work = coalesce_fetch_targets(targets);
+    let concurrency = max_concurrent_downloads();
     let route_table = Arc::new(route_table);
     let store = Arc::new(store);
     let fetched: Vec<Vec<FetchPackageResult>> = futures::stream::iter(work)
@@ -302,6 +374,8 @@ pub async fn run(
             elapsed_ms: started.elapsed().as_millis(),
             firewall: firewall_json,
             socket_firewall: socket_firewall_json,
+            warnings: policy_report.warnings,
+            warning_details: policy_report.warning_details,
         };
         let mut report = serde_json::to_value(&summary).expect("the fetch summary serializes");
         crate::commands::install::attach_lockfile_libc_report(&mut report);
@@ -842,10 +916,13 @@ fn classify_package(
     if !package_matches_platform(package, platform) {
         return Ok(FetchPlan::Skip("platform".to_string()));
     }
-    classify_compatible_package(package)
+    classify_compatible_package(package, true)
 }
 
-fn classify_compatible_package(package: &LockedPackage) -> Result<FetchPlan, LpmError> {
+fn classify_compatible_package(
+    package: &LockedPackage,
+    is_direct: bool,
+) -> Result<FetchPlan, LpmError> {
     let source = match package.source_kind() {
         Some(Ok(source)) => source,
         Some(Err(err)) => {
@@ -874,6 +951,16 @@ fn classify_compatible_package(package: &LockedPackage) -> Result<FetchPlan, Lpm
                     registry_url,
                     tarball_url,
                 },
+                registry_signatures: package
+                    .registry_signatures
+                    .iter()
+                    .map(|sig| lpm_registry::RegistrySignature {
+                        keyid: sig.keyid.clone(),
+                        sig: sig.sig.clone(),
+                    })
+                    .collect(),
+                published_at: package.registry_published_at.clone(),
+                is_direct,
             }))
         }
         Source::Tarball { url } if is_remote_tarball_url(&url) => {
@@ -883,6 +970,9 @@ fn classify_compatible_package(package: &LockedPackage) -> Result<FetchPlan, Lpm
                 version: package.version.clone(),
                 integrity,
                 source: FetchSource::RemoteTarball { url },
+                registry_signatures: Vec::new(),
+                published_at: package.registry_published_at.clone(),
+                is_direct,
             }))
         }
         Source::Tarball { .. } => Ok(FetchPlan::Skip("local_tarball".to_string())),
@@ -897,6 +987,9 @@ fn classify_compatible_package(package: &LockedPackage) -> Result<FetchPlan, Lpm
                 version: package.version.clone(),
                 integrity,
                 source: FetchSource::GitHub { url: archive_url },
+                registry_signatures: Vec::new(),
+                published_at: package.registry_published_at.clone(),
+                is_direct,
             }))
         }
     }
@@ -1290,6 +1383,9 @@ mod tests {
             version: "1.0.0".to_string(),
             integrity: "sha512-test".to_string(),
             source,
+            registry_signatures: Vec::new(),
+            is_direct: true,
+            published_at: None,
         }
     }
 
@@ -1364,6 +1460,9 @@ mod tests {
             source: FetchSource::RemoteTarball {
                 url: "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz".to_string(),
             },
+            registry_signatures: Vec::new(),
+            is_direct: true,
+            published_at: None,
         }];
         let client = RegistryClient::new();
         let routes = RouteTable::from_mode_only(lpm_registry::RouteMode::Direct);
@@ -1421,6 +1520,9 @@ mod tests {
                 registry_url: "legacy".to_string(),
                 tarball_url: None,
             },
+            registry_signatures: Vec::new(),
+            is_direct: true,
+            published_at: None,
         }];
         let client = RegistryClient::new();
         let custom = RouteTable::new(

@@ -988,6 +988,7 @@ impl ResolveState {
         let has_override_aliases = self.overrides.has_aliases();
         let peer_bindings = self.peer_bindings;
         let local_override_nodes = self.local_override_nodes;
+        let policy = self.policy;
         let nodes = self.nodes;
         let id_to_version: Vec<String> = nodes.iter().map(|n| n.version.to_string()).collect();
         let id_to_canonical: Vec<String> = if has_override_aliases || !peer_bindings.is_empty() {
@@ -1129,6 +1130,21 @@ impl ResolveState {
                     })
                     .collect();
 
+                let (publish_time_evidence, packument_modified) = cache
+                    .get(&n.canonical)
+                    .map(|info| {
+                        let effective_info = if is_local_override {
+                            info.local_override_info().unwrap_or(info.as_ref())
+                        } else {
+                            info.as_ref()
+                        };
+                        (
+                            policy.publish_time_evidence_for_cached(effective_info, ver_str),
+                            effective_info.modified.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+
                 ResolvedPackage::from_parts(
                     resolution_id,
                     pkg,
@@ -1145,6 +1161,8 @@ impl ResolveState {
                     node_engine,
                     n.optional,
                 )
+                .with_publish_time_evidence(publish_time_evidence)
+                .with_packument_modified(packument_modified)
             })
             .collect();
 

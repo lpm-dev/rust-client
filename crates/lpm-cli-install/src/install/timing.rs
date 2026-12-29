@@ -592,7 +592,7 @@ pub(super) fn parse_bool_env_value(value: &str, default: bool) -> bool {
     lpm_cli_config::parse_env_bool(value).unwrap_or(default)
 }
 
-pub(super) fn registry_signature_verification_enabled(
+pub(crate) fn registry_signature_verification_enabled(
     global_config: &lpm_cli_config::GlobalConfig,
 ) -> bool {
     std::env::var(ENV_VERIFY_REGISTRY_SIGNATURES)

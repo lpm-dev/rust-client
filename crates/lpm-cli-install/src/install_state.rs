@@ -1267,12 +1267,14 @@ pub fn check_install_state(project_dir: &Path) -> InstallState {
 /// `package.json` content from the caller. Linker resolution still runs
 /// internally with `cli_override = None`.
 pub fn check_install_state_with_content(project_dir: &Path, pkg_content: &str) -> InstallState {
-    let cfg = if crate::test_overrides_enabled() {
-        lpm_cli_config::GlobalConfig::empty()
-    } else {
-        lpm_cli_config::GlobalConfig::load()
-    };
-    check_install_state_with_content_and_config(project_dir, pkg_content, &cfg)
+    if crate::test_overrides_enabled() {
+        let cfg = lpm_cli_config::GlobalConfig::empty();
+        return check_install_state_with_content_and_config(project_dir, pkg_content, &cfg);
+    }
+    match lpm_cli_config::GlobalConfig::load_checked() {
+        Ok(cfg) => check_install_state_with_content_and_config(project_dir, pkg_content, &cfg),
+        Err(_) => invalid_linker_state(project_dir, pkg_content),
+    }
 }
 
 /// Compute the standard v10 install fingerprint for a project (covering
@@ -1341,6 +1343,31 @@ pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile(
     lock_path_override: Option<&Path>,
     lazy_lock_content: Option<&mut dyn FnMut() -> Option<String>>,
     allow_mtime_fast_path: bool,
+) -> InstallState {
+    check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_state(
+        project_dir,
+        pkg_content,
+        package,
+        cfg,
+        workspace_detected,
+        lock_path_override,
+        lazy_lock_content,
+        allow_mtime_fast_path,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_state(
+    project_dir: &Path,
+    pkg_content: &str,
+    package: &lpm_workspace::PackageJson,
+    cfg: &lpm_cli_config::GlobalConfig,
+    workspace_detected: bool,
+    lock_path_override: Option<&Path>,
+    lazy_lock_content: Option<&mut dyn FnMut() -> Option<String>>,
+    allow_mtime_fast_path: bool,
+    precomputed_security_state: Option<&ReadonlySecurityVerificationState>,
 ) -> InstallState {
     let linker_mode = match if workspace_detected
         && package
@@ -1417,7 +1444,12 @@ pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile(
             None,
             Some(cfg),
         );
-        if current_mode.ok() != Some(recorded_mode) {
+        let security_matches = match precomputed_security_state {
+            Some(sec) => sec.matches_preflight(parse_security_verification_line(recorded)),
+            None => resolve_security_verification_readonly(cfg, Some(project_dir))
+                .matches_preflight(parse_security_verification_line(recorded)),
+        };
+        if current_mode.ok() != Some(recorded_mode) || !security_matches {
             install_state.up_to_date = false;
         }
     }
@@ -1496,7 +1528,10 @@ pub fn check_install_state_with_content_and_config(
             None,
             Some(cfg),
         );
-        if current_mode.ok() != Some(recorded_mode) {
+        if current_mode.ok() != Some(recorded_mode)
+            || !resolve_security_verification_readonly(cfg, Some(project_dir))
+                .matches_preflight(parse_security_verification_line(recorded))
+        {
             install_state.up_to_date = false;
         }
     }
@@ -3528,6 +3563,7 @@ pub fn release_age_freshness_key(
     min_age_secs: u64,
     checks_locked_versions: bool,
     excludes: &[String],
+    allow_unverifiable_registries: &[String],
     allow_new: bool,
     resolution_mode: lpm_resolver::ResolutionMode,
     before_cutoff_nanos: Option<i128>,
@@ -3544,10 +3580,30 @@ pub fn release_age_freshness_key(
             hasher.update(b"\x00");
         }
         let digest = hasher.finalize();
-        Some(format!(
-            "strict:{min_age_secs}:{}",
-            hex::encode(&digest[..8])
-        ))
+        if allow_unverifiable_registries.is_empty() {
+            Some(format!(
+                "strict:{min_age_secs}:{}",
+                hex::encode(&digest[..8])
+            ))
+        } else {
+            let mut normalized_regs: Vec<&str> = allow_unverifiable_registries
+                .iter()
+                .map(String::as_str)
+                .collect();
+            normalized_regs.sort_unstable();
+            normalized_regs.dedup();
+            let mut reg_hasher = Sha256::new();
+            for entry in normalized_regs {
+                reg_hasher.update(entry.as_bytes());
+                reg_hasher.update(b"\x00");
+            }
+            let reg_digest = reg_hasher.finalize();
+            Some(format!(
+                "strict:{min_age_secs}:{}:allow:{}",
+                hex::encode(&digest[..8]),
+                hex::encode(&reg_digest[..8]),
+            ))
+        }
     };
     let age_before_part = match (strict_part, before_cutoff_nanos) {
         (Some(strict), Some(before)) => Some(format!("{strict}:before:{before}")),
@@ -3604,6 +3660,412 @@ pub fn parse_release_age_policy_line(content: &str) -> Option<&str> {
     found
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SecurityVerificationFreshness {
+    pub key: String,
+    pub requires_recorded: bool,
+    pub unlock_backed: bool,
+}
+
+pub fn security_verification_freshness_key(
+    verify_registry_signatures: bool,
+    sigstore_verify: lpm_common::EnforceMode,
+    sigstore_scope: crate::provenance_fetch::VerificationScope,
+    sigstore_availability: crate::provenance_fetch::AvailabilityMode,
+    trust_policy_mode: lpm_resolver::TrustPolicyMode,
+    trust_policy_ignore_after_secs: Option<u64>,
+    trust_policy_exclude: &[String],
+) -> String {
+    let sig_flag = u8::from(verify_registry_signatures);
+    let ss_verify = match sigstore_verify {
+        lpm_common::EnforceMode::Off => "off",
+        lpm_common::EnforceMode::Warn => "warn",
+        lpm_common::EnforceMode::Deny => "deny",
+    };
+    let ss_scope = if sigstore_scope.verifies_all() {
+        "all"
+    } else {
+        "approved"
+    };
+    let ss_avail = if sigstore_availability.is_strict() {
+        "strict"
+    } else {
+        "degraded"
+    };
+    let tp_mode = trust_policy_mode.as_str();
+    let tp_ignore = trust_policy_ignore_after_secs.unwrap_or(0);
+    let mut normalized: Vec<&str> = trust_policy_exclude.iter().map(String::as_str).collect();
+    normalized.sort_unstable();
+    normalized.dedup();
+    let mut hasher = Sha256::new();
+    for selector in normalized {
+        hasher.update(selector.as_bytes());
+        hasher.update(b"\x00");
+    }
+    let digest = hasher.finalize();
+    let tp_excludes_hash = hex::encode(&digest[..8]);
+    format!(
+        "v1:sig={sig_flag}:ss={ss_verify},{ss_scope},{ss_avail}:tp={tp_mode},{tp_ignore},{tp_excludes_hash}"
+    )
+}
+
+pub fn security_verification_requires_recorded_proof(
+    verify_registry_signatures: bool,
+    sigstore_scope: crate::provenance_fetch::VerificationScope,
+    sigstore_availability: crate::provenance_fetch::AvailabilityMode,
+    trust_policy_mode: lpm_resolver::TrustPolicyMode,
+) -> bool {
+    verify_registry_signatures
+        || sigstore_scope.verifies_all()
+        || sigstore_availability.is_strict()
+        || trust_policy_mode.is_no_downgrade()
+}
+
+pub const SECURITY_VERIFICATION_WITHHELD_KEY: &str = "withheld:exception";
+const SECURITY_VERIFICATION_WITHHELD_PREFIX: &str = "withheld:exception|";
+
+pub fn security_verification_withheld_key(effective_key: &str) -> String {
+    format!("{SECURITY_VERIFICATION_WITHHELD_PREFIX}{effective_key}")
+}
+
+pub fn is_security_verification_withheld_key(recorded_key: &str) -> bool {
+    recorded_key == SECURITY_VERIFICATION_WITHHELD_KEY
+        || recorded_key.starts_with(SECURITY_VERIFICATION_WITHHELD_PREFIX)
+}
+
+pub fn security_verification_env_override_active() -> bool {
+    std::env::var_os("LPM_VERIFY_REGISTRY_SIGNATURES").is_some_and(|value| !value.is_empty())
+        || std::env::var_os("LPM_PROVENANCE_ENFORCE").is_some_and(|value| !value.is_empty())
+}
+
+fn default_security_verification_key() -> String {
+    security_verification_freshness_key(
+        false,
+        lpm_common::EnforceMode::Deny,
+        crate::provenance_fetch::VerificationScope::Approved,
+        crate::provenance_fetch::AvailabilityMode::BestEffort,
+        lpm_resolver::TrustPolicyMode::Off,
+        None,
+        &[],
+    )
+}
+
+#[derive(Debug, Clone)]
+pub enum ReadonlySecurityVerificationState {
+    DefaultOnly,
+    Effective(SecurityVerificationFreshness),
+    Invalid,
+}
+
+impl ReadonlySecurityVerificationState {
+    pub fn is_unlock_backed(&self) -> bool {
+        matches!(self, Self::Effective(current) if current.unlock_backed)
+    }
+
+    pub fn allows_verified_marker(&self) -> bool {
+        match self {
+            Self::DefaultOnly => true,
+            Self::Effective(current) => !current.unlock_backed,
+            Self::Invalid => false,
+        }
+    }
+
+    pub fn matches_preflight(&self, recorded_key: Option<&str>) -> bool {
+        let effective_recorded = match recorded_key {
+            Some(key) if key == SECURITY_VERIFICATION_WITHHELD_KEY => None,
+            Some(key) => Some(
+                key.strip_prefix(SECURITY_VERIFICATION_WITHHELD_PREFIX)
+                    .unwrap_or(key),
+            ),
+            None => None,
+        };
+        match self {
+            Self::Invalid => false,
+            Self::DefaultOnly => match effective_recorded {
+                None => true,
+                Some(key) => key == default_security_verification_key(),
+            },
+            Self::Effective(current) => match effective_recorded {
+                Some(key) => key == current.key,
+                None => !current.requires_recorded,
+            },
+        }
+    }
+}
+
+pub fn resolve_security_verification_freshness_readonly_with_effective(
+    effective_posture: &crate::security_approval::EffectiveAuthorizedPosture,
+    global: &lpm_cli_config::GlobalConfig,
+    project_dir: Option<&Path>,
+) -> Result<SecurityVerificationFreshness, lpm_common::LpmError> {
+    let unlocks_cache = crate::trust_policy_config::ReadonlyUnlockCache::new();
+    resolve_security_verification_freshness_readonly_with_effective_and_unlocks(
+        effective_posture,
+        global,
+        project_dir,
+        &unlocks_cache,
+    )
+}
+
+pub fn resolve_security_verification_freshness_readonly_with_effective_and_unlocks(
+    effective_posture: &crate::security_approval::EffectiveAuthorizedPosture,
+    global: &lpm_cli_config::GlobalConfig,
+    project_dir: Option<&Path>,
+    unlocks_cache: &crate::trust_policy_config::ReadonlyUnlockCache,
+) -> Result<SecurityVerificationFreshness, lpm_common::LpmError> {
+    let verify_registry_signatures =
+        crate::install::registry_signature_verification_enabled(global);
+    let trust =
+        crate::trust_policy_config::resolve_trust_policy_config_readonly_with_effective_and_unlocks(
+            effective_posture,
+            global,
+            project_dir,
+            unlocks_cache,
+        )?;
+    build_security_verification_freshness(
+        effective_posture,
+        global,
+        verify_registry_signatures,
+        trust.mode,
+        trust.ignore_after_secs,
+        &trust.excludes,
+        trust.used_unlock,
+    )
+}
+
+#[derive(Debug, Clone)]
+enum ReadonlySecurityVerificationBase {
+    Invalid,
+    DefaultOnly,
+    Effective(Box<crate::security_approval::EffectiveAuthorizedPosture>),
+}
+
+/// Loads `GlobalConfig` / managed policy / approved posture once in memory,
+/// and lazily loads active unlock grants at most once, so workspace freshness
+/// fallback evaluates per-target project unlock grants in O(N) instead of O(N²).
+pub struct ReadonlySecurityVerificationResolver<'a> {
+    global: &'a lpm_cli_config::GlobalConfig,
+    base: ReadonlySecurityVerificationBase,
+    unlocks: crate::trust_policy_config::ReadonlyUnlockCache,
+}
+
+impl<'a> ReadonlySecurityVerificationResolver<'a> {
+    pub fn new(global: &'a lpm_cli_config::GlobalConfig, global_config_valid: bool) -> Self {
+        let unlocks = crate::trust_policy_config::ReadonlyUnlockCache::new();
+        if !global_config_valid {
+            return Self {
+                global,
+                base: ReadonlySecurityVerificationBase::Invalid,
+                unlocks,
+            };
+        }
+        let needs_effective_load = security_verification_env_override_active()
+            || global_config_requires_recorded_security_verification(global)
+            || crate::security_approval::managed_policy_path().exists()
+            || crate::security_approval::approved_posture_path()
+                .ok()
+                .is_some_and(|path| path.exists());
+        if !needs_effective_load {
+            return Self {
+                global,
+                base: ReadonlySecurityVerificationBase::DefaultOnly,
+                unlocks,
+            };
+        }
+        match crate::security_approval::load_effective_authorized_posture_readonly() {
+            Ok(effective_posture) => Self {
+                global,
+                base: ReadonlySecurityVerificationBase::Effective(Box::new(effective_posture)),
+                unlocks,
+            },
+            Err(_) => Self {
+                global,
+                base: ReadonlySecurityVerificationBase::Invalid,
+                unlocks,
+            },
+        }
+    }
+
+    pub fn resolve_for_project(
+        &self,
+        project_dir: Option<&Path>,
+    ) -> ReadonlySecurityVerificationState {
+        match &self.base {
+            ReadonlySecurityVerificationBase::Invalid => ReadonlySecurityVerificationState::Invalid,
+            ReadonlySecurityVerificationBase::DefaultOnly => {
+                ReadonlySecurityVerificationState::DefaultOnly
+            }
+            ReadonlySecurityVerificationBase::Effective(effective_posture) => {
+                match resolve_security_verification_freshness_readonly_with_effective_and_unlocks(
+                    effective_posture,
+                    self.global,
+                    project_dir,
+                    &self.unlocks,
+                ) {
+                    Ok(current) => ReadonlySecurityVerificationState::Effective(current),
+                    Err(_) => ReadonlySecurityVerificationState::Invalid,
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_security_verification_readonly(
+    cfg: &lpm_cli_config::GlobalConfig,
+    project_dir: Option<&Path>,
+) -> ReadonlySecurityVerificationState {
+    ReadonlySecurityVerificationResolver::new(cfg, true).resolve_for_project(project_dir)
+}
+
+pub fn security_verification_proof_withheld_for_exceptions(
+    effective_posture: &crate::security_approval::EffectiveAuthorizedPosture,
+    verify_policy: &crate::provenance_fetch::VerifyPolicy,
+    drift_ignore_policy: &crate::provenance_fetch::DriftIgnorePolicy,
+) -> bool {
+    let rank = |m: lpm_common::EnforceMode| match m {
+        lpm_common::EnforceMode::Off => 0u8,
+        lpm_common::EnforceMode::Warn => 1u8,
+        lpm_common::EnforceMode::Deny => 2u8,
+    };
+    !matches!(
+        verify_policy.skip,
+        crate::provenance_fetch::SkipPolicy::None
+    ) || !matches!(
+        drift_ignore_policy,
+        crate::provenance_fetch::DriftIgnorePolicy::EnforceAll
+    ) || rank(verify_policy.enforce) < rank(effective_posture.posture.sigstore_verify())
+}
+
+pub fn security_verification_freshness_matches(
+    recorded: Option<&str>,
+    current: &SecurityVerificationFreshness,
+) -> bool {
+    match recorded {
+        Some(recorded_key) if is_security_verification_withheld_key(recorded_key) => false,
+        Some(recorded_key) => recorded_key == current.key,
+        None => !current.requires_recorded,
+    }
+}
+
+pub fn parse_security_verification_line(content: &str) -> Option<&str> {
+    let mut found = None;
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("q:") else {
+            continue;
+        };
+        if found.is_some() || rest.is_empty() {
+            return None;
+        }
+        found = Some(rest);
+    }
+    found
+}
+
+fn effective_sigstore_verify_mode(
+    effective_posture: &crate::security_approval::EffectiveAuthorizedPosture,
+    global: &lpm_cli_config::GlobalConfig,
+) -> lpm_common::EnforceMode {
+    let env_value = std::env::var("LPM_PROVENANCE_ENFORCE").ok();
+    let (requested, _) = lpm_common::EnforceMode::resolve_from_chain(env_value.as_deref(), || {
+        global.get_sigstore_verify()
+    });
+    let floor = effective_posture.posture.sigstore_verify();
+    let rank = |m: lpm_common::EnforceMode| match m {
+        lpm_common::EnforceMode::Off => 0u8,
+        lpm_common::EnforceMode::Warn => 1u8,
+        lpm_common::EnforceMode::Deny => 2u8,
+    };
+    if rank(requested) >= rank(floor) {
+        requested
+    } else {
+        floor
+    }
+}
+
+pub fn build_security_verification_freshness(
+    effective_posture: &crate::security_approval::EffectiveAuthorizedPosture,
+    global: &lpm_cli_config::GlobalConfig,
+    verify_registry_signatures: bool,
+    trust_policy_mode: lpm_resolver::TrustPolicyMode,
+    trust_policy_ignore_after_secs: Option<u64>,
+    trust_policy_exclude: &[lpm_resolver::TrustPolicyExclusion],
+    unlock_backed: bool,
+) -> Result<SecurityVerificationFreshness, lpm_common::LpmError> {
+    let sigstore_verify = effective_sigstore_verify_mode(effective_posture, global);
+    let sigstore_scope = crate::provenance_fetch::VerificationScope::from_config(
+        global.get_sigstore_scope().as_deref(),
+    )?;
+    let sigstore_availability = crate::provenance_fetch::AvailabilityMode::from_config(
+        global.get_sigstore_availability().as_deref(),
+    )?;
+    let trust_excludes: Vec<String> = trust_policy_exclude
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let key = security_verification_freshness_key(
+        verify_registry_signatures,
+        sigstore_verify,
+        sigstore_scope,
+        sigstore_availability,
+        trust_policy_mode,
+        trust_policy_ignore_after_secs,
+        &trust_excludes,
+    );
+    let requires_recorded = security_verification_requires_recorded_proof(
+        verify_registry_signatures,
+        sigstore_scope,
+        sigstore_availability,
+        trust_policy_mode,
+    );
+    Ok(SecurityVerificationFreshness {
+        key,
+        requires_recorded,
+        unlock_backed,
+    })
+}
+
+pub fn resolve_security_verification_freshness(
+    effective_posture: &crate::security_approval::EffectiveAuthorizedPosture,
+    global: &lpm_cli_config::GlobalConfig,
+    project_dir: &Path,
+    json_output: bool,
+) -> Result<SecurityVerificationFreshness, lpm_common::LpmError> {
+    let verify_registry_signatures =
+        crate::install::registry_signature_verification_enabled(global);
+    let trust = crate::trust_policy_config::resolve_runtime_trust_policy_config_with_effective(
+        effective_posture,
+        global,
+        project_dir,
+        json_output,
+    )?;
+    build_security_verification_freshness(
+        effective_posture,
+        global,
+        verify_registry_signatures,
+        trust.mode,
+        trust.ignore_after_secs,
+        &trust.excludes,
+        trust.used_unlock,
+    )
+}
+
+pub fn global_config_requires_recorded_security_verification(
+    global: &lpm_cli_config::GlobalConfig,
+) -> bool {
+    let sig = crate::install::registry_signature_verification_enabled(global);
+    let scope = crate::provenance_fetch::VerificationScope::from_config(
+        global.get_sigstore_scope().as_deref(),
+    )
+    .map_or(true, |s| s.verifies_all());
+    let avail = crate::provenance_fetch::AvailabilityMode::from_config(
+        global.get_sigstore_availability().as_deref(),
+    )
+    .map_or(true, |a| a.is_strict());
+    let tp = crate::trust_policy_config::trust_policy_request(global)
+        .map_or(true, |req| req.mode.is_no_downgrade());
+    sig || scope || avail || tp
+}
+
 pub fn parse_recorded_resolution_mode(content: &str) -> lpm_resolver::ResolutionMode {
     let Some(policy) = parse_release_age_policy_line(content) else {
         return lpm_resolver::ResolutionMode::Highest;
@@ -3641,6 +4103,7 @@ pub fn write_install_hash_with_integrity_platform_and_dependency_engine(
                 crate::source_analysis_config::DEFAULT_SECURITY_ANALYSIS_POLICY,
             sync_noop_proof: None,
             release_age_policy_key: None,
+            security_verification_key: None,
             libc_answers_key: None,
             mtime_policy: InstallHashMtimePolicy::StatFromDisk,
         },
@@ -3700,6 +4163,7 @@ pub struct KnownInstallHashRuntimeState<'a> {
     pub security_analysis_policy: SecurityAnalysisPolicy,
     pub sync_noop_proof: Option<&'a SyncNoopLockfileProofInput>,
     pub release_age_policy_key: Option<&'a str>,
+    pub security_verification_key: Option<&'a str>,
     /// [`lpm_lockfile::Lockfile::libc_answers_key`] for the lockfile the
     /// tree was built from.
     pub libc_answers_key: Option<&'a str>,
@@ -3751,6 +4215,7 @@ pub fn write_install_hash_with_known_runtime_state_and_mtime_policy(
             security_analysis_policy: runtime_state.security_analysis_policy,
             sync_noop_proof: runtime_state.sync_noop_proof,
             release_age_policy_key: runtime_state.release_age_policy_key,
+            security_verification_key: runtime_state.security_verification_key,
             libc_answers_key: runtime_state.libc_answers_key,
             mtime_policy,
         },
@@ -3763,6 +4228,7 @@ struct InstallHashWriteMetadata<'a> {
     security_analysis_policy: SecurityAnalysisPolicy,
     sync_noop_proof: Option<&'a SyncNoopLockfileProofInput>,
     release_age_policy_key: Option<&'a str>,
+    security_verification_key: Option<&'a str>,
     libc_answers_key: Option<&'a str>,
     mtime_policy: InstallHashMtimePolicy,
 }
@@ -3871,6 +4337,11 @@ fn write_install_hash_with_metadata(
     if let Some(release_age_policy_key) = metadata.release_age_policy_key {
         content.push_str("g:");
         content.push_str(release_age_policy_key);
+        content.push('\n');
+    }
+    if let Some(security_verification_key) = metadata.security_verification_key {
+        content.push_str("q:");
+        content.push_str(security_verification_key);
         content.push('\n');
     }
     if let Some(libc_answers_key) = metadata.libc_answers_key {
@@ -4288,6 +4759,8 @@ pub struct OmitInstallState {
     pub platform: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_verification_key: Option<String>,
 }
 
 pub fn current_platform_key() -> String {
@@ -4299,6 +4772,7 @@ pub fn omit_install_state_path(project_dir: &Path) -> std::path::PathBuf {
     project_dir.join(".lpm").join(OMIT_INSTALL_STATE_FILENAME)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn record_omit_install_state(
     project_dir: &Path,
     omit_policy: crate::commands::install::InstallOmitPolicy,
@@ -4306,6 +4780,7 @@ pub fn record_omit_install_state(
     object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     resolution_mode: lpm_resolver::ResolutionMode,
+    security_verification_key: Option<&str>,
 ) {
     let Ok(pkg_content) = lpm_common::read_text_file_capped(
         &project_dir.join("package.json"),
@@ -4335,6 +4810,7 @@ pub fn record_omit_install_state(
         platform: current_platform_key(),
         resolution_mode: crate::resolution_mode_config::lockfile_resolution_mode(resolution_mode)
             .map(str::to_string),
+        security_verification_key: security_verification_key.map(str::to_string),
     };
     if let Ok(bytes) = serde_json::to_vec(&state) {
         let path = omit_install_state_path(project_dir);
@@ -4392,12 +4868,27 @@ mod tests {
     use std::fs;
     use tempfile::TempDir;
 
-    fn scoped_home_for(_path: &Path) -> crate::test_env::ScopedEnv {
-        crate::test_env::ScopedEnv::update([
+    struct IsolatedTestHome {
+        _env: crate::test_env::ScopedEnv,
+        _dir: TempDir,
+    }
+
+    fn scoped_home_for(_path: &Path) -> IsolatedTestHome {
+        let dir = TempDir::new().unwrap();
+        let env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(dir.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
             ("LPM_LINKER", None),
             (lpm_store::StoreVersion::ENV_VAR, None),
             (lpm_store::v2::ENV_V2_OBJECT_INTEGRITY, None),
-        ])
+        ]);
+        IsolatedTestHome {
+            _env: env,
+            _dir: dir,
+        }
     }
 
     fn write_test_lockfile(project_dir: &Path) -> std::sync::Arc<String> {
@@ -7431,6 +7922,7 @@ mod tests {
                 security_analysis_policy: hash_context.security_analysis_policy,
                 sync_noop_proof: None,
                 release_age_policy_key: None,
+                security_verification_key: None,
                 libc_answers_key: None,
             },
         )
@@ -7587,6 +8079,7 @@ mod tests {
                 security_analysis_policy: hash_context.security_analysis_policy,
                 sync_noop_proof: None,
                 release_age_policy_key: None,
+                security_verification_key: None,
                 libc_answers_key: None,
             },
             InstallHashMtimePolicy::Verified {

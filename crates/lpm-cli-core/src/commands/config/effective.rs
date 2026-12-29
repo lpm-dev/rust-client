@@ -815,6 +815,45 @@ fn add_security_entries(
         GROUP_SECURITY,
     ));
 
+    let allow_unverifiable_key =
+        crate::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY;
+    let global_allow_unverifiable = read_string_array(global, allow_unverifiable_key, global_path)?;
+    let global_allow_unverifiable =
+        crate::release_age_config::validate_allow_unverifiable_registries(
+            &format!("{} > {allow_unverifiable_key}", global_path.display()),
+            &global_allow_unverifiable,
+        )?;
+    let managed_allow_unverifiable = posture
+        .managed_floors
+        .minimum_release_age_allow_unverifiable_registries
+        .clone();
+    let has_managed_allow_unverifiable = !managed_allow_unverifiable.is_empty();
+    let has_global_allow_unverifiable = global.get_value(allow_unverifiable_key).is_some();
+    if has_managed_allow_unverifiable || has_global_allow_unverifiable {
+        let (allow_unverifiable, allow_unverifiable_source) = if managed_cooldown {
+            let source = if has_managed_allow_unverifiable {
+                posture_source(PostureSourceKind::ManagedPolicy).to_string()
+            } else {
+                DEFAULT_SOURCE.to_string()
+            };
+            (managed_allow_unverifiable, source)
+        } else {
+            let merged = merge_unique(managed_allow_unverifiable, global_allow_unverifiable);
+            let source = merged_source([
+                has_managed_allow_unverifiable
+                    .then_some(posture_source(PostureSourceKind::ManagedPolicy)),
+                has_global_allow_unverifiable.then_some(user_source),
+            ]);
+            (merged, source)
+        };
+        entries.push(EffectiveConfigEntry::new(
+            allow_unverifiable_key,
+            serde_json::json!(allow_unverifiable),
+            allow_unverifiable_source,
+            GROUP_SECURITY,
+        ));
+    }
+
     let env_sigstore = std::env::var("LPM_PROVENANCE_ENFORCE").ok();
     let sigstore_verify_raw = read_nested_optional_string_choice(
         global,

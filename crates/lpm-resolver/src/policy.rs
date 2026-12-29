@@ -1237,6 +1237,81 @@ impl ResolverPolicy {
         }
         modified_unix.is_some_and(|modified_unix| modified_unix <= cutoff_unix)
     }
+
+    pub fn publish_time_evidence_for_cached(
+        &self,
+        info: &crate::CachedPackageInfo,
+        version: &str,
+    ) -> PublishTimeEvidence {
+        if let Some(raw) = info.published_at(version)
+            && parse_npm_time_unix(raw).is_some()
+        {
+            return PublishTimeEvidence::Timestamp(raw.to_owned());
+        }
+        if info.has_any_version_release_time() {
+            return PublishTimeEvidence::MissingTimestamp;
+        }
+        if !info.release_times_predate_packument
+            && self.before_cutoff_nanos.is_none()
+            && let Some(cutoff_unix) = self.cutoff_unix
+            && info.modified.is_some()
+            && info
+                .modified_unix
+                .is_some_and(|modified_unix| modified_unix <= cutoff_unix)
+        {
+            return PublishTimeEvidence::OldEnoughByModified;
+        }
+        PublishTimeEvidence::MissingTimestamp
+    }
+
+    pub fn publish_time_evidence_from_release_times(
+        &self,
+        rt: &lpm_registry::ReleaseTimeMetadata,
+        version: &str,
+        expected_modified: Option<&str>,
+    ) -> PublishTimeEvidence {
+        if let Some(raw) = rt.time.get(version)
+            && parse_npm_time_unix(raw).is_some()
+        {
+            return PublishTimeEvidence::Timestamp(raw.clone());
+        }
+        let has_per_version_times = rt
+            .time
+            .keys()
+            .any(|key| key != "created" && key != "modified");
+        if has_per_version_times {
+            return PublishTimeEvidence::MissingTimestamp;
+        }
+        let Some(modified) = rt.time.get("modified").map(String::as_str) else {
+            return PublishTimeEvidence::MissingTimestamp;
+        };
+        let Some(modified_unix) = parse_npm_time_unix(modified) else {
+            return PublishTimeEvidence::MissingTimestamp;
+        };
+        if let Some(expected) = expected_modified {
+            let Some(expected_unix) = parse_npm_time_unix(expected) else {
+                return PublishTimeEvidence::MissingTimestamp;
+            };
+            if modified_unix < expected_unix {
+                return PublishTimeEvidence::MissingTimestamp;
+            }
+        }
+        if self.before_cutoff_nanos.is_none()
+            && let Some(cutoff_unix) = self.cutoff_unix
+            && modified_unix <= cutoff_unix
+        {
+            return PublishTimeEvidence::OldEnoughByModified;
+        }
+        PublishTimeEvidence::MissingTimestamp
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PublishTimeEvidence {
+    Timestamp(String),
+    OldEnoughByModified,
+    #[default]
+    MissingTimestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1831,6 +1906,214 @@ mod tests {
                 parse_npm_time_unix(input),
                 expected,
                 "mismatch for timestamp {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn release_times_with_populated_versions_or_stale_modified_do_not_claim_old_enough_by_modified()
+    {
+        let policy = ResolverPolicy::new(86_400, TrustPolicyMode::Off);
+        let populated_missing_version = lpm_registry::ReleaseTimeMetadata {
+            name: Some("pkg".to_string()),
+            time: std::collections::HashMap::from([
+                (
+                    "created".to_string(),
+                    "2020-01-01T00:00:00.000Z".to_string(),
+                ),
+                (
+                    "modified".to_string(),
+                    "2024-01-01T00:00:00.000Z".to_string(),
+                ),
+                ("1.0.0".to_string(), "2024-01-01T00:00:00.000Z".to_string()),
+            ]),
+            versions: None,
+        };
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &populated_missing_version,
+                "1.1.0",
+                None
+            ),
+            PublishTimeEvidence::MissingTimestamp,
+            "version omitted from a populated time map must remain MissingTimestamp"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &populated_missing_version,
+                "1.0.0",
+                None
+            ),
+            PublishTimeEvidence::Timestamp("2024-01-01T00:00:00.000Z".to_string())
+        );
+
+        let modified_only = lpm_registry::ReleaseTimeMetadata {
+            name: Some("pkg".to_string()),
+            time: std::collections::HashMap::from([(
+                "modified".to_string(),
+                "2024-01-01T00:00:00.000Z".to_string(),
+            )]),
+            versions: None,
+        };
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &modified_only,
+                "1.0.0",
+                Some("2025-01-01T00:00:00.000Z")
+            ),
+            PublishTimeEvidence::MissingTimestamp,
+            "stale release-time modified predating packument modified must remain MissingTimestamp"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &modified_only,
+                "1.0.0",
+                Some("2024-01-01T00:00:00.000Z")
+            ),
+            PublishTimeEvidence::OldEnoughByModified
+        );
+        assert_eq!(
+            policy.publish_time_evidence_from_release_times(
+                &modified_only,
+                "1.0.0",
+                Some("not-a-timestamp")
+            ),
+            PublishTimeEvidence::MissingTimestamp,
+            "unparseable expected_modified must fail closed"
+        );
+    }
+
+    #[test]
+    fn partial_cached_release_time_map_fails_closed_while_abbreviated_old_modified_passes() {
+        let mut policy = ResolverPolicy::new(86_400, TrustPolicyMode::Off);
+        policy.ignore_missing_release_time = false;
+        let canonical = CanonicalKey::from_dep_name("partial-pkg");
+
+        // Partial cached release-time map: old `modified`, `"1.0.0"` dated, `"2.0.0"` omitted,
+        // even with `release_metadata_complete = false`.
+        let partial_metadata: lpm_registry::PackageMetadata =
+            serde_json::from_value(serde_json::json!({
+                "name": "partial-pkg",
+                "modified": "2024-01-01T00:00:00.000Z",
+                "dist-tags": { "latest": "2.0.0" },
+                "time": {
+                    "modified": "2024-01-01T00:00:00.000Z",
+                    "1.0.0": "2024-01-01T00:00:00.000Z"
+                },
+                "versions": {
+                    "1.0.0": { "name": "partial-pkg", "version": "1.0.0" },
+                    "2.0.0": { "name": "partial-pkg", "version": "2.0.0" }
+                }
+            }))
+            .unwrap();
+        let mut partial_info =
+            crate::provider::parse_full_metadata_to_cache_info(&partial_metadata);
+        partial_info.release_metadata_complete = false;
+        assert!(partial_info.has_any_version_release_time());
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&partial_info, "2.0.0"),
+            PublishTimeEvidence::MissingTimestamp,
+            "omitted version in partial cached time map must remain MissingTimestamp"
+        );
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &partial_info,
+                &NpmVersion::parse("2.0.0").unwrap(),
+                &policy,
+            ),
+            ReleaseTimeStatus::Missing,
+            "resolver release-age status must agree and treat omitted version as Missing"
+        );
+
+        // Genuine abbreviated packument: no per-version dates, old `modified`.
+        let abbr_metadata: lpm_registry::PackageMetadata =
+            serde_json::from_value(serde_json::json!({
+                "name": "partial-pkg",
+                "modified": "2024-01-01T00:00:00.000Z",
+                "dist-tags": { "latest": "2.0.0" },
+                "versions": {
+                    "2.0.0": { "name": "partial-pkg", "version": "2.0.0" }
+                }
+            }))
+            .unwrap();
+        let abbr_info = crate::provider::parse_full_metadata_to_cache_info(&abbr_metadata);
+        assert!(!abbr_info.has_any_version_release_time());
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&abbr_info, "2.0.0"),
+            PublishTimeEvidence::OldEnoughByModified
+        );
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &abbr_info,
+                &NpmVersion::parse("2.0.0").unwrap(),
+                &policy,
+            ),
+            ReleaseTimeStatus::Allowed
+        );
+
+        let disjoint_time_metadata: lpm_registry::PackageMetadata =
+            serde_json::from_value(serde_json::json!({
+                "name": "partial-pkg",
+                "modified": "2024-01-01T00:00:00.000Z",
+                "dist-tags": { "latest": "2.0.0" },
+                "time": {
+                    "modified": "2024-01-01T00:00:00.000Z",
+                    "1.0.0": "2024-01-01T00:00:00.000Z"
+                },
+                "versions": {
+                    "2.0.0": { "name": "partial-pkg", "version": "2.0.0" }
+                }
+            }))
+            .unwrap();
+        let disjoint_info =
+            crate::provider::parse_full_metadata_to_cache_info(&disjoint_time_metadata);
+        assert!(
+            disjoint_info.has_any_version_release_time(),
+            "raw time entry for 1.0.0 must set has_any_version_release_time even when versions only lists 2.0.0"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&disjoint_info, "2.0.0"),
+            PublishTimeEvidence::MissingTimestamp
+        );
+
+        let mut encoded = Vec::new();
+        disjoint_info.encode_snapshot(&mut encoded);
+        let decoded = crate::CachedPackageInfo::decode_snapshot(&encoded)
+            .expect("projection decode must succeed");
+        assert!(
+            decoded.has_any_version_release_time(),
+            "projection serialization must preserve has_any_version_release_time"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&decoded, "2.0.0"),
+            PublishTimeEvidence::MissingTimestamp
+        );
+
+        let merged = crate::provider::merge_cached_package_info(&abbr_info, &disjoint_info);
+        assert!(
+            merged.has_any_version_release_time(),
+            "cache merge must preserve has_any_version_release_time"
+        );
+        assert_eq!(
+            policy.publish_time_evidence_for_cached(&merged, "2.0.0"),
+            PublishTimeEvidence::MissingTimestamp
+        );
+
+        let mut kept_disjoint = disjoint_info.clone();
+        kept_disjoint.expired_within_release_age_window = true;
+        for merged_kept in [
+            crate::provider::merge_cached_package_info(&abbr_info, &kept_disjoint),
+            crate::provider::merge_cached_package_info(&kept_disjoint, &abbr_info),
+        ] {
+            assert!(
+                merged_kept.has_any_version_release_time(),
+                "current_list_with_kept_overlays must preserve has_any_version_release_time in both merge orders"
+            );
+            assert_eq!(
+                policy.publish_time_evidence_for_cached(&merged_kept, "2.0.0"),
+                PublishTimeEvidence::MissingTimestamp
             );
         }
     }

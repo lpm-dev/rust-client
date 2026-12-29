@@ -327,6 +327,7 @@ pub(super) struct FusedLinkSessionRecord {
     pub(super) pkg_dir: PathBuf,
     pub(super) claimed_fresh: std::sync::atomic::AtomicBool,
     pub(super) timings: lpm_store::v2::LinkEntryTimings,
+    pub(super) manifest_name: Option<String>,
 }
 
 pub(super) struct FetchCoordinator {
@@ -389,6 +390,7 @@ impl FetchCoordinator {
         store: &lpm_store::v2::Store,
         graph_key: &lpm_store::v2::GraphKey,
         link_entry: &lpm_store::v2::LinkEntry,
+        manifest_name: Option<String>,
     ) {
         if store.uses_file_cas()
             || store.object_integrity_policy() != lpm_store::v2::ObjectIntegrityPolicy::Source
@@ -404,6 +406,7 @@ impl FetchCoordinator {
                 pkg_dir: store.paths().link_package_dir(graph_key),
                 claimed_fresh: std::sync::atomic::AtomicBool::new(false),
                 timings: link_entry.timings,
+                manifest_name,
             });
     }
 
@@ -431,6 +434,7 @@ impl FetchCoordinator {
         } else {
             lpm_store::v2::LinkEntryTimings::default()
         };
+        let manifest_name = entry.manifest_name.clone();
         drop(entry);
         Some(V2LinkTaskResult {
             materialized: lpm_linker::MaterializedPackage {
@@ -445,6 +449,7 @@ impl FetchCoordinator {
             timings,
             waits: LinkTaskWaits::default(),
             joined: !first,
+            manifest_name,
         })
     }
 
@@ -1096,6 +1101,8 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) release_age_policy: crate::release_age_config::ReleaseAgePolicy,
     pub(super) release_age_strict: bool,
     pub(super) release_age_checks_locked_versions: bool,
+    pub(super) release_age_managed_cooldown_active: bool,
+    pub(super) release_age_allow_unverifiable_registries: &'a [String],
     pub(super) release_age_setting: Option<&'static str>,
     pub(super) minimum_release_age_exclude: &'a HashSet<lpm_resolver::ReleaseAgeExclusion>,
     pub(super) drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
@@ -1146,6 +1153,60 @@ pub(super) struct OnlineFetchPhaseResult {
     pub(super) fresh_urls: HashMap<String, String>,
     pub(super) proven_pins: HashMap<String, ProvenPin>,
     pub(super) blocked_set_prefetch: Option<Arc<lifecycle::BlockedSetMetadataPrefetch>>,
+    pub(super) structured_warnings: Vec<serde_json::Value>,
+}
+
+fn check_registry_tarball_name_mismatch(
+    package_name: &str,
+    package_version: &str,
+    manifest_name: Option<&str>,
+    seen: &mut HashSet<(String, String, String)>,
+    structured_warnings: &mut Vec<serde_json::Value>,
+    json_output: bool,
+) {
+    let Some(actual_name) = manifest_name else {
+        return;
+    };
+    if actual_name.is_empty() || actual_name == package_name {
+        return;
+    }
+    if !seen.insert((
+        package_name.to_string(),
+        package_version.to_string(),
+        actual_name.to_string(),
+    )) {
+        return;
+    }
+    let req_name = lpm_common::sanitize_terminal_inline(package_name);
+    let req_ver = lpm_common::sanitize_terminal_inline(package_version);
+    let actual = lpm_common::sanitize_terminal_inline(actual_name);
+    let message = format!(
+        "registry tarball for {req_name}@{req_ver} declares package.json name '{actual}' (expected '{req_name}')"
+    );
+    if !json_output {
+        output::warn(&message);
+    }
+    structured_warnings.push(serde_json::json!({
+        "code": "registry_tarball_name_mismatch",
+        "package": package_name,
+        "version": package_version,
+        "manifest_name": actual_name,
+        "message": message,
+    }));
+}
+
+fn read_manifest_name_from_dir(dir: &Path) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct ManifestNameOnly {
+        #[serde(default)]
+        name: Option<String>,
+    }
+    let text = lpm_common::read_text_file_capped(&dir.join("package.json"), 1024 * 1024).ok()?;
+    let stripped = lpm_common::strip_utf8_bom_str(&text);
+    serde_json::from_str::<ManifestNameOnly>(stripped)
+        .ok()
+        .and_then(|m| m.name)
+        .filter(|name| !name.is_empty())
 }
 
 /// An integrity in a hash the store doesn't keep objects under, and the
@@ -1372,6 +1433,8 @@ pub(super) async fn run_online_fetch_phase(
         release_age_policy,
         release_age_strict,
         release_age_checks_locked_versions,
+        release_age_managed_cooldown_active,
+        release_age_allow_unverifiable_registries,
         release_age_setting,
         minimum_release_age_exclude,
         mut drift_ignore_policy,
@@ -1959,12 +2022,12 @@ pub(super) async fn run_online_fetch_phase(
                 }
             }
         }
-        let probe_targets: Vec<Arc<lpm_linker::v2::V2Target>> = if !plan.trust_existing_local_store
-            || store_v2.security_analysis_policy().is_enabled()
-        {
-            Vec::new()
-        } else {
-            packages
+        let probe_targets: Vec<(Arc<lpm_linker::v2::V2Target>, bool)> =
+            if !plan.trust_existing_local_store || store_v2.security_analysis_policy().is_enabled()
+            {
+                Vec::new()
+            } else {
+                packages
                 .iter()
                 .filter(|p| {
                     p.instance_id
@@ -1980,18 +2043,22 @@ pub(super) async fn run_online_fetch_phase(
                         )
                 })
                 .filter_map(|p| {
+                    let is_registry = install_package_is_registry_source(p);
                     p.instance_id
                         .and_then(|id| v2_target_by_instance.get(&id).cloned())
+                        .map(|target| (target, is_registry))
                 })
                 .collect()
-        };
+            };
         if !probe_targets.is_empty() {
             let store_v2_bg = std::sync::Arc::clone(store_v2);
             let plan_bg = std::sync::Arc::clone(plan);
-            let probe_one = |plan_ref: &lpm_linker::v2::LinkPlanV2,
-                             store_ref: &lpm_store::v2::Store,
-                             target: &Arc<lpm_linker::v2::V2Target>|
-             -> Result<
+            let meta_parent_verified = store_v2.verify_object_meta_parent();
+            let probe_one = move |plan_ref: &lpm_linker::v2::LinkPlanV2,
+                                  store_ref: &lpm_store::v2::Store,
+                                  target: &Arc<lpm_linker::v2::V2Target>,
+                                  is_registry: bool|
+                  -> Result<
                 Option<(lpm_common::PackageInstanceId, V2LinkTaskResult)>,
                 LpmError,
             > {
@@ -2003,17 +2070,29 @@ pub(super) async fn run_online_fetch_phase(
                     return Ok(None);
                 }
                 match lpm_linker::v2::link_v2_try_warm_hit(plan_ref, target, store_ref)? {
-                    Some((materialized, timings)) => Ok(Some((
-                        target.instance_id,
-                        V2LinkTaskResult {
-                            materialized,
-                            freshly_populated: false,
-                            ms: timings.total_ms,
-                            timings,
-                            waits: LinkTaskWaits::default(),
-                            joined: false,
-                        },
-                    ))),
+                    Some((materialized, timings)) => {
+                        let manifest_name = if is_registry {
+                            store_ref.read_warm_manifest_name(
+                                &target.source_sri,
+                                &materialized.destination,
+                                meta_parent_verified,
+                            )
+                        } else {
+                            None
+                        };
+                        Ok(Some((
+                            target.instance_id,
+                            V2LinkTaskResult {
+                                materialized,
+                                freshly_populated: false,
+                                ms: timings.total_ms,
+                                timings,
+                                waits: LinkTaskWaits::default(),
+                                joined: false,
+                                manifest_name,
+                            },
+                        )))
+                    }
                     None => Ok(None),
                 }
             };
@@ -2030,48 +2109,52 @@ pub(super) async fn run_online_fetch_phase(
             } else {
                 1
             };
-            let probed: Vec<(lpm_common::PackageInstanceId, V2LinkTaskResult)> =
-                if worker_count <= 1 {
-                    tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
-                        let mut hits = Vec::with_capacity(probe_targets.len());
-                        for target in &probe_targets {
-                            if let Some(hit) = probe_one(&plan_bg, &store_v2_bg, target)? {
+            let probed: Vec<(lpm_common::PackageInstanceId, V2LinkTaskResult)> = if worker_count
+                <= 1
+            {
+                tokio::task::spawn_blocking(move || -> Result<Vec<_>, LpmError> {
+                    let mut hits = Vec::with_capacity(probe_targets.len());
+                    for (target, is_registry) in &probe_targets {
+                        if let Some(hit) = probe_one(&plan_bg, &store_v2_bg, target, *is_registry)?
+                        {
+                            hits.push(hit);
+                        }
+                    }
+                    Ok(hits)
+                })
+                .await
+                .map_err(|e| LpmError::Store(format!("warm link probe task failed: {e}")))??
+            } else {
+                let probe_targets = Arc::new(probe_targets);
+                let total = probe_targets.len();
+                let chunk_size = total.div_ceil(worker_count);
+                let mut join_set = tokio::task::JoinSet::new();
+                for start_idx in (0..total).step_by(chunk_size) {
+                    let end_idx = (start_idx + chunk_size).min(total);
+                    let targets_chunk = Arc::clone(&probe_targets);
+                    let plan_chunk = Arc::clone(&plan_bg);
+                    let store_chunk = Arc::clone(&store_v2_bg);
+                    join_set.spawn_blocking(move || -> Result<Vec<_>, LpmError> {
+                        let mut hits = Vec::with_capacity(end_idx - start_idx);
+                        for (target, is_registry) in &targets_chunk[start_idx..end_idx] {
+                            if let Some(hit) =
+                                probe_one(&plan_chunk, &store_chunk, target, *is_registry)?
+                            {
                                 hits.push(hit);
                             }
                         }
                         Ok(hits)
-                    })
-                    .await
-                    .map_err(|e| LpmError::Store(format!("warm link probe task failed: {e}")))??
-                } else {
-                    let probe_targets = Arc::new(probe_targets);
-                    let total = probe_targets.len();
-                    let chunk_size = total.div_ceil(worker_count);
-                    let mut join_set = tokio::task::JoinSet::new();
-                    for start_idx in (0..total).step_by(chunk_size) {
-                        let end_idx = (start_idx + chunk_size).min(total);
-                        let targets_chunk = Arc::clone(&probe_targets);
-                        let plan_chunk = Arc::clone(&plan_bg);
-                        let store_chunk = Arc::clone(&store_v2_bg);
-                        join_set.spawn_blocking(move || -> Result<Vec<_>, LpmError> {
-                            let mut hits = Vec::with_capacity(end_idx - start_idx);
-                            for target in &targets_chunk[start_idx..end_idx] {
-                                if let Some(hit) = probe_one(&plan_chunk, &store_chunk, target)? {
-                                    hits.push(hit);
-                                }
-                            }
-                            Ok(hits)
-                        });
-                    }
-                    let mut all_hits = Vec::with_capacity(total);
-                    while let Some(joined) = join_set.join_next().await {
-                        let chunk_hits = joined.map_err(|e| {
-                            LpmError::Store(format!("warm link probe task failed: {e}"))
-                        })??;
-                        all_hits.extend(chunk_hits);
-                    }
-                    all_hits
-                };
+                    });
+                }
+                let mut all_hits = Vec::with_capacity(total);
+                while let Some(joined) = join_set.join_next().await {
+                    let chunk_hits = joined.map_err(|e| {
+                        LpmError::Store(format!("warm link probe task failed: {e}"))
+                    })??;
+                    all_hits.extend(chunk_hits);
+                }
+                all_hits
+            };
             warm_index_hit_count = probed.len();
             for (id, result) in probed {
                 warm_link_hits.insert(id, result);
@@ -2146,6 +2229,8 @@ pub(super) async fn run_online_fetch_phase(
     let mut to_download = Vec::new();
     let mut cached = 0usize;
     let mut cached_blocked_prefetch: Vec<(String, bool, String, PathBuf)> = Vec::new();
+    let mut structured_warnings: Vec<serde_json::Value> = Vec::new();
+    let mut seen_name_mismatches: HashSet<(String, String, String)> = HashSet::new();
     let mut cached_link_jobs = CachedLinkJobs::new(v2_reusable_prevalidation.hit_count);
     let cache_classify_start = Instant::now();
     let fetch_detail_timing_enabled = timing_detail_mode.enabled();
@@ -2253,11 +2338,23 @@ pub(super) async fn run_online_fetch_phase(
         let is_unified_provider = p
             .instance_id
             .is_some_and(|id| unified_optional_peer_ids.contains(&id));
+        let pin = p.integrity.as_deref();
+        let stored_sri = pin.map(|pin| checked_pins.get(&package_key).map_or(pin, String::as_str));
         if !warm_link_hits.is_empty()
             && let Some(instance_id) = p.instance_id
             && let Some(ready) = warm_link_hits.remove(&instance_id)
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
+            if install_package_is_registry_source(p) {
+                check_registry_tarball_name_mismatch(
+                    &p.name,
+                    &p.version,
+                    ready.manifest_name.as_deref(),
+                    &mut seen_name_mismatches,
+                    &mut structured_warnings,
+                    json_output,
+                );
+            }
             if !is_unified_provider {
                 cached += 1;
                 if blocked_set_prefetch.is_some()
@@ -2293,8 +2390,6 @@ pub(super) async fn run_online_fetch_phase(
             continue;
         }
         let freshly_pre_resolved = fresh_non_registry_materialized.contains(&package_key);
-        let pin = p.integrity.as_deref();
-        let stored_sri = pin.map(|pin| checked_pins.get(&package_key).map_or(pin, String::as_str));
         if !force
             && v2_mode
             && !is_local_source
@@ -2302,6 +2397,16 @@ pub(super) async fn run_online_fetch_phase(
                 stored_sri.and_then(|source_sri| v2_reusable_prevalidation.reusable(source_sri))
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
+            if install_package_is_registry_source(p) {
+                check_registry_tarball_name_mismatch(
+                    &p.name,
+                    &p.version,
+                    reusable_object.manifest_name.as_deref(),
+                    &mut seen_name_mismatches,
+                    &mut structured_warnings,
+                    json_output,
+                );
+            }
             if !is_unified_provider {
                 cached += 1;
                 if blocked_set_prefetch.is_some()
@@ -2447,6 +2552,18 @@ pub(super) async fn run_online_fetch_phase(
             );
             match v2_store.populate_object_from_v1(&v1_pkg_dir, sri) {
                 Ok(_) => {
+                    if install_package_is_registry_source(p) {
+                        let v1_manifest_name =
+                            lpm_store::v2::read_manifest_name_from_dir(&v1_pkg_dir);
+                        check_registry_tarball_name_mismatch(
+                            &p.name,
+                            &p.version,
+                            v1_manifest_name.as_deref(),
+                            &mut seen_name_mismatches,
+                            &mut structured_warnings,
+                            json_output,
+                        );
+                    }
                     fetch_stage_timings.v1_to_v2_translate_count += 1;
                     if !is_unified_provider {
                         cached += 1;
@@ -2507,6 +2624,19 @@ pub(super) async fn run_online_fetch_phase(
             && p.store_has_source_aware(&store, project_dir)
         {
             let classification_start = timing_detail_start(fetch_detail_timing_enabled);
+            if install_package_is_registry_source(p)
+                && let Ok(v1_dir) = p.store_path_or_err(&store, project_dir, None)
+            {
+                let v1_manifest_name = lpm_store::v2::read_manifest_name_from_dir(&v1_dir);
+                check_registry_tarball_name_mismatch(
+                    &p.name,
+                    &p.version,
+                    v1_manifest_name.as_deref(),
+                    &mut seen_name_mismatches,
+                    &mut structured_warnings,
+                    json_output,
+                );
+            }
             cached += 1;
             fetch_stage_timings.v1_cache_hit_count += 1;
             spec_tracker.mark_consumed_if_completed(&package_key);
@@ -2732,8 +2862,58 @@ pub(super) async fn run_online_fetch_phase(
         && cooldown_policy.minimum_release_age_secs > 0
         && (!used_lockfile || release_age_checks_locked_versions)
     {
-        let mut too_new = Vec::new();
+        let mut names_needing_hydration: std::collections::BTreeMap<String, Option<String>> =
+            std::collections::BTreeMap::new();
         for p in &packages {
+            if p.instance_id
+                .is_some_and(|id| unified_optional_peer_ids.contains(&id))
+            {
+                continue;
+            }
+            if p.is_lpm
+                || !release_age_policy_applies_to_install_package(release_age_policy, p)
+                || !install_package_is_registry_source(p)
+            {
+                continue;
+            }
+            let canonical = lpm_resolver::CanonicalKey::from_dep_name(&p.name);
+            let parsed_version = lpm_resolver::NpmVersion::parse(&p.version).ok();
+            let is_kept = parsed_version
+                .as_ref()
+                .is_some_and(|version| trust_policy.release_age_keeps(&canonical, version));
+            if is_kept
+                || minimum_release_age_exclude
+                    .iter()
+                    .any(|exclude| exclude.matches(&canonical, parsed_version.as_ref()))
+            {
+                continue;
+            }
+            if matches!(
+                p.publish_time_evidence(),
+                lpm_resolver::PublishTimeEvidence::MissingTimestamp
+            ) {
+                let entry = names_needing_hydration
+                    .entry(p.name.clone())
+                    .or_insert_with(|| p.packument_modified.clone());
+                if entry.is_none() && p.packument_modified.is_some() {
+                    *entry = p.packument_modified.clone();
+                }
+            }
+        }
+        let hydrated_release_times = crate::release_age_config::hydrate_missing_publish_times(
+            &arc_client,
+            &route_table,
+            &names_needing_hydration,
+        )
+        .await?;
+
+        let mut too_new = Vec::new();
+        let mut hydrated_timestamps: HashMap<(String, String), String> = HashMap::new();
+        let mut unverifiable_by_host: std::collections::BTreeMap<
+            String,
+            std::collections::BTreeSet<String>,
+        > = std::collections::BTreeMap::new();
+        for p in &mut packages {
             if p.instance_id
                 .is_some_and(|id| unified_optional_peer_ids.contains(&id))
             {
@@ -2755,27 +2935,82 @@ pub(super) async fn run_online_fetch_phase(
                 continue;
             }
             let key = (p.name.clone(), p.version.clone());
-            let age_secs = publish_ages.get(&key).copied();
-            // Use the existing `check_release_age` semantics:
-            // `None` age = no timestamp available → no warning
-            // (matches pre-46b behaviour). Below-threshold age =
-            // warning carrying the time-remaining info. Match the
-            // existing ts-string-based API by re-running it; the
-            // `publish_ages` map only carries successful parses, so
-            // missing entries collapse to the `None` case here.
+            let mut age_secs = publish_ages.get(&key).copied();
             if age_secs.is_none() {
-                continue;
+                if p.is_lpm || !install_package_is_registry_source(p) {
+                    continue;
+                }
+                let evidence = match p.publish_time_evidence() {
+                    lpm_resolver::PublishTimeEvidence::OldEnoughByModified => {
+                        lpm_resolver::PublishTimeEvidence::OldEnoughByModified
+                    }
+                    lpm_resolver::PublishTimeEvidence::Timestamp(ts) => {
+                        lpm_resolver::PublishTimeEvidence::Timestamp(ts)
+                    }
+                    lpm_resolver::PublishTimeEvidence::MissingTimestamp => {
+                        let hydrated = hydrated_release_times.get(&p.name).map_or(
+                            lpm_resolver::PublishTimeEvidence::MissingTimestamp,
+                            |rt| {
+                                trust_policy.publish_time_evidence_from_release_times(
+                                    rt,
+                                    &p.version,
+                                    p.packument_modified.as_deref(),
+                                )
+                            },
+                        );
+                        if let lpm_resolver::PublishTimeEvidence::Timestamp(ref ts) = hydrated {
+                            p.registry_published_at = Some(ts.clone());
+                            hydrated_timestamps.insert(key.clone(), ts.clone());
+                        }
+                        hydrated
+                    }
+                };
+                match evidence {
+                    lpm_resolver::PublishTimeEvidence::OldEnoughByModified => continue,
+                    lpm_resolver::PublishTimeEvidence::Timestamp(ts) => {
+                        age_secs = lpm_security::publish_age_secs(Some(&ts));
+                    }
+                    lpm_resolver::PublishTimeEvidence::MissingTimestamp => {
+                        let registry_url =
+                            registry_source_url_for(&p.name, &route_table, arc_client.as_ref());
+                        if let crate::release_age_config::UnverifiableReleaseAgeAction::Warn {
+                            registry_host,
+                        } = crate::release_age_config::evaluate_unverifiable_release_age(
+                            &p.name,
+                            &p.version,
+                            &registry_url,
+                            release_age_policy,
+                            release_age_managed_cooldown_active,
+                            release_age_allow_unverifiable_registries,
+                            true,
+                        )? {
+                            unverifiable_by_host
+                                .entry(registry_host)
+                                .or_default()
+                                .insert(format!("{}@{}", p.name, p.version));
+                        }
+                        continue;
+                    }
+                }
             }
-            // Reconstruct a synthetic check by hand: if the age is
-            // below the threshold, build a warning with the same
-            // shape the helper would have returned. Keeps the
-            // user-visible message identical.
-            let age = age_secs.unwrap();
+            let Some(age) = age_secs else {
+                continue;
+            };
             if age < cooldown_policy.minimum_release_age_secs {
                 let remaining = cooldown_policy.minimum_release_age_secs.saturating_sub(age);
                 let hours = remaining / 3600;
                 let minutes = (remaining % 3600) / 60;
                 too_new.push((p.name.clone(), p.version.clone(), hours, minutes));
+            }
+        }
+
+        if !hydrated_timestamps.is_empty()
+            && let Some(lockfile_packages) = packages_for_lockfile.as_deref_mut()
+        {
+            for lp in lockfile_packages {
+                if let Some(ts) = hydrated_timestamps.get(&(lp.name.clone(), lp.version.clone())) {
+                    lp.registry_published_at = Some(ts.clone());
+                }
             }
         }
 
@@ -2813,6 +3048,14 @@ pub(super) async fn run_online_fetch_phase(
                 too_new.len(),
                 cooldown_policy.minimum_release_age_secs,
             )));
+        }
+        if !unverifiable_by_host.is_empty() {
+            let (_age_warnings, age_details) =
+                crate::release_age_config::emit_unverifiable_release_age_warnings(
+                    &unverifiable_by_host,
+                    json_output,
+                );
+            structured_warnings.extend(age_details);
         }
     }
 
@@ -3585,6 +3828,7 @@ pub(super) async fn run_online_fetch_phase(
                     Option<LinkHandle>,
                     Option<V2LinkHandle>,
                     Option<String>,
+                    Option<(String, String, String)>,
                 );
 
                 // timing: download phase start→key-lock→permit captures the
@@ -3672,6 +3916,11 @@ pub(super) async fn run_online_fetch_phase(
                             })??
                         };
                     if let Some(reusable_object) = reusable_object {
+                        let name_mismatch = install_package_is_registry_source(&p)
+                            .then(|| reusable_object.manifest_name.clone())
+                            .flatten()
+                            .filter(|actual| !actual.is_empty() && actual != &p.name)
+                            .map(|actual| (p.name.clone(), p.version.clone(), actual));
                         if let Some(prefetch) = blocked_set_prefetch_c.as_ref()
                             && !reusable_object.no_lifecycle_scripts
                             && install_package_is_registry_source(&p)
@@ -3735,6 +3984,7 @@ pub(super) async fn run_online_fetch_phase(
                             None,
                             v2_link_h,
                             None,
+                            name_mismatch,
                         ));
                     }
                 }
@@ -3775,6 +4025,11 @@ pub(super) async fn run_online_fetch_phase(
                     // double-counting a divergence or conflicting on the
                     // URL value.
                     let sri = lpm_store::read_stored_integrity(&existing_path).unwrap_or_default();
+                    let sibling_mismatch = install_package_is_registry_source(&p)
+                        .then(|| lpm_store::v2::read_manifest_name_from_dir(&existing_path))
+                        .flatten()
+                        .filter(|actual| actual != &p.name)
+                        .map(|actual| (p.name.clone(), p.version.clone(), actual));
                     let link_h = spawn_link(&p, None)?;
                     overall.inc(1);
                     spec_tracker_c.mark_consumed_if_completed(&package_key);
@@ -3789,6 +4044,7 @@ pub(super) async fn run_online_fetch_phase(
                         link_h,
                         None,
                         None,
+                        sibling_mismatch,
                     ));
                 }
 
@@ -3895,7 +4151,14 @@ pub(super) async fn run_online_fetch_phase(
                     fused_spec.as_ref(),
                     fused_link_entry.as_ref(),
                 ) {
-                    coord.record_fused_v2_link(store_v2, &spec.graph_key, entry);
+                    coord.record_fused_v2_link(
+                        store_v2,
+                        &spec.graph_key,
+                        entry,
+                        fresh_object
+                            .as_ref()
+                            .and_then(|extracted| extracted.manifest_name().map(str::to_string)),
+                    );
                     Some(store_v2.paths().link_package_dir(&spec.graph_key))
                 } else {
                     None
@@ -3925,6 +4188,28 @@ pub(super) async fn run_online_fetch_phase(
                         coord.record_fresh_v2_object(store_v2, extracted.clone());
                     }
                 }
+                let cold_manifest_name = if install_package_is_registry_source(&p) {
+                    fresh_object
+                        .as_ref()
+                        .and_then(|obj| obj.manifest_name().map(str::to_string))
+                        .or_else(|| {
+                            if store_v2_ref.is_none() {
+                                p.store_path_source_aware(
+                                    &store_ref,
+                                    &project_dir_buf,
+                                    Some(&computed_sri),
+                                )
+                                .and_then(|dir| read_manifest_name_from_dir(&dir))
+                            } else {
+                                None
+                            }
+                        })
+                } else {
+                    None
+                };
+                let name_mismatch = cold_manifest_name
+                    .filter(|actual| !actual.is_empty() && actual != &p.name)
+                    .map(|actual| (p.name.clone(), p.version.clone(), actual));
                 if let Some(prefetch) = blocked_set_prefetch_c.as_ref()
                     && !fresh_object
                         .as_ref()
@@ -4010,6 +4295,7 @@ pub(super) async fn run_online_fetch_phase(
                     link_h,
                     v2_link_h,
                     Some(final_url),
+                    name_mismatch,
                 ))
             }
             .instrument(fetch_span)
@@ -4025,7 +4311,19 @@ pub(super) async fn run_online_fetch_phase(
         // served each package's bytes. The lockfile phase compares it with
         // the URL the package is locked with, which a replay may have set
         // aside, and writes back only one that differs.
-        for (pkg_key, package_display, sri, timings, link_h, v2_link_h, final_url) in fetched {
+        for (pkg_key, package_display, sri, timings, link_h, v2_link_h, final_url, name_mismatch) in
+            fetched
+        {
+            if let Some((pkg_name, pkg_version, actual_name)) = name_mismatch {
+                check_registry_tarball_name_mismatch(
+                    &pkg_name,
+                    &pkg_version,
+                    Some(&actual_name),
+                    &mut seen_name_mismatches,
+                    &mut structured_warnings,
+                    json_output,
+                );
+            }
             integrity_map.insert(pkg_key.clone(), sri);
             fetch_breakdown.record(timings);
             if let Some(package_display) = package_display.as_deref() {
@@ -4253,6 +4551,7 @@ pub(super) async fn run_online_fetch_phase(
         fresh_urls,
         proven_pins,
         blocked_set_prefetch,
+        structured_warnings,
     })
 }
 
@@ -7346,6 +7645,7 @@ fn run_inline_project_link(
                 timings: link_timings,
                 waits: super::timing::LinkTaskWaits::default(),
                 joined: false,
+                manifest_name: None,
             }))
         }
         Err(err) => {

@@ -58,8 +58,15 @@ fn random_signing_secret() -> [u8; SIGNING_SECRET_BYTES] {
     secret
 }
 
-static SIGNING_SECRET_CACHE: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
-    std::sync::OnceLock::new();
+#[derive(Clone)]
+struct CachedSigningSecret {
+    secret: Vec<u8>,
+    settled: bool,
+}
+
+static SIGNING_SECRET_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<BTreeMap<String, CachedSigningSecret>>,
+> = std::sync::OnceLock::new();
 
 fn has_keyring_signing_secret_with(
     account: &str,
@@ -145,22 +152,47 @@ fn signing_secret_cache_key_for_mode(
     Ok(Some(format!("keyring:{KEYRING_SERVICE}:{account}")))
 }
 
-fn cached_signing_secret(cache_key: &str) -> Option<Vec<u8>> {
-    if crate::test_overrides_enabled() {
-        return None;
+fn lookup_cached_signing_secret_in(
+    cache: &std::sync::Mutex<BTreeMap<String, CachedSigningSecret>>,
+    cache_key: &str,
+    allow_write: bool,
+) -> Option<Vec<u8>> {
+    let guard = cache.lock().ok()?;
+    let entry = guard.get(cache_key)?;
+    if !allow_write || entry.settled {
+        Some(entry.secret.clone())
+    } else {
+        None
     }
-    let cache = SIGNING_SECRET_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-    cache.lock().ok()?.get(cache_key).cloned()
 }
 
-fn remember_signing_secret(cache_key: &str, secret: &[u8]) {
+fn remember_signing_secret_in(
+    cache: &std::sync::Mutex<BTreeMap<String, CachedSigningSecret>>,
+    cache_key: &str,
+    secret: &[u8],
+    settled: bool,
+) {
+    if let Ok(mut guard) = cache.lock() {
+        let already_settled = guard.get(cache_key).is_some_and(|entry| entry.settled);
+        guard.insert(
+            cache_key.to_string(),
+            CachedSigningSecret {
+                secret: secret.to_vec(),
+                settled: settled || already_settled,
+            },
+        );
+    }
+}
+
+fn signing_secret_cache() -> &'static std::sync::Mutex<BTreeMap<String, CachedSigningSecret>> {
+    SIGNING_SECRET_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()))
+}
+
+fn remember_signing_secret(cache_key: &str, secret: &[u8], settled: bool) {
     if crate::test_overrides_enabled() {
         return;
     }
-    let cache = SIGNING_SECRET_CACHE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-    if let Ok(mut cache) = cache.lock() {
-        cache.insert(cache_key.to_string(), secret.to_vec());
-    }
+    remember_signing_secret_in(signing_secret_cache(), cache_key, secret, settled);
 }
 
 fn read_file_signing_secret(path: &Path) -> Result<Vec<u8>, SigningSecretReadError> {
@@ -207,7 +239,17 @@ fn create_file_signing_secret(path: &Path) -> Result<Vec<u8>, LpmError> {
     }
 }
 
+fn test_keyring_blocked() -> bool {
+    cfg!(test) || crate::test_overrides_enabled()
+}
+
 fn read_keyring_signing_secret(account: &str) -> Result<Vec<u8>, SigningSecretReadError> {
+    if test_keyring_blocked() {
+        return Err(SigningSecretReadError::Unavailable(
+            "OS keyring access is disabled during unit tests; isolate LPM_HOME with LPM_KEY_STORAGE=file or LPM_TEST_SECURITY_SECRET_HEX"
+                .to_string(),
+        ));
+    }
     #[cfg(target_os = "macos")]
     let _lock = lpm_common::platform::macos_keychain_operation_lock();
     let entry = lpm_keyring::entry(KEYRING_SERVICE, account).map_err(|e| {
@@ -224,37 +266,55 @@ fn read_keyring_signing_secret(account: &str) -> Result<Vec<u8>, SigningSecretRe
     }
 }
 
-fn stored_keychain_signing_secret() -> Result<Vec<u8>, SigningSecretReadError> {
-    let account = keyring_account(KEYRING_ACCOUNT)
-        .map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?;
-    match read_keyring_signing_secret(&account) {
-        Err(SigningSecretReadError::Missing) => adopt_earlier_keyring_signing_secret(&account),
+fn resolve_keychain_signing_secret_with(
+    account: &str,
+    earlier: Option<&str>,
+    allow_write: bool,
+    mut read_secret: impl FnMut(&str) -> Result<Vec<u8>, SigningSecretReadError>,
+    mut migrate_secret: impl FnMut(&str, &[u8]),
+) -> Result<Vec<u8>, SigningSecretReadError> {
+    match read_secret(account) {
+        Err(SigningSecretReadError::Missing) => {
+            let earlier = earlier
+                .filter(|earlier| *earlier != account)
+                .ok_or(SigningSecretReadError::Missing)?;
+            let secret = read_secret(earlier)?;
+            if allow_write {
+                migrate_secret(account, &secret);
+            }
+            Ok(secret)
+        }
         read => read,
     }
 }
 
-/// The secret under the account that earlier versions named for this LPM
-/// home, copied to `account`, which replaced it, and kept where it was.
-/// Without one there, the secret is missing.
-fn adopt_earlier_keyring_signing_secret(account: &str) -> Result<Vec<u8>, SigningSecretReadError> {
-    let earlier = earlier_keyring_account(
-        KEYRING_ACCOUNT,
-        std::env::var_os("LPM_HOME").as_deref(),
-        dirs::home_dir().as_deref(),
-    )
-    .filter(|earlier| earlier != account)
-    .ok_or(SigningSecretReadError::Missing)?;
-    let secret = read_keyring_signing_secret(&earlier)?;
+fn copy_keyring_signing_secret(account: &str, secret: &[u8]) {
     #[cfg(target_os = "macos")]
     let _lock = lpm_common::platform::macos_keychain_operation_lock();
     let copied = lpm_keyring::entry(KEYRING_SERVICE, account)
-        .and_then(|entry| entry.set_password(&hex::encode(&secret)));
+        .and_then(|entry| entry.set_password(&hex::encode(secret)));
     if let Err(error) = copied {
         tracing::warn!(
             "security approval signing secret not copied to its current account: {error}"
         );
     }
-    Ok(secret)
+}
+
+fn stored_keychain_signing_secret(allow_write: bool) -> Result<Vec<u8>, SigningSecretReadError> {
+    let account = keyring_account(KEYRING_ACCOUNT)
+        .map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?;
+    let earlier = earlier_keyring_account(
+        KEYRING_ACCOUNT,
+        std::env::var_os("LPM_HOME").as_deref(),
+        dirs::home_dir().as_deref(),
+    );
+    resolve_keychain_signing_secret_with(
+        &account,
+        earlier.as_deref(),
+        allow_write,
+        read_keyring_signing_secret,
+        copy_keyring_signing_secret,
+    )
 }
 
 /// The account earlier versions named for the LPM home `lpm_home` names:
@@ -276,15 +336,21 @@ fn earlier_keyring_account(
     Some(format!("{base}:{}", &digest[..16]))
 }
 
-fn stored_signing_secret() -> Result<Vec<u8>, SigningSecretReadError> {
+fn stored_signing_secret_with_keychain_reader_and_cache(
+    allow_write: bool,
+    bypass_cache: bool,
+    cache: &std::sync::Mutex<BTreeMap<String, CachedSigningSecret>>,
+    read_keychain: impl FnOnce() -> Result<Vec<u8>, SigningSecretReadError>,
+) -> Result<Vec<u8>, SigningSecretReadError> {
     if let Some(raw) = test_secret_override() {
         return decode_signing_secret(&raw, "test security secret override");
     }
 
     let use_file = use_file_signing_secret_backend()?;
     let cache_key = signing_secret_cache_key_for_mode(use_file)?;
-    if let Some(cache_key) = cache_key.as_deref()
-        && let Some(secret) = cached_signing_secret(cache_key)
+    if !bypass_cache
+        && let Some(cache_key) = cache_key.as_deref()
+        && let Some(secret) = lookup_cached_signing_secret_in(cache, cache_key, allow_write)
     {
         return Ok(secret);
     }
@@ -293,14 +359,15 @@ fn stored_signing_secret() -> Result<Vec<u8>, SigningSecretReadError> {
         let path = signing_secret_path()
             .map_err(|e| SigningSecretReadError::Unavailable(e.to_string()))?;
         let secret = read_file_signing_secret(&path)?;
-        if let Some(cache_key) = cache_key.as_deref() {
-            remember_signing_secret(cache_key, &secret);
+        if !bypass_cache && let Some(cache_key) = cache_key.as_deref() {
+            remember_signing_secret_in(cache, cache_key, &secret, true);
         }
         return Ok(secret);
     }
 
-    let secret = stored_keychain_signing_secret()?;
-    if !force_file_audit_head_backend()
+    let secret = read_keychain()?;
+    if allow_write
+        && !force_file_audit_head_backend()
         && let Ok(root) = lpm_common::LpmRoot::from_env()
     {
         let _ = lpm_common::key_storage::record_sticky_mode(
@@ -308,14 +375,35 @@ fn stored_signing_secret() -> Result<Vec<u8>, SigningSecretReadError> {
             lpm_common::key_storage::KeyStorageMode::Keyring,
         );
     }
-    if let Some(cache_key) = cache_key.as_deref() {
-        remember_signing_secret(cache_key, &secret);
+    if !bypass_cache && let Some(cache_key) = cache_key.as_deref() {
+        remember_signing_secret_in(cache, cache_key, &secret, allow_write);
     }
     Ok(secret)
 }
 
+fn stored_signing_secret_with_keychain_reader(
+    allow_write: bool,
+    read_keychain: impl FnOnce() -> Result<Vec<u8>, SigningSecretReadError>,
+) -> Result<Vec<u8>, SigningSecretReadError> {
+    stored_signing_secret_with_keychain_reader_and_cache(
+        allow_write,
+        crate::test_overrides_enabled(),
+        signing_secret_cache(),
+        read_keychain,
+    )
+}
+
+fn stored_signing_secret() -> Result<Vec<u8>, SigningSecretReadError> {
+    stored_signing_secret_with_keychain_reader(true, || stored_keychain_signing_secret(true))
+}
+
 fn read_signing_secret() -> Result<Vec<u8>, LpmError> {
     stored_signing_secret().map_err(SigningSecretReadError::into_lpm_error)
+}
+
+fn read_signing_secret_readonly() -> Result<Vec<u8>, LpmError> {
+    stored_signing_secret_with_keychain_reader(false, || stored_keychain_signing_secret(false))
+        .map_err(SigningSecretReadError::into_lpm_error)
 }
 
 fn get_or_create_signing_secret() -> Result<Vec<u8>, LpmError> {
@@ -348,9 +436,15 @@ fn create_signing_secret() -> Result<Vec<u8>, LpmError> {
             .map_err(security_store_error)?;
         }
         if let Ok(Some(cache_key)) = signing_secret_cache_key_for_mode(true) {
-            remember_signing_secret(&cache_key, &secret);
+            remember_signing_secret(&cache_key, &secret, true);
         }
         return Ok(secret);
+    }
+
+    if test_keyring_blocked() {
+        return Err(security_store_error(
+            "OS keyring access is disabled during unit tests; isolate LPM_HOME with LPM_KEY_STORAGE=file or LPM_TEST_SECURITY_SECRET_HEX",
+        ));
     }
 
     let account = keyring_account(KEYRING_ACCOUNT)?;
@@ -378,7 +472,7 @@ fn create_signing_secret() -> Result<Vec<u8>, LpmError> {
     }
     let secret = secret.to_vec();
     if let Ok(Some(cache_key)) = signing_secret_cache_key_for_mode(false) {
-        remember_signing_secret(&cache_key, &secret);
+        remember_signing_secret(&cache_key, &secret, true);
     }
     Ok(secret)
 }
@@ -420,6 +514,14 @@ pub(super) fn verify_payload_value(
     signature: &str,
 ) -> Result<bool, LpmError> {
     let secret = read_signing_secret()?;
+    verify_payload_value_with_secret(payload, signature, &secret)
+}
+
+fn verify_payload_value_readonly(
+    payload: &serde_json::Value,
+    signature: &str,
+) -> Result<bool, LpmError> {
+    let secret = read_signing_secret_readonly()?;
     verify_payload_value_with_secret(payload, signature, &secret)
 }
 
@@ -495,6 +597,24 @@ where
         return Ok(None);
     };
     if !verify_payload_value(&parsed.payload, &parsed.signature)? {
+        return Err(signed_state_file_error(
+            path,
+            "failed signature verification",
+        ));
+    }
+    let envelope: SignedEnvelope<T> = serde_json::from_value(parsed.parsed)
+        .map_err(|e| signed_state_file_error(path, format!("has invalid payload: {e}")))?;
+    Ok(Some(envelope.payload))
+}
+
+pub(super) fn read_signed_json_readonly<T>(path: &Path) -> Result<Option<T>, LpmError>
+where
+    T: for<'de> Deserialize<'de> + Serialize,
+{
+    let Some(parsed) = parse_signed_json_file(path)? else {
+        return Ok(None);
+    };
+    if !verify_payload_value_readonly(&parsed.payload, &parsed.signature)? {
         return Err(signed_state_file_error(
             path,
             "failed signature verification",
@@ -833,7 +953,7 @@ fn repair_security_state_locked() -> Result<SecurityRepairReport, LpmError> {
         secret_path.try_exists()?,
         explicit_file_mode_allowed_for_repair(),
         || read_file_signing_secret(&secret_path),
-        stored_keychain_signing_secret,
+        || stored_keychain_signing_secret(true),
     );
     match repair_secret {
         Ok(ResolvedRepairSecret {
@@ -1148,5 +1268,289 @@ mod tests {
 
         let wrong_secret = vec![0x11u8; SIGNING_SECRET_BYTES];
         assert!(read_signed_json_with_secret::<AuditHead>(&path, &wrong_secret).is_err());
+    }
+
+    #[test]
+    fn readonly_keychain_secret_lookup_does_not_migrate_earlier_account() {
+        let expected = vec![0xCD; SIGNING_SECRET_BYTES];
+        let mut migrated = Vec::new();
+        let secret = resolve_keychain_signing_secret_with(
+            "current-acct",
+            Some("earlier-acct"),
+            false,
+            |acct| {
+                if acct == "earlier-acct" {
+                    Ok(expected.clone())
+                } else {
+                    Err(SigningSecretReadError::Missing)
+                }
+            },
+            |acct, bytes| migrated.push((acct.to_owned(), bytes.to_vec())),
+        )
+        .unwrap();
+        assert_eq!(secret, expected);
+        assert!(
+            migrated.is_empty(),
+            "read-only keyring lookup must never migrate earlier keyring accounts"
+        );
+
+        let secret_writable = resolve_keychain_signing_secret_with(
+            "current-acct",
+            Some("earlier-acct"),
+            true,
+            |acct| {
+                if acct == "earlier-acct" {
+                    Ok(expected.clone())
+                } else {
+                    Err(SigningSecretReadError::Missing)
+                }
+            },
+            |acct, bytes| migrated.push((acct.to_owned(), bytes.to_vec())),
+        )
+        .unwrap();
+        assert_eq!(secret_writable, expected);
+        assert_eq!(migrated, vec![("current-acct".to_owned(), expected)]);
+    }
+
+    #[test]
+    fn readonly_signing_secret_lookup_does_not_write_absent_sticky_backend_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home
+            .path()
+            .join(lpm_common::key_storage::KEY_STORAGE_STICKY_MARKER_FILE);
+        let expected = vec![0x99u8; SIGNING_SECRET_BYTES];
+
+        let (readonly_result, marker_after_readonly, writable_result, marker_after_writable) =
+            crate::security_approval::test_support::with_test_env(home.path(), || {
+                let prev_lpm_home = std::env::var_os("LPM_HOME");
+                let prev_key_storage = std::env::var_os(lpm_common::key_storage::KEY_STORAGE_ENV);
+                let prev_force_vault = std::env::var_os("LPM_FORCE_FILE_VAULT");
+
+                // SAFETY: serialized by `with_test_env` in unit tests.
+                unsafe {
+                    std::env::set_var("LPM_HOME", home.path());
+                    std::env::remove_var(lpm_common::key_storage::KEY_STORAGE_ENV);
+                    std::env::remove_var("LPM_FORCE_FILE_VAULT");
+                    std::env::remove_var(TEST_SECRET_ENV);
+                    std::env::remove_var(SECURITY_POLICY_PATH_ENV);
+                }
+                lpm_common::key_storage::invalidate_key_storage_cache();
+
+                let readonly_result =
+                    stored_signing_secret_with_keychain_reader(false, || Ok(expected.clone()));
+                let marker_after_readonly = marker.exists();
+
+                let writable_result =
+                    stored_signing_secret_with_keychain_reader(true, || Ok(expected.clone()));
+                let marker_after_writable = marker.exists();
+
+                // SAFETY: serialized by `with_test_env` in unit tests.
+                unsafe {
+                    match prev_lpm_home {
+                        Some(v) => std::env::set_var("LPM_HOME", v),
+                        None => std::env::remove_var("LPM_HOME"),
+                    }
+                    match prev_key_storage {
+                        Some(v) => std::env::set_var(lpm_common::key_storage::KEY_STORAGE_ENV, v),
+                        None => std::env::remove_var(lpm_common::key_storage::KEY_STORAGE_ENV),
+                    }
+                    match prev_force_vault {
+                        Some(v) => std::env::set_var("LPM_FORCE_FILE_VAULT", v),
+                        None => std::env::remove_var("LPM_FORCE_FILE_VAULT"),
+                    }
+                }
+                lpm_common::key_storage::invalidate_key_storage_cache();
+
+                (
+                    readonly_result,
+                    marker_after_readonly,
+                    writable_result,
+                    marker_after_writable,
+                )
+            });
+
+        assert_eq!(readonly_result.unwrap(), expected);
+        assert!(
+            !marker_after_readonly,
+            "read-only signing-secret lookup must not create an absent sticky backend marker"
+        );
+        assert_eq!(writable_result.unwrap(), expected);
+        assert!(
+            marker_after_writable,
+            "standard signing-secret lookup should record the sticky backend marker"
+        );
+    }
+
+    #[test]
+    fn signing_secret_cache_settled_flag_preserves_writable_migration_and_sticky_marker() {
+        let home = tempfile::tempdir().unwrap();
+        let marker = home
+            .path()
+            .join(lpm_common::key_storage::KEY_STORAGE_STICKY_MARKER_FILE);
+        let expected = vec![0xA5u8; SIGNING_SECRET_BYTES];
+        let cache = std::sync::Mutex::new(BTreeMap::new());
+
+        let (
+            reads_after_ro1,
+            reads_after_ro2,
+            marker_after_ro,
+            migrations_after_ro,
+            reads_after_rw1,
+            marker_after_rw1,
+            migrations_after_rw1,
+            reads_after_rw2,
+            reads_after_ro3,
+            reads_after_rw3,
+        ) = crate::security_approval::test_support::with_test_env(home.path(), || {
+            let prev_lpm_home = std::env::var_os("LPM_HOME");
+            let prev_key_storage = std::env::var_os(lpm_common::key_storage::KEY_STORAGE_ENV);
+            let prev_force_vault = std::env::var_os("LPM_FORCE_FILE_VAULT");
+
+            // SAFETY: serialized by `with_test_env` in unit tests.
+            unsafe {
+                std::env::set_var("LPM_HOME", home.path());
+                std::env::remove_var(lpm_common::key_storage::KEY_STORAGE_ENV);
+                std::env::remove_var("LPM_FORCE_FILE_VAULT");
+                std::env::remove_var(TEST_SECRET_ENV);
+                std::env::remove_var(SECURITY_POLICY_PATH_ENV);
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
+
+            let mut keychain_reads = 0usize;
+            let mut migrations = 0usize;
+            let run_lookup = |allow_write: bool, reads: &mut usize, migs: &mut usize| {
+                stored_signing_secret_with_keychain_reader_and_cache(
+                    allow_write,
+                    false,
+                    &cache,
+                    || {
+                        *reads += 1;
+                        resolve_keychain_signing_secret_with(
+                            "current-acct",
+                            Some("earlier-acct"),
+                            allow_write,
+                            |acct| {
+                                if acct == "earlier-acct" {
+                                    Ok(expected.clone())
+                                } else {
+                                    Err(SigningSecretReadError::Missing)
+                                }
+                            },
+                            |_, _| *migs += 1,
+                        )
+                    },
+                )
+                .unwrap()
+            };
+
+            assert_eq!(
+                run_lookup(false, &mut keychain_reads, &mut migrations),
+                expected
+            );
+            let reads_after_ro1 = keychain_reads;
+
+            // Second read-only lookup hits cache without touching keyring.
+            assert_eq!(
+                run_lookup(false, &mut keychain_reads, &mut migrations),
+                expected
+            );
+            let reads_after_ro2 = keychain_reads;
+            let marker_after_ro = marker.exists();
+            let migrations_after_ro = migrations;
+
+            // Subsequent writable lookup must bypass unsettled cache entry to run migration & sticky marker.
+            assert_eq!(
+                run_lookup(true, &mut keychain_reads, &mut migrations),
+                expected
+            );
+            let reads_after_rw1 = keychain_reads;
+            let marker_after_rw1 = marker.exists();
+            let migrations_after_rw1 = migrations;
+
+            // Post-settled writable lookup hits cache.
+            assert_eq!(
+                run_lookup(true, &mut keychain_reads, &mut migrations),
+                expected
+            );
+            let reads_after_rw2 = keychain_reads;
+
+            // Read-only lookup after settled hits cache and never downgrades settled back to false.
+            assert_eq!(
+                run_lookup(false, &mut keychain_reads, &mut migrations),
+                expected
+            );
+            let reads_after_ro3 = keychain_reads;
+
+            assert_eq!(
+                run_lookup(true, &mut keychain_reads, &mut migrations),
+                expected
+            );
+            let reads_after_rw3 = keychain_reads;
+
+            // SAFETY: serialized by `with_test_env` in unit tests.
+            unsafe {
+                match prev_lpm_home {
+                    Some(v) => std::env::set_var("LPM_HOME", v),
+                    None => std::env::remove_var("LPM_HOME"),
+                }
+                match prev_key_storage {
+                    Some(v) => std::env::set_var(lpm_common::key_storage::KEY_STORAGE_ENV, v),
+                    None => std::env::remove_var(lpm_common::key_storage::KEY_STORAGE_ENV),
+                }
+                match prev_force_vault {
+                    Some(v) => std::env::set_var("LPM_FORCE_FILE_VAULT", v),
+                    None => std::env::remove_var("LPM_FORCE_FILE_VAULT"),
+                }
+            }
+            lpm_common::key_storage::invalidate_key_storage_cache();
+
+            (
+                reads_after_ro1,
+                reads_after_ro2,
+                marker_after_ro,
+                migrations_after_ro,
+                reads_after_rw1,
+                marker_after_rw1,
+                migrations_after_rw1,
+                reads_after_rw2,
+                reads_after_ro3,
+                reads_after_rw3,
+            )
+        });
+
+        assert_eq!(reads_after_ro1, 1);
+        assert_eq!(
+            reads_after_ro2, 1,
+            "repeated read-only lookup must hit cache"
+        );
+        assert!(
+            !marker_after_ro,
+            "read-only lookup must not write sticky marker"
+        );
+        assert_eq!(
+            migrations_after_ro, 0,
+            "read-only lookup must not migrate earlier account"
+        );
+        assert_eq!(
+            reads_after_rw1, 2,
+            "writable lookup after read-only must miss unsettled cache entry"
+        );
+        assert!(
+            marker_after_rw1,
+            "writable lookup must record sticky marker"
+        );
+        assert_eq!(
+            migrations_after_rw1, 1,
+            "writable lookup must migrate earlier account"
+        );
+        assert_eq!(reads_after_rw2, 2, "settled writable lookup must hit cache");
+        assert_eq!(
+            reads_after_ro3, 2,
+            "read-only lookup after settled must hit cache"
+        );
+        assert_eq!(
+            reads_after_rw3, 2,
+            "read-only lookup must never downgrade a settled cache entry"
+        );
     }
 }

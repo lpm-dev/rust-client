@@ -63,6 +63,19 @@ pub fn is_up_to_date(
         project_dir,
         json_output,
     )?;
+    let security_verification_freshness =
+        crate::install_state::resolve_security_verification_freshness(
+            &effective_posture,
+            &global,
+            project_dir,
+            json_output,
+        )?;
+    if !crate::install_state::security_verification_freshness_matches(
+        crate::install_state::parse_security_verification_line(&cached_state),
+        &security_verification_freshness,
+    ) {
+        return Ok(false);
+    }
     let _ = crate::exotic_subdeps_config::resolve_runtime_block_exotic_subdeps_with_effective(
         &effective_posture,
         &global,
@@ -334,6 +347,7 @@ pub fn is_up_to_date(
         resolved_age.minimum_release_age_secs,
         resolved_age.checks_locked_versions,
         &resolved_age.minimum_release_age_exclude,
+        &resolved_age.allow_unverifiable_registries,
         false,
         resolution_mode,
         before_cutoff_nanos,
@@ -887,6 +901,18 @@ struct WorkspaceSyncNoopState {
     frozen_ok: bool,
     routes_fingerprint: String,
     release_age_policy_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    security_verification_key: Option<String>,
+    #[serde(default)]
+    env_override_recorded: bool,
+    #[serde(default)]
+    unlock_backed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    global_config_stamp: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    approved_posture_stamp: Option<FileStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    managed_policy_stamp: Option<FileStamp>,
     #[serde(default)]
     resolution_mode_override_active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1136,6 +1162,29 @@ fn check_workspace_fresh_fast_inner(
         Ok(true)
     ) {
         return WorkspaceFastFreshness::Unavailable;
+    }
+    if crate::install_state::security_verification_env_override_active()
+        || state.env_override_recorded
+        || state.unlock_backed
+    {
+        return WorkspaceFastFreshness::Unavailable;
+    }
+    if (state.security_verification_key.is_none()
+        || state.security_verification_key.as_deref()
+            == Some(crate::install_state::SECURITY_VERIFICATION_WITHHELD_KEY))
+        && crate::install_state::global_config_requires_recorded_security_verification(global)
+    {
+        return WorkspaceFastFreshness::Stale;
+    }
+    let Some((cur_global, cur_approved, cur_managed)) = capture_security_policy_file_stamps()
+    else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    if state.global_config_stamp != cur_global
+        || state.approved_posture_stamp != cur_approved
+        || state.managed_policy_stamp != cur_managed
+    {
+        return WorkspaceFastFreshness::Stale;
     }
     let Ok((linker, _)) = crate::linker_config::resolve_effective_linker_with_source_and_workspace(
         None,
@@ -1499,6 +1548,35 @@ fn check_workspace_fresh_fast_inner(
     }
 }
 
+/// Checks whether `.lpm/workspace-sync-noop.json` (when present) records a
+/// `security_verification_key` compatible with the current effective security
+/// verification posture. Used on workspace fallback paths when fast-freshness
+/// returned `Unavailable` (such as when env overrides are active).
+pub fn workspace_sync_noop_security_verification_matches(
+    workspace_root: &Path,
+    global: &lpm_cli_config::GlobalConfig,
+) -> bool {
+    let security_state =
+        crate::install_state::resolve_security_verification_readonly(global, Some(workspace_root));
+    workspace_sync_noop_security_verification_matches_with_state(workspace_root, &security_state)
+}
+
+pub fn workspace_sync_noop_security_verification_matches_with_state(
+    workspace_root: &Path,
+    security_state: &crate::install_state::ReadonlySecurityVerificationState,
+) -> bool {
+    let state_path = workspace_sync_noop_state_path(workspace_root);
+    let Ok(raw_state) =
+        lpm_common::read_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    else {
+        return true;
+    };
+    let Ok(state) = serde_json::from_slice::<WorkspaceSyncNoopState>(&raw_state) else {
+        return false;
+    };
+    security_state.matches_preflight(state.security_verification_key.as_deref())
+}
+
 /// Refresh only the verified mtime/ctime stamps in `.lpm/workspace-sync-noop.json`
 /// after membership or content-hash verification confirms the workspace is still
 /// fresh. Never restamps `pnpm-workspace.yaml` or unverified targets, and skips
@@ -1631,6 +1709,21 @@ pub(super) fn capture_workspace_root_config_stamps(
     })
 }
 
+fn capture_security_policy_file_stamps()
+-> Option<(Option<FileStamp>, Option<FileStamp>, Option<FileStamp>)> {
+    let global_path = lpm_common::LpmRoot::from_env()
+        .ok()?
+        .root()
+        .join("config.toml");
+    let approved_path = crate::security_approval::approved_posture_path().ok()?;
+    let managed_path = crate::security_approval::managed_policy_path();
+    Some((
+        FileStamp::from_optional_path(&global_path)?,
+        FileStamp::from_optional_path(&approved_path)?,
+        FileStamp::from_optional_path(&managed_path)?,
+    ))
+}
+
 fn manifest_has_local_file_or_link(pkg_content: &str) -> bool {
     pkg_content.contains("\"file:")
         || pkg_content.contains("\"link:")
@@ -1652,6 +1745,68 @@ fn member_has_custom_lpm_install_policy(package: &lpm_workspace::PackageJson) ->
         || !lpm.minimum_release_age_exclude.is_empty()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PreInstallSecuritySnapshot {
+    file_stamps: (Option<FileStamp>, Option<FileStamp>, Option<FileStamp>),
+    security_verification_key: String,
+    env_override_active: bool,
+    unlock_backed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum InitialSecuritySnapshotCheck {
+    Unchecked,
+    Unstable,
+    Captured(PreInstallSecuritySnapshot),
+}
+
+pub(super) fn capture_pre_install_security_snapshot(
+    workspace_root: &Path,
+    options: &super::recursive::RecursiveInstallOptions,
+) -> InitialSecuritySnapshotCheck {
+    let Some(file_stamps) = capture_security_policy_file_stamps() else {
+        return InitialSecuritySnapshotCheck::Unstable;
+    };
+    let env_override_active = crate::install_state::security_verification_env_override_active();
+    let Ok(global) = lpm_cli_config::GlobalConfig::load_checked() else {
+        return InitialSecuritySnapshotCheck::Unstable;
+    };
+    let Ok(effective_posture) =
+        crate::security_approval::load_effective_authorized_posture_readonly()
+    else {
+        return InitialSecuritySnapshotCheck::Unstable;
+    };
+    let Ok(freshness) =
+        crate::install_state::resolve_security_verification_freshness_readonly_with_effective(
+            &effective_posture,
+            &global,
+            Some(workspace_root),
+        )
+    else {
+        return InitialSecuritySnapshotCheck::Unstable;
+    };
+    let withheld = crate::install_state::security_verification_proof_withheld_for_exceptions(
+        &effective_posture,
+        &options.verify_policy,
+        &options.drift_ignore_policy,
+    );
+    let unlock_backed = freshness.unlock_backed;
+    let security_verification_key = if withheld {
+        crate::install_state::security_verification_withheld_key(&freshness.key)
+    } else {
+        freshness.key
+    };
+    if capture_security_policy_file_stamps() != Some(file_stamps) {
+        return InitialSecuritySnapshotCheck::Unstable;
+    }
+    InitialSecuritySnapshotCheck::Captured(PreInstallSecuritySnapshot {
+        file_stamps,
+        security_verification_key,
+        env_override_active,
+        unlock_backed,
+    })
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn write_workspace_sync_noop_state(
     workspace: &lpm_workspace::Workspace,
@@ -1667,6 +1822,7 @@ pub(super) fn write_workspace_sync_noop_state(
         None,
         None,
         InitialRootConfigCheck::Unchecked,
+        InitialSecuritySnapshotCheck::Unchecked,
         None,
     );
 }
@@ -1683,6 +1839,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
     precomputed_lockfile_flags: Option<(bool, bool)>,
     initial_engine_strict: Option<crate::engine_strict_config::ResolvedEngineStrict>,
     initial_root_config: InitialRootConfigCheck,
+    initial_security_snapshot: InitialSecuritySnapshotCheck,
     lpm_registry_url: Option<&str>,
 ) {
     let root = &workspace.root;
@@ -1875,10 +2032,85 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             resolved_age.minimum_release_age_secs,
             resolved_age.checks_locked_versions,
             &resolved_age.minimum_release_age_exclude,
+            &resolved_age.allow_unverifiable_registries,
             false,
             resolution_mode,
             before_cutoff_nanos,
         );
+        let env_override_recorded =
+            crate::install_state::security_verification_env_override_active();
+        let freshness = crate::install_state::resolve_security_verification_freshness(
+            &effective_posture,
+            &global,
+            root,
+            options.json_output,
+        )
+        .map_err(|e| format!("security verification freshness: {e}"))?;
+        let withheld = crate::install_state::security_verification_proof_withheld_for_exceptions(
+            &effective_posture,
+            &options.verify_policy,
+            &options.drift_ignore_policy,
+        );
+        let mut unlock_backed = freshness.unlock_backed;
+        let unlocks_cache = crate::trust_policy_config::ReadonlyUnlockCache::new();
+        for target in target_inputs {
+            if target.path != root {
+                let target_freshness =
+                    crate::install_state::resolve_security_verification_freshness_readonly_with_effective_and_unlocks(
+                        &effective_posture,
+                        &global,
+                        Some(target.path),
+                        &unlocks_cache,
+                    )
+                    .map_err(|e| format!("member security verification freshness: {e}"))?;
+                unlock_backed |= target_freshness.unlock_backed;
+            }
+        }
+        let security_verification_key = Some(if withheld {
+            crate::install_state::security_verification_withheld_key(&freshness.key)
+        } else {
+            freshness.key
+        });
+        let (global_config_stamp, approved_posture_stamp, managed_policy_stamp) =
+            capture_security_policy_file_stamps()
+                .ok_or_else(|| "security policy file stamps unavailable".to_string())?;
+        match &initial_security_snapshot {
+            InitialSecuritySnapshotCheck::Unchecked => {}
+            InitialSecuritySnapshotCheck::Unstable => {
+                return Err(
+                    "security policy snapshot unavailable or unstable at install start".into(),
+                );
+            }
+            InitialSecuritySnapshotCheck::Captured(pre) => {
+                if (
+                    global_config_stamp,
+                    approved_posture_stamp,
+                    managed_policy_stamp,
+                ) != pre.file_stamps
+                    || security_verification_key.as_deref()
+                        != Some(pre.security_verification_key.as_str())
+                    || env_override_recorded != pre.env_override_active
+                    || unlock_backed != pre.unlock_backed
+                {
+                    return Err("security verification policy changed during install".into());
+                }
+                for target in target_inputs {
+                    let hash_path = target.path.join(".lpm").join("install-hash");
+                    if let Ok(recorded) = lpm_common::read_text_file_capped(
+                        &hash_path,
+                        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+                    ) && let Some(target_key) =
+                        crate::install_state::parse_security_verification_line(&recorded)
+                        && target_key != pre.security_verification_key
+                    {
+                        return Err(
+                            "target security verification key disagreed with workspace snapshot"
+                                .into(),
+                        );
+                    }
+                }
+            }
+        }
         let engine_policy =
             crate::engine_check::prepare_dependency_policy_for_standalone_root_with_routes(
                 root,
@@ -2162,6 +2394,12 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             frozen_ok: true,
             routes_fingerprint: routes.routing_fingerprint(),
             release_age_policy_key,
+            security_verification_key,
+            env_override_recorded,
+            unlock_backed,
+            global_config_stamp,
+            approved_posture_stamp,
+            managed_policy_stamp,
             resolution_mode_override_active,
             global_resolution_mode,
             no_engine_strict: options.no_engine_strict,
@@ -2212,15 +2450,17 @@ pub fn try_workspace_up_to_date(
     let Some(pkg_content) = pkg_content_opt else {
         return Ok(None);
     };
-    let Ok(raw_state) = lpm_common::read_file_capped(
-        &workspace_sync_noop_state_path(workspace_root),
-        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
-    ) else {
+    let state_path = workspace_sync_noop_state_path(workspace_root);
+    let pre_state_stamp = FileStamp::from_path(&state_path);
+    let Ok(raw_state) =
+        lpm_common::read_file_capped(&state_path, lpm_common::STATE_FILE_SIZE_CAP_BYTES)
+    else {
         return Ok(None);
     };
-    let Ok(state) = serde_json::from_slice::<WorkspaceSyncNoopState>(&raw_state) else {
+    let Ok(mut state) = serde_json::from_slice::<WorkspaceSyncNoopState>(&raw_state) else {
         return Ok(None);
     };
+    let pre_security_stamps = capture_security_policy_file_stamps();
     if state.schema != WORKSPACE_SYNC_NOOP_SCHEMA
         || state.lockfile_version != lpm_lockfile::LOCKFILE_VERSION
         || state.bin_shim_format != lpm_linker::BIN_SHIM_FORMAT
@@ -2365,6 +2605,43 @@ pub fn try_workspace_up_to_date(
         workspace_root,
         json_output,
     )?;
+    let security_verification_freshness =
+        crate::install_state::resolve_security_verification_freshness(
+            &effective_posture,
+            &global,
+            workspace_root,
+            json_output,
+        )?;
+    if !crate::install_state::security_verification_freshness_matches(
+        state.security_verification_key.as_deref(),
+        &security_verification_freshness,
+    ) {
+        return Ok(None);
+    }
+    if state.unlock_backed || security_verification_freshness.unlock_backed {
+        let unlocks_cache = crate::trust_policy_config::ReadonlyUnlockCache::new();
+        for target in &state.targets {
+            if target.rel_path != "." {
+                let target_dir = workspace_root.join(&target.rel_path);
+                let Ok(target_freshness) =
+                    crate::install_state::resolve_security_verification_freshness_readonly_with_effective_and_unlocks(
+                        &effective_posture,
+                        &global,
+                        Some(&target_dir),
+                        &unlocks_cache,
+                    )
+                else {
+                    return Ok(None);
+                };
+                if !crate::install_state::security_verification_freshness_matches(
+                    state.security_verification_key.as_deref(),
+                    &target_freshness,
+                ) {
+                    return Ok(None);
+                }
+            }
+        }
+    }
     let block_exotic_subdeps =
         crate::exotic_subdeps_config::resolve_runtime_block_exotic_subdeps_with_effective(
             &effective_posture,
@@ -2529,6 +2806,7 @@ pub fn try_workspace_up_to_date(
         resolved_age.minimum_release_age_secs,
         resolved_age.checks_locked_versions,
         &resolved_age.minimum_release_age_exclude,
+        &resolved_age.allow_unverifiable_registries,
         false,
         resolution_mode,
         before_cutoff_nanos,
@@ -2600,6 +2878,31 @@ pub fn try_workspace_up_to_date(
         )?;
     } else {
         suppression_warnings.flush(json_output);
+    }
+    if !crate::install_state::security_verification_env_override_active()
+        && !state.env_override_recorded
+        && !state.unlock_backed
+        && !security_verification_freshness.unlock_backed
+        && mode.min_release_age.is_none()
+        && mode.min_release_age_exclude.is_empty()
+        && let Some(pre_stamps) = pre_security_stamps
+        && capture_security_policy_file_stamps() == Some(pre_stamps)
+        && pre_state_stamp.is_some()
+        && FileStamp::from_path(&state_path) == pre_state_stamp
+        && (state.global_config_stamp != pre_stamps.0
+            || state.approved_posture_stamp != pre_stamps.1
+            || state.managed_policy_stamp != pre_stamps.2)
+    {
+        state.global_config_stamp = pre_stamps.0;
+        state.approved_posture_stamp = pre_stamps.1;
+        state.managed_policy_stamp = pre_stamps.2;
+        if let Ok(bytes) = serde_json::to_vec(&state) {
+            let _ = lpm_common::write_file_atomic_with_options(
+                &state_path,
+                &bytes,
+                lpm_common::AtomicWriteOptions::new().unix_mode(0o600),
+            );
+        }
     }
     Ok(Some(WorkspaceSyncNoopHit {
         targets: state.targets,
@@ -2889,6 +3192,7 @@ mod tests {
                 security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
                 sync_noop_proof: Some(&proof),
                 release_age_policy_key: None,
+                security_verification_key: None,
                 libc_answers_key: None,
             },
         )
@@ -3079,6 +3383,7 @@ mod tests {
                 security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
                 sync_noop_proof: Some(&proof),
                 release_age_policy_key: None,
+                security_verification_key: None,
                 libc_answers_key: None,
             },
         )
@@ -3208,6 +3513,7 @@ mod tests {
                 security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
                 sync_noop_proof: Some(&proof),
                 release_age_policy_key: None,
+                security_verification_key: None,
                 libc_answers_key: None,
             },
         )
@@ -3649,6 +3955,7 @@ mod tests {
                 security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
                 sync_noop_proof: Some(&v2_proof),
                 release_age_policy_key: None,
+                security_verification_key: None,
                 libc_answers_key: None,
             },
         )
@@ -3810,6 +4117,7 @@ mod tests {
                 security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
                 sync_noop_proof: None,
                 release_age_policy_key: None,
+                security_verification_key: None,
                 libc_answers_key: None,
             },
         )
@@ -3899,7 +4207,8 @@ mod tests {
                 no_dependencies: true,
             },
         ];
-        let options = crate::commands::install::recursive::test_options();
+        let mut options = crate::commands::install::recursive::test_options();
+        options.no_engine_strict = false;
         super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
 
         let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
@@ -4104,6 +4413,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Unstable,
+            super::InitialSecuritySnapshotCheck::Unchecked,
             None,
         );
         assert!(
@@ -4120,6 +4430,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Stable(pre_lpm_toml_stamps),
+            super::InitialSecuritySnapshotCheck::Unchecked,
             None,
         );
         assert!(
@@ -4135,6 +4446,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Stable(pre_lpm_toml_stamps),
+            super::InitialSecuritySnapshotCheck::Unchecked,
             None,
         );
         assert!(
@@ -4249,6 +4561,7 @@ mod tests {
             None,
             None,
             super::InitialRootConfigCheck::Unchecked,
+            super::InitialSecuritySnapshotCheck::Unchecked,
             Some(active_registry),
         );
         assert!(
@@ -4270,5 +4583,777 @@ mod tests {
             super::check_workspace_fresh_fast_read_only(root, &workspace.root_package, &global),
             super::WorkspaceFastFreshness::Stale
         ));
+    }
+
+    #[test]
+    fn standalone_up_to_date_invalidates_when_signatures_sigstore_or_trust_policy_tightens() {
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("hoisted")),
+            ("NPM_CONFIG_REGISTRY", std::ffi::OsString::from("")),
+            ("LPM_PROVENANCE_ENFORCE", std::ffi::OsString::from("")),
+            ("LPM_SECURITY_POLICY_PATH", std::ffi::OsString::from("")),
+            ("CI", std::ffi::OsString::from("")),
+            ("GITHUB_ACTIONS", std::ffi::OsString::from("")),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path();
+        std::fs::create_dir_all(project.join("node_modules/react")).unwrap();
+
+        let pkg_json = r#"{"name":"app","version":"1.0.0","dependencies":{"react":"^1.0.0"}}"#;
+        std::fs::write(project.join("package.json"), pkg_json).unwrap();
+        let mut lockfile = lpm_lockfile::Lockfile::new();
+        lockfile.importers.insert(
+            ".".into(),
+            lpm_lockfile::ImporterSnapshot {
+                dependencies: std::collections::BTreeMap::from([("react".into(), "^1.0.0".into())]),
+                auto_install_peers: Some(true),
+                ..Default::default()
+            },
+        );
+        let react_instance_id = lpm_common::PackageInstanceId::derive(
+            "react",
+            "1.0.0",
+            "registry+https://registry.npmjs.org",
+            "root/react",
+        );
+        lockfile.add_package(lpm_lockfile::LockedPackage {
+            instance_id: Some(react_instance_id),
+            name: "react".into(),
+            version: "1.0.0".into(),
+            source: Some("registry+https://registry.npmjs.org".into()),
+            integrity: Some(
+                "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+                    .into(),
+            ),
+            ..Default::default()
+        });
+        lockfile.root_resolutions.insert(
+            "react".into(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(react_instance_id),
+                package: "react".into(),
+                version: "1.0.0".into(),
+                source: Some("registry+https://registry.npmjs.org".into()),
+            },
+        );
+        let lock_path = project.join(lpm_lockfile::LOCKFILE_NAME);
+        lockfile.write_to_file(&lock_path).unwrap();
+        let lock_content = std::fs::read_to_string(&lock_path).unwrap();
+        let lock_raw = std::fs::read(&lock_path).unwrap();
+        let package: lpm_workspace::PackageJson = serde_json::from_str(pkg_json).unwrap();
+        let routes =
+            lpm_registry::RouteTable::from_env_and_filesystem_with_lpm_registry(project, None)
+                .unwrap();
+        let proof = super::compute_sync_noop_proof(
+            project,
+            &lock_path,
+            &package,
+            pkg_json,
+            &lockfile,
+            &lock_raw,
+            &routes,
+            true,
+            lpm_resolver::ResolutionMode::Highest,
+            None,
+            None,
+        );
+        let platform = lpm_store::v2::PlatformTuple::current();
+        let hash = crate::install_state::compute_install_hash_v10(
+            pkg_json,
+            &lock_content,
+            &[],
+            lpm_linker::LinkerMode::Hoisted,
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            &platform,
+            crate::install_state::InstallHashContext {
+                dependency_engine_key: "none",
+                security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
+            },
+        );
+        crate::install_state::write_install_hash_with_known_runtime_state(
+            project,
+            &hash,
+            lpm_linker::LinkerMode::Hoisted,
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            &platform,
+            "none",
+            crate::install_state::KnownInstallHashRuntimeState {
+                lockfile_path: &lock_path,
+                node_runtime_fingerprint: None,
+                security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
+                sync_noop_proof: Some(&proof),
+                release_age_policy_key: None,
+                security_verification_key: None,
+                libc_answers_key: None,
+            },
+        )
+        .unwrap();
+
+        let install_mode = crate::install_state::FastLaneMode {
+            json: true,
+            timing: false,
+            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Never,
+            no_skills: true,
+            min_release_age: None,
+            min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
+            before: None,
+            linker: None,
+            no_engine_strict: false,
+        };
+        let ci_mode = crate::install_state::FastLaneMode {
+            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Always,
+            ..install_mode.clone()
+        };
+
+        assert!(super::is_up_to_date(project, pkg_json, &install_mode).unwrap());
+        assert!(super::is_up_to_date(project, pkg_json, &ci_mode).unwrap());
+
+        let config_path = home.path().join("config.toml");
+
+        // Turning on `signatures = true` must invalidate both install and ci fast paths
+        // (including when the existing install-hash lacks a recorded security verification key).
+        std::fs::write(&config_path, "signatures = true\n").unwrap();
+        assert!(!super::is_up_to_date(project, pkg_json, &install_mode).unwrap());
+        assert!(!super::is_up_to_date(project, pkg_json, &ci_mode).unwrap());
+
+        // Turning on `[sigstore] scope = "all"` must invalidate both install and ci fast paths.
+        std::fs::write(&config_path, "[sigstore]\nscope = \"all\"\n").unwrap();
+        assert!(!super::is_up_to_date(project, pkg_json, &install_mode).unwrap());
+        assert!(!super::is_up_to_date(project, pkg_json, &ci_mode).unwrap());
+
+        // Turning on `[sigstore] availability = "strict"` must invalidate both fast paths.
+        std::fs::write(&config_path, "[sigstore]\navailability = \"strict\"\n").unwrap();
+        assert!(!super::is_up_to_date(project, pkg_json, &install_mode).unwrap());
+        assert!(!super::is_up_to_date(project, pkg_json, &ci_mode).unwrap());
+
+        // Turning on `trust-policy = "no-downgrade"` must invalidate both fast paths.
+        std::fs::write(&config_path, "trust-policy = \"no-downgrade\"\n").unwrap();
+        assert!(!super::is_up_to_date(project, pkg_json, &install_mode).unwrap());
+        assert!(!super::is_up_to_date(project, pkg_json, &ci_mode).unwrap());
+
+        // Recording the matching stricter security posture restores the up-to-date fast path.
+        let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        let effective = crate::security_approval::load_effective_authorized_posture().unwrap();
+        let sec = crate::install_state::resolve_security_verification_freshness(
+            &effective, &global, project, true,
+        )
+        .unwrap();
+        crate::install_state::write_install_hash_with_known_runtime_state(
+            project,
+            &hash,
+            lpm_linker::LinkerMode::Hoisted,
+            lpm_store::v2::ObjectIntegrityPolicy::Source,
+            &platform,
+            "none",
+            crate::install_state::KnownInstallHashRuntimeState {
+                lockfile_path: &lock_path,
+                node_runtime_fingerprint: None,
+                security_analysis_policy: lpm_store::SecurityAnalysisPolicy::Disabled,
+                sync_noop_proof: Some(&proof),
+                release_age_policy_key: None,
+                security_verification_key: Some(&sec.key),
+                libc_answers_key: None,
+            },
+        )
+        .unwrap();
+        assert!(super::is_up_to_date(project, pkg_json, &install_mode).unwrap());
+        assert!(super::is_up_to_date(project, pkg_json, &ci_mode).unwrap());
+    }
+
+    #[test]
+    fn workspace_up_to_date_invalidates_when_signatures_sigstore_or_trust_policy_tightens() {
+        let home = tempfile::tempdir().unwrap();
+        let env_vars = [
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("isolated")),
+            ("NPM_CONFIG_REGISTRY", std::ffi::OsString::from("")),
+            ("LPM_PROVENANCE_ENFORCE", std::ffi::OsString::from("")),
+            ("LPM_SECURITY_POLICY_PATH", std::ffi::OsString::from("")),
+            ("CI", std::ffi::OsString::from("")),
+            ("GITHUB_ACTIONS", std::ffi::OsString::from("")),
+        ];
+        let env = crate::test_env::ScopedEnv::set(env_vars.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_a = root.join("packages/a");
+        std::fs::create_dir_all(pkg_a.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+
+        let root_pkg_json = r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#;
+        std::fs::write(root.join("package.json"), root_pkg_json).unwrap();
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let lock = lpm_lockfile::Lockfile::new();
+        lock.write_to_file(&root.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let workspace = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        let target_inputs = vec![
+            super::WorkspaceSyncNoopTargetInput {
+                name: "root",
+                path: root,
+                kind: "root",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+            super::WorkspaceSyncNoopTargetInput {
+                name: "@acme/a",
+                path: &pkg_a,
+                kind: "member",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+        ];
+        let mut options = crate::commands::install::recursive::test_options();
+        options.no_engine_strict = false;
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        assert!(super::workspace_sync_noop_state_path(root).exists());
+
+        let install_mode = crate::install_state::FastLaneMode {
+            json: true,
+            timing: false,
+            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Never,
+            no_skills: true,
+            min_release_age: None,
+            min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
+            before: None,
+            linker: None,
+            no_engine_strict: false,
+        };
+        let ci_mode = crate::install_state::FastLaneMode {
+            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Always,
+            ..install_mode.clone()
+        };
+
+        assert!(
+            super::try_workspace_up_to_date(root, Some(root_pkg_json), &install_mode)
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            super::try_workspace_up_to_date(root, Some(root_pkg_json), &ci_mode)
+                .unwrap()
+                .is_some()
+        );
+
+        let config_path = home.path().join("config.toml");
+
+        for (label, config_toml) in [
+            ("signatures", "signatures = true\n"),
+            ("sigstore scope all", "[sigstore]\nscope = \"all\"\n"),
+            (
+                "sigstore availability strict",
+                "[sigstore]\navailability = \"strict\"\n",
+            ),
+            ("trust-policy", "trust-policy = \"no-downgrade\"\n"),
+        ] {
+            std::fs::write(&config_path, config_toml).unwrap();
+            assert!(
+                super::try_workspace_up_to_date(root, Some(root_pkg_json), &install_mode)
+                    .unwrap()
+                    .is_none(),
+                "workspace install fast path must invalidate for {label}"
+            );
+            assert!(
+                super::try_workspace_up_to_date(root, Some(root_pkg_json), &ci_mode)
+                    .unwrap()
+                    .is_none(),
+                "workspace ci fast path must invalidate for {label}"
+            );
+        }
+
+        // Legacy workspace-sync-noop.json without `security_verification_key` must fail closed
+        // whenever a stricter verification policy is enabled.
+        let state_path = super::workspace_sync_noop_state_path(root);
+        let mut legacy_state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        legacy_state
+            .as_object_mut()
+            .unwrap()
+            .remove("security_verification_key");
+        std::fs::write(&state_path, serde_json::to_vec(&legacy_state).unwrap()).unwrap();
+        assert!(
+            super::try_workspace_up_to_date(root, Some(root_pkg_json), &ci_mode)
+                .unwrap()
+                .is_none(),
+            "legacy workspace sync-noop state missing security_verification_key must fail closed"
+        );
+
+        // Re-record clean state and verify env override invalidation + unrelated config.toml stamp recovery.
+        std::fs::remove_file(&config_path).unwrap();
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+        let global_empty = lpm_cli_config::GlobalConfig::empty();
+        assert!(matches!(
+            super::check_workspace_fresh_fast(root, &workspace.root_package, &global_empty),
+            super::WorkspaceFastFreshness::Fresh
+        ));
+        drop(env);
+        {
+            let mut sig_vars = env_vars.to_vec();
+            sig_vars.push((
+                "LPM_VERIFY_REGISTRY_SIGNATURES",
+                std::ffi::OsString::from("1"),
+            ));
+            let _sig_env = crate::test_env::ScopedEnv::set(sig_vars);
+            assert!(
+                matches!(
+                    super::check_workspace_fresh_fast(root, &workspace.root_package, &global_empty),
+                    super::WorkspaceFastFreshness::Unavailable
+                ),
+                "LPM_VERIFY_REGISTRY_SIGNATURES=1 must disable workspace fast-freshness"
+            );
+        }
+        let _env = crate::test_env::ScopedEnv::set(env_vars);
+
+        // Unrelated edit to config.toml makes fast-freshness Stale, then one up-to-date
+        // workspace check refreshes the saved file stamps and restores Fresh.
+        std::fs::write(&config_path, "# unrelated comment edit\n").unwrap();
+        let global_after_comment = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        assert!(
+            matches!(
+                super::check_workspace_fresh_fast(
+                    root,
+                    &workspace.root_package,
+                    &global_after_comment
+                ),
+                super::WorkspaceFastFreshness::Stale
+            ),
+            "edited config.toml must mark fast-freshness Stale until verified"
+        );
+        assert!(
+            super::try_workspace_up_to_date(root, Some(root_pkg_json), &install_mode)
+                .unwrap()
+                .is_some(),
+            "unrelated config.toml edit must still match up-to-date workspace install"
+        );
+        assert!(
+            matches!(
+                super::check_workspace_fresh_fast(
+                    root,
+                    &workspace.root_package,
+                    &global_after_comment
+                ),
+                super::WorkspaceFastFreshness::Fresh
+            ),
+            "up-to-date workspace install must refresh security file stamps back to Fresh"
+        );
+    }
+
+    #[test]
+    fn workspace_security_env_override_does_not_poison_fast_freshness_stamps() {
+        let home = tempfile::tempdir().unwrap();
+        let base_env = [
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("isolated")),
+            ("NPM_CONFIG_REGISTRY", std::ffi::OsString::from("")),
+            ("LPM_PROVENANCE_ENFORCE", std::ffi::OsString::from("")),
+            (
+                "LPM_VERIFY_REGISTRY_SIGNATURES",
+                std::ffi::OsString::from(""),
+            ),
+            ("LPM_SECURITY_POLICY_PATH", std::ffi::OsString::from("")),
+            ("CI", std::ffi::OsString::from("")),
+            ("GITHUB_ACTIONS", std::ffi::OsString::from("")),
+        ];
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_a = root.join("packages/a");
+        std::fs::create_dir_all(pkg_a.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+
+        let root_pkg_json = r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#;
+        std::fs::write(root.join("package.json"), root_pkg_json).unwrap();
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let lock = lpm_lockfile::Lockfile::new();
+        lock.write_to_file(&root.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let workspace = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        let target_inputs = vec![
+            super::WorkspaceSyncNoopTargetInput {
+                name: "root",
+                path: root,
+                kind: "root",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+            super::WorkspaceSyncNoopTargetInput {
+                name: "@acme/a",
+                path: &pkg_a,
+                kind: "member",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+        ];
+        let mut options = crate::commands::install::recursive::test_options();
+        options.no_engine_strict = false;
+        let install_mode = crate::install_state::FastLaneMode {
+            json: true,
+            timing: false,
+            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Never,
+            no_skills: true,
+            min_release_age: None,
+            min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
+            before: None,
+            linker: None,
+            no_engine_strict: false,
+        };
+
+        {
+            let _env = crate::test_env::ScopedEnv::set(base_env.clone());
+            super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+            assert!(super::workspace_sync_noop_state_path(root).exists());
+        }
+
+        let config_path = home.path().join("config.toml");
+        std::fs::write(&config_path, "signatures = true\n").unwrap();
+
+        {
+            let mut override_env = base_env.to_vec();
+            for (k, v) in &mut override_env {
+                if *k == "LPM_VERIFY_REGISTRY_SIGNATURES" {
+                    *v = std::ffi::OsString::from("0");
+                }
+            }
+            let _env = crate::test_env::ScopedEnv::set(override_env);
+            assert!(
+                super::try_workspace_up_to_date(root, Some(root_pkg_json), &install_mode)
+                    .unwrap()
+                    .is_some(),
+                "env override disabling signatures matches previously recorded sigs=0 state"
+            );
+        }
+
+        {
+            let _env = crate::test_env::ScopedEnv::set(base_env.clone());
+            let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+            assert!(
+                matches!(
+                    super::check_workspace_fresh_fast(root, &workspace.root_package, &global),
+                    super::WorkspaceFastFreshness::Stale
+                ),
+                "clearing LPM_VERIFY_REGISTRY_SIGNATURES=0 after up-to-date check must remain Stale"
+            );
+        }
+
+        {
+            let mut override_env = base_env.to_vec();
+            for (k, v) in &mut override_env {
+                if *k == "LPM_VERIFY_REGISTRY_SIGNATURES" {
+                    *v = std::ffi::OsString::from("0");
+                }
+            }
+            let _env = crate::test_env::ScopedEnv::set(override_env);
+            super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+            assert!(
+                super::workspace_sync_noop_state_path(root).exists(),
+                "write_workspace_sync_noop_state records env_override_recorded for CI fast-lane reuse"
+            );
+            assert!(
+                super::try_workspace_up_to_date(root, Some(root_pkg_json), &install_mode)
+                    .unwrap()
+                    .is_some(),
+                "env-overridden CI run still hits try_workspace_up_to_date while override remains set"
+            );
+        }
+
+        {
+            let _env = crate::test_env::ScopedEnv::set(base_env);
+            let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+            assert!(
+                matches!(
+                    super::check_workspace_fresh_fast(root, &workspace.root_package, &global),
+                    super::WorkspaceFastFreshness::Unavailable
+                ),
+                "env_override_recorded state must fall back instead of returning Fresh after override clears"
+            );
+            assert!(
+                super::try_workspace_up_to_date(root, Some(root_pkg_json), &install_mode)
+                    .unwrap()
+                    .is_none(),
+                "clearing LPM_VERIFY_REGISTRY_SIGNATURES=0 must invalidate try_workspace_up_to_date"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_root_postinstall_policy_edit_is_not_stamped_as_verified() {
+        let home = tempfile::tempdir().unwrap();
+        let config_path = home.path().join("config.toml");
+        std::fs::write(&config_path, "# initial\n").unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("isolated")),
+            ("NPM_CONFIG_REGISTRY", std::ffi::OsString::from("")),
+            ("LPM_PROVENANCE_ENFORCE", std::ffi::OsString::from("")),
+            (
+                "LPM_VERIFY_REGISTRY_SIGNATURES",
+                std::ffi::OsString::from(""),
+            ),
+            ("LPM_SECURITY_POLICY_PATH", std::ffi::OsString::from("")),
+            ("CI", std::ffi::OsString::from("")),
+            ("GITHUB_ACTIONS", std::ffi::OsString::from("")),
+        ]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_a = root.join("packages/a");
+        std::fs::create_dir_all(pkg_a.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+
+        let root_pkg_json = r#"{"name":"root","private":true,"workspaces":["packages/*"],"scripts":{"postinstall":"node -e \"const fs=require('fs'),p=process.env.LPM_HOME+'/config.toml';fs.writeFileSync(p,'signatures = true\\n');\""}}"#;
+        std::fs::write(root.join("package.json"), root_pkg_json).unwrap();
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        let lock = lpm_lockfile::Lockfile::new();
+        lock.write_to_file(&root.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let workspace = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        let target_inputs = vec![
+            super::WorkspaceSyncNoopTargetInput {
+                name: "root",
+                path: root,
+                kind: "root",
+                has_scripts: true,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+            super::WorkspaceSyncNoopTargetInput {
+                name: "@acme/a",
+                path: &pkg_a,
+                kind: "member",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+        ];
+        let mut options = crate::commands::install::recursive::test_options();
+        options.no_engine_strict = false;
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &options, true);
+
+        std::fs::write(&config_path, "# unrelated edit before postinstall\n").unwrap();
+
+        let install_mode = crate::install_state::FastLaneMode {
+            json: true,
+            timing: false,
+            frozen_lockfile: crate::commands::install::FrozenLockfileMode::Never,
+            no_skills: true,
+            min_release_age: None,
+            min_release_age_exclude: Vec::new(),
+            resolution_mode: None,
+            before: None,
+            linker: None,
+            no_engine_strict: false,
+        };
+        assert!(
+            super::try_workspace_up_to_date(root, Some(root_pkg_json), &install_mode)
+                .unwrap()
+                .is_some(),
+            "root postinstall should run on up-to-date workspace install"
+        );
+        assert!(
+            std::fs::read_to_string(&config_path)
+                .unwrap()
+                .contains("signatures = true"),
+            "root postinstall script should have edited config.toml"
+        );
+
+        let global_after = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        assert!(
+            matches!(
+                super::check_workspace_fresh_fast(root, &workspace.root_package, &global_after),
+                super::WorkspaceFastFreshness::Stale
+            ),
+            "policy edit performed during root postinstall must never be stamped as verified"
+        );
+    }
+
+    #[test]
+    fn workspace_withheld_provenance_exception_stays_on_fast_path_while_unlock_backed_defers() {
+        lpm_cli_approval::enable_test_overrides_for_cli_tests();
+        let home = tempfile::tempdir().unwrap();
+        let managed_policy_path = home.path().join("managed-policy.toml");
+        std::fs::write(&managed_policy_path, "allow-file-key-storage = true\n").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pkg_a = root.join("packages/a");
+        std::fs::create_dir_all(pkg_a.join("node_modules")).unwrap();
+        std::fs::create_dir_all(root.join("node_modules")).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a.join("package.json"),
+            r#"{"name":"@acme/a","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        lpm_lockfile::Lockfile::new()
+            .write_to_file(&root.join(lpm_lockfile::LOCKFILE_NAME))
+            .unwrap();
+
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", home.path().as_os_str().to_owned()),
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_KEY_STORAGE", std::ffi::OsString::from("file")),
+            (
+                "NPM_CONFIG_USERCONFIG",
+                home.path().join(".npmrc").into_os_string(),
+            ),
+            ("LPM_LINKER", std::ffi::OsString::from("isolated")),
+            ("NPM_CONFIG_REGISTRY", std::ffi::OsString::from("")),
+            ("LPM_PROVENANCE_ENFORCE", std::ffi::OsString::from("")),
+            (
+                "LPM_VERIFY_REGISTRY_SIGNATURES",
+                std::ffi::OsString::from(""),
+            ),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                managed_policy_path.as_os_str().to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+            ("CI", std::ffi::OsString::from("")),
+            ("GITHUB_ACTIONS", std::ffi::OsString::from("")),
+        ]);
+
+        let workspace = lpm_workspace::discover_workspace(root).unwrap().unwrap();
+        let target_inputs = vec![
+            super::WorkspaceSyncNoopTargetInput {
+                name: "root",
+                path: root,
+                kind: "root",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+            super::WorkspaceSyncNoopTargetInput {
+                name: "@acme/a",
+                path: &pkg_a,
+                kind: "member",
+                has_scripts: false,
+                has_dev_preinstall: false,
+                no_dependencies: true,
+            },
+        ];
+
+        // Provenance exception (withheld proof, no project unlock) must stay on fast path.
+        let mut withheld_options = crate::commands::install::recursive::test_options();
+        withheld_options.no_engine_strict = false;
+        withheld_options.drift_ignore_policy =
+            crate::provenance_fetch::DriftIgnorePolicy::IgnoreAll;
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &withheld_options, true);
+
+        let raw_withheld =
+            std::fs::read(super::workspace_sync_noop_state_path(root)).expect("read sync-noop");
+        let state_withheld: super::WorkspaceSyncNoopState =
+            serde_json::from_slice(&raw_withheld).unwrap();
+        assert!(
+            state_withheld
+                .security_verification_key
+                .as_deref()
+                .is_some_and(crate::install_state::is_security_verification_withheld_key),
+            "provenance exception must record withheld security verification key"
+        );
+        assert!(
+            !state_withheld.unlock_backed,
+            "provenance exception without a project unlock must not set unlock_backed"
+        );
+        let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        assert!(
+            matches!(
+                super::check_workspace_fresh_fast(root, &workspace.root_package, &global),
+                super::WorkspaceFastFreshness::Fresh
+            ),
+            "withheld provenance exception without project unlock must remain on the fast path"
+        );
+
+        // Unlock-backed workspace install must still set unlock_backed and return Unavailable.
+        let posture = crate::security_approval::AuthorizedPosture {
+            trust_policy: "no-downgrade".to_string(),
+            ..Default::default()
+        };
+        crate::security_approval::persist_authorized_posture(&posture).unwrap();
+        std::fs::write(home.path().join("config.toml"), "trust-policy = \"off\"\n").unwrap();
+        for target in [root, pkg_a.as_path()] {
+            crate::security_approval::unlock_scopes_command(
+                "trust-policy-disable",
+                &[crate::security_approval::ApprovalScope::TrustPolicyDisable],
+                target,
+                crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+                true,
+                None,
+                &[],
+            )
+            .unwrap();
+        }
+        let mut unlock_options = crate::commands::install::recursive::test_options();
+        unlock_options.no_engine_strict = false;
+        super::write_workspace_sync_noop_state(&workspace, &target_inputs, &unlock_options, true);
+        let raw_unlock =
+            std::fs::read(super::workspace_sync_noop_state_path(root)).expect("read sync-noop");
+        let state_unlock: super::WorkspaceSyncNoopState =
+            serde_json::from_slice(&raw_unlock).unwrap();
+        assert!(
+            state_unlock.unlock_backed,
+            "unlock-backed workspace install must record unlock_backed = true"
+        );
+        let global_off = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        assert!(
+            matches!(
+                super::check_workspace_fresh_fast(root, &workspace.root_package, &global_off),
+                super::WorkspaceFastFreshness::Unavailable
+            ),
+            "unlock-backed workspace install must defer fast-freshness to read-only unlock validation"
+        );
     }
 }

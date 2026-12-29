@@ -238,6 +238,21 @@ pub(super) fn format_solution(
                 .collect();
             let peers = peer_bindings.into_iter().map(|(peer, _)| peer).collect();
 
+            let (publish_time_evidence, packument_modified) = cache
+                .get(&key)
+                .map(|info| {
+                    let effective_info = if is_local_override {
+                        info.local_override_info().unwrap_or(info.as_ref())
+                    } else {
+                        info.as_ref()
+                    };
+                    (
+                        policy.publish_time_evidence_for_cached(effective_info, &ver_str),
+                        effective_info.modified.clone(),
+                    )
+                })
+                .unwrap_or_default();
+
             Ok(ResolvedPackage::from_parts(
                 resolution_ids[&package],
                 package,
@@ -253,7 +268,9 @@ pub(super) fn format_solution(
                 platform,
                 node_engine,
                 false,
-            ))
+            )
+            .with_publish_time_evidence(publish_time_evidence)
+            .with_packument_modified(packument_modified))
         })
         .collect::<Result<_, ResolveError>>()?;
     mark_optional_reachability(&mut resolved, root_dependencies, &root_resolutions);

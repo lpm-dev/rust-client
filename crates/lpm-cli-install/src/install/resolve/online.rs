@@ -2137,6 +2137,8 @@ mod tests {
             manifest_fingerprint: None,
             registry_signatures: Vec::new(),
             registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
             tarball_url: None,
             metadata_checked_for_tarball: false,
             peers: Vec::new(),

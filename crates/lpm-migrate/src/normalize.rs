@@ -354,9 +354,7 @@ fn registry_origin_from_url(url: &url::Url) -> RegistryOrigin {
     let Some(host) = url.host_str() else {
         return RegistryOrigin::Custom;
     };
-    if host.eq_ignore_ascii_case("registry.npmjs.org")
-        || host.eq_ignore_ascii_case("registry.yarnpkg.com")
-    {
+    if lpm_common::is_public_npm_host(host) {
         RegistryOrigin::Npm
     } else if host.eq_ignore_ascii_case("lpm.dev") {
         RegistryOrigin::Lpm

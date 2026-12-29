@@ -426,7 +426,7 @@ pub(super) fn managed_policy_blocks_unlock_request(
     ))
 }
 
-pub(super) fn managed_policy_blocks_scope(
+pub fn managed_policy_blocks_scope(
     effective: &EffectiveAuthorizedPosture,
     scope: ApprovalScope,
 ) -> Option<LpmError> {
@@ -441,6 +441,9 @@ pub(super) fn managed_policy_blocks_scope_direct(
         script_policy: policy.script_policy,
         minimum_release_age_secs: policy.minimum_release_age_secs,
         minimum_release_age_exclude: policy.minimum_release_age_exclude.clone(),
+        minimum_release_age_allow_unverifiable_registries: policy
+            .minimum_release_age_allow_unverifiable_registries
+            .clone(),
         release_age_policy: policy.release_age_policy,
         sandbox_mode: policy.sandbox_mode,
         sandbox_allow_degraded: policy.sandbox_allow_degraded,
@@ -1101,6 +1104,102 @@ pub fn authorize_persistent_release_age_exclusion(
         }
         persist_authorized_posture_for_tightening(&posture, json_output)
     }
+}
+
+pub fn authorize_persistent_unverifiable_registries(
+    entries: &[String],
+    json_output: bool,
+    command_hint: &str,
+) -> Result<(), LpmError> {
+    let mut normalized =
+        lpm_cli_config::release_age_config::validate_allow_unverifiable_registries(
+            lpm_cli_config::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY,
+            entries,
+        )?;
+    normalized.sort();
+    normalized.dedup();
+    let effective = load_effective_authorized_posture()?;
+    let global_age = lpm_cli_config::GlobalConfig::load_checked()
+        .ok()
+        .and_then(|cfg| cfg.get_u64(lpm_cli_config::release_age_config::GLOBAL_KEY))
+        .unwrap_or(0);
+    let active_age = effective.posture.minimum_release_age_secs().max(global_age);
+    if effective.managed_floors.cooldown_is_active(active_age) {
+        let disallowed: Vec<String> = normalized
+            .iter()
+            .filter(|entry| {
+                !lpm_cli_config::release_age_config::allowlist_entry_covered_by(
+                    entry,
+                    &effective
+                        .managed_floors
+                        .minimum_release_age_allow_unverifiable_registries,
+                )
+            })
+            .cloned()
+            .collect();
+        if !disallowed.is_empty()
+            && let Some(managed_policy) = effective.managed_policy.as_ref()
+        {
+            let enforced = effective
+                .managed_floors
+                .minimum_release_age_secs
+                .map_or_else(|| "strict".to_string(), |secs| format!("{secs}s"));
+            let err = managed_policy_denied_error(
+                &managed_policy.path,
+                lpm_cli_config::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY,
+                enforced,
+                disallowed.join(", "),
+                format!(
+                    "managed security policy `{}` controls release-age cooldown and does not allow persisting unverifiable registry allowlist entries ({}).",
+                    managed_policy.path,
+                    disallowed.join(", "),
+                ),
+                Some("config".to_string()),
+            );
+            record_persistent_guarded_attempt(
+                ApprovalScope::CooldownBypass,
+                false,
+                &err.to_string(),
+            );
+            return Err(err);
+        }
+    }
+
+    let mut posture = load_authorized_posture()?;
+    let added: Vec<String> = normalized
+        .iter()
+        .filter(|entry| {
+            !lpm_cli_config::release_age_config::allowlist_entry_covered_by(
+                entry,
+                &posture.minimum_release_age_allow_unverifiable_registries,
+            )
+        })
+        .cloned()
+        .collect();
+    if !added.is_empty() {
+        confirm_persistent_weakening(
+            ApprovalScope::CooldownBypass,
+            json_output,
+            command_hint,
+            &format!(
+                "Persisting unverifiable release-age registry allowlist entry ({}) permits registries that omit publish timestamps.",
+                added.join(", "),
+            ),
+        )?;
+        posture.minimum_release_age_allow_unverifiable_registries = normalized;
+        return persist_authorized_posture(&posture);
+    }
+
+    let mut current_sorted = posture
+        .minimum_release_age_allow_unverifiable_registries
+        .clone();
+    current_sorted.sort();
+    current_sorted.dedup();
+    if current_sorted != normalized {
+        posture.minimum_release_age_allow_unverifiable_registries = normalized;
+        return persist_authorized_posture_for_tightening(&posture, json_output);
+    }
+    Ok(())
 }
 
 pub fn authorize_persistent_release_age_policy(
@@ -2510,6 +2609,7 @@ pub fn minimum_lpm_version_for_posture(posture: &AuthorizedPosture) -> lpm_semve
         script_policy: _,
         minimum_release_age_secs: _,
         minimum_release_age_exclude: _,
+        minimum_release_age_allow_unverifiable_registries: _,
         release_age_policy: _,
         sandbox_mode: _,
         sandbox_allow_degraded: _,

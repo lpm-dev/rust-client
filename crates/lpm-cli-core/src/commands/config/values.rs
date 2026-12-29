@@ -45,6 +45,7 @@ const ALL_SUGGESTABLE_KEYS: &[&str] = &[
     "firewall",
     "minimum-release-age-secs",
     "minimum-release-age-exclude",
+    "minimum-release-age-allow-unverifiable-registries",
     "release-age-policy",
     "signatures",
     "trust-policy",

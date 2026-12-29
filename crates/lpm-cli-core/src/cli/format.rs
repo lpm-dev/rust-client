@@ -618,6 +618,22 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "error": serde_json::Value::Object(error_obj),
             })
         }
+        lpm_common::LpmError::ReleaseAgeUnverifiable(ctx) => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error_code": "release_age_unverifiable",
+            "error": {
+                "code": "RELEASE_AGE_UNVERIFIABLE",
+                "message": error.to_string(),
+                "package": ctx.package,
+                "version": ctx.version,
+                "registry_url": ctx.registry_url,
+                "registry_host": ctx.registry_host,
+                "reason": ctx.reason,
+                "allowed_opt_out": ctx.allowed_opt_out,
+                "managed": ctx.managed,
+            }
+        }),
         lpm_common::LpmError::NpmFirewallBlocked(blocked) => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -883,6 +899,9 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             "This setting is controlled by a managed security policy and cannot be overridden locally. Contact your administrator to update the managed policy.",
             denied.suggested_command.as_deref(),
         )),
+        lpm_common::LpmError::ReleaseAgeUnverifiable(ctx) => {
+            Some(entry("human", &ctx.allowed_opt_out, None))
+        }
         lpm_common::LpmError::NpmFirewallBlocked(blocked) => Some(entry(
             "human",
             "Review the firewall block report and explicitly approve a bypass if intended.",
@@ -1702,6 +1721,21 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             if let Some(suggested_command) = suggested_command {
                 push_detail(&mut lines, "command", install_ui::yellow(suggested_command));
             }
+            push_diagnostic_help(&mut lines, error);
+            lines
+        }
+        lpm_common::LpmError::ReleaseAgeUnverifiable(ctx) => {
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Release age unverifiable",
+            ))];
+            push_untrusted_detail(
+                &mut lines,
+                "package",
+                &format!("{}@{}", ctx.package, ctx.version),
+            );
+            push_detail(&mut lines, "registry", install_ui::cyan(&ctx.registry_url));
+            push_multiline_detail(&mut lines, "reason", &ctx.reason);
+            push_multiline_detail(&mut lines, "opt-out", &ctx.allowed_opt_out);
             push_diagnostic_help(&mut lines, error);
             lines
         }

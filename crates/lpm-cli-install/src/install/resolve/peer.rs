@@ -122,6 +122,7 @@ pub(super) async fn drain_ambient_peer_installs(
                 client.as_ref(),
                 store,
                 project_dir,
+                resolver_policy,
             );
             if merge.became_required {
                 let draft = packages.get(&identity).ok_or_else(|| {

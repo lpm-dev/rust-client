@@ -48,6 +48,11 @@ pub use lockfile::{
 };
 mod lockfile_libc;
 mod manifest;
+mod materialization_policy;
+pub use materialization_policy::{
+    MaterializationCommand, MaterializationPolicyOptions, MaterializationPolicyPackage,
+    MaterializationPolicyReport, enforce_materialization_policies, registry_source_for_route,
+};
 pub(crate) mod member_closure;
 mod optional_peer_unification;
 mod package;
@@ -74,6 +79,7 @@ mod test_support;
 #[cfg(test)]
 mod tests;
 mod timing;
+pub(crate) use timing::registry_signature_verification_enabled;
 mod validation;
 mod workspace;
 pub(crate) use workspace::in_recursive_install;
@@ -2460,7 +2466,10 @@ async fn run_with_options_under_store_lock(
         release_age_policy,
         release_age_strict,
         release_age_checks_locked_versions,
+        release_age_managed_cooldown_active,
+        release_age_allow_unverifiable_registries,
         release_age_setting,
+        effective_posture,
         resolver_trust_policy,
         trust_policy_exclude,
         trust_policy_ignore_after_secs,
@@ -2543,10 +2552,34 @@ async fn run_with_options_under_store_lock(
         effective_min_age_secs,
         release_age_checks_locked_versions,
         &minimum_release_age_exclude,
+        &release_age_allow_unverifiable_registries,
         allow_new,
         resolution_mode,
         before_cutoff_nanos,
     );
+    let security_verification_freshness =
+        crate::install_state::build_security_verification_freshness(
+            &effective_posture,
+            &global_config,
+            verify_registry_signatures,
+            resolver_trust_policy,
+            trust_policy_ignore_after_secs,
+            &trust_policy_exclude,
+            false,
+        )?;
+    let recorded_security_verification_key_owned =
+        if crate::install_state::security_verification_proof_withheld_for_exceptions(
+            &effective_posture,
+            &verify_policy,
+            &drift_ignore_policy,
+        ) {
+            crate::install_state::security_verification_withheld_key(
+                &security_verification_freshness.key,
+            )
+        } else {
+            security_verification_freshness.key.clone()
+        };
+    let recorded_security_verification_key = recorded_security_verification_key_owned.as_str();
     let bypass_lockfile_reuse = expectations
         .dedupe_options
         .as_ref()
@@ -2591,6 +2624,7 @@ async fn run_with_options_under_store_lock(
         security_analysis_policy,
         dependency_engine_policy: dependency_engine_policy.as_ref(),
         release_age_policy_key: release_age_policy_key.as_deref(),
+        security_verification_freshness: &security_verification_freshness,
         store_version,
         compatibility_bin_names,
         requested_add_count,
@@ -2999,6 +3033,7 @@ async fn run_with_options_under_store_lock(
                 own_workspace_peers: &own_workspace_peers,
                 omit_policy,
                 release_age_policy_key: release_age_policy_key.as_deref(),
+                security_verification_key: Some(recorded_security_verification_key),
                 resolution_mode,
             })
             .await?;
@@ -3194,6 +3229,8 @@ async fn run_with_options_under_store_lock(
                 .dedupe_options
                 .as_ref()
                 .is_some_and(|opts| opts.output_mode != InstallOutputMode::Full),
+            resolver_policy: &resolver_policy,
+            security_verification_key: Some(recorded_security_verification_key),
         })
         .await
         // An offline install sends no Pool report.
@@ -3841,6 +3878,7 @@ async fn run_with_options_under_store_lock(
     // `fetch_overlap` task when registry signature verification isn't running,
     // so every package takes the zero-double-staging fused path.
     let defer_to_fused_v2_fetch = !verify_registry_signatures
+        && !(used_lockfile && resolver_trust_policy.is_no_downgrade())
         && !skip_node_modules_mutation
         && !force
         && used_lockfile
@@ -3861,7 +3899,22 @@ async fn run_with_options_under_store_lock(
         && store_v2_handle
             .as_deref()
             .is_some_and(lpm_store::v2::Store::fused_cold_extract_supported);
+    let release_age_may_reject_unverifiable = !allow_new
+        && release_age_strict
+        && effective_min_age_secs > 0
+        && (!used_lockfile || release_age_checks_locked_versions)
+        && packages.iter().any(|p| {
+            !p.is_lpm
+                && release_age_policy_applies_to_install_package(release_age_policy, p)
+                && install_package_is_registry_source(p)
+                && matches!(
+                    p.publish_time_evidence(),
+                    lpm_resolver::PublishTimeEvidence::MissingTimestamp
+                )
+        });
     if post_firewall_fetch_overlap_allowed
+        && !release_age_may_reject_unverifiable
+        && !(used_lockfile && resolver_trust_policy.is_no_downgrade())
         && !defer_to_fused_v2_fetch
         && fetch_overlap_join.is_none()
         && !packages.is_empty()
@@ -3903,6 +3956,26 @@ async fn run_with_options_under_store_lock(
             json_output,
             true,
             registry_signature_timings.clone(),
+        )
+        .await?;
+    }
+    if used_lockfile && resolver_trust_policy.is_no_downgrade() {
+        let trust_candidates: Vec<crate::trust_policy_config::TrustPolicyCandidate> = packages
+            .iter()
+            .map(|p| crate::trust_policy_config::TrustPolicyCandidate {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                source: p.source.clone(),
+                published_at: p.registry_published_at.clone(),
+                is_lpm: p.is_lpm,
+            })
+            .collect();
+        crate::trust_policy_config::enforce_trust_policy_on_candidates(
+            Arc::clone(&arc_client),
+            &route_table,
+            &trust_candidates,
+            &resolver_policy,
+            false,
         )
         .await?;
     }
@@ -4242,6 +4315,8 @@ async fn run_with_options_under_store_lock(
         release_age_policy,
         release_age_strict,
         release_age_checks_locked_versions,
+        release_age_managed_cooldown_active,
+        release_age_allow_unverifiable_registries: &release_age_allow_unverifiable_registries,
         release_age_setting,
         minimum_release_age_exclude: &minimum_release_age_exclude,
         drift_ignore_policy,
@@ -4292,6 +4367,7 @@ async fn run_with_options_under_store_lock(
         fresh_urls,
         proven_pins,
         blocked_set_prefetch,
+        structured_warnings,
     } = match deferred_engine_check {
         // A mismatch fails the install without waiting for the downloads.
         Some(check) => {
@@ -5044,6 +5120,7 @@ async fn run_with_options_under_store_lock(
             lockfile_path: &lockfile_path,
             packages: &packages,
             warnings: &install_warnings,
+            structured_warnings: &structured_warnings,
             downloaded,
             cached,
             link_result: &link_result,
@@ -5169,6 +5246,7 @@ async fn run_with_options_under_store_lock(
             security_analysis_policy,
             dependency_engine_policy.as_ref(),
             release_age_policy_key.as_deref(),
+            Some(recorded_security_verification_key),
             proof_context,
         );
         crate::install_state::remove_omit_install_state(project_dir);
@@ -5180,6 +5258,7 @@ async fn run_with_options_under_store_lock(
             object_integrity_policy,
             security_analysis_policy,
             resolution_mode,
+            Some(recorded_security_verification_key),
         );
     }
 

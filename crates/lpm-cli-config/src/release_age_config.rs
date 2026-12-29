@@ -11,6 +11,8 @@ pub const DEFAULT_MIN_RELEASE_AGE_SECS: u64 = lpm_common::DEFAULT_MIN_RELEASE_AG
 /// TOML key in `~/.lpm/config.toml` holding the global override.
 pub const GLOBAL_KEY: &str = "minimum-release-age-secs";
 pub const GLOBAL_EXCLUDE_KEY: &str = "minimum-release-age-exclude";
+pub const GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY: &str =
+    "minimum-release-age-allow-unverifiable-registries";
 pub const GLOBAL_POLICY_KEY: &str = "release-age-policy";
 
 /// A minimum release age as people read it: `off`, `3d`, `12h`, or `90s`.
@@ -39,6 +41,11 @@ pub struct ReleaseAgeConfig {
     pub release_age_strict: bool,
     /// Whether versions a lockfile already has must be this old too.
     pub checks_locked_versions: bool,
+    /// Whether the active release-age cooldown is governed by managed policy.
+    pub managed_cooldown_active: bool,
+    /// Normalized registry hosts/host:ports allowed to omit publish timestamps
+    /// (loaded from managed policy or user config only, never repo files).
+    pub allow_unverifiable_registries: Vec<String>,
     /// The npm or pnpm setting the age comes from, when LPM has none.
     pub package_manager_setting: Option<&'static str>,
 }
@@ -88,6 +95,7 @@ impl ReleaseAgePolicy {
 pub struct GlobalReleaseAgeConfig {
     pub minimum_release_age_secs: Option<u64>,
     pub minimum_release_age_exclude: Vec<String>,
+    pub allow_unverifiable_registries: Vec<String>,
     pub minimum_release_age_policy: Option<ReleaseAgePolicy>,
 }
 
@@ -184,6 +192,14 @@ pub fn package_release_age_config_from_package(
     let Some(lpm) = pkg.lpm.as_ref() else {
         return Ok(None);
     };
+    if lpm
+        .minimum_release_age_allow_unverifiable_registries
+        .is_some()
+    {
+        return Err(LpmError::Config(format!(
+            "package.json `lpm.minimumReleaseAgeAllowUnverifiableRegistries` is not permitted in repository files; configure `{GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY}` in ~/.lpm/config.toml or managed security policy"
+        )));
+    }
     Ok(Some(PackageReleaseAgeConfig {
         minimum_release_age_secs: lpm.minimum_release_age,
         minimum_release_age_exclude: validate_release_age_excludes(
@@ -250,6 +266,10 @@ pub fn parse_global_release_age_config_from_table(
         Some(value) => parse_global_release_age_exclude_value(path, value)?,
         None => Vec::new(),
     };
+    let allow_unverifiable_registries = match table.get(GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY) {
+        Some(value) => parse_global_allow_unverifiable_registries_value(path, value)?,
+        None => Vec::new(),
+    };
     let minimum_release_age_policy = match table.get(GLOBAL_POLICY_KEY) {
         Some(value) => Some(parse_global_release_age_policy_value(path, value)?),
         None => None,
@@ -257,6 +277,7 @@ pub fn parse_global_release_age_config_from_table(
     Ok(GlobalReleaseAgeConfig {
         minimum_release_age_secs,
         minimum_release_age_exclude,
+        allow_unverifiable_registries,
         minimum_release_age_policy,
     })
 }
@@ -305,6 +326,223 @@ fn parse_global_release_age_exclude_value(
         })
         .collect();
     validate_release_age_excludes(GLOBAL_EXCLUDE_KEY, &raw?)
+}
+
+fn parse_global_allow_unverifiable_registries_value(
+    path: &Path,
+    value: &toml::Value,
+) -> Result<Vec<String>, LpmError> {
+    let Some(entries) = value.as_array() else {
+        return Err(LpmError::Config(format!(
+            "{}: `{GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY}` must be an array of registry hosts or origins",
+            path.display()
+        )));
+    };
+    let raw: Result<Vec<_>, _> = entries
+        .iter()
+        .map(|entry| {
+            entry.as_str().map(str::to_string).ok_or_else(|| {
+                LpmError::Config(format!(
+                    "{}: `{GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY}` entries must be strings",
+                    path.display()
+                ))
+            })
+        })
+        .collect();
+    validate_allow_unverifiable_registries(GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY, &raw?)
+        .map_err(|err| LpmError::Config(format!("{}: {}", path.display(), err)))
+}
+
+pub fn normalize_unverifiable_registry_entry(source: &str, raw: &str) -> Result<String, LpmError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('*') {
+        return Err(LpmError::Config(format!(
+            "{source} entry `{raw}` is invalid: expected a registry host or origin URL (no wildcards)"
+        )));
+    }
+    let has_scheme = trimmed.contains("://");
+    let explicit_bare_port = (!has_scheme).then(|| {
+        let stripped = trimmed.trim_end_matches('/');
+        if let Some(rest) = stripped.strip_prefix('[') {
+            rest.split_once("]:")
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+        } else {
+            stripped
+                .rsplit_once(':')
+                .and_then(|(_, port)| port.parse::<u16>().ok())
+        }
+    });
+    let parsed = if has_scheme {
+        url::Url::parse(trimmed)
+    } else {
+        url::Url::parse(&format!("https://{trimmed}"))
+    }
+    .map_err(|err| {
+        LpmError::Config(format!(
+            "{source} entry `{raw}` is not a valid registry host or URL: {err}"
+        ))
+    })?;
+    if !matches!(parsed.scheme(), "https" | "http")
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(LpmError::Config(format!(
+            "{source} entry `{raw}` must be an http(s) registry host or origin without credentials, query, or fragment"
+        )));
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        return Err(LpmError::Config(format!(
+            "{source} entry `{raw}` must not include a URL path (`{}`); specify the registry origin or host instead",
+            parsed.path()
+        )));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(LpmError::Config(format!(
+            "{source} entry `{raw}` has no host"
+        )));
+    };
+    let lower = host.to_ascii_lowercase();
+    let canonical_host = lower.strip_suffix('.').unwrap_or(&lower);
+    if canonical_host.is_empty() {
+        return Err(LpmError::Config(format!(
+            "{source} entry `{raw}` has an empty host"
+        )));
+    }
+    if lpm_common::is_public_npm_host(canonical_host) {
+        return Err(LpmError::Config(format!(
+            "{source} entry `{raw}` cannot allowlist the public npm registry (`{canonical_host}`)"
+        )));
+    }
+    if has_scheme {
+        return Ok(match parsed.port() {
+            Some(port) => format!("{}://{canonical_host}:{port}", parsed.scheme()),
+            None => format!("{}://{canonical_host}", parsed.scheme()),
+        });
+    }
+    Ok(
+        match explicit_bare_port.flatten().or_else(|| parsed.port()) {
+            Some(port) => format!("{canonical_host}:{port}"),
+            None => canonical_host.to_string(),
+        },
+    )
+}
+
+pub fn validate_allow_unverifiable_registries(
+    source: &str,
+    entries: &[String],
+) -> Result<Vec<String>, LpmError> {
+    let mut seen = HashSet::with_capacity(entries.len());
+    let mut normalized = Vec::with_capacity(entries.len());
+    for raw in entries {
+        let entry = normalize_unverifiable_registry_entry(source, raw)?;
+        if seen.insert(entry.clone()) {
+            normalized.push(entry);
+        }
+    }
+    Ok(normalized)
+}
+
+pub fn registry_host_label(registry_url: &str) -> String {
+    let Ok(parsed) = url::Url::parse(registry_url.trim()) else {
+        return registry_url.trim().to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return registry_url.trim().to_string();
+    };
+    let lower = host.to_ascii_lowercase();
+    let canonical_host = lower.strip_suffix('.').unwrap_or(&lower);
+    match parsed.port() {
+        Some(port) => format!("{canonical_host}:{port}"),
+        None => canonical_host.to_string(),
+    }
+}
+
+pub fn registry_url_matches_allowlist(registry_url: &str, allowlist: &[String]) -> bool {
+    if allowlist.is_empty() || lpm_common::is_public_npm_origin(registry_url) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(registry_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    let lower = host.to_ascii_lowercase();
+    let canonical_host = lower.strip_suffix('.').unwrap_or(&lower);
+    let effective_port = parsed.port_or_known_default();
+    allowlist.iter().any(|allowed| {
+        if allowed.contains("://") {
+            let Ok(allowed_url) = url::Url::parse(allowed) else {
+                return false;
+            };
+            let Some(allowed_host) = allowed_url.host_str() else {
+                return false;
+            };
+            let allowed_lower = allowed_host.to_ascii_lowercase();
+            let allowed_canonical = allowed_lower.strip_suffix('.').unwrap_or(&allowed_lower);
+            return allowed_url.scheme() == parsed.scheme()
+                && allowed_canonical == canonical_host
+                && allowed_url.port_or_known_default() == effective_port;
+        }
+        let (allowed_host, allowed_port) = if let Some(rest) = allowed.strip_prefix('[') {
+            match rest.split_once("]:") {
+                Some((h, p)) => (format!("[{h}]"), p.parse::<u16>().ok()),
+                None => (allowed.clone(), None),
+            }
+        } else if let Some((h, p)) = allowed.rsplit_once(':') {
+            match p.parse::<u16>() {
+                Ok(port) => (h.to_string(), Some(port)),
+                Err(_) => (allowed.clone(), None),
+            }
+        } else {
+            (allowed.clone(), None)
+        };
+        if allowed_host != canonical_host {
+            return false;
+        }
+        match allowed_port {
+            Some(port) => effective_port == Some(port),
+            None => true,
+        }
+    })
+}
+
+fn split_bare_host_port(entry: &str) -> (String, Option<u16>) {
+    if let Some(rest) = entry.strip_prefix('[') {
+        match rest.split_once("]:") {
+            Some((h, p)) => (format!("[{h}]"), p.parse::<u16>().ok()),
+            None => (entry.to_string(), None),
+        }
+    } else if let Some((h, p)) = entry.rsplit_once(':') {
+        match p.parse::<u16>() {
+            Ok(port) => (h.to_string(), Some(port)),
+            Err(_) => (entry.to_string(), None),
+        }
+    } else {
+        (entry.to_string(), None)
+    }
+}
+
+/// Returns whether normalized allowlist entry `candidate` is equal to or
+/// narrower than an entry in `allowed` (e.g., a bare-host entry covers origin
+/// URLs and `host:port` entries for that host).
+pub fn allowlist_entry_covered_by(candidate: &str, allowed: &[String]) -> bool {
+    if allowed.iter().any(|entry| entry == candidate) {
+        return true;
+    }
+    if candidate.contains("://") {
+        return registry_url_matches_allowlist(candidate, allowed);
+    }
+    let (cand_host, cand_port) = split_bare_host_port(candidate);
+    allowed.iter().any(|entry| {
+        if entry.contains("://") {
+            return false;
+        }
+        let (allowed_host, allowed_port) = split_bare_host_port(entry);
+        allowed_host == cand_host && (allowed_port.is_none() || allowed_port == cand_port)
+    })
 }
 
 fn parse_global_release_age_policy_value(
@@ -402,6 +640,91 @@ fn selector_covers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unverifiable_registry_allowlist_rejects_paths_and_public_npm_and_preserves_scheme_port() {
+        assert!(
+            normalize_unverifiable_registry_entry("test", "https://artifactory.corp/npm/repo")
+                .is_err()
+        );
+        for public in [
+            "registry.npmjs.org",
+            "https://registry.npmjs.org/",
+            "registry.npmjs.com",
+            "https://registry.yarnpkg.com:443",
+            "REGISTRY.NPMJS.ORG.",
+        ] {
+            assert!(
+                normalize_unverifiable_registry_entry("test", public).is_err(),
+                "{public} must be rejected"
+            );
+        }
+
+        let http_entry =
+            normalize_unverifiable_registry_entry("test", "http://npm.corp.example:80/").unwrap();
+        let https_entry =
+            normalize_unverifiable_registry_entry("test", "https://npm.corp.example:443/").unwrap();
+        assert_eq!(http_entry, "http://npm.corp.example");
+        assert_eq!(https_entry, "https://npm.corp.example");
+        assert_ne!(http_entry, https_entry);
+
+        assert!(registry_url_matches_allowlist(
+            "http://npm.corp.example:80/pkg",
+            std::slice::from_ref(&http_entry)
+        ));
+        assert!(!registry_url_matches_allowlist(
+            "https://npm.corp.example/pkg",
+            std::slice::from_ref(&http_entry)
+        ));
+        assert!(!registry_url_matches_allowlist(
+            "https://registry.npmjs.org/",
+            &["registry.npmjs.org".to_string()]
+        ));
+
+        let bare_port =
+            normalize_unverifiable_registry_entry("test", "npm.corp.example:443").unwrap();
+        assert_eq!(bare_port, "npm.corp.example:443");
+        assert!(registry_url_matches_allowlist(
+            "https://npm.corp.example/",
+            std::slice::from_ref(&bare_port)
+        ));
+        assert!(!registry_url_matches_allowlist(
+            "http://npm.corp.example/",
+            std::slice::from_ref(&bare_port)
+        ));
+
+        let managed_bare = vec!["npm.corp.example".to_string()];
+        assert!(allowlist_entry_covered_by(
+            "https://npm.corp.example",
+            &managed_bare
+        ));
+        assert!(allowlist_entry_covered_by(
+            "http://npm.corp.example:4873",
+            &managed_bare
+        ));
+        assert!(allowlist_entry_covered_by(
+            "npm.corp.example:443",
+            &managed_bare
+        ));
+        assert!(!allowlist_entry_covered_by(
+            "https://other.corp.example",
+            &managed_bare
+        ));
+
+        let managed_https_only = vec!["https://npm.corp.example".to_string()];
+        assert!(allowlist_entry_covered_by(
+            "https://npm.corp.example",
+            &managed_https_only
+        ));
+        assert!(!allowlist_entry_covered_by(
+            "npm.corp.example",
+            &managed_https_only
+        ));
+        assert!(!allowlist_entry_covered_by(
+            "http://npm.corp.example",
+            &managed_https_only
+        ));
+    }
 
     #[test]
     fn exclusion_selector_subsumption_allows_narrower_and_rejects_broader() {

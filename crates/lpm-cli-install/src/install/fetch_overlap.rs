@@ -1189,6 +1189,8 @@ fn install_package_from_selected_event(
         unpacked_size: event.unpacked_size,
         registry_signatures: Vec::new(),
         registry_published_at: None,
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: event.platform,
         node_engine: event.node_engine,
         optional: event.optional,
@@ -1268,7 +1270,14 @@ async fn fetch_selected_package(
             fused_spec.as_ref(),
             fused_link_entry.as_ref(),
         ) {
-            fetch_coord.record_fused_v2_link(store_v2, &spec.graph_key, entry);
+            fetch_coord.record_fused_v2_link(
+                store_v2,
+                &spec.graph_key,
+                entry,
+                extracted_object
+                    .as_ref()
+                    .and_then(|extracted| extracted.manifest_name().map(str::to_string)),
+            );
             Some(store_v2.paths().link_package_dir(&spec.graph_key))
         } else {
             None
@@ -1367,6 +1376,8 @@ mod tests {
             unpacked_size: None,
             registry_signatures: Vec::new(),
             registry_published_at: None,
+            registry_publish_time_old_by_modified: false,
+            packument_modified: None,
             platform: None,
             node_engine: None,
             optional: false,

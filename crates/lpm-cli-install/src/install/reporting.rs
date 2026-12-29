@@ -11,6 +11,7 @@ pub(super) struct OnlineInstallReportInput<'a> {
     pub(super) lockfile_path: &'a Path,
     pub(super) packages: &'a [InstallPackage],
     pub(super) warnings: &'a [String],
+    pub(super) structured_warnings: &'a [serde_json::Value],
     pub(super) downloaded: usize,
     pub(super) cached: usize,
     pub(super) link_result: &'a LinkResult,
@@ -88,6 +89,7 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         lockfile_path,
         packages,
         warnings,
+        structured_warnings,
         downloaded,
         cached,
         link_result,
@@ -204,6 +206,14 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         let speculative_slow_packages = timing_detail_mode
             .trace()
             .then(|| spec_stats.work.slow_packages().clone());
+        let mut all_warnings: Vec<String> = warnings.to_vec();
+        for detail in structured_warnings {
+            if let Some(msg) = detail.get("message").and_then(serde_json::Value::as_str)
+                && !all_warnings.iter().any(|existing| existing == msg)
+            {
+                all_warnings.push(msg.to_string());
+            }
+        }
         let mut json = serde_json::json!({
                    "schema_version": crate::json_contract::INSTALL_JSON_SCHEMA_VERSION,
                    "success": true,
@@ -448,11 +458,14 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         // documented on `SpeculativeStats`.
                        "speculative": spec_stats.into_json(),
                    },
-                   "warnings": warnings,
+                   "warnings": all_warnings,
                    "errors": [],
                    "peer_conflicts": [],
                    "peer_issues": peer_issues_json_value(&[], &[]),
                });
+        if !structured_warnings.is_empty() {
+            json["warning_details"] = serde_json::Value::Array(structured_warnings.to_vec());
+        }
         json["counts"] = counts;
         json["timing"]["socket_firewall_ms"] = serde_json::json!(socket_verdicts.elapsed_ms());
         json["timing"]["resolve"]["dispatcher"] = metadata_dispatcher.clone();

@@ -135,9 +135,9 @@ pub use error::{
     EnvHiddenErrorContext, EnvWriteValidationErrorContext, EnvWriteValidationProblem, LpmError,
     ManagedPolicyDeniedContext, NpmFirewallBlockSource, NpmFirewallBlockedErrorContext,
     NpmFirewallBlockedPackage, NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, PoolAttributionRetry,
-    ResolutionErrorContext, ResolutionFailureKind, SecurityApprovalRequiredErrorContext,
-    SocketFirewallBlockedErrorContext, SocketFirewallBlockedPackage, TyposquatErrorContext,
-    TyposquatErrorFinding, UsageKind,
+    ReleaseAgeUnverifiableContext, ResolutionErrorContext, ResolutionFailureKind,
+    SecurityApprovalRequiredErrorContext, SocketFirewallBlockedErrorContext,
+    SocketFirewallBlockedPackage, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
 };
 pub use global_fs::{
     GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, ensure_owner_only_dir,
@@ -229,6 +229,30 @@ pub const DEFAULT_REGISTRY_URL: &str = "https://lpm.dev";
 
 /// Default npm upstream registry URL.
 pub const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org";
+
+/// Returns whether a host string names the public npm registry
+/// (`registry.npmjs.org`, `registry.npmjs.com`, or `registry.yarnpkg.com`),
+/// case-insensitively and with at most one trailing FQDN dot.
+pub fn is_public_npm_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    let canonical = lower.strip_suffix('.').unwrap_or(&lower);
+    matches!(
+        canonical,
+        "registry.npmjs.org" | "registry.npmjs.com" | "registry.yarnpkg.com"
+    )
+}
+
+/// Returns whether a URL points to the public npm registry origin over HTTPS
+/// on port 443 (explicit or implicit).
+pub fn is_public_npm_origin(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
+        return false;
+    };
+    if parsed.scheme() != "https" || parsed.port_or_known_default() != Some(443) {
+        return false;
+    }
+    parsed.host_str().is_some_and(is_public_npm_host)
+}
 
 /// The path of the vault's OIDC exchange on a registry.
 pub const VAULT_OIDC_EXCHANGE_PATH: &str = "/api/vault/oidc";

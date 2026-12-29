@@ -252,12 +252,7 @@ fn public_npm_url(url: &str) -> Option<reqwest::Url> {
     }
     parsed
         .host_str()
-        .is_some_and(|host| {
-            matches!(
-                host.to_ascii_lowercase().as_str(),
-                "registry.npmjs.org" | "registry.npmjs.com"
-            )
-        })
+        .is_some_and(lpm_common::is_public_npm_host)
         .then_some(parsed)
 }
 
@@ -269,12 +264,10 @@ fn npm_registry_tarball_url(url: &str) -> Option<reqwest::Url> {
     if !matches!(parsed.scheme(), "https" | "http") {
         return None;
     }
-    let host = parsed.host_str()?.to_ascii_lowercase();
-    matches!(
-        host.strip_suffix('.').unwrap_or(&host),
-        "registry.npmjs.org" | "registry.npmjs.com" | "registry.yarnpkg.com"
-    )
-    .then_some(parsed)
+    parsed
+        .host_str()
+        .is_some_and(lpm_common::is_public_npm_host)
+        .then_some(parsed)
 }
 
 /// What a tarball URL downloads, as far as the public npm registry goes.
@@ -520,9 +513,17 @@ mod tests {
         assert!(is_public_npm_origin("https://registry.npmjs.org"));
         assert!(is_public_npm_origin("https://registry.npmjs.org/"));
         assert!(is_public_npm_origin("https://registry.npmjs.org:443/"));
+        assert!(is_public_npm_origin("https://registry.npmjs.org./"));
+        assert!(is_public_npm_origin("https://registry.npmjs.org.:443/"));
         assert!(is_public_npm_origin("https://registry.npmjs.com"));
         assert!(is_public_npm_origin("https://registry.npmjs.com:443/"));
+        assert!(is_public_npm_origin("https://registry.npmjs.com./"));
+        assert!(is_public_npm_origin("https://registry.yarnpkg.com"));
+        assert!(is_public_npm_origin("https://registry.yarnpkg.com/"));
+        assert!(is_public_npm_origin("https://registry.yarnpkg.com:443/"));
+        assert!(is_public_npm_origin("https://registry.yarnpkg.com./"));
         assert!(is_public_npm_origin("https://REGISTRY.NPMJS.ORG"));
+        assert!(is_public_npm_origin("https://REGISTRY.YARNPKG.COM./"));
     }
 
     #[test]
@@ -532,6 +533,11 @@ mod tests {
         assert!(!is_public_npm_origin("https://verdaccio.local"));
         assert!(!is_public_npm_origin("http://localhost:4873"));
         assert!(!is_public_npm_origin("https://registry.npmjs.org:444"));
+        assert!(!is_public_npm_origin("https://registry.npmjs.org../"));
+        assert!(!is_public_npm_origin(
+            "https://registry.yarnpkg.com.example.com/"
+        ));
+        assert!(!is_public_npm_origin("http://registry.yarnpkg.com/"));
         assert!(!is_public_npm_origin(""));
     }
 

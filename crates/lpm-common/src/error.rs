@@ -210,6 +210,18 @@ pub struct ManagedPolicyDeniedContext {
     pub suggested_command: Option<String>,
 }
 
+/// A release-age check that failed closed because the registry omitted publish timestamps.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ReleaseAgeUnverifiableContext {
+    pub package: String,
+    pub version: String,
+    pub registry_url: String,
+    pub registry_host: String,
+    pub reason: String,
+    pub allowed_opt_out: String,
+    pub managed: bool,
+}
+
 /// Where an LPM Firewall block came from: the verdict check LPM CLI runs
 /// before downloading, or the registry refusing a download itself.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1529,6 +1541,13 @@ pub enum LpmError {
     )]
     ManagedPolicyDenied(Box<ManagedPolicyDeniedContext>),
 
+    #[error("release age unverifiable for {}@{} from {}: {} ({})", .0.package, .0.version, .0.registry_url, .0.reason, .0.allowed_opt_out)]
+    #[diagnostic(
+        code(lpm::release_age_unverifiable),
+        help("The registry omitted publish timestamps required to enforce minimumReleaseAge.")
+    )]
+    ReleaseAgeUnverifiable(Box<ReleaseAgeUnverifiableContext>),
+
     #[error("security approval store refused: {0}")]
     #[diagnostic(
         code(lpm::security_approval_store),
@@ -2115,6 +2134,7 @@ impl LpmError {
             LpmError::SelfUpdate(_) | LpmError::StandaloneSelfUpdate { .. } => "self_update",
             LpmError::SecurityFloor(_) => "security_floor",
             LpmError::ManagedPolicyDenied(_) => "managed_policy_denied",
+            LpmError::ReleaseAgeUnverifiable(_) => "release_age_unverifiable",
             LpmError::SecurityApprovalStore(_) => "security_approval_store",
             LpmError::SecurityApprovalRequired(_) => "security_approval_required",
         }
@@ -2549,6 +2569,15 @@ mod tests {
                 source: None,
                 findings: Vec::new(),
                 suggested_command: None,
+            })),
+            LpmError::ReleaseAgeUnverifiable(Box::new(ReleaseAgeUnverifiableContext {
+                package: "pkg".into(),
+                version: "1.0.0".into(),
+                registry_url: "https://registry.npmjs.org".into(),
+                registry_host: "registry.npmjs.org".into(),
+                reason: "registry omitted publish timestamp".into(),
+                allowed_opt_out: "add to minimum-release-age-allow-unverifiable-registries".into(),
+                managed: false,
             })),
             LpmError::SecurityApprovalStore("x".into()),
             LpmError::SudoNotSupported,

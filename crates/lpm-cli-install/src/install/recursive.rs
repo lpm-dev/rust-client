@@ -506,6 +506,8 @@ async fn run_selected_workspace_install(
         let pre_discovery_root_stamp = capture_root_manifest_stamp(&workspace_root);
         let pre_discovery_root_config_stamps =
             sync_noop::capture_workspace_root_config_stamps(&workspace_root);
+        let initial_security_snapshot =
+            sync_noop::capture_pre_install_security_snapshot(&workspace_root, &options);
         let workspace = Arc::new(discover_recursive_workspace(cwd)?);
         let post_discovery_root_stamp = capture_root_manifest_stamp(&workspace.root);
         let post_discovery_root_config_stamps =
@@ -1802,6 +1804,7 @@ async fn run_selected_workspace_install(
                 workspace_lockfile_coordinator.sync_noop_lockfile_flags(),
                 Some(initial_engine_strict),
                 initial_root_config_check,
+                initial_security_snapshot,
                 Some(client.base_url()),
             );
         }
@@ -3954,6 +3957,7 @@ const TARGET_REPORT_FIELDS: &[&str] = &[
     "security",
     "audit_summary",
     "warnings",
+    "warning_details",
 ];
 
 #[allow(clippy::too_many_arguments)]
@@ -3983,7 +3987,9 @@ fn emit_workspace_install_report(
                 if let Some(report) = &outcome.report {
                     for field in TARGET_REPORT_FIELDS {
                         if let Some(value) = report.get(field) {
-                            if *field == "warnings" && value.as_array().is_some_and(Vec::is_empty) {
+                            if matches!(*field, "warnings" | "warning_details")
+                                && value.as_array().is_some_and(Vec::is_empty)
+                            {
                                 continue;
                             }
                             target[*field] = if *field == "timing" {
@@ -5426,6 +5432,14 @@ mod tests {
 
     #[test]
     fn recursive_workspace_install_rejects_stale_importer_for_automatic_parallelism() {
+        let lpm_home = tempfile::tempdir().expect("create isolated LPM_HOME");
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let directory = tempfile::tempdir().expect("create workspace temp directory");
         let package = replay_ready_package();
         let workspace = replay_ready_workspace(directory.path(), package.clone());
@@ -5468,6 +5482,14 @@ mod tests {
 
     #[test]
     fn recursive_workspace_install_accepts_current_lockfile_for_automatic_parallelism() {
+        let lpm_home = tempfile::tempdir().expect("create isolated LPM_HOME");
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let directory = tempfile::tempdir().expect("create workspace temp directory");
         let package = replay_ready_package();
         let workspace = replay_ready_workspace(directory.path(), package.clone());
@@ -5510,10 +5532,16 @@ mod tests {
 
     #[test]
     fn recursive_workspace_replay_readiness_matches_sources_against_the_command_registry() {
+        let lpm_home = tempfile::tempdir().expect("create isolated LPM_HOME");
         let directory = tempfile::tempdir().expect("create workspace temp directory");
         let empty_npmrc = directory.path().join("empty.npmrc");
         std::fs::write(&empty_npmrc, "").expect("write empty npmrc");
         let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
             (
                 "NPM_CONFIG_USERCONFIG",
                 Some(empty_npmrc.clone().into_os_string()),
@@ -5567,6 +5595,14 @@ mod tests {
 
     #[test]
     fn recursive_workspace_preflight_uses_the_preloaded_lockfile_after_file_removal() {
+        let lpm_home = tempfile::tempdir().expect("create isolated LPM_HOME");
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let directory = tempfile::tempdir().expect("create workspace temp directory");
         let package = replay_ready_package();
         let workspace = replay_ready_workspace(directory.path(), package.clone());

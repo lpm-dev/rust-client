@@ -163,6 +163,8 @@ fn current_list_with_kept_overlays(
             merged.merge_overlays_from(kept, diff);
         }
     }
+    merged.has_any_version_release_time =
+        merged.has_any_version_release_time() || kept.has_any_version_release_time();
     merged.merge_refused_exact_versions_from(kept);
     merged
 }
@@ -290,6 +292,9 @@ pub(crate) fn merge_cached_package_info(
             merged.platform_hydrated_versions = platform_hydrated_versions;
             merged.release_metadata_complete =
                 release_metadata_complete || merged.has_complete_release_records();
+            merged.has_any_version_release_time = existing.has_any_version_release_time()
+                || incoming.has_any_version_release_time()
+                || merged.has_any_version_release_time();
             merged.release_times_predate_packument =
                 merged_release_times_predate_packument(existing, incoming);
             merged.latest_version_hint = latest_version_hint;
@@ -374,6 +379,9 @@ pub(crate) fn merge_cached_package_info(
         existing.preserve_workspace_versions || incoming.preserve_workspace_versions;
     merged.platform_hydrated_versions = platform_hydrated_versions;
     merged.release_metadata_complete |= release_metadata_complete;
+    merged.has_any_version_release_time = existing.has_any_version_release_time()
+        || incoming.has_any_version_release_time()
+        || merged.has_any_version_release_time();
     merged.release_times_predate_packument =
         merged_release_times_predate_packument(existing, incoming);
     merged.latest_version_hint = latest_version_hint;

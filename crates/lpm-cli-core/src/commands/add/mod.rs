@@ -27,9 +27,11 @@ pub struct AddUpdateOptions {
 }
 
 use crate::commands::install::{
+    MaterializationCommand, MaterializationPolicyOptions, MaterializationPolicyPackage,
     NpmFirewallMaterializationPackage, SocketMaterialization,
-    begin_prepared_npm_firewall_materialization_preflight,
+    begin_prepared_npm_firewall_materialization_preflight, enforce_materialization_policies,
     prepare_npm_firewall_materialization_preflight, registry_materialization_route_is_public_npm,
+    registry_source_for_route,
 };
 use crate::prompt::prompt_err;
 use crate::{install_ui, output};
@@ -1485,6 +1487,7 @@ pub async fn run(
             previews.extend(outcome.dry_run_previews);
 
             let mut swift_traversal = SwiftTraversal::default();
+            let mut command_warning_details = Vec::new();
             if let Some(handoff) = outcome.dry_run_handoff {
                 swift_traversal.preview.seed_from_shadcn(handoff);
             }
@@ -1518,11 +1521,17 @@ pub async fn run(
                 }
                 if json_output {
                     command_warnings.extend(swift_traversal.take_warnings());
+                    command_warning_details.extend(swift_traversal.take_warning_details());
                 }
             }
             swift_traversal.preview.ensure_unchanged()?;
             if emit_multi {
-                display::print_multi_dry_run(&mut previews, json_output, command_warnings)?;
+                display::print_multi_dry_run(
+                    &mut previews,
+                    json_output,
+                    command_warnings,
+                    command_warning_details,
+                )?;
             } else {
                 display::print_dry_run(
                     &mut previews,
@@ -1531,6 +1540,7 @@ pub async fn run(
                     None,
                     None,
                     command_warnings,
+                    command_warning_details,
                 )?;
             }
             return Ok(());
@@ -1930,6 +1940,7 @@ pub async fn run(
         }
 
         let mut swift_traversal = SwiftTraversal::default();
+        let mut command_warning_details = Vec::new();
         let mut root_previews = Vec::with_capacity(reviewed_multi_specs.len());
         for spec in &reviewed_multi_specs {
             swift_traversal.begin_root_target();
@@ -1961,10 +1972,16 @@ pub async fn run(
             }
             if json_output {
                 command_warnings.extend(swift_traversal.take_warnings());
+                command_warning_details.extend(swift_traversal.take_warning_details());
             }
         }
         swift_traversal.preview.ensure_unchanged()?;
-        display::print_multi_dry_run(&mut root_previews, json_output, command_warnings)?;
+        display::print_multi_dry_run(
+            &mut root_previews,
+            json_output,
+            command_warnings,
+            command_warning_details,
+        )?;
         return Ok(());
     }
 
@@ -2513,7 +2530,44 @@ async fn run_locked(
     )?;
     let socket_firewall =
         SocketMaterialization::prepare(project_dir, &firewall_packages, json_output)?;
+    let add_policy_package = MaterializationPolicyPackage {
+        name: metadata.name.clone(),
+        version: version.clone(),
+        source: registry_source_for_route(&route_table, client, &target_route_name),
+        resolved_url: ver_meta.tarball_url().map(str::to_string),
+        integrity: Some(integrity.to_string()),
+        registry_signatures: ver_meta
+            .dist
+            .as_ref()
+            .and_then(|d| d.signatures.clone())
+            .unwrap_or_default(),
+        attestations: ver_meta.dist.as_ref().and_then(|d| d.attestations.clone()),
+        published_at: metadata.time.get(&version).cloned(),
+        expected_modified: metadata
+            .modified
+            .clone()
+            .or_else(|| metadata.time.get("modified").cloned()),
+        is_lpm: matches!(target, AddTarget::Lpm(_)),
+        is_direct: true,
+    };
     drop(metadata);
+
+    let policy_report = enforce_materialization_policies(
+        std::sync::Arc::new(client.clone_with_config()),
+        &route_table,
+        project_dir,
+        &[add_policy_package],
+        MaterializationPolicyOptions {
+            command: MaterializationCommand::Add,
+            json_output,
+            enforce_release_age: true,
+        },
+    )
+    .await?;
+    for warning in policy_report.warnings {
+        swift_traversal.push_warning(warning);
+    }
+    swift_traversal.push_warning_details(policy_report.warning_details);
 
     if !json_output {
         let download_message = install_ui::TerminalLine::new("Downloading source package ")
@@ -3945,10 +3999,13 @@ async fn run_locked(
         }
         if emit_output {
             swift_traversal.preview.ensure_unchanged()?;
-            let warnings = if json_output {
-                swift_traversal.take_warnings()
+            let (warnings, warning_details) = if json_output {
+                (
+                    swift_traversal.take_warnings(),
+                    swift_traversal.take_warning_details(),
+                )
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
             display::print_dry_run(
                 &mut swift_traversal.preview.packages,
@@ -3957,6 +4014,7 @@ async fn run_locked(
                 socket_firewall_json,
                 firewall_bypass_report.take().security_json(),
                 warnings,
+                warning_details,
             )?;
             return Ok(RunLockedOutcome {
                 completion: crate::commands::install::InstallCompletion::confirmed(),
@@ -5399,7 +5457,10 @@ async fn run_locked(
     }
     let mut emitted_item_json = None;
     if json_output && json_mode != JsonOutputMode::Suppress {
-        let item_warnings = swift_traversal.take_warnings();
+        let (item_warnings, item_warning_details) = display::aggregate_warning_details(
+            swift_traversal.take_warnings(),
+            swift_traversal.take_warning_details(),
+        );
         let conflict_errors: Vec<String> = if merge_conflicts.is_empty() {
             Vec::new()
         } else {
@@ -5445,6 +5506,9 @@ async fn run_locked(
         let mut value = serde_json::to_value(&output).map_err(|error| {
             crate::output::json_output_error(error, "failed to serialize add output")
         })?;
+        if !item_warning_details.is_empty() {
+            value["warning_details"] = serde_json::Value::Array(item_warning_details);
+        }
         if let Some(msg) = conflict_errors.first() {
             value["error"] = serde_json::json!(msg);
             value["error_code"] = serde_json::json!("merge_conflict");

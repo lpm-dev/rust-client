@@ -19,7 +19,7 @@ fn managed_policy_path_override() -> Option<PathBuf> {
     None
 }
 
-fn managed_policy_path() -> PathBuf {
+pub fn managed_policy_path() -> PathBuf {
     if let Some(path) = managed_policy_path_override() {
         return path;
     }
@@ -554,6 +554,9 @@ fn policy_value_has_enforced_controls(value: &toml::Value) -> bool {
         || table.contains_key("script-policy")
         || table.contains_key("minimum-release-age-secs")
         || table.contains_key(lpm_cli_config::release_age_config::GLOBAL_EXCLUDE_KEY)
+        || table.contains_key(
+            lpm_cli_config::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY,
+        )
         || table.contains_key(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY)
         || table.contains_key(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY)
         || table
@@ -1445,6 +1448,8 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         .transpose()?
         .flatten();
     let minimum_release_age_exclude = parse_managed_release_age_exclude(&path, table)?;
+    let minimum_release_age_allow_unverifiable_registries =
+        parse_managed_release_age_allow_unverifiable_registries(&path, table)?;
 
     let release_age_policy = table
         .get(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY)
@@ -1723,6 +1728,12 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
     if !minimum_release_age_exclude.is_empty() {
         enforced_controls.push(lpm_cli_config::release_age_config::GLOBAL_EXCLUDE_KEY.to_string());
     }
+    if !minimum_release_age_allow_unverifiable_registries.is_empty() {
+        enforced_controls.push(
+            lpm_cli_config::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY
+                .to_string(),
+        );
+    }
     if release_age_policy.is_some() {
         enforced_controls.push(lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY.to_string());
     }
@@ -1794,6 +1805,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         script_policy,
         minimum_release_age_secs,
         minimum_release_age_exclude,
+        minimum_release_age_allow_unverifiable_registries,
         release_age_policy,
         sandbox_mode,
         sandbox_allow_degraded,
@@ -1833,6 +1845,28 @@ fn parse_managed_release_age_exclude(
         raw_excludes.push(selector.to_string());
     }
     lpm_cli_config::release_age_config::validate_release_age_excludes(key, &raw_excludes)
+        .map_err(|err| managed_policy_error(path, err.to_string()))
+}
+
+fn parse_managed_release_age_allow_unverifiable_registries(
+    path: &Path,
+    table: &toml::map::Map<String, toml::Value>,
+) -> Result<Vec<String>, LpmError> {
+    let key = lpm_cli_config::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY;
+    let Some(value) = table.get(key) else {
+        return Ok(Vec::new());
+    };
+    let entries = value.as_array().ok_or_else(|| {
+        managed_policy_error(path, format!("must set `{key}` to an array of strings"))
+    })?;
+    let mut raw_entries = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let registry = entry
+            .as_str()
+            .ok_or_else(|| managed_policy_error(path, format!("must list strings in `{key}`")))?;
+        raw_entries.push(registry.to_string());
+    }
+    lpm_cli_config::release_age_config::validate_allow_unverifiable_registries(key, &raw_entries)
         .map_err(|err| managed_policy_error(path, err.to_string()))
 }
 
@@ -1951,6 +1985,7 @@ const TOP_LEVEL_MANAGED_KEYS: &[&str] = &[
     "script-policy",
     "minimum-release-age-secs",
     "minimum-release-age-exclude",
+    "minimum-release-age-allow-unverifiable-registries",
     "release-age-policy",
     "sandbox",
     "sigstore",

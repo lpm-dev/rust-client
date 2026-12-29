@@ -502,18 +502,6 @@ pub fn hydrate_release_times_if_needed<'fut>(
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
-
-        if policy.before_cutoff_nanos().is_none()
-            && let Some(version) = metadata
-                .versions
-                .keys()
-                .find(|version| !metadata.time.contains_key(*version))
-        {
-            return Err(LpmError::Registry(format!(
-                "registry returned incomplete release-time metadata for '{}@{version}'",
-                metadata.name
-            )));
-        }
         Ok(())
     })
 }

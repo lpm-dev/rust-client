@@ -1484,6 +1484,17 @@ pub struct LpmConfig {
     #[serde(default, rename = "minimumReleaseAgePolicy")]
     pub minimum_release_age_policy: Option<String>,
 
+    /// Repository-level attempts to allow unverifiable release-age registries
+    /// are rejected at config resolution time; only user and managed configs
+    /// may declare this allowlist.
+    #[serde(
+        default,
+        rename = "minimumReleaseAgeAllowUnverifiableRegistries",
+        alias = "minimum-release-age-allow-unverifiable-registries",
+        skip_serializing
+    )]
+    pub minimum_release_age_allow_unverifiable_registries: Option<serde_json::Value>,
+
     /// Whether `engines.lpm` and `engines.node` constraints from the
     /// workspace root are enforced. Default `true` (enforced) when
     /// unset.

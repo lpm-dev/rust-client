@@ -1364,6 +1364,14 @@ mod frozen_preflight_tests {
 
     #[tokio::test]
     async fn a_standalone_project_is_checked_only_before_its_own_dev_preinstall() {
+        let lpm_home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let project = || {
             let dir = tempfile::tempdir().unwrap();
             std::fs::write(

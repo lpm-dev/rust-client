@@ -16,6 +16,7 @@ fn workspace_has_member_node_engines(project_dir: &Path) -> bool {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn write_post_install_hash_with_proof(
     project_dir: &Path,
     linker_mode: lpm_linker::LinkerMode,
@@ -23,6 +24,7 @@ pub(super) fn write_post_install_hash_with_proof(
     security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     dependency_engine_policy: &crate::engine_check::DependencyEnginePolicy,
     release_age_policy_key: Option<&str>,
+    security_verification_key: Option<&str>,
     proof_context: Option<PostInstallSyncNoopProofContext<'_>>,
 ) {
     if super::workspace::withhold_install_record(project_dir) {
@@ -48,6 +50,7 @@ pub(super) fn write_post_install_hash_with_proof(
             &dependency_engine_key,
             node_runtime_fingerprint,
             release_age_policy_key,
+            security_verification_key,
             projection,
         ) {
             tracing::warn!(
@@ -75,6 +78,7 @@ pub(super) fn write_post_install_hash_with_proof(
         &dependency_engine_key,
         node_runtime_fingerprint,
         release_age_policy_key,
+        security_verification_key,
         &lock,
         proof_context,
     ) {
@@ -96,6 +100,7 @@ fn write_post_install_hash_for_workspace_projection(
     dependency_engine_key: &str,
     node_runtime_fingerprint: Option<&str>,
     release_age_policy_key: Option<&str>,
+    security_verification_key: Option<&str>,
     projection: workspace_lockfile::ActiveWorkspaceProjectionHash,
 ) -> std::io::Result<()> {
     let pkg = crate::install_state::read_text_regular_file_capped_with_stamp(
@@ -146,6 +151,7 @@ fn write_post_install_hash_for_workspace_projection(
             security_analysis_policy,
             sync_noop_proof: None,
             release_age_policy_key,
+            security_verification_key,
             libc_answers_key: libc_answers_key.as_deref(),
         },
         crate::install_state::InstallHashMtimePolicy::Disable,
@@ -170,6 +176,7 @@ pub(super) fn write_post_install_hash_with_context(
         dependency_engine_key,
         node_runtime_fingerprint,
         None,
+        None,
         lock,
         None,
     )
@@ -183,6 +190,7 @@ pub struct RecordedInstall {
     pub object_integrity_policy: lpm_store::v2::ObjectIntegrityPolicy,
     pub security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     release_age_policy_key: Option<String>,
+    security_verification_key: Option<String>,
     /// The store generation the install used; `None` in a record written
     /// before records held it.
     pub store_version: Option<lpm_store::StoreVersion>,
@@ -228,6 +236,10 @@ impl RecordedInstall {
                 security_analysis_policy,
                 release_age_policy_key: crate::install_state::parse_release_age_policy_line(record)
                     .map(str::to_string),
+                security_verification_key: crate::install_state::parse_security_verification_line(
+                    record,
+                )
+                .map(str::to_string),
                 store_version: line("v:").map(|value| lpm_store::StoreVersion::parse(Some(value))),
                 options: super::replay::ReplayedInstallOptions::default(),
             })
@@ -267,6 +279,7 @@ impl RecordedInstall {
             &dependency_engine_key,
             node_runtime_fingerprint,
             self.release_age_policy_key.as_deref(),
+            self.security_verification_key.as_deref(),
             &lock,
             None,
         )
@@ -282,6 +295,7 @@ fn write_post_install_hash_with_context_and_proof(
     dependency_engine_key: &str,
     node_runtime_fingerprint: Option<&str>,
     release_age_policy_key: Option<&str>,
+    security_verification_key: Option<&str>,
     lock: &workspace_lockfile::ActiveLockfileSnapshot,
     proof_context: Option<PostInstallSyncNoopProofContext<'_>>,
 ) -> std::io::Result<()> {
@@ -293,6 +307,7 @@ fn write_post_install_hash_with_context_and_proof(
         dependency_engine_key,
         node_runtime_fingerprint,
         release_age_policy_key,
+        security_verification_key,
         lock,
         proof_context,
         || {},
@@ -308,6 +323,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
     dependency_engine_key: &str,
     node_runtime_fingerprint: Option<&str>,
     release_age_policy_key: Option<&str>,
+    security_verification_key: Option<&str>,
     lock: &workspace_lockfile::ActiveLockfileSnapshot,
     proof_context: Option<PostInstallSyncNoopProofContext<'_>>,
     after_snapshot_read: impl FnOnce(),
@@ -447,6 +463,7 @@ fn write_post_install_hash_with_context_and_proof_with_hook(
             security_analysis_policy,
             sync_noop_proof: sync_noop_proof.as_ref(),
             release_age_policy_key,
+            security_verification_key,
             libc_answers_key: libc_answers_key.as_deref(),
         },
         mtime_policy,
@@ -536,6 +553,8 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
         .and_then(|line| line.strip_prefix("n:"))
         .filter(|value| *value != "none");
     let release_age_policy_key = crate::install_state::parse_release_age_policy_line(&content);
+    let security_verification_key =
+        crate::install_state::parse_security_verification_line(&content);
 
     write_post_install_hash_with_context_and_proof(
         project_dir,
@@ -545,6 +564,7 @@ pub(super) fn refresh_post_install_hash_after_manifest_finalize(
         dependency_engine_key,
         node_runtime_fingerprint,
         release_age_policy_key,
+        security_verification_key,
         &workspace_lockfile::active_lockfile_snapshot(project_dir),
         None,
     )
@@ -587,6 +607,8 @@ pub(super) struct InstallFreshnessInput<'a> {
     pub(super) security_analysis_policy: lpm_store::SecurityAnalysisPolicy,
     pub(super) dependency_engine_policy: &'a crate::engine_check::DependencyEnginePolicy,
     pub(super) release_age_policy_key: Option<&'a str>,
+    pub(super) security_verification_freshness:
+        &'a crate::install_state::SecurityVerificationFreshness,
     pub(super) store_version: lpm_store::StoreVersion,
     pub(super) compatibility_bin_names: &'a [String],
     pub(super) requested_add_count: Option<usize>,
@@ -662,6 +684,19 @@ pub(super) async fn run_install_freshness_phase(
         || stored_key.is_some_and(|key| key.contains("mode:")))
         && stored_key != input.release_age_policy_key
     {
+        return Ok(InstallFreshnessResult {
+            setup_install_state_ms: 0,
+            cleanup_catalogs_in_pipeline,
+            completed: None,
+        });
+    }
+    let stored_security_key = cached_state
+        .as_deref()
+        .and_then(crate::install_state::parse_security_verification_line);
+    if !crate::install_state::security_verification_freshness_matches(
+        stored_security_key,
+        input.security_verification_freshness,
+    ) {
         return Ok(InstallFreshnessResult {
             setup_install_state_ms: 0,
             cleanup_catalogs_in_pipeline,
@@ -1015,6 +1050,7 @@ pub(super) async fn run_install_freshness_phase(
                 input.security_analysis_policy,
                 input.dependency_engine_policy,
                 input.release_age_policy_key,
+                Some(&input.security_verification_freshness.key),
                 None,
             );
         }
@@ -1895,6 +1931,7 @@ mod workspace_freshness_tests {
             "none",
             None,
             None,
+            None,
             &lock_snapshot,
             Some(PostInstallSyncNoopProofContext {
                 routes: &routes,
@@ -1975,6 +2012,7 @@ mod workspace_freshness_tests {
             lpm_store::v2::ObjectIntegrityPolicy::Source,
             lpm_store::SecurityAnalysisPolicy::Disabled,
             "none",
+            None,
             None,
             None,
             &lock_snapshot,
@@ -2063,6 +2101,7 @@ mod workspace_freshness_tests {
             "none",
             None,
             None,
+            None,
             &lock_snapshot,
             None,
             move || {
@@ -2118,6 +2157,7 @@ mod workspace_freshness_tests {
             lpm_store::v2::ObjectIntegrityPolicy::Source,
             lpm_store::SecurityAnalysisPolicy::Disabled,
             "none",
+            None,
             None,
             None,
             &lock_snapshot,

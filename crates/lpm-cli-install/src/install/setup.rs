@@ -43,7 +43,10 @@ pub(super) struct InstallSetupContext {
     pub(super) release_age_strict: bool,
     /// See [`crate::release_age_config::ReleaseAgeConfig`].
     pub(super) release_age_checks_locked_versions: bool,
+    pub(super) release_age_managed_cooldown_active: bool,
+    pub(super) release_age_allow_unverifiable_registries: Vec<String>,
     pub(super) release_age_setting: Option<&'static str>,
+    pub(super) effective_posture: crate::security_approval::EffectiveAuthorizedPosture,
     pub(super) resolver_trust_policy: lpm_resolver::TrustPolicyMode,
     pub(super) trust_policy_exclude: Vec<lpm_resolver::TrustPolicyExclusion>,
     pub(super) trust_policy_ignore_after_secs: Option<u64>,
@@ -231,6 +234,9 @@ pub(super) fn prepare_install_setup_context(
     let release_age_policy = release_age_config.minimum_release_age_policy;
     let release_age_strict = release_age_config.release_age_strict;
     let release_age_checks_locked_versions = release_age_config.checks_locked_versions;
+    let release_age_managed_cooldown_active = release_age_config.managed_cooldown_active;
+    let release_age_allow_unverifiable_registries =
+        release_age_config.allow_unverifiable_registries;
     let release_age_setting = release_age_config.package_manager_setting;
     let effective_posture = crate::security_approval::load_effective_authorized_posture()?;
     let trust_policy_config =
@@ -342,7 +348,10 @@ pub(super) fn prepare_install_setup_context(
         release_age_policy,
         release_age_strict,
         release_age_checks_locked_versions,
+        release_age_managed_cooldown_active,
+        release_age_allow_unverifiable_registries,
         release_age_setting,
+        effective_posture,
         resolver_trust_policy,
         trust_policy_exclude,
         trust_policy_ignore_after_secs,

@@ -62,6 +62,9 @@ pub struct CachedPackageInfo {
     pub modified_unix: Option<i64>,
     pub trust_metadata_complete: bool,
     pub release_metadata_complete: bool,
+    /// Whether the source `time` map contained any per-version publish
+    /// timestamp entry (even for versions not present in `versions`).
+    pub(crate) has_any_version_release_time: bool,
     /// The registry's release-time map predates this packument, so a version
     /// it doesn't date was published after the map and can't be proven old.
     pub(crate) release_times_predate_packument: bool,
@@ -232,6 +235,7 @@ impl Default for StringPoolBuilder {
 pub(super) struct ManifestCacheBuilder {
     modified: Option<String>,
     trust_metadata_complete: bool,
+    has_any_version_release_time: bool,
     versions_complete: bool,
     covered_ranges: HashSet<String>,
     workspace_versions: HashSet<NpmVersion>,
@@ -557,6 +561,7 @@ impl CachedPackageInfo {
             modified_unix: None,
             trust_metadata_complete: false,
             release_metadata_complete: false,
+            has_any_version_release_time: false,
             release_times_predate_packument: false,
             versions_complete: true,
             covered_ranges: HashSet::new(),
@@ -1045,7 +1050,11 @@ impl CachedPackageInfo {
             .map(|(version, _, _)| *version)
             .collect::<HashSet<_>>();
         let mut dates_a_version = false;
+        let mut raw_time_has_version_entry = false;
         for (version, published_at) in &release_times.time {
+            if version != "created" && version != "modified" {
+                raw_time_has_version_entry = true;
+            }
             let Some(version) = self.core.version_id(version) else {
                 continue;
             };
@@ -1058,6 +1067,7 @@ impl CachedPackageInfo {
                 ));
             }
         }
+        self.has_any_version_release_time |= raw_time_has_version_entry;
         self.release = Arc::new(build_release_overlay(releases));
         self.trust_timeline =
             build_trust_timeline(&self.versions, &self.release.records, &self.trust);
@@ -1362,6 +1372,13 @@ impl CachedPackageInfo {
             .any(|version| self.range_satisfies(range, version))
     }
 
+    /// Whether the cached release overlay holds any per-version publish
+    /// timestamp records (independent of `release_metadata_complete`).
+    #[inline]
+    pub fn has_any_version_release_time(&self) -> bool {
+        self.has_any_version_release_time || !self.release.records.is_empty()
+    }
+
     /// Whether a version without a publish time was published after the
     /// release-time map this entry holds, and so can't be proven old.
     #[inline]
@@ -1513,6 +1530,7 @@ impl CachedPackageInfo {
             modified_unix: self.modified_unix,
             trust_metadata_complete: self.trust_metadata_complete,
             release_metadata_complete: self.release_metadata_complete,
+            has_any_version_release_time: self.has_any_version_release_time,
             release_times_predate_packument: self.release_times_predate_packument,
             versions_complete: self.versions_complete,
             covered_ranges: self.covered_ranges.clone(),
@@ -2116,6 +2134,7 @@ impl ManifestCacheBuilder {
         Self {
             modified,
             trust_metadata_complete,
+            has_any_version_release_time: false,
             versions_complete,
             covered_ranges,
             workspace_versions,
@@ -2135,6 +2154,10 @@ impl ManifestCacheBuilder {
 
     pub(super) fn set_dist_tags(&mut self, dist_tags: HashMap<String, NpmVersion>) {
         self.dist_tags = dist_tags;
+    }
+
+    pub(super) fn set_has_any_version_release_time(&mut self, value: bool) {
+        self.has_any_version_release_time = value;
     }
 
     pub(super) fn push(&mut self, mut manifest: ManifestVersion) {
@@ -2708,6 +2731,8 @@ impl ManifestCacheBuilder {
             trust_metadata_complete: self.trust_metadata_complete,
             release_metadata_complete: !version_records.is_empty()
                 && release.records.len() >= version_records.len(),
+            has_any_version_release_time: self.has_any_version_release_time
+                || !release.records.is_empty(),
             release_times_predate_packument: false,
             versions_complete: self.versions_complete,
             covered_ranges: self.covered_ranges,
@@ -3491,6 +3516,22 @@ mod tests {
                 &policy,
             ),
             crate::ReleaseTimeStatus::Allowed
+        );
+
+        let cleared_policy = ResolverPolicy::with_cutoff_unix(
+            86_400,
+            1_751_241_600 + 86_400,
+            crate::TrustPolicyMode::Off,
+        );
+        assert_eq!(
+            crate::provider::release_age_status_for_version_unprofiled(
+                &canonical,
+                &info,
+                &NpmVersion::parse("2.0.0").unwrap(),
+                &cleared_policy,
+            ),
+            crate::ReleaseTimeStatus::Allowed,
+            "once packument modification has cleared the cutoff, undated version must not stay TooNew with remaining_secs=0"
         );
     }
 

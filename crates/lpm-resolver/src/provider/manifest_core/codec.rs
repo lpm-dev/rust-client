@@ -46,12 +46,14 @@ const PLATFORM_METADATA_COMPLETE: u8 = 1 << 2;
 const RELEASE_METADATA_COMPLETE: u8 = 1 << 3;
 const RELEASE_TIMES_PREDATE_PACKUMENT: u8 = 1 << 4;
 const HAS_STABLE_VERSION: u8 = 1 << 5;
+const HAS_ANY_VERSION_RELEASE_TIME: u8 = 1 << 6;
 const KNOWN_FLAGS: u8 = TRUST_METADATA_COMPLETE
     | VERSIONS_COMPLETE
     | PLATFORM_METADATA_COMPLETE
     | RELEASE_METADATA_COMPLETE
     | RELEASE_TIMES_PREDATE_PACKUMENT
-    | HAS_STABLE_VERSION;
+    | HAS_STABLE_VERSION
+    | HAS_ANY_VERSION_RELEASE_TIME;
 
 const VFLAG_NEEDS_PARSE: u32 = 1 << 0;
 const VFLAG_IS_PRE: u32 = 1 << 1;
@@ -1028,6 +1030,8 @@ fn materialize_sparse_v8(
         modified_unix,
         trust_metadata_complete: meta.flags & TRUST_METADATA_COMPLETE != 0,
         release_metadata_complete: meta.flags & RELEASE_METADATA_COMPLETE != 0,
+        has_any_version_release_time: meta.flags & HAS_ANY_VERSION_RELEASE_TIME != 0
+            || !release.records.is_empty(),
         release_times_predate_packument: meta.flags & RELEASE_TIMES_PREDATE_PACKUMENT != 0,
         versions_complete: false,
         covered_ranges,
@@ -1407,6 +1411,8 @@ fn decode_v8_full(bytes: &[u8]) -> Option<ManifestProjection> {
         modified_unix,
         trust_metadata_complete: meta.flags & TRUST_METADATA_COMPLETE != 0,
         release_metadata_complete: meta.flags & RELEASE_METADATA_COMPLETE != 0,
+        has_any_version_release_time: meta.flags & HAS_ANY_VERSION_RELEASE_TIME != 0
+            || !release.records.is_empty(),
         release_times_predate_packument: meta.flags & RELEASE_TIMES_PREDATE_PACKUMENT != 0,
         versions_complete: meta.flags & VERSIONS_COMPLETE != 0,
         covered_ranges: meta.covered_ranges,
@@ -1494,6 +1500,10 @@ impl CachedPackageInfo {
                     RELEASE_TIMES_PREDATE_PACKUMENT,
                 ),
                 (self.has_stable_version, HAS_STABLE_VERSION),
+                (
+                    self.has_any_version_release_time(),
+                    HAS_ANY_VERSION_RELEASE_TIME,
+                ),
             ] {
                 if set {
                     flags |= flag;

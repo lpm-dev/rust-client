@@ -4553,7 +4553,9 @@ fn dev_deps_freshness(
         &project_dir.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     ) {
-        let global = crate::verify_deps_config::load_global_config_lenient();
+        let Ok(global) = lpm_cli_config::GlobalConfig::load_checked() else {
+            return (true, crate::commands::install::InstallOmitPolicy::default());
+        };
         let target =
             lpm_runtime::effective_runtime::detect_effective_runtime_for_project(project_dir)
                 .target;
@@ -8076,6 +8078,14 @@ mod tests {
     #[test]
     fn needs_install_no_package_json() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         assert!(!needs_install(dir.path()).0);
     }
@@ -8083,6 +8093,14 @@ mod tests {
     #[test]
     fn needs_install_no_hash_file() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("package.json"), r#"{"name":"test"}"#).unwrap();
         assert!(needs_install(dir.path()).0);
@@ -8091,6 +8109,14 @@ mod tests {
     #[test]
     fn needs_install_hash_matches_but_no_node_modules() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -8106,6 +8132,14 @@ mod tests {
     #[test]
     fn needs_install_hash_matches_with_node_modules() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -8131,6 +8165,14 @@ mod tests {
     #[test]
     fn needs_install_hash_mismatch() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         fs::write(
             dir.path().join("package.json"),
@@ -8149,6 +8191,14 @@ mod tests {
     #[test]
     fn needs_install_missing_lockfile() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         // the unified predicate now requires lockfile existence
         // (stronger semantics from install.rs). A missing lockfile means
         // deps aren't properly installed, so needs_install returns true.
@@ -8167,6 +8217,14 @@ mod tests {
     #[test]
     fn needs_install_lockfile_changed() {
         lpm_cli_install::enable_test_overrides_for_cli_tests();
+        let home = TempDir::new().unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(home.path().as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+            ("LPM_SECURITY_POLICY_PATH", None),
+            ("LPM_VERIFY_REGISTRY_SIGNATURES", None),
+            ("LPM_PROVENANCE_ENFORCE", None),
+        ]);
         let dir = TempDir::new().unwrap();
         let pkg = r#"{"name":"test"}"#;
         fs::write(dir.path().join("package.json"), pkg).unwrap();
@@ -8281,11 +8339,11 @@ mod tests {
         let on_disk = fs::read_to_string(p.join(".lpm").join("install-hash"))
             .expect("install-hash must exist after auto_install_if_stale");
         let lines: Vec<&str> = on_disk.lines().collect();
-        let expected_lines = if cfg!(any(unix, windows)) { 18 } else { 17 };
+        let expected_lines = if cfg!(any(unix, windows)) { 19 } else { 18 };
         assert_eq!(
             lines.len(),
             expected_lines,
-            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + u: + h: + vs: + optional t: + v: + o:), got:\n{on_disk}\n\
+            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + u: + h: + vs: + optional t: + q: + v: + o:), got:\n{on_disk}\n\
              A bare-hash overwrite anywhere in the dev path would fail here."
         );
         assert_eq!(

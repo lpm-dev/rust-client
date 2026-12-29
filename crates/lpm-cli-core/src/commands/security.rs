@@ -716,8 +716,12 @@ fn print_security_status(status: &security_approval::SecurityStatus) {
         ),
         (
             "trust policy",
-            floor.trust_policy.clone(),
-            sources.trust_policy,
+            status.trust_policy.mode.clone(),
+            match status.trust_policy.source.as_str() {
+                "managed" => security_approval::PostureSourceKind::ManagedPolicy,
+                "approved" => security_approval::PostureSourceKind::ApprovedStore,
+                _ => sources.trust_policy,
+            },
         ),
         (
             "trust policy ignore after",
@@ -745,16 +749,19 @@ fn print_security_status(status: &security_approval::SecurityStatus) {
             sources.block_exotic_subdeps,
         ),
     ] {
-        let value = if source == security_approval::PostureSourceKind::BuiltinDefault {
+        let source_label = if label == "trust policy" && status.trust_policy.source == "user" {
+            "user"
+        } else {
+            source_name(source)
+        };
+        let value = if source == security_approval::PostureSourceKind::BuiltinDefault
+            && source_label != "user"
+        {
             install_ui::dim(&value)
         } else {
             policy_value(&value)
         };
-        rows.row([
-            install_ui::dim(label),
-            value,
-            install_ui::dim(source_name(source)),
-        ]);
+        rows.row([install_ui::dim(label), value, install_ui::dim(source_label)]);
     }
     rows.print_stdout();
 

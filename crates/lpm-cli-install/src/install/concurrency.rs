@@ -81,6 +81,7 @@ pub(super) struct V2LinkTaskResult {
     /// Another task or importer performed this entry's link, and this one
     /// used its result.
     pub(super) joined: bool,
+    pub(super) manifest_name: Option<String>,
 }
 
 pub(super) type LinkHandle =
@@ -132,6 +133,7 @@ impl V2LinkHandle {
                         super::timing::LinkTaskWaits::default()
                     },
                     joined: !coordinated.performed,
+                    manifest_name: None,
                 })
             }
         }
@@ -180,6 +182,7 @@ pub(super) fn spawn_v2_link_task(
                 timings,
                 waits,
                 joined: false,
+                manifest_name: None,
             });
             tracing::event!(name: "work_end", target: "lpm_install_timeline", tracing::Level::DEBUG, success = result.is_ok());
             result
@@ -315,6 +318,7 @@ pub(super) fn spawn_cached_v2_link_tasks(
                                 timings,
                                 waits,
                                 joined: false,
+                                manifest_name: None,
                             },
                         );
                     let _ = tx.send(result);

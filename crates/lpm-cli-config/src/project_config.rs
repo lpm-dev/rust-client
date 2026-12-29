@@ -1465,6 +1465,11 @@ fn wrong_home_hint(section: Option<&str>, key: &str) -> Option<String> {
             "Use `\"lpm\": { \"minimumReleaseAgeExclude\": [...] }` in `package.json` or `minimum-release-age-exclude` in `~/.lpm/config.toml`, not `lpm.toml`."
                 .to_string(),
         ),
+        "minimumReleaseAgeAllowUnverifiableRegistries"
+        | "minimum-release-age-allow-unverifiable-registries" => Some(
+            "`minimum-release-age-allow-unverifiable-registries` is only permitted in `~/.lpm/config.toml` or managed security policy, never in repository files (`lpm.toml` or `package.json`)."
+                .to_string(),
+        ),
         "linker"
         | "overrides"
         | "patchedDependencies"

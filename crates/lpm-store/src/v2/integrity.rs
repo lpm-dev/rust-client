@@ -844,6 +844,41 @@ pub(crate) fn read_object_source_sri(
     }
 }
 
+fn object_adopt_lock_path_for_dir(dir: &Path) -> Option<PathBuf> {
+    let objects_dir = dir.parent()?;
+    if objects_dir.file_name() != Some(std::ffi::OsStr::new("objects")) {
+        return None;
+    }
+    let store_root = objects_dir.parent()?;
+    let segment = dir.file_name()?.to_str()?;
+    Some(
+        store_root
+            .join("build-entry-locks")
+            .join(format!("adopt-{segment}.lock")),
+    )
+}
+
+/// Acquire the shared cross-process `adopt-<segment>.lock` so `ObjectRecord`
+/// identity/snapshot rewrites called under read-locked validation paths (which
+/// may already hold a shared adopt lock) never self-deadlock while still
+/// mutually excluding exclusive writers (`try_backfill_manifest_name_locked`,
+/// `backfill_security_cache_if_enabled`, `try_adopt`, `force_reverify`).
+fn acquire_object_adopt_shared_lock_for_dir(
+    dir: &Path,
+) -> Result<Option<lpm_common::SingleFileSharedLockHandle>, LpmError> {
+    let Some(lock_path) = object_adopt_lock_path_for_dir(dir) else {
+        return Ok(None);
+    };
+    if let Some(parent) = lock_path.parent() {
+        super::fs_util::ensure_store_tier_dir_locked_once(parent).map_err(|error| {
+            LpmError::Store(format!(
+                "failed to create virtual-store build-entry locks dir: {error}"
+            ))
+        })?;
+    }
+    lpm_common::acquire_single_file_shared_lock(lock_path).map(Some)
+}
+
 /// Rewrite a published object's policy identity and tree snapshot where
 /// the object keeps them.
 fn rewrite_object_identity(
@@ -855,6 +890,16 @@ fn rewrite_object_identity(
         write_object_integrity_content(dir, object_integrity)?;
         return write_tree_snapshot(dir, actual);
     }
+    let _adopt_lock = match acquire_object_adopt_shared_lock_for_dir(dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            tracing::debug!(
+                target = %dir.display(),
+                "virtual store: skipping object identity rewrite because adopt lock is unavailable: {error}"
+            );
+            return Ok(());
+        }
+    };
     let mut record = read_object_record(dir).ok_or_else(|| {
         LpmError::Store(format!(
             "virtual-store object record is missing or invalid at {}",
@@ -870,13 +915,19 @@ fn rewrite_object_tree_snapshot_best_effort(dir: &Path, integrities: &TreeIntegr
     let result = if object_identity_is_in_tree(dir) {
         write_tree_snapshot(dir, integrities)
     } else {
-        match read_object_record(dir) {
+        let adopt_lock = match acquire_object_adopt_shared_lock_for_dir(dir) {
+            Ok(lock) => lock,
+            Err(_) => return,
+        };
+        let res = match read_object_record(dir) {
             Some(mut record) => {
                 record.tree_snapshot = TreeSnapshot::of_object_tree(integrities);
                 replace_object_record(dir, &record)
             }
             None => Ok(()),
-        }
+        };
+        drop(adopt_lock);
+        res
     };
     if let Err(error) = result {
         tracing::debug!(
@@ -978,6 +1029,9 @@ pub(crate) struct VerifiedObjectDetails {
     pub(crate) clean_package_root: bool,
     pub(crate) no_optional_peers: bool,
     pub(crate) no_lifecycle_scripts: bool,
+    pub(crate) manifest_name: Option<String>,
+    pub(crate) pending_manifest_name_backfill:
+        Option<super::object_record::PendingManifestNameBackfill>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1038,12 +1092,16 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                 clean_package_root,
                 no_optional_peers,
                 no_lifecycle_scripts,
+                manifest_name,
+                pending_manifest_name_backfill,
             )) => Ok(Some(VerifiedObjectDetails {
                 integrity: VerifiedObjectIntegrity::new_source(digest),
                 readonly_files,
                 clean_package_root,
                 no_optional_peers,
                 no_lifecycle_scripts,
+                manifest_name,
+                pending_manifest_name_backfill,
             })),
             Err(err) => {
                 if !object_has_identity(dir) {
@@ -1064,17 +1122,39 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                             clean_package_root,
                             no_optional_peers,
                             no_lifecycle_scripts,
+                            manifest_name,
+                            pending_manifest_name_backfill,
                         ) = if object_identity_is_in_tree(dir) {
-                            (false, false, false, false)
+                            (
+                                false,
+                                false,
+                                false,
+                                false,
+                                super::store::read_manifest_name_from_dir(dir),
+                                None,
+                            )
                         } else {
-                            read_object_record(dir).map_or((false, false, false, false), |r| {
-                                (
-                                    r.readonly_files,
-                                    r.clean_package_root,
-                                    r.no_optional_peers,
-                                    r.no_lifecycle_scripts,
-                                )
-                            })
+                            read_object_record(dir).map_or(
+                                (false, false, false, false, None, None),
+                                |r| {
+                                    let readonly_files = r.readonly_files;
+                                    let clean_package_root = r.clean_package_root;
+                                    let no_optional_peers = r.no_optional_peers;
+                                    let no_lifecycle_scripts = r.no_lifecycle_scripts;
+                                    let (manifest_name, pending_backfill) =
+                                        super::object_record::resolve_store_record_manifest_name_read_only(
+                                            dir, r,
+                                        );
+                                    (
+                                        readonly_files,
+                                        clean_package_root,
+                                        no_optional_peers,
+                                        no_lifecycle_scripts,
+                                        manifest_name,
+                                        pending_backfill,
+                                    )
+                                },
+                            )
                         };
                         return Ok(Some(VerifiedObjectDetails {
                             integrity: VerifiedObjectIntegrity::new_source(digest.digest),
@@ -1082,6 +1162,8 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                             clean_package_root,
                             no_optional_peers,
                             no_lifecycle_scripts,
+                            manifest_name,
+                            pending_manifest_name_backfill,
                         }));
                     }
                     Ok(None) => {}
@@ -1129,28 +1211,53 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
     }
     match verified_tree_object_integrity_or_migrate_with_timings(dir, source_sri, timings) {
         Ok(digest) => {
-            let (readonly_files, clean_package_root, no_optional_peers, no_lifecycle_scripts) =
-                if object_identity_is_in_tree(dir) {
-                    (false, false, false, false)
-                } else {
-                    read_object_record_with_parent_check(dir, !hints.meta_parent_verified).map_or(
-                        (false, false, false, false),
-                        |r| {
-                            (
-                                r.readonly_files,
-                                r.clean_package_root,
-                                r.no_optional_peers,
-                                r.no_lifecycle_scripts,
-                            )
-                        },
-                    )
-                };
+            let (
+                readonly_files,
+                clean_package_root,
+                no_optional_peers,
+                no_lifecycle_scripts,
+                manifest_name,
+                pending_manifest_name_backfill,
+            ) = if object_identity_is_in_tree(dir) {
+                (
+                    false,
+                    false,
+                    false,
+                    false,
+                    super::store::read_manifest_name_from_dir(dir),
+                    None,
+                )
+            } else {
+                read_object_record_with_parent_check(dir, !hints.meta_parent_verified).map_or(
+                    (false, false, false, false, None, None),
+                    |r| {
+                        let readonly_files = r.readonly_files;
+                        let clean_package_root = r.clean_package_root;
+                        let no_optional_peers = r.no_optional_peers;
+                        let no_lifecycle_scripts = r.no_lifecycle_scripts;
+                        let (manifest_name, pending_backfill) =
+                            super::object_record::resolve_store_record_manifest_name_read_only(
+                                dir, r,
+                            );
+                        (
+                            readonly_files,
+                            clean_package_root,
+                            no_optional_peers,
+                            no_lifecycle_scripts,
+                            manifest_name,
+                            pending_backfill,
+                        )
+                    },
+                )
+            };
             Ok(Some(VerifiedObjectDetails {
                 integrity: VerifiedObjectIntegrity::new_tree(digest.digest),
                 readonly_files,
                 clean_package_root,
                 no_optional_peers,
                 no_lifecycle_scripts,
+                manifest_name,
+                pending_manifest_name_backfill,
             }))
         }
         Err(err) => {
@@ -1353,18 +1460,42 @@ pub(crate) fn verified_source_object_integrity(
     dir: &Path,
     source_sri: &str,
 ) -> Result<String, LpmError> {
-    verified_source_object_integrity_with_flags(dir, source_sri, true)
-        .map(|(digest, _, _, _, _)| digest)
+    let expected = source_object_integrity(source_sri);
+    let actual = read_object_integrity(dir)?;
+    if actual == expected {
+        return Ok(actual);
+    }
+    Err(LpmError::Store(format!(
+        "virtual-store object source integrity mismatch at {}: expected {expected}, actual {actual}",
+        dir.display()
+    )))
 }
+
+type VerifiedObjectIntegrityFlags = (
+    String,
+    bool,
+    bool,
+    bool,
+    bool,
+    Option<String>,
+    Option<super::object_record::PendingManifestNameBackfill>,
+);
 
 fn verified_source_object_integrity_with_flags(
     dir: &Path,
     source_sri: &str,
     verify_meta_parent: bool,
-) -> Result<(String, bool, bool, bool, bool), LpmError> {
+) -> Result<VerifiedObjectIntegrityFlags, LpmError> {
     let expected = source_object_integrity(source_sri);
-    let (actual, readonly_files, clean_package_root, no_optional_peers, no_lifecycle_scripts) =
-        read_object_integrity_with_flags(dir, verify_meta_parent)?;
+    let (
+        actual,
+        readonly_files,
+        clean_package_root,
+        no_optional_peers,
+        no_lifecycle_scripts,
+        manifest_name,
+        pending_manifest_name_backfill,
+    ) = read_object_integrity_with_flags(dir, verify_meta_parent, true)?;
     if actual == expected {
         return Ok((
             actual,
@@ -1372,6 +1503,8 @@ fn verified_source_object_integrity_with_flags(
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
+            manifest_name,
+            pending_manifest_name_backfill,
         ));
     }
     Err(LpmError::Store(format!(
@@ -2033,24 +2166,37 @@ pub(crate) fn forget_link_tree_snapshot(dir: &Path) -> Result<bool, LpmError> {
 /// The object's policy identity: its `.lpm-object-integrity`, or, for an
 /// object whose tree holds none, its record's.
 pub(crate) fn read_object_integrity(dir: &Path) -> Result<String, LpmError> {
-    read_object_integrity_with_flags(dir, true).map(|(digest, _, _, _, _)| digest)
+    read_object_integrity_with_flags(dir, true, false).map(|(digest, _, _, _, _, _, _)| digest)
 }
 
 fn read_object_integrity_with_flags(
     dir: &Path,
     verify_meta_parent: bool,
-) -> Result<(String, bool, bool, bool, bool), LpmError> {
+    resolve_manifest_name: bool,
+) -> Result<VerifiedObjectIntegrityFlags, LpmError> {
     let path = dir.join(OBJECT_INTEGRITY_FILENAME);
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.file_type().is_file() => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if let Some(record) = read_object_record_with_parent_check(dir, verify_meta_parent) {
+                let object_integrity = record.object_integrity.clone();
+                let readonly_files = record.readonly_files;
+                let clean_package_root = record.clean_package_root;
+                let no_optional_peers = record.no_optional_peers;
+                let no_lifecycle_scripts = record.no_lifecycle_scripts;
+                let (manifest_name, pending_backfill) = if resolve_manifest_name {
+                    super::object_record::resolve_store_record_manifest_name_read_only(dir, record)
+                } else {
+                    (record.manifest_name, None)
+                };
                 return Ok((
-                    record.object_integrity,
-                    record.readonly_files,
-                    record.clean_package_root,
-                    record.no_optional_peers,
-                    record.no_lifecycle_scripts,
+                    object_integrity,
+                    readonly_files,
+                    clean_package_root,
+                    no_optional_peers,
+                    no_lifecycle_scripts,
+                    manifest_name,
+                    pending_backfill,
                 ));
             }
             return Err(LpmError::Store(format!(
@@ -2084,7 +2230,20 @@ fn read_object_integrity_with_flags(
             path.display()
         )));
     }
-    Ok((digest.to_string(), false, false, false, false))
+    let manifest_name = if resolve_manifest_name {
+        super::store::read_manifest_name_from_dir(dir)
+    } else {
+        None
+    };
+    Ok((
+        digest.to_string(),
+        false,
+        false,
+        false,
+        false,
+        manifest_name,
+        None,
+    ))
 }
 
 pub(crate) fn write_tree_object_integrity(dir: &Path) -> Result<TreeIntegrities, LpmError> {

@@ -89,8 +89,8 @@ pub use store::{
     ObjectIntegrityPolicy, ReusableObject, ReusableObjectCheckTimings,
     ReusableObjectValidationBatch, Store, StoreV2Paths, V2ObjectVerifyOutcome,
     VerifiedObjectIntegrity, VolumePopulatePermit, clone_guards_distrusted, compat_island_key,
-    declared_nested_self_dep_symlink, distrust_clone_guards, trust_restored_store_enabled,
-    trust_restored_store_from_env, valid_nested_self_dep_symlink,
+    declared_nested_self_dep_symlink, distrust_clone_guards, read_manifest_name_from_dir,
+    trust_restored_store_enabled, trust_restored_store_from_env, valid_nested_self_dep_symlink,
 };
 #[cfg(any(debug_assertions, test))]
 pub use store::{TrustRestoredStoreOverrideGuard, override_trust_restored_store_for_test};

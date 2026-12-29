@@ -5626,3 +5626,44 @@ fn unsigned_tightening_posture_persist_records_security_floor_unsigned_when_no_s
         "expected security_floor_unsigned warning when no approved store file exists yet: {warnings:?}"
     );
 }
+
+#[test]
+fn security_status_surfaces_trust_policy_across_default_user_approved_and_managed_sources() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        // Default: off / default.
+        let status_default = load_security_status(Some(&project), false).unwrap();
+        assert_eq!(status_default.trust_policy.mode, "off");
+        assert_eq!(status_default.trust_policy.source, "default");
+
+        // User config ~/.lpm/config.toml sets no-downgrade without approved store.
+        let lpm_home = std::env::var_os("LPM_HOME").map(PathBuf::from).unwrap();
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        std::fs::write(
+            lpm_home.join("config.toml"),
+            "trust-policy = \"no-downgrade\"\n",
+        )
+        .unwrap();
+        let status_user = load_security_status(Some(&project), false).unwrap();
+        assert_eq!(status_user.trust_policy.mode, "no-downgrade");
+        assert_eq!(status_user.trust_policy.source, "user");
+
+        // Approved store sets no-downgrade -> source becomes approved.
+        persist_authorized_posture(&AuthorizedPosture {
+            trust_policy: "no-downgrade".to_string(),
+            ..AuthorizedPosture::default()
+        })
+        .unwrap();
+        let status_approved = load_security_status(Some(&project), false).unwrap();
+        assert_eq!(status_approved.trust_policy.mode, "no-downgrade");
+        assert_eq!(status_approved.trust_policy.source, "approved");
+
+        // Managed policy sets no-downgrade -> source becomes managed.
+        write_managed_policy(temp.path(), "trust-policy = \"no-downgrade\"\n");
+        let status_managed = load_security_status(Some(&project), false).unwrap();
+        assert_eq!(status_managed.trust_policy.mode, "no-downgrade");
+        assert_eq!(status_managed.trust_policy.source, "managed");
+    });
+}

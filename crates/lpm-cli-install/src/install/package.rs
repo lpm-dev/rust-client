@@ -118,6 +118,10 @@ fn merge_install_package(dst: &mut InstallPackage, mut src: InstallPackage) {
     if dst.registry_published_at.is_none() {
         dst.registry_published_at = src.registry_published_at;
     }
+    dst.registry_publish_time_old_by_modified |= src.registry_publish_time_old_by_modified;
+    if dst.packument_modified.is_none() {
+        dst.packument_modified = src.packument_modified;
+    }
     if dst.platform.is_none() {
         dst.platform = src.platform;
     }
@@ -430,6 +434,12 @@ pub(super) struct InstallPackage {
     /// Registry publish timestamp for the selected version, used when
     /// checking signature key expiry.
     pub(super) registry_published_at: Option<String>,
+    /// True when abbreviated packument `modified` already proved this package
+    /// older than the active release-age cutoff during resolution.
+    pub(super) registry_publish_time_old_by_modified: bool,
+    /// Packument-level `modified` timestamp observed during resolution, used
+    /// to reject stale cached release-time documents during hydration.
+    pub(super) packument_modified: Option<String>,
     /// Platform restrictions declared by the selected package version.
     pub(super) platform: Option<lpm_resolver::PlatformMeta>,
     /// `engines.node` constraint declared by this package version.
@@ -448,6 +458,18 @@ pub(super) struct InstallPackage {
 }
 
 impl InstallPackage {
+    pub(super) fn publish_time_evidence(&self) -> lpm_resolver::PublishTimeEvidence {
+        if let Some(ts) = self.registry_published_at.as_deref()
+            && lpm_resolver::parse_npm_time_unix(ts).is_some()
+        {
+            return lpm_resolver::PublishTimeEvidence::Timestamp(ts.to_owned());
+        }
+        if self.registry_publish_time_old_by_modified {
+            return lpm_resolver::PublishTimeEvidence::OldEnoughByModified;
+        }
+        lpm_resolver::PublishTimeEvidence::MissingTimestamp
+    }
+
     /// Parse the
     /// `source` string into a typed [`lpm_lockfile::Source`]. Used
     /// by the fetch-dispatch site to route non-Registry sources

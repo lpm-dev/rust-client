@@ -228,6 +228,11 @@ pub struct ResolvedPackageCore {
     pub platform: Option<PlatformMeta>,
     /// `engines.node` constraint declared by the selected package version.
     pub node_engine: Option<String>,
+    /// Release-age publish-time evidence determined during resolution.
+    pub publish_time_evidence: crate::PublishTimeEvidence,
+    /// Packument-level `modified` timestamp observed during resolution, used
+    /// to reject stale cached release-time documents during hydration.
+    pub packument_modified: Option<String>,
 }
 
 /// A resolved package: name + selected version + its dependencies.
@@ -328,11 +333,23 @@ impl ResolvedPackage {
                 integrity,
                 platform,
                 node_engine,
+                publish_time_evidence: crate::PublishTimeEvidence::MissingTimestamp,
+                packument_modified: None,
             }),
             peers,
             peer_targets,
             optional,
         }
+    }
+
+    pub fn with_publish_time_evidence(mut self, evidence: crate::PublishTimeEvidence) -> Self {
+        Arc::make_mut(&mut self.shared).publish_time_evidence = evidence;
+        self
+    }
+
+    pub fn with_packument_modified(mut self, modified: Option<String>) -> Self {
+        Arc::make_mut(&mut self.shared).packument_modified = modified;
+        self
     }
 }
 

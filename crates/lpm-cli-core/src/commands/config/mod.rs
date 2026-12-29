@@ -60,6 +60,7 @@ use wizards::{
 enum GenericSetTarget {
     Scalar,
     ReleaseAgeExcludeList,
+    AllowUnverifiableRegistries,
     TrustPolicyExcludeList,
     Sandbox,
     Sigstore,
@@ -104,6 +105,9 @@ fn remove_lpm_dev_skills_setting(table: &mut toml::value::Table) -> bool {
 fn generic_set_target(key: &str) -> GenericSetTarget {
     match key {
         crate::commands::release_age_exclude::USER_KEY => GenericSetTarget::ReleaseAgeExcludeList,
+        crate::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY => {
+            GenericSetTarget::AllowUnverifiableRegistries
+        }
         crate::commands::trust_policy_exclude::USER_KEY => GenericSetTarget::TrustPolicyExcludeList,
         "sandbox" => GenericSetTarget::Sandbox,
         "sigstore" => GenericSetTarget::Sigstore,
@@ -433,6 +437,58 @@ pub async fn run(
                     return Err(LpmError::Config(format!(
                         "`lpm config set {key} {value}` cannot write an array setting. Use `lpm config release-age-exclude add {value}` instead"
                     )));
+                }
+                GenericSetTarget::AllowUnverifiableRegistries => {
+                    let raw_entries: Vec<String> = value
+                        .split(',')
+                        .map(|part| part.trim().to_string())
+                        .filter(|part| !part.is_empty())
+                        .collect();
+                    if raw_entries.is_empty() {
+                        return Err(LpmError::Config(format!(
+                            "`{key}` requires at least one private registry host or origin URL (use `lpm config delete {key}` to clear)"
+                        )));
+                    }
+                    let normalized =
+                        crate::release_age_config::validate_allow_unverifiable_registries(
+                            key,
+                            &raw_entries,
+                        )?;
+                    let merged = update_config(&config_path, |config| {
+                        let existing: Vec<String> = config
+                            .get_value(key)
+                            .and_then(toml::Value::as_array)
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|item| item.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut combined =
+                            crate::release_age_config::validate_allow_unverifiable_registries(
+                                key, &existing,
+                            )?;
+                        lpm_cli_config::release_age_config::extend_unique_excludes(
+                            &mut combined,
+                            normalized.clone(),
+                        );
+                        crate::security_approval::authorize_persistent_unverifiable_registries(
+                            &combined,
+                            json_output,
+                            &format!("lpm config set {key} {value}"),
+                        )?;
+                        config.table_mut().insert(
+                            key.to_string(),
+                            toml::Value::Array(
+                                combined.iter().cloned().map(toml::Value::String).collect(),
+                            ),
+                        );
+                        Ok((combined, true))
+                    })
+                    .await?;
+                    announce_generic_set(key, value, serde_json::json!(merged), json_output);
+                    return Ok(());
                 }
                 GenericSetTarget::TrustPolicyExcludeList => {
                     return Err(LpmError::Config(format!(
@@ -901,6 +957,13 @@ pub async fn run(
                     RELEASE_AGE_POLICY_KEY => {
                         crate::security_approval::authorize_persistent_release_age_policy(
                             crate::release_age_config::ReleaseAgePolicy::Direct,
+                            json_output,
+                            &format!("lpm config delete {key}"),
+                        )?;
+                    }
+                    crate::release_age_config::GLOBAL_ALLOW_UNVERIFIABLE_REGISTRIES_KEY => {
+                        crate::security_approval::authorize_persistent_unverifiable_registries(
+                            &[],
                             json_output,
                             &format!("lpm config delete {key}"),
                         )?;

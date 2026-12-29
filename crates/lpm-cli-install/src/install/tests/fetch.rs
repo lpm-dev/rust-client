@@ -775,6 +775,8 @@ fn fetch_phase_trust_downgrade_exempts_excluded_and_aged_packages() {
         unpacked_size: None,
         registry_signatures: Vec::new(),
         registry_published_at: published_at.map(str::to_string),
+        registry_publish_time_old_by_modified: false,
+        packument_modified: None,
         platform: None,
         node_engine: None,
         optional: false,
