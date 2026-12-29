@@ -107,6 +107,23 @@ fn filter_summary_fields(
     serde_json::Value::Object(filtered)
 }
 
+pub(super) fn attach_security_warnings(report: &mut serde_json::Value) {
+    let warnings = crate::security_approval::take_security_warnings();
+    if warnings.is_empty() {
+        return;
+    }
+    let values = warnings
+        .into_iter()
+        .map(|warning| serde_json::Value::String(warning.message));
+    match report
+        .get_mut("warnings")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        Some(existing) => existing.extend(values),
+        None => report["warnings"] = serde_json::Value::Array(values.collect()),
+    }
+}
+
 /// Emit an install JSON envelope: into the active capture scope when
 /// one is set, otherwise pretty-printed to stdout.
 pub fn emit_install_json(json: &serde_json::Value) {
@@ -121,11 +138,10 @@ pub fn emit_install_json(json: &serde_json::Value) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        if !warnings.is_empty()
-            && capture
-                .summary_fields
-                .is_none_or(|fields| fields.contains(&"warnings"))
-        {
+        let includes_warnings = capture
+            .summary_fields
+            .is_none_or(|fields| fields.contains(&"warnings"));
+        if !warnings.is_empty() && includes_warnings {
             let warnings = warnings.into_iter().map(serde_json::Value::String);
             match stored
                 .get_mut("warnings")
@@ -144,6 +160,7 @@ pub fn emit_install_json(json: &serde_json::Value) {
         let mut json = json.clone();
         super::lockfile_libc::attach_to_report(&mut json);
         lpm_cli_ui::oidc_warnings::attach_spent_by_the_firewall_warning(&mut json);
+        attach_security_warnings(&mut json);
         println!("{}", serde_json::to_string_pretty(&json).unwrap());
     }
 }
@@ -236,5 +253,59 @@ mod tests {
 
         let captured = take(&capture).expect("full report captured");
         assert_eq!(captured["packages"][0]["name"], "react");
+    }
+
+    #[test]
+    fn captured_install_envelopes_leave_pending_security_warnings_for_final_report() {
+        let _env_lock = lpm_cli_test_support::test_env::lock_env();
+        let _ = crate::security_approval::take_security_warnings();
+        crate::security_approval::record_security_warning(
+            "typosquat_env_invalid",
+            "ignoring invalid LPM_TYPOSQUAT_GUARD value `maybe-typo` (typosquat_env_invalid)"
+                .to_string(),
+            true,
+        );
+
+        let discarded = new_capture();
+        let kept = new_summary_capture(&["count", "warnings"]);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let ((), ()) = tokio::join!(
+                scope(Arc::clone(&discarded), async {
+                    emit_install_json(&serde_json::json!({ "count": 1 }));
+                }),
+                scope(Arc::clone(&kept), async {
+                    emit_install_json(&serde_json::json!({ "count": 2 }));
+                }),
+            );
+        });
+
+        assert!(
+            take(&discarded).unwrap().get("warnings").is_none(),
+            "discarded capture must not steal process-wide security warnings"
+        );
+        assert!(
+            take(&kept).unwrap().get("warnings").is_none(),
+            "intermediate summary capture must not steal process-wide security warnings"
+        );
+
+        let mut final_report = serde_json::json!({ "success": true, "recursive": true });
+        attach_security_warnings(&mut final_report);
+        let warnings = final_report["warnings"]
+            .as_array()
+            .expect("final report must receive pending security warnings");
+        assert_eq!(warnings.len(), 1, "warning must appear exactly once");
+        assert!(
+            warnings[0]
+                .as_str()
+                .is_some_and(|text| text.contains("typosquat_env_invalid"))
+        );
+        assert!(
+            crate::security_approval::take_security_warnings().is_empty(),
+            "final report attachment must drain pending security warnings"
+        );
     }
 }

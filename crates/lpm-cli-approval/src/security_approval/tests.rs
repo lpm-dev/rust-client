@@ -246,7 +246,7 @@ fn a_managed_socket_dev_firewall_policy_holds_the_firewall_on() {
             "lpm config set socket.firewall false",
         )
         .unwrap_err();
-        assert_eq!(error.error_code(), "security_floor");
+        assert_eq!(error.error_code(), "managed_policy_denied");
         assert!(error.to_string().contains("socket.firewall"), "{error}");
     });
 }
@@ -367,7 +367,7 @@ fn managed_trust_policy_holds_no_downgrade_and_refuses_weakening() {
             "lpm config set trust-policy off",
         )
         .unwrap_err();
-        assert_eq!(error.error_code(), "security_floor");
+        assert_eq!(error.error_code(), "managed_policy_denied");
         assert!(error.to_string().contains("trust-policy"), "{error}");
     });
 }
@@ -734,7 +734,7 @@ fn managed_trust_policy_without_ignore_after_blocks_local_ignore_after_weakening
             "lpm config trust-policy-ignore-after --set 60s",
         )
         .unwrap_err();
-        assert_eq!(err.error_code(), "security_floor");
+        assert_eq!(err.error_code(), "managed_policy_denied");
     });
 }
 
@@ -769,7 +769,7 @@ fn managed_trust_policy_clears_previously_approved_exclusions_at_runtime() {
             )
         })
         .unwrap_err();
-        assert_eq!(err.error_code(), "security_floor");
+        assert_eq!(err.error_code(), "managed_policy_denied");
     });
 }
 
@@ -817,7 +817,7 @@ fn managed_ignore_after_only_policy_names_ignore_after_key_in_error() {
             "lpm config trust-policy-ignore-after --set 1d",
         )
         .unwrap_err();
-        assert_eq!(err.error_code(), "security_floor");
+        assert_eq!(err.error_code(), "managed_policy_denied");
         assert!(
             err.to_string().contains("trust-policy-ignore-after-secs"),
             "expected error to name trust-policy-ignore-after-secs, got: {err}"
@@ -930,7 +930,7 @@ fn block_exotic_subdeps_defaults_enabled_requires_approval_to_disable_and_respec
             "lpm config exotic-subdeps --set false",
         )
         .unwrap_err();
-        assert_eq!(managed_err.error_code(), "security_floor");
+        assert_eq!(managed_err.error_code(), "managed_policy_denied");
     });
 }
 
@@ -995,7 +995,7 @@ fn managed_source_analysis_policy_blocks_persistent_disable() {
         )
         .unwrap_err();
 
-        assert_eq!(error.error_code(), "security_floor");
+        assert_eq!(error.error_code(), "managed_policy_denied");
         assert!(error.to_string().contains("install-time-source-analysis"));
     });
 }
@@ -1172,6 +1172,7 @@ fn lock_global_scopes_command_revokes_only_requested_scopes() {
                 ApprovalScope::TrustBulkApprove,
             ],
             DEFAULT_UNLOCK_TTL_SECS,
+            None,
             &[],
         );
         persist_unlock_grant(&grant).unwrap();
@@ -1250,8 +1251,10 @@ fn managed_policy_overrides_selected_floor_controls() {
         write_managed_policy(
             temp.path(),
             r#"
-script-policy = "allow"
-minimum-release-age-secs = "0"
+minimum-release-age-secs = "86400"
+
+[sandbox]
+mode = "strict"
 
 [policy]
 name = "ci"
@@ -1260,11 +1263,11 @@ source = "test"
         );
 
         let effective = load_effective_authorized_posture().unwrap();
-        assert_eq!(effective.posture.script_policy(), ScriptPolicy::Allow);
-        assert_eq!(effective.posture.minimum_release_age_secs(), 0);
+        assert_eq!(effective.posture.script_policy(), ScriptPolicy::Deny);
+        assert_eq!(effective.posture.minimum_release_age_secs(), 86_400);
         assert_eq!(
-            effective.sources.script_policy,
-            PostureSourceKind::ManagedPolicy
+            effective.posture.sandbox_mode(),
+            ResolvedSandboxMode::Strict
         );
         assert_eq!(
             effective.sources.minimum_release_age_secs,
@@ -1272,6 +1275,14 @@ source = "test"
         );
         assert_eq!(
             effective.sources.sandbox_mode,
+            PostureSourceKind::ManagedPolicy
+        );
+        assert_eq!(
+            effective.sources.script_policy,
+            PostureSourceKind::ApprovedStore
+        );
+        assert_eq!(
+            effective.sources.sigstore_verify,
             PostureSourceKind::ApprovedStore
         );
         assert_eq!(
@@ -1361,7 +1372,7 @@ mode = "enforce"
         )
         .unwrap_err();
 
-        assert_eq!(err.error_code(), "security_floor");
+        assert_eq!(err.error_code(), "managed_policy_denied");
     });
 }
 
@@ -1513,7 +1524,7 @@ script-policy = "deny"
             "lpm config scripts --set allow",
         )
         .unwrap_err();
-        assert_eq!(err.error_code(), "security_floor");
+        assert_eq!(err.error_code(), "managed_policy_denied");
         assert!(err.to_string().contains("managed security policy"));
     });
 }
@@ -2201,7 +2212,7 @@ fn runtime_cli_approval_respects_managed_policy_without_signed_state() {
         )
         .unwrap_err();
 
-        assert_eq!(err.error_code(), "security_floor");
+        assert_eq!(err.error_code(), "managed_policy_denied");
         assert!(!signing_secret_path().unwrap().exists());
     });
 }
@@ -2694,7 +2705,7 @@ mode = "enforce"
 
         let err = resolve_firewall(&config, &project).unwrap_err();
 
-        assert_eq!(err.error_code(), "security_floor");
+        assert_eq!(err.error_code(), "managed_policy_denied");
         assert!(err.to_string().contains("[firewall.npm.policies]"), "{err}");
     });
 }
@@ -2875,7 +2886,7 @@ mode = "enforce"
         })
         .unwrap_err();
 
-        assert_eq!(err.error_code(), "security_floor");
+        assert_eq!(err.error_code(), "managed_policy_denied");
         assert!(
             err.to_string()
                 .contains("[firewall.npm.policies].lpm_ai_confirmed_malware"),
@@ -3019,9 +3030,38 @@ mode = "enforce"
         })
         .unwrap_err();
 
-        assert_eq!(err.error_code(), "security_floor");
+        assert_eq!(err.error_code(), "managed_policy_denied");
         assert!(err.to_string().contains("[firewall].bypass"), "{err}");
         assert!(load_local_firewall_bypass_rules().unwrap().is_empty());
+
+        // Managed monitor still owns the firewall even when local approved posture is stricter (enforce).
+        authorize_persistent_npm_firewall_mode(
+            lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce,
+            true,
+            "lpm config firewall --set enforce",
+        )
+        .unwrap();
+        write_managed_policy(
+            temp.path(),
+            r#"
+[firewall]
+mode = "monitor"
+"#,
+        );
+        let status = load_security_status(None, true).unwrap();
+        assert!(
+            !status.firewall_bypass.local_rules_apply,
+            "managed monitor must still disable local firewall bypass rules under approved enforce"
+        );
+        let effective = load_effective_authorized_posture().unwrap();
+        let rules =
+            crate::firewall_bypass::FirewallBypassRules::for_command(&effective, None, true);
+        assert!(rules.managed_policy_path().is_some());
+        let err = with_test_native_auth_result("approve", || {
+            add_bypass(vec![bypass_rule("foldrun@32.8.2")], false)
+        })
+        .unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
     });
 }
 
@@ -3506,7 +3546,7 @@ fn forced_floor_names_one_action_that_passes_every_floor_an_editor_save_meets() 
                     .to_string();
 
             assert!(
-                message.contains("would loosen the `block` your approved posture holds"),
+                message.contains("would loosen the `block` LPM CLI enforces for it"),
                 "{message}"
             );
             assert!(
@@ -3804,6 +3844,7 @@ fn tightening_the_approved_profile_restores_defaults_without_approval() {
         without_test_native_auth(|| {
             tighten_persistent_npm_firewall_policies(
                 &lpm_common::NpmFirewallPolicyProfile::default(),
+                true,
             )
         })
         .unwrap();
@@ -3831,6 +3872,7 @@ fn an_unlock_whose_native_approval_backend_fails_reports_native_approval() {
                 &[ApprovalScope::CooldownBypass],
                 UnlockTtl::from_secs(600).unwrap(),
                 false,
+                None,
                 &[],
             )
         })
@@ -3855,6 +3897,7 @@ fn a_floor_edit_unlock_does_not_stand_in_for_firewall_bypass_approval() {
                 &[ApprovalScope::FloorEdit],
                 UnlockTtl::from_secs(600).unwrap(),
                 false,
+                None,
                 &[],
             )
         })
@@ -4541,6 +4584,7 @@ fn auto_switch_enforces_minimum_security_floor_and_requires_explicit_downgrade_u
             ApprovalScope::default_unlock_scopes(),
             UnlockTtl::from_secs(600).unwrap(),
             false,
+            None,
             &[],
         )
         .unwrap();
@@ -4555,6 +4599,7 @@ fn auto_switch_enforces_minimum_security_floor_and_requires_explicit_downgrade_u
             &[ApprovalScope::PackageManagerDowngrade],
             UnlockTtl::from_secs(600).unwrap(),
             false,
+            None,
             &[],
         )
         .unwrap();
@@ -4609,6 +4654,7 @@ fn auto_switch_enforces_minimum_security_floor_and_requires_explicit_downgrade_u
             &[ApprovalScope::PackageManagerDowngrade],
             UnlockTtl::from_secs(600).unwrap(),
             false,
+            None,
             &[],
         )
         .unwrap_err();
@@ -4617,4 +4663,966 @@ fn auto_switch_enforces_minimum_security_floor_and_requires_explicit_downgrade_u
             "err={unlock_blocked}"
         );
     });
+}
+
+#[test]
+fn first_tightening_of_release_age_sandbox_and_typosquat_persists_signed_floor() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        let posture_path = approved_posture_path().unwrap();
+        assert!(!posture_path.exists());
+
+        authorize_persistent_release_age(86_400, true, "lpm config release-age --set 1d").unwrap();
+        authorize_persistent_sandbox_mode(
+            ResolvedSandboxMode::Strict,
+            true,
+            "lpm config sandbox --set strict",
+        )
+        .unwrap();
+        authorize_persistent_typosquat_guard(
+            lpm_cli_config::typosquat_config::TyposquatGuardSelection::On,
+            true,
+            "lpm config typosquat --set on",
+        )
+        .unwrap();
+
+        assert!(
+            posture_path.exists(),
+            "first tightening must persist approved-posture.json"
+        );
+        let loaded = load_authorized_posture().unwrap();
+        assert_eq!(loaded.minimum_release_age_secs(), 86_400);
+        assert_eq!(loaded.sandbox_mode(), ResolvedSandboxMode::Strict);
+        assert_eq!(
+            loaded.typosquat_guard(),
+            lpm_cli_config::typosquat_config::TyposquatGuardSelection::On
+        );
+
+        without_test_native_auth(|| {
+            let err = authorize_persistent_release_age(0, true, "lpm config release-age --set 0")
+                .unwrap_err();
+            assert_eq!(err.error_code(), "security_approval_required");
+
+            let err = authorize_persistent_sandbox_mode(
+                ResolvedSandboxMode::Default,
+                true,
+                "lpm config sandbox --set default",
+            )
+            .unwrap_err();
+            assert_eq!(err.error_code(), "security_approval_required");
+
+            let err = authorize_persistent_typosquat_guard(
+                lpm_cli_config::typosquat_config::TyposquatGuardSelection::Off,
+                true,
+                "lpm config typosquat --set off",
+            )
+            .unwrap_err();
+            assert_eq!(err.error_code(), "security_approval_required");
+        });
+    });
+}
+
+#[test]
+fn managed_policy_refusal_uses_managed_policy_denied_and_never_blames_force_security_floor() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "[sandbox]\nmode = \"strict\"\n");
+
+        let err = authorize_persistent_sandbox_mode(
+            ResolvedSandboxMode::Default,
+            true,
+            "lpm config sandbox --set default",
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("force-security-floor"),
+            "managed policy refusal must not mention force-security-floor: {rendered}"
+        );
+    });
+}
+
+#[test]
+fn managed_policy_unknown_keys_appear_in_security_status_warnings_with_suggestions() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(
+            temp.path(),
+            r#"
+minimum-release-age = 86400
+script_policy = "deny"
+
+[sandboxx]
+mode = "strict"
+"#,
+        );
+
+        let status = serde_json::to_value(load_security_status(None, true).unwrap()).unwrap();
+        let warnings = status["managed_policy"]["warnings"]
+            .as_array()
+            .expect("managed_policy.warnings must be present for unknown keys");
+        assert!(
+            warnings.len() >= 3,
+            "expected 3 warnings, got: {warnings:?}"
+        );
+
+        let find_warning = |key: &str| {
+            warnings
+                .iter()
+                .find(|w| w["key"] == key)
+                .unwrap_or_else(|| panic!("missing warning for key `{key}` in {warnings:?}"))
+        };
+        assert_eq!(
+            find_warning("minimum-release-age")["code"],
+            "managed_policy_unknown_key"
+        );
+        assert_eq!(
+            find_warning("minimum-release-age")["did_you_mean"],
+            "minimum-release-age-secs"
+        );
+        assert_eq!(
+            find_warning("script_policy")["did_you_mean"],
+            "script-policy"
+        );
+        assert_eq!(find_warning("sandboxx")["did_you_mean"], "sandbox");
+    });
+}
+
+#[test]
+fn managed_protection_disable_succeeds_when_policy_contains_unknown_keys() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(
+            temp.path(),
+            r#"
+minimum-release-age = 86400
+
+[firewall]
+mode = "enforce"
+"#,
+        );
+
+        let report = remove_managed_firewall_protection().unwrap();
+        assert_eq!(report.change, ManagedProtectionChange::Disabled);
+        assert!(!report.status.active);
+    });
+}
+
+#[test]
+fn unlock_prompt_context_names_action_packages_project_and_duration_with_verb_first() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("my-shop");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let project_msg = super::unlocks::build_unlock_prompt_messages(
+        "trust-bulk-approve",
+        UnlockTargetKind::Project,
+        Some(&project_dir),
+        &["widget".to_string()],
+        Some(600),
+    );
+    assert_eq!(
+        project_msg.native_prompt,
+        "Approve trust-bulk-approve for widget in my-shop for 10m?"
+    );
+    assert!(project_msg.terminal_warning.contains("trust-bulk-approve"));
+    assert!(project_msg.terminal_warning.contains("widget"));
+    assert!(project_msg.terminal_warning.contains("my-shop"));
+    assert!(project_msg.terminal_warning.contains("10m"));
+
+    let unscoped_global = super::unlocks::build_unlock_prompt_messages(
+        "trust-bulk-approve",
+        UnlockTargetKind::Global,
+        None,
+        &[],
+        Some(600),
+    );
+    assert_eq!(
+        unscoped_global.native_prompt,
+        "Approve trust-bulk-approve globally for any package for 10m?"
+    );
+
+    let sanitized = super::unlocks::build_unlock_prompt_messages(
+        "trust-bulk-approve",
+        UnlockTargetKind::Global,
+        None,
+        &["evil\n\tpkg".to_string()],
+        Some(600),
+    );
+    assert!(!sanitized.native_prompt.contains('\n'));
+    assert!(!sanitized.native_prompt.contains('\t'));
+
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        super::native_auth::macos_local_auth_reason(&project_msg.native_prompt),
+        "approve trust-bulk-approve for widget in my-shop for 10m"
+    );
+}
+
+#[test]
+fn unlock_prompt_strips_ansi_and_bidi_controls_and_lists_all_packages_in_terminal() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("my-shop");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let packages = vec![
+        "pkg-a".to_string(),
+        "pkg-b".to_string(),
+        "pkg-c".to_string(),
+        "\x1b[31mpkg-d\u{202E}evil\u{200B}\x1b[0m".to_string(),
+    ];
+    let msgs = super::unlocks::build_unlock_prompt_messages(
+        "cooldown-bypass",
+        UnlockTargetKind::Project,
+        Some(&project_dir),
+        &packages,
+        Some(600),
+    );
+    assert!(
+        !msgs.terminal_warning.contains('\x1b')
+            && !msgs.terminal_warning.contains('\u{202E}')
+            && !msgs.terminal_warning.contains('\u{200B}'),
+        "terminal warning must strip ANSI and BiDi/ZW controls: {}",
+        msgs.terminal_warning
+    );
+    assert!(
+        !msgs.native_prompt.contains('\x1b')
+            && !msgs.native_prompt.contains('\u{202E}')
+            && !msgs.native_prompt.contains('\u{200B}'),
+        "native prompt must strip ANSI and BiDi/ZW controls: {}",
+        msgs.native_prompt
+    );
+    assert!(
+        msgs.terminal_warning.contains("pkg-a")
+            && msgs.terminal_warning.contains("pkg-b")
+            && msgs.terminal_warning.contains("pkg-c")
+            && msgs.terminal_warning.contains("pkg-devil"),
+        "terminal warning must list every package: {}",
+        msgs.terminal_warning
+    );
+    assert!(
+        msgs.native_prompt.contains("(+1 more)"),
+        "native dialog prompt must stay concise: {}",
+        msgs.native_prompt
+    );
+}
+
+#[test]
+fn looser_managed_policy_never_weakens_stricter_approved_user_floor_in_effective_posture_or_runtime()
+ {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        let posture = AuthorizedPosture {
+            script_policy: "deny".to_string(),
+            minimum_release_age_secs: 7 * 86_400,
+            release_age_policy: "strict".to_string(),
+            sandbox_mode: "strict".to_string(),
+            sandbox_allow_degraded: false,
+            sigstore_verify: "deny".to_string(),
+            typosquat_guard: "on".to_string(),
+            firewall_mode: "enforce".to_string(),
+            install_time_source_analysis: true,
+            socket_firewall: true,
+            trust_policy: "no-downgrade".to_string(),
+            block_exotic_subdeps: true,
+            ..AuthorizedPosture::default()
+        };
+        persist_authorized_posture(&posture).unwrap();
+
+        write_managed_policy(
+            temp.path(),
+            r#"
+script-policy = "allow"
+minimum-release-age-secs = 86400
+release-age-policy = "direct"
+typosquat-guard = "off"
+install-time-source-analysis = false
+trust-policy = "off"
+block-exotic-subdeps = false
+
+[sandbox]
+mode = "none"
+allow-degraded = true
+
+[sigstore]
+verify = "off"
+
+[firewall]
+mode = "monitor"
+
+[socket]
+firewall = false
+"#,
+        );
+
+        let effective = load_effective_authorized_posture().unwrap();
+        assert_eq!(effective.posture.script_policy(), ScriptPolicy::Deny);
+        assert_eq!(effective.posture.minimum_release_age_secs(), 7 * 86_400);
+        assert_eq!(
+            effective.posture.release_age_policy(),
+            ReleaseAgePolicy::Strict
+        );
+        assert_eq!(
+            effective.posture.sandbox_mode(),
+            ResolvedSandboxMode::Strict
+        );
+        assert!(!effective.posture.sandbox_allow_degraded());
+        assert_eq!(effective.posture.sigstore_verify(), EnforceMode::Deny);
+        assert_eq!(
+            effective.posture.typosquat_guard(),
+            lpm_cli_config::typosquat_config::TyposquatGuardSelection::On
+        );
+        assert_eq!(
+            effective.posture.firewall_mode(),
+            lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce
+        );
+        assert!(effective.posture.install_time_source_analysis());
+        assert!(effective.posture.socket_firewall());
+        assert_eq!(
+            effective.posture.trust_policy(),
+            lpm_common::TrustPolicyMode::NoDowngrade
+        );
+        assert!(effective.posture.block_exotic_subdeps());
+
+        assert_eq!(
+            effective.sources.minimum_release_age_secs,
+            PostureSourceKind::ApprovedStore
+        );
+        assert_eq!(
+            effective.sources.sandbox_mode,
+            PostureSourceKind::ApprovedStore
+        );
+        assert_eq!(
+            effective.sources.firewall_mode,
+            PostureSourceKind::ApprovedStore
+        );
+
+        let intermediate_err = without_test_native_auth(|| {
+            authorize_persistent_release_age(2 * 86_400, true, "lpm config release-age --set 2d")
+        })
+        .unwrap_err();
+        assert_eq!(intermediate_err.error_code(), "security_approval_required");
+
+        let below_managed_err = without_test_native_auth(|| {
+            authorize_persistent_release_age(43_200, true, "lpm config release-age --set 12h")
+        })
+        .unwrap_err();
+        assert_eq!(below_managed_err.error_code(), "managed_policy_denied");
+    });
+}
+
+#[test]
+fn managed_policy_typosquat_allow_rejects_wildcard_and_flag_shaped_package_names() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        for bad_pkg in [
+            "*",
+            "--bad",
+            "-flag",
+            "BadCase",
+            ".hidden",
+            "_private",
+            "@acme/*",
+            "node_modules",
+            "favicon.ico",
+        ] {
+            write_managed_policy(
+                temp.path(),
+                &format!(
+                    r#"
+typosquat-guard = "on"
+
+[[typosquat.allow]]
+package = "{bad_pkg}"
+reason = "invalid package should be rejected"
+"#
+                ),
+            );
+
+            let err = load_effective_authorized_posture().unwrap_err();
+            assert!(
+                err.to_string().contains("valid exact npm package name"),
+                "`{bad_pkg}` must be rejected: {err}"
+            );
+        }
+    });
+}
+
+#[test]
+fn managed_policy_scope_denial_reports_real_enforced_value_and_allows_permissive_managed() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(
+            temp.path(),
+            r#"
+minimum-release-age-secs = 86400
+release-age-policy = "direct"
+
+[sandbox]
+mode = "strict"
+allow-degraded = true
+"#,
+        );
+
+        let err = unlock_global_scopes_command(
+            "sandbox-none",
+            &[ApprovalScope::SandboxNone],
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap_err();
+        let LpmError::ManagedPolicyDenied(ctx) = err else {
+            panic!("expected ManagedPolicyDenied, got {err:?}");
+        };
+        assert_eq!(ctx.control, "sandbox.mode");
+        assert_eq!(ctx.enforced, "strict");
+        assert_ne!(ctx.enforced, "managed");
+
+        let allow_degraded_grant = unlock_global_scopes_command(
+            "sandbox-allow-degraded",
+            &[ApprovalScope::SandboxAllowDegraded],
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            allow_degraded_grant.scopes,
+            vec![ApprovalScope::SandboxAllowDegraded]
+        );
+
+        let cooldown_window_grant = unlock_global_scopes_command(
+            "cooldown-window",
+            &[ApprovalScope::CooldownWindow],
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            cooldown_window_grant.scopes,
+            vec![ApprovalScope::CooldownWindow]
+        );
+    });
+}
+
+#[test]
+fn bounded_cooldown_bypass_unlock_allows_intermediate_age_and_rejects_lower_or_zero() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "minimum-release-age-secs = 86400\n");
+
+        let grant = unlock_scopes_command(
+            "cooldown-bypass",
+            &[ApprovalScope::CooldownBypass],
+            &project,
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            Some(2 * 86_400),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(grant.limits.min_release_age_secs, Some(2 * 86_400));
+
+        assert!(
+            has_active_project_unlock(
+                ApprovalScope::CooldownBypass,
+                &project,
+                Some(2 * 86_400),
+                &[]
+            )
+            .unwrap()
+        );
+        assert!(
+            !has_active_project_unlock(ApprovalScope::CooldownBypass, &project, Some(86_400), &[])
+                .unwrap()
+        );
+        assert!(
+            !has_active_project_unlock(ApprovalScope::CooldownBypass, &project, Some(0), &[])
+                .unwrap()
+        );
+        assert!(
+            !has_active_project_unlock(ApprovalScope::CooldownBypass, &project, None, &[]).unwrap()
+        );
+    });
+}
+
+#[test]
+fn managed_sigstore_warn_allows_user_approval_for_warn_and_denies_off_even_with_unlock() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        persist_authorized_posture(&AuthorizedPosture {
+            sigstore_verify: "deny".to_string(),
+            ..AuthorizedPosture::default()
+        })
+        .unwrap();
+        write_managed_policy(temp.path(), "[sigstore]\nverify = \"warn\"\n");
+
+        let warn_err = without_test_native_auth(|| {
+            ensure_runtime_sigstore_posture(
+                &project,
+                true,
+                EnforceMode::Warn,
+                lpm_common::EnforceModeSource::Env,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(warn_err.error_code(), "security_approval_required");
+
+        unlock_scopes_command(
+            "provenance-unverified",
+            &[ApprovalScope::ProvenanceUnverified],
+            &project,
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+
+        without_test_native_auth(|| {
+            ensure_runtime_sigstore_posture(
+                &project,
+                true,
+                EnforceMode::Warn,
+                lpm_common::EnforceModeSource::Env,
+            )
+        })
+        .unwrap();
+
+        let off_err = without_test_native_auth(|| {
+            ensure_runtime_sigstore_posture(
+                &project,
+                true,
+                EnforceMode::Off,
+                lpm_common::EnforceModeSource::Env,
+            )
+        })
+        .unwrap_err();
+        assert_eq!(off_err.error_code(), "managed_policy_denied");
+
+        let check_off_err = check_runtime_sigstore_posture(&project, EnforceMode::Off).unwrap_err();
+        assert_eq!(check_off_err.error_code(), "managed_policy_denied");
+    });
+}
+
+#[test]
+fn managed_firewall_monitor_allows_user_approval_for_monitor_and_denies_off_even_with_unlock() {
+    use lpm_cli_config::npm_firewall_config::NpmFirewallMode;
+
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        persist_authorized_posture(&AuthorizedPosture {
+            firewall_mode: "enforce".to_string(),
+            ..AuthorizedPosture::default()
+        })
+        .unwrap();
+        write_managed_policy(temp.path(), "[firewall]\nmode = \"monitor\"\n");
+
+        let monitor_err = without_test_native_auth(|| {
+            ensure_runtime_npm_firewall_config_authorized(&project, true, NpmFirewallMode::Monitor)
+        })
+        .unwrap_err();
+        assert_eq!(monitor_err.error_code(), "security_approval_required");
+
+        unlock_scopes_command(
+            "firewall-disable",
+            &[ApprovalScope::FirewallDisable],
+            &project,
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+
+        without_test_native_auth(|| {
+            ensure_runtime_npm_firewall_config_authorized(&project, true, NpmFirewallMode::Monitor)
+        })
+        .unwrap();
+
+        let off_err = without_test_native_auth(|| {
+            ensure_runtime_npm_firewall_config_authorized(&project, true, NpmFirewallMode::Off)
+        })
+        .unwrap_err();
+        assert_eq!(off_err.error_code(), "managed_policy_denied");
+    });
+}
+
+#[test]
+fn managed_strict_release_age_policy_with_active_user_cooldown_blocks_uncovered_persistent_exclusion()
+ {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        authorize_persistent_release_age(86_400, true, "lpm config release-age --set 1d").unwrap();
+        write_managed_policy(
+            temp.path(),
+            "release-age-policy = \"strict\"\nminimum-release-age-exclude = [\"@acme/*\"]\n",
+        );
+
+        let denied = without_test_native_auth(|| {
+            authorize_persistent_release_age_exclusion(
+                "evil-pkg",
+                true,
+                true,
+                "lpm config release-age-exclude add evil-pkg",
+            )
+        })
+        .unwrap_err();
+        assert_eq!(denied.error_code(), "managed_policy_denied");
+
+        with_test_native_auth_result("approve", || {
+            authorize_persistent_release_age_exclusion(
+                "@acme/ui",
+                true,
+                false,
+                "lpm config release-age-exclude add @acme/ui",
+            )
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn narrower_release_age_exclusion_is_recorded_without_prompting_and_survives_removing_broader_selector()
+ {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        persist_authorized_posture(&AuthorizedPosture {
+            minimum_release_age_secs: 86_400,
+            minimum_release_age_exclude: vec!["@acme/*".to_string()],
+            ..AuthorizedPosture::default()
+        })
+        .unwrap();
+
+        without_test_native_auth(|| {
+            authorize_persistent_release_age_exclusion(
+                "@acme/ui",
+                true,
+                true,
+                "lpm config release-age-exclude add @acme/ui",
+            )
+        })
+        .unwrap();
+
+        let stored = load_authorized_posture().unwrap();
+        assert!(
+            stored
+                .minimum_release_age_exclude
+                .contains(&"@acme/ui".to_string())
+        );
+
+        without_test_native_auth(|| {
+            authorize_persistent_release_age_exclusion(
+                "@acme/*",
+                false,
+                true,
+                "lpm config release-age-exclude remove @acme/*",
+            )
+        })
+        .unwrap();
+
+        let after_remove = load_authorized_posture().unwrap();
+        assert_eq!(
+            after_remove.minimum_release_age_exclude,
+            vec!["@acme/ui".to_string()]
+        );
+
+        // Removing an already-absent selector is a no-op.
+        without_test_native_auth(|| {
+            authorize_persistent_release_age_exclusion(
+                "not-present",
+                false,
+                true,
+                "lpm config release-age-exclude remove not-present",
+            )
+        })
+        .unwrap();
+    });
+}
+
+#[test]
+fn unrelated_posture_tightening_preserves_managed_trust_policy_ignore_after_while_approved_no_downgrade_keeps_strictest()
+ {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "trust-policy-ignore-after-secs = 2592000\n");
+
+        // Saving an unrelated setting creates approved-posture.json with default trust_policy = off.
+        authorize_persistent_release_age(3600, true, "lpm config release-age --set 1h").unwrap();
+        let effective = load_effective_authorized_posture().unwrap();
+        assert_eq!(
+            effective.posture.trust_policy_ignore_after_secs(),
+            Some(2_592_000)
+        );
+        assert_eq!(
+            effective.sources.trust_policy_ignore_after_secs,
+            PostureSourceKind::ManagedPolicy
+        );
+
+        // Explicitly approving trust-policy = no-downgrade with None (strictest) keeps None.
+        authorize_persistent_trust_policy(
+            lpm_common::TrustPolicyMode::NoDowngrade,
+            None,
+            true,
+            "lpm config trust-policy --set no-downgrade",
+        )
+        .unwrap();
+        let stricter = load_effective_authorized_posture().unwrap();
+        assert_eq!(stricter.posture.trust_policy_ignore_after_secs(), None);
+        assert_eq!(
+            stricter.sources.trust_policy_ignore_after_secs,
+            PostureSourceKind::ApprovedStore
+        );
+
+        // An explicit stricter approved window (60d) stays enforced even when trust_policy = off
+        // and the managed policy specifies a looser window (30d).
+        persist_authorized_posture(&AuthorizedPosture {
+            trust_policy: "off".to_string(),
+            trust_policy_ignore_after_secs: Some(60 * 86_400),
+            ..AuthorizedPosture::default()
+        })
+        .unwrap();
+        let explicit_stricter = load_effective_authorized_posture().unwrap();
+        assert_eq!(
+            explicit_stricter.posture.trust_policy_ignore_after_secs(),
+            Some(60 * 86_400)
+        );
+        assert_eq!(
+            explicit_stricter.sources.trust_policy_ignore_after_secs,
+            PostureSourceKind::ApprovedStore
+        );
+    });
+}
+
+#[test]
+fn cooldown_bypass_unlock_prompts_display_bounded_and_unrestricted_minimum_release_age() {
+    let temp = tempdir().unwrap();
+    let project_dir = temp.path().join("my-shop");
+    std::fs::create_dir_all(&project_dir).unwrap();
+
+    let bounded = super::unlocks::build_unlock_prompt_messages_with_min_age(
+        "cooldown-bypass",
+        UnlockTargetKind::Project,
+        Some(&project_dir),
+        &[],
+        Some(600),
+        true,
+        Some(2 * 86_400),
+    );
+    let unrestricted = super::unlocks::build_unlock_prompt_messages_with_min_age(
+        "cooldown-bypass",
+        UnlockTargetKind::Project,
+        Some(&project_dir),
+        &[],
+        Some(600),
+        true,
+        None,
+    );
+
+    assert_ne!(bounded.terminal_warning, unrestricted.terminal_warning);
+    assert_ne!(bounded.native_prompt, unrestricted.native_prompt);
+    assert!(
+        bounded.terminal_warning.contains("min release age 2d")
+            && bounded.native_prompt.contains("min release age 2d"),
+        "bounded prompt must show approved minimum age: {bounded:?}"
+    );
+    assert!(
+        unrestricted.terminal_warning.contains("0s / unrestricted")
+            && unrestricted.native_prompt.contains("0s / unrestricted"),
+        "unrestricted prompt must clearly distinguish 0s / unrestricted: {unrestricted:?}"
+    );
+}
+
+#[test]
+fn pending_security_warnings_are_shared_across_threads() {
+    let _env_lock = lpm_cli_test_support::test_env::lock_env();
+    let _ = super::take_security_warnings();
+    std::thread::spawn(|| {
+        super::record_security_warning(
+            "cross_thread_warning",
+            "recorded on worker thread".to_string(),
+            true,
+        );
+    })
+    .join()
+    .unwrap();
+    let drained = super::take_security_warnings();
+    assert!(
+        drained
+            .iter()
+            .any(|warning| warning.code == "cross_thread_warning"),
+        "expected cross-thread warning to be drained: {drained:?}"
+    );
+}
+
+#[test]
+fn managed_sigstore_warn_blocks_cli_skip_and_drift_waivers_even_with_provenance_unlock() {
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        persist_authorized_posture(&AuthorizedPosture {
+            sigstore_verify: "deny".to_string(),
+            ..AuthorizedPosture::default()
+        })
+        .unwrap();
+        write_managed_policy(temp.path(), "[sigstore]\nverify = \"warn\"\n");
+
+        let skip_before = without_test_native_auth(|| {
+            ensure_runtime_sigstore_skip_authorized(&project, true, &[])
+        })
+        .unwrap_err();
+        assert_eq!(skip_before.error_code(), "managed_policy_denied");
+
+        let drift_before = without_test_native_auth(|| {
+            ensure_project_unlock(
+                ApprovalScope::ProvenanceIgnoreDrift,
+                &project,
+                true,
+                ApprovalSource::CliFlag,
+                "waive provenance drift",
+                None,
+                &[],
+            )
+        })
+        .unwrap_err();
+        assert_eq!(drift_before.error_code(), "managed_policy_denied");
+
+        unlock_scopes_command(
+            "provenance-unverified",
+            &[ApprovalScope::ProvenanceUnverified],
+            &project,
+            UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+
+        without_test_native_auth(|| {
+            ensure_runtime_sigstore_posture(
+                &project,
+                true,
+                EnforceMode::Warn,
+                lpm_common::EnforceModeSource::Env,
+            )
+        })
+        .unwrap();
+
+        let skip_after = without_test_native_auth(|| {
+            ensure_runtime_sigstore_skip_authorized(&project, true, &["demo".to_string()])
+        })
+        .unwrap_err();
+        assert_eq!(skip_after.error_code(), "managed_policy_denied");
+
+        let drift_after = without_test_native_auth(|| {
+            ensure_project_unlock(
+                ApprovalScope::ProvenanceIgnoreDrift,
+                &project,
+                true,
+                ApprovalSource::CliFlag,
+                "waive provenance drift",
+                None,
+                &[],
+            )
+        })
+        .unwrap_err();
+        assert_eq!(drift_after.error_code(), "managed_policy_denied");
+    });
+}
+
+#[test]
+fn managed_firewall_monitor_with_matching_policy_profile_requires_user_approval_instead_of_managed_denial()
+ {
+    use lpm_cli_config::npm_firewall_config::NpmFirewallMode;
+    use lpm_common::{NpmFirewallPolicyAction, NpmFirewallPolicyProfile};
+
+    let temp = tempdir().unwrap();
+    let project = temp.path().join("app");
+    std::fs::create_dir_all(&project).unwrap();
+    with_test_env(temp.path(), || {
+        persist_authorized_posture(&AuthorizedPosture {
+            firewall_mode: "monitor".to_string(),
+            firewall_policies: std::collections::BTreeMap::from([(
+                "lpm_ai_telemetry".to_string(),
+                "warn".to_string(),
+            )]),
+            ..AuthorizedPosture::default()
+        })
+        .unwrap();
+        write_managed_policy(
+            temp.path(),
+            "[firewall]\nmode = \"monitor\"\n[firewall.npm.policies]\nlpm_ai_telemetry = \"allow\"\n",
+        );
+        let effective = load_effective_authorized_posture().unwrap();
+        let mode_request = lpm_cli_config::npm_firewall_config::NpmFirewallModeRequest::from_env(
+            NpmFirewallMode::Monitor,
+        );
+        let requested_profile = NpmFirewallPolicyProfile {
+            lpm_ai_telemetry: NpmFirewallPolicyAction::Allow,
+            ..NpmFirewallPolicyProfile::default()
+        };
+
+        let err = without_test_native_auth(|| {
+            ensure_runtime_npm_firewall_config_authorized_with_effective(
+                &effective,
+                &project,
+                true,
+                Some(mode_request),
+                Some(&requested_profile),
+            )
+        })
+        .unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+    });
+}
+
+#[test]
+fn unsigned_tightening_posture_persist_records_security_floor_unsigned_when_no_store_exists() {
+    let temp = tempdir().unwrap();
+    let policy_path = temp.path().join("managed-security-policy.toml");
+    std::fs::write(&policy_path, "allow-file-key-storage = false\n").unwrap();
+    let lpm_home = temp.path().join("lpm-home");
+    std::fs::create_dir_all(&lpm_home).unwrap();
+
+    let _env = lpm_cli_test_support::test_env::ScopedEnv::update([
+        ("LPM_HOME", Some(lpm_home.as_os_str().to_owned())),
+        (SECURITY_DIR_ENV, Some(temp.path().as_os_str().to_owned())),
+        (
+            SECURITY_POLICY_PATH_ENV,
+            Some(policy_path.as_os_str().to_owned()),
+        ),
+        (TEST_SECRET_ENV, None),
+        ("LPM_FORCE_FILE_VAULT", None),
+        ("LPM_KEY_STORAGE", Some(std::ffi::OsString::from("file"))),
+    ]);
+
+    let _ = super::take_security_warnings();
+    super::posture::persist_authorized_posture_for_tightening(
+        &AuthorizedPosture {
+            minimum_release_age_secs: 86_400,
+            ..AuthorizedPosture::default()
+        },
+        true,
+    )
+    .unwrap();
+    let warnings = super::take_security_warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| warning.code == "security_floor_unsigned"),
+        "expected security_floor_unsigned warning when no approved store file exists yet: {warnings:?}"
+    );
 }

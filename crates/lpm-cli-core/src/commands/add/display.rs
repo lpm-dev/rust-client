@@ -37,6 +37,11 @@ pub(super) fn print_dry_run(
             crate::output::stdout_json_error(error, "failed to serialize add dry-run output")
         };
         warnings.extend(crate::oidc::take_spent_by_the_firewall_warning_for_document());
+        warnings.extend(
+            crate::security_approval::take_security_warnings()
+                .into_iter()
+                .map(|warning| warning.message),
+        );
         let document = DryRunDocument {
             root: &root,
             warnings,
@@ -49,6 +54,7 @@ pub(super) fn print_dry_run(
             .and_then(|()| stdout.flush())
             .map_err(crate::output::stdout_io_error)?;
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         eprintln!("\n  Dry run -- no project files will be modified.\n");
         for package in std::iter::once(&root).chain(root.source_dependencies.iter()) {
             eprintln!(
@@ -107,6 +113,11 @@ pub(super) fn print_multi_dry_run(
             crate::output::json_output_error(error, "failed to serialize add dry-run output")
         };
         warnings.extend(crate::oidc::take_spent_by_the_firewall_warning_for_document());
+        warnings.extend(
+            crate::security_approval::take_security_warnings()
+                .into_iter()
+                .map(|warning| warning.message),
+        );
         let document = MultiDryRunDocument {
             success: true,
             dry_run: true,
@@ -118,6 +129,7 @@ pub(super) fn print_multi_dry_run(
         serde_json::to_writer_pretty(&mut stdout, &document).map_err(failed)?;
         stdout.write_all(b"\n")?;
     } else if !packages.is_empty() {
+        let _ = crate::security_approval::take_security_warnings();
         eprintln!("\n  Dry run -- no project files will be modified.\n");
         for root in packages.iter() {
             for package in std::iter::once(root).chain(root.source_dependencies.iter()) {

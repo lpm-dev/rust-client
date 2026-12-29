@@ -95,6 +95,171 @@ enum Versions {
     Locked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExclusionSource<'a> {
+    CliFlag,
+    Project,
+    WorkspaceRoot(&'a Path),
+    GlobalConfig,
+}
+
+fn managed_cooldown_denied(
+    effective: &crate::security_approval::EffectiveAuthorizedPosture,
+    control: &str,
+    enforced: String,
+    requested: String,
+    message: String,
+    source: &str,
+) -> LpmError {
+    let policy_path = effective
+        .managed_policy
+        .as_ref()
+        .map_or("managed-policy", |policy| policy.path.as_str());
+    crate::security_approval::managed_policy_denied_error(
+        policy_path,
+        control,
+        enforced,
+        requested,
+        message,
+        Some(source.to_string()),
+    )
+}
+
+fn managed_cooldown_is_active(
+    effective: &crate::security_approval::EffectiveAuthorizedPosture,
+    effective_age_secs: u64,
+) -> bool {
+    effective
+        .managed_floors
+        .cooldown_is_active(effective_age_secs)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorize_release_age_exclusions(
+    effective: &crate::security_approval::EffectiveAuthorizedPosture,
+    project_dir: &Path,
+    json_output: bool,
+    source: ExclusionSource<'_>,
+    exclusions: &[String],
+    age_applies: bool,
+    managed_cooldown_active: bool,
+    user_cooldown_floor_secs: u64,
+    effective_cooldown_without_cli_secs: u64,
+) -> Result<(), LpmError> {
+    if exclusions.is_empty() || !age_applies {
+        return Ok(());
+    }
+
+    if managed_cooldown_active {
+        let disallowed: Vec<String> = exclusions
+            .iter()
+            .filter(|selector| {
+                !lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                    selector,
+                    &effective.managed_floors.minimum_release_age_exclude,
+                )
+            })
+            .cloned()
+            .collect();
+        if !disallowed.is_empty() {
+            let source_label = match source {
+                ExclusionSource::CliFlag => "--min-release-age-exclude",
+                ExclusionSource::Project => "package.json",
+                ExclusionSource::WorkspaceRoot(_) => "workspace root package.json",
+                ExclusionSource::GlobalConfig => "~/.lpm/config.toml",
+            };
+            let enforced = effective
+                .managed_floors
+                .minimum_release_age_secs
+                .map_or_else(|| "strict".to_string(), |secs| format!("{secs}s"));
+            return Err(managed_cooldown_denied(
+                effective,
+                lpm_cli_config::release_age_config::GLOBAL_EXCLUDE_KEY,
+                enforced,
+                disallowed.join(", "),
+                format!(
+                    "managed security policy controls release-age cooldown and does not allow excluding {} from {source_label}.",
+                    disallowed.join(", "),
+                ),
+                source_label,
+            ));
+        }
+        return Ok(());
+    }
+
+    let approved_excludes = &effective.approved_posture.minimum_release_age_exclude;
+    let unauthorized: Vec<String> = exclusions
+        .iter()
+        .filter(|selector| {
+            !lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                selector,
+                approved_excludes,
+            )
+        })
+        .cloned()
+        .collect();
+    if unauthorized.is_empty() {
+        return Ok(());
+    }
+
+    match source {
+        ExclusionSource::GlobalConfig => crate::security_approval::ensure_project_unlock(
+            crate::security_approval::ApprovalScope::CooldownBypass,
+            project_dir,
+            json_output,
+            crate::security_approval::ApprovalSource::GlobalConfig,
+            "The persisted global release-age exclusion list bypasses the approved cooldown for matching packages.",
+            Some(0),
+            &unauthorized,
+        ),
+        ExclusionSource::Project => {
+            if user_cooldown_floor_secs == 0 {
+                return Ok(());
+            }
+            crate::security_approval::ensure_project_unlock(
+                crate::security_approval::ApprovalScope::CooldownBypass,
+                project_dir,
+                json_output,
+                crate::security_approval::ApprovalSource::ProjectConfig,
+                "package.json excludes matching packages from the active user release-age cooldown.",
+                Some(0),
+                &unauthorized,
+            )
+        }
+        ExclusionSource::WorkspaceRoot(root) => {
+            if user_cooldown_floor_secs == 0 {
+                return Ok(());
+            }
+            crate::security_approval::ensure_project_unlock(
+                crate::security_approval::ApprovalScope::CooldownBypass,
+                project_dir,
+                json_output,
+                crate::security_approval::ApprovalSource::ProjectConfig,
+                &format!(
+                    "workspace root package.json at {} excludes matching packages from the active user release-age cooldown.",
+                    root.display()
+                ),
+                Some(0),
+                &unauthorized,
+            )
+        }
+        ExclusionSource::CliFlag => {
+            if effective_cooldown_without_cli_secs == 0 {
+                return Ok(());
+            }
+            crate::security_approval::ensure_project_unlock(
+                crate::security_approval::ApprovalScope::CooldownBypass,
+                project_dir,
+                json_output,
+                crate::security_approval::ApprovalSource::CliFlag,
+                "This install request excludes matching packages from the active release-age cooldown.",
+                Some(0),
+                &unauthorized,
+            )
+        }
+    }
+}
+
 impl ReleaseAgeResolver {
     /// Walk the precedence chain and return the effective seconds value.
     ///
@@ -180,13 +345,27 @@ impl ReleaseAgeResolver {
         cli_exclude: &[String],
         json_output: bool,
     ) -> Result<ReleaseAgeConfig, LpmError> {
+        use crate::security_approval::{AuthorityDecision, AuthorityFloors, ReleaseAgeSecs};
+
         let effective_authorized = crate::security_approval::load_effective_authorized_posture()?;
-        let authorized_floor = effective_authorized.posture.minimum_release_age_secs();
-        let authorized_policy = effective_authorized.posture.release_age_policy();
+        if let Some(policy) = effective_authorized.managed_policy.as_ref() {
+            crate::security_approval::emit_managed_policy_warnings_once(policy, json_output);
+        }
+        let managed_age = effective_authorized
+            .managed_floors
+            .minimum_release_age_secs
+            .map(ReleaseAgeSecs);
+        let approved_age = ReleaseAgeSecs(
+            effective_authorized
+                .approved_posture
+                .minimum_release_age_secs(),
+        );
+        let managed_policy = effective_authorized.managed_floors.release_age_policy;
+        let approved_policy = effective_authorized.approved_posture.release_age_policy();
         let force_security_floor = crate::security_floor::force_security_floor_enabled(global);
         let floor = crate::security_floor::current_release_age_floor_secs(global);
         let policy_floor = crate::security_floor::current_release_age_policy_floor(global);
-        let mut minimum_release_age_exclude =
+        let validated_cli_excludes =
             validate_release_age_excludes("--min-release-age-exclude", cli_exclude)?;
 
         let package_config = match package {
@@ -200,51 +379,26 @@ impl ReleaseAgeResolver {
                 None => (None, PackageReleaseAgeConfig::default()),
             };
         let inherits_root_age = package_config.minimum_release_age_secs.is_none();
-        extend_unique_excludes(
-            &mut minimum_release_age_exclude,
-            package_config.minimum_release_age_exclude,
-        );
-        if inherits_root_age
-            && !workspace_root_age_config
-                .minimum_release_age_exclude
-                .is_empty()
-        {
-            ensure_inherited_workspace_excludes_authorized(
-                &effective_authorized,
-                project_dir,
-                workspace_root_dir.as_deref().unwrap_or(project_dir),
-                json_output,
-                &workspace_root_age_config.minimum_release_age_exclude,
-            )?;
-            extend_unique_excludes(
-                &mut minimum_release_age_exclude,
-                workspace_root_age_config.minimum_release_age_exclude,
-            );
-        }
+
         let global_release_age_config = match global_config_path() {
-            Some(path) => match parse_global_release_age_config_from_table(&path, global.table()) {
-                Ok(mut config) => {
-                    ensure_global_release_age_excludes_authorized(
-                        &effective_authorized,
-                        project_dir,
-                        json_output,
-                        &config.minimum_release_age_exclude,
-                    )?;
-                    extend_unique_excludes(
-                        &mut minimum_release_age_exclude,
-                        std::mem::take(&mut config.minimum_release_age_exclude),
-                    );
-                    Ok(Some(config))
-                }
-                Err(err) => Err(err),
-            },
-            None => Ok(None),
+            Some(path) => Some(parse_global_release_age_config_from_table(
+                &path,
+                global.table(),
+            )?),
+            None => None,
         };
+        let global_age = global_release_age_config
+            .as_ref()
+            .and_then(|config| config.minimum_release_age_secs);
         let global_policy = global_release_age_config
             .as_ref()
-            .ok()
-            .and_then(|config| config.as_ref())
             .and_then(|config| config.minimum_release_age_policy);
+
+        let policy_floors = if force_security_floor {
+            AuthorityFloors::with_explicit_floors(managed_policy, approved_policy)
+        } else {
+            AuthorityFloors::new(managed_policy, approved_policy, global_policy)
+        };
         let (requested_policy, policy_source) =
             if let Some(policy) = package_config.minimum_release_age_policy {
                 (policy, ReleaseAgePolicySource::Project)
@@ -259,17 +413,142 @@ impl ReleaseAgeResolver {
             } else if let Some(policy) = global_policy {
                 (policy, ReleaseAgePolicySource::Global)
             } else {
-                (ReleaseAgePolicy::default(), ReleaseAgePolicySource::Default)
+                (
+                    policy_floors.effective_floor(),
+                    ReleaseAgePolicySource::Default,
+                )
             };
         let effective_policy = enforce_release_age_policy_posture(
+            &effective_authorized,
             project_dir,
             json_output,
             force_security_floor,
             requested_policy,
             policy_source,
-            authorized_policy,
+            policy_floors,
+            approved_policy,
             policy_floor,
         )?;
+
+        let age_floors = if force_security_floor {
+            AuthorityFloors::with_explicit_floors(managed_age, approved_age)
+        } else {
+            AuthorityFloors::new(managed_age, approved_age, global_age.map(ReleaseAgeSecs))
+        };
+        let user_age_floor_secs = global_age.map_or(approved_age.0, |g| approved_age.0.max(g));
+        let effective_age_floor_secs =
+            managed_age.map_or(user_age_floor_secs, |m| m.0.max(user_age_floor_secs));
+
+        let project_age = package_config
+            .minimum_release_age_secs
+            .map(|secs| (secs, None))
+            .or_else(|| {
+                workspace_root_age_config
+                    .minimum_release_age_secs
+                    .map(|secs| (secs, workspace_root_dir.as_deref()))
+            });
+        let baseline_without_cli_secs = match project_age {
+            Some((secs, _)) if secs >= effective_age_floor_secs => secs,
+            _ => effective_age_floor_secs,
+        };
+
+        let age_applies = matches!(versions, Versions::ToPick) || effective_policy.is_strict();
+        // npm and pnpm don't hold back a version the lockfile has, so only
+        // read their fallback settings when no LPM setting specifies an age
+        // and the resolved age policy would actually apply.
+        let package_manager_age = if cli_override.is_none() && age_applies {
+            effective_package_manager_fallback_age(
+                project_dir,
+                workspace_root_dir.as_deref(),
+                project_age.is_some() || global_age.is_some(),
+                effective_age_floor_secs,
+                json_output,
+            )
+        } else {
+            None
+        };
+        let active_age_for_managed = baseline_without_cli_secs
+            .max(cli_override.unwrap_or(0))
+            .max(package_manager_age.as_ref().map_or(0, |age| age.secs));
+        let managed_cooldown_active =
+            managed_cooldown_is_active(&effective_authorized, active_age_for_managed);
+
+        let mut minimum_release_age_exclude = effective_authorized
+            .managed_floors
+            .minimum_release_age_exclude
+            .clone();
+
+        authorize_release_age_exclusions(
+            &effective_authorized,
+            project_dir,
+            json_output,
+            ExclusionSource::Project,
+            &package_config.minimum_release_age_exclude,
+            age_applies,
+            managed_cooldown_active,
+            user_age_floor_secs,
+            baseline_without_cli_secs,
+        )?;
+        extend_unique_excludes(
+            &mut minimum_release_age_exclude,
+            package_config.minimum_release_age_exclude,
+        );
+
+        if inherits_root_age
+            && !workspace_root_age_config
+                .minimum_release_age_exclude
+                .is_empty()
+        {
+            authorize_release_age_exclusions(
+                &effective_authorized,
+                project_dir,
+                json_output,
+                ExclusionSource::WorkspaceRoot(
+                    workspace_root_dir.as_deref().unwrap_or(project_dir),
+                ),
+                &workspace_root_age_config.minimum_release_age_exclude,
+                age_applies,
+                managed_cooldown_active,
+                user_age_floor_secs,
+                baseline_without_cli_secs,
+            )?;
+            extend_unique_excludes(
+                &mut minimum_release_age_exclude,
+                workspace_root_age_config.minimum_release_age_exclude,
+            );
+        }
+
+        if let Some(ref global_cfg) = global_release_age_config {
+            authorize_release_age_exclusions(
+                &effective_authorized,
+                project_dir,
+                json_output,
+                ExclusionSource::GlobalConfig,
+                &global_cfg.minimum_release_age_exclude,
+                age_applies,
+                managed_cooldown_active,
+                user_age_floor_secs,
+                baseline_without_cli_secs,
+            )?;
+            extend_unique_excludes(
+                &mut minimum_release_age_exclude,
+                global_cfg.minimum_release_age_exclude.clone(),
+            );
+        }
+
+        authorize_release_age_exclusions(
+            &effective_authorized,
+            project_dir,
+            json_output,
+            ExclusionSource::CliFlag,
+            &validated_cli_excludes,
+            age_applies,
+            managed_cooldown_active,
+            user_age_floor_secs,
+            baseline_without_cli_secs,
+        )?;
+        extend_unique_excludes(&mut minimum_release_age_exclude, validated_cli_excludes);
+
         let config = |secs, minimum_release_age_exclude| ReleaseAgeConfig {
             minimum_release_age_secs: secs,
             minimum_release_age_exclude,
@@ -280,21 +559,26 @@ impl ReleaseAgeResolver {
         };
 
         if let Some(secs) = cli_override {
-            if secs < authorized_floor {
-                crate::security_approval::ensure_project_unlock(
-                    crate::security_approval::ApprovalScope::CooldownBypass,
-                    project_dir,
-                    json_output,
-                    crate::security_approval::ApprovalSource::CliFlag,
-                    &format!(
-                        "This install request lowers minimum release age to {secs}s for this project."
+            if let Some(managed) = managed_age
+                && secs < managed.0
+            {
+                return Err(managed_cooldown_denied(
+                    &effective_authorized,
+                    GLOBAL_KEY,
+                    format!("{}s", managed.0),
+                    format!("{secs}s"),
+                    format!(
+                        "managed security policy keeps `{GLOBAL_KEY}` at {}s; `--min-release-age={secs}` cannot weaken it.",
+                        managed.0,
                     ),
-                    Some(secs),
-                    &[],
-                )?;
-                return Ok(config(secs, minimum_release_age_exclude));
+                    "--min-release-age",
+                ));
             }
-            if force_security_floor && secs < floor {
+            if force_security_floor
+                && secs < floor
+                && secs >= approved_age.0
+                && floor >= project_age.map_or(0, |(project_secs, _)| project_secs)
+            {
                 crate::security_floor::record_suppression(
                     crate::security_floor::SuppressionRecord::new(
                         crate::security_floor::GuardedControl::CooldownWindow,
@@ -306,38 +590,80 @@ impl ReleaseAgeResolver {
                 );
                 return Ok(config(floor, minimum_release_age_exclude));
             }
+            let cli_floors = AuthorityFloors::with_explicit_floors(
+                managed_age,
+                ReleaseAgeSecs(if force_security_floor {
+                    approved_age
+                        .0
+                        .max(project_age.map_or(0, |(project_secs, _)| project_secs))
+                } else {
+                    baseline_without_cli_secs
+                }),
+            );
+            match cli_floors.evaluate(Some(ReleaseAgeSecs(secs))) {
+                AuthorityDecision::ManagedDenied { .. } => unreachable!("handled above"),
+                AuthorityDecision::NeedsUserApproval { .. } => {
+                    crate::security_approval::ensure_project_unlock(
+                        crate::security_approval::ApprovalScope::CooldownBypass,
+                        project_dir,
+                        json_output,
+                        crate::security_approval::ApprovalSource::CliFlag,
+                        &format!(
+                            "This install request lowers minimum release age to {secs}s for this project."
+                        ),
+                        Some(secs),
+                        &[],
+                    )?;
+                    return Ok(config(secs, minimum_release_age_exclude));
+                }
+                AuthorityDecision::Allow(_) => {}
+            }
             return Ok(config(secs, minimum_release_age_exclude));
         }
-        let project_age = package_config
-            .minimum_release_age_secs
-            .map(|secs| (secs, None))
-            .or_else(|| {
-                workspace_root_age_config
-                    .minimum_release_age_secs
-                    .map(|secs| (secs, workspace_root_dir.as_deref()))
-            });
+
         if let Some((secs, inherited_from_root)) = project_age {
-            if secs < authorized_floor {
-                let reason = match inherited_from_root {
-                    Some(root) => format!(
-                        "workspace root package.json at {} requests a lower minimum release age than this machine has approved.",
-                        root.display()
-                    ),
-                    None => {
-                        "package.json requests a lower minimum release age than this machine has approved."
-                            .to_string()
-                    }
-                };
-                crate::security_approval::ensure_project_unlock(
-                    crate::security_approval::ApprovalScope::CooldownBypass,
-                    project_dir,
-                    json_output,
-                    crate::security_approval::ApprovalSource::ProjectConfig,
-                    &reason,
-                    Some(secs),
-                    &[],
-                )?;
-                return Ok(config(secs, minimum_release_age_exclude));
+            match age_floors.evaluate(Some(ReleaseAgeSecs(secs))) {
+                AuthorityDecision::ManagedDenied { enforced, .. } => {
+                    let source_label = if inherited_from_root.is_some() {
+                        "workspace root package.json"
+                    } else {
+                        "package.json"
+                    };
+                    return Err(managed_cooldown_denied(
+                        &effective_authorized,
+                        GLOBAL_KEY,
+                        format!("{}s", enforced.0),
+                        format!("{secs}s"),
+                        format!(
+                            "managed security policy keeps `{GLOBAL_KEY}` at {}s; {source_label} cannot lower it to {secs}s.",
+                            enforced.0,
+                        ),
+                        source_label,
+                    ));
+                }
+                AuthorityDecision::NeedsUserApproval { .. } => {
+                    let reason = match inherited_from_root {
+                        Some(root) => format!(
+                            "workspace root package.json at {} requests a lower minimum release age than this machine has approved.",
+                            root.display()
+                        ),
+                        None => {
+                            "package.json requests a lower minimum release age than this machine has approved."
+                                .to_string()
+                        }
+                    };
+                    crate::security_approval::ensure_project_unlock(
+                        crate::security_approval::ApprovalScope::CooldownBypass,
+                        project_dir,
+                        json_output,
+                        crate::security_approval::ApprovalSource::ProjectConfig,
+                        &reason,
+                        Some(secs),
+                        &[],
+                    )?;
+                    return Ok(config(secs, minimum_release_age_exclude));
+                }
+                AuthorityDecision::Allow(_) => {}
             }
             if force_security_floor && secs < floor {
                 crate::security_floor::record_suppression(
@@ -353,11 +679,26 @@ impl ReleaseAgeResolver {
             }
             return Ok(config(secs, minimum_release_age_exclude));
         }
-        let global_release_age_config = global_release_age_config?;
+
         if let Some(global_config) = global_release_age_config
             && let Some(secs) = global_config.minimum_release_age_secs
         {
-            if secs < authorized_floor {
+            if let Some(managed) = managed_age
+                && secs < managed.0
+            {
+                return Err(managed_cooldown_denied(
+                    &effective_authorized,
+                    GLOBAL_KEY,
+                    format!("{}s", managed.0),
+                    format!("{secs}s"),
+                    format!(
+                        "managed security policy keeps `{GLOBAL_KEY}` at {}s; ~/.lpm/config.toml cannot lower it to {secs}s.",
+                        managed.0,
+                    ),
+                    "~/.lpm/config.toml",
+                ));
+            }
+            if secs < approved_age.0 {
                 return Err(crate::security_approval::approval_required_error(
                     "the persisted global minimum-release-age-secs value is weaker than this machine has approved",
                     vec![
@@ -369,25 +710,21 @@ impl ReleaseAgeResolver {
                     Some(format!("lpm config set {GLOBAL_KEY} {secs}")),
                 ));
             }
-            return Ok(config(secs, minimum_release_age_exclude));
+            return Ok(config(
+                secs.max(effective_age_floor_secs),
+                minimum_release_age_exclude,
+            ));
         }
-        // npm and pnpm don't hold back a version the lockfile has, so finding
-        // their settings, in up to four files, would change nothing.
-        if matches!(versions, Versions::Locked) && !effective_policy.is_strict() {
-            return Ok(config(authorized_floor, minimum_release_age_exclude));
-        }
-        let Some(age) = crate::package_manager_release_age::read(
-            project_dir,
-            workspace_root_dir.as_deref(),
-            json_output,
-        )
-        .filter(|age| age.secs >= authorized_floor) else {
-            return Ok(config(authorized_floor, minimum_release_age_exclude));
+        let Some(age) = package_manager_age else {
+            return Ok(config(
+                effective_age_floor_secs,
+                minimum_release_age_exclude,
+            ));
         };
         // What npm or pnpm excludes (or relaxes via `minimumReleaseAgeStrict: false`)
         // would skip the approved wait as well, so only honor them when no
-        // authorized LPM floor is active.
-        let release_age_strict = if authorized_floor == 0 {
+        // authorized LPM floor or managed cooldown is active.
+        let release_age_strict = if effective_age_floor_secs == 0 && !managed_cooldown_active {
             extend_unique_excludes(&mut minimum_release_age_exclude, age.exclude);
             age.strict
         } else {
@@ -403,6 +740,44 @@ impl ReleaseAgeResolver {
             ..config(age.secs, minimum_release_age_exclude)
         })
     }
+}
+
+pub fn effective_package_manager_fallback_age(
+    project_dir: &Path,
+    workspace_root: Option<&Path>,
+    has_explicit_lpm_age: bool,
+    floor_secs: u64,
+    json_output: bool,
+) -> Option<PackageManagerReleaseAge> {
+    if has_explicit_lpm_age {
+        return None;
+    }
+    crate::package_manager_release_age::read(project_dir, workspace_root, json_output)
+        .filter(|age| age.secs >= floor_secs)
+}
+
+pub fn project_active_release_age_secs(
+    project_dir: &Path,
+    project_age: Option<u64>,
+    global_age: Option<u64>,
+    floor_secs: u64,
+) -> Result<u64, LpmError> {
+    let workspace = declaring_workspace_root(project_dir)?;
+    let workspace_root = workspace.as_ref().map(|(root, _)| root.as_path());
+    let workspace_age = workspace
+        .as_ref()
+        .and_then(|(_, cfg)| cfg.as_ref().and_then(|cfg| cfg.minimum_release_age_secs));
+    let active_user_age = floor_secs.max(global_age.unwrap_or(0));
+    let lpm_age = project_age.or(workspace_age).or(global_age);
+    let fallback_age = effective_package_manager_fallback_age(
+        project_dir,
+        workspace_root,
+        lpm_age.is_some(),
+        active_user_age,
+        true,
+    )
+    .map_or(0, |age| age.secs);
+    Ok(active_user_age.max(lpm_age.unwrap_or(fallback_age)))
 }
 
 pub fn workspace_root_release_age_config(
@@ -477,40 +852,6 @@ fn declaring_workspace_root(
     Ok(Some((workspace_root, config)))
 }
 
-fn ensure_inherited_workspace_excludes_authorized(
-    effective: &crate::security_approval::EffectiveAuthorizedPosture,
-    project_dir: &Path,
-    workspace_root: &Path,
-    json_output: bool,
-    exclusions: &[String],
-) -> Result<(), LpmError> {
-    if exclusions.is_empty() {
-        return Ok(());
-    }
-    let managed_cooldown = matches!(
-        effective.sources.minimum_release_age_secs,
-        crate::security_approval::PostureSourceKind::ManagedPolicy
-    ) || matches!(
-        effective.sources.release_age_policy,
-        crate::security_approval::PostureSourceKind::ManagedPolicy
-    );
-    if !managed_cooldown {
-        return Ok(());
-    }
-    crate::security_approval::ensure_project_unlock(
-        crate::security_approval::ApprovalScope::CooldownBypass,
-        project_dir,
-        json_output,
-        crate::security_approval::ApprovalSource::ProjectConfig,
-        &format!(
-            "workspace root package.json at {} excludes matching packages from a managed cooldown policy.",
-            workspace_root.display()
-        ),
-        None,
-        exclusions,
-    )
-}
-
 fn same_directory(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
@@ -524,80 +865,40 @@ fn same_directory(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn ensure_global_release_age_excludes_authorized(
-    effective: &crate::security_approval::EffectiveAuthorizedPosture,
-    project_dir: &Path,
-    json_output: bool,
-    exclusions: &[String],
-) -> Result<(), LpmError> {
-    if exclusions.is_empty() {
-        return Ok(());
-    }
-    let managed_cooldown = matches!(
-        effective.sources.minimum_release_age_secs,
-        crate::security_approval::PostureSourceKind::ManagedPolicy
-    ) || matches!(
-        effective.sources.release_age_policy,
-        crate::security_approval::PostureSourceKind::ManagedPolicy
-    );
-    let unauthorized: Vec<_> = exclusions
-        .iter()
-        .filter(|selector| {
-            managed_cooldown
-                || !effective
-                    .posture
-                    .minimum_release_age_exclude
-                    .contains(selector)
-        })
-        .cloned()
-        .collect();
-    if unauthorized.is_empty() {
-        return Ok(());
-    }
-    crate::security_approval::ensure_project_unlock(
-        crate::security_approval::ApprovalScope::CooldownBypass,
-        project_dir,
-        json_output,
-        crate::security_approval::ApprovalSource::GlobalConfig,
-        "The persisted global release-age exclusion list bypasses the approved cooldown for matching packages.",
-        None,
-        &unauthorized,
-    )
-}
-
+#[allow(clippy::too_many_arguments)]
 fn enforce_release_age_policy_posture(
+    effective_authorized: &crate::security_approval::EffectiveAuthorizedPosture,
     project_dir: &Path,
     json_output: bool,
     force_security_floor: bool,
     requested: ReleaseAgePolicy,
     source: ReleaseAgePolicySource<'_>,
-    authorized_floor: ReleaseAgePolicy,
+    policy_floors: crate::security_approval::AuthorityFloors<ReleaseAgePolicy>,
+    approved_policy: ReleaseAgePolicy,
     force_floor: ReleaseAgePolicy,
 ) -> Result<ReleaseAgePolicy, LpmError> {
-    if requested.loosens(authorized_floor) {
-        match source {
-            ReleaseAgePolicySource::Project | ReleaseAgePolicySource::WorkspaceRoot(_) => {
-                let reason = match source {
-                    ReleaseAgePolicySource::WorkspaceRoot(root) => format!(
-                        "workspace root package.json at {} requests a looser minimum release age policy than this machine has approved.",
-                        root.display()
+    use crate::security_approval::{AuthorityDecision, MonotonicControl as _};
+
+    match source {
+        ReleaseAgePolicySource::Default => return Ok(policy_floors.effective_floor()),
+        ReleaseAgePolicySource::Global => {
+            if let Some(managed) = policy_floors.managed
+                && requested.loosens(managed)
+            {
+                return Err(managed_cooldown_denied(
+                    effective_authorized,
+                    GLOBAL_POLICY_KEY,
+                    managed.as_str().to_string(),
+                    requested.as_str().to_string(),
+                    format!(
+                        "managed security policy keeps `{GLOBAL_POLICY_KEY}` at `{}`; ~/.lpm/config.toml cannot lower it to `{}`.",
+                        managed.as_str(),
+                        requested.as_str(),
                     ),
-                    _ => {
-                        "package.json requests a looser minimum release age policy than this machine has approved."
-                            .to_string()
-                    }
-                };
-                crate::security_approval::ensure_project_unlock(
-                    crate::security_approval::ApprovalScope::CooldownWindow,
-                    project_dir,
-                    json_output,
-                    crate::security_approval::ApprovalSource::ProjectConfig,
-                    &reason,
-                    None,
-                    &[],
-                )?;
+                    "~/.lpm/config.toml",
+                ));
             }
-            ReleaseAgePolicySource::Global => {
+            if requested.loosens(approved_policy) {
                 return Err(crate::security_approval::approval_required_error(
                     "the persisted global release-age-policy value is weaker than this machine has approved",
                     vec![
@@ -612,7 +913,52 @@ fn enforce_release_age_policy_posture(
                     )),
                 ));
             }
-            ReleaseAgePolicySource::Default => return Ok(authorized_floor),
+            return Ok(policy_floors.effective_floor().stricter(requested));
+        }
+        ReleaseAgePolicySource::Project | ReleaseAgePolicySource::WorkspaceRoot(_) => {
+            match policy_floors.evaluate(Some(requested)) {
+                AuthorityDecision::ManagedDenied { enforced, .. } => {
+                    let source_label = match source {
+                        ReleaseAgePolicySource::WorkspaceRoot(_) => "workspace root package.json",
+                        _ => "package.json",
+                    };
+                    return Err(managed_cooldown_denied(
+                        effective_authorized,
+                        GLOBAL_POLICY_KEY,
+                        enforced.as_str().to_string(),
+                        requested.as_str().to_string(),
+                        format!(
+                            "managed security policy keeps `{GLOBAL_POLICY_KEY}` at `{}`; {source_label} cannot lower it to `{}`.",
+                            enforced.as_str(),
+                            requested.as_str(),
+                        ),
+                        source_label,
+                    ));
+                }
+                AuthorityDecision::NeedsUserApproval { .. } => {
+                    let reason = match source {
+                        ReleaseAgePolicySource::WorkspaceRoot(root) => format!(
+                            "workspace root package.json at {} requests a looser minimum release age policy than this machine has approved.",
+                            root.display()
+                        ),
+                        _ => {
+                            "package.json requests a looser minimum release age policy than this machine has approved."
+                                .to_string()
+                        }
+                    };
+                    crate::security_approval::ensure_project_unlock(
+                        crate::security_approval::ApprovalScope::CooldownWindow,
+                        project_dir,
+                        json_output,
+                        crate::security_approval::ApprovalSource::ProjectConfig,
+                        &reason,
+                        None,
+                        &[],
+                    )?;
+                    return Ok(requested);
+                }
+                AuthorityDecision::Allow(_) => {}
+            }
         }
     }
     if force_security_floor && requested.loosens(force_floor) {
@@ -1074,6 +1420,13 @@ mod tests {
             ("HOME", dir.path().as_os_str().to_owned()),
             ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
             (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
                 "LPM_TEST_SECURITY_SECRET_HEX",
                 std::ffi::OsString::from(
                     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1190,41 +1543,194 @@ mod tests {
     }
 
     #[test]
-    fn resolve_cli_override_wins_over_everything() {
+    fn cli_release_age_weakening_requires_approval_before_overriding_lower_tiers() {
         let project = tempfile::tempdir().unwrap();
         let home = scoped_home_dir();
         write_authorized_min_age(0);
         write_package_json_with_min_age(project.path(), Some(1000));
         write_global_config(home.path(), "minimum-release-age-secs = 2000\n");
+
+        let err = ReleaseAgeResolver::resolve(project.path(), Some(500), true).unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        drop(home);
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
+        write_authorized_min_age(0);
+        write_package_json_with_min_age(project.path(), Some(1000));
+        write_global_config(dir.path(), "minimum-release-age-secs = 2000\n");
+        crate::security_approval::unlock_scopes_command(
+            "cooldown-bypass",
+            &[crate::security_approval::ApprovalScope::CooldownBypass],
+            project.path(),
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            Some(500),
+            &[],
+        )
+        .unwrap();
 
         let result = ReleaseAgeResolver::resolve(project.path(), Some(500), true).unwrap();
-        assert_eq!(result, 500, "CLI override must beat package.json + global");
+        assert_eq!(
+            result, 500,
+            "approved CLI override must beat package.json + global"
+        );
     }
 
     #[test]
-    fn resolve_cli_override_zero_is_honored() {
-        // `--min-release-age=0` disables cooldown for this invocation,
-        // even when package.json / global set a non-zero value.
+    fn cli_release_age_zero_requires_approval_before_disabling_active_cooldown() {
         let project = tempfile::tempdir().unwrap();
-        let home = scoped_home_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+        ]);
         write_authorized_min_age(0);
         write_package_json_with_min_age(project.path(), Some(1000));
-        write_global_config(home.path(), "minimum-release-age-secs = 2000\n");
+        write_global_config(dir.path(), "minimum-release-age-secs = 2000\n");
+
+        let err = ReleaseAgeResolver::resolve(project.path(), Some(0), true).unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        drop(_env);
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
+        crate::security_approval::unlock_scopes_command(
+            "cooldown-bypass",
+            &[crate::security_approval::ApprovalScope::CooldownBypass],
+            project.path(),
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            Some(0),
+            &[],
+        )
+        .unwrap();
 
         let result = ReleaseAgeResolver::resolve(project.path(), Some(0), true).unwrap();
-        assert_eq!(result, 0, "CLI --min-release-age=0 must force zero");
+        assert_eq!(
+            result, 0,
+            "approved CLI --min-release-age=0 must force zero"
+        );
     }
 
     #[test]
-    fn resolve_package_json_beats_global() {
+    fn package_json_release_age_weakening_requires_approval_before_overriding_global_config() {
         let project = tempfile::tempdir().unwrap();
-        let home = scoped_home_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+        ]);
         write_authorized_min_age(0);
         write_package_json_with_min_age(project.path(), Some(1000));
-        write_global_config(home.path(), "minimum-release-age-secs = 2000\n");
+        write_global_config(dir.path(), "minimum-release-age-secs = 2000\n");
+
+        let err = ReleaseAgeResolver::resolve(project.path(), None, true).unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        drop(_env);
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
+        crate::security_approval::unlock_scopes_command(
+            "cooldown-bypass",
+            &[crate::security_approval::ApprovalScope::CooldownBypass],
+            project.path(),
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            Some(1000),
+            &[],
+        )
+        .unwrap();
 
         let result = ReleaseAgeResolver::resolve(project.path(), None, true).unwrap();
-        assert_eq!(result, 1000, "package.json must beat global config");
+        assert_eq!(
+            result, 1000,
+            "approved package.json weakening must beat global config"
+        );
     }
 
     #[test]
@@ -1333,15 +1839,68 @@ mod tests {
     }
 
     #[test]
-    fn resolve_config_package_release_age_policy_beats_global_policy() {
+    fn package_json_release_age_policy_weakening_requires_approval_before_overriding_global_policy()
+    {
         let project = tempfile::tempdir().unwrap();
-        let home = scoped_home_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+        ]);
         write_authorized_min_age(0);
         write_package_json_with_min_age_and_policy(project.path(), None, Some("direct"));
-        write_global_config(home.path(), r#"release-age-policy = "strict""#);
+        write_global_config(dir.path(), r#"release-age-policy = "strict""#);
+
+        let err = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        drop(_env);
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
+        crate::security_approval::unlock_scopes_command(
+            "cooldown-window",
+            &[crate::security_approval::ApprovalScope::CooldownWindow],
+            project.path(),
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
 
         let result = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap();
-
         assert_eq!(result.minimum_release_age_policy, ReleaseAgePolicy::Direct);
     }
 
@@ -1404,44 +1963,130 @@ mod tests {
     #[test]
     fn resolve_config_merges_cli_project_and_global_excludes_when_global_sets_age() {
         let project = tempfile::tempdir().unwrap();
-        let home = scoped_home_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+        ]);
         write_authorized_min_age_with_excludes(0, &["global-pkg", "shared-pkg"]);
         write_package_json_with_excludes(project.path(), &["project-pkg", "shared-pkg"]);
         write_global_config(
-            home.path(),
+            dir.path(),
             r#"minimum-release-age-secs = 2000
 minimum-release-age-exclude = ["global-pkg", "shared-pkg"]
 "#,
         );
         let cli_excludes = vec!["cli-pkg".to_string()];
 
+        let err = ReleaseAgeResolver::resolve_config(project.path(), None, &cli_excludes, true)
+            .unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        drop(_env);
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
+        crate::security_approval::unlock_scopes_command(
+            "cooldown-bypass",
+            &[crate::security_approval::ApprovalScope::CooldownBypass],
+            project.path(),
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+
         let result =
             ReleaseAgeResolver::resolve_config(project.path(), None, &cli_excludes, true).unwrap();
 
         assert_eq!(result.minimum_release_age_secs, 2000);
-        assert_eq!(
-            result.minimum_release_age_exclude,
-            vec![
-                "cli-pkg".to_string(),
-                "project-pkg".to_string(),
-                "shared-pkg".to_string(),
-                "global-pkg".to_string(),
-            ]
-        );
+        for expected in ["cli-pkg", "project-pkg", "shared-pkg", "global-pkg"] {
+            assert!(
+                result
+                    .minimum_release_age_exclude
+                    .iter()
+                    .any(|item| item == expected),
+                "missing `{expected}` in {:?}",
+                result.minimum_release_age_exclude
+            );
+        }
     }
 
     #[test]
     fn resolve_config_merges_global_excludes_when_cli_override_sets_age() {
         let project = tempfile::tempdir().unwrap();
-        let home = scoped_home_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
         write_authorized_min_age_with_excludes(0, &["global-pkg"]);
         write_package_json_with_excludes(project.path(), &["project-pkg"]);
         write_global_config(
-            home.path(),
+            dir.path(),
             r#"minimum-release-age-secs = 2000
 minimum-release-age-exclude = ["global-pkg"]
 "#,
         );
+        crate::security_approval::unlock_scopes_command(
+            "cooldown-bypass",
+            &[crate::security_approval::ApprovalScope::CooldownBypass],
+            project.path(),
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
         let cli_excludes = vec!["cli-pkg".to_string()];
 
         let result =
@@ -1449,36 +2094,75 @@ minimum-release-age-exclude = ["global-pkg"]
                 .unwrap();
 
         assert_eq!(result.minimum_release_age_secs, 500);
-        assert_eq!(
-            result.minimum_release_age_exclude,
-            vec![
-                "cli-pkg".to_string(),
-                "project-pkg".to_string(),
-                "global-pkg".to_string(),
-            ]
-        );
+        for expected in ["cli-pkg", "project-pkg", "global-pkg"] {
+            assert!(
+                result
+                    .minimum_release_age_exclude
+                    .iter()
+                    .any(|item| item == expected),
+                "missing `{expected}` in {:?}",
+                result.minimum_release_age_exclude
+            );
+        }
     }
 
     #[test]
     fn resolve_config_merges_global_excludes_when_package_json_sets_age() {
         let project = tempfile::tempdir().unwrap();
-        let home = scoped_home_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
         write_authorized_min_age_with_excludes(0, &["global-pkg"]);
         write_package_json_with_min_age_and_excludes(project.path(), Some(1000), &["project-pkg"]);
         write_global_config(
-            home.path(),
+            dir.path(),
             r#"minimum-release-age-secs = 2000
 minimum-release-age-exclude = ["global-pkg"]
 "#,
         );
+        crate::security_approval::unlock_scopes_command(
+            "cooldown-bypass",
+            &[crate::security_approval::ApprovalScope::CooldownBypass],
+            project.path(),
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
 
         let result = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap();
 
         assert_eq!(result.minimum_release_age_secs, 1000);
-        assert_eq!(
-            result.minimum_release_age_exclude,
-            vec!["project-pkg".to_string(), "global-pkg".to_string()]
-        );
+        for expected in ["project-pkg", "global-pkg"] {
+            assert!(
+                result
+                    .minimum_release_age_exclude
+                    .iter()
+                    .any(|item| item == expected),
+                "missing `{expected}` in {:?}",
+                result.minimum_release_age_exclude
+            );
+        }
     }
 
     #[test]
@@ -1763,6 +2447,365 @@ minimum-release-age-exclude = ["global-pkg"]
         assert!(
             matches!(err, LpmError::Workspace(_)),
             "expected Workspace error, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn managed_cooldown_rejects_project_and_cli_exclusions_not_in_managed_allowlist() {
+        let project = tempfile::tempdir().unwrap();
+        let home = scoped_home_dir();
+        let policy_path = home.path().join("managed-security-policy.toml");
+        std::fs::write(&policy_path, "minimum-release-age-secs = 86400\n").unwrap();
+        write_package_json_with_excludes(project.path(), &["fresh"]);
+
+        let err = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
+
+        write_package_json_with_min_age(project.path(), None);
+        let err =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &["fresh".to_string()], true)
+                .unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
+    }
+
+    #[test]
+    fn cli_zero_release_age_and_exclude_require_approval_against_user_or_project_cooldown() {
+        let project = tempfile::tempdir().unwrap();
+        let home = scoped_home_dir();
+        write_package_json_with_min_age(project.path(), None);
+        write_global_config(home.path(), "minimum-release-age-secs = \"86400\"\n");
+
+        let err =
+            ReleaseAgeResolver::resolve_config(project.path(), Some(0), &[], true).unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        write_global_config(home.path(), "");
+        write_package_json_with_min_age(project.path(), Some(86_400));
+
+        let err =
+            ReleaseAgeResolver::resolve_config(project.path(), Some(0), &[], true).unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        let err =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &["fresh".to_string()], true)
+                .unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+    }
+
+    #[test]
+    fn managed_cooldown_lower_than_user_floor_requires_user_approval_for_intermediate_age() {
+        let project = tempfile::tempdir().unwrap();
+        let home = scoped_home_dir();
+        let policy_path = home.path().join("managed-security-policy.toml");
+        std::fs::write(&policy_path, "minimum-release-age-secs = 86400\n").unwrap();
+        write_authorized_min_age(7 * 86_400);
+        write_package_json_with_min_age(project.path(), None);
+
+        let err = ReleaseAgeResolver::resolve_config(project.path(), Some(2 * 86_400), &[], true)
+            .unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        let err = ReleaseAgeResolver::resolve_config(project.path(), Some(43_200), &[], true)
+            .unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
+    }
+
+    #[test]
+    fn managed_cooldown_allows_admin_listed_exclusions_and_direct_locked_installs() {
+        let project = tempfile::tempdir().unwrap();
+        let home = scoped_home_dir();
+        let policy_path = home.path().join("managed-security-policy.toml");
+        std::fs::write(
+            &policy_path,
+            "minimum-release-age-secs = 86400\nminimum-release-age-exclude = [\"approved-internal\"]\n",
+        )
+        .unwrap();
+        write_package_json_with_excludes(project.path(), &["approved-internal"]);
+
+        let resolved = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap();
+        assert_eq!(resolved.minimum_release_age_secs, 86_400);
+        assert_eq!(
+            resolved.minimum_release_age_exclude,
+            vec!["approved-internal".to_string()]
+        );
+
+        write_package_json_with_excludes(project.path(), &["unapproved-repo-pkg"]);
+        let global = lpm_cli_config::GlobalConfig::load_checked().unwrap();
+        let locked = ReleaseAgeResolver::resolve_config_for_locked_versions(
+            &global,
+            None,
+            project.path(),
+            None,
+            &[],
+            true,
+        )
+        .unwrap();
+        assert_eq!(locked.minimum_release_age_secs, 86_400);
+    }
+
+    #[test]
+    fn bounded_cooldown_unlock_does_not_authorize_zero_age_package_exclusions() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path()
+                    .join("managed-security-policy.toml")
+                    .as_os_str()
+                    .to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
+        write_authorized_min_age(7 * 86_400);
+        write_package_json_with_excludes(project.path(), &["fresh-pkg"]);
+
+        crate::security_approval::unlock_scopes_command(
+            "cooldown-bypass",
+            &[crate::security_approval::ApprovalScope::CooldownBypass],
+            project.path(),
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            Some(86_400),
+            &[],
+        )
+        .unwrap();
+
+        let err = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        let cli_err = ReleaseAgeResolver::resolve_config(
+            project.path(),
+            None,
+            &["fresh-pkg".to_string()],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(cli_err.error_code(), "security_approval_required");
+    }
+
+    #[test]
+    fn forced_floor_preserves_global_strict_release_age_policy() {
+        let project = tempfile::tempdir().unwrap();
+        let home = scoped_home_dir();
+        write_authorized_min_age(0);
+        write_package_json_with_min_age(project.path(), None);
+        write_global_config(
+            home.path(),
+            "force-security-floor = true\nrelease-age-policy = \"strict\"\n",
+        );
+
+        let resolved = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap();
+        assert_eq!(
+            resolved.minimum_release_age_policy,
+            ReleaseAgePolicy::Strict
+        );
+    }
+
+    #[test]
+    fn malformed_global_release_age_config_fails_even_with_project_or_cli_override() {
+        let project = tempfile::tempdir().unwrap();
+        let home = scoped_home_dir();
+        write_package_json_with_min_age(project.path(), Some(3600));
+        write_global_config(home.path(), "release-age-policy = \"bogus\"\n");
+
+        let proj_err =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert_eq!(proj_err.error_code(), "config");
+
+        let cli_err =
+            ReleaseAgeResolver::resolve_config(project.path(), Some(7200), &[], true).unwrap_err();
+        assert_eq!(cli_err.error_code(), "config");
+
+        write_global_config(home.path(), "minimum-release-age-exclude = [123]\n");
+        let excl_err =
+            ReleaseAgeResolver::resolve_config(project.path(), Some(7200), &[], true).unwrap_err();
+        assert_eq!(excl_err.error_code(), "config");
+    }
+
+    #[test]
+    fn forced_floor_blocks_unapproved_exclusions_and_cli_zero_against_project_cooldown() {
+        let project = tempfile::tempdir().unwrap();
+        let home = scoped_home_dir();
+        write_authorized_min_age(0);
+        write_global_config(
+            home.path(),
+            "force-security-floor = true\nminimum-release-age-secs = 259200\n",
+        );
+        write_package_json_with_excludes(project.path(), &["fresh-pkg"]);
+
+        let proj_excl_err =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert_eq!(proj_excl_err.error_code(), "security_approval_required");
+
+        write_package_json_with_min_age(project.path(), None);
+        let cli_excl_err = ReleaseAgeResolver::resolve_config(
+            project.path(),
+            None,
+            &["fresh-pkg".to_string()],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(cli_excl_err.error_code(), "security_approval_required");
+
+        write_global_config(home.path(), "force-security-floor = true\n");
+        write_package_json_with_min_age(project.path(), Some(86_400));
+        let cli_zero_err =
+            ReleaseAgeResolver::resolve_config(project.path(), Some(0), &[], true).unwrap_err();
+        assert_eq!(cli_zero_err.error_code(), "security_approval_required");
+    }
+
+    #[test]
+    fn intermediate_cooldown_between_managed_and_user_floor_allows_bounded_unlock_and_blocks_zero()
+    {
+        let project = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("managed-security-policy.toml");
+        std::fs::write(&policy_path, "minimum-release-age-secs = 86400\n").unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                policy_path.as_os_str().to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+        ]);
+        write_authorized_min_age(7 * 86_400);
+        write_package_json_with_min_age(project.path(), None);
+
+        let err = ReleaseAgeResolver::resolve_config(project.path(), Some(2 * 86_400), &[], true)
+            .unwrap_err();
+        let LpmError::SecurityApprovalRequired(ctx) = err else {
+            panic!("expected SecurityApprovalRequired, got {err:?}");
+        };
+        assert!(
+            ctx.suggested_command
+                .as_deref()
+                .is_some_and(|cmd| cmd.contains("--min-release-age 2d")),
+            "suggested command should carry bounded min-release-age: {:?}",
+            ctx.suggested_command
+        );
+
+        drop(_env);
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                policy_path.as_os_str().to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
+
+        crate::security_approval::unlock_scopes_command(
+            "cooldown-bypass",
+            &[crate::security_approval::ApprovalScope::CooldownBypass],
+            project.path(),
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            Some(2 * 86_400),
+            &[],
+        )
+        .unwrap();
+
+        let allowed =
+            ReleaseAgeResolver::resolve_config(project.path(), Some(2 * 86_400), &[], true)
+                .unwrap();
+        assert_eq!(allowed.minimum_release_age_secs, 2 * 86_400);
+
+        let zero_err =
+            ReleaseAgeResolver::resolve_config(project.path(), Some(0), &[], true).unwrap_err();
+        assert_eq!(zero_err.error_code(), "managed_policy_denied");
+    }
+
+    #[test]
+    fn managed_scope_exclusion_allowlist_subsumes_narrower_package_and_rejects_broader() {
+        let project = tempfile::tempdir().unwrap();
+        let home = scoped_home_dir();
+        let policy_path = home.path().join("managed-security-policy.toml");
+        std::fs::write(
+            &policy_path,
+            "minimum-release-age-secs = 86400\nminimum-release-age-exclude = [\"@acme/*\", \"tool@1.2.3\"]\n",
+        )
+        .unwrap();
+
+        write_package_json_with_excludes(project.path(), &["@acme/ui", "@acme/ui@1.0.0"]);
+        let resolved = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap();
+        assert_eq!(resolved.minimum_release_age_secs, 86_400);
+
+        write_package_json_with_excludes(project.path(), &["tool"]);
+        let err = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
+    }
+
+    #[test]
+    fn managed_strict_policy_with_npmrc_fallback_age_rejects_uncovered_exclusions() {
+        let project = tempfile::tempdir().unwrap();
+        let home = scoped_home_dir();
+        let policy_path = home.path().join("managed-security-policy.toml");
+        std::fs::write(
+            &policy_path,
+            "release-age-policy = \"strict\"\nminimum-release-age-exclude = [\"@acme/*\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join(".npmrc"),
+            "min-release-age=7\nmin-release-age-exclude[]=npm-excluded\n",
+        )
+        .unwrap();
+
+        write_package_json_with_excludes(project.path(), &["fresh-pkg"]);
+        let project_err =
+            ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap_err();
+        assert_eq!(project_err.error_code(), "managed_policy_denied");
+
+        write_package_json_with_excludes(project.path(), &["@acme/ui"]);
+        let cli_err = ReleaseAgeResolver::resolve_config(
+            project.path(),
+            None,
+            &["fresh-pkg".to_string()],
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(cli_err.error_code(), "managed_policy_denied");
+
+        let allowed = ReleaseAgeResolver::resolve_config(project.path(), None, &[], true).unwrap();
+        assert_eq!(allowed.minimum_release_age_secs, 7 * 86_400);
+        assert_eq!(allowed.minimum_release_age_policy, ReleaseAgePolicy::Strict);
+        assert!(allowed.release_age_strict);
+        assert!(
+            !allowed
+                .minimum_release_age_exclude
+                .iter()
+                .any(|entry| entry == "npm-excluded"),
+            "npmrc exclusions must not bypass managed strict cooldown: {:?}",
+            allowed.minimum_release_age_exclude
         );
     }
 }

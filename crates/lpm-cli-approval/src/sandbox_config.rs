@@ -122,8 +122,9 @@ pub fn load_sandbox_options_with_mode(
 
     let global_path = lpm_common::LpmRoot::from_env()?.root().join("config.toml");
     let global = read_sandbox_keys_from_file(&global_path)?;
+    let effective_floor = crate::security_approval::load_effective_authorized_posture()?;
 
-    Ok(merge(project, global))
+    Ok(merge_with_floor(project, global, &effective_floor))
 }
 
 /// resolve the FULL precedence chain into a
@@ -255,6 +256,48 @@ impl Unapproved<'_> {
     }
 }
 
+fn sandbox_mode_key_from_resolved(mode: ResolvedSandboxMode) -> SandboxModeKey {
+    match mode {
+        ResolvedSandboxMode::Default => SandboxModeKey::Default,
+        ResolvedSandboxMode::Strict => SandboxModeKey::Strict,
+        ResolvedSandboxMode::None => SandboxModeKey::None,
+    }
+}
+
+fn sandbox_approval_scope_for_mode(
+    mode: SandboxModeKey,
+) -> crate::security_approval::ApprovalScope {
+    match mode {
+        SandboxModeKey::None => crate::security_approval::ApprovalScope::SandboxNone,
+        SandboxModeKey::Default | SandboxModeKey::Strict => {
+            crate::security_approval::ApprovalScope::SandboxDefault
+        }
+    }
+}
+
+fn managed_sandbox_denied(
+    effective: &crate::security_approval::EffectiveAuthorizedPosture,
+    control: &str,
+    enforced: &str,
+    requested: &str,
+    source: &str,
+) -> LpmError {
+    let policy_path = effective
+        .managed_policy
+        .as_ref()
+        .map_or("managed-policy", |policy| policy.path.as_str());
+    crate::security_approval::managed_policy_denied_error(
+        policy_path,
+        control,
+        enforced,
+        requested,
+        format!(
+            "managed security policy `{policy_path}` keeps `{control}` at `{enforced}`; `{requested}` from {source} cannot weaken it."
+        ),
+        Some(source.to_string()),
+    )
+}
+
 fn resolve_chain(
     project_dir: &Path,
     no_sandbox_flag: bool,
@@ -263,91 +306,172 @@ fn resolve_chain(
     global_config: &lpm_cli_config::GlobalConfig,
     unapproved: &mut Unapproved<'_>,
 ) -> Result<(SandboxOptions, ResolvedSandboxMode), LpmError> {
+    use crate::security_approval::{AuthorityDecision, AuthorityFloors, SandboxAllowDegraded};
+
     let mut project = read_effective_project_sandbox_keys(project_dir)?;
-
     let global = read_sandbox_keys_from_table(global_config.table(), "~/.lpm/config.toml")?;
-    let authorized = crate::security_approval::load_effective_authorized_posture()?.posture;
-    let authorized_mode = authorized.sandbox_mode();
-    let authorized_mode_key = match authorized_mode {
-        ResolvedSandboxMode::Default => SandboxModeKey::Default,
-        ResolvedSandboxMode::Strict => SandboxModeKey::Strict,
-        ResolvedSandboxMode::None => SandboxModeKey::None,
+    let effective = crate::security_approval::load_effective_authorized_posture()?;
+    if let Some(policy) = effective.managed_policy.as_ref() {
+        crate::security_approval::emit_managed_policy_warnings_once(policy, json_output);
+    }
+    let force_security_floor = crate::security_floor::force_security_floor_enabled(global_config);
+
+    let managed_mode = effective
+        .managed_floors
+        .sandbox_mode
+        .map(sandbox_mode_key_from_resolved);
+    let approved_mode = sandbox_mode_key_from_resolved(effective.approved_posture.sandbox_mode());
+    let managed_allow_degraded = effective
+        .managed_floors
+        .sandbox_allow_degraded
+        .map(SandboxAllowDegraded);
+    let approved_allow_degraded =
+        SandboxAllowDegraded(effective.approved_posture.sandbox_allow_degraded());
+
+    let mode_floors = if force_security_floor {
+        AuthorityFloors::with_explicit_floors(managed_mode, approved_mode)
+    } else {
+        AuthorityFloors::new(managed_mode, approved_mode, global.mode)
     };
-    let authorized_allow_degraded = authorized.sandbox_allow_degraded();
+    let allow_degraded_floors = if force_security_floor {
+        AuthorityFloors::with_explicit_floors(managed_allow_degraded, approved_allow_degraded)
+    } else {
+        AuthorityFloors::new(
+            managed_allow_degraded,
+            approved_allow_degraded,
+            global.allow_degraded.map(SandboxAllowDegraded),
+        )
+    };
 
-    let cli_unlock_authorized =
-        if no_sandbox_flag && !matches!(authorized_mode, ResolvedSandboxMode::None) {
-            unapproved.project_unlock(
-                crate::security_approval::ApprovalScope::SandboxNone,
-                project_dir,
-                json_output,
-                crate::security_approval::ApprovalSource::CliFlag,
-                "This install request disables the sandbox for this project.",
-            )?;
-            true
-        } else {
-            false
-        };
-
-    let project_mode_unlock_authorized = if let Some(mode) = project.mode
-        && mode.loosens(authorized_mode_key)
-    {
-        unapproved.project_unlock(
-            crate::security_approval::ApprovalScope::SandboxNone,
-            project_dir,
-            json_output,
-            crate::security_approval::ApprovalSource::ProjectConfig,
-            "lpm.toml requests a weaker sandbox mode than this machine has approved.",
-        )?;
-        true
+    let cli_unlock_authorized = if no_sandbox_flag {
+        match mode_floors.evaluate(Some(SandboxModeKey::None)) {
+            AuthorityDecision::Allow(_) => false,
+            AuthorityDecision::ManagedDenied { enforced, .. } => {
+                return Err(managed_sandbox_denied(
+                    &effective,
+                    "sandbox.mode",
+                    sandbox_mode_key_name(enforced),
+                    "none",
+                    "--no-sandbox",
+                ));
+            }
+            AuthorityDecision::NeedsUserApproval { .. } => {
+                unapproved.project_unlock(
+                    crate::security_approval::ApprovalScope::SandboxNone,
+                    project_dir,
+                    json_output,
+                    crate::security_approval::ApprovalSource::CliFlag,
+                    "This install request disables the sandbox for this project.",
+                )?;
+                true
+            }
+        }
     } else {
         false
     };
 
-    if let Some(mode) = global.mode
-        && mode.loosens(authorized_mode_key)
-    {
-        unapproved.saved_setting(crate::security_approval::approval_required_error(
-            "the persisted global sandbox mode is weaker than this machine has approved",
-            vec![
-                crate::security_approval::ApprovalScope::SandboxNone
-                    .as_str()
-                    .to_string(),
-            ],
-            None,
-            Some(format!(
-                "lpm config sandbox --set {}",
-                sandbox_mode_key_name(mode)
-            )),
-        ))?;
-    }
-    if global.allow_degraded == Some(true) && !authorized_allow_degraded {
-        unapproved.saved_setting(crate::security_approval::approval_required_error(
-            "the persisted global sandbox.allow-degraded value is weaker than this machine has approved",
-            vec![
-                crate::security_approval::ApprovalScope::SandboxAllowDegraded
-                    .as_str()
-                    .to_string(),
-            ],
-            None,
-            Some("lpm config sandbox --set default".to_string()),
-        ))?;
-    }
-    let project_allow_degraded_unlock_authorized =
-        if project.allow_degraded == Some(true) && !authorized_allow_degraded {
-            unapproved.project_unlock(
-                crate::security_approval::ApprovalScope::SandboxAllowDegraded,
-                project_dir,
-                json_output,
-                crate::security_approval::ApprovalSource::ProjectConfig,
-                "lpm.toml enables sandbox.allow-degraded beyond this machine's approved posture.",
-            )?;
-            true
-        } else {
-            false
-        };
+    let project_mode_unlock_authorized = if let Some(mode) = project.mode {
+        match mode_floors.evaluate(Some(mode)) {
+            AuthorityDecision::Allow(_) => false,
+            AuthorityDecision::ManagedDenied { enforced, .. } => {
+                return Err(managed_sandbox_denied(
+                    &effective,
+                    "sandbox.mode",
+                    sandbox_mode_key_name(enforced),
+                    sandbox_mode_key_name(mode),
+                    "lpm.toml",
+                ));
+            }
+            AuthorityDecision::NeedsUserApproval { .. } => {
+                unapproved.project_unlock(
+                    sandbox_approval_scope_for_mode(mode),
+                    project_dir,
+                    json_output,
+                    crate::security_approval::ApprovalSource::ProjectConfig,
+                    "lpm.toml requests a weaker sandbox mode than this machine has approved.",
+                )?;
+                true
+            }
+        }
+    } else {
+        false
+    };
 
-    let force_security_floor = crate::security_floor::force_security_floor_enabled(global_config);
+    if let Some(mode) = global.mode {
+        if let Some(managed) = managed_mode
+            && mode.loosens(managed)
+        {
+            return Err(managed_sandbox_denied(
+                &effective,
+                "sandbox.mode",
+                sandbox_mode_key_name(managed),
+                sandbox_mode_key_name(mode),
+                "~/.lpm/config.toml",
+            ));
+        }
+        if mode.loosens(approved_mode) {
+            unapproved.saved_setting(crate::security_approval::approval_required_error(
+                "the persisted global sandbox mode is weaker than this machine has approved",
+                vec![sandbox_approval_scope_for_mode(mode).as_str().to_string()],
+                None,
+                Some(format!(
+                    "lpm config sandbox --set {}",
+                    sandbox_mode_key_name(mode)
+                )),
+            ))?;
+        }
+    }
+    if global.allow_degraded == Some(true) {
+        if managed_allow_degraded == Some(SandboxAllowDegraded(false)) {
+            return Err(managed_sandbox_denied(
+                &effective,
+                "sandbox.allow-degraded",
+                "false",
+                "true",
+                "~/.lpm/config.toml",
+            ));
+        }
+        if !approved_allow_degraded.0 {
+            unapproved.saved_setting(crate::security_approval::approval_required_error(
+                "the persisted global sandbox.allow-degraded value is weaker than this machine has approved",
+                vec![
+                    crate::security_approval::ApprovalScope::SandboxAllowDegraded
+                        .as_str()
+                        .to_string(),
+                ],
+                None,
+                Some("lpm config sandbox --set default".to_string()),
+            ))?;
+        }
+    }
+
+    let project_allow_degraded_unlock_authorized = if project.allow_degraded == Some(true) {
+        match allow_degraded_floors.evaluate(Some(SandboxAllowDegraded(true))) {
+            AuthorityDecision::Allow(_) => false,
+            AuthorityDecision::ManagedDenied { .. } => {
+                return Err(managed_sandbox_denied(
+                    &effective,
+                    "sandbox.allow-degraded",
+                    "false",
+                    "true",
+                    "lpm.toml",
+                ));
+            }
+            AuthorityDecision::NeedsUserApproval { .. } => {
+                unapproved.project_unlock(
+                    crate::security_approval::ApprovalScope::SandboxAllowDegraded,
+                    project_dir,
+                    json_output,
+                    crate::security_approval::ApprovalSource::ProjectConfig,
+                    "lpm.toml enables sandbox.allow-degraded beyond this machine's approved posture.",
+                )?;
+                true
+            }
+        }
+    } else {
+        false
+    };
+
     let mut effective_no_sandbox_flag = no_sandbox_flag;
     if force_security_floor {
         let floor_mode = global.mode.unwrap_or(SandboxModeKey::Default);
@@ -403,37 +527,38 @@ fn resolve_chain(
     }
 
     if effective_no_sandbox_flag {
-        // `--no-sandbox` always wins. No env/config consultation —
-        // the user explicitly said "no sandbox for this command."
         return Ok((SandboxOptions::default(), ResolvedSandboxMode::None));
     }
-    if strict_sandbox_flag {
-        let (options, _) = merge(project, global);
-        return Ok((
-            SandboxOptions {
-                deny_outbound_network: true,
-                ..options
-            },
-            ResolvedSandboxMode::Strict,
-        ));
+
+    let floor_mode = if project_mode_unlock_authorized {
+        managed_mode.unwrap_or(SandboxModeKey::None)
+    } else {
+        mode_floors.effective_floor()
+    };
+    let floor_allow_degraded = if project_allow_degraded_unlock_authorized {
+        managed_allow_degraded.is_none_or(|m| m.0)
+    } else {
+        allow_degraded_floors.effective_floor().0
+    };
+
+    let (mut options, mut resolved) = merge_with_bounds(
+        project,
+        global,
+        floor_mode,
+        floor_allow_degraded,
+        managed_allow_degraded.map(|m| m.0),
+    );
+    if strict_sandbox_flag || env_strict_sandbox_set() {
+        options.deny_outbound_network = true;
+        resolved = ResolvedSandboxMode::Strict;
     }
-    if env_strict_sandbox_set() {
-        let (options, _) = merge(project, global);
-        return Ok((
-            SandboxOptions {
-                deny_outbound_network: true,
-                ..options
-            },
-            ResolvedSandboxMode::Strict,
-        ));
-    }
-    Ok(merge(project, global))
+    Ok((options, resolved))
 }
 
-/// Display-only merge of raw project and global `[sandbox]` tables (used by
-/// `lpm config effective`). This skips security approval and managed floor
-/// enforcement; callers enforcing sandbox posture must use
-/// [`resolve_sandbox_mode_from_chain`] or [`resolve_sandbox_mode_from_chain_with_global`].
+/// Display-oriented merge of project and global `[sandbox]` tables clamped to
+/// the active managed and approved posture floor (used by `lpm config list`).
+/// Interactive/unlock enforcement uses [`resolve_sandbox_mode_from_chain`] or
+/// [`resolve_sandbox_mode_from_chain_with_global`].
 pub fn load_sandbox_options_from_tables(
     project: &toml::map::Map<String, toml::Value>,
     global: &lpm_cli_config::GlobalConfig,
@@ -465,36 +590,69 @@ pub fn load_sandbox_options_from_tables_with_workspace(
         effective_project.allow_degraded =
             effective_project.allow_degraded.or(ws_keys.allow_degraded);
     }
-    Ok(merge(
+    let global_keys = read_sandbox_keys_from_table(global.table(), global_source)?;
+    let effective_floor = crate::security_approval::load_effective_authorized_posture()?;
+    Ok(merge_with_floor(
         effective_project,
-        read_sandbox_keys_from_table(global.table(), global_source)?,
+        global_keys,
+        &effective_floor,
     ))
 }
 
-/// Merge project + global raw keys into the final [`SandboxOptions`].
-/// Project values win over global; both fall through to defaults.
-///
-/// emits `(SandboxOptions, ResolvedSandboxMode)`
-/// so the install pipeline knows BOTH the `deny_outbound_network`
-/// the constructor consumes AND whether the user picked `none`
-/// (in which case the caller switches `SandboxMode` to `Disabled`
-/// and skips the constructor entirely).
-fn merge(project: RawSandboxKeys, global: RawSandboxKeys) -> (SandboxOptions, ResolvedSandboxMode) {
-    let mode = project
-        .mode
-        .or(global.mode)
-        .unwrap_or(SandboxModeKey::Default);
+fn merge_with_floor(
+    project: RawSandboxKeys,
+    global: RawSandboxKeys,
+    effective: &crate::security_approval::EffectiveAuthorizedPosture,
+) -> (SandboxOptions, ResolvedSandboxMode) {
+    use crate::security_approval::MonotonicControl as _;
+
+    let managed_mode = effective
+        .managed_floors
+        .sandbox_mode
+        .map(sandbox_mode_key_from_resolved);
+    let approved_mode = sandbox_mode_key_from_resolved(effective.approved_posture.sandbox_mode());
+    let floor_mode = managed_mode.map_or(approved_mode, |m| m.stricter(approved_mode));
+    let managed_allow_degraded = effective.managed_floors.sandbox_allow_degraded;
+    let floor_allow_degraded = managed_allow_degraded.unwrap_or(true)
+        && effective.approved_posture.sandbox_allow_degraded();
+
+    merge_with_bounds(
+        project,
+        global,
+        floor_mode,
+        floor_allow_degraded,
+        managed_allow_degraded,
+    )
+}
+
+fn merge_with_bounds(
+    project: RawSandboxKeys,
+    global: RawSandboxKeys,
+    floor_mode: SandboxModeKey,
+    floor_allow_degraded: bool,
+    managed_allow_degraded: Option<bool>,
+) -> (SandboxOptions, ResolvedSandboxMode) {
+    use crate::security_approval::MonotonicControl as _;
+
+    let requested_mode = project.mode.or(global.mode);
+    let mode = match requested_mode {
+        Some(requested) => floor_mode.stricter(requested),
+        None => floor_mode.stricter(SandboxModeKey::builtin_default()),
+    };
     let deny_outbound_network = matches!(mode, SandboxModeKey::Strict);
     let resolved = match mode {
         SandboxModeKey::Default => ResolvedSandboxMode::Default,
         SandboxModeKey::Strict => ResolvedSandboxMode::Strict,
         SandboxModeKey::None => ResolvedSandboxMode::None,
     };
+    let allow_degraded = match project.allow_degraded.or(global.allow_degraded) {
+        Some(requested) => {
+            requested && floor_allow_degraded && managed_allow_degraded != Some(false)
+        }
+        None => false,
+    };
     let options = SandboxOptions {
-        allow_degraded: project
-            .allow_degraded
-            .or(global.allow_degraded)
-            .unwrap_or(false),
+        allow_degraded,
         deny_outbound_network,
         build_cache_isolation: false,
         #[cfg(target_os = "linux")]
@@ -780,14 +938,17 @@ allow-degraded = "maybe"
         }
     }
 
-    // ── merge() ──
+    // ── merge_with_bounds() ──
 
     #[test]
     fn merge_default_is_default_when_both_tiers_absent() {
-        // when neither tier sets a value, the
-        // user is on the relaxed default — sandbox active, network
-        // allowed.
-        let (options, mode) = merge(RawSandboxKeys::default(), RawSandboxKeys::default());
+        let (options, mode) = merge_with_bounds(
+            RawSandboxKeys::default(),
+            RawSandboxKeys::default(),
+            SandboxModeKey::Default,
+            false,
+            None,
+        );
         assert!(!options.allow_degraded);
         assert!(!options.deny_outbound_network);
         assert_eq!(mode, ResolvedSandboxMode::Default);
@@ -799,20 +960,19 @@ allow-degraded = "maybe"
             allow_degraded: Some(true),
             mode: None,
         };
-        let (options, mode) = merge(RawSandboxKeys::default(), global);
+        let (options, mode) = merge_with_bounds(
+            RawSandboxKeys::default(),
+            global,
+            SandboxModeKey::Default,
+            true,
+            None,
+        );
         assert!(options.allow_degraded);
-        // `allow_degraded` only matters under strict; the resolved
-        // mode is still Default unless `[sandbox] mode = "strict"`
-        // is set.
         assert_eq!(mode, ResolvedSandboxMode::Default);
     }
 
     #[test]
     fn merge_project_allow_degraded_wins_over_global() {
-        // Project explicitly disables degrade — a team can pin
-        // strict-no-fallback in lpm.toml and any user who has
-        // globally enabled allow-degraded still gets the strict
-        // default.
         let project = RawSandboxKeys {
             allow_degraded: Some(false),
             mode: None,
@@ -821,7 +981,7 @@ allow-degraded = "maybe"
             allow_degraded: Some(true),
             mode: None,
         };
-        let (options, _) = merge(project, global);
+        let (options, _) = merge_with_bounds(project, global, SandboxModeKey::Default, true, None);
         assert!(
             !options.allow_degraded,
             "project allow-degraded=false MUST override global allow-degraded=true",
@@ -830,8 +990,6 @@ allow-degraded = "maybe"
 
     #[test]
     fn merge_project_allow_degraded_opt_in_wins_over_global() {
-        // Symmetric: a project that needs degraded posture can
-        // opt in regardless of global config.
         let project = RawSandboxKeys {
             allow_degraded: Some(true),
             mode: None,
@@ -840,10 +998,10 @@ allow-degraded = "maybe"
             allow_degraded: Some(false),
             mode: None,
         };
-        let (options, _) = merge(project, global);
+        let (options, _) = merge_with_bounds(project, global, SandboxModeKey::Default, true, None);
         assert!(
             options.allow_degraded,
-            "project allow-degraded=true MUST override global allow-degraded=false",
+            "project allow-degraded=true MUST override global allow-degraded=false when allowed by floor",
         );
     }
 
@@ -853,7 +1011,13 @@ allow-degraded = "maybe"
             allow_degraded: None,
             mode: Some(SandboxModeKey::Strict),
         };
-        let (options, mode) = merge(project, RawSandboxKeys::default());
+        let (options, mode) = merge_with_bounds(
+            project,
+            RawSandboxKeys::default(),
+            SandboxModeKey::Default,
+            false,
+            None,
+        );
         assert!(options.deny_outbound_network);
         assert_eq!(mode, ResolvedSandboxMode::Strict);
     }
@@ -864,7 +1028,13 @@ allow-degraded = "maybe"
             allow_degraded: None,
             mode: Some(SandboxModeKey::None),
         };
-        let (options, mode) = merge(project, RawSandboxKeys::default());
+        let (options, mode) = merge_with_bounds(
+            project,
+            RawSandboxKeys::default(),
+            SandboxModeKey::None,
+            false,
+            None,
+        );
         assert!(!options.deny_outbound_network);
         assert_eq!(mode, ResolvedSandboxMode::None);
     }
@@ -879,7 +1049,7 @@ allow-degraded = "maybe"
             allow_degraded: None,
             mode: Some(SandboxModeKey::Strict),
         };
-        let (options, mode) = merge(project, global);
+        let (options, mode) = merge_with_bounds(project, global, SandboxModeKey::None, false, None);
         assert!(!options.deny_outbound_network);
         assert_eq!(mode, ResolvedSandboxMode::Default);
     }
@@ -890,9 +1060,58 @@ allow-degraded = "maybe"
             allow_degraded: None,
             mode: Some(SandboxModeKey::Strict),
         };
-        let (options, mode) = merge(RawSandboxKeys::default(), global);
+        let (options, mode) = merge_with_bounds(
+            RawSandboxKeys::default(),
+            global,
+            SandboxModeKey::Default,
+            false,
+            None,
+        );
         assert!(options.deny_outbound_network);
         assert_eq!(mode, ResolvedSandboxMode::Strict);
+    }
+
+    #[test]
+    fn unset_sandbox_mode_stays_default_when_approved_floor_is_none() {
+        let env = fixture(None);
+        let _home = scoped_home_dir();
+        write_authorized_sandbox_mode(ResolvedSandboxMode::None);
+
+        let (options, resolved) =
+            resolve_sandbox_mode_from_chain(&env.project, false, false, true).unwrap();
+        assert_eq!(resolved, ResolvedSandboxMode::Default);
+        assert!(!options.deny_outbound_network);
+
+        let (_, display_mode) = load_sandbox_options_with_mode(&env.project).unwrap();
+        assert_eq!(display_mode, ResolvedSandboxMode::Default);
+    }
+
+    #[test]
+    fn unset_allow_degraded_stays_false_when_approved_floor_allows_it() {
+        let env = fixture(None);
+        let _home = scoped_home_dir();
+        let posture = crate::security_approval::AuthorizedPosture {
+            sandbox_allow_degraded: true,
+            ..crate::security_approval::AuthorizedPosture::default()
+        };
+        crate::security_approval::persist_authorized_posture(&posture).unwrap();
+
+        let (options, _) =
+            resolve_sandbox_mode_from_chain(&env.project, false, false, true).unwrap();
+        assert!(!options.allow_degraded);
+
+        let (display_options, _) = load_sandbox_options_with_mode(&env.project).unwrap();
+        assert!(!display_options.allow_degraded);
+    }
+
+    #[test]
+    fn load_sandbox_options_with_mode_clamps_unapproved_project_allow_degraded_to_floor() {
+        let env = fixture(Some("[sandbox]\nallow-degraded = true\n"));
+        let _home = scoped_home_dir();
+        write_authorized_sandbox_mode(ResolvedSandboxMode::Default);
+
+        let (display_options, _) = load_sandbox_options_with_mode(&env.project).unwrap();
+        assert!(!display_options.allow_degraded);
     }
 
     // ── SandboxModeKey::parse ──
@@ -1372,5 +1591,153 @@ mode = "none"
         let (options, resolved) = load_sandbox_options_with_mode(&member).unwrap();
         assert_eq!(resolved, ResolvedSandboxMode::Strict);
         assert!(options.deny_outbound_network);
+    }
+
+    #[test]
+    fn managed_strict_sandbox_applies_when_user_and_project_leave_sandbox_unset() {
+        let env = fixture(None);
+        let home = scoped_home_dir();
+        fs::write(
+            home.path().join("no-managed-policy.toml"),
+            "[sandbox]\nmode = \"strict\"\n",
+        )
+        .unwrap();
+
+        let (options, resolved) =
+            resolve_sandbox_mode_from_chain(&env.project, false, false, true).unwrap();
+
+        assert_eq!(resolved, ResolvedSandboxMode::Strict);
+        assert!(options.deny_outbound_network);
+    }
+
+    #[test]
+    fn managed_allow_degraded_false_rejects_project_opt_in_with_managed_policy_denied() {
+        let env = fixture(Some("[sandbox]\nallow-degraded = true\n"));
+        let home = scoped_home_dir();
+        fs::write(
+            home.path().join("no-managed-policy.toml"),
+            "[sandbox]\nallow-degraded = false\n",
+        )
+        .unwrap();
+
+        let err = resolve_sandbox_mode_from_chain(&env.project, false, false, true).unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
+    }
+
+    #[test]
+    fn weakening_strict_sandbox_to_default_requests_sandbox_default_scope() {
+        let env = fixture(Some("[sandbox]\nmode = \"default\"\n"));
+        let _home = scoped_home_dir();
+        write_authorized_sandbox_mode(ResolvedSandboxMode::Strict);
+
+        let err = resolve_sandbox_mode_from_chain(&env.project, false, false, true).unwrap_err();
+        let LpmError::SecurityApprovalRequired(ctx) = err else {
+            panic!("expected SecurityApprovalRequired, got {err:?}");
+        };
+        assert_eq!(ctx.requested_scopes, vec!["sandbox-default".to_string()]);
+    }
+
+    #[test]
+    fn sandbox_default_weakening_accepts_either_sandbox_default_or_sandbox_none_grant() {
+        for grant_scope in [
+            crate::security_approval::ApprovalScope::SandboxDefault,
+            crate::security_approval::ApprovalScope::SandboxNone,
+        ] {
+            let env = fixture(Some("[sandbox]\nmode = \"default\"\n"));
+            let dir = tempfile::tempdir().unwrap();
+            let _scoped = lpm_cli_test_support::test_env::ScopedEnv::set([
+                ("HOME", dir.path().as_os_str().to_owned()),
+                ("LPM_HOME", dir.path().join(".lpm").into_os_string()),
+                (
+                    "LPM_SECURITY_DIR",
+                    dir.path().join(".lpm").join("security").into_os_string(),
+                ),
+                (
+                    "LPM_SECURITY_POLICY_PATH",
+                    dir.path().join("no-managed-policy.toml").into_os_string(),
+                ),
+                (
+                    "LPM_TEST_SECURITY_SECRET_HEX",
+                    std::ffi::OsString::from(
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    ),
+                ),
+                (
+                    "LPM_TEST_SECURITY_AUTH_RESULT",
+                    std::ffi::OsString::from("approve"),
+                ),
+            ]);
+            write_authorized_sandbox_mode(ResolvedSandboxMode::Strict);
+            crate::security_approval::unlock_scopes_command(
+                grant_scope.as_str(),
+                &[grant_scope],
+                &env.project,
+                crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+                false,
+                None,
+                &[],
+            )
+            .unwrap();
+
+            let (_, resolved) =
+                resolve_sandbox_mode_from_chain(&env.project, false, false, true).unwrap();
+            assert_eq!(resolved, ResolvedSandboxMode::Default);
+        }
+    }
+
+    #[test]
+    fn permissive_managed_sandbox_none_and_allow_degraded_true_allow_user_approved_unlocks() {
+        let env = fixture(Some("[sandbox]\nmode = \"none\"\nallow-degraded = true\n"));
+        let dir = tempfile::tempdir().unwrap();
+        let _scoped = lpm_cli_test_support::test_env::ScopedEnv::set([
+            ("HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_HOME", dir.path().join(".lpm").into_os_string()),
+            (
+                "LPM_SECURITY_DIR",
+                dir.path().join(".lpm").join("security").into_os_string(),
+            ),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                dir.path().join("managed-policy.toml").into_os_string(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                std::ffi::OsString::from(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                ),
+            ),
+            (
+                "LPM_TEST_SECURITY_AUTH_RESULT",
+                std::ffi::OsString::from("approve"),
+            ),
+        ]);
+        fs::write(
+            dir.path().join("managed-policy.toml"),
+            "[sandbox]\nmode = \"none\"\nallow-degraded = true\n",
+        )
+        .unwrap();
+        write_authorized_sandbox_mode(ResolvedSandboxMode::Strict);
+
+        let err = resolve_sandbox_mode_from_chain(&env.project, false, false, true).unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+
+        crate::security_approval::unlock_scopes_command(
+            "sandbox-none",
+            &[
+                crate::security_approval::ApprovalScope::SandboxNone,
+                crate::security_approval::ApprovalScope::SandboxAllowDegraded,
+            ],
+            &env.project,
+            crate::security_approval::UnlockTtl::from_secs(600).unwrap(),
+            false,
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let (options, resolved) =
+            resolve_sandbox_mode_from_chain(&env.project, false, false, true).unwrap();
+        assert_eq!(resolved, ResolvedSandboxMode::None);
+        assert!(options.allow_degraded);
     }
 }

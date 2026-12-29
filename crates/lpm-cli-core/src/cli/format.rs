@@ -585,6 +585,39 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "suggested_command": approval.suggested_command,
             }
         }),
+        lpm_common::LpmError::ManagedPolicyDenied(denied) => {
+            let mut error_obj = serde_json::Map::new();
+            error_obj.insert(
+                "code".to_string(),
+                serde_json::json!("MANAGED_POLICY_DENIED"),
+            );
+            error_obj.insert("message".to_string(), serde_json::json!(denied.message));
+            error_obj.insert(
+                "policy_path".to_string(),
+                serde_json::json!(denied.policy_path),
+            );
+            error_obj.insert("control".to_string(), serde_json::json!(denied.control));
+            error_obj.insert("enforced".to_string(), serde_json::json!(denied.enforced));
+            error_obj.insert("requested".to_string(), serde_json::json!(denied.requested));
+            if let Some(source) = &denied.source {
+                error_obj.insert("source".to_string(), serde_json::json!(source));
+            }
+            if !denied.findings.is_empty() {
+                error_obj.insert("findings".to_string(), serde_json::json!(denied.findings));
+            }
+            if let Some(suggested_command) = &denied.suggested_command {
+                error_obj.insert(
+                    "suggested_command".to_string(),
+                    serde_json::json!(suggested_command),
+                );
+            }
+            serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error_code": "managed_policy_denied",
+                "error": serde_json::Value::Object(error_obj),
+            })
+        }
         lpm_common::LpmError::NpmFirewallBlocked(blocked) => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -767,6 +800,10 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
     if let Some(remediation) = remediation_for_error(error) {
         json["remediation"] = remediation;
     }
+    let warnings = crate::security_approval::take_security_warnings();
+    if !warnings.is_empty() {
+        json["warnings"] = serde_json::json!(warnings);
+    }
     json
 }
 
@@ -840,6 +877,11 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             "human",
             "Human security approval is required to weaken this posture.",
             approval.suggested_command.as_deref(),
+        )),
+        lpm_common::LpmError::ManagedPolicyDenied(denied) => Some(entry(
+            "human",
+            "This setting is controlled by a managed security policy and cannot be overridden locally. Contact your administrator to update the managed policy.",
+            denied.suggested_command.as_deref(),
         )),
         lpm_common::LpmError::NpmFirewallBlocked(blocked) => Some(entry(
             "human",
@@ -939,6 +981,11 @@ fn next_steps_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Valu
                     "Approve the requested security change",
                     command,
                 )
+            })
+        }
+        lpm_common::LpmError::ManagedPolicyDenied(denied) => {
+            denied.suggested_command.as_deref().map(|command| {
+                crate::json_contract::command_next_steps("Install the suggested package", command)
             })
         }
         lpm_common::LpmError::StandaloneSelfUpdate {
@@ -1622,6 +1669,41 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
         }
         lpm_common::LpmError::SecurityFloor(reason) => {
             diagnostic_lines("Security floor refused", Some(reason), error)
+        }
+        lpm_common::LpmError::ManagedPolicyDenied(denied) => {
+            let lpm_common::ManagedPolicyDeniedContext {
+                message,
+                policy_path,
+                control,
+                enforced,
+                requested,
+                source,
+                findings,
+                suggested_command,
+            } = denied.as_ref();
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Managed security policy denied",
+            ))];
+            push_multiline_detail(&mut lines, "reason", message);
+            push_detail(&mut lines, "policy", install_ui::cyan(policy_path));
+            push_detail(&mut lines, "control", install_ui::cyan(control));
+            push_detail(&mut lines, "enforced", install_ui::cyan(enforced));
+            push_detail(&mut lines, "requested", install_ui::yellow(requested));
+            if let Some(source) = source {
+                push_detail(&mut lines, "source", install_ui::dim(source));
+            }
+            for finding in findings {
+                push_untrusted_detail(
+                    &mut lines,
+                    "finding",
+                    &format!("{} looks like {}", finding.package, finding.similar_to),
+                );
+            }
+            if let Some(suggested_command) = suggested_command {
+                push_detail(&mut lines, "command", install_ui::yellow(suggested_command));
+            }
+            push_diagnostic_help(&mut lines, error);
+            lines
         }
         lpm_common::LpmError::SecurityApprovalStore(reason) => {
             diagnostic_lines("Security approval store refused", Some(reason), error)

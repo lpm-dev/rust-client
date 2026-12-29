@@ -2706,8 +2706,10 @@ pub fn emit_workspace_sync_noop_report(
                 },
             });
         }
+        super::report_capture::attach_security_warnings(&mut report);
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         crate::output::success(&format!(
             "Installed {} workspace package{} in {elapsed_ms}ms",
             hit.targets.len(),

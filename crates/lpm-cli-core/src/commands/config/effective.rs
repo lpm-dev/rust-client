@@ -37,6 +37,9 @@ const LEGACY_CONFIG_PATHS: &[&str] = &[
 #[derive(Debug)]
 pub(super) struct EffectiveConfig {
     entries: Vec<EffectiveConfigEntry>,
+    warnings: Vec<serde_json::Value>,
+    managed_policy: Option<crate::security_approval::ManagedPolicyStatus>,
+    human_warnings: Vec<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -70,6 +73,8 @@ struct EffectiveConfigJson<'a> {
     action: &'static str,
     count: usize,
     entries: &'a [EffectiveConfigEntry],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    warnings: &'a [serde_json::Value],
 }
 
 impl EffectiveConfig {
@@ -122,6 +127,15 @@ impl EffectiveConfig {
         };
 
         let mut entries = Vec::with_capacity(STATIC_CONFIG_ENTRY_COUNT + 8);
+        let mut warnings = Vec::new();
+        let mut human_warnings = Vec::new();
+        if let Some(policy) = posture.managed_policy.as_ref() {
+            for warning in &policy.warnings {
+                if let Ok(value) = serde_json::to_value(warning) {
+                    warnings.push(value);
+                }
+            }
+        }
         add_save_entries(
             &mut entries,
             &project_toml,
@@ -151,6 +165,8 @@ impl EffectiveConfig {
         )?;
         add_security_entries(
             &mut entries,
+            &mut warnings,
+            &mut human_warnings,
             &project_dir,
             &package_json,
             &package_json_value,
@@ -184,7 +200,12 @@ impl EffectiveConfig {
         add_policy_extension_entries(&mut entries, &global, &user_source)?;
         add_unknown_saved_entries(&mut entries, global.into_table(), &user_source);
 
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            warnings,
+            managed_policy: posture.managed_policy,
+            human_warnings,
+        })
     }
 
     pub(super) fn print_json(&self) -> Result<(), LpmError> {
@@ -199,6 +220,7 @@ impl EffectiveConfig {
                 action: "list",
                 count: self.entries.len(),
                 entries: &self.entries,
+                warnings: &self.warnings,
             },
         )
         .map_err(|error| {
@@ -211,6 +233,12 @@ impl EffectiveConfig {
     }
 
     pub(super) fn print_human(&self) {
+        if let Some(policy) = self.managed_policy.as_ref() {
+            crate::security_approval::emit_managed_policy_warnings_once(policy, false);
+        }
+        for warning in &self.human_warnings {
+            install_ui::warn_untrusted(warning);
+        }
         let width = install_ui::stdout_columns();
         for (index, group) in self
             .entries
@@ -576,6 +604,8 @@ fn add_script_entries(
 #[allow(clippy::too_many_arguments)]
 fn add_security_entries(
     entries: &mut Vec<EffectiveConfigEntry>,
+    warnings: &mut Vec<serde_json::Value>,
+    human_warnings: &mut Vec<String>,
     project_dir: &Path,
     package: &lpm_workspace::PackageJson,
     package_json: &serde_json::Value,
@@ -696,55 +726,88 @@ fn add_security_entries(
         &global_excludes,
     )?;
     let inherits_root_age = lpm.and_then(|lpm| lpm.minimum_release_age).is_none();
-    let managed_cooldown = matches!(
-        posture.sources.minimum_release_age_secs,
-        PostureSourceKind::ManagedPolicy
-    ) || matches!(
-        posture.sources.release_age_policy,
-        PostureSourceKind::ManagedPolicy
-    );
-    let workspace_excludes = if inherits_root_age {
-        let candidate = workspace_root_age_config.minimum_release_age_exclude;
-        if candidate.is_empty()
-            || !managed_cooldown
-            || crate::security_approval::has_active_project_unlock(
-                crate::security_approval::ApprovalScope::CooldownBypass,
-                project_dir,
-                None,
-                &candidate,
-            )?
-        {
-            candidate
+    let managed_cooldown = posture.managed_floors.cooldown_is_active(release_age);
+    let managed_excludes = posture.managed_floors.minimum_release_age_exclude.clone();
+    let has_managed_excludes = !managed_excludes.is_empty();
+    let (excludes, excludes_source) = if managed_cooldown {
+        let allowed_project: Vec<String> = project_excludes
+            .into_iter()
+            .filter(|selector| {
+                lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                    selector,
+                    &managed_excludes,
+                )
+            })
+            .collect();
+        let allowed_workspace: Vec<String> = if inherits_root_age {
+            workspace_root_age_config
+                .minimum_release_age_exclude
+                .into_iter()
+                .filter(|selector| {
+                    lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                        selector,
+                        &managed_excludes,
+                    )
+                })
+                .collect()
         } else {
             Vec::new()
-        }
+        };
+        let allowed_global: Vec<String> = global_excludes
+            .into_iter()
+            .filter(|selector| {
+                lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                    selector,
+                    &managed_excludes,
+                )
+            })
+            .collect();
+        let merged = merge_unique(
+            merge_unique(managed_excludes, allowed_project),
+            merge_unique(allowed_workspace, allowed_global),
+        );
+        let source = if has_managed_excludes {
+            posture_source(PostureSourceKind::ManagedPolicy).to_string()
+        } else {
+            DEFAULT_SOURCE.to_string()
+        };
+        (merged, source)
     } else {
-        Vec::new()
+        let workspace_excludes = if inherits_root_age {
+            workspace_root_age_config.minimum_release_age_exclude
+        } else {
+            Vec::new()
+        };
+        let has_workspace_excludes = !workspace_excludes.is_empty();
+        let package_manager_excludes = package_manager_age
+            .filter(|_| {
+                posture.posture.minimum_release_age_secs() == 0
+                    && global_release_age.unwrap_or(0) == 0
+            })
+            .filter(|age| !age.exclude.is_empty());
+        let excludes = merge_unique(
+            merge_unique(managed_excludes, project_excludes),
+            merge_unique(workspace_excludes, global_excludes),
+        );
+        let excludes = match &package_manager_excludes {
+            Some(age) => merge_unique(excludes, age.exclude.clone()),
+            None => excludes,
+        };
+        let excludes_source = merged_source([
+            has_managed_excludes.then_some(posture_source(PostureSourceKind::ManagedPolicy)),
+            package_json
+                .pointer("/lpm/minimumReleaseAgeExclude")
+                .is_some()
+                .then_some(PACKAGE_JSON_SOURCE),
+            has_workspace_excludes.then_some(WORKSPACE_PACKAGE_JSON_SOURCE),
+            global
+                .get_value("minimum-release-age-exclude")
+                .is_some()
+                .then_some(user_source),
+            package_manager_excludes.as_ref().map(|age| age.setting),
+        ]);
+        (excludes, excludes_source)
     };
-    let has_workspace_excludes = !workspace_excludes.is_empty();
-    let package_manager_excludes = package_manager_age
-        .filter(|_| posture.posture.minimum_release_age_secs() == 0)
-        .filter(|age| !age.exclude.is_empty());
-    let excludes = merge_unique(
-        merge_unique(project_excludes, workspace_excludes),
-        global_excludes,
-    );
-    let excludes = match &package_manager_excludes {
-        Some(age) => merge_unique(excludes, age.exclude.clone()),
-        None => excludes,
-    };
-    let excludes_source = merged_source([
-        package_json
-            .pointer("/lpm/minimumReleaseAgeExclude")
-            .is_some()
-            .then_some(PACKAGE_JSON_SOURCE),
-        has_workspace_excludes.then_some(WORKSPACE_PACKAGE_JSON_SOURCE),
-        global
-            .get_value("minimum-release-age-exclude")
-            .is_some()
-            .then_some(user_source),
-        package_manager_excludes.as_ref().map(|age| age.setting),
-    ]);
     entries.push(EffectiveConfigEntry::new(
         "minimum-release-age-exclude",
         serde_json::json!(excludes),
@@ -995,42 +1058,75 @@ fn add_security_entries(
         }
         None => None,
     };
-    let env_typosquat_off = crate::typosquat_guard::typosquat_guard_disabled_from_env_value(
-        std::env::var("LPM_TYPOSQUAT_GUARD").ok().as_deref(),
-    );
-    let (typosquat, typosquat_source) = if let Some(candidate) = config_typosquat {
-        select_security_value(
-            candidate,
-            user_source,
-            posture.posture.typosquat_guard(),
-            posture.sources.typosquat_guard,
-            |candidate, floor| candidate.loosens(floor),
-        )
-    } else if env_typosquat_off
-        && !crate::security_floor::force_security_floor_enabled(global)
-        && !matches!(
-            posture.sources.typosquat_guard,
-            PostureSourceKind::ManagedPolicy
-        )
+    let env_typosquat_raw = std::env::var("LPM_TYPOSQUAT_GUARD").ok();
+    let env_typosquat =
+        crate::typosquat_guard::parse_typosquat_env_value(env_typosquat_raw.as_deref());
+    if env_typosquat == Some(crate::typosquat_guard::TyposquatEnvValue::Invalid)
+        && let Some(raw) = env_typosquat_raw.as_deref()
     {
-        (
-            crate::commands::config::TyposquatGuardSelection::Off,
-            "LPM_TYPOSQUAT_GUARD".to_string(),
-        )
-    } else if !matches!(
-        posture.sources.typosquat_guard,
-        PostureSourceKind::BuiltinDefault
-    ) {
-        (
-            posture.posture.typosquat_guard(),
-            posture_source(posture.sources.typosquat_guard).to_string(),
-        )
-    } else {
-        (
-            crate::commands::config::TyposquatGuardSelection::Default,
-            DEFAULT_SOURCE.to_string(),
-        )
-    };
+        let trimmed = raw.trim();
+        let message = format!(
+            "ignoring invalid LPM_TYPOSQUAT_GUARD value `{trimmed}` (typosquat_env_invalid); expected on|1|true|yes|enabled or off|0|false|no|disabled"
+        );
+        warnings.push(serde_json::json!({
+            "code": "typosquat_env_invalid",
+            "key": "LPM_TYPOSQUAT_GUARD",
+            "value": trimmed,
+            "message": message,
+        }));
+        human_warnings.push(message);
+    }
+    let (typosquat, typosquat_source) =
+        if env_typosquat == Some(crate::typosquat_guard::TyposquatEnvValue::On) {
+            if matches!(
+                posture.sources.typosquat_guard,
+                PostureSourceKind::ManagedPolicy
+            ) && !posture.posture.typosquat_guard().disables_guard()
+            {
+                (
+                    posture.posture.typosquat_guard(),
+                    posture_source(posture.sources.typosquat_guard).to_string(),
+                )
+            } else {
+                (
+                    crate::commands::config::TyposquatGuardSelection::On,
+                    "LPM_TYPOSQUAT_GUARD".to_string(),
+                )
+            }
+        } else if let Some(candidate) = config_typosquat {
+            select_security_value(
+                candidate,
+                user_source,
+                posture.posture.typosquat_guard(),
+                posture.sources.typosquat_guard,
+                |candidate, floor| candidate.loosens(floor),
+            )
+        } else if env_typosquat == Some(crate::typosquat_guard::TyposquatEnvValue::Off)
+            && !crate::security_floor::force_security_floor_enabled(global)
+            && !matches!(
+                posture.sources.typosquat_guard,
+                PostureSourceKind::ManagedPolicy
+            )
+            && posture.posture.typosquat_guard().disables_guard()
+        {
+            (
+                crate::commands::config::TyposquatGuardSelection::Off,
+                "LPM_TYPOSQUAT_GUARD".to_string(),
+            )
+        } else if !matches!(
+            posture.sources.typosquat_guard,
+            PostureSourceKind::BuiltinDefault
+        ) {
+            (
+                posture.posture.typosquat_guard(),
+                posture_source(posture.sources.typosquat_guard).to_string(),
+            )
+        } else {
+            (
+                crate::commands::config::TyposquatGuardSelection::Default,
+                DEFAULT_SOURCE.to_string(),
+            )
+        };
     entries.push(EffectiveConfigEntry::new(
         "typosquat-guard",
         typosquat.as_str(),
@@ -2218,7 +2314,8 @@ fn select_security_value<T: Copy + Eq>(
     let floor_is_authoritative = matches!(floor_source, PostureSourceKind::ManagedPolicy)
         && (candidate == floor || candidate_loosens);
     let default_defers_to_floor = candidate_source == DEFAULT_SOURCE
-        && !matches!(floor_source, PostureSourceKind::BuiltinDefault);
+        && !matches!(floor_source, PostureSourceKind::BuiltinDefault)
+        && !loosens(floor, candidate);
     if floor_is_authoritative || default_defers_to_floor || candidate_loosens {
         (floor, posture_source(floor_source).to_string())
     } else {

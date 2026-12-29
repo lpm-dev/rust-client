@@ -214,38 +214,51 @@ fn set_user_exclusions(config: &mut crate::commands::config::GlobalConfig, exclu
     }
 }
 
+fn build_result_json(
+    operation: TrustPolicyExcludeOperation<'_>,
+    result: &EditResult,
+    security_warnings: &[crate::security_approval::SecurityWarning],
+) -> serde_json::Value {
+    let mut envelope = if let Some(selector) = result.selector.as_ref() {
+        serde_json::json!({
+            "success": true,
+            "schema_version": SCHEMA_VERSION,
+            "command": USER_COMMAND,
+            "scope": USER_SCOPE,
+            "action": operation.action(),
+            "selector": selector,
+            "changed": result.changed,
+            "normalized": result.normalized,
+            "count": result.exclusions.len(),
+            "exclusions": result.exclusions,
+        })
+    } else {
+        serde_json::json!({
+            "success": true,
+            "schema_version": SCHEMA_VERSION,
+            "command": USER_COMMAND,
+            "scope": USER_SCOPE,
+            "action": operation.action(),
+            "changed": result.changed,
+            "normalized": result.normalized,
+            "count": result.exclusions.len(),
+            "exclusions": result.exclusions,
+        })
+    };
+    if !security_warnings.is_empty() {
+        envelope["warnings"] = serde_json::json!(security_warnings);
+    }
+    envelope
+}
+
 fn print_result(
     operation: TrustPolicyExcludeOperation<'_>,
     result: &EditResult,
     json_output: bool,
 ) -> Result<(), LpmError> {
+    let security_warnings = crate::security_approval::take_security_warnings();
     if json_output {
-        let envelope = if let Some(selector) = result.selector.as_ref() {
-            serde_json::json!({
-                "success": true,
-                "schema_version": SCHEMA_VERSION,
-                "command": USER_COMMAND,
-                "scope": USER_SCOPE,
-                "action": operation.action(),
-                "selector": selector,
-                "changed": result.changed,
-                "normalized": result.normalized,
-                "count": result.exclusions.len(),
-                "exclusions": result.exclusions,
-            })
-        } else {
-            serde_json::json!({
-                "success": true,
-                "schema_version": SCHEMA_VERSION,
-                "command": USER_COMMAND,
-                "scope": USER_SCOPE,
-                "action": operation.action(),
-                "changed": result.changed,
-                "normalized": result.normalized,
-                "count": result.exclusions.len(),
-                "exclusions": result.exclusions,
-            })
-        };
+        let envelope = build_result_json(operation, result, &security_warnings);
         println!("{}", serde_json::to_string_pretty(&envelope)?);
         return Ok(());
     }
@@ -291,4 +304,30 @@ fn print_result(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_json_attaches_security_warnings_when_present() {
+        let result = EditResult {
+            exclusions: Vec::new(),
+            selector: Some("left-pad".to_string()),
+            changed: true,
+            normalized: false,
+        };
+        let envelope = build_result_json(
+            TrustPolicyExcludeOperation::Remove("left-pad"),
+            &result,
+            &[crate::security_approval::SecurityWarning {
+                code: "security_floor_unsigned".to_string(),
+                message: "floor unsigned".to_string(),
+            }],
+        );
+        let warnings = envelope["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["code"], "security_floor_unsigned");
+    }
 }

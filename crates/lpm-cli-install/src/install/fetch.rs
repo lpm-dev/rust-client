@@ -2672,13 +2672,9 @@ pub(super) async fn run_online_fetch_phase(
         verify_policy.enforce,
         crate::provenance_fetch::EnforceMode::Off
     ) {
-        crate::security_approval::ensure_project_unlock(
-            crate::security_approval::ApprovalScope::ProvenanceUnverified,
+        crate::security_approval::ensure_runtime_sigstore_skip_authorized(
             policy_project_dir,
             json_output,
-            crate::security_approval::ApprovalSource::CliFlag,
-            "This install skips Sigstore verification for one or more packages in this project.",
-            None,
             &unverified_provenance_packages,
         )?;
         true

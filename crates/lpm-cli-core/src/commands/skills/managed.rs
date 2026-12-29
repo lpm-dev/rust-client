@@ -3432,6 +3432,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         LpmError::EnvHidden(context) => context.message.clone(),
         LpmError::EnvBroker(context) => context.message.clone(),
         LpmError::EnvWriteValidation(context) => context.message.clone(),
+        LpmError::ManagedPolicyDenied(context) => context.message.clone(),
         LpmError::Io(error) => error.to_string(),
         LpmError::Json(error) => error.to_string(),
         error @ (LpmError::InvalidPackageName(_)

@@ -1223,6 +1223,16 @@ async fn run_inner(
     if let Some(check) = self::sigstore::check_sigstore_authorization(project_dir, &global_config) {
         checks.push(check);
     }
+    if let Ok(effective) = crate::security_approval::load_effective_authorized_posture()
+        && let Some(policy) = effective.managed_policy
+    {
+        for warning in policy.warnings {
+            checks.push(Check::warn(
+                &doctor_catalog::MANAGED_POLICY_UNKNOWN_KEY,
+                &warning.message,
+            ));
+        }
+    }
 
     // === — Script policy + sandbox (Extended) ===
     //

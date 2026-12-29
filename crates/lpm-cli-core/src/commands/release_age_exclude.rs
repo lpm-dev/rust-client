@@ -80,6 +80,11 @@ pub(crate) fn run_project(
     json_output: bool,
 ) -> Result<(), LpmError> {
     let (manifest_path, mut manifest, result) = prepare_project_edit(project_dir, operation)?;
+    let warnings = if matches!(operation, ReleaseAgeExcludeOperation::Add(_)) {
+        project_exclusion_warnings(project_dir, &manifest, result.selector.as_deref())?
+    } else {
+        Vec::new()
+    };
     if result.storage_changed() {
         set_project_exclusions(&mut manifest, &result.exclusions)?;
         write_project_manifest(&manifest_path, &manifest)?;
@@ -89,8 +94,70 @@ pub(crate) fn run_project(
         PROJECT_SCOPE,
         operation,
         &result,
+        &warnings,
         json_output,
     )
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ExclusionWarning {
+    code: &'static str,
+    message: String,
+}
+
+fn project_exclusion_warnings(
+    project_dir: &Path,
+    manifest: &serde_json::Value,
+    selector: Option<&str>,
+) -> Result<Vec<ExclusionWarning>, LpmError> {
+    let Some(selector) = selector else {
+        return Ok(Vec::new());
+    };
+    let effective = crate::security_approval::load_effective_authorized_posture()?;
+    let global = lpm_cli_config::GlobalConfig::load_checked()?;
+    let global_age = global.get_u64(lpm_cli_config::release_age_config::GLOBAL_KEY);
+    let project_age = manifest
+        .pointer("/lpm/minimumReleaseAge")
+        .and_then(serde_json::Value::as_u64);
+    let active_user_age = effective
+        .posture
+        .minimum_release_age_secs()
+        .max(global_age.unwrap_or(0));
+    let active_age = crate::release_age_config::project_active_release_age_secs(
+        project_dir,
+        project_age,
+        global_age,
+        effective.posture.minimum_release_age_secs(),
+    )?;
+    if effective.managed_floors.cooldown_is_active(active_age) {
+        if !lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+            selector,
+            &effective.managed_floors.minimum_release_age_exclude,
+        ) {
+            return Ok(vec![ExclusionWarning {
+                code: "release_age_exclusion_blocked_by_managed_policy",
+                message: format!(
+                    "Saved `{selector}` to package.json, but the active managed security policy controls release-age cooldown and will reject this exclusion during install unless an administrator adds it to the managed policy."
+                ),
+            }]);
+        }
+        return Ok(Vec::new());
+    }
+    if active_user_age > 0
+        && !lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+            selector,
+            &effective.approved_posture.minimum_release_age_exclude,
+        )
+    {
+        return Ok(vec![ExclusionWarning {
+            code: "release_age_exclusion_requires_approval",
+            message: format!(
+                "Saved `{selector}` to package.json, but an active release-age cooldown is enforced on this machine; installs will require approval (`lpm security unlock cooldown-bypass --project . --package {}`) for this exclusion to take effect.",
+                crate::security_approval::quote_shell_arg(selector),
+            ),
+        }]);
+    }
+    Ok(Vec::new())
 }
 
 pub(crate) fn validate_project(
@@ -184,7 +251,14 @@ pub(crate) async fn run_user(
             operation,
         )?
     };
-    print_result(USER_COMMAND, USER_SCOPE, operation, &result, json_output)
+    print_result(
+        USER_COMMAND,
+        USER_SCOPE,
+        operation,
+        &result,
+        &[],
+        json_output,
+    )
 }
 
 fn edit_exclusions(
@@ -381,40 +455,73 @@ fn set_user_exclusions(config: &mut crate::commands::config::GlobalConfig, exclu
     }
 }
 
+fn build_result_json(
+    command: &str,
+    scope: &str,
+    operation: ReleaseAgeExcludeOperation<'_>,
+    result: &EditResult,
+    warnings: &[ExclusionWarning],
+    security_warnings: &[crate::security_approval::SecurityWarning],
+) -> serde_json::Value {
+    let mut envelope = if let Some(selector) = result.selector.as_ref() {
+        serde_json::json!({
+            "success": true,
+            "schema_version": SCHEMA_VERSION,
+            "command": command,
+            "scope": scope,
+            "action": operation.action(),
+            "selector": selector,
+            "changed": result.changed,
+            "normalized": result.normalized,
+            "count": result.exclusions.len(),
+            "exclusions": result.exclusions,
+        })
+    } else {
+        serde_json::json!({
+            "success": true,
+            "schema_version": SCHEMA_VERSION,
+            "command": command,
+            "scope": scope,
+            "action": operation.action(),
+            "changed": result.changed,
+            "normalized": result.normalized,
+            "count": result.exclusions.len(),
+            "exclusions": result.exclusions,
+        })
+    };
+    let mut combined_warnings: Vec<serde_json::Value> = warnings
+        .iter()
+        .map(|warning| serde_json::json!(warning))
+        .collect();
+    combined_warnings.extend(
+        security_warnings
+            .iter()
+            .map(|warning| serde_json::json!(warning)),
+    );
+    if !combined_warnings.is_empty() {
+        envelope["warnings"] = serde_json::Value::Array(combined_warnings);
+    }
+    envelope
+}
+
 fn print_result(
     command: &str,
     scope: &str,
     operation: ReleaseAgeExcludeOperation<'_>,
     result: &EditResult,
+    warnings: &[ExclusionWarning],
     json_output: bool,
 ) -> Result<(), LpmError> {
+    let security_warnings = crate::security_approval::take_security_warnings();
     if json_output {
-        let envelope = if let Some(selector) = result.selector.as_ref() {
-            serde_json::json!({
-                "success": true,
-                "schema_version": SCHEMA_VERSION,
-                "command": command,
-                "scope": scope,
-                "action": operation.action(),
-                "selector": selector,
-                "changed": result.changed,
-                "normalized": result.normalized,
-                "count": result.exclusions.len(),
-                "exclusions": result.exclusions,
-            })
-        } else {
-            serde_json::json!({
-                "success": true,
-                "schema_version": SCHEMA_VERSION,
-                "command": command,
-                "scope": scope,
-                "action": operation.action(),
-                "changed": result.changed,
-                "normalized": result.normalized,
-                "count": result.exclusions.len(),
-                "exclusions": result.exclusions,
-            })
-        };
+        let envelope = build_result_json(
+            command,
+            scope,
+            operation,
+            result,
+            warnings,
+            &security_warnings,
+        );
         println!("{}", serde_json::to_string_pretty(&envelope)?);
         return Ok(());
     }
@@ -441,6 +548,9 @@ fn print_result(
                 crate::install_ui::done_untrusted(&format!(
                     "{selector} is already in {scope} release-age exclusions{normalization}"
                 ));
+            }
+            for warning in warnings {
+                crate::install_ui::warn_untrusted(&warning.message);
             }
         }
         ReleaseAgeExcludeOperation::Remove(_) => {
@@ -516,5 +626,60 @@ mod tests {
         assert!(!result.changed);
         assert!(result.normalized);
         assert_eq!(result.exclusions, ["react"]);
+    }
+
+    #[test]
+    fn result_json_merges_exclusion_and_security_warnings() {
+        let result = EditResult {
+            exclusions: Vec::new(),
+            selector: Some("left-pad".to_string()),
+            changed: true,
+            normalized: false,
+        };
+        let envelope = build_result_json(
+            USER_COMMAND,
+            USER_SCOPE,
+            ReleaseAgeExcludeOperation::Remove("left-pad"),
+            &result,
+            &[ExclusionWarning {
+                code: "release_age_exclusion_requires_approval",
+                message: "exclusion needs approval".to_string(),
+            }],
+            &[crate::security_approval::SecurityWarning {
+                code: "security_floor_unsigned".to_string(),
+                message: "floor unsigned".to_string(),
+            }],
+        );
+        let warnings = envelope["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(
+            warnings[0]["code"],
+            "release_age_exclusion_requires_approval"
+        );
+        assert_eq!(warnings[1]["code"], "security_floor_unsigned");
+    }
+
+    #[test]
+    fn project_exclusion_warnings_detect_managed_strict_policy_with_npmrc_fallback_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let manifest = serde_json::json!({ "name": "app", "version": "1.0.0" });
+        std::fs::write(project.path().join("package.json"), manifest.to_string()).unwrap();
+        std::fs::write(project.path().join(".npmrc"), "min-release-age=7\n").unwrap();
+        crate::security_approval::test_support::with_test_env(dir.path(), || {
+            std::fs::write(
+                dir.path().join("managed-security-policy.toml"),
+                "release-age-policy = \"strict\"\n",
+            )
+            .unwrap();
+
+            let warnings =
+                project_exclusion_warnings(project.path(), &manifest, Some("fresh-pkg")).unwrap();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(
+                warnings[0].code,
+                "release_age_exclusion_blocked_by_managed_policy"
+            );
+        });
     }
 }

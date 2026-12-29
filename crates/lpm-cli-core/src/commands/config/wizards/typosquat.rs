@@ -124,15 +124,14 @@ pub(in crate::commands::config) fn announce_typosquat_guard_set(
     json_output: bool,
 ) {
     if json_output {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "success": true,
-                TYPOSQUAT_GUARD_KEY: selection.as_str(),
-            }))
-            .unwrap()
-        );
+        let mut payload = serde_json::json!({
+            "success": true,
+            TYPOSQUAT_GUARD_KEY: selection.as_str(),
+        });
+        super::super::attach_pending_security_warnings(&mut payload);
+        println!("{}", serde_json::to_string_pretty(&payload).unwrap());
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         install_ui::done_line(crate::install_ui::terminal_line!(
             "Set typosquat-guard = {}",
             install_ui::bold(&format_current_typosquat_guard(Some(selection))),

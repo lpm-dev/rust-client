@@ -180,6 +180,26 @@ fn parse_unlock_ttl(raw: &str) -> Result<security_approval::UnlockTtl, String> {
     })
 }
 
+/// clap `value_parser` for `lpm security unlock --min-release-age`: a
+/// non-negative release-age duration (`0`, `12h`, `2d`, or seconds).
+fn parse_unlock_min_release_age(raw: &str) -> Result<u64, String> {
+    crate::release_age_config::parse_duration(raw)
+        .map_err(|_| "use a non-negative duration such as `0`, `12h`, `2d`, or seconds".to_owned())
+}
+
+fn ensure_supported_min_release_age(
+    selector: SecurityScopeSelector,
+    min_release_age: Option<u64>,
+) -> Result<(), LpmError> {
+    if min_release_age.is_some() && selector != SecurityScopeSelector::CooldownBypass {
+        return Err(LpmError::Usage {
+            kind: lpm_common::UsageKind::ArgumentConflict,
+            message: "`--min-release-age` can only be used with `cooldown-bypass`".into(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SecurityCmd {
     /// Temporarily approve one guarded weakening. Use --project for project operations.
@@ -198,6 +218,10 @@ pub enum SecurityCmd {
         /// Time to keep the unlock active (`10m`, `1h`, `30d`, `365d`).
         #[arg(long, default_value = "10m", value_parser = parse_unlock_ttl)]
         ttl: security_approval::UnlockTtl,
+
+        /// Lowest release age allowed by a `cooldown-bypass` unlock (`0`, `12h`, `2d`, or seconds).
+        #[arg(long = "min-release-age", value_name = "DURATION", value_parser = parse_unlock_min_release_age)]
+        min_release_age: Option<u64>,
 
         /// Restrict the unlock to one or more package names.
         #[arg(long = "package", value_name = "PKG", value_parser = parse_package_filter)]
@@ -273,9 +297,11 @@ pub async fn run(
             project,
             global,
             ttl,
+            min_release_age,
             packages,
         } => {
             ensure_supported_package_filters(*scope, packages)?;
+            ensure_supported_min_release_age(*scope, *min_release_age)?;
             let ttl_secs = ttl.as_secs();
             let target = resolve_unlock_target(project.as_deref(), *global);
             let grant = if target.kind == UnlockTargetKind::Global {
@@ -284,6 +310,7 @@ pub async fn run(
                     &scope.resolve_scopes(),
                     *ttl,
                     json_output,
+                    *min_release_age,
                     packages,
                 )?
             } else {
@@ -293,29 +320,29 @@ pub async fn run(
                     target.project_dir.as_deref().expect("project target path"),
                     *ttl,
                     json_output,
-                    None,
+                    *min_release_age,
                     packages,
                 )?
             };
 
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "success": true,
-                        "scope": scope.as_str(),
-                        "selector": scope.as_str(),
-                        "scopes": grant.scopes.iter().map(|value| value.as_str()).collect::<Vec<_>>(),
-                        "target": grant.target.as_str(),
-                        "ttl_secs": ttl_secs,
-                        "ttl": security_approval::format_unlock_duration(ttl_secs),
-                        "packages": grant.packages,
-                        "project_root": grant.project_root,
-                        "issued_at": grant.issued_at,
-                        "expires_at": grant.expires_at,
-                    }))
-                    .unwrap()
-                );
+                let mut payload = serde_json::json!({
+                    "success": true,
+                    "scope": scope.as_str(),
+                    "selector": scope.as_str(),
+                    "scopes": grant.scopes.iter().map(|value| value.as_str()).collect::<Vec<_>>(),
+                    "target": grant.target.as_str(),
+                    "ttl_secs": ttl_secs,
+                    "ttl": security_approval::format_unlock_duration(ttl_secs),
+                    "packages": grant.packages,
+                    "project_root": grant.project_root,
+                    "issued_at": grant.issued_at,
+                    "expires_at": grant.expires_at,
+                });
+                if let Some(secs) = grant.limits.min_release_age_secs {
+                    payload["min_release_age_secs"] = serde_json::json!(secs);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
             } else {
                 install_ui::done_untrusted(&format!(
                     "Temporary {} unlock for {} is active for {}.",
@@ -396,14 +423,16 @@ pub async fn run(
             };
 
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "success": true,
-                        "status": status,
-                    }))
-                    .unwrap()
-                );
+                let mut payload = serde_json::json!({
+                    "success": true,
+                    "status": status,
+                });
+                if let Some(policy) = status.managed_policy.as_ref()
+                    && !policy.warnings.is_empty()
+                {
+                    payload["warnings"] = serde_json::json!(policy.warnings);
+                }
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
                 return Ok(());
             }
 
@@ -575,6 +604,16 @@ fn push_managed_policy_details(
             install_ui::dim(controls_label),
             install_ui::dim(&policy.enforced_controls.join(", ")),
         ]);
+    }
+    for warning in &policy.warnings {
+        let detail = match warning.did_you_mean.as_deref() {
+            Some(suggestion) => format!(
+                "unknown key `{}` (did you mean `{suggestion}`?)",
+                warning.key
+            ),
+            None => format!("unknown key `{}` (ignored)", warning.key),
+        };
+        fields.row([install_ui::yellow("warning"), install_ui::yellow(&detail)]);
     }
 }
 

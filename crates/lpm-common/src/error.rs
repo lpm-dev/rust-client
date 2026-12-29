@@ -197,6 +197,19 @@ pub struct SecurityApprovalRequiredErrorContext {
     pub suggested_command: Option<String>,
 }
 
+/// A request denied by an administrator-owned managed security policy.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct ManagedPolicyDeniedContext {
+    pub message: String,
+    pub policy_path: String,
+    pub control: String,
+    pub enforced: String,
+    pub requested: String,
+    pub source: Option<String>,
+    pub findings: Vec<TyposquatErrorFinding>,
+    pub suggested_command: Option<String>,
+}
+
 /// Where an LPM Firewall block came from: the verdict check LPM CLI runs
 /// before downloading, or the registry refusing a download itself.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -1501,11 +1514,20 @@ pub enum LpmError {
     #[diagnostic(
         code(lpm::security_floor),
         help(
-            "This request would lower the current machine floor while `force-security-floor = true` is active. \
-             Keep the stricter posture, or lower the floor intentionally in ~/.lpm/config.toml before retrying."
+            "Keep the stricter security posture, or resolve the condition noted above before retrying."
         )
     )]
     SecurityFloor(String),
+
+    #[error("managed security policy denied: {}", .0.message)]
+    #[diagnostic(
+        code(lpm::managed_policy_denied),
+        help(
+            "This setting is controlled by a managed security policy and cannot be overridden locally. \
+             Contact your administrator to update the managed policy."
+        )
+    )]
+    ManagedPolicyDenied(Box<ManagedPolicyDeniedContext>),
 
     #[error("security approval store refused: {0}")]
     #[diagnostic(
@@ -2092,6 +2114,7 @@ impl LpmError {
             LpmError::ProvenanceUnavailable(_) => "provenance_unavailable",
             LpmError::SelfUpdate(_) | LpmError::StandaloneSelfUpdate { .. } => "self_update",
             LpmError::SecurityFloor(_) => "security_floor",
+            LpmError::ManagedPolicyDenied(_) => "managed_policy_denied",
             LpmError::SecurityApprovalStore(_) => "security_approval_store",
             LpmError::SecurityApprovalRequired(_) => "security_approval_required",
         }
@@ -2517,6 +2540,16 @@ mod tests {
                 reinstall_command: "x".into(),
             },
             LpmError::SecurityFloor("x".into()),
+            LpmError::ManagedPolicyDenied(Box::new(ManagedPolicyDeniedContext {
+                message: "managed policy keeps sandbox.mode at strict".into(),
+                policy_path: "/etc/lpm/security-policy.toml".into(),
+                control: "sandbox.mode".into(),
+                enforced: "strict".into(),
+                requested: "default".into(),
+                source: None,
+                findings: Vec::new(),
+                suggested_command: None,
+            })),
             LpmError::SecurityApprovalStore("x".into()),
             LpmError::SudoNotSupported,
             LpmError::CredentialRequired("x".into()),
@@ -3013,6 +3046,25 @@ mod tests {
             LpmError::SecurityFloor("x".into()).error_code(),
             "security_floor"
         );
+        let managed_denied = LpmError::ManagedPolicyDenied(Box::new(ManagedPolicyDeniedContext {
+            message: "managed policy keeps sandbox.mode at strict".into(),
+            policy_path: "/etc/lpm/security-policy.toml".into(),
+            control: "sandbox.mode".into(),
+            enforced: "strict".into(),
+            requested: "default".into(),
+            source: None,
+            findings: Vec::new(),
+            suggested_command: None,
+        }));
+        assert_eq!(managed_denied.error_code(), "managed_policy_denied");
+        let managed_help = managed_denied.help().unwrap().to_string();
+        assert!(!managed_help.contains("force-security-floor"));
+        assert!(managed_help.contains("managed security policy"));
+        let floor_help = LpmError::SecurityFloor("x".into())
+            .help()
+            .unwrap()
+            .to_string();
+        assert!(!floor_help.contains("force-security-floor"));
     }
 
     fn resolution_error_context() -> ResolutionErrorContext {

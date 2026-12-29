@@ -1163,6 +1163,23 @@ enum JsonOutputMode {
     CollectItem,
 }
 
+fn attach_security_warnings(report: &mut serde_json::Value) {
+    let warnings = crate::security_approval::take_security_warnings();
+    if warnings.is_empty() {
+        return;
+    }
+    let values = warnings
+        .into_iter()
+        .map(|warning| serde_json::Value::String(warning.message));
+    match report
+        .get_mut("warnings")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        Some(existing) => existing.extend(values),
+        None => report["warnings"] = serde_json::Value::Array(values.collect()),
+    }
+}
+
 fn write_json_stdout(value: &serde_json::Value) -> Result<(), LpmError> {
     let stdout = std::io::stdout();
     let mut stdout = stdout.lock();
@@ -1749,6 +1766,7 @@ pub async fn run(
                 }
                 crate::commands::install::attach_lockfile_libc_report(&mut single);
                 crate::oidc::attach_spent_by_the_firewall_warning(&mut single);
+                attach_security_warnings(&mut single);
                 write_json_stdout(&single)?;
             } else {
                 let total_files_copied: usize = items
@@ -1791,6 +1809,7 @@ pub async fn run(
                 }
                 crate::commands::install::attach_lockfile_libc_report(&mut output);
                 crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+                attach_security_warnings(&mut output);
                 write_json_stdout(&output)?;
             }
             if !all_merge_conflicts.is_empty() {
@@ -2015,6 +2034,7 @@ pub async fn run(
             }
             crate::commands::install::attach_lockfile_libc_report(&mut output);
             crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+            attach_security_warnings(&mut output);
             write_json_stdout(&output)?;
             if !outcome.merge_conflicts.is_empty() {
                 return Err(LpmError::ExitCode(1));
@@ -2191,6 +2211,7 @@ pub async fn run(
         }
         crate::commands::install::attach_lockfile_libc_report(&mut output);
         crate::oidc::attach_spent_by_the_firewall_warning(&mut output);
+        attach_security_warnings(&mut output);
         write_json_stdout(&output)?;
         if !all_merge_conflicts.is_empty() {
             return Err(LpmError::ExitCode(1));

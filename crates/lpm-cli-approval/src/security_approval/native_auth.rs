@@ -24,7 +24,7 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
 
 #[cfg(target_os = "linux")]
 fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
-    use std::io::IsTerminal as _;
+    use std::io::{IsTerminal as _, Write as _};
 
     let file_allowed = lpm_common::key_storage::use_file_key_storage_checked()
         .map_err(LpmError::SecurityApprovalStore)?;
@@ -51,7 +51,14 @@ fn request_platform_approval(prompt: &str) -> Result<bool, LpmError> {
         return prompt_headless_linux_tty_confirmation(prompt);
     }
 
-    run_native_auth_command(pkexec_cmd?)
+    let command = pkexec_cmd?;
+    let _ = writeln!(std::io::stderr(), "{}", format_linux_pkexec_notice(prompt));
+    run_native_auth_command(command)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_linux_pkexec_notice(prompt: &str) -> String {
+    format!("LPM security approval: {prompt}")
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -568,6 +575,17 @@ mod backend_tests {
             error.to_string().contains("unavailable on this machine"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn linux_pkexec_notice_surfaces_full_approval_context() {
+        let notice = super::format_linux_pkexec_notice(
+            "Approve trust-bulk-approve for widget in my-shop for 10m?",
+        );
+        assert!(notice.contains("trust-bulk-approve"));
+        assert!(notice.contains("widget"));
+        assert!(notice.contains("my-shop"));
+        assert!(notice.contains("10m"));
     }
 
     #[cfg(target_os = "macos")]

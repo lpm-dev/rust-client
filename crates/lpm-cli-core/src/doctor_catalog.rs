@@ -2001,6 +2001,18 @@ pub static POLICY_FORCE_SECURITY_FLOOR: CheckEntry = CheckEntry {
     auto_fix: None,
 };
 
+pub static MANAGED_POLICY_UNKNOWN_KEY: CheckEntry = CheckEntry {
+    code: "managed_policy_unknown_key",
+    name: "Managed security policy",
+    category: Category::Policy,
+    tier: Tier::Fast,
+    description: "The managed security policy contains an unrecognized key or section that LPM ignores.",
+    when_fires: "A managed security policy file contains an unknown top-level key or section key.",
+    remediation: "Fix the misspelled key or remove the unsupported setting from the managed security policy file, then verify with `lpm security status`.",
+    possible_severities: &[Severity::Warn],
+    auto_fix: None,
+};
+
 // ──────────────────────────────────────────────────────────────────
 // Manifest compat (workspace-owned; thin adapter)
 // ──────────────────────────────────────────────────────────────────
@@ -2385,6 +2397,7 @@ pub static CLI_CATALOG: &[&CheckEntry] = &[
     &SANDBOX_LPM_HOME_REACHABLE,
     &SANDBOX_PROBE_FAILED,
     &POLICY_FORCE_SECURITY_FLOOR,
+    &MANAGED_POLICY_UNKNOWN_KEY,
     // Sigstore provenance posture
     &SIGSTORE_CONFIG_APPROVAL_REQUIRED,
     &SIGSTORE_VERIFY_ENFORCED,

@@ -3289,3 +3289,625 @@ fn install_filter_with_zero_matches_emits_valid_json_envelope() {
     let sync_env = parse_json_output(&sync_out.stdout);
     assert_eq!(sync_env["success"], true);
 }
+
+#[test]
+fn managed_policy_denied_emits_stable_json_contract_for_sandbox_and_typosquat() {
+    let project = TempProject::empty(r#"{"name":"managed-json-contract","version":"1.0.0"}"#);
+    let policy_path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &policy_path,
+        "typosquat-guard = \"on\"\n\n[sandbox]\nmode = \"strict\"\n",
+    )
+    .unwrap();
+    let policy_path_str = policy_path.display().to_string();
+
+    let sandbox_out = lpm(&project)
+        .args(["config", "sandbox", "--set", "default", "--json"])
+        .output()
+        .expect("run config sandbox --set default under managed policy");
+    assert!(!sandbox_out.status.success());
+    let mut sandbox_env = parse_json_output(&sandbox_out.stdout);
+    assert_eq!(sandbox_env["success"], false);
+    assert_eq!(sandbox_env["error_code"], "managed_policy_denied");
+    assert_eq!(sandbox_env["error"]["code"], "MANAGED_POLICY_DENIED");
+    assert_eq!(sandbox_env["error"]["policy_path"], policy_path_str);
+    assert_eq!(sandbox_env["error"]["control"], "sandbox.mode");
+    assert_eq!(sandbox_env["error"]["enforced"], "strict");
+    assert_eq!(sandbox_env["error"]["requested"], "default");
+    assert_eq!(sandbox_env["error"]["source"], "config");
+
+    let sandbox_norm = sandbox_env["error"]["message"]
+        .as_str()
+        .unwrap()
+        .replace(&policy_path_str, "<MANAGED_POLICY_PATH>");
+    sandbox_env["error"]["message"] = serde_json::json!(sandbox_norm);
+    sandbox_env["error"]["policy_path"] = serde_json::json!("<MANAGED_POLICY_PATH>");
+    insta::assert_json_snapshot!(sandbox_env, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error_code": "managed_policy_denied",
+      "error": {
+        "code": "MANAGED_POLICY_DENIED",
+        "message": "managed security policy `<MANAGED_POLICY_PATH>` keeps `sandbox.mode` at `strict`. Update that higher-authority policy before setting `sandbox.mode` to `default` here.",
+        "policy_path": "<MANAGED_POLICY_PATH>",
+        "control": "sandbox.mode",
+        "enforced": "strict",
+        "requested": "default",
+        "source": "config"
+      },
+      "remediation": {
+        "actor": "human",
+        "summary": "This setting is controlled by a managed security policy and cannot be overridden locally. Contact your administrator to update the managed policy."
+      }
+    }
+    "###);
+
+    let typo_out = lpm(&project)
+        .args(["install", "expres", "--json"])
+        .output()
+        .expect("run install expres under managed typosquat policy");
+    assert!(!typo_out.status.success());
+    let mut typo_env = parse_json_output(&typo_out.stdout);
+    assert_eq!(typo_env["success"], false);
+    assert_eq!(typo_env["error_code"], "managed_policy_denied");
+    assert_eq!(typo_env["error"]["code"], "MANAGED_POLICY_DENIED");
+    assert_eq!(typo_env["error"]["control"], "typosquat-guard");
+    assert_eq!(typo_env["error"]["enforced"], "on");
+    assert_eq!(typo_env["error"]["requested"], "expres");
+    assert_eq!(
+        typo_env["error"]["suggested_command"],
+        "lpm install express"
+    );
+    assert_eq!(typo_env["error"]["findings"][0]["package"], "expres");
+    assert_eq!(typo_env["error"]["findings"][0]["similar_to"], "express");
+
+    let typo_norm = typo_env["error"]["message"]
+        .as_str()
+        .unwrap()
+        .replace(&policy_path_str, "<MANAGED_POLICY_PATH>");
+    typo_env["error"]["message"] = serde_json::json!(typo_norm);
+    typo_env["error"]["policy_path"] = serde_json::json!("<MANAGED_POLICY_PATH>");
+    insta::assert_json_snapshot!(typo_env, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error_code": "managed_policy_denied",
+      "error": {
+        "code": "MANAGED_POLICY_DENIED",
+        "message": "managed security policy `<MANAGED_POLICY_PATH>` blocked suspicious package `expres` (looks like `express`); ask your administrator to add a `[[typosquat.allow]]` entry if intentional.",
+        "policy_path": "<MANAGED_POLICY_PATH>",
+        "control": "typosquat-guard",
+        "enforced": "on",
+        "requested": "expres",
+        "source": "cli",
+        "findings": [
+          {
+            "package": "expres",
+            "similar_to": "express",
+            "technique": "edit_distance",
+            "source": "cli"
+          }
+        ],
+        "suggested_command": "lpm install express"
+      },
+      "next_steps": [
+        {
+          "description": "Install the suggested package",
+          "command": "lpm install express"
+        }
+      ],
+      "remediation": {
+        "actor": "human",
+        "summary": "This setting is controlled by a managed security policy and cannot be overridden locally. Contact your administrator to update the managed policy.",
+        "command": "lpm install express"
+      }
+    }
+    "###);
+}
+
+#[test]
+fn security_status_json_emits_structured_managed_policy_unknown_key_warnings() {
+    let project = TempProject::empty(r#"{"name":"managed-warnings-json","version":"1.0.0"}"#);
+    let policy_path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &policy_path,
+        "minimum-release-age = 86400\nscript_policy = \"deny\"\n\n[sandboxx]\nmode = \"strict\"\n",
+    )
+    .unwrap();
+    let policy_path_str = policy_path.display().to_string();
+
+    let output = lpm(&project)
+        .args(["security", "status", "--global", "--json"])
+        .output()
+        .expect("run security status --global --json");
+    assert!(
+        output.status.success(),
+        "security status must succeed with warnings:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "security status --json must not write warnings to stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["success"], true);
+    assert_eq!(
+        json["warnings"],
+        json["status"]["managed_policy"]["warnings"]
+    );
+    let mut warnings = json["warnings"].clone();
+    for warning in warnings.as_array_mut().unwrap() {
+        assert_eq!(warning["code"], "managed_policy_unknown_key");
+        assert_eq!(warning["path"], policy_path_str);
+        warning["path"] = serde_json::json!("<MANAGED_POLICY_PATH>");
+        let msg = warning["message"]
+            .as_str()
+            .unwrap()
+            .replace(&policy_path_str, "<MANAGED_POLICY_PATH>");
+        warning["message"] = serde_json::json!(msg);
+    }
+    insta::assert_json_snapshot!(warnings, @r###"
+    [
+      {
+        "code": "managed_policy_unknown_key",
+        "key": "minimum-release-age",
+        "did_you_mean": "minimum-release-age-secs",
+        "path": "<MANAGED_POLICY_PATH>",
+        "message": "managed security policy `<MANAGED_POLICY_PATH>` contains unknown key `minimum-release-age` (ignored); did you mean `minimum-release-age-secs`?"
+      },
+      {
+        "code": "managed_policy_unknown_key",
+        "key": "sandboxx",
+        "did_you_mean": "sandbox",
+        "path": "<MANAGED_POLICY_PATH>",
+        "message": "managed security policy `<MANAGED_POLICY_PATH>` contains unknown key `sandboxx` (ignored); did you mean `sandbox`?"
+      },
+      {
+        "code": "managed_policy_unknown_key",
+        "key": "script_policy",
+        "did_you_mean": "script-policy",
+        "path": "<MANAGED_POLICY_PATH>",
+        "message": "managed security policy `<MANAGED_POLICY_PATH>` contains unknown key `script_policy` (ignored); did you mean `script-policy`?"
+      }
+    ]
+    "###);
+}
+
+#[test]
+fn security_status_and_config_list_json_reflect_monotonic_floor_managed_exclusions_and_empty_stderr()
+ {
+    let project = TempProject::empty(
+        r#"{
+  "name": "monotonic-status-parity",
+  "version": "1.0.0",
+  "lpm": {
+    "minimumReleaseAgeExclude": ["disallowed-repo-pkg"]
+  }
+}"#,
+    );
+    let tighten_age = lpm(&project)
+        .args(["config", "release-age", "--set", "7d", "--json"])
+        .output()
+        .expect("set user 7d cooldown floor");
+    assert!(tighten_age.status.success());
+
+    let policy_path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &policy_path,
+        "minimum-release-age-secs = 86400\nminimum-release-age-exclude = [\"@acme/*\"]\nscript_policy = \"deny\"\n",
+    )
+    .unwrap();
+
+    let status_out = lpm(&project)
+        .args(["security", "status", "--global", "--json"])
+        .output()
+        .expect("run security status --global --json");
+    assert!(status_out.status.success());
+    assert!(
+        status_out.stderr.is_empty(),
+        "security status --json must have empty stderr: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_json = parse_json_output(&status_out.stdout);
+    assert_eq!(
+        status_json["status"]["effective_floor"]["minimum_release_age_secs"],
+        604_800
+    );
+    assert_eq!(
+        status_json["status"]["effective_floor"]["minimum_release_age_exclude"],
+        serde_json::json!(["@acme/*"])
+    );
+    assert_eq!(
+        status_json["status"]["floor_sources"]["minimum_release_age_secs"],
+        "approved-store"
+    );
+
+    let list_out = lpm(&project)
+        .env("LPM_TYPOSQUAT_GUARD", "invalid-mode")
+        .args(["config", "list", "--json"])
+        .output()
+        .expect("run config list --json");
+    assert!(list_out.status.success());
+    assert!(
+        list_out.stderr.is_empty(),
+        "config list --json must have empty stderr: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let list_json = parse_json_output(&list_out.stdout);
+    let entries = list_json["entries"].as_array().unwrap();
+    let age_entry = entries
+        .iter()
+        .find(|e| e["key"] == "minimum-release-age-secs")
+        .unwrap();
+    assert_eq!(age_entry["value"], 604_800);
+    let excl_entry = entries
+        .iter()
+        .find(|e| e["key"] == "minimum-release-age-exclude")
+        .unwrap();
+    assert_eq!(excl_entry["value"], serde_json::json!(["@acme/*"]));
+    let warnings = list_json["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["code"] == "managed_policy_unknown_key"),
+        "expected managed_policy_unknown_key warning in {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["code"] == "typosquat_env_invalid"),
+        "expected typosquat_env_invalid warning in {warnings:?}"
+    );
+}
+
+#[test]
+fn intermediate_cooldown_unlock_cli_allows_bounded_age_and_blocks_zero() {
+    let project = TempProject::empty(r#"{"name":"bounded-cooldown-unlock","version":"1.0.0"}"#);
+    let tighten = lpm(&project)
+        .args(["config", "release-age", "--set", "7d", "--json"])
+        .output()
+        .expect("set user 7d cooldown floor");
+    assert!(tighten.status.success());
+
+    let policy_path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(&policy_path, "minimum-release-age-secs = 86400\n").unwrap();
+
+    let bounded_unlock = lpm(&project)
+        .args([
+            "security",
+            "unlock",
+            "cooldown-bypass",
+            "--project",
+            ".",
+            "--ttl",
+            "10m",
+            "--min-release-age",
+            "2d",
+            "--json",
+        ])
+        .output()
+        .expect("attempt bounded 2d cooldown-bypass unlock");
+    assert!(!bounded_unlock.status.success());
+    let unlock_json = parse_json_output(&bounded_unlock.stdout);
+    assert_eq!(unlock_json["error_code"], "security_approval_required");
+    assert!(
+        unlock_json["error"]["suggested_command"]
+            .as_str()
+            .is_some_and(|cmd| cmd.contains("--min-release-age 2d")),
+        "bounded 2d unlock must reach interactive approval guard with --min-release-age 2d: {unlock_json}"
+    );
+
+    let wrong_scope = lpm(&project)
+        .args([
+            "security",
+            "unlock",
+            "sandbox-none",
+            "--project",
+            ".",
+            "--min-release-age",
+            "2d",
+            "--json",
+        ])
+        .output()
+        .expect("reject --min-release-age for non-cooldown-bypass scope");
+    assert!(!wrong_scope.status.success());
+    let wrong_scope_json = parse_json_output(&wrong_scope.stdout);
+    assert_eq!(wrong_scope_json["error_code"], "usage");
+
+    let zero_unlock = lpm(&project)
+        .args([
+            "security",
+            "unlock",
+            "cooldown-bypass",
+            "--project",
+            ".",
+            "--ttl",
+            "10m",
+            "--min-release-age",
+            "0",
+            "--json",
+        ])
+        .output()
+        .expect("attempt 0s cooldown-bypass unlock under 1d managed floor");
+    assert!(!zero_unlock.status.success());
+    let zero_json = parse_json_output(&zero_unlock.stdout);
+    assert_eq!(zero_json["error_code"], "managed_policy_denied");
+    assert_eq!(zero_json["error"]["enforced"], "86400s");
+}
+
+#[test]
+fn config_wizards_emit_security_floor_unsigned_warning_in_json_with_empty_stderr() {
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "release-age",
+            &["config", "release-age", "--set", "1d", "--json"],
+        ),
+        (
+            "release-age-policy",
+            &["config", "release-age-policy", "--set", "strict", "--json"],
+        ),
+        (
+            "sandbox",
+            &["config", "sandbox", "--set", "strict", "--json"],
+        ),
+        (
+            "firewall",
+            &["config", "firewall", "--set", "enforce", "--json"],
+        ),
+        (
+            "trust-policy",
+            &["config", "trust-policy", "--set", "no-downgrade", "--json"],
+        ),
+        (
+            "typosquat",
+            &["config", "typosquat", "--set", "on", "--json"],
+        ),
+        (
+            "socket-firewall",
+            &["config", "set", "socket.firewall", "true", "--json"],
+        ),
+        (
+            "generic-set",
+            &[
+                "config",
+                "set",
+                "minimum-release-age-secs",
+                "86400",
+                "--json",
+            ],
+        ),
+    ];
+
+    for (label, args) in cases {
+        let project = TempProject::empty(r#"{"name":"unsigned-warning","version":"1.0.0"}"#);
+        let policy_path = project.home().join(".lpm/security-policy.toml");
+        std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+        std::fs::write(&policy_path, "allow-file-key-storage = false\n").unwrap();
+
+        let output = lpm(&project)
+            .env_remove("LPM_FORCE_FILE_VAULT")
+            .env("LPM_KEY_STORAGE", "file")
+            .args(*args)
+            .output()
+            .unwrap_or_else(|err| panic!("{label}: failed to execute: {err}"));
+        assert!(
+            output.status.success(),
+            "{label}: tightening must succeed with unsigned warning:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(
+            output.stderr.is_empty(),
+            "{label}: --json mode must not emit stderr warnings: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let json = parse_json_output(&output.stdout);
+        assert_eq!(json["success"], true, "{label}: {json}");
+        assert!(
+            json["warnings"].as_array().is_some_and(|w| w
+                .iter()
+                .any(|item| item["code"] == "security_floor_unsigned")),
+            "{label}: expected security_floor_unsigned in warnings[]: {json}"
+        );
+    }
+}
+
+#[test]
+fn config_release_age_exclude_remove_json_succeeds_under_disallowed_file_key_storage() {
+    let project = TempProject::empty(r#"{"name":"exclude-remove-unsigned","version":"1.0.0"}"#);
+    let lpm_dir = project.home().join(".lpm");
+    std::fs::create_dir_all(&lpm_dir).unwrap();
+    std::fs::write(
+        lpm_dir.join("config.toml"),
+        "minimum-release-age-exclude = [\"left-pad\"]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        lpm_dir.join("security-policy.toml"),
+        "allow-file-key-storage = false\n",
+    )
+    .unwrap();
+
+    let output = lpm(&project)
+        .env_remove("LPM_FORCE_FILE_VAULT")
+        .env("LPM_KEY_STORAGE", "file")
+        .args([
+            "config",
+            "release-age-exclude",
+            "remove",
+            "left-pad",
+            "--json",
+        ])
+        .output()
+        .expect("run config release-age-exclude remove --json");
+    assert!(
+        output.status.success(),
+        "removing an unapproved exclusion must succeed when file key storage is disallowed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "JSON mode must not emit stderr warnings: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let json = parse_json_output(&output.stdout);
+    assert_eq!(json["success"], true);
+    assert_eq!(json["changed"], true);
+    assert_eq!(json["exclusions"], serde_json::json!([]));
+
+    // Deleting an unapproved trust-policy-exclude entry under the same headless setup also succeeds.
+    std::fs::write(
+        lpm_dir.join("config.toml"),
+        "trust-policy-exclude = [\"left-pad\"]\n",
+    )
+    .unwrap();
+    let delete_out = lpm(&project)
+        .env_remove("LPM_FORCE_FILE_VAULT")
+        .env("LPM_KEY_STORAGE", "file")
+        .args(["config", "delete", "trust-policy-exclude", "--json"])
+        .output()
+        .expect("run config delete trust-policy-exclude --json");
+    assert!(
+        delete_out.status.success(),
+        "deleting an unapproved trust-policy-exclude entry must succeed when file key storage is disallowed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&delete_out.stdout),
+        String::from_utf8_lossy(&delete_out.stderr)
+    );
+    assert!(
+        delete_out.stderr.is_empty(),
+        "JSON mode must not emit stderr warnings: {}",
+        String::from_utf8_lossy(&delete_out.stderr)
+    );
+}
+
+#[test]
+fn approved_exclusion_removal_and_delete_tighten_floor_and_fail_closed_when_store_key_unavailable()
+{
+    // 1. Approved exclusions tighten without prompting when key storage is available.
+    let project = TempProject::empty(r#"{"name":"approved-excl-tighten","version":"1.0.0"}"#);
+    support::write_signed_exclusion_posture(&project, &["left-pad"], &["left-pad"]);
+    std::fs::write(
+        project.home().join(".lpm/config.toml"),
+        "minimum-release-age-exclude = [\"left-pad\"]\ntrust-policy-exclude = [\"left-pad\"]\n",
+    )
+    .unwrap();
+
+    let status_before_out = lpm(&project)
+        .args(["security", "status", "--global", "--json"])
+        .output()
+        .expect("security status before exclusion tightening");
+    assert!(status_before_out.status.success());
+    let status_before = parse_json_output(&status_before_out.stdout);
+    assert_eq!(
+        status_before["status"]["effective_floor"]["minimum_release_age_exclude"],
+        serde_json::json!(["left-pad"])
+    );
+    assert_eq!(
+        status_before["status"]["effective_floor"]["trust_policy_exclude"],
+        serde_json::json!(["left-pad"])
+    );
+
+    let remove_ok = lpm(&project)
+        .args([
+            "config",
+            "release-age-exclude",
+            "remove",
+            "left-pad",
+            "--json",
+        ])
+        .output()
+        .expect("remove approved release-age exclusion");
+    assert!(
+        remove_ok.status.success(),
+        "removing an approved exclusion is tightening and must not prompt:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&remove_ok.stdout),
+        String::from_utf8_lossy(&remove_ok.stderr)
+    );
+    assert!(remove_ok.stderr.is_empty());
+
+    let delete_ok = lpm(&project)
+        .args(["config", "delete", "trust-policy-exclude", "--json"])
+        .output()
+        .expect("clear approved trust-policy-exclude");
+    assert!(
+        delete_ok.status.success(),
+        "deleting trust-policy-exclude is tightening and must not prompt:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&delete_ok.stdout),
+        String::from_utf8_lossy(&delete_ok.stderr)
+    );
+    assert!(delete_ok.stderr.is_empty());
+
+    let status_out = lpm(&project)
+        .args(["security", "status", "--global", "--json"])
+        .output()
+        .expect("security status after exclusion tightening");
+    assert!(status_out.status.success());
+    let status = parse_json_output(&status_out.stdout);
+    assert_eq!(
+        status["status"]["effective_floor"]["minimum_release_age_exclude"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        status["status"]["effective_floor"]["trust_policy_exclude"],
+        serde_json::Value::Null
+    );
+
+    // 2. When an existing signed approved-posture.json holds exclusions and its key
+    // backend becomes disallowed, both commands fail closed instead of leaving stale
+    // signed exclusions behind unverified.
+    let locked = TempProject::empty(r#"{"name":"approved-excl-locked","version":"1.0.0"}"#);
+    support::write_signed_exclusion_posture(&locked, &["left-pad"], &["left-pad"]);
+    let posture_path = locked.home().join(".lpm/security/approved-posture.json");
+    let posture_before = std::fs::read_to_string(&posture_path).unwrap();
+    std::fs::write(
+        locked.home().join(".lpm/config.toml"),
+        "minimum-release-age-exclude = [\"left-pad\"]\ntrust-policy-exclude = [\"left-pad\"]\n",
+    )
+    .unwrap();
+    let policy_path = locked.home().join(".lpm/security-policy.toml");
+    std::fs::write(&policy_path, "allow-file-key-storage = false\n").unwrap();
+
+    let remove_err = lpm(&locked)
+        .env_remove("LPM_FORCE_FILE_VAULT")
+        .env("LPM_KEY_STORAGE", "file")
+        .args([
+            "config",
+            "release-age-exclude",
+            "remove",
+            "left-pad",
+            "--json",
+        ])
+        .output()
+        .expect("remove approved exclusion with key storage disallowed");
+    assert!(!remove_err.status.success());
+    let remove_json = parse_json_output(&remove_err.stdout);
+    assert_eq!(remove_json["error_code"], "security_approval_store");
+    assert_eq!(
+        std::fs::read_to_string(&posture_path).unwrap(),
+        posture_before,
+        "denied release-age-exclude remove must leave signed store unchanged"
+    );
+
+    let delete_err = lpm(&locked)
+        .env_remove("LPM_FORCE_FILE_VAULT")
+        .env("LPM_KEY_STORAGE", "file")
+        .args(["config", "delete", "trust-policy-exclude", "--json"])
+        .output()
+        .expect("delete approved trust-policy-exclude with key storage disallowed");
+    assert!(!delete_err.status.success());
+    let delete_json = parse_json_output(&delete_err.stdout);
+    assert_eq!(delete_json["error_code"], "security_approval_store");
+    assert_eq!(
+        std::fs::read_to_string(&posture_path).unwrap(),
+        posture_before,
+        "denied trust-policy-exclude delete must leave signed store unchanged"
+    );
+}

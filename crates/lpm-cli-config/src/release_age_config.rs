@@ -353,3 +353,114 @@ pub fn extend_unique_excludes(target: &mut Vec<String>, source: Vec<String>) {
         }
     }
 }
+
+/// Whether `requested` is covered by at least one selector in `allowlist`
+/// under selector subsumption (`@acme/*` covers `@acme/*`, `@acme/ui`, and
+/// `@acme/ui@1.0.0`; `tool` covers `tool` and `tool@1.2.3`; narrower never
+/// covers broader).
+pub fn exclusion_selector_covered_by_allowlist(requested: &str, allowlist: &[String]) -> bool {
+    let Ok(requested_sel) = lpm_semver::parse_policy_exclusion_selector(requested) else {
+        return false;
+    };
+    allowlist.iter().any(|allowed| {
+        lpm_semver::parse_policy_exclusion_selector(allowed)
+            .is_ok_and(|allowed_sel| selector_covers(&allowed_sel, &requested_sel))
+    })
+}
+
+fn selector_covers(
+    wider: &lpm_semver::PolicyExclusionSelector<'_>,
+    entry: &lpm_semver::PolicyExclusionSelector<'_>,
+) -> bool {
+    use lpm_semver::PolicyExclusionSelector::{Package, Scope, Version};
+    match (wider, entry) {
+        (Scope(wider_scope), Scope(entry_scope)) => wider_scope == entry_scope,
+        (Scope(scope), Package(package) | Version { package, .. }) => package
+            .strip_prefix(scope)
+            .is_some_and(|rest| rest.starts_with('/')),
+        (
+            Package(wider_pkg),
+            Package(entry_pkg)
+            | Version {
+                package: entry_pkg, ..
+            },
+        ) => wider_pkg == entry_pkg,
+        (
+            Version {
+                package: wp,
+                version: wv,
+            },
+            Version {
+                package: ep,
+                version: ev,
+            },
+        ) => wp == ep && wv == ev,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exclusion_selector_subsumption_allows_narrower_and_rejects_broader() {
+        let scope_allowlist = vec!["@acme/*".to_string()];
+        assert!(exclusion_selector_covered_by_allowlist(
+            "@acme/*",
+            &scope_allowlist
+        ));
+        assert!(exclusion_selector_covered_by_allowlist(
+            "@acme/ui",
+            &scope_allowlist
+        ));
+        assert!(exclusion_selector_covered_by_allowlist(
+            "@acme/ui@1.0.0",
+            &scope_allowlist
+        ));
+        assert!(!exclusion_selector_covered_by_allowlist(
+            "@acme2/ui",
+            &scope_allowlist
+        ));
+        assert!(!exclusion_selector_covered_by_allowlist(
+            "acme",
+            &scope_allowlist
+        ));
+
+        let pkg_allowlist = vec!["tool".to_string()];
+        assert!(exclusion_selector_covered_by_allowlist(
+            "tool",
+            &pkg_allowlist
+        ));
+        assert!(exclusion_selector_covered_by_allowlist(
+            "tool@1.2.3",
+            &pkg_allowlist
+        ));
+        assert!(!exclusion_selector_covered_by_allowlist(
+            "@tool/*",
+            &pkg_allowlist
+        ));
+
+        let exact_allowlist = vec!["@acme/ui@1.0.0".to_string(), "tool@1.2.3".to_string()];
+        assert!(exclusion_selector_covered_by_allowlist(
+            "@acme/ui@1.0.0",
+            &exact_allowlist
+        ));
+        assert!(!exclusion_selector_covered_by_allowlist(
+            "@acme/ui",
+            &exact_allowlist
+        ));
+        assert!(!exclusion_selector_covered_by_allowlist(
+            "@acme/*",
+            &exact_allowlist
+        ));
+        assert!(!exclusion_selector_covered_by_allowlist(
+            "tool",
+            &exact_allowlist
+        ));
+        assert!(!exclusion_selector_covered_by_allowlist(
+            "tool@1.2.4",
+            &exact_allowlist
+        ));
+    }
+}

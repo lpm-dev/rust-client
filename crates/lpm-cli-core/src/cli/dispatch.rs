@@ -406,11 +406,34 @@ pub(crate) fn run() -> Result<()> {
                             let schema_version = crate::json_contract::INSTALL_JSON_SCHEMA_VERSION;
                             let timing_requested =
                                 crate::json_contract::install_timing_requested(fast_lane.timing);
-                            // Hand-formatted to match `serde_json::to_string_pretty`
-                            // output for the `install.rs` up-to-date object —
-                            // avoids constructing a `serde_json::Value` on the
-                            // hot path.
-                            if timing_requested {
+                            let security_warnings =
+                                crate::security_approval::take_security_warnings();
+                            if !security_warnings.is_empty() {
+                                let warnings: Vec<String> = security_warnings
+                                    .into_iter()
+                                    .map(|warning| warning.message)
+                                    .collect();
+                                let mut report = serde_json::json!({
+                                    "schema_version": schema_version,
+                                    "success": true,
+                                    "up_to_date": true,
+                                    "duration_ms": elapsed_ms,
+                                    "warnings": warnings,
+                                });
+                                if timing_requested {
+                                    report["timing"] = serde_json::json!({
+                                        "resolve_ms": 0,
+                                        "fetch_ms": 0,
+                                        "link_ms": 0,
+                                        "total_ms": elapsed_ms,
+                                    });
+                                }
+                                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                            } else if timing_requested {
+                                // Hand-formatted to match `serde_json::to_string_pretty`
+                                // output for the `install.rs` up-to-date object —
+                                // avoids constructing a `serde_json::Value` on the
+                                // hot path.
                                 println!(
                                     "{{\n  \"schema_version\": {schema_version},\n  \
                                          \"success\": true,\n  \"up_to_date\": true,\n  \
@@ -427,6 +450,7 @@ pub(crate) fn run() -> Result<()> {
                                 );
                             }
                         } else {
+                            let _ = crate::security_approval::take_security_warnings();
                             output::success(&format!("up to date ({elapsed_ms}ms)"));
                         }
                         std::process::exit(0);

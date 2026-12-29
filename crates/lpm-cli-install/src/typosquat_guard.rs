@@ -43,12 +43,43 @@ struct GuardFinding {
     source: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TyposquatEnvValue {
+    On,
+    Off,
+    Invalid,
+}
+
+#[derive(Debug, Default)]
+struct TyposquatGuardRuntime {
+    disabled: bool,
+    managed_policy_path: Option<String>,
+    managed_allow: Vec<AllowEntry>,
+}
+
+impl TyposquatGuardRuntime {
+    fn is_managed(&self) -> bool {
+        self.managed_policy_path.is_some()
+    }
+
+    fn policy(&self, project_dir: &Path) -> Result<TyposquatPolicy, LpmError> {
+        if self.is_managed() {
+            return Ok(TyposquatPolicy {
+                allow: self.managed_allow.clone(),
+            });
+        }
+        let mut policy = TyposquatPolicy::load(project_dir)?;
+        policy.allow.extend(self.managed_allow.iter().cloned());
+        Ok(policy)
+    }
+}
+
 #[derive(Debug, Default)]
 struct TyposquatPolicy {
     allow: Vec<AllowEntry>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct AllowEntry {
     package: String,
     similar_to: Option<String>,
@@ -67,10 +98,11 @@ pub fn guard_prepared_package_specs(
     {
         return Ok(packages.to_vec());
     }
-    if typosquat_guard_disabled(project_dir, json_output)? {
+    let runtime = resolve_typosquat_guard_runtime(project_dir, json_output)?;
+    if runtime.disabled {
         return Ok(packages.to_vec());
     }
-    let policy = TyposquatPolicy::load(project_dir)?;
+    let policy = runtime.policy(project_dir)?;
     let locked_direct_by_root: Vec<BTreeSet<String>> = install_roots
         .iter()
         .map(|root| locked_direct_names(root))
@@ -85,6 +117,7 @@ pub fn guard_prepared_package_specs(
         yes,
         json_output,
         ExplicitPromptMode::AllowRewrite,
+        runtime.managed_policy_path.as_deref(),
     )?;
 
     apply_reviewed_specs_to_prepared(packages, reviewed.specs)
@@ -136,12 +169,13 @@ pub fn guard_explicit_package_specs(
     json_output: bool,
 ) -> Result<GuardedPackageSpecs, LpmError> {
     let package_names = parse_package_names(packages)?;
-    if typosquat_guard_disabled(project_dir, json_output)? {
+    let runtime = resolve_typosquat_guard_runtime(project_dir, json_output)?;
+    if runtime.disabled {
         return Ok(GuardedPackageSpecs {
             specs: packages.to_vec(),
         });
     }
-    let policy = TyposquatPolicy::load(project_dir)?;
+    let policy = runtime.policy(project_dir)?;
     let locked_direct_by_root: Vec<BTreeSet<String>> = install_roots
         .iter()
         .map(|root| locked_direct_names(root))
@@ -168,6 +202,7 @@ pub fn guard_explicit_package_specs(
         yes,
         json_output,
         ExplicitPromptMode::AllowRewrite,
+        runtime.managed_policy_path.as_deref(),
     )
 }
 
@@ -217,12 +252,13 @@ pub fn guard_manifest_direct_dependencies_in_context(
         }
     }
 
-    if typosquat_guard_disabled(policy_project_dir, json_output)? {
+    let runtime = resolve_typosquat_guard_runtime(policy_project_dir, json_output)?;
+    if runtime.disabled {
         return Ok(());
     }
 
     let mut findings = Vec::new();
-    let policy = TyposquatPolicy::load(policy_project_dir)?;
+    let policy = runtime.policy(policy_project_dir)?;
     let locked_direct = locked_direct_names(project_dir);
     for name in &direct_names {
         if locked_direct.contains(name.as_ref()) {
@@ -243,6 +279,10 @@ pub fn guard_manifest_direct_dependencies_in_context(
 
     if findings.is_empty() {
         return Ok(());
+    }
+
+    if let Some(policy_path) = runtime.managed_policy_path.as_deref() {
+        return Err(managed_typosquat_denied_error(policy_path, findings, None));
     }
 
     if can_prompt(json_output, false) {
@@ -291,6 +331,7 @@ fn resolve_findings(
     yes: bool,
     json_output: bool,
     prompt_mode: ExplicitPromptMode,
+    managed_policy_path: Option<&str>,
 ) -> Result<GuardedPackageSpecs, LpmError> {
     if findings.is_empty() {
         return Ok(GuardedPackageSpecs {
@@ -300,7 +341,21 @@ fn resolve_findings(
 
     let suggested_command = suggested_command(specs, &findings);
     if can_prompt(json_output, yes) {
-        return prompt_explicit_findings(project_dir, specs, &findings, prompt_mode);
+        return prompt_explicit_findings(
+            project_dir,
+            specs,
+            &findings,
+            prompt_mode,
+            managed_policy_path,
+        );
+    }
+
+    if let Some(policy_path) = managed_policy_path {
+        return Err(managed_typosquat_denied_error(
+            policy_path,
+            findings,
+            suggested_command,
+        ));
     }
 
     Err(error_context(
@@ -323,62 +378,194 @@ fn can_prompt(json_output: bool, yes: bool) -> bool {
         && std::io::stdin().is_terminal()
 }
 
+pub fn parse_typosquat_env_value(value: Option<&str>) -> Option<TyposquatEnvValue> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" | "enabled" => Some(TyposquatEnvValue::On),
+        "0" | "false" | "no" | "off" | "disabled" => Some(TyposquatEnvValue::Off),
+        _ => Some(TyposquatEnvValue::Invalid),
+    }
+}
+
+#[cfg(test)]
 fn typosquat_guard_disabled(project_dir: &Path, json_output: bool) -> Result<bool, LpmError> {
+    Ok(resolve_typosquat_guard_runtime(project_dir, json_output)?.disabled)
+}
+
+fn resolve_typosquat_guard_runtime(
+    project_dir: &Path,
+    json_output: bool,
+) -> Result<TyposquatGuardRuntime, LpmError> {
+    use crate::security_approval::{AuthorityDecision, AuthorityFloors};
+    use lpm_cli_config::TyposquatGuardSelection;
+
     let global = lpm_cli_config::GlobalConfig::load_checked()?;
-    if let Some(selection) = global.get_typosquat_guard_mode() {
+    let effective = crate::security_approval::load_effective_authorized_posture()?;
+    if let Some(policy) = effective.managed_policy.as_ref() {
+        crate::security_approval::emit_managed_policy_warnings_once(policy, json_output);
+    }
+    let force_security_floor = crate::security_floor::force_security_floor_enabled(&global);
+
+    let managed_mode = effective.managed_floors.typosquat_guard;
+    let managed_enabled = matches!(managed_mode, Some(TyposquatGuardSelection::On));
+    let managed_policy_path = managed_enabled.then(|| {
+        effective
+            .managed_policy
+            .as_ref()
+            .map_or_else(|| "managed-policy".to_string(), |p| p.path.clone())
+    });
+    let managed_allow: Vec<AllowEntry> = effective
+        .managed_floors
+        .typosquat_allow
+        .iter()
+        .map(|entry| AllowEntry {
+            package: entry.package.clone(),
+            similar_to: entry.similar_to.clone(),
+        })
+        .collect();
+
+    let env_raw = std::env::var(ENV_TYPOSQUAT_GUARD).ok();
+    let env_value = match parse_typosquat_env_value(env_raw.as_deref()) {
+        Some(TyposquatEnvValue::Invalid) => {
+            if let Some(raw) = env_raw.as_deref() {
+                let trimmed = raw.trim();
+                crate::security_approval::record_security_warning(
+                    "typosquat_env_invalid",
+                    format!(
+                        "ignoring invalid {ENV_TYPOSQUAT_GUARD} value `{trimmed}` (typosquat_env_invalid); expected on|1|true|yes|enabled or off|0|false|no|disabled"
+                    ),
+                    json_output,
+                );
+            }
+            None
+        }
+        other => other,
+    };
+
+    if env_value == Some(TyposquatEnvValue::On) {
+        return Ok(TyposquatGuardRuntime {
+            disabled: false,
+            managed_policy_path,
+            managed_allow,
+        });
+    }
+
+    if env_value == Some(TyposquatEnvValue::Off) && managed_enabled {
+        let path = managed_policy_path.unwrap_or_else(|| "managed-policy".to_string());
+        return Err(crate::security_approval::managed_policy_denied_error(
+            path,
+            lpm_cli_config::TYPOSQUAT_GUARD_KEY,
+            "on",
+            "off",
+            format!(
+                "managed security policy keeps `{}` enabled; {ENV_TYPOSQUAT_GUARD}=off cannot disable it.",
+                lpm_cli_config::TYPOSQUAT_GUARD_KEY
+            ),
+            Some(ENV_TYPOSQUAT_GUARD.to_string()),
+        ));
+    }
+
+    let config_selection = global.get_typosquat_guard_mode();
+    let invalid_config_present = config_selection.is_none()
+        && global
+            .get_value(lpm_cli_config::TYPOSQUAT_GUARD_KEY)
+            .is_some();
+
+    if let Some(selection) = config_selection {
         crate::security_approval::ensure_runtime_typosquat_guard_config_authorized(
             project_dir,
             json_output,
             selection,
         )?;
-        return Ok(selection.disables_guard());
-    }
-    if typosquat_guard_disabled_from_env_value(std::env::var(ENV_TYPOSQUAT_GUARD).ok().as_deref())
-        && typosquat_guard_env_disable_allowed(&global)?
-    {
-        return Ok(true);
-    }
-    if global
-        .get_value(lpm_cli_config::TYPOSQUAT_GUARD_KEY)
-        .is_some()
-    {
-        return Ok(false);
-    }
-    Ok(
-        crate::security_approval::load_effective_authorized_posture()?
-            .posture
-            .typosquat_guard()
-            .disables_guard(),
-    )
-}
-
-fn typosquat_guard_env_disable_allowed(
-    global: &lpm_cli_config::GlobalConfig,
-) -> Result<bool, LpmError> {
-    if crate::security_floor::force_security_floor_enabled(global) {
-        return Ok(false);
+        if selection == TyposquatGuardSelection::On {
+            return Ok(TyposquatGuardRuntime {
+                disabled: false,
+                managed_policy_path,
+                managed_allow,
+            });
+        }
+        return Ok(TyposquatGuardRuntime {
+            disabled: selection.disables_guard(),
+            managed_policy_path,
+            managed_allow,
+        });
     }
 
-    let effective = crate::security_approval::load_effective_authorized_posture()?;
-    if matches!(
-        effective.sources.typosquat_guard,
-        crate::security_approval::PostureSourceKind::ManagedPolicy
-    ) && lpm_cli_config::TyposquatGuardSelection::Off
-        .loosens(effective.posture.typosquat_guard())
-    {
-        return Ok(false);
+    if invalid_config_present {
+        return Ok(TyposquatGuardRuntime {
+            disabled: false,
+            managed_policy_path,
+            managed_allow,
+        });
     }
 
-    Ok(true)
+    let floors = AuthorityFloors::new(
+        managed_mode,
+        effective.approved_posture.typosquat_guard(),
+        config_selection,
+    );
+
+    if env_value == Some(TyposquatEnvValue::Off) {
+        if force_security_floor && !floors.effective_floor().disables_guard() {
+            return Ok(TyposquatGuardRuntime {
+                disabled: false,
+                managed_policy_path,
+                managed_allow,
+            });
+        }
+        match floors.evaluate(Some(TyposquatGuardSelection::Off)) {
+            AuthorityDecision::ManagedDenied { .. } => {
+                let path = managed_policy_path.unwrap_or_else(|| "managed-policy".to_string());
+                return Err(crate::security_approval::managed_policy_denied_error(
+                    path,
+                    lpm_cli_config::TYPOSQUAT_GUARD_KEY,
+                    "on",
+                    "off",
+                    format!(
+                        "managed security policy keeps `{}` enabled; {ENV_TYPOSQUAT_GUARD}=off cannot disable it.",
+                        lpm_cli_config::TYPOSQUAT_GUARD_KEY
+                    ),
+                    Some(ENV_TYPOSQUAT_GUARD.to_string()),
+                ));
+            }
+            AuthorityDecision::NeedsUserApproval { .. } => {
+                crate::security_approval::ensure_project_unlock(
+                    crate::security_approval::ApprovalScope::TyposquatDisable,
+                    project_dir,
+                    json_output,
+                    crate::security_approval::ApprovalSource::EnvVar,
+                    "LPM_TYPOSQUAT_GUARD=off weakens suspicious package-name analysis for this project.",
+                    None,
+                    &[],
+                )?;
+                return Ok(TyposquatGuardRuntime {
+                    disabled: true,
+                    managed_policy_path: None,
+                    managed_allow: Vec::new(),
+                });
+            }
+            AuthorityDecision::Allow(resolved) => {
+                return Ok(TyposquatGuardRuntime {
+                    disabled: resolved.disables_guard(),
+                    managed_policy_path,
+                    managed_allow,
+                });
+            }
+        }
+    }
+
+    Ok(TyposquatGuardRuntime {
+        disabled: floors.effective_floor().disables_guard(),
+        managed_policy_path,
+        managed_allow,
+    })
 }
 
 pub fn typosquat_guard_disabled_from_env_value(value: Option<&str>) -> bool {
-    value.is_some_and(|raw| {
-        matches!(
-            raw.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "disabled"
-        )
-    })
+    parse_typosquat_env_value(value) == Some(TyposquatEnvValue::Off)
 }
 
 fn analyze_name(name: &str, source: TyposquatSource<'_>) -> Option<GuardFinding> {
@@ -420,13 +607,12 @@ fn prompt_explicit_findings(
     specs: &[String],
     findings: &[GuardFinding],
     _prompt_mode: ExplicitPromptMode,
+    managed_policy_path: Option<&str>,
 ) -> Result<GuardedPackageSpecs, LpmError> {
     if findings.len() == 1 {
         let finding = &findings[0];
         let (rewritten, updated) = apply_single_finding_rewrite(specs, finding)?;
-        let allow_label =
-            crate::prompt::untrusted(format!("Allow {} in project policy", finding.package));
-        let choice = cliclack::select(crate::prompt::untrusted(format!(
+        let mut select = cliclack::select(crate::prompt::untrusted(format!(
             "{} looks like {}",
             finding.package, finding.similar_to
         )))
@@ -434,16 +620,21 @@ fn prompt_explicit_findings(
             TyposquatChoice::InstallSuggestion,
             crate::prompt::untrusted(format!("Install {rewritten} instead")),
             "",
-        )
-        .item(
-            TyposquatChoice::Allow,
-            allow_label,
-            "Writes policy.typosquat to lpm.toml",
-        )
-        .item(TyposquatChoice::Cancel, "Cancel", "")
-        .initial_value(SINGLE_FINDING_DEFAULT_CHOICE)
-        .interact()
-        .map_err(crate::prompt::prompt_err)?;
+        );
+        if managed_policy_path.is_none() {
+            let allow_label =
+                crate::prompt::untrusted(format!("Allow {} in project policy", finding.package));
+            select = select.item(
+                TyposquatChoice::Allow,
+                allow_label,
+                "Writes policy.typosquat to lpm.toml",
+            );
+        }
+        let choice = select
+            .item(TyposquatChoice::Cancel, "Cancel", "")
+            .initial_value(SINGLE_FINDING_DEFAULT_CHOICE)
+            .interact()
+            .map_err(crate::prompt::prompt_err)?;
 
         return match choice {
             TyposquatChoice::InstallSuggestion => Ok(GuardedPackageSpecs { specs: updated }),
@@ -454,13 +645,30 @@ fn prompt_explicit_findings(
                     specs: specs.to_vec(),
                 })
             }
-            TyposquatChoice::Cancel => Err(error_context(
-                project_dir,
-                findings.to_vec(),
-                suggested_command(specs, findings),
-                true,
-            )),
+            TyposquatChoice::Cancel => {
+                if let Some(policy_path) = managed_policy_path {
+                    return Err(managed_typosquat_denied_error(
+                        policy_path,
+                        findings.to_vec(),
+                        suggested_command(specs, findings),
+                    ));
+                }
+                Err(error_context(
+                    project_dir,
+                    findings.to_vec(),
+                    suggested_command(specs, findings),
+                    true,
+                ))
+            }
         };
+    }
+
+    if let Some(policy_path) = managed_policy_path {
+        return Err(managed_typosquat_denied_error(
+            policy_path,
+            findings.to_vec(),
+            suggested_command(specs, findings),
+        ));
     }
 
     let choice = cliclack::select(format!("{} suspicious package names", findings.len()))
@@ -484,7 +692,12 @@ fn prompt_explicit_findings(
                 specs: specs.to_vec(),
             })
         }
-        AllowAllChoice::Cancel => Err(error_context(project_dir, findings.to_vec(), None, true)),
+        AllowAllChoice::Cancel => Err(error_context(
+            project_dir,
+            findings.to_vec(),
+            suggested_command(specs, findings),
+            true,
+        )),
     }
 }
 
@@ -549,20 +762,74 @@ fn rewrite_spec_name(spec: &str, old_name: &str, new_name: &str, is_source_spec:
 }
 
 fn suggested_command(specs: &[String], findings: &[GuardFinding]) -> Option<String> {
-    if findings.len() != 1 || specs.len() != 1 {
+    if findings.is_empty() || specs.is_empty() {
         return None;
     }
-    let finding = &findings[0];
-    let package_idx = finding.arg_index.filter(|&idx| idx < specs.len())?;
-    Some(format!(
-        "lpm install {}",
-        rewrite_spec_name(
-            &specs[package_idx],
+    let mut rewritten = specs.to_vec();
+    let mut any_rewritten = false;
+    for finding in findings {
+        let Some(package_idx) = finding.arg_index.filter(|&idx| idx < rewritten.len()) else {
+            continue;
+        };
+        rewritten[package_idx] = rewrite_spec_name(
+            &rewritten[package_idx],
             &finding.package,
             &finding.similar_to,
             finding.is_source_spec,
+        );
+        any_rewritten = true;
+    }
+    if !any_rewritten {
+        return None;
+    }
+    let quoted: Vec<String> = rewritten
+        .iter()
+        .map(|spec| crate::security_approval::quote_shell_arg(spec))
+        .collect();
+    Some(format!("lpm install {}", quoted.join(" ")))
+}
+
+fn managed_typosquat_denied_error(
+    policy_path: &str,
+    findings: Vec<GuardFinding>,
+    suggested_command: Option<String>,
+) -> LpmError {
+    let requested = findings
+        .iter()
+        .map(|finding| finding.package.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let source = findings.first().map(|finding| finding.source.clone());
+    let summary = if findings.len() == 1 {
+        let f = &findings[0];
+        format!(
+            "managed security policy `{policy_path}` blocked suspicious package `{}` (looks like `{}`); ask your administrator to add a `[[typosquat.allow]]` entry if intentional.",
+            f.package, f.similar_to
         )
-    ))
+    } else {
+        format!(
+            "managed security policy `{policy_path}` blocked {} suspicious packages ({requested}); ask your administrator to add `[[typosquat.allow]]` entries if intentional.",
+            findings.len()
+        )
+    };
+    LpmError::ManagedPolicyDenied(Box::new(lpm_common::ManagedPolicyDeniedContext {
+        message: summary,
+        policy_path: policy_path.to_string(),
+        control: lpm_cli_config::TYPOSQUAT_GUARD_KEY.to_string(),
+        enforced: "on".to_string(),
+        requested,
+        source,
+        findings: findings
+            .into_iter()
+            .map(|finding| TyposquatErrorFinding {
+                package: finding.package,
+                similar_to: finding.similar_to,
+                technique: finding.technique,
+                source: finding.source,
+            })
+            .collect(),
+        suggested_command,
+    }))
 }
 
 fn error_context(
@@ -1072,7 +1339,8 @@ mod tests {
         ]);
         let project = tempfile::tempdir().unwrap();
 
-        assert!(!typosquat_guard_disabled(project.path(), true).unwrap());
+        let err = typosquat_guard_disabled(project.path(), true).unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
     }
 
     #[test]
@@ -1218,9 +1486,13 @@ mod tests {
         let LpmError::TyposquatSuspected(context) = err else {
             panic!("expected typosquat error");
         };
+        let expected = format!(
+            "lpm install {}",
+            crate::security_approval::quote_shell_arg("axios@^1")
+        );
         assert_eq!(
             context.suggested_command.as_deref(),
-            Some("lpm install axios@^1")
+            Some(expected.as_str())
         );
     }
 
@@ -1529,6 +1801,275 @@ mod tests {
         assert_eq!(
             context.suggested_command.as_deref(),
             Some("lpm install lodash")
+        );
+    }
+
+    #[test]
+    fn typosquat_env_on_enables_guard_even_when_default_or_config_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("config.toml"),
+            "typosquat-guard = \"off\"\n",
+        )
+        .unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", dir.path().as_os_str().to_owned()),
+            ("LPM_SECURITY_POLICY_PATH", absent_managed_policy_path(&dir)),
+            (ENV_TYPOSQUAT_GUARD, OsString::from("on")),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                OsString::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ),
+        ]);
+        approve_typosquat_guard(lpm_cli_config::TyposquatGuardSelection::Off);
+        let project = tempfile::tempdir().unwrap();
+
+        assert!(
+            !typosquat_guard_disabled(project.path(), true).unwrap(),
+            "LPM_TYPOSQUAT_GUARD=on must enable the guard even when config.toml is off"
+        );
+    }
+
+    #[test]
+    fn typosquat_env_off_cannot_bypass_approved_on_floor_without_config_key() {
+        let (_dir, _env) = scoped_lpm_home_with_env("off");
+        approve_typosquat_guard(lpm_cli_config::TyposquatGuardSelection::On);
+        let project = tempfile::tempdir().unwrap();
+
+        let err = typosquat_guard_disabled(project.path(), true).unwrap_err();
+        assert_eq!(err.error_code(), "security_approval_required");
+    }
+
+    #[test]
+    fn managed_typosquat_guard_ignores_project_lpm_toml_allow_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("managed-security-policy.toml");
+        fs::write(&policy_path, "typosquat-guard = \"on\"\n").unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", dir.path().as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                policy_path.as_os_str().to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                OsString::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ),
+        ]);
+        let project = tempfile::tempdir().unwrap();
+        fs::write(
+            project.path().join("lpm.toml"),
+            "[[policy.typosquat.allow]]\npackage = \"expres\"\nsimilar-to = \"express\"\nreason = \"repo override\"\n",
+        )
+        .unwrap();
+
+        let err = guard_explicit_package_specs(
+            project.path(),
+            &["expres".to_string()],
+            &[project.path().to_path_buf()],
+            false,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
+        assert!(
+            !err.to_string().contains("lpm.toml"),
+            "managed typosquat refusal must not suggest lpm.toml: {err}"
+        );
+    }
+
+    #[test]
+    fn managed_typosquat_guard_honors_managed_allow_entries_and_ignores_invalid_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("managed-security-policy.toml");
+        fs::write(
+            &policy_path,
+            r#"typosquat-guard = "on"
+
+[[typosquat.allow]]
+package = "expres"
+similar-to = "express"
+reason = "approved internal fork"
+"#,
+        )
+        .unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", dir.path().as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                policy_path.as_os_str().to_owned(),
+            ),
+            (ENV_TYPOSQUAT_GUARD, OsString::from("maybe-typo")),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                OsString::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ),
+        ]);
+        let project = tempfile::tempdir().unwrap();
+        let _ = crate::security_approval::take_security_warnings();
+
+        let allowed = guard_explicit_package_specs(
+            project.path(),
+            &["expres".to_string()],
+            &[project.path().to_path_buf()],
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(allowed.specs, vec!["expres".to_string()]);
+        assert_eq!(
+            parse_typosquat_env_value(Some("maybe-typo")),
+            Some(TyposquatEnvValue::Invalid)
+        );
+        let warnings = crate::security_approval::take_security_warnings();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.code == "typosquat_env_invalid"),
+            "expected typosquat_env_invalid warning to be recorded and drained: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn managed_typosquat_on_rejects_env_off_even_with_global_config_or_force_floor() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("managed-security-policy.toml");
+        fs::write(&policy_path, "typosquat-guard = \"on\"\n").unwrap();
+        fs::write(
+            dir.path().join("config.toml"),
+            "force-security-floor = true\ntyposquat-guard = \"on\"\n",
+        )
+        .unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", dir.path().as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                policy_path.as_os_str().to_owned(),
+            ),
+            (ENV_TYPOSQUAT_GUARD, OsString::from("off")),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                OsString::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ),
+        ]);
+        let project = tempfile::tempdir().unwrap();
+
+        let err = resolve_typosquat_guard_runtime(project.path(), true).unwrap_err();
+        assert_eq!(err.error_code(), "managed_policy_denied");
+    }
+
+    #[test]
+    fn managed_typosquat_allow_entries_apply_even_when_user_enabled_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("managed-security-policy.toml");
+        fs::write(
+            &policy_path,
+            r#"[[typosquat.allow]]
+package = "expres"
+similar-to = "express"
+reason = "org-approved internal fork"
+"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("config.toml"), "typosquat-guard = \"on\"\n").unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("LPM_HOME", dir.path().as_os_str().to_owned()),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                policy_path.as_os_str().to_owned(),
+            ),
+            (
+                "LPM_TEST_SECURITY_SECRET_HEX",
+                OsString::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            ),
+        ]);
+        let project = tempfile::tempdir().unwrap();
+        let _ = crate::security_approval::take_security_warnings();
+
+        let allowed = guard_explicit_package_specs(
+            project.path(),
+            &["expres".to_string()],
+            &[project.path().to_path_buf()],
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(allowed.specs, vec!["expres".to_string()]);
+    }
+
+    #[test]
+    fn suggested_command_rewrites_multiple_findings_while_preserving_unaffected_specs() {
+        let specs = vec![
+            "expres@^4.0.0".to_string(),
+            "react".to_string(),
+            "axois".to_string(),
+        ];
+        let findings = vec![
+            GuardFinding {
+                arg_index: Some(0),
+                is_source_spec: false,
+                package: "expres".to_string(),
+                similar_to: "express".to_string(),
+                technique: "edit_distance".to_string(),
+                source: "cli".to_string(),
+            },
+            GuardFinding {
+                arg_index: Some(2),
+                is_source_spec: false,
+                package: "axois".to_string(),
+                similar_to: "axios".to_string(),
+                technique: "transposition".to_string(),
+                source: "cli".to_string(),
+            },
+        ];
+
+        let expected = format!(
+            "lpm install {} react axios",
+            crate::security_approval::quote_shell_arg("express@^4.0.0")
+        );
+        assert_eq!(
+            suggested_command(&specs, &findings).as_deref(),
+            Some(expected.as_str())
+        );
+    }
+
+    #[test]
+    fn suggested_command_shell_quotes_specs_containing_spaces() {
+        let specs = vec![
+            "expres@^4.0.0".to_string(),
+            "react@>=18 <19".to_string(),
+            "./local path".to_string(),
+            "axois".to_string(),
+        ];
+        let findings = vec![
+            GuardFinding {
+                arg_index: Some(0),
+                is_source_spec: false,
+                package: "expres".to_string(),
+                similar_to: "express".to_string(),
+                technique: "edit_distance".to_string(),
+                source: "cli".to_string(),
+            },
+            GuardFinding {
+                arg_index: Some(3),
+                is_source_spec: false,
+                package: "axois".to_string(),
+                similar_to: "axios".to_string(),
+                technique: "transposition".to_string(),
+                source: "cli".to_string(),
+            },
+        ];
+
+        let expected = format!(
+            "lpm install {} {} {} {}",
+            crate::security_approval::quote_shell_arg("express@^4.0.0"),
+            crate::security_approval::quote_shell_arg("react@>=18 <19"),
+            crate::security_approval::quote_shell_arg("./local path"),
+            crate::security_approval::quote_shell_arg("axios"),
+        );
+        assert_eq!(
+            suggested_command(&specs, &findings).as_deref(),
+            Some(expected.as_str())
         );
     }
 }

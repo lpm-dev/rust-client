@@ -1,17 +1,44 @@
 use super::prelude::*;
 
+pub fn managed_policy_denied_error(
+    policy_path: impl Into<String>,
+    control: impl Into<String>,
+    enforced: impl Into<String>,
+    requested: impl Into<String>,
+    message: impl Into<String>,
+    source: Option<String>,
+) -> LpmError {
+    LpmError::ManagedPolicyDenied(Box::new(lpm_common::ManagedPolicyDeniedContext {
+        message: message.into(),
+        policy_path: policy_path.into(),
+        control: control.into(),
+        enforced: enforced.into(),
+        requested: requested.into(),
+        source,
+        findings: Vec::new(),
+        suggested_command: None,
+    }))
+}
+
 fn managed_policy_write_error(
     managed_policy: &ManagedPolicyStatus,
     knob: &str,
     requested: impl AsRef<str>,
     enforced: impl AsRef<str>,
 ) -> LpmError {
-    LpmError::SecurityFloor(format!(
-        "managed security policy `{}` keeps `{knob}` at `{}`. Update that higher-authority policy before setting `{knob}` to `{}` here.",
-        managed_policy.path,
-        enforced.as_ref(),
-        requested.as_ref(),
-    ))
+    let requested = requested.as_ref();
+    let enforced = enforced.as_ref();
+    managed_policy_denied_error(
+        &managed_policy.path,
+        knob,
+        enforced,
+        requested,
+        format!(
+            "managed security policy `{}` keeps `{knob}` at `{enforced}`. Update that higher-authority policy before setting `{knob}` to `{requested}` here.",
+            managed_policy.path,
+        ),
+        Some("config".to_string()),
+    )
 }
 
 /// A machine security setting a save persists, with the value it asks for.
@@ -32,63 +59,147 @@ pub enum PersistentSecuritySetting {
 }
 
 impl PersistentSecuritySetting {
-    /// Whether the save loosens what `effective` holds there, and where that
-    /// value comes from.
-    fn loosening(self, effective: &EffectiveAuthorizedPosture) -> (bool, PostureSourceKind) {
-        let posture = &effective.posture;
-        let sources = &effective.sources;
+    /// Whether the save loosens what a managed policy holds directly, returning
+    /// `(control_name, requested, managed_enforced)` when denied.
+    fn managed_denial(
+        self,
+        managed: &ManagedPolicyFloors,
+    ) -> Option<(&'static str, String, String)> {
         match self {
-            Self::ScriptPolicy(requested) => (
-                requested.loosens(posture.script_policy()),
-                sources.script_policy,
-            ),
-            Self::MinimumReleaseAgeSecs(requested) => (
-                requested < posture.minimum_release_age_secs(),
-                sources.minimum_release_age_secs,
-            ),
-            Self::ReleaseAgePolicy(requested) => (
-                requested.loosens(posture.release_age_policy()),
-                sources.release_age_policy,
-            ),
-            Self::SandboxMode(requested) => (
-                requested.loosens(posture.sandbox_mode()),
-                sources.sandbox_mode,
-            ),
-            Self::SigstoreVerify(requested) => (
-                crate::security_floor::sigstore_loosens(requested, posture.sigstore_verify()),
-                sources.sigstore_verify,
-            ),
-            Self::TyposquatGuard(requested) => (
-                requested.loosens(posture.typosquat_guard()),
-                sources.typosquat_guard,
-            ),
-            Self::FirewallMode(requested) => (
-                requested.loosens(posture.firewall_mode()),
-                sources.firewall_mode,
-            ),
-            Self::InstallTimeSourceAnalysis(requested) => (
-                !requested && posture.install_time_source_analysis(),
-                sources.install_time_source_analysis,
-            ),
-            Self::SocketFirewall(requested) => (
-                !requested && posture.socket_firewall(),
-                sources.socket_firewall,
-            ),
-            Self::TrustPolicy(requested) => (
-                requested.loosens(posture.trust_policy()),
-                sources.trust_policy,
-            ),
-            Self::TrustPolicyIgnoreAfterSecs(requested) => (
+            Self::ScriptPolicy(requested) => {
+                let held = managed.script_policy?;
+                requested.loosens(held).then(|| {
+                    (
+                        "script-policy",
+                        requested.as_str().to_owned(),
+                        held.as_str().to_owned(),
+                    )
+                })
+            }
+            Self::MinimumReleaseAgeSecs(requested) => {
+                let held = managed.minimum_release_age_secs?;
+                (requested < held).then(|| {
+                    (
+                        "minimum-release-age-secs",
+                        requested.to_string(),
+                        held.to_string(),
+                    )
+                })
+            }
+            Self::ReleaseAgePolicy(requested) => {
+                let held = managed.release_age_policy?;
+                requested.loosens(held).then(|| {
+                    (
+                        lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY,
+                        requested.as_str().to_owned(),
+                        held.as_str().to_owned(),
+                    )
+                })
+            }
+            Self::SandboxMode(requested) => {
+                let held = managed.sandbox_mode?;
+                requested.loosens(held).then(|| {
+                    (
+                        "sandbox.mode",
+                        requested.as_str().to_owned(),
+                        held.as_str().to_owned(),
+                    )
+                })
+            }
+            Self::SigstoreVerify(requested) => {
+                let held = managed.sigstore_verify?;
+                crate::security_floor::sigstore_loosens(requested, held).then(|| {
+                    (
+                        "[sigstore].verify",
+                        crate::security_floor::sigstore_mode_name(requested).to_owned(),
+                        crate::security_floor::sigstore_mode_name(held).to_owned(),
+                    )
+                })
+            }
+            Self::TyposquatGuard(requested) => {
+                let held = managed.typosquat_guard?;
+                requested.loosens(held).then(|| {
+                    (
+                        lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY,
+                        requested.as_str().to_owned(),
+                        held.as_str().to_owned(),
+                    )
+                })
+            }
+            Self::FirewallMode(requested) => {
+                let held = managed.firewall_mode?;
+                requested.loosens(held).then(|| {
+                    (
+                        lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH,
+                        requested.as_str().to_owned(),
+                        held.as_str().to_owned(),
+                    )
+                })
+            }
+            Self::InstallTimeSourceAnalysis(requested) => {
+                let held = managed.install_time_source_analysis?;
+                (!requested && held).then(|| {
+                    (
+                        lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY,
+                        requested.to_string(),
+                        held.to_string(),
+                    )
+                })
+            }
+            Self::SocketFirewall(requested) => {
+                let held = managed.socket_firewall?;
+                (!requested && held).then(|| {
+                    (
+                        lpm_cli_config::socket_config::FIREWALL_SETTING,
+                        requested.to_string(),
+                        held.to_string(),
+                    )
+                })
+            }
+            Self::TrustPolicy(requested) => {
+                let held = managed.trust_policy?;
+                requested.loosens(held).then(|| {
+                    (
+                        lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY,
+                        requested.as_str().to_owned(),
+                        held.as_str().to_owned(),
+                    )
+                })
+            }
+            Self::TrustPolicyIgnoreAfterSecs(requested) => {
+                let held = if let Some(held) = managed.trust_policy_ignore_after_secs {
+                    held
+                } else if managed
+                    .trust_policy
+                    .is_some_and(lpm_common::TrustPolicyMode::is_no_downgrade)
+                {
+                    None
+                } else {
+                    return None;
+                };
                 lpm_cli_config::trust_policy_config::trust_policy_ignore_after_loosens(
-                    requested,
-                    posture.trust_policy_ignore_after_secs(),
-                ),
-                sources.trust_policy_ignore_after_secs,
-            ),
-            Self::BlockExoticSubdeps(requested) => (
-                !requested && posture.block_exotic_subdeps(),
-                sources.block_exotic_subdeps,
-            ),
+                    requested, held,
+                )
+                .then(|| {
+                    (
+                        lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+                        lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(
+                            requested,
+                        ),
+                        lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(held),
+                    )
+                })
+            }
+            Self::BlockExoticSubdeps(requested) => {
+                let held = managed.block_exotic_subdeps?;
+                (!requested && held).then(|| {
+                    (
+                        lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
+                        requested.to_string(),
+                        held.to_string(),
+                    )
+                })
+            }
         }
     }
 
@@ -110,87 +221,16 @@ impl PersistentSecuritySetting {
         }
     }
 
-    /// The setting's name, the value the save asks for and the value
-    /// `posture` holds, as a refusal names them.
-    fn named_values(self, posture: &AuthorizedPosture) -> (&'static str, String, String) {
-        match self {
-            Self::ScriptPolicy(requested) => (
-                "script-policy",
-                requested.as_str().to_owned(),
-                posture.script_policy().as_str().to_owned(),
-            ),
-            Self::MinimumReleaseAgeSecs(requested) => (
-                "minimum-release-age-secs",
-                requested.to_string(),
-                posture.minimum_release_age_secs().to_string(),
-            ),
-            Self::ReleaseAgePolicy(requested) => (
-                lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY,
-                requested.as_str().to_owned(),
-                posture.release_age_policy().as_str().to_owned(),
-            ),
-            Self::SandboxMode(requested) => (
-                "[sandbox].mode",
-                requested.as_str().to_owned(),
-                posture.sandbox_mode().as_str().to_owned(),
-            ),
-            Self::SigstoreVerify(requested) => (
-                "[sigstore].verify",
-                crate::security_floor::sigstore_mode_name(requested).to_owned(),
-                crate::security_floor::sigstore_mode_name(posture.sigstore_verify()).to_owned(),
-            ),
-            Self::TyposquatGuard(requested) => (
-                lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY,
-                requested.as_str().to_owned(),
-                posture.typosquat_guard().as_str().to_owned(),
-            ),
-            Self::FirewallMode(requested) => (
-                lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH,
-                requested.as_str().to_owned(),
-                posture.firewall_mode().as_str().to_owned(),
-            ),
-            Self::InstallTimeSourceAnalysis(requested) => (
-                lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY,
-                requested.to_string(),
-                posture.install_time_source_analysis().to_string(),
-            ),
-            Self::SocketFirewall(requested) => (
-                lpm_cli_config::socket_config::FIREWALL_SETTING,
-                requested.to_string(),
-                posture.socket_firewall().to_string(),
-            ),
-            Self::TrustPolicy(requested) => (
-                lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY,
-                requested.as_str().to_owned(),
-                posture.trust_policy().as_str().to_owned(),
-            ),
-            Self::TrustPolicyIgnoreAfterSecs(requested) => (
-                lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
-                lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(requested),
-                lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(
-                    posture.trust_policy_ignore_after_secs(),
-                ),
-            ),
-            Self::BlockExoticSubdeps(requested) => (
-                lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
-                requested.to_string(),
-                posture.block_exotic_subdeps().to_string(),
-            ),
-        }
-    }
-
     /// Refuses the save, naming the policy and recording the attempt, when
     /// it loosens a value a managed security policy holds.
     fn refuse_where_managed(self, effective: &EffectiveAuthorizedPosture) -> Result<(), LpmError> {
-        let (loosens, source) = self.loosening(effective);
-        if !loosens || source != PostureSourceKind::ManagedPolicy {
+        let Some((knob, requested, held)) = self.managed_denial(&effective.managed_floors) else {
             return Ok(());
-        }
+        };
         let managed_policy = effective
             .managed_policy
             .as_ref()
-            .expect("managed policy source must include status metadata");
-        let (knob, requested, held) = self.named_values(&effective.posture);
+            .expect("managed policy floor must include status metadata");
         let err = managed_policy_write_error(managed_policy, knob, requested, held);
         record_persistent_guarded_attempt(self.approval_scope(), false, &err.to_string());
         Err(err)
@@ -218,11 +258,171 @@ fn managed_policy_scope_error(
     managed_policy: &ManagedPolicyStatus,
     scope: ApprovalScope,
     control: &str,
+    enforced: impl Into<String>,
 ) -> LpmError {
-    LpmError::SecurityFloor(format!(
-        "managed security policy `{}` owns `{control}`, so `{}` cannot be unlocked here. Update that higher-authority policy before weakening this control.",
-        managed_policy.path,
+    let enforced = enforced.into();
+    managed_policy_denied_error(
+        &managed_policy.path,
+        control,
+        &enforced,
         scope.as_str(),
+        format!(
+            "managed security policy `{}` keeps `{control}` at `{enforced}`, so `{}` cannot be unlocked here. Update that higher-authority policy before weakening this control.",
+            managed_policy.path,
+            scope.as_str(),
+        ),
+        None,
+    )
+}
+
+fn managed_floors_block_unlock(
+    managed: &ManagedPolicyFloors,
+    managed_min_lpm_version: Option<&str>,
+    scope: ApprovalScope,
+    min_release_age_secs: Option<u64>,
+) -> Option<(&'static str, String)> {
+    match scope {
+        ApprovalScope::ScriptsAllow => managed
+            .script_policy
+            .filter(|held| ScriptPolicy::Allow.loosens(*held))
+            .map(|held| ("script-policy", held.as_str().to_string())),
+        ApprovalScope::ScriptsTriage => managed
+            .script_policy
+            .filter(|held| ScriptPolicy::Triage.loosens(*held))
+            .map(|held| ("script-policy", held.as_str().to_string())),
+        ApprovalScope::CooldownBypass => {
+            let held = managed.minimum_release_age_secs.filter(|&secs| secs > 0)?;
+            if min_release_age_secs.is_some_and(|requested| requested >= held) {
+                return None;
+            }
+            Some(("minimum-release-age-secs", format!("{held}s")))
+        }
+        ApprovalScope::CooldownWindow => managed
+            .release_age_policy
+            .filter(|held| ReleaseAgePolicy::Direct.loosens(*held))
+            .map(|held| {
+                (
+                    lpm_cli_config::release_age_config::GLOBAL_POLICY_KEY,
+                    held.as_str().to_string(),
+                )
+            }),
+        ApprovalScope::SandboxDefault => managed
+            .sandbox_mode
+            .filter(|held| ResolvedSandboxMode::Default.loosens(*held))
+            .map(|held| ("sandbox.mode", held.as_str().to_string())),
+        ApprovalScope::SandboxNone => managed
+            .sandbox_mode
+            .filter(|held| ResolvedSandboxMode::None.loosens(*held))
+            .map(|held| ("sandbox.mode", held.as_str().to_string())),
+        ApprovalScope::SandboxAllowDegraded => managed
+            .sandbox_allow_degraded
+            .filter(|held| !*held)
+            .map(|_| ("sandbox.allow-degraded", "false".to_string())),
+        ApprovalScope::ProvenanceUnverified => managed
+            .sigstore_verify
+            .filter(|held| *held == EnforceMode::Deny)
+            .map(|held| {
+                (
+                    "sigstore.verify",
+                    crate::security_floor::sigstore_mode_name(held).to_string(),
+                )
+            }),
+        ApprovalScope::ProvenanceIgnoreDrift => managed
+            .sigstore_verify
+            .filter(|held| *held != EnforceMode::Off)
+            .map(|held| {
+                (
+                    "sigstore.verify",
+                    crate::security_floor::sigstore_mode_name(held).to_string(),
+                )
+            }),
+        ApprovalScope::TyposquatDisable => managed
+            .typosquat_guard
+            .filter(|held| {
+                lpm_cli_config::typosquat_config::TyposquatGuardSelection::Off.loosens(*held)
+            })
+            .map(|held| {
+                (
+                    lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY,
+                    held.as_str().to_string(),
+                )
+            }),
+        ApprovalScope::FirewallDisable => managed
+            .firewall_mode
+            .filter(|held| *held == lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce)
+            .map(|held| {
+                (
+                    lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH,
+                    held.as_str().to_string(),
+                )
+            }),
+        ApprovalScope::SourceAnalysisDisable => managed
+            .install_time_source_analysis
+            .filter(|held| *held)
+            .map(|_| {
+                (
+                    lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY,
+                    "true".to_string(),
+                )
+            }),
+        ApprovalScope::SocketFirewallDisable => {
+            managed.socket_firewall.filter(|held| *held).map(|_| {
+                (
+                    lpm_cli_config::socket_config::FIREWALL_SETTING,
+                    "true".to_string(),
+                )
+            })
+        }
+        ApprovalScope::TrustPolicyDisable => {
+            if let Some(held) = managed.trust_policy.filter(|mode| mode.is_no_downgrade()) {
+                return Some((
+                    lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY,
+                    held.as_str().to_string(),
+                ));
+            }
+            managed.trust_policy_ignore_after_secs.map(|held| {
+                (
+                    lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+                    lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(held),
+                )
+            })
+        }
+        ApprovalScope::ExoticSubdepsDisable => {
+            managed.block_exotic_subdeps.filter(|held| *held).map(|_| {
+                (
+                    lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY,
+                    "true".to_string(),
+                )
+            })
+        }
+        ApprovalScope::PackageManagerDowngrade => Some(match managed_min_lpm_version {
+            Some(ver) => (
+                super::managed_policy::MIN_LPM_VERSION_POLICY_KEY,
+                ver.to_string(),
+            ),
+            None => ("managed-policy", "active".to_string()),
+        }),
+        _ => None,
+    }
+}
+
+pub(super) fn managed_policy_blocks_unlock_request(
+    effective: &EffectiveAuthorizedPosture,
+    scope: ApprovalScope,
+    min_release_age_secs: Option<u64>,
+) -> Option<LpmError> {
+    let managed_policy = effective.managed_policy.as_ref()?;
+    let (control, enforced) = managed_floors_block_unlock(
+        &effective.managed_floors,
+        effective.managed_min_lpm_version.as_deref(),
+        scope,
+        min_release_age_secs,
+    )?;
+    Some(managed_policy_scope_error(
+        managed_policy,
+        scope,
+        control,
+        enforced,
     ))
 }
 
@@ -230,185 +430,39 @@ pub(super) fn managed_policy_blocks_scope(
     effective: &EffectiveAuthorizedPosture,
     scope: ApprovalScope,
 ) -> Option<LpmError> {
-    let managed_policy = effective.managed_policy.as_ref()?;
-    let blocked_control = match scope {
-        ApprovalScope::ScriptsAllow | ApprovalScope::ScriptsTriage
-            if matches!(
-                effective.sources.script_policy,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some("script-policy")
-        }
-        ApprovalScope::CooldownBypass | ApprovalScope::CooldownWindow
-            if matches!(
-                effective.sources.minimum_release_age_secs,
-                PostureSourceKind::ManagedPolicy
-            ) || matches!(
-                effective.sources.release_age_policy,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some("minimum-release-age")
-        }
-        ApprovalScope::SandboxDefault | ApprovalScope::SandboxNone
-            if matches!(
-                effective.sources.sandbox_mode,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some("sandbox.mode")
-        }
-        ApprovalScope::SandboxAllowDegraded
-            if matches!(
-                effective.sources.sandbox_allow_degraded,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some("sandbox.allow-degraded")
-        }
-        ApprovalScope::ProvenanceUnverified | ApprovalScope::ProvenanceIgnoreDrift
-            if matches!(
-                effective.sources.sigstore_verify,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some("sigstore.verify")
-        }
-        ApprovalScope::TyposquatDisable
-            if matches!(
-                effective.sources.typosquat_guard,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY)
-        }
-        ApprovalScope::FirewallDisable
-            if matches!(
-                effective.sources.firewall_mode,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH)
-        }
-        ApprovalScope::SourceAnalysisDisable
-            if matches!(
-                effective.sources.install_time_source_analysis,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some(lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
-        }
-        ApprovalScope::SocketFirewallDisable
-            if matches!(
-                effective.sources.socket_firewall,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some(lpm_cli_config::socket_config::FIREWALL_SETTING)
-        }
-        ApprovalScope::TrustPolicyDisable
-            if matches!(
-                effective.sources.trust_policy,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some(lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY)
-        }
-        ApprovalScope::TrustPolicyDisable
-            if matches!(
-                effective.sources.trust_policy_ignore_after_secs,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some(lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
-        }
-        ApprovalScope::ExoticSubdepsDisable
-            if matches!(
-                effective.sources.block_exotic_subdeps,
-                PostureSourceKind::ManagedPolicy
-            ) =>
-        {
-            Some(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
-        }
-        ApprovalScope::PackageManagerDowngrade => {
-            Some(if effective.managed_min_lpm_version.is_some() {
-                super::managed_policy::MIN_LPM_VERSION_POLICY_KEY
-            } else {
-                "managed-policy"
-            })
-        }
-        _ => None,
-    }?;
-    Some(managed_policy_scope_error(
-        managed_policy,
-        scope,
-        blocked_control,
-    ))
+    managed_policy_blocks_unlock_request(effective, scope, None)
 }
 
 pub(super) fn managed_policy_blocks_scope_direct(
     policy: &ManagedPolicy,
     scope: ApprovalScope,
 ) -> Option<LpmError> {
-    let blocked_control = match scope {
-        ApprovalScope::ScriptsAllow | ApprovalScope::ScriptsTriage
-            if policy.script_policy.is_some() =>
-        {
-            Some("script-policy")
-        }
-        ApprovalScope::CooldownBypass | ApprovalScope::CooldownWindow
-            if policy.minimum_release_age_secs.is_some() || policy.release_age_policy.is_some() =>
-        {
-            Some("minimum-release-age")
-        }
-        ApprovalScope::SandboxDefault | ApprovalScope::SandboxNone
-            if policy.sandbox_mode.is_some() =>
-        {
-            Some("sandbox.mode")
-        }
-        ApprovalScope::SandboxAllowDegraded if policy.sandbox_allow_degraded.is_some() => {
-            Some("sandbox.allow-degraded")
-        }
-        ApprovalScope::ProvenanceUnverified | ApprovalScope::ProvenanceIgnoreDrift
-            if policy.sigstore_verify.is_some() =>
-        {
-            Some("sigstore.verify")
-        }
-        ApprovalScope::TyposquatDisable if policy.typosquat_guard.is_some() => {
-            Some(lpm_cli_config::typosquat_config::TYPOSQUAT_GUARD_KEY)
-        }
-        ApprovalScope::FirewallDisable if policy.firewall_mode.is_some() => {
-            Some(lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH)
-        }
-        ApprovalScope::SourceAnalysisDisable if policy.install_time_source_analysis.is_some() => {
-            Some(lpm_cli_config::source_analysis_config::INSTALL_TIME_SOURCE_ANALYSIS_KEY)
-        }
-        ApprovalScope::SocketFirewallDisable if policy.socket_firewall.is_some() => {
-            Some(lpm_cli_config::socket_config::FIREWALL_SETTING)
-        }
-        ApprovalScope::TrustPolicyDisable
-            if policy
-                .trust_policy
-                .is_some_and(|mode| mode.is_no_downgrade()) =>
-        {
-            Some(lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY)
-        }
-        ApprovalScope::ExoticSubdepsDisable if policy.block_exotic_subdeps.is_some() => {
-            Some(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
-        }
-        ApprovalScope::PackageManagerDowngrade => Some(if policy.min_lpm_version.is_some() {
-            super::managed_policy::MIN_LPM_VERSION_POLICY_KEY
-        } else {
-            "managed-policy"
-        }),
-        _ => None,
-    }?;
-
+    let managed_floors = ManagedPolicyFloors {
+        script_policy: policy.script_policy,
+        minimum_release_age_secs: policy.minimum_release_age_secs,
+        minimum_release_age_exclude: policy.minimum_release_age_exclude.clone(),
+        release_age_policy: policy.release_age_policy,
+        sandbox_mode: policy.sandbox_mode,
+        sandbox_allow_degraded: policy.sandbox_allow_degraded,
+        sigstore_verify: policy.sigstore_verify,
+        typosquat_guard: policy.typosquat_guard,
+        typosquat_allow: policy.typosquat_allow.clone(),
+        firewall_mode: policy.firewall_mode,
+        firewall_policies: policy.firewall_policies,
+        install_time_source_analysis: policy.install_time_source_analysis,
+        socket_firewall: policy.socket_firewall,
+        trust_policy: policy.trust_policy,
+        trust_policy_ignore_after_secs: policy.trust_policy_ignore_after_secs,
+        block_exotic_subdeps: policy.block_exotic_subdeps,
+    };
+    let min_ver = policy.min_lpm_version.as_ref().map(ToString::to_string);
+    let (control, enforced) =
+        managed_floors_block_unlock(&managed_floors, min_ver.as_deref(), scope, None)?;
     Some(managed_policy_scope_error(
         &policy.status,
         scope,
-        blocked_control,
+        control,
+        enforced,
     ))
 }
 
@@ -830,7 +884,9 @@ fn confirm_persistent_weakening(
     command_hint: &str,
     message: &str,
 ) -> Result<(), LpmError> {
-    if let Some(grant) = super::unlocks::find_active_global_unlock(ApprovalScope::FloorEdit, &[])? {
+    if let Some(grant) =
+        super::unlocks::find_active_global_unlock(ApprovalScope::FloorEdit, None, &[])?
+    {
         record_audit_event(
             AuditRecord::new(
                 "persistent-guarded-attempt",
@@ -902,11 +958,12 @@ pub fn authorize_persistent_script_policy(
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.script_policy();
-    let weakens_current = requested.loosens(current);
     PersistentSecuritySetting::ScriptPolicy(requested).refuse_where_managed(&effective)?;
 
     let mut posture = load_authorized_posture()?;
-    if weakens_current {
+    let approved = posture.script_policy();
+    let weakens = requested.loosens(current) || requested.loosens(approved);
+    if weakens {
         confirm_persistent_weakening(
             approval_scope_for_script_policy(requested),
             json_output,
@@ -916,19 +973,14 @@ pub fn authorize_persistent_script_policy(
                 requested.as_str()
             ),
         )?;
-    } else if !matches!(
-        effective.approved_posture_source,
-        PostureSourceKind::ApprovedStore
-    ) {
+        posture.script_policy = requested.as_str().to_string();
+        return persist_authorized_posture(&posture);
+    }
+    if requested == approved || requested.loosens(approved) {
         return Ok(());
-    } else {
-        let approved = posture.script_policy();
-        if requested == approved || requested.loosens(approved) {
-            return Ok(());
-        }
     }
     posture.script_policy = requested.as_str().to_string();
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 pub fn authorize_persistent_release_age(
@@ -938,12 +990,13 @@ pub fn authorize_persistent_release_age(
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.minimum_release_age_secs();
-    let weakens_current = requested_secs < current;
     PersistentSecuritySetting::MinimumReleaseAgeSecs(requested_secs)
         .refuse_where_managed(&effective)?;
 
     let mut posture = load_authorized_posture()?;
-    if weakens_current {
+    let approved = posture.minimum_release_age_secs();
+    let weakens = requested_secs < current || requested_secs < approved;
+    if weakens {
         confirm_persistent_weakening(
             ApprovalScope::CooldownBypass,
             json_output,
@@ -952,19 +1005,14 @@ pub fn authorize_persistent_release_age(
                 "Persisting `minimum-release-age-secs = {requested_secs}` weakens the approved machine posture."
             ),
         )?;
-    } else if !matches!(
-        effective.approved_posture_source,
-        PostureSourceKind::ApprovedStore
-    ) {
+        posture.minimum_release_age_secs = requested_secs;
+        return persist_authorized_posture(&posture);
+    }
+    if requested_secs <= approved {
         return Ok(());
-    } else {
-        let approved = posture.minimum_release_age_secs();
-        if requested_secs <= approved {
-            return Ok(());
-        }
     }
     posture.minimum_release_age_secs = requested_secs;
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 pub fn authorize_persistent_release_age_exclusion(
@@ -974,11 +1022,40 @@ pub fn authorize_persistent_release_age_exclusion(
     command_hint: &str,
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
-    if adding
-        && let Some(err) = managed_policy_blocks_scope(&effective, ApprovalScope::CooldownBypass)
-    {
-        record_persistent_guarded_attempt(ApprovalScope::CooldownBypass, false, &err.to_string());
-        return Err(err);
+    if adding {
+        let global_age = lpm_cli_config::GlobalConfig::load_checked()?
+            .get_u64(lpm_cli_config::release_age_config::GLOBAL_KEY)
+            .unwrap_or(0);
+        let active_age = effective.posture.minimum_release_age_secs().max(global_age);
+        if effective.managed_floors.cooldown_is_active(active_age)
+            && !lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                selector,
+                &effective.managed_floors.minimum_release_age_exclude,
+            )
+            && let Some(managed_policy) = effective.managed_policy.as_ref()
+        {
+            let enforced = effective
+                .managed_floors
+                .minimum_release_age_secs
+                .map_or_else(|| "strict".to_string(), |secs| format!("{secs}s"));
+            let err = managed_policy_denied_error(
+                &managed_policy.path,
+                lpm_cli_config::release_age_config::GLOBAL_EXCLUDE_KEY,
+                enforced,
+                selector,
+                format!(
+                    "managed security policy `{}` controls release-age cooldown and does not allow persisting exclusion `{selector}`.",
+                    managed_policy.path,
+                ),
+                Some("config".to_string()),
+            );
+            record_persistent_guarded_attempt(
+                ApprovalScope::CooldownBypass,
+                false,
+                &err.to_string(),
+            );
+            return Err(err);
+        }
     }
 
     let mut posture = load_authorized_posture()?;
@@ -990,25 +1067,40 @@ pub fn authorize_persistent_release_age_exclusion(
         {
             return Ok(());
         }
-        confirm_persistent_weakening(
-            ApprovalScope::CooldownBypass,
-            json_output,
-            command_hint,
-            &format!(
-                "Persisting minimum release-age exclusion `{selector}` bypasses the approved cooldown for matching packages."
-            ),
-        )?;
+        let covered_by_broader =
+            lpm_cli_config::release_age_config::exclusion_selector_covered_by_allowlist(
+                selector,
+                &posture.minimum_release_age_exclude,
+            );
+        if !covered_by_broader {
+            confirm_persistent_weakening(
+                ApprovalScope::CooldownBypass,
+                json_output,
+                command_hint,
+                &format!(
+                    "Persisting minimum release-age exclusion `{selector}` bypasses the approved cooldown for matching packages."
+                ),
+            )?;
+        }
         posture
             .minimum_release_age_exclude
             .push(selector.to_string());
         posture.minimum_release_age_exclude.sort();
         posture.minimum_release_age_exclude.dedup();
+        if covered_by_broader {
+            return persist_authorized_posture_for_tightening(&posture, json_output);
+        }
+        persist_authorized_posture(&posture)
     } else {
+        let before = posture.minimum_release_age_exclude.len();
         posture
             .minimum_release_age_exclude
             .retain(|approved| approved != selector);
+        if posture.minimum_release_age_exclude.len() == before {
+            return Ok(());
+        }
+        persist_authorized_posture_for_tightening(&posture, json_output)
     }
-    persist_authorized_posture(&posture)
 }
 
 pub fn authorize_persistent_release_age_policy(
@@ -1018,11 +1110,12 @@ pub fn authorize_persistent_release_age_policy(
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.release_age_policy();
-    let weakens_current = requested.loosens(current);
     PersistentSecuritySetting::ReleaseAgePolicy(requested).refuse_where_managed(&effective)?;
 
     let mut posture = load_authorized_posture()?;
-    if weakens_current {
+    let approved = posture.release_age_policy();
+    let weakens = requested.loosens(current) || requested.loosens(approved);
+    if weakens {
         confirm_persistent_weakening(
             ApprovalScope::CooldownWindow,
             json_output,
@@ -1032,20 +1125,14 @@ pub fn authorize_persistent_release_age_policy(
                 requested.as_str()
             ),
         )?;
-    } else if !matches!(
-        effective.approved_posture_source,
-        PostureSourceKind::ApprovedStore
-    ) && requested == current
-    {
+        posture.release_age_policy = requested.as_str().to_string();
+        return persist_authorized_posture(&posture);
+    }
+    if requested == approved || requested.loosens(approved) {
         return Ok(());
-    } else {
-        let approved = posture.release_age_policy();
-        if requested == approved || requested.loosens(approved) {
-            return Ok(());
-        }
     }
     posture.release_age_policy = requested.as_str().to_string();
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 pub fn authorize_persistent_sandbox_mode(
@@ -1055,11 +1142,12 @@ pub fn authorize_persistent_sandbox_mode(
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.sandbox_mode();
-    let weakens_current = requested.loosens(current);
     PersistentSecuritySetting::SandboxMode(requested).refuse_where_managed(&effective)?;
 
     let mut posture = load_authorized_posture()?;
-    if weakens_current {
+    let approved = posture.sandbox_mode();
+    let weakens = requested.loosens(current) || requested.loosens(approved);
+    if weakens {
         confirm_persistent_weakening(
             approval_scope_for_sandbox_mode(requested),
             json_output,
@@ -1069,19 +1157,14 @@ pub fn authorize_persistent_sandbox_mode(
                 requested.as_str()
             ),
         )?;
-    } else if !matches!(
-        effective.approved_posture_source,
-        PostureSourceKind::ApprovedStore
-    ) {
+        posture.sandbox_mode = requested.as_str().to_string();
+        return persist_authorized_posture(&posture);
+    }
+    if requested == approved || requested.loosens(approved) {
         return Ok(());
-    } else {
-        let approved = posture.sandbox_mode();
-        if requested == approved || requested.loosens(approved) {
-            return Ok(());
-        }
     }
     posture.sandbox_mode = requested.as_str().to_string();
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 pub fn authorize_persistent_sigstore(
@@ -1091,11 +1174,13 @@ pub fn authorize_persistent_sigstore(
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.sigstore_verify();
-    let weakens_current = crate::security_floor::sigstore_loosens(requested, current);
     PersistentSecuritySetting::SigstoreVerify(requested).refuse_where_managed(&effective)?;
 
     let mut posture = load_authorized_posture()?;
-    if weakens_current {
+    let approved = posture.sigstore_verify();
+    let weakens = crate::security_floor::sigstore_loosens(requested, current)
+        || crate::security_floor::sigstore_loosens(requested, approved);
+    if weakens {
         confirm_persistent_weakening(
             ApprovalScope::ProvenanceUnverified,
             json_output,
@@ -1105,19 +1190,14 @@ pub fn authorize_persistent_sigstore(
                 crate::security_floor::sigstore_mode_name(requested)
             ),
         )?;
-    } else if !matches!(
-        effective.approved_posture_source,
-        PostureSourceKind::ApprovedStore
-    ) {
+        posture.sigstore_verify = crate::security_floor::sigstore_mode_name(requested).to_string();
+        return persist_authorized_posture(&posture);
+    }
+    if requested == approved || crate::security_floor::sigstore_loosens(requested, approved) {
         return Ok(());
-    } else {
-        let approved = posture.sigstore_verify();
-        if requested == approved || crate::security_floor::sigstore_loosens(requested, approved) {
-            return Ok(());
-        }
     }
     posture.sigstore_verify = crate::security_floor::sigstore_mode_name(requested).to_string();
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 pub fn authorize_persistent_typosquat_guard(
@@ -1127,11 +1207,12 @@ pub fn authorize_persistent_typosquat_guard(
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.typosquat_guard();
-    let weakens_current = requested.loosens(current);
     PersistentSecuritySetting::TyposquatGuard(requested).refuse_where_managed(&effective)?;
 
     let mut posture = load_authorized_posture()?;
-    if weakens_current {
+    let approved = posture.typosquat_guard();
+    let weakens = requested.loosens(current) || requested.loosens(approved);
+    if weakens {
         confirm_persistent_weakening(
             ApprovalScope::TyposquatDisable,
             json_output,
@@ -1142,19 +1223,14 @@ pub fn authorize_persistent_typosquat_guard(
                 requested.as_str()
             ),
         )?;
-    } else if !matches!(
-        effective.approved_posture_source,
-        PostureSourceKind::ApprovedStore
-    ) {
+        posture.typosquat_guard = requested.as_str().to_string();
+        return persist_authorized_posture(&posture);
+    }
+    if requested == approved || requested.loosens(approved) {
         return Ok(());
-    } else {
-        let approved = posture.typosquat_guard();
-        if requested == approved || requested.loosens(approved) {
-            return Ok(());
-        }
     }
     posture.typosquat_guard = requested.as_str().to_string();
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 pub fn authorize_persistent_npm_firewall_mode(
@@ -1164,11 +1240,12 @@ pub fn authorize_persistent_npm_firewall_mode(
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.firewall_mode();
-    let weakens_current = requested.loosens(current);
     PersistentSecuritySetting::FirewallMode(requested).refuse_where_managed(&effective)?;
 
     let mut posture = load_authorized_posture()?;
-    if weakens_current {
+    let approved = posture.firewall_mode();
+    let weakens = requested.loosens(current) || requested.loosens(approved);
+    if weakens {
         confirm_persistent_weakening(
             ApprovalScope::FirewallDisable,
             json_output,
@@ -1179,20 +1256,14 @@ pub fn authorize_persistent_npm_firewall_mode(
                 requested.as_str(),
             ),
         )?;
-    } else if !matches!(
-        effective.approved_posture_source,
-        PostureSourceKind::ApprovedStore
-    ) && requested == current
-    {
+        posture.firewall_mode = requested.as_str().to_string();
+        return persist_authorized_posture(&posture);
+    }
+    if requested == approved || requested.loosens(approved) {
         return Ok(());
-    } else {
-        let approved = posture.firewall_mode();
-        if requested == approved || requested.loosens(approved) {
-            return Ok(());
-        }
     }
     posture.firewall_mode = requested.as_str().to_string();
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 /// The groups an editor save of `requested` loosens against the effective
@@ -1204,66 +1275,94 @@ fn loosenings_a_managed_policy_allows(
     effective: &EffectiveAuthorizedPosture,
 ) -> Result<Vec<lpm_cli_config::npm_firewall_config::LoosenedFirewallPolicy>, LpmError> {
     let enforce = lpm_cli_config::npm_firewall_config::NpmFirewallMode::Enforce;
-    let policies_managed = matches!(
-        effective.sources.firewall_policies,
-        PostureSourceKind::ManagedPolicy
-    );
-    let weakened = lpm_cli_config::npm_firewall_config::loosened_firewall_policies(
-        enforce,
-        requested,
-        if policies_managed {
-            enforce
-        } else {
-            effective.posture.firewall_mode()
-        },
-        &effective.posture.firewall_policy_profile(),
-    );
-    let mode_managed = matches!(
-        effective.sources.firewall_mode,
-        PostureSourceKind::ManagedPolicy
-    );
-    if let Some(first) = weakened.first()
-        && (policies_managed || mode_managed)
-    {
-        let managed_policy = effective
-            .managed_policy
-            .as_ref()
-            .expect("managed policy source must include status metadata");
-        let knob = format!(
-            "{}.{}",
-            lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
-            first.key
+    if let Some(managed_policies) = effective.managed_floors.firewall_policies.as_ref() {
+        let managed_weakened = lpm_cli_config::npm_firewall_config::loosened_firewall_policies(
+            enforce,
+            requested,
+            enforce,
+            managed_policies,
         );
-        let err = if policies_managed {
-            managed_policy_write_error(
+        if let Some(first) = managed_weakened.first() {
+            let managed_policy = effective
+                .managed_policy
+                .as_ref()
+                .expect("managed policy floor must include status metadata");
+            let knob = format!(
+                "{}.{}",
+                lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
+                first.key
+            );
+            let err = managed_policy_write_error(
                 managed_policy,
                 &knob,
                 first.requested.as_str(),
                 first.approved.as_str(),
+            );
+            record_persistent_guarded_attempt(
+                ApprovalScope::FirewallDisable,
+                false,
+                &err.to_string(),
+            );
+            return Err(err);
+        }
+    } else if let Some(managed_mode) = effective
+        .managed_floors
+        .firewall_mode
+        .filter(|mode| *mode != lpm_cli_config::npm_firewall_config::NpmFirewallMode::Off)
+    {
+        let managed_weakened = lpm_cli_config::npm_firewall_config::loosened_firewall_policies(
+            enforce,
+            requested,
+            managed_mode,
+            &effective.posture.firewall_policy_profile(),
+        );
+        if let Some(first) = managed_weakened.first() {
+            let managed_policy = effective
+                .managed_policy
+                .as_ref()
+                .expect("managed policy floor must include status metadata");
+            let knob = format!(
+                "{}.{}",
+                lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
+                first.key
+            );
+            let enforced = lpm_cli_config::npm_firewall_config::loosest_action_meeting(
+                enforce,
+                managed_mode,
+                first.approved,
             )
-        } else {
-            // The policy holds only a minimum mode, under which a looser
-            // action than the approved one can still stop or report as much.
-            let mode = effective.posture.firewall_mode();
-            LpmError::SecurityFloor(format!(
-                "managed security policy `{}` holds the npm firewall at `{mode}` mode or \
-                 stricter, and at `{mode}` `{knob}` can't be looser than `{}`. Update that \
-                 higher-authority policy before setting `{knob}` to `{}` here.",
-                managed_policy.path,
-                lpm_cli_config::npm_firewall_config::loosest_action_meeting(
-                    enforce,
-                    mode,
-                    first.approved
-                )
-                .as_str(),
+            .as_str();
+            let err = managed_policy_denied_error(
+                &managed_policy.path,
+                &knob,
+                enforced,
                 first.requested.as_str(),
-                mode = mode.as_str(),
-            ))
-        };
-        record_persistent_guarded_attempt(ApprovalScope::FirewallDisable, false, &err.to_string());
-        return Err(err);
+                format!(
+                    "managed security policy `{}` holds the npm firewall at `{mode}` mode or \
+                     stricter, and at `{mode}` `{knob}` can't be looser than `{enforced}`. Update that \
+                     higher-authority policy before setting `{knob}` to `{}` here.",
+                    managed_policy.path,
+                    first.requested.as_str(),
+                    mode = managed_mode.as_str(),
+                ),
+                Some("config".to_string()),
+            );
+            record_persistent_guarded_attempt(
+                ApprovalScope::FirewallDisable,
+                false,
+                &err.to_string(),
+            );
+            return Err(err);
+        }
     }
-    Ok(weakened)
+    Ok(
+        lpm_cli_config::npm_firewall_config::loosened_firewall_policies(
+            enforce,
+            requested,
+            effective.posture.firewall_mode(),
+            &effective.posture.firewall_policy_profile(),
+        ),
+    )
 }
 
 /// Refuses an editor save of `requested` that loosens what a managed security
@@ -1317,7 +1416,11 @@ pub fn authorize_persistent_npm_firewall_policies(
     }
     posture.firewall_mode = enforce.as_str().to_string();
     posture.firewall_policies = policies;
-    persist_authorized_posture(&posture)
+    if weakened.is_empty() {
+        persist_authorized_posture_for_tightening(&posture, json_output)
+    } else {
+        persist_authorized_posture(&posture)
+    }
 }
 
 /// Raises the approved npm firewall profile to `config_profile` wherever that
@@ -1325,6 +1428,7 @@ pub fn authorize_persistent_npm_firewall_policies(
 /// does. It never loosens a group, so it asks for nothing.
 pub fn tighten_persistent_npm_firewall_policies(
     config_profile: &lpm_common::NpmFirewallPolicyProfile,
+    json_output: bool,
 ) -> Result<(), LpmError> {
     let mut posture = load_authorized_posture()?;
     let current = posture.firewall_policy_profile();
@@ -1335,7 +1439,7 @@ pub fn tighten_persistent_npm_firewall_policies(
     }
     posture.firewall_policies =
         lpm_cli_config::npm_firewall_config::policy_profile_overrides(&tightened);
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 pub fn authorize_persistent_install_time_source_analysis(
@@ -1345,28 +1449,27 @@ pub fn authorize_persistent_install_time_source_analysis(
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.install_time_source_analysis();
-    let weakens_current = !requested && current;
     PersistentSecuritySetting::InstallTimeSourceAnalysis(requested)
         .refuse_where_managed(&effective)?;
 
     let mut posture = load_authorized_posture()?;
-    if weakens_current {
+    let approved = posture.install_time_source_analysis();
+    let weakens = !requested && (current || approved);
+    if weakens {
         confirm_persistent_weakening(
             ApprovalScope::SourceAnalysisDisable,
             json_output,
             command_hint,
             "Disabling install-time source analysis weakens the approved machine posture.",
         )?;
-    } else if requested == current
-        && (!matches!(
-            effective.approved_posture_source,
-            PostureSourceKind::ApprovedStore
-        ) || posture.install_time_source_analysis == requested)
-    {
+        posture.install_time_source_analysis = requested;
+        return persist_authorized_posture(&posture);
+    }
+    if requested == approved {
         return Ok(());
     }
     posture.install_time_source_analysis = requested;
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 /// Saves `requested` as the approved Socket.dev firewall setting. Turning it
@@ -1379,27 +1482,26 @@ pub fn authorize_persistent_socket_firewall(
 ) -> Result<(), LpmError> {
     let effective = load_effective_authorized_posture()?;
     let current = effective.posture.socket_firewall();
-    let weakens_current = !requested && current;
     PersistentSecuritySetting::SocketFirewall(requested).refuse_where_managed(&effective)?;
 
     let mut posture = load_authorized_posture()?;
-    if weakens_current {
+    let approved = posture.socket_firewall();
+    let weakens = !requested && (current || approved);
+    if weakens {
         confirm_persistent_weakening(
             ApprovalScope::SocketFirewallDisable,
             json_output,
             command_hint,
             "Turning the Socket.dev firewall off weakens the approved machine posture.",
         )?;
-    } else if requested == current
-        && (!matches!(
-            effective.approved_posture_source,
-            PostureSourceKind::ApprovedStore
-        ) || posture.socket_firewall == requested)
-    {
+        posture.socket_firewall = requested;
+        return persist_authorized_posture(&posture);
+    }
+    if requested == approved {
         return Ok(());
     }
     posture.socket_firewall = requested;
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 /// Whether the Socket.dev firewall runs for a command in `project_dir`: the
@@ -1489,7 +1591,10 @@ pub fn authorize_persistent_trust_policy(
             command_hint,
             "Disabling trust-policy downgrade protection weakens the approved machine posture.",
         )?;
-    } else if local_mode == requested
+        posture.trust_policy = requested.as_str().to_string();
+        return persist_authorized_posture(&posture);
+    }
+    if local_mode == requested
         && (requested == lpm_cli_config::trust_policy_config::DEFAULT_TRUST_POLICY
             || matches!(
                 effective.approved_posture_source,
@@ -1499,7 +1604,7 @@ pub fn authorize_persistent_trust_policy(
         return Ok(());
     }
     posture.trust_policy = requested.as_str().to_string();
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1581,7 +1686,10 @@ pub fn authorize_persistent_block_exotic_subdeps(
             command_hint,
             "Disabling block-exotic-subdeps weakens the approved machine posture.",
         )?;
-    } else if requested == local_current
+        posture.block_exotic_subdeps = requested;
+        return persist_authorized_posture(&posture);
+    }
+    if requested == local_current
         && (matches!(
             effective.approved_posture_source,
             PostureSourceKind::ApprovedStore
@@ -1591,7 +1699,7 @@ pub fn authorize_persistent_block_exotic_subdeps(
         return Ok(());
     }
     posture.block_exotic_subdeps = requested;
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1666,17 +1774,6 @@ pub fn authorize_persistent_trust_policy_ignore_after(
         lpm_cli_config::trust_policy_config::trust_policy_ignore_after_loosens(requested, current);
     PersistentSecuritySetting::TrustPolicyIgnoreAfterSecs(requested)
         .refuse_where_managed(&effective)?;
-    if weakens_current
-        && let Some(err) =
-            managed_policy_blocks_scope(&effective, ApprovalScope::TrustPolicyDisable)
-    {
-        record_persistent_guarded_attempt(
-            ApprovalScope::TrustPolicyDisable,
-            false,
-            &err.to_string(),
-        );
-        return Err(err);
-    }
 
     let mut posture = if effective.managed_policy.is_some() {
         load_authorized_posture()?
@@ -1704,7 +1801,10 @@ pub fn authorize_persistent_trust_policy_ignore_after(
                 "Persisting `trust-policy-ignore-after = {formatted}` weakens the approved trust-policy posture."
             ),
         )?;
-    } else if local_window == requested
+        posture.trust_policy_ignore_after_secs = requested;
+        return persist_authorized_posture(&posture);
+    }
+    if local_window == requested
         && (requested.is_none()
             || matches!(
                 effective.approved_posture_source,
@@ -1714,7 +1814,7 @@ pub fn authorize_persistent_trust_policy_ignore_after(
         return Ok(());
     }
     posture.trust_policy_ignore_after_secs = requested;
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 pub fn authorize_persistent_trust_policy_exclusion(
@@ -1756,6 +1856,7 @@ pub fn authorize_persistent_trust_policy_exclusion(
         posture.trust_policy_exclude.push(selector.to_string());
         posture.trust_policy_exclude.sort();
         posture.trust_policy_exclude.dedup();
+        persist_authorized_posture(&posture)
     } else {
         let before = posture.trust_policy_exclude.len();
         posture
@@ -1764,17 +1865,17 @@ pub fn authorize_persistent_trust_policy_exclusion(
         if posture.trust_policy_exclude.len() == before {
             return Ok(());
         }
+        persist_authorized_posture_for_tightening(&posture, json_output)
     }
-    persist_authorized_posture(&posture)
 }
 
-pub fn authorize_persistent_trust_policy_exclude_clear() -> Result<(), LpmError> {
+pub fn authorize_persistent_trust_policy_exclude_clear(json_output: bool) -> Result<(), LpmError> {
     let mut posture = load_authorized_posture()?;
     if posture.trust_policy_exclude.is_empty() {
         return Ok(());
     }
     posture.trust_policy_exclude.clear();
-    persist_authorized_posture(&posture)
+    persist_authorized_posture_for_tightening(&posture, json_output)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1820,6 +1921,7 @@ pub fn resolve_runtime_trust_policy_ignore_after_with_effective(
             policy,
             ApprovalScope::TrustPolicyDisable,
             lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY,
+            lpm_cli_config::trust_policy_config::format_trust_policy_ignore_after(approved),
         );
         record_audit_event(
             AuditRecord::new(
@@ -2080,30 +2182,72 @@ pub fn ensure_runtime_npm_firewall_config_authorized_with_effective(
         message.push_str(policies);
     }
 
-    let managed_error = if mode_loosens {
-        managed_policy_blocks_scope(effective, ApprovalScope::FirewallDisable)
+    let managed_mode_error = if mode_loosens
+        && let Some(managed_mode) = effective.managed_floors.firewall_mode
+        && requested_mode.loosens(managed_mode)
+        && let Some(managed_policy) = effective.managed_policy.as_ref()
+    {
+        Some(managed_policy_denied_error(
+            &managed_policy.path,
+            lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH,
+            managed_mode.as_str(),
+            requested_mode.as_str(),
+            format!(
+                "managed security policy `{}` keeps `{}` at `{}`; `{}` cannot weaken it.",
+                managed_policy.path,
+                lpm_cli_config::npm_firewall_config::FIREWALL_CONFIG_PATH,
+                managed_mode.as_str(),
+                requested_mode.as_str(),
+            ),
+            Some(source.as_str().to_string()),
+        ))
     } else {
         None
-    }
-    .or_else(|| {
-        if loosened_policies.is_empty() {
-            return None;
-        }
-        (policies_managed
-            || matches!(
-                effective.sources.firewall_mode,
-                PostureSourceKind::ManagedPolicy
-            ))
-        .then_some(effective.managed_policy.as_ref())
-        .flatten()
-        .map(|managed_policy| {
+    };
+    let managed_policy_error = if !loosened_policies.is_empty()
+        && let Some(managed_policy) = effective.managed_policy.as_ref()
+        && let Some(requested_profile) = policy_request
+    {
+        let managed_blocks_policies =
+            if let Some(managed_profile) = effective.managed_floors.firewall_policies.as_ref() {
+                !lpm_cli_config::npm_firewall_config::loosened_firewall_policies(
+                    policy_requested_mode,
+                    requested_profile,
+                    policy_requested_mode,
+                    managed_profile,
+                )
+                .is_empty()
+            } else if let Some(managed_mode) = effective
+                .managed_floors
+                .firewall_mode
+                .filter(|mode| *mode != lpm_cli_config::npm_firewall_config::NpmFirewallMode::Off)
+            {
+                !lpm_cli_config::npm_firewall_config::loosened_firewall_policies(
+                    policy_requested_mode,
+                    requested_profile,
+                    managed_mode,
+                    &effective.posture.firewall_policy_profile(),
+                )
+                .is_empty()
+            } else {
+                false
+            };
+        managed_blocks_policies.then(|| {
+            let enforced = effective.managed_floors.firewall_mode.map_or_else(
+                || effective.posture.firewall_mode().as_str(),
+                lpm_cli_config::npm_firewall_config::NpmFirewallMode::as_str,
+            );
             managed_policy_scope_error(
                 managed_policy,
                 ApprovalScope::FirewallDisable,
                 lpm_cli_config::npm_firewall_config::FIREWALL_NPM_POLICIES_CONFIG_PATH,
+                enforced,
             )
         })
-    });
+    } else {
+        None
+    };
+    let managed_error = managed_mode_error.or(managed_policy_error);
     if let Some(err) = managed_error {
         record_audit_event(
             AuditRecord::new(
@@ -2141,6 +2285,31 @@ pub fn ensure_runtime_npm_firewall_config_authorized_with_effective(
     })
 }
 
+fn managed_sigstore_denial(
+    effective: &EffectiveAuthorizedPosture,
+    requested: EnforceMode,
+    source: Option<String>,
+) -> Option<LpmError> {
+    let managed_mode = effective.managed_floors.sigstore_verify?;
+    if !crate::security_floor::sigstore_loosens(requested, managed_mode) {
+        return None;
+    }
+    let managed_policy = effective.managed_policy.as_ref()?;
+    let enforced = crate::security_floor::sigstore_mode_name(managed_mode);
+    let requested_name = crate::security_floor::sigstore_mode_name(requested);
+    Some(managed_policy_denied_error(
+        &managed_policy.path,
+        "sigstore.verify",
+        enforced,
+        requested_name,
+        format!(
+            "managed security policy `{}` keeps `sigstore.verify` at `{enforced}`; `{requested_name}` cannot weaken it.",
+            managed_policy.path
+        ),
+        source,
+    ))
+}
+
 /// Inspect a proposed project Sigstore posture without prompting or changing signed state.
 pub fn check_runtime_sigstore_posture(
     project_dir: &Path,
@@ -2150,9 +2319,7 @@ pub fn check_runtime_sigstore_posture(
     if !crate::security_floor::sigstore_loosens(requested, effective.posture.sigstore_verify()) {
         return Ok(());
     }
-    if let Some(error) =
-        managed_policy_blocks_scope(&effective, ApprovalScope::ProvenanceUnverified)
-    {
+    if let Some(error) = managed_sigstore_denial(&effective, requested, None) {
         return Err(error);
     }
     // Diagnostics must not prune expired grants or create an unlock lock file.
@@ -2181,6 +2348,41 @@ pub fn check_runtime_sigstore_posture(
     ))
 }
 
+pub fn ensure_runtime_sigstore_skip_authorized(
+    project_dir: &Path,
+    json_output: bool,
+    packages: &[String],
+) -> Result<(), LpmError> {
+    let effective = load_effective_authorized_posture()?;
+    if let Some(err) = managed_sigstore_denial(
+        &effective,
+        EnforceMode::Off,
+        Some(ApprovalSource::CliFlag.as_str().to_string()),
+    ) {
+        record_audit_event(
+            AuditRecord::new(
+                "guarded-attempt",
+                false,
+                vec![ApprovalScope::ProvenanceUnverified.as_str().to_string()],
+            )
+            .project_root(canonical_project_root(project_dir))
+            .source(ApprovalSource::CliFlag)
+            .packages(packages.to_vec())
+            .detail("runtime Sigstore verification skip is blocked by managed policy".to_string()),
+        );
+        return Err(err);
+    }
+    ensure_project_unlock(
+        ApprovalScope::ProvenanceUnverified,
+        project_dir,
+        json_output,
+        ApprovalSource::CliFlag,
+        "This install skips Sigstore verification for one or more packages in this project.",
+        None,
+        packages,
+    )
+}
+
 pub fn ensure_runtime_sigstore_posture(
     project_dir: &Path,
     json_output: bool,
@@ -2196,9 +2398,12 @@ pub fn ensure_runtime_sigstore_posture(
         source,
         lpm_common::EnforceModeSource::Env | lpm_common::EnforceModeSource::Config
     ) {
-        if let Some(err) =
-            managed_policy_blocks_scope(&effective, ApprovalScope::ProvenanceUnverified)
-        {
+        let approval_source = approval_source_for_enforce_source(source);
+        if let Some(err) = managed_sigstore_denial(
+            &effective,
+            requested,
+            Some(approval_source.as_str().to_string()),
+        ) {
             record_audit_event(
                 AuditRecord::new(
                     "guarded-attempt",
@@ -2206,7 +2411,7 @@ pub fn ensure_runtime_sigstore_posture(
                     vec![ApprovalScope::ProvenanceUnverified.as_str().to_string()],
                 )
                 .project_root(canonical_project_root(project_dir))
-                .source(approval_source_for_enforce_source(source))
+                .source(approval_source)
                 .detail(
                     "runtime Sigstore verification posture is weaker than managed policy"
                         .to_string(),
@@ -2218,7 +2423,7 @@ pub fn ensure_runtime_sigstore_posture(
             ApprovalScope::ProvenanceUnverified,
             project_dir,
             json_output,
-            approval_source_for_enforce_source(source),
+            approval_source,
             match source {
                 lpm_common::EnforceModeSource::Env => {
                     "This command weakens Sigstore verification via LPM_PROVENANCE_ENFORCE for this project."
@@ -2249,16 +2454,19 @@ pub fn ensure_runtime_sigstore_posture_for_global(
         source,
         lpm_common::EnforceModeSource::Env | lpm_common::EnforceModeSource::Config
     ) {
-        if let Some(err) =
-            managed_policy_blocks_scope(&effective, ApprovalScope::ProvenanceUnverified)
-        {
+        let approval_source = approval_source_for_enforce_source(source);
+        if let Some(err) = managed_sigstore_denial(
+            &effective,
+            requested,
+            Some(approval_source.as_str().to_string()),
+        ) {
             record_audit_event(
                 AuditRecord::new(
                     "guarded-attempt",
                     false,
                     vec![ApprovalScope::ProvenanceUnverified.as_str().to_string()],
                 )
-                .source(approval_source_for_enforce_source(source))
+                .source(approval_source)
                 .detail(
                     "runtime Sigstore verification posture is weaker than managed policy"
                         .to_string(),
@@ -2269,7 +2477,7 @@ pub fn ensure_runtime_sigstore_posture_for_global(
         ensure_global_unlock(
             ApprovalScope::ProvenanceUnverified,
             json_output,
-            approval_source_for_enforce_source(source),
+            approval_source,
             match source {
                 lpm_common::EnforceModeSource::Env => {
                     "This command weakens Sigstore verification via LPM_PROVENANCE_ENFORCE globally."
@@ -2433,6 +2641,10 @@ pub fn authorize_package_manager_auto_switch_with_audit(
                 } else {
                     "managed-policy"
                 },
+                effective
+                    .managed_min_lpm_version
+                    .clone()
+                    .unwrap_or_else(|| "active".to_string()),
             ));
         }
 
@@ -2470,9 +2682,11 @@ pub fn authorize_package_manager_auto_switch_with_audit(
             )));
         }
 
-        if let Some(grant) =
-            super::unlocks::find_active_global_unlock(ApprovalScope::PackageManagerDowngrade, &[])?
-        {
+        if let Some(grant) = super::unlocks::find_active_global_unlock(
+            ApprovalScope::PackageManagerDowngrade,
+            None,
+            &[],
+        )? {
             if record_allow_audit {
                 record_audit_event(
                     AuditRecord::new(

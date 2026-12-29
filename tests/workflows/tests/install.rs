@@ -20253,12 +20253,33 @@ async fn install_package_json_scoped_wildcard_release_age_exclude_allows_package
 }
 
 #[tokio::test]
-async fn install_min_release_age_exclude_cli_allows_fresh_direct_dependency() {
+async fn install_min_release_age_exclude_cli_requires_approval_before_allowing_fresh_dependency() {
     let project = TempProject::empty("");
     write_release_age_manifest(&project, Some(86_400));
 
     let mock = MockRegistry::start().await;
     mount_release_age_pkg(&mock, &iso8601_n_secs_ago(3_600)).await;
+
+    let refused = lpm_with_registry(&project, &mock.url())
+        .args([
+            "--json",
+            "install",
+            "--min-release-age-exclude",
+            RELEASE_AGE_PKG,
+            "--no-security-summary",
+            "--no-skills",
+        ])
+        .output()
+        .expect("spawn lpm install");
+    let envelope = assertions::assert_security_approval_required(&refused);
+    assert!(
+        envelope["error"]["requested_scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "cooldown-bypass")),
+        "unapproved CLI exclude must require cooldown-bypass approval; got {envelope}",
+    );
+
+    write_signed_unlock(&project, &["cooldown-bypass"]);
 
     let out = lpm_with_registry(&project, &mock.url())
         .args([
@@ -20273,7 +20294,7 @@ async fn install_min_release_age_exclude_cli_allows_fresh_direct_dependency() {
 
     assert!(
         out.status.success(),
-        "CLI package exclude must allow the fresh direct dependency; stdout:\n{}\nstderr:\n{}",
+        "approved CLI package exclude must allow the fresh direct dependency; stdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
@@ -20454,17 +20475,29 @@ async fn install_global_config_min_release_age_below_floor_requires_security_app
     );
 }
 
-/// `package.json > lpm > minimumReleaseAge` overrides the global config.
-/// Package is 30min old; global says 1h (would block); manifest says
-/// 60s (would allow). Manifest layer wins → no cooldown block.
 #[tokio::test]
-async fn install_package_json_min_release_age_overrides_global_config() {
+async fn install_package_json_min_release_age_weakening_requires_approval_before_overriding_global()
+{
     let project = TempProject::empty("");
     write_release_age_manifest(&project, Some(60));
     write_release_age_global_config(&project, 3_600);
 
     let mock = MockRegistry::start().await;
     mount_release_age_pkg(&mock, &iso8601_n_secs_ago(1_800)).await;
+
+    let refused = lpm_with_registry(&project, &mock.url())
+        .args(["--json", "install"])
+        .output()
+        .expect("spawn lpm install");
+    let envelope = assertions::assert_security_approval_required(&refused);
+    assert!(
+        envelope["error"]["requested_scopes"]
+            .as_array()
+            .is_some_and(|scopes| scopes.iter().any(|scope| scope == "cooldown-bypass")),
+        "unapproved package.json lowering below global config must require cooldown-bypass approval; got {envelope}",
+    );
+
+    write_signed_unlock(&project, &["cooldown-bypass"]);
 
     let out = lpm_with_registry(&project, &mock.url())
         .args(["install"])

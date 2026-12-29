@@ -191,9 +191,34 @@ pub fn quote_shell_arg(arg: &str) -> String {
     }
 }
 
+pub(super) fn format_min_release_age_arg(secs: u64) -> String {
+    if secs == 0 {
+        return "0".to_string();
+    }
+    if secs.is_multiple_of(86_400) {
+        return format!("{}d", secs / 86_400);
+    }
+    if secs.is_multiple_of(3_600) {
+        return format!("{}h", secs / 3_600);
+    }
+    if secs.is_multiple_of(60) {
+        return format!("{}m", secs / 60);
+    }
+    secs.to_string()
+}
+
 pub(super) fn suggested_unlock_command(
     scope: &str,
     target: UnlockTargetKind,
+    packages: &[String],
+) -> String {
+    suggested_unlock_command_with_min_age(scope, target, None, packages)
+}
+
+pub(super) fn suggested_unlock_command_with_min_age(
+    scope: &str,
+    target: UnlockTargetKind,
+    min_release_age_secs: Option<u64>,
     packages: &[String],
 ) -> String {
     let mut command = match target {
@@ -204,6 +229,10 @@ pub(super) fn suggested_unlock_command(
             format!("lpm security unlock {scope} --global --ttl 10m")
         }
     };
+    if let Some(secs) = min_release_age_secs {
+        command.push_str(" --min-release-age ");
+        command.push_str(&format_min_release_age_arg(secs));
+    }
     for package in normalized_packages(packages) {
         command.push_str(" --package ");
         command.push_str(&quote_shell_arg(&package));

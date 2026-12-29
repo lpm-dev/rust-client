@@ -1532,6 +1532,10 @@ fn wrong_home_hint(section: Option<&str>, key: &str) -> Option<String> {
     }
 }
 
+pub fn levenshtein_distance(a: &str, b: &str) -> usize {
+    strsim::levenshtein(a, b)
+}
+
 fn nearest_key_hint(key: &str, allowed: &[&str]) -> Option<String> {
     if key.len() > MAX_TYPO_MATCH_KEY_LEN {
         return None;
@@ -1539,7 +1543,7 @@ fn nearest_key_hint(key: &str, allowed: &[&str]) -> Option<String> {
     let max_distance = if key.len() <= 6 { 2 } else { 3 };
     let mut best: Option<(&str, usize)> = None;
     for candidate in allowed {
-        let distance = strsim::levenshtein(key, candidate);
+        let distance = levenshtein_distance(key, candidate);
         if distance <= max_distance && best.is_none_or(|(_, best_dist)| distance < best_dist) {
             best = Some((*candidate, distance));
         }

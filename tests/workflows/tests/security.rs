@@ -1313,7 +1313,7 @@ fn floor_edit_removes_local_switch_without_weakening_managed_policy() {
         .unwrap();
     let envelope: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(!output.status.success(), "{envelope}");
-    assert_eq!(envelope["error_code"], "security_floor");
+    assert_eq!(envelope["error_code"], "managed_policy_denied");
 }
 
 #[test]
@@ -1380,4 +1380,58 @@ fn frozen_and_offline_install_block_tampered_lockfile_exotic_subdep_by_default()
             "{flag}: {envelope}"
         );
     }
+}
+
+#[test]
+fn doctor_json_reports_managed_policy_unknown_keys() {
+    let project = TempProject::empty(r#"{"name":"doctor-managed-typo","version":"1.0.0"}"#);
+    let policy_path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::fs::write(&policy_path, "minimum-release-age = 86400\n").unwrap();
+
+    let output = lpm(&project)
+        .args(["doctor", "--json"])
+        .output()
+        .expect("run lpm doctor --json");
+    let json = json_output(&output, "doctor --json");
+    let checks = json["checks"].as_array().expect("checks array");
+    let unknown_check = checks
+        .iter()
+        .find(|c| c["code"] == "managed_policy_unknown_key")
+        .unwrap_or_else(|| panic!("expected managed_policy_unknown_key check in {checks:?}"));
+    assert_eq!(unknown_check["severity"], "warn");
+    assert!(
+        unknown_check["detail"]
+            .as_str()
+            .is_some_and(|d| d.contains("minimum-release-age-secs")),
+        "detail must suggest minimum-release-age-secs: {unknown_check}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_managed_policy_symlink_error_names_policy_file_in_security_status() {
+    let project = TempProject::empty(r#"{"name":"broken-policy-link","version":"1.0.0"}"#);
+    let policy_path = project.home().join(".lpm/security-policy.toml");
+    std::fs::create_dir_all(policy_path.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(
+        project.home().join(".lpm/missing-target.toml"),
+        &policy_path,
+    )
+    .unwrap();
+
+    let output = lpm(&project)
+        .args(["security", "status", "--json"])
+        .output()
+        .expect("run lpm security status --json");
+    assert!(!output.status.success());
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("security-policy.toml"),
+        "broken managed policy symlink error must name the policy path: {combined}"
+    );
 }

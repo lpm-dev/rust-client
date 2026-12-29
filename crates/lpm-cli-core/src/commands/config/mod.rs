@@ -870,17 +870,15 @@ pub async fn run(
         }
         ConfigAction::Delete => {
             let key = key.ok_or_else(|| LpmError::Config("missing key".into()))?;
-            let (existed, floor_weakened) = if matches!(
-                key,
-                AUTO_INSTALL_LPM_SKILLS_KEY | LPM_DEV_PACKAGES_SETTING
-            ) {
-                update_config(&config_path, |config| {
-                    let existed = remove_lpm_dev_skills_setting(config.table_mut());
-                    Ok(((existed, false), existed))
-                })
-                .await?
-            } else {
-                update_config(&config_path, |config| {
+            let (existed, floor_weakened) =
+                if matches!(key, AUTO_INSTALL_LPM_SKILLS_KEY | LPM_DEV_PACKAGES_SETTING) {
+                    update_config(&config_path, |config| {
+                        let existed = remove_lpm_dev_skills_setting(config.table_mut());
+                        Ok(((existed, false), existed))
+                    })
+                    .await?
+                } else {
+                    update_config(&config_path, |config| {
                 if config_value_at_path(config.table(), key).is_none() {
                     return Ok(((false, false), false));
                 }
@@ -983,7 +981,9 @@ pub async fn run(
                         )?;
                     }
                     crate::trust_policy_config::TRUST_POLICY_EXCLUDE_KEY => {
-                        crate::security_approval::authorize_persistent_trust_policy_exclude_clear()?;
+                        crate::security_approval::authorize_persistent_trust_policy_exclude_clear(
+                            json_output,
+                        )?;
                     }
                     crate::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY => {
                         crate::security_approval::authorize_persistent_block_exotic_subdeps(
@@ -997,27 +997,30 @@ pub async fn run(
                 if let Some(after) =
                     firewall_policy_profile_after_delete(config, key, local_policy_table_base)?
                 {
-                    crate::security_approval::tighten_persistent_npm_firewall_policies(&after)?;
+                    crate::security_approval::tighten_persistent_npm_firewall_policies(
+                        &after,
+                        json_output,
+                    )?;
                 }
                 let existed = remove_config_value_at_path(config.table_mut(), key);
                 Ok(((existed, floor_weakened), existed))
             })
             .await?
-            };
+                };
             if floor_weakened {
                 crate::security_approval::record_force_floor_removed();
             }
             if json_output {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "success": true,
-                        "action": "delete",
-                        "key": key,
-                        "existed": existed,
-                    })
-                );
+                let mut payload = serde_json::json!({
+                    "success": true,
+                    "action": "delete",
+                    "key": key,
+                    "existed": existed,
+                });
+                attach_pending_security_warnings(&mut payload);
+                println!("{payload}");
             } else {
+                let _ = crate::security_approval::take_security_warnings();
                 if existed {
                     install_ui::done_line(crate::install_ui::terminal_line!(
                         "Deleted {}",
@@ -1059,6 +1062,15 @@ fn unknown_action_error(action: &str) -> LpmError {
     LpmError::Config(format!("unknown config action: {action}. Use: {accepted}"))
 }
 
+pub(in crate::commands::config) fn attach_pending_security_warnings(
+    payload: &mut serde_json::Value,
+) {
+    let warnings = crate::security_approval::take_security_warnings();
+    if !warnings.is_empty() {
+        payload["warnings"] = serde_json::json!(warnings);
+    }
+}
+
 fn announce_generic_set(
     key: &str,
     display_value: &str,
@@ -1071,14 +1083,16 @@ fn announce_generic_set(
         _ => display_value,
     };
     if json_output {
-        let envelope = serde_json::json!({
+        let mut envelope = serde_json::json!({
             "success": true,
             "action": "set",
             "key": key,
             "value": json_value,
         });
+        attach_pending_security_warnings(&mut envelope);
         println!("{envelope}");
     } else {
+        let _ = crate::security_approval::take_security_warnings();
         let key = lpm_common::sanitize_terminal_inline(key);
         let display_value = lpm_common::sanitize_terminal_inline(display_value);
         install_ui::done_line(crate::install_ui::terminal_line!(

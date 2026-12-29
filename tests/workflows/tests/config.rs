@@ -546,7 +546,7 @@ fn install_rejects_hand_edited_weaker_trust_policy_against_approved_and_managed_
         .expect("failed to run lpm --json install under managed trust-policy");
     assert!(!managed_out.status.success());
     let managed_envelope: serde_json::Value = serde_json::from_slice(&managed_out.stdout).unwrap();
-    assert_eq!(managed_envelope["error_code"], "security_floor");
+    assert_eq!(managed_envelope["error_code"], "managed_policy_denied");
 }
 
 #[test]
@@ -811,7 +811,7 @@ fn config_exotic_subdeps_wizard_approval_and_managed_policy_match_contract() {
     let managed_out = lpm(&project).args(["--json", "install"]).output().unwrap();
     assert!(!managed_out.status.success());
     let managed_env: serde_json::Value = serde_json::from_slice(&managed_out.stdout).unwrap();
-    assert_eq!(managed_env["error_code"], "security_floor");
+    assert_eq!(managed_env["error_code"], "managed_policy_denied");
 }
 
 #[test]
@@ -3218,6 +3218,20 @@ fn config_list_environment_booleans_match_runtime_spellings() {
             "LPM_TYPOSQUAT_GUARD",
             "no",
             "typosquat-guard",
+            serde_json::json!("off"),
+            "LPM_TYPOSQUAT_GUARD",
+        ),
+        (
+            "LPM_TYPOSQUAT_GUARD",
+            "on",
+            "typosquat-guard",
+            serde_json::json!("on"),
+            "LPM_TYPOSQUAT_GUARD",
+        ),
+        (
+            "LPM_TYPOSQUAT_GUARD",
+            "maybe",
+            "typosquat-guard",
             serde_json::json!("default"),
             "built-in default",
         ),
@@ -3775,14 +3789,14 @@ fn a_save_a_managed_policy_holds_names_the_policy_before_the_forced_floor() {
         Case {
             held: "[sandbox]\nmode = \"strict\"\n",
             args: &["config", "set", "sandbox", "none"],
-            knob: "[sandbox].mode",
+            knob: "sandbox.mode",
             also_configured: "",
             scope: "sandbox-none",
         },
         Case {
             held: "[sandbox]\nmode = \"strict\"\n",
             args: &["config", "sandbox", "--set", "none"],
-            knob: "[sandbox].mode",
+            knob: "sandbox.mode",
             also_configured: "",
             scope: "sandbox-none",
         },
@@ -3873,7 +3887,7 @@ fn a_save_a_managed_policy_holds_names_the_policy_before_the_forced_floor() {
         Case {
             held: "[sandbox]\nmode = \"strict\"\n",
             args: &["config", "delete", "sandbox"],
-            knob: "[sandbox].mode",
+            knob: "sandbox.mode",
             also_configured: "",
             scope: "sandbox-default",
         },
@@ -3934,14 +3948,15 @@ fn a_save_a_managed_policy_holds_names_the_policy_before_the_forced_floor() {
                     String::from_utf8_lossy(&output.stderr)
                 )
             });
-        let names_the_policy = envelope["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains(&format!(
-                "managed security policy `{}` keeps `{}`",
-                policy_path.display(),
-                case.knob
-            ));
+        let names_the_policy = envelope["error_code"] == "managed_policy_denied"
+            && envelope["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(&format!(
+                    "managed security policy `{}` keeps `{}`",
+                    policy_path.display(),
+                    case.knob
+                ));
         let attempts: Vec<serde_json::Value> =
             std::fs::read_to_string(project.home().join(".lpm/security/audit.jsonl"))
                 .unwrap_or_default()

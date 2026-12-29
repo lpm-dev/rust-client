@@ -872,6 +872,22 @@ pub fn write_signed_firewall_posture(project: &TempProject, mode: &str, policies
     write_signed_posture(project, "default", &[], firewall);
 }
 
+#[allow(dead_code)]
+pub fn write_signed_exclusion_posture(
+    project: &TempProject,
+    release_age_excludes: &[&str],
+    trust_policy_excludes: &[&str],
+) {
+    let mut extra = serde_json::Map::new();
+    if !trust_policy_excludes.is_empty() {
+        extra.insert(
+            "trust_policy_exclude".to_string(),
+            serde_json::json!(trust_policy_excludes),
+        );
+    }
+    write_signed_posture(project, "default", release_age_excludes, extra);
+}
+
 fn write_signed_posture(
     project: &TempProject,
     typosquat_guard: &str,
