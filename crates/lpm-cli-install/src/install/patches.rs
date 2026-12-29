@@ -849,6 +849,17 @@ pub(super) fn apply_patches_for_install(
         }
     }
 
+    // Build the flat-hoisted baseline index ONCE per install run using the
+    // explicit `project_dir` (never walking ancestors inside `node_modules/`
+    // and never re-parsing `.lpm/hoisted-v2.json` per package copy).
+    let flat_baseline_index =
+        if uses_virtual_store && lpm_linker::v2::hoisted_v2_manifest_path(project_dir).is_file() {
+            let idx = lpm_store::V2BaselineIndex::for_project(project_dir, lpm_root);
+            idx.is_flat_hoisted().then_some(idx)
+        } else {
+            None
+        };
+
     let mut results = Vec::with_capacity(apply_plan.len());
     for PlannedPatchApply {
         name,
@@ -887,9 +898,23 @@ pub(super) fn apply_patches_for_install(
         let baseline = if uses_virtual_store {
             let mut resolved: Option<lpm_store::InstalledPackageBaseline> = None;
             for location in locations {
-                let candidate =
-                    lpm_store::find_v2_baseline_for_package_dir(&location.destination, lpm_root)
-                        .ok_or_else(missing_baseline)?;
+                let candidate = flat_baseline_index
+                    .as_ref()
+                    .and_then(|idx| {
+                        idx.lookup_by_package_dir(&location.destination)
+                            .or_else(|| {
+                                location
+                                    .destination
+                                    .canonicalize()
+                                    .ok()
+                                    .and_then(|c| idx.lookup_by_package_dir(&c))
+                            })
+                            .cloned()
+                    })
+                    .or_else(|| {
+                        lpm_store::find_v2_baseline_for_package_dir(&location.destination, lpm_root)
+                    })
+                    .ok_or_else(missing_baseline)?;
                 if let Some(expected) = expected_integrity
                     && candidate.integrity != expected
                 {
@@ -960,9 +985,19 @@ pub(super) fn apply_patches_for_install(
         } else {
             // Hold per-link write locks across the v2 patch application so
             // concurrent installs targeting the same shared link entry serialize
-            // their mutations. Snapshots are preserved unless a file actually
-            // needs writing so idempotent warm installs skip full-package hashing.
-            let link_writes = if uses_virtual_store {
+            // their mutations. Flat-hoisted copies live inside the project
+            // (already guarded by the project install lock) and have no
+            // virtual-store `.lpm-link-meta.json` sidecars; ensure they are
+            // owner-writable before patching.
+            let is_flat_hoisted_baseline =
+                baseline.layout == lpm_store::PackageBaselineLayout::HoistedV2;
+            #[cfg(all(unix, not(target_os = "linux")))]
+            if is_flat_hoisted_baseline {
+                for loc in &unsealed_locations {
+                    lpm_store::v2::ensure_tree_regular_files_owner_writable(&loc.destination)?;
+                }
+            }
+            let link_writes = if uses_virtual_store && !is_flat_hoisted_baseline {
                 Some(lpm_store::begin_v2_link_writes_preserving_snapshots(
                     unsealed_locations
                         .iter()

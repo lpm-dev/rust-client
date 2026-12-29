@@ -468,10 +468,7 @@ async fn run_inner(
             project_dir,
         ) {
             Ok((mode, source)) => {
-                let mode = match mode {
-                    lpm_linker::LinkerMode::Isolated => "isolated",
-                    lpm_linker::LinkerMode::Hoisted => "hoisted",
-                };
+                let mode = mode.as_str();
                 checks.push(Check::pass(
                     &doctor_catalog::LINKER_MODE_RESOLVED,
                     &format!("{mode} (source: {})", source.as_str()),

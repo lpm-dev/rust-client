@@ -507,12 +507,18 @@ async fn run_under_store_lock(
     // returning a sibling project's patched copy of the same package.
     let baseline_index = V2BaselineIndex::for_project(project_dir, &lpm_root);
     let instance_baselines =
-        crate::build_state::build_instance_baselines(project_dir, &baseline_index, &lockfile);
+        crate::build_state::build_all_instance_baselines(project_dir, &baseline_index, &lockfile);
 
     let registry_packages = lifecycle_tools::RegistryPackages::of(&lockfile);
     let project_tool_publishers =
         lifecycle_tools::project_tool_publishers(&lockfile, |instance_id| {
-            Some(instance_baselines.get(&instance_id)?.package_dir.clone())
+            Some(
+                instance_baselines
+                    .get(&instance_id)?
+                    .first()?
+                    .package_dir
+                    .clone(),
+            )
         });
     let workspace_folders =
         lifecycle_tools::WorkspaceFolders::of_project(project_dir, lpm_root.root());
@@ -552,139 +558,144 @@ async fn run_under_store_lock(
                 continue;
             }
         }
-        // Virtual-store-aware lookup, routed through the invocation-local index.
-        // `live_package_dir` returns `None` when the package isn't in
-        // either store, including workspace/file/link sources. Once a
-        // baseline exists, its manifest must remain readable and valid.
-        let baseline = match lp.instance_id {
+        // Virtual-store / flat-hoisted lookup routed through the invocation-local
+        // index. Under flat `--linker=hoisted`, a single instance may be
+        // materialized into multiple nested directories; emit one
+        // `ScriptablePackage` per physical copy so every copy runs its lifecycle
+        // scripts and receives its build marker.
+        let baselines: Vec<lpm_store::InstalledPackageBaseline> = match lp.instance_id {
             Some(instance_id) => instance_baselines
                 .get(&instance_id)
-                .map(|baseline| baseline.as_ref().clone()),
+                .map(|list| list.iter().map(|b| b.as_ref().clone()).collect())
+                .unwrap_or_default(),
             None => lpm_store::find_installed_package_baseline_by_identity_indexed(
                 &baseline_index,
                 &lpm_root,
                 &lp.name,
                 &lp.version,
                 lp.integrity.as_deref(),
-            ),
+            )
+            .into_iter()
+            .collect(),
         };
-        let baseline = match baseline {
-            Some(baseline) => baseline,
-            None => continue,
-        };
-        let graph_key_digest = if baseline.layout == PackageBaselineLayout::V2 {
-            baseline_index
-                .graph_digest_for_package_dir(&baseline.package_dir)
-                .map(str::to_owned)
-                .or_else(|| read_v2_graph_key_digest(&baseline.package_dir))
-        } else {
-            None
-        };
-        let pkg_dir = baseline.package_dir;
-        let pristine_path = baseline.pristine_dir;
-        let pkg_json_path = pkg_dir.join("package.json");
+        if baselines.is_empty() {
+            continue;
+        }
+        for baseline in baselines {
+            let graph_key_digest = if baseline.layout == PackageBaselineLayout::V2 {
+                baseline_index
+                    .graph_digest_for_package_dir(&baseline.package_dir)
+                    .map(str::to_owned)
+                    .or_else(|| read_v2_graph_key_digest(&baseline.package_dir))
+            } else {
+                None
+            };
+            let pkg_dir = baseline.package_dir;
+            let pristine_path = baseline.pristine_dir;
+            let pkg_json_path = pkg_dir.join("package.json");
 
-        let scripts = match read_lifecycle_scripts(&pkg_json_path)? {
-            Some(s) => s,
-            _ => continue,
-        };
+            let scripts = match read_lifecycle_scripts(&pkg_json_path)? {
+                Some(s) => s,
+                _ => continue,
+            };
 
-        let script_hash = lpm_security::script_hash::compute_script_hash(&pkg_dir);
-        let marker_path = pkg_dir.join(BUILD_MARKER);
-        let (is_built, build_marker_key) = match read_build_marker(&marker_path)? {
-            BuildMarkerState::Absent => (false, None),
-            BuildMarkerState::Present { key } => {
-                let current = marker_matches_scripts(
-                    key.as_deref(),
-                    &lp.name,
-                    &scripts,
-                    script_hash.as_deref(),
-                );
-                (current, key)
+            let script_hash = lpm_security::script_hash::compute_script_hash(&pkg_dir);
+            let marker_path = pkg_dir.join(BUILD_MARKER);
+            let (is_built, build_marker_key) = match read_build_marker(&marker_path)? {
+                BuildMarkerState::Absent => (false, None),
+                BuildMarkerState::Present { key } => {
+                    let current = marker_matches_scripts(
+                        key.as_deref(),
+                        &lp.name,
+                        &scripts,
+                        script_hash.as_deref(),
+                    );
+                    (current, key)
+                }
+            };
+
+            // trust decision
+            // now flows through the shared [`evaluate_trust`] helper so
+            // `rebuild::run` and `all_scripted_packages_trusted` cannot
+            // disagree. The helper composes the strict gate (same fn
+            // `lpm install` uses to populate `build-state.json`) with the
+            // `is_scope_trusted` scope glob AND the green-tier auto-
+            // trust path (*active only under
+            // [`ScriptPolicy::Triage`]).
+            let trust_reason = evaluate_trust_with_hash(
+                Some(&registry_packages),
+                &pkg_dir,
+                script_hash.as_deref(),
+                &lp.name,
+                &lp.version,
+                lp.integrity.as_deref(),
+                &scripts,
+                &policy,
+                policy_project_dir,
+                effective_policy,
+                force_security_floor,
+                &requested_capabilities,
+                &user_bound,
+                advisor_approvals,
+            );
+            let is_trusted = trust_reason.is_trusted();
+
+            // Surface drift to the user — even though the script is skipped,
+            // they need to know WHY so they can re-review with `lpm approve-scripts`.
+            if trust_reason == TrustReason::BindingDrift && !json_output {
+                install_ui::warn_untrusted(&format!(
+                    "{}: stored approval drifted (script changed since approval). \
+                     Re-run `lpm approve-scripts {}` to re-review.",
+                    lp.name, lp.name,
+                ));
             }
-        };
+            // Surface legacy bare-name entries with a soft deprecation warning,
+            // so users migrate to the strict binding form. Only emit when the
+            // strict gate was the deciding factor (the helper returns
+            // `LegacyName` only when `TrustMatch::LegacyNameOnly` won AND
+            // scope did not).
+            if trust_reason == TrustReason::LegacyName && !json_output {
+                install_ui::warn_untrusted(&format!(
+                    "{}: legacy bare-name trustedDependencies entry — run \
+                     `lpm approve-scripts {}` to upgrade to a strict (script-hash-bound) approval",
+                    lp.name, lp.name,
+                ));
+            }
 
-        // trust decision
-        // now flows through the shared [`evaluate_trust`] helper so
-        // `rebuild::run` and `all_scripted_packages_trusted` cannot
-        // disagree. The helper composes the strict gate (same fn
-        // `lpm install` uses to populate `build-state.json`) with the
-        // `is_scope_trusted` scope glob AND the green-tier auto-
-        // trust path (*active only under
-        // [`ScriptPolicy::Triage`]).
-        let trust_reason = evaluate_trust_with_hash(
-            Some(&registry_packages),
-            &pkg_dir,
-            script_hash.as_deref(),
-            &lp.name,
-            &lp.version,
-            lp.integrity.as_deref(),
-            &scripts,
-            &policy,
-            policy_project_dir,
-            effective_policy,
-            force_security_floor,
-            &requested_capabilities,
-            &user_bound,
-            advisor_approvals,
-        );
-        let is_trusted = trust_reason.is_trusted();
+            // Derive `wrapper_id` from `lp.source` so the per-package
+            // wrapper lookup matches the linker's segment shape. For
+            // Registry sources (the common case) `wrapper_id` is `None`
+            // and the segment is `<safe>@<version>`; for everything else
+            // we pass through `Source::source_id()`. A malformed or
+            // missing `source` collapses to `None` (matches pre-
+            // behavior — old paths silently fell back to the store anyway).
+            let wrapper_id = lp
+                .source
+                .as_deref()
+                .and_then(|s| lpm_lockfile::Source::parse(s).ok())
+                .and_then(|src| match src {
+                    lpm_lockfile::Source::Registry { .. } => None,
+                    other => Some(other.source_id()),
+                });
 
-        // Surface drift to the user — even though the script is skipped,
-        // they need to know WHY so they can re-review with `lpm approve-scripts`.
-        if trust_reason == TrustReason::BindingDrift && !json_output {
-            install_ui::warn_untrusted(&format!(
-                "{}: stored approval drifted (script changed since approval). \
-                 Re-run `lpm approve-scripts {}` to re-review.",
-                lp.name, lp.name,
-            ));
-        }
-        // Surface legacy bare-name entries with a soft deprecation warning,
-        // so users migrate to the strict binding form. Only emit when the
-        // strict gate was the deciding factor (the helper returns
-        // `LegacyName` only when `TrustMatch::LegacyNameOnly` won AND
-        // scope did not).
-        if trust_reason == TrustReason::LegacyName && !json_output {
-            install_ui::warn_untrusted(&format!(
-                "{}: legacy bare-name trustedDependencies entry — run \
-                 `lpm approve-scripts {}` to upgrade to a strict (script-hash-bound) approval",
-                lp.name, lp.name,
-            ));
-        }
-
-        // Derive `wrapper_id` from `lp.source` so the per-package
-        // wrapper lookup matches the linker's segment shape. For
-        // Registry sources (the common case) `wrapper_id` is `None`
-        // and the segment is `<safe>@<version>`; for everything else
-        // we pass through `Source::source_id()`. A malformed or
-        // missing `source` collapses to `None` (matches pre-
-        // behavior — old paths silently fell back to the store anyway).
-        let wrapper_id = lp
-            .source
-            .as_deref()
-            .and_then(|s| lpm_lockfile::Source::parse(s).ok())
-            .and_then(|src| match src {
-                lpm_lockfile::Source::Registry { .. } => None,
-                other => Some(other.source_id()),
+            scriptable_packages.push(ScriptablePackage {
+                instance_id: lp.instance_id,
+                name: lp.name.clone(),
+                version: lp.version.clone(),
+                integrity: lp.integrity.clone(),
+                wrapper_id,
+                store_path: pkg_dir,
+                pristine_path,
+                source_integrity: baseline.integrity,
+                graph_key_digest,
+                scripts,
+                is_built,
+                build_marker_key,
+                is_trusted,
+                trust_reason,
             });
-
-        scriptable_packages.push(ScriptablePackage {
-            instance_id: lp.instance_id,
-            name: lp.name.clone(),
-            version: lp.version.clone(),
-            integrity: lp.integrity.clone(),
-            wrapper_id,
-            store_path: pkg_dir,
-            pristine_path,
-            source_integrity: baseline.integrity,
-            graph_key_digest,
-            scripts,
-            is_built,
-            build_marker_key,
-            is_trusted,
-            trust_reason,
-        });
-        scriptable_query_matched.push(matches_query);
+            scriptable_query_matched.push(matches_query);
+        }
     }
 
     // If the kill-switch suspended any
@@ -885,6 +896,7 @@ async fn run_under_store_lock(
                 let baseline = match lp.instance_id {
                     Some(instance_id) => instance_baselines
                         .get(&instance_id)
+                        .and_then(|list| list.first())
                         .map(|baseline| baseline.as_ref().clone()),
                     None => lpm_store::find_installed_package_baseline_by_identity_indexed(
                         &baseline_index,
@@ -1499,6 +1511,7 @@ async fn run_under_store_lock(
         })
         .collect();
     let lockfile_patch_index = crate::patch_engine::PatchIndex::build(&lockfile_patch_entries);
+    let flat_hoisted_tool_index = lifecycle_tools::FlatHoistedToolIndex::for_project(project_dir);
 
     let lifecycle_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(MAX_CONCURRENT_LIFECYCLE_BUILDS)
@@ -1628,7 +1641,7 @@ async fn run_under_store_lock(
             } else {
                 virtual_store.paths().links_root()
             };
-            lifecycle_tools::LifecycleTools::prepare(&live_pkg_dir, pkg.graph_key_digest.as_deref(), &active_links_root, scratch_path, scope, Some(&host_tools), &workspace_folders)
+            lifecycle_tools::LifecycleTools::prepare(&live_pkg_dir, pkg.graph_key_digest.as_deref(), &active_links_root, scratch_path, scope, Some(&host_tools), &workspace_folders, flat_hoisted_tool_index.as_ref())
         }) {
             Ok(tools) => tools,
             Err(error) => { result.failures.push(failed.package(pkg, &error)); return result; }
@@ -1809,7 +1822,7 @@ async fn run_under_store_lock(
             }
             result.build_cache.rematerialize_ms +=
                 elapsed_millis(rematerialize_start.elapsed());
-        } else if is_project_local_entry
+        } else if (is_project_local_entry || baseline_index.is_flat_hoisted())
             && let Some(integrity) = pkg.integrity.as_deref().filter(|s| !s.is_empty())
             && pkg.pristine_path != live_pkg_dir
             && pkg.pristine_path.is_dir()
@@ -1851,6 +1864,7 @@ async fn run_under_store_lock(
             } else if !virtual_store
                 .verify_project_link_tree_matches_object(&live_pkg_dir, integrity)
                 && let Err(error) = lpm_linker::v2::restore_pristine_project_package_dir(
+                    project_dir,
                     &live_pkg_dir,
                     &pkg.pristine_path,
                 )
@@ -2173,11 +2187,10 @@ fn restore_pristine_and_reapply_lockfile_patches(
         validated_patches.push((selector, artifact));
     }
 
-    lpm_linker::v2::restore_pristine_project_package_dir(live_pkg_dir, pristine_path).map_err(
-        |error| {
+    lpm_linker::v2::restore_pristine_project_package_dir(project_dir, live_pkg_dir, pristine_path)
+        .map_err(|error| {
             format!("failed to restore pristine package files before re-applying patch: {error}")
-        },
-    )?;
+        })?;
 
     let mat = lpm_linker::MaterializedPackage {
         instance_id,

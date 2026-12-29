@@ -644,10 +644,17 @@ pub async fn installed_manifest_dependency_graph(linker: &str) -> TempProject {
         project.file_exists("node_modules/manifest-parent/package.json"),
         "direct dependency must be linked at project node_modules"
     );
-    assert!(
-        !project.file_exists("node_modules/copyleft-leaf/package.json"),
-        "transitive dependency must remain inside the linker graph"
-    );
+    if linker == "hoisted" {
+        assert!(
+            project.file_exists("node_modules/copyleft-leaf/package.json"),
+            "flat hoisted linker must hoist non-conflicting transitive dependency to root node_modules"
+        );
+    } else {
+        assert!(
+            !project.file_exists("node_modules/copyleft-leaf/package.json"),
+            "transitive dependency must remain inside the virtual-store linker graph"
+        );
+    }
     assert!(
         !project.file_exists("node_modules/platform-only-leaf/package.json"),
         "platform-incompatible optional dependency must not be materialized"

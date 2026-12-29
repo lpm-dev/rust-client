@@ -45,7 +45,7 @@ const PROJECT_MANIFEST_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const PROJECT_STORE_ID_MAX_BYTES: u64 = 128;
 
 /// Foreign package manager markers inside `<project>/node_modules/`.
-const FOREIGN_MANAGER_MARKERS: &[&str] = &[
+pub(super) const FOREIGN_MANAGER_MARKERS: &[&str] = &[
     ".package-lock.json",
     ".pnpm",
     ".modules.yaml",
@@ -55,7 +55,7 @@ const FOREIGN_MANAGER_MARKERS: &[&str] = &[
 ];
 
 /// Internal store markers stripped from materialized package roots.
-const STORE_INTERNAL_MARKERS: &[&str] = &[
+pub(super) const STORE_INTERNAL_MARKERS: &[&str] = &[
     ".integrity",
     ".lpm-local-source",
     ".lpm-security.json",
@@ -1534,7 +1534,10 @@ fn internal_dep_symlinks_intact(
     true
 }
 
-fn resolve_package_source_dir(store: &Store, v2t: &V2Target) -> Result<PathBuf, LpmError> {
+pub(super) fn resolve_package_source_dir(
+    store: &Store,
+    v2t: &V2Target,
+) -> Result<PathBuf, LpmError> {
     if let Some(fresh) = v2t.fresh_object.as_ref()
         && fresh.path().is_dir()
     {
@@ -1570,14 +1573,14 @@ fn resolve_package_source_dir(store: &Store, v2t: &V2Target) -> Result<PathBuf, 
 }
 
 #[cfg(any(target_os = "linux", windows))]
-fn package_import_method_allows_hardlinks() -> bool {
+pub(super) fn package_import_method_allows_hardlinks() -> bool {
     !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
         .ok()
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
 }
 
 #[cfg(any(target_os = "linux", windows, test))]
-fn package_has_lifecycle_scripts(source_dir: &Path) -> bool {
+pub(super) fn package_has_lifecycle_scripts(source_dir: &Path) -> bool {
     match source_dir.join("binding.gyp").symlink_metadata() {
         Ok(_) => return true,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -3012,17 +3015,17 @@ pub(super) fn reconcile_project_node_modules_with_ownership(
     for v2t in targets {
         desired.extend(root_link_names(&v2t.target));
     }
-    if let Some(self_name) = self_package_name
-        && is_safe_root_link_name(self_name)
-    {
-        desired.insert(self_name.to_string());
-    }
     let desired_scopes: HashSet<&str> = desired
         .iter()
         .filter_map(|name| name.split_once('/').map(|(scope, _)| scope))
         .collect();
 
     let previous_manifest = ProjectOwnershipManifest::read_from(project_dir);
+    let previous_hoisted = super::flat_hoist::HoistedV2Manifest::read_from(project_dir);
+    let previous_hoisted_slots: BTreeSet<String> = previous_hoisted
+        .as_ref()
+        .map(super::flat_hoist::HoistedV2Manifest::top_level_slots)
+        .unwrap_or_default();
     let foreign_manager = detect_foreign_package_manager(project_dir);
     let workspace_root = lpm_workspace::find_workspace_location(project_dir)
         .ok()
@@ -3068,8 +3071,11 @@ pub(super) fn reconcile_project_node_modules_with_ownership(
                     &name_str,
                     &desired,
                     previous_manifest.as_ref(),
+                    &previous_hoisted_slots,
+                    previous_hoisted.is_some(),
                     foreign_manager.is_some(),
                     workspace_root.as_deref(),
+                    self_package_name,
                 )?;
                 if remaining == 0 {
                     let _ = std::fs::remove_dir(&path);
@@ -3085,13 +3091,24 @@ pub(super) fn reconcile_project_node_modules_with_ownership(
         if desired.contains(name_str.as_ref()) {
             continue;
         }
+        // Never allow legacy ownership (e.g. a pre-upgrade `.manifest.json`
+        // that recorded `self_name` in `root_entries`) to delete a user's real
+        // directory at `node_modules/<self_name>`. Verified stale self-links
+        // are removed strictly by `cleanup_stale_self_link`.
+        if self_package_name == Some(name_str.as_ref()) && !is_symlink_or_junction(&meta) {
+            continue;
+        }
         let is_dot_entry = name_str.starts_with('.');
         let should_remove = if foreign_manager.is_some() {
             // Purge foreign package directories and symlinks while preserving
             // tool cache dot-directories (e.g. `.cache/`, `.vite/`).
             !is_dot_entry || name_str == ".lpm-metadata.json"
-        } else if let Some(ref prev) = previous_manifest {
-            prev.root_entries.contains(name_str.as_ref())
+        } else if previous_manifest.is_some() || previous_hoisted.is_some() {
+            previous_hoisted_slots.contains(name_str.as_ref())
+                || (is_symlink_or_junction(&meta)
+                    && previous_manifest
+                        .as_ref()
+                        .is_some_and(|prev| prev.root_entries.contains(name_str.as_ref())))
                 || is_lpm_managed_symlink(&path, workspace_root.as_deref())
         } else {
             // No manifest and no foreign marker (npm <= 6, bun, npm workspace
@@ -3114,13 +3131,17 @@ pub(super) fn reconcile_project_node_modules_with_ownership(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reconcile_scoped_dir_with_ownership(
     scope_dir: &Path,
     scope_name: &str,
     desired: &HashSet<String>,
     previous_manifest: Option<&ProjectOwnershipManifest>,
+    previous_hoisted_slots: &BTreeSet<String>,
+    has_previous_hoisted: bool,
     is_foreign_tree: bool,
     workspace_root: Option<&Path>,
+    self_package_name: Option<&str>,
 ) -> Result<usize, LpmError> {
     let entries = std::fs::read_dir(scope_dir).map_err(|e| {
         LpmError::Store(format!(
@@ -3145,13 +3166,20 @@ fn reconcile_scoped_dir_with_ownership(
             continue;
         }
         let meta = child_path.symlink_metadata().ok();
+        let is_link = meta.as_ref().is_some_and(is_symlink_or_junction);
         let is_real_dir = meta
             .as_ref()
             .is_some_and(|m| m.is_dir() && !is_symlink_or_junction(m));
+        if self_package_name == Some(full_name.as_str()) && !is_link {
+            remaining += 1;
+            continue;
+        }
         let should_remove = if is_foreign_tree {
             true
-        } else if let Some(prev) = previous_manifest {
-            prev.root_entries.contains(&full_name)
+        } else if previous_manifest.is_some() || has_previous_hoisted {
+            previous_hoisted_slots.contains(&full_name)
+                || (is_link
+                    && previous_manifest.is_some_and(|prev| prev.root_entries.contains(&full_name)))
                 || is_lpm_managed_symlink(&child_path, workspace_root)
         } else {
             is_lpm_managed_symlink(&child_path, workspace_root)
@@ -3241,7 +3269,6 @@ pub(super) fn write_project_ownership_manifest(
     virtual_store_root: &Path,
     targets: &[Arc<V2Target>],
     key_map: &KeyMap,
-    self_package_name: Option<&str>,
     linker_mode: LinkerMode,
     strict_hoist: bool,
 ) -> Result<(), LpmError> {
@@ -3254,11 +3281,6 @@ pub(super) fn write_project_ownership_manifest(
         if let Some(key) = key_map.get_for(v2t) {
             store_keys.insert(key.dir_name().to_string());
         }
-    }
-    if let Some(self_name) = self_package_name
-        && is_safe_root_link_name(self_name)
-    {
-        root_entries.insert(self_name.to_string());
     }
     let local_store_dir = project_virtual_store_root(project_dir);
     let virtual_store_rel = pathdiff::diff_paths(virtual_store_root, &local_store_dir).map(|rel| {
@@ -3279,9 +3301,12 @@ pub(super) fn write_project_ownership_manifest(
 
 /// Restore a tampered unpatched project-local package directory from its
 /// verified immutable store object before running an approved lifecycle script.
-/// Stages temporary directories under the `.lpm/` store root (so crash debris
-/// is swept on prune) and preserves any nested self-named dependency symlink.
+/// Stages temporary directories under the `.lpm/` store root (or parent for
+/// flat hoisted dirs) and preserves:
+/// - for virtual-store dirs: only the declared nested self-named dependency symlink.
+/// - for flat hoisted dirs (outside `.lpm/`): any real nested `node_modules/` subtree.
 pub fn restore_pristine_project_package_dir(
+    project_dir: &Path,
     live_pkg_dir: &Path,
     source_object_dir: &Path,
 ) -> Result<(), LpmError> {
@@ -3291,23 +3316,35 @@ pub fn restore_pristine_project_package_dir(
             live_pkg_dir.display()
         ))
     })?;
-    let stage_root = live_pkg_dir
-        .ancestors()
-        .find(|p| p.file_name().and_then(|n| n.to_str()) == Some(PROJECT_VIRTUAL_STORE_DIR))
+    // Detect virtual-store entries ONLY when `live_pkg_dir` actually resides
+    // inside `project_dir`'s own virtual store root AND its enclosing link dir
+    // has valid `.lpm-link-meta.json`. Never walk arbitrary ancestors inside
+    // `node_modules/`, where a tarball could plant fake metadata files.
+    let virtual_store_link_dir = find_virtual_store_link_dir(project_dir, live_pkg_dir);
+    let is_flat_hoisted_dir = virtual_store_link_dir.is_none();
+    let stage_root = virtual_store_link_dir
+        .as_deref()
+        .and_then(Path::parent)
         .unwrap_or(parent);
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
     let staging = stage_root.join(format!(".tmp-restore-{}-{seq}", std::process::id()));
     let backup = stage_root.join(format!(".tmp-tampered-{}-{seq}", std::process::id()));
 
-    // Rebuild ONLY the validated self-named dependency declared in
-    // `entry_dir/.lpm-link-meta.json` when the pristine object has no
-    // `node_modules/` of its own; dirty extra entries under the live
-    // `<live_pkg_dir>/node_modules/` are dropped by the clean restore.
-    let declared_self_link = if source_object_dir
+    let source_has_nm = source_object_dir
         .join("node_modules")
         .symlink_metadata()
-        .is_err()
-    {
+        .is_ok();
+    let declared_flat_nested_slots = if is_flat_hoisted_dir {
+        declared_flat_hoisted_nested_slots(project_dir, live_pkg_dir)
+    } else {
+        Vec::new()
+    };
+
+    // Rebuild ONLY the validated self-named dependency declared in
+    // `entry_dir/.lpm-link-meta.json` when restoring a virtual-store entry
+    // whose pristine object has no `node_modules/` of its own; dirty extra
+    // entries under a virtual-store `<live_pkg_dir>/node_modules/` are dropped.
+    let declared_self_link = if !is_flat_hoisted_dir && !source_has_nm {
         lpm_store::v2::declared_nested_self_dep_symlink(live_pkg_dir)
     } else {
         None
@@ -3349,7 +3386,113 @@ pub fn restore_pristine_project_package_dir(
             live_pkg_dir.display()
         )));
     }
+    // Preserve ONLY the nested `node_modules/<slot>` entries declared in
+    // `<project_dir>/.lpm/hoisted-v2.json` for this flat-hoisted package dir.
+    // Manifest-declared nested placements take precedence over any conflicting
+    // `node_modules/<slot>` shipped in the pristine tarball. Fail closed if any
+    // declared nested slot is missing or fails type/target validation so rebuild
+    // never silently falls back to a conflicting shipped copy.
+    let mut moved_nested_slots: Vec<String> = Vec::new();
+    if !declared_flat_nested_slots.is_empty() {
+        let backup_nm = backup.join("node_modules");
+        let staging_nm = staging.join("node_modules");
+        let fail_restore = |moved: &[String], msg: String| -> LpmError {
+            if !moved.is_empty() {
+                rollback_moved_nested_slots(&staging_nm, &backup_nm, moved);
+            }
+            let _ = lpm_common::rename_entry_with_retry(&backup, live_pkg_dir);
+            let _ = remove_path_entry(&staging);
+            LpmError::Store(msg)
+        };
+        if !backup_nm
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_dir() && !is_symlink_or_junction(&meta))
+        {
+            return Err(fail_restore(
+                &moved_nested_slots,
+                format!(
+                    "flat hoisted restore: missing nested node_modules directory for {}; re-run `lpm install`",
+                    live_pkg_dir.display()
+                ),
+            ));
+        }
+        for declared in &declared_flat_nested_slots {
+            let slot = &declared.slot;
+            let src_slot = backup_nm.join(slot);
+            let src_parent_real = src_slot.parent().is_some_and(|p| {
+                p == backup_nm
+                    || p.symlink_metadata()
+                        .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
+            });
+            let Ok(src_meta) = src_slot.symlink_metadata() else {
+                return Err(fail_restore(
+                    &moved_nested_slots,
+                    format!(
+                        "flat hoisted restore: declared nested slot {slot} is missing for {}; re-run `lpm install`",
+                        live_pkg_dir.display()
+                    ),
+                ));
+            };
+            let entry_type_valid = if declared.kind == "linked" {
+                is_symlink_or_junction(&src_meta)
+                    && declared.link_target.as_deref().is_some_and(|expected| {
+                        linked_nested_slot_target_matches(live_pkg_dir, slot, &src_slot, expected)
+                    })
+            } else {
+                src_meta.is_dir() && !is_symlink_or_junction(&src_meta)
+            };
+            if !src_parent_real || !entry_type_valid {
+                return Err(fail_restore(
+                    &moved_nested_slots,
+                    format!(
+                        "flat hoisted restore: declared nested slot {slot} is invalid or tampered for {}; re-run `lpm install`",
+                        live_pkg_dir.display()
+                    ),
+                ));
+            }
+            let dst_slot = staging_nm.join(slot);
+            if dst_slot.symlink_metadata().is_ok()
+                && let Err(err) = remove_path_entry(&dst_slot)
+            {
+                return Err(fail_restore(
+                    &moved_nested_slots,
+                    format!(
+                        "flat hoisted restore: failed to replace shipped nested slot {slot} for {}: {err}",
+                        live_pkg_dir.display()
+                    ),
+                ));
+            }
+            if let Some(dst_parent) = dst_slot.parent()
+                && let Err(err) = std::fs::create_dir_all(dst_parent)
+            {
+                return Err(fail_restore(
+                    &moved_nested_slots,
+                    format!(
+                        "flat hoisted restore: failed to prepare nested dir for {}: {err}",
+                        live_pkg_dir.display()
+                    ),
+                ));
+            }
+            if let Err(err) = lpm_common::rename_entry_with_retry(&src_slot, &dst_slot) {
+                return Err(fail_restore(
+                    &moved_nested_slots,
+                    format!(
+                        "flat hoisted restore: failed to preserve nested slot {slot} for {}: {err}",
+                        live_pkg_dir.display()
+                    ),
+                ));
+            }
+            moved_nested_slots.push(slot.clone());
+        }
+    }
     if let Err(err) = lpm_common::rename_entry_with_retry(&staging, live_pkg_dir) {
+        if !moved_nested_slots.is_empty() {
+            rollback_moved_nested_slots(
+                &staging.join("node_modules"),
+                &backup.join("node_modules"),
+                &moved_nested_slots,
+            );
+        }
         let _ = lpm_common::rename_entry_with_retry(&backup, live_pkg_dir);
         let _ = remove_path_entry(&staging);
         return Err(LpmError::Store(format!(
@@ -3359,6 +3502,150 @@ pub fn restore_pristine_project_package_dir(
     }
     let _ = remove_path_entry(&backup);
     Ok(())
+}
+
+fn find_virtual_store_link_dir(project_dir: &Path, live_pkg_dir: &Path) -> Option<PathBuf> {
+    let parent = live_pkg_dir.parent()?;
+    let nm_dir = if parent.file_name() == Some(std::ffi::OsStr::new("node_modules")) {
+        parent
+    } else if parent
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|s| s.starts_with('@'))
+    {
+        let gp = parent.parent()?;
+        if gp.file_name() == Some(std::ffi::OsStr::new("node_modules")) {
+            gp
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+    let link_dir = nm_dir.parent()?;
+    let link_parent = link_dir.parent()?;
+    let canon_link_parent = link_parent
+        .canonicalize()
+        .unwrap_or_else(|_| link_parent.to_path_buf());
+    let local_store = project_virtual_store_root(project_dir);
+    let (installed_store, _) = resolve_installed_virtual_store_root(project_dir);
+    let inside_project_virtual_store = [local_store, installed_store].into_iter().any(|root| {
+        let canon_root = root.canonicalize().unwrap_or(root);
+        canon_link_parent == canon_root
+    });
+    if !inside_project_virtual_store {
+        return None;
+    }
+    lpm_store::v2::LinkMeta::read_from(link_dir)
+        .ok()
+        .map(|_| link_dir.to_path_buf())
+}
+
+struct DeclaredFlatNestedSlot {
+    slot: String,
+    kind: String,
+    link_target: Option<String>,
+}
+
+fn linked_nested_slot_target_matches(
+    live_pkg_dir: &Path,
+    slot: &str,
+    backup_slot: &Path,
+    expected_link_target: &str,
+) -> bool {
+    let Ok(actual) = std::fs::read_link(backup_slot) else {
+        return false;
+    };
+    linked_target_paths_match(live_pkg_dir, slot, &actual, expected_link_target)
+}
+
+pub(super) fn linked_target_paths_match(
+    live_pkg_dir: &Path,
+    slot: &str,
+    actual: &Path,
+    expected_link_target: &str,
+) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = (live_pkg_dir, slot);
+        // On Unix, `\` is a literal filename character; compare native paths
+        // directly without rewriting backslashes.
+        actual == Path::new(expected_link_target)
+    }
+    #[cfg(windows)]
+    {
+        let actual_norm = actual.to_string_lossy().replace('\\', "/");
+        if actual_norm == expected_link_target {
+            return true;
+        }
+        let original_slot = live_pkg_dir.join("node_modules").join(slot);
+        let expected_path = PathBuf::from(expected_link_target.replace('/', "\\"));
+        lpm_common::link_targets_equivalent(actual, &original_slot, &expected_path)
+    }
+}
+
+fn declared_flat_hoisted_nested_slots(
+    project_dir: &Path,
+    live_pkg_dir: &Path,
+) -> Vec<DeclaredFlatNestedSlot> {
+    let Some(manifest) = super::flat_hoist::HoistedV2Manifest::read_from(project_dir) else {
+        return Vec::new();
+    };
+    let nm = project_dir.join("node_modules");
+    let canon_live = live_pkg_dir
+        .canonicalize()
+        .unwrap_or_else(|_| live_pkg_dir.to_path_buf());
+    let rel = live_pkg_dir.strip_prefix(&nm).ok().or_else(|| {
+        let canon_nm = nm.canonicalize().ok()?;
+        canon_live.strip_prefix(&canon_nm).ok()
+    });
+    let Some(rel) = rel else {
+        return Vec::new();
+    };
+    let rel_str = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(p) => p.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    let prefix = format!("{rel_str}/node_modules/");
+    let mut slots: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
+    for entry in &manifest.entries {
+        if let Some(rest) = entry.rel_path.strip_prefix(&prefix) {
+            let (direct_slot, is_direct) = match rest.split_once("/node_modules/") {
+                Some((head, _)) => (head, false),
+                None => (rest, true),
+            };
+            if crate::validation::is_safe_node_modules_entry_name(direct_slot) {
+                if is_direct {
+                    slots.insert(
+                        direct_slot.to_string(),
+                        (entry.kind.clone(), entry.link_target.clone()),
+                    );
+                } else {
+                    slots
+                        .entry(direct_slot.to_string())
+                        .or_insert_with(|| ("cas".to_string(), None));
+                }
+            }
+        }
+    }
+    slots
+        .into_iter()
+        .map(|(slot, (kind, link_target))| DeclaredFlatNestedSlot {
+            slot,
+            kind,
+            link_target,
+        })
+        .collect()
+}
+
+fn rollback_moved_nested_slots(staging_nm: &Path, backup_nm: &Path, slots: &[String]) {
+    for slot in slots {
+        let _ = lpm_common::rename_entry_with_retry(&staging_nm.join(slot), &backup_nm.join(slot));
+    }
 }
 
 /// Resolve all relative root symlink pairs for `targets`.
@@ -4046,7 +4333,8 @@ mod tests {
         ));
         std::os::unix::fs::symlink(&valid_target, live_pkg.join("node_modules/selfpkg")).unwrap();
 
-        restore_pristine_project_package_dir(&live_pkg, &source_obj).unwrap();
+        let project_dir = tmp.path().join("project");
+        restore_pristine_project_package_dir(&project_dir, &live_pkg, &source_obj).unwrap();
         assert_eq!(
             std::fs::read(live_pkg.join("index.js")).unwrap(),
             b"pristine"
@@ -4085,7 +4373,7 @@ mod tests {
         std::fs::remove_file(live_pkg.join("node_modules/selfpkg")).unwrap();
         std::os::unix::fs::symlink(&outside, live_pkg.join("node_modules/selfpkg")).unwrap();
 
-        restore_pristine_project_package_dir(&live_pkg, &source_obj).unwrap();
+        restore_pristine_project_package_dir(&project_dir, &live_pkg, &source_obj).unwrap();
         assert!(
             live_pkg
                 .join("node_modules/evil")
@@ -4115,7 +4403,7 @@ mod tests {
 
         // Without `.lpm-link-meta.json`, restore must fail closed and drop nested node_modules completely.
         std::fs::remove_file(self_entry.join(lpm_store::v2::LINK_META_FILENAME)).unwrap();
-        restore_pristine_project_package_dir(&live_pkg, &source_obj).unwrap();
+        restore_pristine_project_package_dir(&project_dir, &live_pkg, &source_obj).unwrap();
         assert!(
             live_pkg.join("node_modules").symlink_metadata().is_err(),
             "missing .lpm-link-meta.json must not preserve any nested node_modules"

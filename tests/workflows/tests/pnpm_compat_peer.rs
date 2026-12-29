@@ -740,7 +740,7 @@ async fn peer_conflict_auto_isolates_default_linker_and_stays_up_to_date() {
         text.contains("peer shared-peer pinned to"),
         "peer conflict must still warn in default mode\n{text}"
     );
-    assert_install_hash_linker(project.path(), "isolated");
+    assert_install_hash_linker(project.path(), "linked");
     let lockfile = std::fs::read_to_string(project.path().join("lpm.lock"))
         .expect("failed to read generated lockfile");
     assert!(
@@ -763,7 +763,7 @@ async fn peer_conflict_auto_isolates_default_linker_and_stays_up_to_date() {
         text.contains("Up to date"),
         "persisted auto-isolated linker mode should keep the second install on the fast path\n{text}"
     );
-    assert_install_hash_linker(project.path(), "isolated");
+    assert_install_hash_linker(project.path(), "linked");
 }
 
 #[tokio::test]
@@ -1200,7 +1200,7 @@ async fn a_dependency_whose_peer_the_project_declares_out_of_range_shares_the_pr
         "the mismatch is reported once\n{}",
         json["peer_issues"]
     );
-    assert_install_hash_linker(project.path(), "hoisted");
+    assert_install_hash_linker(project.path(), "linked");
     assert!(
         !project
             .read_file("lpm.lock")

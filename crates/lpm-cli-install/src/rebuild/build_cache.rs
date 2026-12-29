@@ -2869,6 +2869,7 @@ mod tests {
             super::super::lifecycle_tools::ToolScope::Dependencies,
             None,
             &Default::default(),
+            None,
         )
         .unwrap();
         tools.workspace_read_dirs = workspace_read_dirs;

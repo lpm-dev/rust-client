@@ -1590,6 +1590,12 @@ fn compute_prune(
         std::collections::BTreeMap::new();
     for project in projects.iter() {
         collect_project_local_store_manifest(project, &mut local_stores_with_keys)?;
+        collect_project_hoisted_v2_references(
+            project,
+            v2_store,
+            &complete_objects,
+            &mut object_referenced_segments,
+        )?;
     }
     for (canonical_store, manifest_store_keys) in &local_stores_with_keys {
         scan_project_local_store_references(
@@ -1730,6 +1736,83 @@ fn prune_inspection_error(path: &Path, error: std::io::Error) -> LpmError {
         "cache prune: cannot inspect {}: {error}; no pruning plan is safe with unreadable state",
         path.display()
     ))
+}
+
+fn collect_project_hoisted_v2_references(
+    project: &Path,
+    v2_store: &V2Store,
+    complete_objects: &HashSet<&str>,
+    referenced_segments: &mut HashSet<String>,
+) -> Result<(), LpmError> {
+    #[derive(serde::Deserialize)]
+    struct HoistedV2ManifestSummary {
+        schema_version: u32,
+        entries: Vec<HoistedV2EntrySummary>,
+    }
+    #[derive(serde::Deserialize)]
+    struct HoistedV2EntrySummary {
+        rel_path: String,
+        source_sri: String,
+        kind: String,
+    }
+
+    let manifest_path = project.join(".lpm").join("hoisted-v2.json");
+    let raw = match lpm_common::read_text_file_capped_nofollow(&manifest_path, 32 * 1024 * 1024) {
+        Ok(text) => text,
+        Err(lpm_common::BoundedReadError::NotFound { .. }) => return Ok(()),
+        Err(err) => {
+            return Err(LpmError::Store(format!(
+                "cache prune: cannot inspect {}: {err}; no pruning plan is safe with unreadable state",
+                manifest_path.display()
+            )));
+        }
+    };
+    let parsed: HoistedV2ManifestSummary = serde_json::from_str(&raw).map_err(|err| {
+        LpmError::Store(format!(
+            "cache prune: cannot inspect {}: invalid hoisted-v2 manifest ({err}); no pruning plan is safe with unreadable state",
+            manifest_path.display()
+        ))
+    })?;
+    if parsed.schema_version != 1 {
+        return Err(LpmError::Store(format!(
+            "cache prune: cannot inspect {}: unsupported hoisted-v2 schema {}; no pruning plan is safe with unreadable state",
+            manifest_path.display(),
+            parsed.schema_version
+        )));
+    }
+    for entry in parsed.entries {
+        if !lpm_common::is_valid_hoisted_rel_path(&entry.rel_path) {
+            return Err(LpmError::Store(format!(
+                "cache prune: cannot inspect {}: unsafe hoisted-v2 path {:?}; no pruning plan is safe with unreadable state",
+                manifest_path.display(),
+                entry.rel_path
+            )));
+        }
+        if entry.kind != "cas" {
+            continue;
+        }
+        if entry.source_sri.is_empty() {
+            return Err(LpmError::Store(format!(
+                "cache prune: cannot inspect {}: cas entry {:?} has empty source_sri; no pruning plan is safe with unreadable state",
+                manifest_path.display(),
+                entry.rel_path
+            )));
+        }
+        let object_dir = v2_store.paths().object_dir(&entry.source_sri).map_err(|err| {
+            LpmError::Store(format!(
+                "cache prune: cannot inspect {}: invalid source_sri {:?} ({err}); no pruning plan is safe with unreadable state",
+                manifest_path.display(),
+                entry.source_sri
+            ))
+        })?;
+        if let Some(segment) = object_dir.file_name().and_then(|n| n.to_str())
+            && (complete_objects.contains(segment)
+                || v2_store.adopted_link_dir_for_segment(segment).is_some())
+        {
+            referenced_segments.insert(segment.to_string());
+        }
+    }
+    Ok(())
 }
 
 fn collect_project_local_store_manifest(
@@ -4053,6 +4136,121 @@ mod tests {
             "promoted object must remain reusable after prune"
         );
         assert_eq!(summary.adopted_objects_to_promote.len(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cache_prune_retains_objects_referenced_by_hoisted_v2_manifest_and_fails_closed_on_corrupt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(tmp.path().join("home"));
+        let store = V2Store::from_lpm_root(&root);
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(project.join(".lpm")).unwrap();
+        std::fs::create_dir_all(project.join("node_modules")).unwrap();
+        lpm_common::known_projects::register(&root.known_projects(), &project).unwrap();
+
+        let retained_sri = synthetic_sri(b"hoisted_v2_prune/retained");
+        let orphan_sri = synthetic_sri(b"hoisted_v2_prune/orphan");
+        write_object(&store, &retained_sri);
+        write_object(&store, &orphan_sri);
+
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "generation_id": "gen-1",
+            "entries": [{
+                "rel_path": "debug",
+                "name": "debug",
+                "version": "4.3.7",
+                "source_sri": retained_sri,
+                "fingerprint": "fp-1",
+                "kind": "cas"
+            }]
+        });
+        std::fs::write(
+            project.join(".lpm/hoisted-v2.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let flags = PruneFlags {
+            apply: true,
+            ..PruneFlags::default()
+        };
+        let summary = run_locked(&root, &store, &flags, None, true, None).unwrap();
+        assert_eq!(summary.object_entries_reachable, 1);
+        assert!(
+            store.paths().object_dir(&retained_sri).unwrap().exists(),
+            "object referenced by hoisted-v2.json must be retained"
+        );
+        assert!(
+            !store.paths().object_dir(&orphan_sri).unwrap().exists(),
+            "unreferenced object must be pruned"
+        );
+
+        // Cross-tier reference (object stored in another store generation, absent
+        // from this store's `complete_objects`) must not abort pruning this store.
+        let other_tier_sri = synthetic_sri(b"hoisted_v2_prune/other-tier-object");
+        let cross_tier_manifest = serde_json::json!({
+            "schema_version": 1,
+            "generation_id": "gen-2",
+            "entries": [
+                {
+                    "rel_path": "debug",
+                    "name": "debug",
+                    "version": "4.3.7",
+                    "source_sri": retained_sri,
+                    "fingerprint": "fp-1",
+                    "kind": "cas"
+                },
+                {
+                    "rel_path": "other-tier-pkg",
+                    "name": "other-tier-pkg",
+                    "version": "1.0.0",
+                    "source_sri": other_tier_sri,
+                    "fingerprint": "fp-2",
+                    "kind": "cas"
+                }
+            ]
+        });
+        std::fs::write(
+            project.join(".lpm/hoisted-v2.json"),
+            serde_json::to_vec(&cross_tier_manifest).unwrap(),
+        )
+        .unwrap();
+        let cross_summary = run_locked(&root, &store, &flags, None, true, None).unwrap();
+        assert_eq!(cross_summary.object_entries_reachable, 1);
+
+        // Empty `source_sri` on a `cas` entry must fail closed.
+        let empty_sri_manifest = serde_json::json!({
+            "schema_version": 1,
+            "generation_id": "gen-3",
+            "entries": [{
+                "rel_path": "debug",
+                "name": "debug",
+                "version": "4.3.7",
+                "source_sri": "",
+                "fingerprint": "fp-3",
+                "kind": "cas"
+            }]
+        });
+        std::fs::write(
+            project.join(".lpm/hoisted-v2.json"),
+            serde_json::to_vec(&empty_sri_manifest).unwrap(),
+        )
+        .unwrap();
+        let empty_err = run_locked(&root, &store, &flags, None, true, None).unwrap_err();
+        assert!(
+            empty_err.to_string().contains("empty source_sri"),
+            "expected fail-closed empty source_sri error, got: {empty_err}"
+        );
+
+        // Corrupt hoisted-v2.json must fail closed rather than pruning blindly.
+        std::fs::write(project.join(".lpm/hoisted-v2.json"), b"{not json").unwrap();
+        let err = run_locked(&root, &store, &flags, None, true, None).unwrap_err();
+        assert!(
+            err.to_string().contains("invalid hoisted-v2 manifest"),
+            "expected fail-closed error, got: {err}"
+        );
     }
 
     #[test]

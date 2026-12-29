@@ -49,7 +49,7 @@ pub use baseline::{
     find_installed_package_baseline, find_installed_package_baseline_by_identity,
     find_installed_package_baseline_by_identity_indexed, find_installed_package_baseline_indexed,
     find_unique_installed_package_baseline, find_v2_baseline_for_package_dir,
-    forget_v2_link_snapshot,
+    find_v2_baseline_for_project_package_dir, forget_v2_link_snapshot,
 };
 pub use copy_owners::CopyOwners;
 pub use gc::{GcPreview, GcResult};

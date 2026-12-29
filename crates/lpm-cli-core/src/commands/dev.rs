@@ -9309,7 +9309,7 @@ mod tests {
         // With the shim format and store key schema this release links with,
         // as the install writes them.
         let file = format!(
-            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\nh:fallback\nvs:.:none\nu:project:none\n",
+            "{hash}\ns:{}\nk:{}\nr:{}\nw:{}\ny:1\nh:fallback\nvs:.:none\nu:project:none\n",
             lpm_linker::BIN_SHIM_FORMAT,
             lpm_store::v2::GraphKey::SCHEMA_VERSION,
             lpm_security::INSTALL_SCRIPT_RULES,
@@ -9497,11 +9497,11 @@ mod tests {
         let on_disk = fs::read_to_string(p.join(".lpm").join("install-hash"))
             .expect("install-hash must exist after auto_install_if_stale");
         let lines: Vec<&str> = on_disk.lines().collect();
-        let expected_lines = if cfg!(any(unix, windows)) { 19 } else { 18 };
+        let expected_lines = if cfg!(any(unix, windows)) { 20 } else { 19 };
         assert_eq!(
             lines.len(),
             expected_lines,
-            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + u: + h: + vs: + optional t: + q: + v: + o:), got:\n{on_disk}\n\
+            "install-hash MUST contain {expected_lines} lines (hash + m: + l: + i: + p: + a: + e: + n: + s: + k: + r: + w: + y: + h: + vs: + u: + optional t: + q: + v: + o:), got:\n{on_disk}\n\
              A bare-hash overwrite anywhere in the dev path would fail here."
         );
         assert_eq!(
@@ -9512,26 +9512,27 @@ mod tests {
             ],
             "the record ends with the store generation and automatic install's deny script policy"
         );
+        assert_eq!(lines[12], "y:1", "line 13 must record layout epoch");
         assert!(
-            lines[12].starts_with("h:"),
-            "line 13 must record hoist mode, got {:?}",
-            lines[12]
-        );
-        assert!(
-            lines[13].starts_with("vs:"),
-            "line 14 must record virtual store identity, got {:?}",
+            lines[13].starts_with("h:"),
+            "line 14 must record hoist mode, got {:?}",
             lines[13]
         );
         assert!(
-            lines[14].starts_with("u:"),
-            "line 15 must record unshared packages, got {:?}",
+            lines[14].starts_with("vs:"),
+            "line 15 must record virtual store identity, got {:?}",
             lines[14]
+        );
+        assert!(
+            lines[15].starts_with("u:"),
+            "line 16 must record unshared packages, got {:?}",
+            lines[15]
         );
         if cfg!(any(unix, windows)) {
             assert!(
-                lines[15].starts_with("t:"),
-                "line 16 must record verified descriptor stamps, got {:?}",
-                lines[15]
+                lines[16].starts_with("t:"),
+                "line 17 must record verified descriptor stamps, got {:?}",
+                lines[16]
             );
         }
         assert_eq!(lines[0].len(), 64, "line 1 must be a SHA-256 hex hash");

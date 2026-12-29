@@ -2859,7 +2859,7 @@ mod tests {
         crate::install_state::write_install_hash_with_known_runtime_state_and_mtime_policy(
             project.path(),
             &hash,
-            lpm_linker::LinkerMode::Isolated,
+            lpm_linker::LinkerMode::default(),
             lpm_store::v2::ObjectIntegrityPolicy::Source,
             &platform,
             "none",
@@ -3007,7 +3007,7 @@ mod tests {
         crate::install_state::write_install_hash_with_known_runtime_state_and_mtime_policy(
             project.path(),
             &hash,
-            lpm_linker::LinkerMode::Isolated,
+            lpm_linker::LinkerMode::default(),
             lpm_store::v2::ObjectIntegrityPolicy::Source,
             &platform,
             "none",

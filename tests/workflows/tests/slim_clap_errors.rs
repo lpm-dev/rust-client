@@ -53,7 +53,7 @@ fn install_linker_invalid_value_renders_as_slim_parse_error() {
         "stderr should name the rejected argument:\n{stderr}"
     );
     assert!(
-        stderr.contains("values isolated, hoisted"),
+        stderr.contains("values linked, isolated, hoisted"),
         "stderr should list accepted values:\n{stderr}"
     );
     assert!(
@@ -133,7 +133,7 @@ fn json_parse_error_emits_single_usage_envelope() {
     assert_eq!(envelope["argument"], serde_json::json!("--linker <LINKER>"));
     assert_eq!(
         envelope["valid_values"],
-        serde_json::json!(["isolated", "hoisted"])
+        serde_json::json!(["linked", "isolated", "hoisted"])
     );
 }
 

@@ -85,10 +85,12 @@ pub(crate) enum OutdatedRegistryScope {
 
 /// Linker mode as accepted by the `--linker` CLI flag. Clap clamps the input
 /// at parse time so any unknown value fails before the command runs. Mirrors
-/// `lpm_linker::LinkerMode::ACCEPTED_VALUES`.
+/// `lpm_linker::LinkerMode::ACCEPTED_VALUES` plus the `flat` alias for `hoisted`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub(crate) enum LinkerCli {
+    Linked,
     Isolated,
+    #[value(alias = "flat")]
     Hoisted,
 }
 
@@ -127,6 +129,7 @@ pub(crate) enum BundlePlatform {
 impl LinkerCli {
     pub(crate) fn into_linker_mode(self) -> lpm_linker::LinkerMode {
         match self {
+            Self::Linked => lpm_linker::LinkerMode::Linked,
             Self::Isolated => lpm_linker::LinkerMode::Isolated,
             Self::Hoisted => lpm_linker::LinkerMode::Hoisted,
         }

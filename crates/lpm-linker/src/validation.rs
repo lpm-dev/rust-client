@@ -1,27 +1,219 @@
 use lpm_common::{LpmError, is_symlink_or_junction, validate_portable_command_name};
 use std::path::{Component, Path, PathBuf};
 
-/// Validate a self-reference package name to prevent path traversal.
+/// Remove a legacy project self-link (`node_modules/<self_package_name> -> ..`
+/// or `../..`, or an absolute link/junction resolving to `project_dir`) left
+/// behind by earlier LPM installs.
 ///
-/// Returns `true` if the name is safe to use as a directory name under `node_modules/`.
-pub(crate) fn is_valid_self_ref_name(name: &str) -> bool {
-    is_safe_node_modules_entry_name(name)
+/// Returns `Ok(true)` only when a verified self-link was removed. Never deletes
+/// real directories, declared dependencies, or symlinks pointing anywhere other
+/// than `project_dir`, and never traverses a symlinked `node_modules` or
+/// `@scope` directory.
+pub fn cleanup_stale_self_link(
+    project_dir: &Path,
+    self_package_name: Option<&str>,
+    is_declared_dependency: bool,
+) -> Result<bool, LpmError> {
+    if is_declared_dependency {
+        return Ok(false);
+    }
+    let Some(self_name) = self_package_name else {
+        return Ok(false);
+    };
+    if !is_safe_node_modules_entry_name(self_name) {
+        return Ok(false);
+    }
+
+    #[cfg(unix)]
+    {
+        cleanup_stale_self_link_unix(project_dir, self_name)
+    }
+    #[cfg(windows)]
+    {
+        cleanup_stale_self_link_windows(project_dir, self_name)
+    }
 }
 
-pub(crate) fn is_safe_node_modules_entry_name(name: &str) -> bool {
-    if name.is_empty() || name.contains('\0') || name.contains('\\') {
-        return false;
+fn self_link_target_points_to_project(
+    raw_target: &Path,
+    link_path: &Path,
+    project_dir: &Path,
+    is_scoped: bool,
+) -> bool {
+    let expected_rel = if is_scoped {
+        Path::new("../..")
+    } else {
+        Path::new("..")
+    };
+    let is_expected_relative =
+        raw_target == expected_rel || (is_scoped && raw_target == Path::new(r"..\.."));
+    if is_expected_relative {
+        return true;
     }
-    let slash_count = name.matches('/').count();
-    if slash_count == 0 && name.starts_with('@') {
-        return false;
-    }
-    if slash_count > 1 || (slash_count == 1 && !name.starts_with('@')) {
-        return false;
-    }
-    name.split('/')
-        .all(|component| !matches!(component, "" | "." | ".."))
+    raw_target.is_absolute()
+        && (lpm_common::link_targets_equivalent(raw_target, link_path, project_dir)
+            || project_dir.canonicalize().ok().is_some_and(|canon_proj| {
+                lpm_common::link_targets_equivalent(raw_target, link_path, &canon_proj)
+                    || raw_target
+                        .canonicalize()
+                        .ok()
+                        .is_some_and(|canon_target| canon_target == canon_proj)
+            }))
 }
+
+#[cfg(unix)]
+fn cleanup_stale_self_link_unix(project_dir: &Path, self_name: &str) -> Result<bool, LpmError> {
+    use rustix::fs::{AtFlags, CWD, Mode, OFlags, openat, readlinkat, unlinkat};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let nm = project_dir.join("node_modules");
+    let open_dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(nm_fd) = openat(CWD, &nm, open_dir_flags, Mode::empty()) else {
+        return Ok(false);
+    };
+
+    let (scope_name, leaf_name) = match self_name.split_once('/') {
+        Some((scope, pkg)) => (Some(scope), pkg),
+        None => (None, self_name),
+    };
+    let scope_fd = if let Some(scope) = scope_name {
+        match openat(&nm_fd, scope, open_dir_flags, Mode::empty()) {
+            Ok(fd) => Some(fd),
+            Err(_) => return Ok(false),
+        }
+    } else {
+        None
+    };
+    let parent_fd = scope_fd.as_ref().unwrap_or(&nm_fd);
+
+    let Ok(raw_target_cstr) = readlinkat(parent_fd, leaf_name, Vec::new()) else {
+        // EINVAL / ENOENT / ELOOP: entry is absent or not a symlink.
+        return Ok(false);
+    };
+    let raw_target = PathBuf::from(OsStr::from_bytes(raw_target_cstr.as_bytes()));
+    let link_path = nm.join(self_name);
+    if !self_link_target_points_to_project(
+        &raw_target,
+        &link_path,
+        project_dir,
+        scope_name.is_some(),
+    ) {
+        return Ok(false);
+    }
+
+    match unlinkat(parent_fd, leaf_name, AtFlags::empty()) {
+        Ok(()) => {}
+        Err(err) if err == rustix::io::Errno::NOENT => return Ok(false),
+        Err(err) => {
+            return Err(LpmError::Store(format!(
+                "failed to remove stale self-link at {}: {err}",
+                link_path.display()
+            )));
+        }
+    }
+
+    if let Some(scope) = scope_name {
+        drop(scope_fd);
+        let _ = unlinkat(&nm_fd, scope, AtFlags::REMOVEDIR);
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn cleanup_stale_self_link_windows(project_dir: &Path, self_name: &str) -> Result<bool, LpmError> {
+    let nm = project_dir.join("node_modules");
+    let Ok(nm_meta) = nm.symlink_metadata() else {
+        return Ok(false);
+    };
+    if !nm_meta.is_dir() || is_symlink_or_junction(&nm_meta) {
+        return Ok(false);
+    }
+
+    let scope_dir = if let Some((scope, _)) = self_name.split_once('/') {
+        let dir = nm.join(scope);
+        let Ok(scope_meta) = dir.symlink_metadata() else {
+            return Ok(false);
+        };
+        if !scope_meta.is_dir() || is_symlink_or_junction(&scope_meta) {
+            return Ok(false);
+        }
+        Some(dir)
+    } else {
+        None
+    };
+
+    let link_path = nm.join(self_name);
+    let Ok(link_meta) = link_path.symlink_metadata() else {
+        return Ok(false);
+    };
+    if !is_symlink_or_junction(&link_meta) {
+        return Ok(false);
+    }
+
+    let Ok(raw_target) = std::fs::read_link(&link_path) else {
+        return Ok(false);
+    };
+    if !self_link_target_points_to_project(
+        &raw_target,
+        &link_path,
+        project_dir,
+        scope_dir.is_some(),
+    ) {
+        return Ok(false);
+    }
+
+    match lpm_common::symlink::remove_symlink_or_junction_entry(&link_path) {
+        Ok(()) => {}
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && link_path.symlink_metadata().is_err() =>
+        {
+            return Ok(false);
+        }
+        Err(err) => {
+            return Err(LpmError::Store(format!(
+                "failed to remove stale self-link at {}: {err}",
+                link_path.display()
+            )));
+        }
+    }
+
+    if let Some(scope_dir) = scope_dir {
+        let _ = std::fs::remove_dir(&scope_dir);
+    }
+    Ok(true)
+}
+
+/// Best-effort check of `<project>/package.json` for whether `package_name` is
+/// explicitly declared in any dependency table. Used by direct linker callers
+/// that do not pass the parsed manifest.
+pub(crate) fn manifest_declares_dependency(project_dir: &Path, package_name: &str) -> bool {
+    let Ok(raw) = lpm_common::read_text_file_capped_nofollow(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    ) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw))
+    else {
+        return false;
+    };
+    [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+    ]
+    .iter()
+    .any(|field| {
+        val.get(*field)
+            .and_then(|v| v.as_object())
+            .is_some_and(|map| map.contains_key(package_name))
+    })
+}
+
+pub use lpm_common::{is_safe_node_modules_entry_name, is_valid_hoisted_rel_path};
 
 pub(crate) fn filter_node_modules_entry_name(
     name: String,

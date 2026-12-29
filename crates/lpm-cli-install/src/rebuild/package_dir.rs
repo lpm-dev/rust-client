@@ -75,6 +75,19 @@ pub(super) fn live_package_dir_with_v2(
         return isolated;
     }
 
+    // Flat hoisted layout: `store_path` is already the exact physical package
+    // directory inside `<project>/node_modules/` (either root or nested under
+    // `<parent>/node_modules/<name>/`). Return it directly so nested versions
+    // never collapse onto a different root version at `node_modules/<name>`.
+    if store_path
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta))
+        && path_resolves_under(store_path, &nm)
+        && !path_resolves_under(store_path, &nm.join(".lpm"))
+    {
+        return store_path.to_path_buf();
+    }
+
     // Hoisted layout: node_modules/<name>/. Doesn't disambiguate
     // version conflicts (a different version nested under a parent
     // would not be found by this probe), but covers the common case.

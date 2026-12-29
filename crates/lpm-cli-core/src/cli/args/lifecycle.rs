@@ -250,16 +250,12 @@ pub(crate) struct InstallArgs {
     #[arg(long)]
     pub(crate) unverified_provenance_all: bool,
 
-    /// Linking mode: `hoisted` (default virtual-store layout)
-    /// or `isolated` (pnpm-style strict isolation).
-    /// Both materialize as project `node_modules/<dep>` symlinks
-    /// into the active global virtual store (v2 by default),
-    /// so warm-install latency is identical between modes; the
-    /// distinction is whether transitive deps are hoisted within shared
-    /// link entries (hoisted) or only through each consumer's own siblings
-    /// (isolated). Hoisted mode does not flatten every transitive to
-    /// the project root. Overrides `package.json > lpm > linker`,
-    /// `~/.lpm/config.toml > linker`, and `LPM_LINKER`.
+    /// Linking mode: `linked` (default project-local virtual store with hidden
+    /// fallback), `isolated` (strict pnpm-style virtual store, zero phantom deps),
+    /// or `hoisted` (alias `flat`: real npm-v3 flat `node_modules` with physical
+    /// directories and zero `.lpm/` symlinks). Overrides
+    /// `package.json > lpm > linker`, `~/.lpm/config.toml > linker`, and
+    /// `LPM_LINKER`.
     #[arg(long, value_enum)]
     pub(crate) linker: Option<LinkerCli>,
 

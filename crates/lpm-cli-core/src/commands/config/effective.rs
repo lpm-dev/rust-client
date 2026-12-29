@@ -1611,26 +1611,44 @@ fn add_install_entries(
                 }
             })
     };
-    let strict_hoist = lpm
-        .and_then(|lpm| lpm.strict_hoist)
-        .or(workspace_strict_hoist)
-        .or(npmrc_hoist)
-        .or(global_strict_hoist)
-        .unwrap_or(false);
+    let owned_root_pkg_for_strict = workspace_root_for_verify.map(|_| root_package);
+    let (resolved_linker_for_strict, _) =
+        crate::linker_config::resolve_effective_linker_with_source_and_workspace_root(
+            None,
+            package,
+            owned_root_pkg_for_strict,
+            global,
+            workspace_detected,
+        )
+        .map_err(LpmError::Config)?;
+    let (strict_hoist, strict_hoist_source) = match resolved_linker_for_strict {
+        lpm_linker::LinkerMode::Isolated => (true, "linker=isolated"),
+        lpm_linker::LinkerMode::Hoisted => (false, "linker=hoisted"),
+        lpm_linker::LinkerMode::Linked => {
+            let val = lpm
+                .and_then(|lpm| lpm.strict_hoist)
+                .or(workspace_strict_hoist)
+                .or(npmrc_hoist)
+                .or(global_strict_hoist)
+                .unwrap_or(false);
+            let src = if lpm.and_then(|lpm| lpm.strict_hoist).is_some() {
+                PACKAGE_JSON_SOURCE
+            } else if workspace_strict_hoist.is_some() {
+                "workspace package.json"
+            } else if npmrc_hoist.is_some() {
+                ".npmrc"
+            } else if global_strict_hoist.is_some() {
+                user_source
+            } else {
+                DEFAULT_SOURCE
+            };
+            (val, src)
+        }
+    };
     entries.push(EffectiveConfigEntry::new(
         "strict-hoist",
         strict_hoist,
-        if lpm.and_then(|lpm| lpm.strict_hoist).is_some() {
-            PACKAGE_JSON_SOURCE
-        } else if workspace_strict_hoist.is_some() {
-            "workspace package.json"
-        } else if npmrc_hoist.is_some() {
-            ".npmrc"
-        } else if global_strict_hoist.is_some() {
-            user_source
-        } else {
-            DEFAULT_SOURCE
-        },
+        strict_hoist_source,
         GROUP_INSTALL,
     ));
     let global_auto_peers = read_optional_bool(global, "auto-install-peers", global_path)?;

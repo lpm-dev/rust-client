@@ -145,7 +145,7 @@ pub struct InstallState {
 // and the "up to date" fast-exit fired — silently leaving the project
 // on the prior layout with no re-link. v6 includes the resolved linker
 // mode (via `compute_install_hash_v6`) AND the install-hash file gains
-// an `l:<isolated|hoisted>` line so the mtime fast path can detect a
+// an `l:<linked|isolated|hoisted>` line so the mtime fast path can detect a
 // linker change without recomputing the full hash. Same upgrade
 // posture as v3→v4→v5: existing v5 hashes mismatch on first read and
 // trigger one full re-resolve, after which the v6 cache is warm.
@@ -1924,11 +1924,17 @@ fn check_recorded_install_state(
     };
     let cached_hash = cached_hash_file.lines().next().unwrap_or("").trim();
     if cached_hash != current_hash
+        || !layout_epoch_current(cached_hash_file)
         || !bin_shims_current(cached_hash_file)
         || !store_keys_current(cached_hash_file)
         || !install_script_rules_current(cached_hash_file)
         || !workspace_links_current(cached_hash_file, project_dir)
-        || !strict_hoist_and_virtual_store_current(cached_hash_file, project_dir, pkg_content)
+        || !strict_hoist_and_virtual_store_current(
+            cached_hash_file,
+            project_dir,
+            pkg_content,
+            linker_mode,
+        )
         || !unshared_packages_current(cached_hash_file, project_dir, pkg_content, || {
             project_dir.join(lpm_lockfile::LOCKFILE_NAME).exists()
         })
@@ -2147,6 +2153,25 @@ fn node_modules_entries_intact_after_cache_write(
 ) -> bool {
     if lpm_linker::v2::detect_foreign_package_manager(project_dir).is_some() {
         return false;
+    }
+    if let Some(hoisted_manifest) = lpm_linker::v2::HoistedV2Manifest::read_from(project_dir) {
+        for entry in &hoisted_manifest.entries {
+            let mut path = nm.to_path_buf();
+            for seg in entry.rel_path.split('/') {
+                path.push(seg);
+            }
+            let Ok(lmeta) = std::fs::symlink_metadata(&path) else {
+                return false;
+            };
+            if entry.kind == "linked" {
+                if !lpm_common::is_symlink_or_junction(&lmeta) || !path.exists() {
+                    return false;
+                }
+            } else if !lmeta.is_dir() || lpm_common::is_symlink_or_junction(&lmeta) {
+                return false;
+            }
+        }
+        return true;
     }
     let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir) else {
         return false;
@@ -2388,10 +2413,64 @@ fn unshared_packages_current(
     crate::unshared_packages::record_is_current(recorded, project_dir, manifest, has_own_lockfile)
 }
 
+/// Clean up a stale legacy project self-link on an up-to-date install hit.
+///
+/// When a verified stale self-link is removed, also strip it from
+/// `node_modules/.lpm/.manifest.json`'s `root_entries` (if present) and
+/// restamp `.lpm/install-hash` mtime to match `node_modules` so the next run
+/// stays on the O(1) mtime fast lane.
+pub(crate) fn cleanup_stale_self_link_on_up_to_date(
+    project_dir: &Path,
+    package: &lpm_workspace::PackageJson,
+) {
+    let Some(self_name) = package.name.as_deref() else {
+        return;
+    };
+    let is_declared = package.dependencies.contains_key(self_name)
+        || package.dev_dependencies.contains_key(self_name)
+        || package.optional_dependencies.contains_key(self_name)
+        || package.peer_dependencies.contains_key(self_name);
+    let Ok(true) = lpm_linker::cleanup_stale_self_link(project_dir, Some(self_name), is_declared)
+    else {
+        return;
+    };
+
+    if let Some(mut manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(project_dir)
+        && manifest.root_entries.remove(self_name)
+    {
+        let _ = manifest.write_atomic(project_dir);
+    }
+
+    let hash_file = project_dir.join(".lpm").join("install-hash");
+    let nm = project_dir.join("node_modules");
+    if let (Ok(nm_mtime), Ok(hash_lmeta)) = (
+        std::fs::metadata(&nm).and_then(|m| m.modified()),
+        std::fs::symlink_metadata(&hash_file),
+    ) && hash_lmeta.is_file()
+        && !lpm_common::is_symlink_or_junction(&hash_lmeta)
+        && nm_mtime <= std::time::SystemTime::now()
+    {
+        restamp_install_hash_mtime(&hash_file, nm_mtime, &hash_lmeta);
+    }
+}
+
+/// Layout epoch recorded as `y:<epoch>` in `.lpm/install-hash`.
+/// Invalidates legacy `l:hoisted` records (which predated real flat hoisting)
+/// on both the O(1) mtime fast lane and the cryptographic slow path.
+pub const INSTALL_LAYOUT_EPOCH: &str = "1";
+
+fn layout_epoch_current(install_hash: &str) -> bool {
+    install_hash
+        .lines()
+        .find_map(|line| line.strip_prefix("y:"))
+        .is_some_and(|epoch| epoch == INSTALL_LAYOUT_EPOCH)
+}
+
 fn strict_hoist_and_virtual_store_current(
     install_hash: &str,
     project_dir: &Path,
     manifest: &str,
+    linker_mode: lpm_linker::LinkerMode,
 ) -> bool {
     let Some(recorded_hoist) = install_hash
         .lines()
@@ -2399,8 +2478,25 @@ fn strict_hoist_and_virtual_store_current(
     else {
         return false;
     };
+    if linker_mode == lpm_linker::LinkerMode::Hoisted {
+        if recorded_hoist != "flat" {
+            return false;
+        }
+        let Some(recorded_vs) = install_hash
+            .lines()
+            .find_map(|line| line.strip_prefix("vs:flat:"))
+        else {
+            return false;
+        };
+        let current_id = lpm_linker::v2::read_hoisted_v2_generation_id(project_dir);
+        return match current_id.as_deref() {
+            Some(id) => recorded_vs == id,
+            None => recorded_vs == "none",
+        };
+    }
     let global = lpm_cli_config::GlobalConfig::load();
-    let member_strict = crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+    let member_strict = crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
+        linker_mode,
         crate::linker_config::current_strict_hoist_override(),
         manifest,
         &global,
@@ -2474,6 +2570,16 @@ pub(crate) fn virtual_store_current_for_project_with_config(
     project_dir: &Path,
     cfg: &lpm_cli_config::GlobalConfig,
 ) -> bool {
+    if let Some(recorded_flat_id) = install_hash
+        .lines()
+        .find_map(|line| line.strip_prefix("vs:flat:"))
+    {
+        let current_id = lpm_linker::v2::read_hoisted_v2_generation_id(project_dir);
+        return match current_id.as_deref() {
+            Some(id) => recorded_flat_id == id,
+            None => recorded_flat_id == "none",
+        };
+    }
     let pkg_content = lpm_common::read_text_file_capped(
         &project_dir.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -2488,14 +2594,24 @@ pub(crate) fn virtual_store_current_for_project_with_config(
     virtual_store_current_for_project_with_strict(install_hash, project_dir, member_strict, cfg)
 }
 
-fn current_virtual_store_signature(project_dir: &Path) -> (String, Option<String>) {
+fn current_virtual_store_signature(
+    project_dir: &Path,
+    linker_mode: lpm_linker::LinkerMode,
+) -> (String, Option<String>) {
+    if linker_mode == lpm_linker::LinkerMode::Hoisted {
+        return (
+            "flat".to_string(),
+            lpm_linker::v2::read_hoisted_v2_generation_id(project_dir),
+        );
+    }
     let cfg = lpm_cli_config::GlobalConfig::load();
     let pkg_content = lpm_common::read_text_file_capped(
         &project_dir.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
     )
     .unwrap_or_default();
-    let member_strict = crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+    let member_strict = crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
+        linker_mode,
         crate::linker_config::current_strict_hoist_override(),
         &pkg_content,
         &cfg,
@@ -3263,11 +3379,12 @@ fn try_mtime_fast_path_with_options(
             &owned_content
         }
     };
-    if !bin_shims_current(content)
+    if !layout_epoch_current(content)
+        || !bin_shims_current(content)
         || !store_keys_current(content)
         || !install_script_rules_current(content)
         || !workspace_links_current(content, project_dir)
-        || !strict_hoist_and_virtual_store_current(content, project_dir, pkg_content)
+        || !strict_hoist_and_virtual_store_current(content, project_dir, pkg_content, linker_mode)
         || !unshared_packages_current(content, project_dir, pkg_content, || {
             lock_path.parent() == Some(project_dir)
         })
@@ -4295,7 +4412,7 @@ fn write_install_hash_with_metadata(
     let store_key_schema = lpm_store::v2::GraphKey::SCHEMA_VERSION;
     let install_script_rules = lpm_security::INSTALL_SCRIPT_RULES;
     let mut content = format!(
-        "{hash}\n{mtime_line}\nl:{linker_str}\ni:{integrity_policy_str}\np:{platform_str}\na:{security_analysis_str}\ne:{dependency_engine_key}\nn:{node_runtime_fingerprint}\ns:{bin_shim_format}\nk:{store_key_schema}\nr:{install_script_rules}\nw:{WORKSPACE_LINK_LAYOUT}\n"
+        "{hash}\n{mtime_line}\nl:{linker_str}\ni:{integrity_policy_str}\np:{platform_str}\na:{security_analysis_str}\ne:{dependency_engine_key}\nn:{node_runtime_fingerprint}\ns:{bin_shim_format}\nk:{store_key_schema}\nr:{install_script_rules}\nw:{WORKSPACE_LINK_LAYOUT}\ny:{INSTALL_LAYOUT_EPOCH}\n"
     );
     let manifest = lpm_common::read_text_file_capped(
         &project_dir.join("package.json"),
@@ -4303,7 +4420,10 @@ fn write_install_hash_with_metadata(
     )
     .unwrap_or_default();
     let global_cfg = lpm_cli_config::GlobalConfig::load();
-    let strict_hoist_tag = if crate::linker_config::resolve_effective_strict_hoist_from_bytes(
+    let strict_hoist_tag = if linker_mode == lpm_linker::LinkerMode::Hoisted {
+        "flat"
+    } else if crate::linker_config::resolve_effective_strict_hoist_for_linker_from_bytes(
+        linker_mode,
         crate::linker_config::current_strict_hoist_override(),
         &manifest,
         &global_cfg,
@@ -4316,7 +4436,7 @@ fn write_install_hash_with_metadata(
     content.push_str("h:");
     content.push_str(strict_hoist_tag);
     content.push('\n');
-    let (vs_rel, vs_id) = current_virtual_store_signature(project_dir);
+    let (vs_rel, vs_id) = current_virtual_store_signature(project_dir, linker_mode);
     content.push_str("vs:");
     content.push_str(&vs_rel);
     content.push(':');
@@ -4432,7 +4552,7 @@ pub struct FastLaneMode {
     pub resolution_mode: Option<lpm_resolver::ResolutionMode>,
     /// Raw `--before` argument forwarded to publish-time cutoff validation.
     pub before: Option<String>,
-    /// Explicit `--linker <hoisted|isolated>` override, if passed.
+    /// Explicit `--linker <linked|isolated|hoisted>` override, if passed.
     pub linker: Option<lpm_linker::LinkerMode>,
     /// `--no-engine-strict`: skip fatal `engines` mismatches.
     pub no_engine_strict: bool,
@@ -4905,7 +5025,7 @@ mod tests {
     /// to trust it, as one from the slow path's point of view.
     fn current_hash_file(hash: &str) -> String {
         format!(
-            "{hash}\ns:{}\nk:{}\nr:{}\nw:{WORKSPACE_LINK_LAYOUT}\nh:fallback\nvs:.:none\nu:project:none\n",
+            "{hash}\ns:{}\nk:{}\nr:{}\nw:{WORKSPACE_LINK_LAYOUT}\ny:{INSTALL_LAYOUT_EPOCH}\nh:fallback\nvs:.:none\nu:project:none\n",
             lpm_linker::BIN_SHIM_FORMAT,
             lpm_store::v2::GraphKey::SCHEMA_VERSION,
             lpm_security::INSTALL_SCRIPT_RULES
@@ -5679,7 +5799,7 @@ mod tests {
         fs::create_dir_all(p.join("node_modules")).unwrap();
         let hash =
             compute_install_hash(&fs::read_to_string(p.join("package.json")).unwrap(), &lock);
-        write_install_hash(p, &hash, lpm_linker::LinkerMode::Isolated).unwrap();
+        write_install_hash(p, &hash, lpm_linker::LinkerMode::default()).unwrap();
         dir
     }
 
@@ -5703,7 +5823,7 @@ mod tests {
         fs::create_dir_all(p.join("node_modules")).unwrap();
         let record = || {
             let hash = compute_install_hash(manifest, &lock);
-            write_install_hash(p, &hash, lpm_linker::LinkerMode::Isolated).unwrap();
+            write_install_hash(p, &hash, lpm_linker::LinkerMode::default()).unwrap();
         };
         record();
         assert!(check_install_state(p).up_to_date);
@@ -5930,8 +6050,12 @@ mod tests {
             lines.next(),
             Some(format!("w:{WORKSPACE_LINK_LAYOUT}").as_str())
         );
-        assert_eq!(lines.next(), Some("h:fallback"));
-        assert_eq!(lines.next(), Some("vs:.:none"));
+        assert_eq!(
+            lines.next(),
+            Some(format!("y:{INSTALL_LAYOUT_EPOCH}").as_str())
+        );
+        assert_eq!(lines.next(), Some("h:flat"));
+        assert_eq!(lines.next(), Some("vs:flat:none"));
         assert_eq!(lines.next(), Some("u:project:none"));
         assert_eq!(
             lines.next(),
@@ -6988,7 +7112,7 @@ mod tests {
         // WOULD (with file/link bytes folded in).
         let bytes = collect_file_link_manifest_bytes(p, pkg, lpm_store::StoreVersion::from_env());
         let initial_hash = compute_install_hash_v3(pkg, &lock, &bytes);
-        write_install_hash(p, &initial_hash, lpm_linker::LinkerMode::Isolated).unwrap();
+        write_install_hash(p, &initial_hash, lpm_linker::LinkerMode::default()).unwrap();
         let _home = scoped_home_for(p);
 
         // Sanity: up-to-date right after install.
@@ -7485,7 +7609,7 @@ mod tests {
         let v1 = check_install_state_with_linker_integrity_and_dependency_engine(
             p,
             pkg_json,
-            lpm_linker::LinkerMode::Hoisted,
+            lpm_linker::LinkerMode::default(),
             ObjectIntegrityPolicy::Source,
             "none",
             lpm_store::StoreVersion::V1,
@@ -7493,7 +7617,7 @@ mod tests {
         let v2 = check_install_state_with_linker_integrity_and_dependency_engine(
             p,
             pkg_json,
-            lpm_linker::LinkerMode::Hoisted,
+            lpm_linker::LinkerMode::default(),
             ObjectIntegrityPolicy::Source,
             "none",
             lpm_store::StoreVersion::V2,
@@ -7501,7 +7625,7 @@ mod tests {
         let v3 = check_install_state_with_linker_integrity_and_dependency_engine(
             p,
             pkg_json,
-            lpm_linker::LinkerMode::Hoisted,
+            lpm_linker::LinkerMode::default(),
             ObjectIntegrityPolicy::Source,
             "none",
             lpm_store::StoreVersion::V3,
@@ -8497,5 +8621,110 @@ mod tests {
             owned_package_symlinks_broken(&nm),
             "intact relative workspace link containing `store` must not mask a dangling .lpm link"
         );
+    }
+
+    #[test]
+    fn legacy_install_hash_without_layout_epoch_invalidates_fast_and_slow_paths() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        let _home = scoped_home_for(p);
+        let pkg = r#"{"name":"app","dependencies":{"a":"^1.0.0"}}"#;
+        fs::write(p.join("package.json"), pkg).unwrap();
+        let lock = write_test_lockfile(p);
+        fs::create_dir_all(p.join("node_modules")).unwrap();
+
+        let platform = PlatformTuple::current();
+        let hash = compute_install_hash_v10(
+            pkg,
+            &lock,
+            &[],
+            lpm_linker::LinkerMode::Hoisted,
+            ObjectIntegrityPolicy::Source,
+            &platform,
+            InstallHashContext::default(),
+        );
+        write_install_hash(p, &hash, lpm_linker::LinkerMode::Hoisted).unwrap();
+        let hash_path = p.join(".lpm/install-hash");
+        let legacy: String = fs::read_to_string(&hash_path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("y:"))
+            .map(|line| match line {
+                "h:flat" => "h:fallback\n".to_string(),
+                other if other.starts_with("vs:flat:") => "vs:.:none\n".to_string(),
+                other => format!("{other}\n"),
+            })
+            .collect();
+        fs::write(&hash_path, legacy).unwrap();
+
+        let state = check_install_state_with_linker_integrity_and_dependency_engine(
+            p,
+            pkg,
+            lpm_linker::LinkerMode::Hoisted,
+            ObjectIntegrityPolicy::Source,
+            "none",
+            lpm_store::StoreVersion::V2,
+        );
+        assert!(
+            !state.up_to_date,
+            "legacy l:hoisted install-hash missing y:1/h:flat must invalidate"
+        );
+    }
+
+    #[test]
+    fn cleanup_stale_self_link_on_up_to_date_strips_manifest_and_restamps_install_hash() {
+        let dir = setup_up_to_date_project_v2();
+        let p = dir.path();
+        let _home = scoped_home_for(p);
+        let pkg_str = r#"{"name":"my-app","dependencies":{"a":"^1.0.0"}}"#;
+        fs::write(p.join("package.json"), pkg_str).unwrap();
+        let lock = write_test_lockfile(p);
+        let hash = compute_install_hash(pkg_str, &lock);
+        let pkg: lpm_workspace::PackageJson = serde_json::from_str(pkg_str).unwrap();
+
+        let nm = p.join("node_modules");
+        let store_pkg = nm.join(".lpm/a@1.0.0/node_modules/a");
+        fs::create_dir_all(&store_pkg).unwrap();
+        lpm_common::create_dir_symlink_or_junction(&store_pkg, &nm.join("a")).unwrap();
+        let stale_self = nm.join("my-app");
+        lpm_common::create_dir_symlink_or_junction(Path::new(".."), &stale_self).unwrap();
+
+        let mut root_entries = std::collections::BTreeSet::new();
+        root_entries.insert("a".to_string());
+        root_entries.insert("my-app".to_string());
+        let mut store_keys = std::collections::BTreeSet::new();
+        store_keys.insert("a@1.0.0".to_string());
+        lpm_linker::v2::ProjectOwnershipManifest {
+            schema_version: 1,
+            layout: "project-local-v2".to_string(),
+            linker_mode: "linked".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some(".".to_string()),
+            root_entries,
+            store_keys,
+        }
+        .write_atomic(p)
+        .unwrap();
+        write_install_hash(p, &hash, lpm_linker::LinkerMode::Linked).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cleanup_stale_self_link_on_up_to_date(p, &pkg);
+
+        assert!(stale_self.symlink_metadata().is_err());
+        let updated_manifest = lpm_linker::v2::ProjectOwnershipManifest::read_from(p).unwrap();
+        assert!(
+            !updated_manifest.root_entries.contains("my-app"),
+            "cleaned stale self-link must be stripped from .manifest.json root_entries"
+        );
+        let nm_mtime = fs::metadata(&nm).unwrap().modified().unwrap();
+        let hash_mtime = fs::metadata(p.join(".lpm/install-hash"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(
+            hash_mtime >= nm_mtime,
+            "install-hash mtime must be restamped so next run stays on O(1) fast lane"
+        );
+        assert!(check_install_state(p).up_to_date);
     }
 }

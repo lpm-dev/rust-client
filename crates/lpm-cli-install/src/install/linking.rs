@@ -667,12 +667,14 @@ pub(super) fn relink_bins_after_lifecycle_build(
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
-            lpm_linker::LinkerMode::Hoisted => lpm_linker::link_packages_hoisted(
-                project_dir,
-                &v1_targets,
-                false,
-                self_package_name,
-            )?,
+            lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
+                lpm_linker::link_packages_hoisted(
+                    project_dir,
+                    &v1_targets,
+                    false,
+                    self_package_name,
+                )?
+            }
             lpm_linker::LinkerMode::Isolated => {
                 lpm_linker::link_packages(project_dir, &v1_targets, false, self_package_name)?
             }
@@ -798,7 +800,7 @@ fn cached_public_hoist_patterns(policy_dir: &Path) -> Arc<PublicHoistPatterns> {
 pub(super) fn apply_pnpm_public_hoist_patterns_to_link_targets(
     policy_dir: &Path,
     link_targets: &mut [Arc<LinkTarget>],
-    package_name: Option<&str>,
+    _package_name: Option<&str>,
 ) {
     let raw_patterns = cached_public_hoist_patterns(policy_dir);
     if raw_patterns.0.is_empty() {
@@ -825,9 +827,6 @@ pub(super) fn apply_pnpm_public_hoist_patterns_to_link_targets(
     }
 
     let mut claimed: HashSet<&str> = HashSet::new();
-    if let Some(self_name) = package_name {
-        claimed.insert(self_name);
-    }
     for lt in link_targets.iter() {
         if let Some(names) = &lt.root_link_names {
             for name in names {
@@ -906,7 +905,8 @@ pub(super) fn link_v2_packages_with_patched_entries_sealed(
     require_locked_applied: bool,
 ) -> Result<(LinkResult, SealedV2PatchCounts), LpmError> {
     let allow_trust_local_store = true;
-    if current_patches.is_empty()
+    if linker_mode == lpm_linker::LinkerMode::Hoisted
+        || current_patches.is_empty()
         || !v2_targets
             .iter()
             .any(|t| t.target.patch_fingerprint.is_some())
@@ -1418,7 +1418,7 @@ pub(super) async fn run_online_link_phase(
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
-            lpm_linker::LinkerMode::Hoisted => {
+            lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
                 lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, package_name)?
             }
             lpm_linker::LinkerMode::Isolated => {
@@ -1577,7 +1577,7 @@ pub(super) async fn run_link_and_finish(
         })
         .collect::<Result<_, _>>()?;
     workspace::note_graph_linked_members(graph_linked_members);
-    if store_version.uses_virtual_store() {
+    if store_version.uses_virtual_store() && linker_mode != lpm_linker::LinkerMode::Hoisted {
         apply_pnpm_public_hoist_patterns_to_link_targets(
             project_dir,
             &mut link_targets,
@@ -1624,12 +1624,14 @@ pub(super) async fn run_link_and_finish(
     } else {
         let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
         match linker_mode {
-            lpm_linker::LinkerMode::Hoisted => lpm_linker::link_packages_hoisted(
-                project_dir,
-                &v1_targets,
-                force,
-                pkg.name.as_deref(),
-            )?,
+            lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
+                lpm_linker::link_packages_hoisted(
+                    project_dir,
+                    &v1_targets,
+                    force,
+                    pkg.name.as_deref(),
+                )?
+            }
             lpm_linker::LinkerMode::Isolated => {
                 lpm_linker::link_packages(project_dir, &v1_targets, force, pkg.name.as_deref())?
             }

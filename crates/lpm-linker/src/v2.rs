@@ -80,6 +80,7 @@ pub use bin_shims::{
     workspace_member_bins_ready, workspace_member_bins_recorded,
 };
 mod compat_island;
+pub mod flat_hoist;
 mod keymap;
 pub mod project_store;
 mod reconcile;
@@ -87,6 +88,12 @@ mod reconcile;
 use self::bin_shims::create_bin_links_v2;
 use self::compat_island::CompatibilityLinks;
 pub use self::compat_island::project_compatibility_bins_ready;
+pub use self::flat_hoist::{
+    HOISTED_V2_ID_FILENAME, HOISTED_V2_MANIFEST_FILENAME, HOISTED_V2_NM_ID_FILENAME,
+    HoistedV2Entry, HoistedV2Manifest, hoisted_v2_id_path, hoisted_v2_manifest_path,
+    hoisted_v2_nm_id_path, link_packages_flat_hoisted, read_hoisted_v2_generation_id,
+    refresh_flat_hoisted_bins, remove_hoisted_v2_state, workspace_members_reference_shared_store,
+};
 use self::keymap::derive_graph_keys;
 pub use self::keymap::{GraphKeyCache, KeyMap};
 pub use self::project_store::{
@@ -106,8 +113,7 @@ pub use self::project_store::{
 #[cfg(all(test, unix))]
 use self::reconcile::symlink_points_to;
 use self::reconcile::{
-    cleanup_v1_state, create_root_symlinks, create_self_ref, ensure_node_modules_dir_with_status,
-    ensure_real_dir,
+    cleanup_v1_state, create_root_symlinks, ensure_node_modules_dir_with_status, ensure_real_dir,
 };
 
 /// Cached immutable object flags forwarded from [`lpm_store::v2::ReusableObject`]
@@ -221,6 +227,10 @@ pub struct LinkPlanV2 {
     /// `augmented_targets`. Direct-into-final-dir staging is disabled for any
     /// key in this set so duplicate instances never race on `final_dir`.
     duplicate_graph_keys: HashSet<String>,
+    /// Top-level `node_modules/<slot>` names reserved for direct workspace
+    /// member links so flat hoisting nests conflicting transitive packages
+    /// instead of placing them at root where workspace linking overwrites them.
+    pub reserved_root_slots: HashSet<String>,
     /// Whether already-materialized entries inside `virtual_store_root` may be
     /// reused without restaging from `~/.lpm/store/v2/objects/<sri>/`.
     pub trust_existing_local_store: bool,
@@ -293,6 +303,14 @@ impl LinkPlanV2 {
     ) -> Self {
         self.pending_store_index = pending;
         self.has_external_store_index = true;
+        self
+    }
+
+    /// Reserve top-level `node_modules/<slot>` names (such as direct workspace
+    /// member links) so flat hoisting nests conflicting transitive packages
+    /// instead of placing them at root.
+    pub fn with_reserved_root_slots(mut self, slots: HashSet<String>) -> Self {
+        self.reserved_root_slots = slots;
         self
     }
 
@@ -549,6 +567,14 @@ pub fn link_packages_v2_with_plan(
     store: &Store,
     self_package_name: Option<&str>,
 ) -> Result<LinkResult, LpmError> {
+    if plan.linker_mode == LinkerMode::Hoisted {
+        return flat_hoist::link_packages_flat_hoisted(
+            project_dir,
+            &plan,
+            store,
+            self_package_name,
+        );
+    }
     let augmented_slice = &plan.augmented_targets[..];
 
     // Materialize link entries in parallel for installs above the
@@ -702,6 +728,9 @@ pub fn finalize_existing_link_entries_with_plan(
     store: &Store,
     self_package_name: Option<&str>,
 ) -> Result<LinkResult, LpmError> {
+    if plan.linker_mode == LinkerMode::Hoisted {
+        return flat_hoist::refresh_flat_hoisted_bins(project_dir, plan, self_package_name);
+    }
     let materialized = existing_link_entry_packages(plan, store)?;
     let skipped = plan.augmented_targets.len();
     let finalize = link_v2_finalize_inner(project_dir, plan, store, self_package_name, true, true)?;
@@ -869,25 +898,33 @@ fn link_v2_prepare_inner(
     let platform = PlatformTuple::current();
     let linker_tag = match linker_mode {
         LinkerMode::Isolated => LinkerModeTag::Isolated,
-        LinkerMode::Hoisted => LinkerModeTag::Hoisted,
+        LinkerMode::Linked | LinkerMode::Hoisted => LinkerModeTag::Hoisted,
     };
     let augmented_targets: Vec<Arc<V2Target>> =
         augmented_targets.into_iter().map(Arc::new).collect();
-    let key_map = derive_graph_keys(&augmented_targets, &platform, linker_tag, graph_key_cache)?;
+    let (key_map, duplicate_graph_keys) = if linker_mode == LinkerMode::Hoisted {
+        // Flat hoisted mode materializes physical directories directly from CAS
+        // objects and does not use virtual-store graph keys.
+        (KeyMap::default(), HashSet::new())
+    } else {
+        let key_map =
+            derive_graph_keys(&augmented_targets, &platform, linker_tag, graph_key_cache)?;
+        let mut seen_keys: HashSet<&str> = HashSet::with_capacity(augmented_targets.len());
+        let mut duplicate_graph_keys: HashSet<String> = HashSet::new();
+        for v2t in &augmented_targets {
+            if let Some(key) = key_map.get_for(v2t)
+                && !seen_keys.insert(key.dir_name())
+            {
+                duplicate_graph_keys.insert(key.dir_name().to_owned());
+            }
+        }
+        (key_map, duplicate_graph_keys)
+    };
     let meta_platform = Arc::new(LinkMetaPlatform {
         os: platform.os.clone(),
         cpu: platform.cpu.clone(),
         libc: platform.libc.clone(),
     });
-    let mut seen_keys: HashSet<&str> = HashSet::with_capacity(augmented_targets.len());
-    let mut duplicate_graph_keys: HashSet<String> = HashSet::new();
-    for v2t in &augmented_targets {
-        if let Some(key) = key_map.get_for(v2t)
-            && !seen_keys.insert(key.dir_name())
-        {
-            duplicate_graph_keys.insert(key.dir_name().to_owned());
-        }
-    }
     let (virtual_store_root, is_shared_workspace_store) =
         project_store::resolve_virtual_store_root(project_dir);
     Ok(LinkPlanV2 {
@@ -902,6 +939,7 @@ fn link_v2_prepare_inner(
         strict_hoist: false,
         virtual_store_ready: std::sync::Mutex::new(None),
         duplicate_graph_keys,
+        reserved_root_slots: HashSet::new(),
         trust_existing_local_store: true,
         defer_store_pruning: false,
         defer_script_detach: false,
@@ -1192,6 +1230,9 @@ pub fn refresh_links_after_package_mutation(
     plan: &LinkPlanV2,
     store: &Store,
 ) -> Result<usize, LpmError> {
+    if plan.linker_mode == LinkerMode::Hoisted {
+        return Ok(flat_hoist::refresh_flat_hoisted_bins(project_dir, plan, None)?.bin_linked);
+    }
     let empty_compat = CompatibilityLinks::default();
     create_root_symlinks(
         project_dir,
@@ -1234,6 +1275,11 @@ pub fn refresh_links_after_mutated_packages(
 ) -> Result<Option<usize>, LpmError> {
     if mutated_package_dirs.is_empty() {
         return Ok(None);
+    }
+    if plan.linker_mode == LinkerMode::Hoisted {
+        return Ok(Some(
+            flat_hoist::refresh_flat_hoisted_bins(project_dir, plan, None)?.bin_linked,
+        ));
     }
 
     let links_root = plan.virtual_store_root.as_path();
@@ -1447,34 +1493,30 @@ fn link_v2_finalize_inner(
         store.flush_warm_link_index();
     }
 
-    let self_referenced = if let Some(self_name) = self_package_name {
-        let claimed = augmented_slice.iter().any(|v2t| {
+    let self_is_declared = self_package_name.is_some_and(|self_name| {
+        augmented_slice.iter().any(|v2t| {
             reconcile::root_link_names(&v2t.target)
                 .iter()
                 .any(|name| name == self_name)
-        });
-        create_self_ref(project_dir, self_name, claimed)?
-    } else {
-        false
-    };
-
-    let owned_self_name = self_package_name.filter(|name| {
-        self_referenced
-            || project_dir
-                .join("node_modules")
-                .join(name)
-                .symlink_metadata()
-                .is_ok_and(|meta| lpm_common::is_symlink_or_junction(&meta))
+        }) || crate::validation::manifest_declares_dependency(project_dir, self_name)
     });
+    let _ = crate::validation::cleanup_stale_self_link(
+        project_dir,
+        self_package_name,
+        self_is_declared,
+    )?;
+
     project_store::write_project_ownership_manifest(
         project_dir,
         &plan.virtual_store_root,
         augmented_slice,
         &plan.key_map,
-        owned_self_name,
         plan.linker_mode,
         plan.strict_hoist,
     )?;
+
+    // Remove flat hoisted metadata when converging back to a virtual-store layout.
+    flat_hoist::remove_hoisted_v2_state(project_dir)?;
 
     if plan.is_shared_workspace_store && !plan.defer_store_pruning {
         let _ = project_store::prune_orphaned_local_store_entries(
@@ -1486,7 +1528,7 @@ fn link_v2_finalize_inner(
     Ok(LinkV2FinalizeResult {
         symlinked,
         bin_count,
-        self_referenced,
+        self_referenced: false,
         reconcile_ms,
         root_symlinks_ms,
         compatibility_ms,

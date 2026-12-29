@@ -1649,12 +1649,18 @@ pub(super) async fn run_online_fetch_phase(
     // `link_packages` path.
     let serial_link = defer_link_for_peer_validation
         || !current_patches.is_empty()
+        || linker_mode == lpm_linker::LinkerMode::Hoisted
         || std::env::var("LPM_SERIAL_LINK").is_ok_and(|v| v == "1");
     let v2_mode = store_v2_handle.is_some();
-    let strict_hoist =
-        crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir);
-    let isolate_for_strict_hoist =
-        crate::linker_config::member_strict_hoist_differs_from_workspace_root(
+    let strict_hoist = match linker_mode {
+        lpm_linker::LinkerMode::Isolated => true,
+        lpm_linker::LinkerMode::Hoisted => false,
+        lpm_linker::LinkerMode::Linked => {
+            crate::linker_config::resolve_effective_strict_hoist_for_project(project_dir)
+        }
+    };
+    let isolate_for_strict_hoist = linker_mode == lpm_linker::LinkerMode::Hoisted
+        || crate::linker_config::member_strict_hoist_differs_from_workspace_root(
             project_dir,
             strict_hoist,
             global_config,
@@ -1761,7 +1767,7 @@ pub(super) async fn run_online_fetch_phase(
         })
         .collect::<Result<_, _>>()?;
     workspace::note_graph_linked_members(graph_linked_members);
-    if store_v2_handle.is_some() {
+    if store_v2_handle.is_some() && linker_mode != lpm_linker::LinkerMode::Hoisted {
         super::linking::apply_pnpm_public_hoist_patterns_to_link_targets(
             policy_project_dir,
             &mut link_targets[..original_link_target_len],

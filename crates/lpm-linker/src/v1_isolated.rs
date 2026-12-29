@@ -11,8 +11,7 @@ use crate::types::{
 };
 use crate::validation::{
     ensure_child_dir, ensure_project_node_modules_dir, filter_node_modules_entry_name,
-    is_safe_node_modules_entry_name, is_valid_self_ref_name, validate_bin_name,
-    validate_bin_target,
+    is_safe_node_modules_entry_name, validate_bin_name, validate_bin_target,
 };
 use lpm_common::{LpmError, is_symlink_or_junction, remove_path_entry};
 use rayon::prelude::*;
@@ -284,7 +283,8 @@ pub fn cleanup_stale_entries(project_dir: &Path, packages: &[LinkTarget]) -> Res
                         if !is_link {
                             continue;
                         }
-                        let stale = !direct_names.contains(scoped_name.as_str());
+                        let stale = !direct_names.contains(scoped_name.as_str())
+                            && crate::v2::is_lpm_managed_symlink(&se_path, None);
                         let legacy_shape = is_legacy_wrapper_symlink_target(&se_path);
                         if stale || legacy_shape {
                             let _ = remove_path_entry(&se_path);
@@ -307,9 +307,14 @@ pub fn cleanup_stale_entries(project_dir: &Path, packages: &[LinkTarget]) -> Res
             if !is_link {
                 continue;
             }
-            let stale = !direct_names.contains(full_name.as_str());
+            let symlinked_scope_parent = full_name.starts_with('@')
+                && direct_names
+                    .iter()
+                    .any(|direct| direct.starts_with(&format!("{full_name}/")));
+            let stale = !direct_names.contains(full_name.as_str())
+                && crate::v2::is_lpm_managed_symlink(&entry_path, None);
             let legacy_shape = is_legacy_wrapper_symlink_target(&entry_path);
-            if stale || legacy_shape {
+            if symlinked_scope_parent || stale || legacy_shape {
                 let _ = remove_path_entry(&entry_path);
                 tracing::debug!(
                     "incremental: removed {} root symlink {full_name}",
@@ -746,49 +751,27 @@ pub fn link_finalize(
         })
         .try_reduce(|| 0usize, |a, b| Ok(a + b))?;
 
-    // Stage 3.5: self-reference — package can require("itself").
-    let mut self_referenced = false;
-    let mut self_ref_count = 0;
-    if let Some(self_name) = self_package_name {
-        if !is_valid_self_ref_name(self_name) {
-            tracing::warn!(
-                "skipping self-reference for invalid package name: {}",
-                self_name
-            );
-        } else {
-            let self_link = node_modules.join(self_name);
-            if !self_link.exists() && self_link.symlink_metadata().is_err() {
-                // Handle scoped packages: create @scope/ directory first
-                if self_name.starts_with('@')
-                    && let Some(scope_dir) = self_link.parent()
-                {
-                    ensure_child_dir(scope_dir, "self-reference scope")?;
-                }
-                // Symlink node_modules/{name} → project root
-                // For scoped packages, we need to go up one extra level
-                let depth = self_name.matches('/').count();
-                let mut target = PathBuf::new();
-                for _ in 0..depth {
-                    target.push("..");
-                }
-                target.push(".."); // up from node_modules/
-                create_symlink_or_junction(&target, &self_link)?;
-                self_referenced = true;
-                self_ref_count = 1;
-            }
-        }
-    }
+    // Clean up any legacy project self-link; never create a new one.
+    let self_is_declared = self_package_name.is_some_and(|self_name| {
+        packages
+            .iter()
+            .any(|pkg| match (&pkg.root_link_names, pkg.is_direct) {
+                (Some(names), _) => names.iter().any(|n| n == self_name),
+                (None, true) => pkg.name == self_name,
+                (None, false) => false,
+            })
+            || crate::validation::manifest_declares_dependency(project_dir, self_name)
+    });
+    let _ = crate::validation::cleanup_stale_self_link(
+        project_dir,
+        self_package_name,
+        self_is_declared,
+    )?;
 
     // Stage 4: node_modules/.bin/ entries.
     let bin_count = create_bin_links(&node_modules, &lpm_dir, packages)?;
 
     // Hoisted-symmetry — deferred inactive-mode state prune.
-    //
-    // We only prune `<project>/.lpm/hoisted/` once isolated linking
-    // has completed every fallible step (Stage 3 root symlinks +
-    // Stage 3.5 self-ref + Stage 4 bin links). If anything above
-    // returned `Err`, the user keeps both layouts' state on disk and
-    // can recover by re-running install. Best-effort wipe.
     let stale_hoisted = layout.hoisted_root();
     if stale_hoisted.exists() {
         let _ = std::fs::remove_dir_all(&stale_hoisted);
@@ -799,9 +782,9 @@ pub fn link_finalize(
     }
 
     Ok(FinalizeResult {
-        symlinks_created: root_link_count + self_ref_count,
+        symlinks_created: root_link_count,
         bin_count,
-        self_referenced,
+        self_referenced: false,
     })
 }
 
@@ -836,7 +819,7 @@ pub fn link_workspace_member(
     // escape `node_modules_dir/` via path traversal in the package name.
     // Mirrors the existing `is_valid_self_ref_name` check used by the
     // self-reference symlink creation in `link_packages`.
-    if !is_valid_self_ref_name(package_name) {
+    if !is_safe_node_modules_entry_name(package_name) {
         return Err(LpmError::Workspace(format!(
             "refusing to link workspace member with unsafe name: {package_name:?}"
         )));

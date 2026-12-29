@@ -1066,6 +1066,10 @@ pub(super) async fn run_install_freshness_phase(
         && (input.policy_extension_configs.is_empty() || fast_path_policy_extension_stats.is_some())
     {
         let request_client = UpToDateRequestClient::new(input.client, route_table.as_ref());
+        crate::install_state::cleanup_stale_self_link_on_up_to_date(
+            input.project_dir,
+            input.package,
+        );
         let mut warnings =
             verify_lpm_install_access(&request_client, fast_path_packages, input.json_output)
                 .await?;

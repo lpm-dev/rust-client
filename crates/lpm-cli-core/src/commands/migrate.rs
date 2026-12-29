@@ -366,6 +366,7 @@ async fn migrate_and_install(
     let audit_config_plan = super::migrate_audit_config::build_plan(&pkg);
     let package_extensions_plan =
         super::migrate_package_extensions::build_plan(&pkg, workspace_root_pkg);
+    let linker_plan = super::migrate_linker::build_plan(&pkg, cwd);
     let workspace_member_pairs: Vec<(String, std::path::PathBuf)> = workspace
         .as_ref()
         .map(|ws| {
@@ -446,9 +447,12 @@ async fn migrate_and_install(
         ));
     }
 
-    if !json && !turbo_plan.warnings.is_empty() {
+    if !json && (!turbo_plan.warnings.is_empty() || !linker_plan.warnings.is_empty()) {
         eprintln!();
         for warning in &turbo_plan.warnings {
+            install_ui::warn_untrusted(warning);
+        }
+        for warning in &linker_plan.warnings {
             install_ui::warn_untrusted(warning);
         }
     }
@@ -464,7 +468,7 @@ async fn migrate_and_install(
                 "package_count": result.package_count,
                 "integrity_count": result.integrity_count,
                 "skipped_count": result.skipped.len(),
-                "warning_count": result.warnings.len() + turbo_plan.warnings.len(),
+                "warning_count": result.warnings.len() + turbo_plan.warnings.len() + linker_plan.warnings.len(),
                 "workspace_members": result.workspace_members,
                 "registry_changes": registry_changes_json(&registry_changes),
                 "pnpm_overrides_to_translate": overrides_plan.to_apply.len(),
@@ -475,6 +479,12 @@ async fn migrate_and_install(
                 "pnpm_audit_ignores_to_translate": audit_config_plan.ids_to_apply.len(),
                 "pnpm_package_extensions_to_translate": package_extensions_plan.to_apply.len(),
             });
+            if let Some(linker) = linker_plan.linker_to_apply {
+                output["pnpm_linker_to_translate"] = serde_json::json!(linker);
+            }
+            if !linker_plan.warnings.is_empty() {
+                output["linker_warnings"] = serde_json::json!(linker_plan.warnings);
+            }
             if turbo_plan.has_entries() || !turbo_plan.warnings.is_empty() {
                 output["turbo_tasks_to_translate"] = serde_json::json!(turbo_plan.task_count());
                 if !turbo_plan.warnings.is_empty() {
@@ -545,6 +555,13 @@ async fn migrate_and_install(
                     if n == 1 { "y" } else { "ies" },
                 );
             }
+            if let Some(linker) = linker_plan.linker_to_apply {
+                eprintln!(
+                    "  {} `nodeLinker` from {} would be translated to `lpm.linker = \"{linker}\"`",
+                    "dry-run".cyan().bold(),
+                    linker_plan.source_label.unwrap_or("pnpm config"),
+                );
+            }
             if turbo_plan.has_entries() {
                 let n = turbo_plan.task_count();
                 let files = turbo_plan.files_to_write.len();
@@ -593,6 +610,7 @@ async fn migrate_and_install(
         || peer_rules_plan.has_entries()
         || audit_config_plan.has_entries()
         || package_extensions_plan.has_entries()
+        || linker_plan.has_entries()
     {
         backup_paths.push(&pkg_json_path);
     }
@@ -632,6 +650,7 @@ async fn migrate_and_install(
             || peer_rules_plan.has_entries()
             || audit_config_plan.has_entries()
             || package_extensions_plan.has_entries()
+            || linker_plan.has_entries()
         {
             if let Err(e) = apply_package_json_translations(
                 &pkg_json_path,
@@ -640,6 +659,7 @@ async fn migrate_and_install(
                 &peer_rules_plan,
                 &audit_config_plan,
                 &package_extensions_plan,
+                &linker_plan,
             ) {
                 render_migration_failure_with_rollback(&e, &mut migration_backup);
                 return Err(e);
@@ -687,6 +707,12 @@ async fn migrate_and_install(
                     install_ui::done_untrusted(&format!(
                         "Translated {n} `pnpm.packageExtensions` entr{} -> `lpm.packageExtensions`",
                         if n == 1 { "y" } else { "ies" },
+                    ));
+                }
+                if let Some(linker) = linker_plan.linker_to_apply {
+                    install_ui::done_untrusted(&format!(
+                        "Translated `nodeLinker` ({}) -> `lpm.linker = \"{linker}\"`",
+                        linker_plan.source_label.unwrap_or("pnpm config"),
                     ));
                 }
             }
@@ -1500,6 +1526,7 @@ fn apply_package_json_translations(
     peer_rules_plan: &super::migrate_peer_rules::PnpmPeerRulesPlan,
     audit_config_plan: &super::migrate_audit_config::PnpmAuditConfigPlan,
     package_extensions_plan: &super::migrate_package_extensions::PnpmPackageExtensionsPlan,
+    linker_plan: &super::migrate_linker::PnpmLinkerPlan,
 ) -> Result<(), LpmError> {
     let raw = lpm_common::read_text_file_capped(pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
         .map_err(|e| {
@@ -1522,6 +1549,19 @@ fn apply_package_json_translations(
     }
     if package_extensions_plan.has_entries() {
         apply_package_extensions_into_value(&mut value, package_extensions_plan)?;
+    }
+    if let Some(linker) = linker_plan.linker_to_apply {
+        let lpm_obj = value
+            .as_object_mut()
+            .ok_or_else(|| LpmError::Migrate("package.json root is not an object".into()))?
+            .entry("lpm".to_string())
+            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| LpmError::Migrate("package.json `lpm` is not an object".into()))?;
+        lpm_obj.insert(
+            "linker".to_string(),
+            serde_json::Value::String(linker.to_string()),
+        );
     }
 
     let mut output = serde_json::to_string_pretty(&value)

@@ -320,6 +320,120 @@ pub(super) fn create_bin_links_v2(
     emit_bin_specs(&bin_dir, &project_node_modules, specs)
 }
 
+/// `.bin/` shim creation for the flat `hoisted` layout.
+///
+/// Reads each depth-1 package's `package.json` directly from
+/// `<project>/node_modules/<slot>/package.json` and emits relative shims
+/// pointing directly to `../<slot>/<bin>` (zero `.lpm/` paths). Direct root
+/// dependencies (`target.is_direct`) claim `.bin/<cmd>` names before hoisted
+/// transitives so a transitive dependency can never shadow a direct dep's bin.
+pub(super) fn create_bin_links_flat_hoisted(
+    project_dir: &Path,
+    top_level_slots: &[(&str, &V2Target)],
+) -> Result<usize, LpmError> {
+    let project_node_modules = project_dir.join("node_modules");
+    let bin_dir = project_node_modules.join(".bin");
+
+    let mut pkg_json_path = PathBuf::with_capacity(256);
+    let mut bin_target = PathBuf::with_capacity(256);
+    let mut specs = Vec::with_capacity(top_level_slots.len());
+    let mut claimed_cmds: HashSet<String> = HashSet::new();
+
+    // Only direct dependencies expose root `node_modules/.bin/` shims, matching
+    // virtual-store and v1 semantics; dependency lifecycle scripts resolve their
+    // own declared transitive binaries via `LifecycleTools`.
+    for &(slot, v2t) in top_level_slots {
+        if !v2t.target.is_direct {
+            continue;
+        }
+        let pkg_dir = project_node_modules.join(slot);
+        pkg_json_path.clear();
+        pkg_json_path.push(&pkg_dir);
+        pkg_json_path.push("package.json");
+
+        let content = match lpm_common::read_file_capped(
+            &pkg_json_path,
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        ) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
+            continue;
+        }
+        let entries = match lpm_workspace::parse_bin_entries_for_dir(
+            &pkg_dir,
+            &content,
+            &v2t.target.name,
+        ) {
+            Ok((_, entries)) => entries,
+            Err(e) => {
+                tracing::debug!(
+                    "flat hoisted linker: skipping bin links for {}: failed to parse package.json: {e}",
+                    v2t.target.name
+                );
+                continue;
+            }
+        };
+        if entries.is_empty() {
+            continue;
+        }
+
+        for (cmd_name, bin_rel_path) in entries {
+            if let Err(reason) = validate_bin_name(&cmd_name, &v2t.target.name) {
+                tracing::warn!(
+                    "flat hoisted linker: rejecting bin \"{cmd_name}\" from {}: {reason}",
+                    v2t.target.name
+                );
+                continue;
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            let claim_key = cmd_name.to_ascii_lowercase();
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            let claim_key = cmd_name.clone();
+            if claimed_cmds.contains(&claim_key) {
+                continue;
+            }
+            if let Err(reason) = validate_bin_target_confined(&pkg_dir, &bin_rel_path) {
+                tracing::warn!(
+                    "flat hoisted linker: rejecting bin {cmd_name} from {}: {reason}",
+                    v2t.target.name
+                );
+                continue;
+            }
+            bin_target.clear();
+            bin_target.push(&pkg_dir);
+            bin_target.push(&bin_rel_path);
+            #[cfg(unix)]
+            let unix_invocation = match unix_bin_invocation(&bin_target) {
+                Ok(invocation) => invocation,
+                Err(error) => {
+                    tracing::warn!(
+                        "flat hoisted linker: skipping bin {cmd_name} from {}: {error}",
+                        v2t.target.name
+                    );
+                    continue;
+                }
+            };
+            claimed_cmds.insert(claim_key);
+            specs.push(BinLinkSpec {
+                cmd_name,
+                target: bin_target.clone(),
+                needs_project_node_path: false,
+                #[cfg(unix)]
+                unix_invocation,
+            });
+        }
+    }
+
+    if specs.is_empty() {
+        clear_bin_dir(project_dir)?;
+        return Ok(0);
+    }
+
+    emit_bin_specs(&bin_dir, &project_node_modules, specs)
+}
+
 fn emit_bin_specs(
     bin_dir: &Path,
     project_node_modules: &Path,

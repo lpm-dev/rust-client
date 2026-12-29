@@ -3166,7 +3166,7 @@ fn config_set_rejects_invalid_known_values_without_mutation() {
         ("audit-after-install", "maybe"),
         ("force-security-floor", "maybe"),
         ("triage-advisor", "unknown"),
-        ("linker", "flat"),
+        ("linker", "pnp"),
         ("script-read-allow", "/tmp/read"),
         ("max-sandbox-write-roots", "/tmp/bound"),
     ];

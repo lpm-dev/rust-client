@@ -255,8 +255,18 @@ impl<'a> LayoutPaths<'a> {
         self.project_dir.join(".lpm").join("hoisted")
     }
 
+    /// `<project>/.lpm/hoisted-v2.json` — incremental manifest for the v2
+    /// flat hoisted layout. Intentionally a file directly under `.lpm/`
+    /// rather than under `.lpm/hoisted/` so it never triggers legacy v1→v2
+    /// migration wipes.
+    pub fn hoisted_v2_manifest_path(&self) -> PathBuf {
+        self.project_dir
+            .join(".lpm")
+            .join(crate::v2::flat_hoist::HOISTED_V2_MANIFEST_FILENAME)
+    }
+
     /// `<project>/.lpm/hoisted/metadata.json` — incremental state for
-    /// hoisted mode. Written by [`crate::link_packages_hoisted`].
+    /// legacy v1 hoisted mode. Written by [`crate::link_packages_hoisted`].
     pub fn hoisted_metadata_path(&self) -> PathBuf {
         self.hoisted_root().join("metadata.json")
     }
@@ -398,43 +408,45 @@ impl<'a> LayoutPaths<'a> {
         }
 
         let isolated_present = dir_is_nonempty(&self.isolated_wrapper_root());
-        let hoisted_present = self.hoisted_metadata_path().exists();
+        let hoisted_v1_present = self.hoisted_metadata_path().exists();
+        let hoisted_v2_present = self.hoisted_v2_manifest_path().is_file()
+            && nm.join(crate::v2::HOISTED_V2_NM_ID_FILENAME).is_file();
+        let hoisted_present = hoisted_v1_present || hoisted_v2_present;
+        let local_lpm = nm.join(".lpm");
+        let shared_lpm_kept_for_linked_members = hoisted_v2_present
+            && !isolated_present
+            && !hoisted_v1_present
+            && local_lpm.is_dir()
+            && crate::v2::workspace_members_reference_shared_store(self.project_dir, &local_lpm);
+        let virtual_manifest_present =
+            !shared_lpm_kept_for_linked_members && local_lpm.join(".manifest.json").is_file();
+        let virtual_present = virtual_manifest_present
+            || links_roots
+                .iter()
+                .any(|links_root| self.is_v2_install(links_root));
 
-        match (isolated_present, hoisted_present) {
-            (true, true) => {
+        match (isolated_present, hoisted_present, virtual_present) {
+            (true, true, _) | (_, true, true) | (true, false, true) => {
                 return InstallHealth::Healthy {
                     layout: LinkerLayout::Mixed,
                 };
             }
-            (true, false) => {
+            (true, false, false) => {
                 return InstallHealth::Healthy {
                     layout: LinkerLayout::Isolated,
                 };
             }
-            (false, true) => {
+            (false, true, false) => {
                 return InstallHealth::Healthy {
                     layout: LinkerLayout::Hoisted,
                 };
             }
-            (false, false) => {}
-        }
-
-        // Recognize the project-local virtual store (`node_modules/.lpm/.manifest.json`).
-        if nm.join(".lpm").join(".manifest.json").is_file() {
-            return InstallHealth::Healthy {
-                layout: LinkerLayout::Virtual,
-            };
-        }
-
-        // Neither v1 marker is populated. Probe for v2 shape if the
-        // caller supplied the virtual-store links root.
-        if links_roots
-            .iter()
-            .any(|links_root| self.is_v2_install(links_root))
-        {
-            return InstallHealth::Healthy {
-                layout: LinkerLayout::Virtual,
-            };
+            (false, false, true) => {
+                return InstallHealth::Healthy {
+                    layout: LinkerLayout::Virtual,
+                };
+            }
+            (false, false, false) => {}
         }
 
         InstallHealth::NodeModulesPresentButNoStore

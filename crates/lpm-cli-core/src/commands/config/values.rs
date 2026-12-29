@@ -222,7 +222,7 @@ pub(super) fn validate_scalar(key: &str, value: &str) -> Result<(), LpmError> {
         "workspace-concurrency" => {
             crate::workspace_concurrency_config::parse_workspace_concurrency(value).is_ok()
         }
-        "linker" => matches!(value, "hoisted" | "isolated"),
+        "linker" => matches!(value, "linked" | "isolated" | "hoisted" | "flat"),
         "key-storage" => lpm_common::key_storage::KeyStorageMode::parse(value).is_ok(),
         "triage-advisor" => super::TRIAGE_ADVISOR_VALUES.contains(&value),
         _ => true,

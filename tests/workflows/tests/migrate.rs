@@ -1456,3 +1456,103 @@ async fn migrate_preserves_locked_versions_that_satisfy_manifest_ranges() {
         "migrate must preserve locked 1.0.0 instead of upgrading to 1.2.0"
     );
 }
+
+#[test]
+fn migrate_pnpm_workspace_yaml_node_linker_persists_lpm_linker() {
+    let project = TempProject::from_fixture("migrate-pnpm");
+    project.write_file("pnpm-workspace.yaml", "nodeLinker: hoisted\n");
+
+    let out = lpm(&project)
+        .args([
+            "migrate",
+            "--no-install",
+            "--force",
+            "--no-npmrc",
+            "--no-ci",
+        ])
+        .output()
+        .expect("run lpm migrate with pnpm-workspace.yaml nodeLinker");
+    assert!(
+        out.status.success(),
+        "lpm migrate failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+
+    let pkg: serde_json::Value =
+        serde_json::from_str(&project.read_file("package.json")).expect("parse package.json");
+    assert_eq!(
+        pkg["lpm"]["linker"],
+        serde_json::json!("hoisted"),
+        "migrate must persist pnpm-workspace.yaml nodeLinker: hoisted to package.json > lpm.linker"
+    );
+}
+
+#[test]
+fn migrate_dry_run_json_reports_pnpm_linker_translation_and_warnings() {
+    let hoisted_project = TempProject::from_fixture("migrate-pnpm");
+    hoisted_project.write_file("pnpm-workspace.yaml", "nodeLinker: hoisted\n");
+    let hoisted_out = lpm(&hoisted_project)
+        .args([
+            "migrate",
+            "--dry-run",
+            "--no-install",
+            "--force",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run migrate --dry-run --json for hoisted");
+    assert!(
+        hoisted_out.status.success(),
+        "migrate --dry-run --json failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&hoisted_out.stdout),
+        String::from_utf8_lossy(&hoisted_out.stderr),
+    );
+    let hoisted_json: serde_json::Value =
+        serde_json::from_slice(&hoisted_out.stdout).expect("valid hoisted dry-run JSON");
+    assert_eq!(
+        hoisted_json["pnpm_linker_to_translate"],
+        serde_json::json!("hoisted")
+    );
+    assert!(hoisted_json.get("linker_warnings").is_none());
+
+    let pnp_project = TempProject::from_fixture("migrate-pnpm");
+    pnp_project.write_file("pnpm-workspace.yaml", "nodeLinker: pnp\n");
+    let pnp_out = lpm(&pnp_project)
+        .args([
+            "migrate",
+            "--dry-run",
+            "--no-install",
+            "--force",
+            "--no-npmrc",
+            "--no-ci",
+            "--json",
+        ])
+        .output()
+        .expect("run migrate --dry-run --json for pnp");
+    assert!(
+        pnp_out.status.success(),
+        "migrate --dry-run --json (pnp) failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&pnp_out.stdout),
+        String::from_utf8_lossy(&pnp_out.stderr),
+    );
+    let pnp_json: serde_json::Value =
+        serde_json::from_slice(&pnp_out.stdout).expect("valid pnp dry-run JSON");
+    assert!(pnp_json.get("pnpm_linker_to_translate").is_none());
+    assert!(
+        pnp_json["linker_warnings"]
+            .as_array()
+            .is_some_and(|w| w.len() == 1 && w[0].as_str().unwrap_or("").contains("pnp")),
+        "expected pnp warning in linker_warnings: {pnp_json:#}"
+    );
+
+    insta::assert_json_snapshot!(
+        "migrate_dry_run_pnpm_linker_json_contract",
+        serde_json::json!({
+            "hoisted": hoisted_json,
+            "pnp": pnp_json,
+        })
+    );
+}

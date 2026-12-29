@@ -291,7 +291,7 @@ expression: snapshot
     },
     {
       "key": "linker",
-      "value": "hoisted",
+      "value": "linked",
       "source": "built-in default",
       "group": "Installation"
     },

@@ -868,11 +868,15 @@ pub(super) fn package_build_layers<'a>(
         return vec![packages];
     }
 
-    let selected_by_instance = packages
-        .iter()
-        .enumerate()
-        .filter_map(|(index, package)| package.instance_id.map(|id| (id, index)))
-        .collect::<HashMap<_, _>>();
+    // Retain ALL physical copies per instance ID so multi-location flat-hoisted
+    // copies all participate in topological dependency ordering.
+    let mut selected_by_instance: HashMap<lpm_common::PackageInstanceId, Vec<usize>> =
+        HashMap::new();
+    for (index, package) in packages.iter().enumerate() {
+        if let Some(id) = package.instance_id {
+            selected_by_instance.entry(id).or_default().push(index);
+        }
+    }
     let locked_by_instance = lockfile
         .packages
         .iter()
@@ -919,18 +923,18 @@ pub(super) fn package_build_layers<'a>(
     > = HashMap::new();
     if !selected_by_instance.is_empty() {
         for (&source_id, locked) in &locked_by_instance {
-            let source_selected = selected_by_instance.get(&source_id).copied();
+            let source_selected = selected_by_instance.get(&source_id);
             for target_id in locked
                 .dependency_targets
                 .values()
                 .chain(locked.peer_targets.values())
                 .copied()
             {
-                if let Some(consumer_index) = source_selected {
+                if let Some(consumer_indices) = source_selected {
                     selected_consumers_by_target_instance
                         .entry(target_id)
                         .or_default()
-                        .push(consumer_index);
+                        .extend(consumer_indices.iter().copied());
                 } else {
                     non_selected_reverse_instance
                         .entry(target_id)
@@ -942,14 +946,16 @@ pub(super) fn package_build_layers<'a>(
 
         let mut visited_non_selected = HashSet::new();
         let mut stack = Vec::new();
-        for (&dep_id, &dependency_index) in &selected_by_instance {
+        for (&dep_id, dependency_indices) in &selected_by_instance {
             if let Some(direct_consumers) = selected_consumers_by_target_instance.get(&dep_id) {
-                for &consumer_index in direct_consumers {
-                    if dependency_index != consumer_index
-                        && edges.insert((dependency_index, consumer_index))
-                    {
-                        in_degree[consumer_index] += 1;
-                        dependents[dependency_index].push(consumer_index);
+                for &dependency_index in dependency_indices {
+                    for &consumer_index in direct_consumers {
+                        if dependency_index != consumer_index
+                            && edges.insert((dependency_index, consumer_index))
+                        {
+                            in_degree[consumer_index] += 1;
+                            dependents[dependency_index].push(consumer_index);
+                        }
                     }
                 }
             }
@@ -965,17 +971,43 @@ pub(super) fn package_build_layers<'a>(
                 }
                 if let Some(consumers) = selected_consumers_by_target_instance.get(&intermediate_id)
                 {
-                    for &consumer_index in consumers {
-                        if dependency_index != consumer_index
-                            && edges.insert((dependency_index, consumer_index))
-                        {
-                            in_degree[consumer_index] += 1;
-                            dependents[dependency_index].push(consumer_index);
+                    for &dependency_index in dependency_indices {
+                        for &consumer_index in consumers {
+                            if dependency_index != consumer_index
+                                && edges.insert((dependency_index, consumer_index))
+                            {
+                                in_degree[consumer_index] += 1;
+                                dependents[dependency_index].push(consumer_index);
+                            }
                         }
                     }
                 }
                 if let Some(parents) = non_selected_reverse_instance.get(&intermediate_id) {
                     stack.extend(parents.iter().copied());
+                }
+            }
+        }
+    }
+
+    // Order any nested package directory strictly BEFORE any outer package
+    // directory that contains it in O(N * depth) so parallel rebuild layers
+    // never race pristine restoration on an outer directory while a nested
+    // script runs.
+    let mut indices_by_dir: HashMap<&Path, Vec<usize>> = HashMap::with_capacity(packages.len());
+    for (idx, package) in packages.iter().enumerate() {
+        indices_by_dir
+            .entry(package.store_path.as_path())
+            .or_default()
+            .push(idx);
+    }
+    for (inner_idx, inner_pkg) in packages.iter().enumerate() {
+        for ancestor in inner_pkg.store_path.ancestors().skip(1) {
+            if let Some(outer_indices) = indices_by_dir.get(ancestor) {
+                for &outer_idx in outer_indices {
+                    if inner_idx != outer_idx && edges.insert((inner_idx, outer_idx)) {
+                        in_degree[outer_idx] += 1;
+                        dependents[inner_idx].push(outer_idx);
+                    }
                 }
             }
         }
@@ -1329,6 +1361,114 @@ mod tests {
                 .map(|p| p.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["consumer-a", "consumer-b"]
+        );
+    }
+
+    #[test]
+    fn package_build_layers_retains_all_multi_location_copies_and_orders_nested_before_outer() {
+        use lpm_common::PackageInstanceId;
+        use lpm_lockfile::{LockedPackage, Lockfile};
+
+        let id_outer = PackageInstanceId::derive("outer", "1.0.0", "reg", "sha512-outer");
+        let id_other = PackageInstanceId::derive("other", "1.0.0", "reg", "sha512-other");
+        let id_shared = PackageInstanceId::derive("shared", "1.0.0", "reg", "sha512-shared");
+
+        let mut lockfile = Lockfile::new();
+        lockfile.packages.push(LockedPackage {
+            name: "outer".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(id_outer),
+            dependency_targets: std::collections::BTreeMap::from([("shared".into(), id_shared)]),
+            ..LockedPackage::default()
+        });
+        lockfile.packages.push(LockedPackage {
+            name: "other".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(id_other),
+            dependency_targets: std::collections::BTreeMap::from([("shared".into(), id_shared)]),
+            ..LockedPackage::default()
+        });
+        lockfile.packages.push(LockedPackage {
+            name: "shared".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(id_shared),
+            ..LockedPackage::default()
+        });
+
+        let make_pkg = |name: &str, id: PackageInstanceId, path: &str| ScriptablePackage {
+            name: name.into(),
+            version: "1.0.0".into(),
+            integrity: Some("sha512-x".into()),
+            instance_id: Some(id),
+            wrapper_id: None,
+            store_path: std::path::PathBuf::from(path),
+            pristine_path: std::path::PathBuf::from(path),
+            source_integrity: "sha512-x".into(),
+            graph_key_digest: None,
+            scripts: HashMap::from([("postinstall".into(), "echo ok".into())]),
+            is_built: false,
+            build_marker_key: None,
+            is_trusted: true,
+            trust_reason: TrustReason::StrictBinding,
+        };
+
+        // Two physical copies of `shared` (same `PackageInstanceId`): one nested
+        // inside `outer`, one nested inside `other`, PLUS an unrelated nested
+        // package `nested-independent` inside `outer` that has no dependency edge
+        // to `outer` yet must still finish before `outer` runs.
+        let id_nested = PackageInstanceId::derive("nested-ind", "1.0.0", "reg", "sha512-n");
+        lockfile.packages.push(LockedPackage {
+            name: "nested-ind".into(),
+            version: "1.0.0".into(),
+            instance_id: Some(id_nested),
+            ..LockedPackage::default()
+        });
+
+        let outer = make_pkg("outer", id_outer, "/proj/node_modules/outer");
+        let other = make_pkg("other", id_other, "/proj/node_modules/other");
+        let shared_copy_1 = make_pkg(
+            "shared",
+            id_shared,
+            "/proj/node_modules/outer/node_modules/shared",
+        );
+        let shared_copy_2 = make_pkg(
+            "shared",
+            id_shared,
+            "/proj/node_modules/other/node_modules/shared",
+        );
+        let nested_ind = make_pkg(
+            "nested-ind",
+            id_nested,
+            "/proj/node_modules/outer/node_modules/nested-ind",
+        );
+
+        let layers = package_build_layers(
+            vec![&outer, &other, &shared_copy_1, &shared_copy_2, &nested_ind],
+            &lockfile,
+        );
+        assert_eq!(
+            layers.len(),
+            2,
+            "expected inner/dep layer then outer/consumer layer"
+        );
+        let layer0_paths: Vec<&str> = layers[0]
+            .iter()
+            .map(|p| p.store_path.to_str().unwrap())
+            .collect();
+        let layer1_paths: Vec<&str> = layers[1]
+            .iter()
+            .map(|p| p.store_path.to_str().unwrap())
+            .collect();
+        assert!(
+            layer0_paths.contains(&"/proj/node_modules/outer/node_modules/shared")
+                && layer0_paths.contains(&"/proj/node_modules/other/node_modules/shared")
+                && layer0_paths.contains(&"/proj/node_modules/outer/node_modules/nested-ind"),
+            "all multi-location copies and nested packages must run in layer 0: {layer0_paths:?}"
+        );
+        assert!(
+            layer1_paths.contains(&"/proj/node_modules/outer")
+                && layer1_paths.contains(&"/proj/node_modules/other"),
+            "consumers and outer containers must run strictly after layer 0: {layer1_paths:?}"
         );
     }
 }

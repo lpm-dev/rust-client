@@ -1666,6 +1666,12 @@ pub fn build_instance_baselines(
     lpm_common::PackageInstanceId,
     std::sync::Arc<lpm_store::InstalledPackageBaseline>,
 > {
+    if index.is_flat_hoisted() {
+        return build_all_instance_baselines(project_dir, index, lockfile)
+            .into_iter()
+            .filter_map(|(id, mut list)| list.drain(..).next().map(|first| (id, first)))
+            .collect();
+    }
     let locked_by_instance: std::collections::HashMap<_, _> = lockfile
         .packages
         .iter()
@@ -1724,6 +1730,54 @@ pub fn build_instance_baselines(
             {
                 to_visit.push_back((target_id, dependency.target_graph_key.clone()));
             }
+        }
+    }
+    by_instance
+}
+
+/// Return EVERY physical baseline copy per locked package instance.
+///
+/// Under virtual-store layouts each instance maps to one link entry; under
+/// flat `--linker=hoisted`, a single instance may be materialized into
+/// multiple nested `node_modules` directories and lifecycle scripts/patches
+/// must run on every copy.
+pub fn build_all_instance_baselines(
+    project_dir: &Path,
+    index: &lpm_store::V2BaselineIndex,
+    lockfile: &lpm_lockfile::Lockfile,
+) -> std::collections::HashMap<
+    lpm_common::PackageInstanceId,
+    Vec<std::sync::Arc<lpm_store::InstalledPackageBaseline>>,
+> {
+    if !index.is_flat_hoisted() {
+        return build_instance_baselines(project_dir, index, lockfile)
+            .into_iter()
+            .map(|(id, baseline)| (id, vec![baseline]))
+            .collect();
+    }
+    let mut by_instance: std::collections::HashMap<
+        lpm_common::PackageInstanceId,
+        Vec<std::sync::Arc<lpm_store::InstalledPackageBaseline>>,
+    > = std::collections::HashMap::with_capacity(lockfile.packages.len());
+    for package in &lockfile.packages {
+        let Some(instance_id) = package.instance_id else {
+            continue;
+        };
+        let Some(candidates) = index.lookup_all_by_instance(instance_id) else {
+            continue;
+        };
+        let matching: Vec<_> = candidates
+            .iter()
+            .filter(|baseline| {
+                package
+                    .integrity
+                    .as_deref()
+                    .is_none_or(|integrity| integrity == baseline.integrity)
+            })
+            .cloned()
+            .collect();
+        if !matching.is_empty() {
+            by_instance.insert(instance_id, matching);
         }
     }
     by_instance

@@ -463,7 +463,7 @@ pub(crate) struct CiArgs {
     #[arg(long)]
     pub(crate) unverified_provenance_all: bool,
 
-    /// Linking mode: `hoisted` or `isolated`.
+    /// Linking mode: `linked`, `isolated`, or `hoisted` (alias `flat`).
     #[arg(long, value_enum)]
     pub(crate) linker: Option<LinkerCli>,
 

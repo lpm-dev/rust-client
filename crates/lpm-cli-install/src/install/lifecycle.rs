@@ -256,7 +256,10 @@ pub(super) fn resolve_blocked_capture_packages(
     materialized: &[lpm_linker::MaterializedPackage],
     uses_virtual_store: bool,
 ) -> Result<Vec<crate::build_state::BlockedCapturePackage>, LpmError> {
-    let mut by_instance = HashMap::with_capacity(materialized.len());
+    let mut by_instance: HashMap<
+        lpm_common::PackageInstanceId,
+        Vec<&lpm_linker::MaterializedPackage>,
+    > = HashMap::with_capacity(materialized.len());
     if uses_virtual_store {
         for location in materialized {
             let id = location.instance_id.ok_or_else(|| {
@@ -265,22 +268,28 @@ pub(super) fn resolve_blocked_capture_packages(
                         .into(),
                 )
             })?;
-            if let Some(previous) = by_instance.insert(id, location)
-                && (previous.destination != location.destination
-                    || previous.name != location.name
-                    || previous.version != location.version)
+            let entries = by_instance.entry(id).or_default();
+            if let Some(previous) = entries.first()
+                && (previous.name != location.name || previous.version != location.version)
             {
                 return Err(LpmError::Store(
-                    "cannot capture script approvals: conflicting instance locations".into(),
+                    "cannot capture script approvals: conflicting instance coordinates".into(),
                 ));
             }
+            entries.push(location);
         }
     }
     packages_with_install_scripts(project_dir, packages)
         .into_iter()
         .map(|package| {
         let package_dir = if uses_virtual_store {
-            let location = package.instance_id.and_then(|id| by_instance.get(&id))
+            let locations = package.instance_id.and_then(|id| by_instance.get(&id))
+                .ok_or_else(|| LpmError::Store(format!(
+                    "cannot capture script approvals for {}@{}: exact installed location is missing", package.name, package.version)))?;
+            let location = locations
+                .iter()
+                .min_by(|a, b| a.destination.cmp(&b.destination))
+                .copied()
                 .ok_or_else(|| LpmError::Store(format!(
                     "cannot capture script approvals for {}@{}: exact installed location is missing", package.name, package.version)))?;
             if location.name != package.name || location.version != package.version {

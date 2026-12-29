@@ -2089,7 +2089,7 @@ pub(super) async fn run_empty_dependency_install_phase(
         let plan =
             crate::linker_config::configure_link_plan_for_project(project_dir, base_plan, true)?;
         let is_shared = plan.is_shared_workspace_store;
-        lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, &store, None)?;
+        lpm_linker::v2::link_packages_v2_with_plan(project_dir, plan, &store, project_name)?;
         crate::linker_config::reconcile_shared_workspace_store_if_standalone(
             project_dir,
             is_shared,
@@ -2097,10 +2097,10 @@ pub(super) async fn run_empty_dependency_install_phase(
     } else {
         match linker_mode {
             lpm_linker::LinkerMode::Isolated => {
-                lpm_linker::link_packages(project_dir, &[], false, None)?;
+                lpm_linker::link_packages(project_dir, &[], false, project_name)?;
             }
-            lpm_linker::LinkerMode::Hoisted => {
-                lpm_linker::link_packages_hoisted(project_dir, &[], false, None)?;
+            lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
+                lpm_linker::link_packages_hoisted(project_dir, &[], false, project_name)?;
             }
         }
     }

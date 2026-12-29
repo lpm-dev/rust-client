@@ -1765,6 +1765,17 @@ async fn async_main(
                 (false, true) => Some(false),
                 _ => None,
             };
+            if let Some(cli_linker) = linker.map(LinkerCli::into_linker_mode) {
+                lpm_cli_install::linker_config::validate_linker_strict_hoist_combination(
+                    cli_linker,
+                    cli_strict_hoist,
+                    None,
+                )
+                .map_err(|message| lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message,
+                })?;
+            }
             let omit_policy = install_omit_policy_from_cli(&omit, prod);
             if save_dev && omit_policy.dev {
                 return Err(lpm_common::LpmError::Usage {
@@ -2098,9 +2109,11 @@ async fn async_main(
                 before_cutoff_nanos,
             };
 
-            let installed = lpm_cli_install::linker_config::scope_strict_hoist_override(
-                cli_strict_hoist,
-                async {
+            let installed = lpm_cli_install::linker_config::scope_linker_override(
+                add_options.linker_override,
+                lpm_cli_install::linker_config::scope_strict_hoist_override(
+                    cli_strict_hoist,
+                    async {
                     if packages.is_empty() {
                 let manifest_declares_workspaces = match lpm_workspace::read_package_json(
                     &cwd.join("package.json"),
@@ -2389,7 +2402,7 @@ async fn async_main(
                 )
                 .await
                 }
-            })
+            }))
             .await;
             if installed.is_err() && created_manifest {
                 remove_created_manifest(&cwd);
@@ -4437,6 +4450,17 @@ async fn async_main(
                 (false, true) => Some(false),
                 _ => None,
             };
+            if let Some(cli_linker) = linker.map(LinkerCli::into_linker_mode) {
+                lpm_cli_install::linker_config::validate_linker_strict_hoist_combination(
+                    cli_linker,
+                    cli_strict_hoist,
+                    None,
+                )
+                .map_err(|message| lpm_common::LpmError::Usage {
+                    kind: lpm_common::UsageKind::ArgumentConflict,
+                    message,
+                })?;
+            }
             let omit_policy = install_omit_policy_from_cli(&omit, prod);
 
             if !cli.json {
@@ -4575,9 +4599,11 @@ async fn async_main(
                 }
             }
 
-            let ci_install_future = lpm_cli_install::linker_config::scope_strict_hoist_override(
-                cli_strict_hoist,
-                async {
+            let ci_install_future = lpm_cli_install::linker_config::scope_linker_override(
+                cli_linker,
+                lpm_cli_install::linker_config::scope_strict_hoist_override(
+                    cli_strict_hoist,
+                    async {
                 if recursive_install {
                     Box::pin(commands::install::run_recursive_workspace_install(
                         client,
@@ -4694,7 +4720,7 @@ async fn async_main(
                     .await
                 }
             },
-            );
+            ));
             let installed = if let Some(scope) = committed_scope {
                 security_approval::scope_committed_approval_options(scope, ci_install_future).await
             } else {

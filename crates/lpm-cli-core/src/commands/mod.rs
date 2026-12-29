@@ -42,6 +42,7 @@ pub(crate) mod manifest_projection;
 pub use lpm_cli_mcp as mcp;
 pub mod migrate;
 pub mod migrate_audit_config;
+pub mod migrate_linker;
 pub mod migrate_overrides;
 pub mod migrate_package_extensions;
 pub mod migrate_patches;

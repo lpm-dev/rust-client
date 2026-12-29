@@ -293,21 +293,31 @@ pub(super) fn prepare_install_setup_context(
             LpmError::Config(format!(
                 "{e} \
              Update the offending surface or override with \
-             `--linker=<isolated|hoisted>`."
+             `--linker=<linked|isolated|hoisted>`."
             ))
         })?;
+    crate::linker_config::validate_linker_strict_hoist_combination(
+        configured_linker_mode,
+        crate::linker_config::current_strict_hoist_override(),
+        Some(&pkg),
+    )
+    .map_err(LpmError::Config)?;
     let peer_conflict_auto_isolation_allowed = matches!(
         linker_source,
         crate::linker_config::LinkerModeSource::Default
     );
+    let store_version = lpm_store::StoreVersion::from_env();
     let auto_isolated_peer_conflicts = peer_conflict_auto_isolation_allowed
         && lockfile_has_auto_isolated_peer_conflicts(&lockfile_path);
     let linker_mode = if auto_isolated_peer_conflicts {
-        lpm_linker::LinkerMode::Isolated
+        if store_version == lpm_store::StoreVersion::V1 {
+            lpm_linker::LinkerMode::Isolated
+        } else {
+            lpm_linker::LinkerMode::Linked
+        }
     } else {
         configured_linker_mode
     };
-    let store_version = lpm_store::StoreVersion::from_env();
     let mut manifest_deps = manifest_install_deps(&pkg);
     normalize_jsr_manifest_deps(&mut manifest_deps)?;
     let root_optional_dependency_names: HashSet<String> =

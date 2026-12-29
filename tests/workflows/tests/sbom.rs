@@ -60,7 +60,7 @@ async fn sbom_skips_a_native_build_a_frozen_install_left_out_of_a_version_13_loc
 
 #[tokio::test]
 async fn sbom_resolves_hoisted_and_isolated_transitives_with_distinct_versions() {
-    for linker in ["hoisted", "isolated"] {
+    for linker in ["linked", "hoisted", "isolated"] {
         let project = installed_manifest_dependency_graph(linker).await;
         let output = lpm(&project)
             .args(["sbom", "--json"])

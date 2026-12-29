@@ -1662,9 +1662,85 @@ pub(super) fn migrate_v1_to_virtual_store(project_dir: &Path) -> std::io::Result
             std::fs::remove_dir_all(&stale)?;
         }
     }
+    let self_name = lpm_common::read_text_file_capped(
+        &project_dir.join("package.json"),
+        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()
+    .and_then(|raw| {
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&raw)).ok()
+    })
+    .and_then(|val| {
+        let name = val.get("name")?.as_str()?.to_string();
+        let declared = [
+            "dependencies",
+            "devDependencies",
+            "optionalDependencies",
+            "peerDependencies",
+        ]
+        .iter()
+        .any(|field| {
+            val.get(*field)
+                .and_then(|m| m.as_object())
+                .is_some_and(|m| m.contains_key(&name))
+        });
+        (!declared).then_some(name)
+    });
     let nm = project_dir.join("node_modules");
-    if nm.exists() {
-        std::fs::remove_dir_all(&nm)?;
+    if let Ok(meta) = nm.symlink_metadata() {
+        if lpm_common::is_symlink_or_junction(&meta) || !meta.is_dir() {
+            lpm_common::symlink::remove_path_entry(&nm)?;
+        } else {
+            let mut preserved_self_dir = false;
+            if let Ok(entries) = std::fs::read_dir(&nm) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    let Ok(entry_meta) = path.symlink_metadata() else {
+                        continue;
+                    };
+                    let is_real_dir =
+                        entry_meta.is_dir() && !lpm_common::is_symlink_or_junction(&entry_meta);
+                    if self_name.as_deref() == Some(name_str.as_ref()) && is_real_dir {
+                        preserved_self_dir = true;
+                        continue;
+                    }
+                    if name_str.starts_with('@')
+                        && is_real_dir
+                        && let Some((scope, pkg)) =
+                            self_name.as_deref().and_then(|s| s.split_once('/'))
+                        && scope == name_str.as_ref()
+                    {
+                        let mut kept_in_scope = false;
+                        if let Ok(children) = std::fs::read_dir(&path) {
+                            for child in children.flatten() {
+                                let child_path = child.path();
+                                let child_name = child.file_name();
+                                let child_is_real_dir =
+                                    child_path.symlink_metadata().is_ok_and(|m| {
+                                        m.is_dir() && !lpm_common::is_symlink_or_junction(&m)
+                                    });
+                                if child_name.to_string_lossy() == pkg && child_is_real_dir {
+                                    kept_in_scope = true;
+                                    preserved_self_dir = true;
+                                    continue;
+                                }
+                                lpm_common::symlink::remove_path_entry(&child_path)?;
+                            }
+                        }
+                        if !kept_in_scope {
+                            let _ = std::fs::remove_dir(&path);
+                        }
+                        continue;
+                    }
+                    lpm_common::symlink::remove_path_entry(&path)?;
+                }
+            }
+            if !preserved_self_dir {
+                std::fs::remove_dir_all(&nm)?;
+            }
+        }
     }
     let install_hash = dot_lpm.join("install-hash");
     if install_hash.exists() {

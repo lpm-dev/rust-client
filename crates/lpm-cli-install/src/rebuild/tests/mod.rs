@@ -4244,6 +4244,7 @@ fn tools_beside_a_node_with_npm(
         scope,
         Some(node_bin.as_os_str()),
         &Default::default(),
+        None,
     )
     .unwrap();
     (root, tools)
@@ -4424,6 +4425,7 @@ fn a_build_that_leads_to_node_gyp_lacks_it_only_when_nothing_supplies_one() {
         green_scope(&registry_packages, &native),
         Some(host_bin.as_os_str()),
         &Default::default(),
+        None,
     )
     .unwrap();
     let lacks = |scripts| tools.lacks_node_gyp(scripts, &project, Some(host_bin.as_os_str()));
@@ -4742,6 +4744,7 @@ impl LinkedMemberFixture {
             scope,
             None,
             folders,
+            None,
         )
     }
 }

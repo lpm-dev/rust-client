@@ -41,7 +41,7 @@ async fn licenses_skip_a_native_build_a_frozen_install_left_out_of_a_version_13_
 
 #[tokio::test]
 async fn licenses_resolves_hoisted_and_isolated_transitives_before_applying_policy() {
-    for linker in ["hoisted", "isolated"] {
+    for linker in ["linked", "hoisted", "isolated"] {
         let project = installed_manifest_dependency_graph(linker).await;
         let output = lpm(&project)
             .args(["licenses", "--fail-on", "copyleft,missing", "--json"])

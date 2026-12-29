@@ -2014,7 +2014,7 @@ fn link_packages_v2_leaves_another_writer_s_temporaries_and_removes_abandoned_on
 }
 
 #[test]
-fn link_packages_v2_self_reference() {
+fn link_packages_v2_does_not_create_self_reference() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
@@ -2036,29 +2036,23 @@ fn link_packages_v2_self_reference() {
     )
     .unwrap();
 
-    assert!(result.self_referenced);
+    assert!(!result.self_referenced);
     let self_link = project.join("node_modules").join("self-pkg");
-    #[cfg(unix)]
-    {
-        let read = std::fs::read_link(&self_link).unwrap();
-        assert_eq!(read, std::path::Path::new(".."));
-    }
-    #[cfg(windows)]
-    assert_eq!(
-        std::fs::canonicalize(&self_link).unwrap(),
-        std::fs::canonicalize(&project).unwrap()
+    assert!(
+        self_link.symlink_metadata().is_err(),
+        "virtual-store linker must not create a project self-link"
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn stale_absolute_self_ref_symlink_is_migrated_to_relative() {
+fn stale_absolute_self_ref_symlink_to_project_dir_is_removed_and_unrelated_link_preserved() {
     let tmp = tempfile::tempdir().unwrap();
     let store = V2Store::at(tmp.path().join("store"));
     let project = tmp.path().join("project");
+    let other_dir = tmp.path().join("other");
     std::fs::create_dir_all(project.join("node_modules")).unwrap();
-    let self_link = project.join("node_modules").join("self-pkg");
-    std::os::unix::fs::symlink("/nonexistent/old/project/location", &self_link).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
 
     let sri = synthetic_sri(b"link_packages_v2/stale_self_ref");
     write_object(
@@ -2066,6 +2060,10 @@ fn stale_absolute_self_ref_symlink_is_migrated_to_relative() {
         &sri,
         &[("package.json", b"{\"name\":\"d\",\"version\":\"1.0.0\"}")],
     );
+
+    // 1. Legacy absolute symlink pointing at `project` itself is cleaned up.
+    let self_link = project.join("node_modules").join("self-pkg");
+    std::os::unix::fs::symlink(std::fs::canonicalize(&project).unwrap(), &self_link).unwrap();
 
     let result = link_packages_v2(
         &project,
@@ -2076,11 +2074,24 @@ fn stale_absolute_self_ref_symlink_is_migrated_to_relative() {
     )
     .unwrap();
 
-    assert!(result.self_referenced);
-    assert_eq!(
-        std::fs::read_link(&self_link).unwrap(),
-        std::path::Path::new("..")
+    assert!(!result.self_referenced);
+    assert!(
+        self_link.symlink_metadata().is_err(),
+        "legacy absolute self-link targeting canonical project_dir must be removed"
     );
+
+    // 2. Unrelated user symlink pointing elsewhere is preserved.
+    std::os::unix::fs::symlink(&other_dir, &self_link).unwrap();
+    let result2 = link_packages_v2(
+        &project,
+        vec![target("d", "1.0.0", &sri, false)],
+        &store,
+        LinkerMode::Isolated,
+        Some("self-pkg"),
+    )
+    .unwrap();
+    assert!(!result2.self_referenced);
+    assert_eq!(std::fs::read_link(&self_link).unwrap(), other_dir);
 }
 
 #[test]
@@ -2491,7 +2502,7 @@ fn link_packages_v2_hoisted_mode_accepts_targets_with_peer_context() {
         &project,
         vec![consumer, react],
         &store,
-        LinkerMode::Hoisted,
+        LinkerMode::Linked,
         None,
     )
     .unwrap();
@@ -4867,5 +4878,1672 @@ fn non_cow_linux_writes_beside_prisma_hardlinks_under_deny_and_detaches_on_opt_o
         (store_meta.dev(), store_meta.ino()),
         (allow_meta.dev(), allow_meta.ino()),
         "@prisma/client under defer_script_detach=false (--policy=allow) must copy, not hardlink"
+    );
+}
+
+#[test]
+fn linker_mode_accepts_linked_isolated_hoisted_and_flat_alias() {
+    assert_eq!(LinkerMode::default().as_str(), "linked");
+    assert_eq!(LinkerMode::parse_str("linked").unwrap().as_str(), "linked");
+    assert_eq!(
+        LinkerMode::parse_str("isolated").unwrap().as_str(),
+        "isolated"
+    );
+    assert_eq!(
+        LinkerMode::parse_str("hoisted").unwrap().as_str(),
+        "hoisted"
+    );
+    assert_eq!(LinkerMode::parse_str("flat").unwrap(), LinkerMode::Hoisted);
+    assert_eq!(LinkerMode::parse_str("flat").unwrap().as_str(), "hoisted");
+}
+
+#[test]
+fn flat_hoisted_layout_materializes_physical_dirs_without_virtual_store_symlinks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let debug4_sri = synthetic_sri(b"flat_hoist/debug@4");
+    write_object(
+        &store,
+        &debug4_sri,
+        &[
+            ("package.json", br#"{"name":"debug","version":"4.3.7"}"#),
+            ("index.js", b"module.exports = '4.3.7';\n"),
+        ],
+    );
+    let debug2_sri = synthetic_sri(b"flat_hoist/debug@2");
+    write_object(
+        &store,
+        &debug2_sri,
+        &[
+            ("package.json", br#"{"name":"debug","version":"2.6.9"}"#),
+            ("index.js", b"module.exports = '2.6.9';\n"),
+        ],
+    );
+    let squirrel_sri = synthetic_sri(b"flat_hoist/squirrel@1");
+    write_object(
+        &store,
+        &squirrel_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"electron-squirrel-startup","version":"1.0.1","dependencies":{"debug":"2.6.9"}}"#,
+            ),
+            ("index.js", b"module.exports = require('debug');\n"),
+        ],
+    );
+
+    let debug4 = target("debug", "4.3.7", &debug4_sri, true);
+    let debug2 = target("debug", "2.6.9", &debug2_sri, false);
+    let mut squirrel = target("electron-squirrel-startup", "1.0.1", &squirrel_sri, true);
+    Arc::make_mut(&mut squirrel.target)
+        .dependencies
+        .push(LinkDependency::registry("debug", "2.6.9"));
+    squirrel
+        .dependency_targets
+        .insert("debug".to_string(), debug2.instance_id);
+
+    let result = link_packages_v2(
+        &project,
+        vec![debug4, debug2, squirrel],
+        &store,
+        LinkerMode::Hoisted,
+        Some("eapp"),
+    )
+    .unwrap();
+
+    assert!(!result.self_referenced);
+    assert!(
+        !project.join("node_modules/.lpm").exists(),
+        "flat hoisted mode must not create node_modules/.lpm"
+    );
+    assert!(
+        !project.join(".lpm/hoisted").exists(),
+        "flat hoisted mode must never create legacy .lpm/hoisted directory"
+    );
+    assert!(
+        project.join(".lpm/hoisted-v2.json").is_file(),
+        "flat hoisted mode must write .lpm/hoisted-v2.json"
+    );
+    assert!(
+        project
+            .join("node_modules/eapp")
+            .symlink_metadata()
+            .is_err(),
+        "install must never create a project self-link"
+    );
+
+    let root_debug = project.join("node_modules/debug");
+    let root_debug_meta = std::fs::symlink_metadata(&root_debug).unwrap();
+    assert!(
+        root_debug_meta.is_dir() && !lpm_common::is_symlink_or_junction(&root_debug_meta),
+        "root debug must be a physical directory, not a symlink"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root_debug.join("index.js")).unwrap(),
+        "module.exports = '4.3.7';\n"
+    );
+
+    let nested_debug = project.join("node_modules/electron-squirrel-startup/node_modules/debug");
+    let nested_debug_meta = std::fs::symlink_metadata(&nested_debug).unwrap();
+    assert!(
+        nested_debug_meta.is_dir() && !lpm_common::is_symlink_or_junction(&nested_debug_meta),
+        "conflicting transitive debug must be nested as a physical directory"
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested_debug.join("index.js")).unwrap(),
+        "module.exports = '2.6.9';\n"
+    );
+}
+
+#[test]
+fn link_packages_v2_never_creates_project_self_link_and_cleans_stale_self_link() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    let stale_self = project.join("node_modules/my-app");
+    lpm_common::symlink::create_dir_symlink_or_junction(std::path::Path::new(".."), &stale_self)
+        .unwrap();
+
+    let sri = synthetic_sri(b"drop_self_link/ms@2");
+    write_object(
+        &store,
+        &sri,
+        &[("package.json", br#"{"name":"ms","version":"2.1.3"}"#)],
+    );
+
+    let result = link_packages_v2(
+        &project,
+        vec![target("ms", "2.1.3", &sri, true)],
+        &store,
+        LinkerMode::Isolated,
+        Some("my-app"),
+    )
+    .unwrap();
+
+    assert!(!result.self_referenced);
+    assert!(
+        stale_self.symlink_metadata().is_err(),
+        "stale project self-link pointing to .. must be cleaned up"
+    );
+}
+
+#[test]
+fn cleanup_stale_self_link_respects_all_safety_invariants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("proj");
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+
+    // 1. Scoped stale self-link (`../..`) is removed along with empty `@org` dir.
+    let scope_dir = project.join("node_modules/@org");
+    std::fs::create_dir_all(&scope_dir).unwrap();
+    let scoped_self = scope_dir.join("pkg");
+    lpm_common::symlink::create_dir_symlink_or_junction(
+        std::path::Path::new("../.."),
+        &scoped_self,
+    )
+    .unwrap();
+    assert!(crate::cleanup_stale_self_link(&project, Some("@org/pkg"), false).unwrap());
+    assert!(scoped_self.symlink_metadata().is_err());
+    assert!(!scope_dir.exists(), "empty @scope dir should be removed");
+
+    // 2. Declared dependency with same name as project is NEVER removed.
+    let declared_link = project.join("node_modules/my-app");
+    lpm_common::symlink::create_dir_symlink_or_junction(std::path::Path::new(".."), &declared_link)
+        .unwrap();
+    assert!(!crate::cleanup_stale_self_link(&project, Some("my-app"), true).unwrap());
+    assert!(declared_link.symlink_metadata().is_ok());
+
+    // 3. Real directory at `node_modules/<self>` is NEVER removed.
+    lpm_common::symlink::remove_path_entry(&declared_link).unwrap();
+    std::fs::create_dir_all(&declared_link).unwrap();
+    std::fs::write(declared_link.join("keep.txt"), b"user").unwrap();
+    assert!(!crate::cleanup_stale_self_link(&project, Some("my-app"), false).unwrap());
+    assert!(declared_link.join("keep.txt").is_file());
+
+    // 4. Symlink pointing to an unrelated directory is NEVER removed.
+    std::fs::remove_dir_all(&declared_link).unwrap();
+    lpm_common::symlink::create_dir_symlink_or_junction(&other, &declared_link).unwrap();
+    assert!(!crate::cleanup_stale_self_link(&project, Some("my-app"), false).unwrap());
+    assert!(declared_link.symlink_metadata().is_ok());
+
+    // 5. Symlinked `node_modules` directory is never traversed.
+    let proj_sym = tmp.path().join("proj-sym");
+    let external_nm = tmp.path().join("ext-nm");
+    std::fs::create_dir_all(&proj_sym).unwrap();
+    std::fs::create_dir_all(&external_nm).unwrap();
+    lpm_common::symlink::create_dir_symlink_or_junction(
+        std::path::Path::new(".."),
+        &external_nm.join("my-app"),
+    )
+    .unwrap();
+    lpm_common::symlink::create_dir_symlink_or_junction(
+        &external_nm,
+        &proj_sym.join("node_modules"),
+    )
+    .unwrap();
+    assert!(!crate::cleanup_stale_self_link(&proj_sym, Some("my-app"), false).unwrap());
+    assert!(external_nm.join("my-app").symlink_metadata().is_ok());
+}
+
+#[test]
+fn legacy_manifest_self_entry_never_deletes_user_real_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(project.join("node_modules/.lpm")).unwrap();
+
+    // Seed a legacy `.manifest.json` that listed `my-app` in `root_entries`,
+    // while the user has a real directory at `node_modules/my-app`.
+    let legacy_manifest = serde_json::json!({
+        "schema_version": 1,
+        "layout": "project-local-virtual-store",
+        "linker_mode": "hoisted",
+        "strict_hoist": false,
+        "root_entries": ["my-app"],
+        "store_keys": []
+    });
+    std::fs::write(
+        project.join("node_modules/.lpm/.manifest.json"),
+        serde_json::to_vec(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    let user_dir = project.join("node_modules/my-app");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("notes.txt"), b"do not delete").unwrap();
+
+    let sri = synthetic_sri(b"legacy_manifest_real_dir/dep");
+    write_object(
+        &store,
+        &sri,
+        &[("package.json", br#"{"name":"dep","version":"1.0.0"}"#)],
+    );
+
+    link_packages_v2(
+        &project,
+        vec![target("dep", "1.0.0", &sri, true)],
+        &store,
+        LinkerMode::Linked,
+        Some("my-app"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(user_dir.join("notes.txt")).unwrap(),
+        "do not delete",
+        "legacy manifest root_entries must never delete a user's real directory"
+    );
+}
+
+#[test]
+fn flat_hoisted_planner_enforces_forbidden_slots_and_peer_variant_soundness() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let react18_sri = synthetic_sri(b"flat_peer/react@18");
+    write_object(
+        &store,
+        &react18_sri,
+        &[("package.json", br#"{"name":"react","version":"18.3.1"}"#)],
+    );
+    let react17_sri = synthetic_sri(b"flat_peer/react@17");
+    write_object(
+        &store,
+        &react17_sri,
+        &[("package.json", br#"{"name":"react","version":"17.0.2"}"#)],
+    );
+    let widget_sri = synthetic_sri(b"flat_peer/widget@1");
+    write_object(
+        &store,
+        &widget_sri,
+        &[(
+            "package.json",
+            br#"{"name":"widget","version":"1.0.0","peerDependencies":{"react":"*"}}"#,
+        )],
+    );
+    let legacy_sri = synthetic_sri(b"flat_peer/legacy-lib@1");
+    write_object(
+        &store,
+        &legacy_sri,
+        &[(
+            "package.json",
+            br#"{"name":"legacy-lib","version":"1.0.0","dependencies":{"react":"17.0.2","widget":"1.0.0"}}"#,
+        )],
+    );
+
+    let react18 = target("react", "18.3.1", &react18_sri, true);
+    let react17 = target("react", "17.0.2", &react17_sri, false);
+
+    // Two distinct peer-variant instances of `widget@1.0.0`: one pinned to react@18, one to react@17.
+    let mut widget18 = target("widget", "1.0.0", &widget_sri, true);
+    widget18.instance_id =
+        lpm_common::PackageInstanceId::derive("widget", "1.0.0", "peer:react@18", &widget_sri);
+    Arc::make_mut(&mut widget18.target).peers =
+        vec![lpm_common::PeerEdge::registry("react", "react", "18.3.1")];
+    widget18
+        .peer_targets
+        .insert("react".to_string(), react18.instance_id);
+
+    let mut widget17 = target("widget", "1.0.0", &widget_sri, false);
+    widget17.instance_id =
+        lpm_common::PackageInstanceId::derive("widget", "1.0.0", "peer:react@17", &widget_sri);
+    Arc::make_mut(&mut widget17.target).peers =
+        vec![lpm_common::PeerEdge::registry("react", "react", "17.0.2")];
+    widget17
+        .peer_targets
+        .insert("react".to_string(), react17.instance_id);
+
+    let mut legacy = target("legacy-lib", "1.0.0", &legacy_sri, true);
+    Arc::make_mut(&mut legacy.target).dependencies = vec![
+        LinkDependency::registry("react", "17.0.2"),
+        LinkDependency::registry("widget", "1.0.0"),
+    ];
+    legacy
+        .dependency_targets
+        .insert("react".to_string(), react17.instance_id);
+    legacy
+        .dependency_targets
+        .insert("widget".to_string(), widget17.instance_id);
+
+    link_packages_v2(
+        &project,
+        vec![react18, react17, widget18, widget17, legacy],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+
+    // Root gets react@18 + widget(react@18); legacy-lib nests BOTH react@17 AND widget(react@17).
+    assert!(project.join("node_modules/react/package.json").is_file());
+    assert!(
+        std::fs::read_to_string(project.join("node_modules/react/package.json"))
+            .unwrap()
+            .contains("18.3.1")
+    );
+    assert!(
+        std::fs::read_to_string(
+            project.join("node_modules/legacy-lib/node_modules/react/package.json")
+        )
+        .unwrap()
+        .contains("17.0.2")
+    );
+    assert!(
+        project
+            .join("node_modules/legacy-lib/node_modules/widget/package.json")
+            .is_file(),
+        "peer-divergent widget(react@17) must stay nested under legacy-lib"
+    );
+}
+
+#[test]
+fn flat_hoisted_aliases_bins_incremental_diff_and_layout_health() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let tool_sri = synthetic_sri(b"flat_bins/direct-tool@1");
+    write_object(
+        &store,
+        &tool_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"direct-tool","version":"1.0.0","bin":{"cli":"./bin.js"}}"#,
+            ),
+            ("bin.js", b"#!/usr/bin/env node\nconsole.log('direct');\n"),
+        ],
+    );
+    let helper_sri = synthetic_sri(b"flat_bins/helper@1");
+    write_object(
+        &store,
+        &helper_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"helper","version":"1.0.0","bin":{"cli":"./shadow.js","helper-cli":"./helper.js"}}"#,
+            ),
+            ("shadow.js", b"#!/usr/bin/env node\nconsole.log('shadow');\n"),
+            ("helper.js", b"#!/usr/bin/env node\nconsole.log('helper');\n"),
+        ],
+    );
+    let aliased_sri = synthetic_sri(b"flat_bins/real-pkg@2");
+    write_object(
+        &store,
+        &aliased_sri,
+        &[("package.json", br#"{"name":"real-pkg","version":"2.0.0"}"#)],
+    );
+
+    let mut direct_tool = target("direct-tool", "1.0.0", &tool_sri, true);
+    let helper = target("helper", "1.0.0", &helper_sri, false);
+    Arc::make_mut(&mut direct_tool.target)
+        .dependencies
+        .push(LinkDependency::registry("helper", "1.0.0"));
+    direct_tool
+        .dependency_targets
+        .insert("helper".to_string(), helper.instance_id);
+
+    let mut aliased = target("real-pkg", "2.0.0", &aliased_sri, true);
+    Arc::make_mut(&mut aliased.target).root_link_names = Some(vec!["my-alias".to_string()]);
+
+    let r1 = link_packages_v2(
+        &project,
+        vec![direct_tool.clone(), helper.clone(), aliased.clone()],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r1.linked, 3);
+    assert!(project.join("node_modules/my-alias/package.json").is_file());
+    assert!(!project.join("node_modules/real-pkg").exists());
+    assert_eq!(
+        crate::LayoutPaths::for_project(&project).install_appears_healthy(),
+        crate::InstallHealth::Healthy {
+            layout: crate::LinkerLayout::Hoisted
+        }
+    );
+
+    #[cfg(unix)]
+    {
+        let bin_dir = project.join("node_modules/.bin");
+        let cli_ref = std::fs::read_link(bin_dir.join("cli")).map_or_else(
+            |_| std::fs::read_to_string(bin_dir.join("cli")).unwrap(),
+            |p| p.to_string_lossy().into_owned(),
+        );
+        assert!(
+            cli_ref.contains("direct-tool/bin.js") && !cli_ref.contains(".lpm"),
+            "direct dep bin must take precedence and point directly into ../<slot>/<bin>: {cli_ref}"
+        );
+        assert!(
+            bin_dir.join("helper-cli").symlink_metadata().is_err(),
+            "transitive dep bin must not be exposed in root node_modules/.bin"
+        );
+    }
+
+    // Incremental re-link with identical targets skips all 3 entries.
+    let r2 = link_packages_v2(
+        &project,
+        vec![direct_tool.clone(), helper.clone(), aliased],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r2.linked, 0);
+    assert_eq!(r2.skipped, 3);
+    assert!(
+        crate::v2::hoisted_v2_id_path(&project).is_file(),
+        "flat hoisted install must write O(1) .lpm/hoisted-v2.id sidecar"
+    );
+
+    // Removing `my-alias` prunes it cleanly while skipping the remaining 2.
+    let r3 = link_packages_v2(
+        &project,
+        vec![direct_tool, helper],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r3.skipped, 2);
+    assert!(!project.join("node_modules/my-alias").exists());
+}
+
+#[test]
+fn restore_pristine_project_package_dir_preserves_declared_nested_and_drops_tampered_extras() {
+    // Place the project under a directory named `.lpm` to verify detection uses
+    // `.lpm-link-meta.json` rather than ancestor directory name matching.
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join(".lpm/workspace/project");
+    let src_obj = tmp.path().join("store-obj");
+    std::fs::create_dir_all(&src_obj).unwrap();
+    std::fs::write(src_obj.join("index.js"), b"pristine").unwrap();
+
+    let live_flat_pkg = project.join("node_modules/outer");
+    let declared_nested = live_flat_pkg.join("node_modules/inner");
+    let tampered_extra = live_flat_pkg.join("node_modules/evil-extra");
+    std::fs::create_dir_all(&declared_nested).unwrap();
+    std::fs::create_dir_all(&tampered_extra).unwrap();
+    std::fs::write(live_flat_pkg.join("index.js"), b"tampered").unwrap();
+    std::fs::write(declared_nested.join("index.js"), b"inner-ok").unwrap();
+    std::fs::write(tampered_extra.join("index.js"), b"evil").unwrap();
+
+    // Pristine source also ships a bundled dependency `node_modules/bundled-dep`.
+    std::fs::create_dir_all(src_obj.join("node_modules/bundled-dep")).unwrap();
+    std::fs::write(
+        src_obj.join("node_modules/bundled-dep/index.js"),
+        b"bundled-pristine",
+    )
+    .unwrap();
+
+    // Plant a spoofed `.lpm/hoisted-v2.json` inside `outer/` claiming `evil-extra`
+    // is declared; restore must ignore it and drop `evil-extra` while preserving
+    // valid `inner` and pristine `bundled-dep`.
+    std::fs::create_dir_all(live_flat_pkg.join(".lpm")).unwrap();
+    std::fs::write(
+        live_flat_pkg.join(".lpm/hoisted-v2.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "generation_id": "spoof",
+            "entries": [{
+                "rel_path": "evil-extra",
+                "name": "evil-extra",
+                "version": "1.0.0",
+                "source_sri": "sha512-evil",
+                "fingerprint": "fp",
+                "kind": "cas"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    crate::v2::HoistedV2Manifest {
+        schema_version: crate::v2::flat_hoist::HOISTED_V2_SCHEMA_VERSION,
+        generation_id: "gen-1".to_string(),
+        entries: vec![
+            crate::v2::HoistedV2Entry {
+                rel_path: "outer".to_string(),
+                name: "outer".to_string(),
+                version: "1.0.0".to_string(),
+                source_sri: "sha512-outer".to_string(),
+                fingerprint: "fp1".to_string(),
+                kind: "cas".to_string(),
+                link_target: None,
+                detached: true,
+                patch_fingerprint: None,
+                instance_id: None,
+            },
+            crate::v2::HoistedV2Entry {
+                rel_path: "outer/node_modules/inner".to_string(),
+                name: "inner".to_string(),
+                version: "1.0.0".to_string(),
+                source_sri: "sha512-inner".to_string(),
+                fingerprint: "fp2".to_string(),
+                kind: "cas".to_string(),
+                link_target: None,
+                detached: true,
+                patch_fingerprint: None,
+                instance_id: None,
+            },
+        ],
+    }
+    .write_atomic(&project)
+    .unwrap();
+
+    crate::v2::restore_pristine_project_package_dir(&project, &live_flat_pkg, &src_obj).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(live_flat_pkg.join("index.js")).unwrap(),
+        "pristine"
+    );
+    assert_eq!(
+        std::fs::read_to_string(live_flat_pkg.join("node_modules/bundled-dep/index.js")).unwrap(),
+        "bundled-pristine",
+        "pristine bundled dependencies must be preserved alongside declared nested slots"
+    );
+    assert_eq!(
+        std::fs::read_to_string(declared_nested.join("index.js")).unwrap(),
+        "inner-ok",
+        "flat hoisted restore must preserve declared nested node_modules children even when source has bundled deps"
+    );
+    assert!(
+        !tampered_extra.exists(),
+        "flat hoisted restore must drop undeclared tampered entries and ignore spoofed manifests inside node_modules"
+    );
+
+    // Replacing a declared `cas` nested slot with a symlink must fail closed
+    // instead of silently succeeding or moving the symlink into the restored tree.
+    let outside = tmp.path().join("outside-target");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), b"outside").unwrap();
+    std::fs::remove_dir_all(&declared_nested).unwrap();
+    lpm_common::symlink::create_dir_symlink_or_junction(&outside, &declared_nested).unwrap();
+    let err = crate::v2::restore_pristine_project_package_dir(&project, &live_flat_pkg, &src_obj)
+        .expect_err("tampered symlink at a non-linked declared slot must fail closed");
+    assert!(
+        err.to_string().contains("invalid or tampered"),
+        "expected invalid/tampered restore error, got: {err}"
+    );
+}
+
+#[test]
+fn hoisted_v2_manifest_rejects_traversal_and_unsafe_rel_paths() {
+    for bad in [
+        "",
+        "..",
+        ".",
+        "../src",
+        "../../outside-victim",
+        "/etc/passwd",
+        r"a\b",
+        "C:/foo",
+        "a/b",
+        "@scope",
+        "@/pkg",
+        "@scope/pkg/extra",
+        ".bin",
+        ".lpm",
+        "node_modules",
+        "a/node_modules/..",
+        "a/node_modules/.bin",
+        "a/node_modules/.lpm",
+        "a/node_modules/node_modules/b",
+        "a/node_modules/",
+    ] {
+        assert!(
+            !crate::is_valid_hoisted_rel_path(bad),
+            "must reject unsafe rel_path {bad:?}"
+        );
+    }
+    for good in [
+        "lodash",
+        "@scope/pkg",
+        "a/node_modules/debug",
+        "@scope/a/node_modules/@other/b",
+        "a/node_modules/b/node_modules/c",
+    ] {
+        assert!(
+            crate::is_valid_hoisted_rel_path(good),
+            "must accept valid rel_path {good:?}"
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dot_lpm = tmp.path().join(".lpm");
+    std::fs::create_dir_all(&dot_lpm).unwrap();
+    std::fs::write(
+        dot_lpm.join("hoisted-v2.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "generation_id": "g1",
+            "entries": [{
+                "rel_path": "../../outside-victim",
+                "name": "evil",
+                "version": "1.0.0",
+                "source_sri": "sha512-x",
+                "fingerprint": "fp",
+                "kind": "cas"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        crate::v2::HoistedV2Manifest::read_from(tmp.path()).is_none(),
+        "manifest with any unsafe rel_path must be rejected completely"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn flat_hoist_never_prunes_or_creates_through_symlinked_parent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::from_lpm_root(&lpm_common::LpmRoot::from_dir(tmp.path().join("store")));
+    let project = tmp.path().join("project");
+    let outside = tmp.path().join("outside-victim");
+    std::fs::create_dir_all(outside.join("node_modules/child")).unwrap();
+    std::fs::write(outside.join("node_modules/child/keep.txt"), b"victim").unwrap();
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    std::os::unix::fs::symlink(&outside, project.join("node_modules/parent")).unwrap();
+
+    // Seed a manifest claiming `parent/node_modules/child` was owned previously.
+    crate::v2::HoistedV2Manifest {
+        schema_version: 1,
+        generation_id: "old".to_string(),
+        entries: vec![
+            crate::v2::HoistedV2Entry {
+                rel_path: "parent".to_string(),
+                name: "parent".to_string(),
+                version: "1.0.0".to_string(),
+                source_sri: "sha512-old".to_string(),
+                fingerprint: "old".to_string(),
+                kind: "cas".to_string(),
+                link_target: None,
+                detached: true,
+                patch_fingerprint: None,
+                instance_id: None,
+            },
+            crate::v2::HoistedV2Entry {
+                rel_path: "parent/node_modules/child".to_string(),
+                name: "child".to_string(),
+                version: "1.0.0".to_string(),
+                source_sri: "sha512-old2".to_string(),
+                fingerprint: "old2".to_string(),
+                kind: "cas".to_string(),
+                link_target: None,
+                detached: true,
+                patch_fingerprint: None,
+                instance_id: None,
+            },
+        ],
+    }
+    .write_atomic(&project)
+    .unwrap();
+
+    let sri_a = synthetic_sri(b"symlink-parent/a@1");
+    write_object(
+        &store,
+        &sri_a,
+        &[("package.json", br#"{"name":"other","version":"1.0.0"}"#)],
+    );
+    let other = target("other", "1.0.0", &sri_a, true);
+
+    link_packages_v2(&project, vec![other], &store, LinkerMode::Hoisted, None).unwrap();
+
+    assert_eq!(
+        std::fs::read(outside.join("node_modules/child/keep.txt")).unwrap(),
+        b"victim",
+        "pruning through a symlinked parent must never touch target contents outside node_modules"
+    );
+}
+
+#[test]
+fn flat_hoist_protects_real_user_self_dir_and_nests_colliding_transitive() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::from_lpm_root(&lpm_common::LpmRoot::from_dir(tmp.path().join("store")));
+    let project = tmp.path().join("project");
+    let user_self = project.join("node_modules/my-app");
+    std::fs::create_dir_all(&user_self).unwrap();
+    std::fs::write(user_self.join("keep.txt"), b"user-data").unwrap();
+
+    let sri_dep = synthetic_sri(b"self-protect/dep@1");
+    let sri_trans = synthetic_sri(b"self-protect/my-app@1");
+    write_object(
+        &store,
+        &sri_dep,
+        &[(
+            "package.json",
+            br#"{"name":"dep","version":"1.0.0","dependencies":{"my-app":"1.0.0"}}"#,
+        )],
+    );
+    write_object(
+        &store,
+        &sri_trans,
+        &[("package.json", br#"{"name":"my-app","version":"1.0.0"}"#)],
+    );
+
+    let mut dep = target("dep", "1.0.0", &sri_dep, true);
+    let trans = target("my-app", "1.0.0", &sri_trans, false);
+    Arc::make_mut(&mut dep.target)
+        .dependencies
+        .push(LinkDependency::registry("my-app", "1.0.0"));
+    dep.dependency_targets
+        .insert("my-app".to_string(), trans.instance_id);
+
+    link_packages_v2(
+        &project,
+        vec![dep, trans],
+        &store,
+        LinkerMode::Hoisted,
+        Some("my-app"),
+    )
+    .unwrap();
+
+    assert_eq!(
+        std::fs::read(user_self.join("keep.txt")).unwrap(),
+        b"user-data",
+        "real user directory at node_modules/<self_name> must not be overwritten"
+    );
+    assert!(
+        project
+            .join("node_modules/dep/node_modules/my-app/package.json")
+            .is_file(),
+        "colliding transitive with project self name must nest under its consumer"
+    );
+}
+
+#[test]
+fn flat_hoist_planner_enforces_soundness_on_cycles_peers_and_reserved_workspace_slots() {
+    // Unrepresentable mutually conflicting cycle (`a@1 -> b@1 -> a@2 -> b@2 -> a@1`)
+    // cannot be soundly represented in any finite flat tree and must fail closed
+    // recommending `--linker=linked` or `--linker=isolated`.
+    let mut a1 = target("a", "1.0.0", "sha512-a1", true);
+    let mut b1 = target("b", "1.0.0", "sha512-b1", true);
+    let mut a2 = target("a", "2.0.0", "sha512-a2", false);
+    let mut b2 = target("b", "2.0.0", "sha512-b2", false);
+
+    a1.dependency_targets
+        .insert("b".to_string(), b1.instance_id);
+    b1.dependency_targets
+        .insert("a".to_string(), a2.instance_id);
+    a2.dependency_targets
+        .insert("b".to_string(), b2.instance_id);
+    b2.dependency_targets
+        .insert("a".to_string(), a1.instance_id);
+
+    let err = crate::v2::flat_hoist::plan_flat_hoist(&[
+        Arc::new(a1),
+        Arc::new(b1),
+        Arc::new(a2),
+        Arc::new(b2),
+    ])
+    .expect_err(
+        "unrepresentable conflicting cycle must fail closed instead of returning an unsound layout",
+    );
+    let msg = err.to_string();
+    assert!(
+        msg.contains("--linker=linked") || msg.contains("--linker=isolated"),
+        "cycle failure must recommend virtual-store linkers, got: {msg}"
+    );
+
+    // Soundly representable cycle (`x@1 -> y@1 -> x@2 -> y@1`) succeeds and
+    // every edge resolves upward to its exact target instance.
+    let mut x1 = target("x", "1.0.0", "sha512-x1", true);
+    let mut y1 = target("y", "1.0.0", "sha512-y1", true);
+    let mut x2 = target("x", "2.0.0", "sha512-x2", false);
+    x1.dependency_targets
+        .insert("y".to_string(), y1.instance_id);
+    y1.dependency_targets
+        .insert("x".to_string(), x2.instance_id);
+    x2.dependency_targets
+        .insert("y".to_string(), y1.instance_id);
+    let representable =
+        crate::v2::flat_hoist::plan_flat_hoist(&[Arc::new(x1), Arc::new(y1), Arc::new(x2)])
+            .expect("representable cycle must succeed cleanly");
+    assert!(
+        representable
+            .iter()
+            .any(|p| p.rel_path == "y/node_modules/x"),
+        "x@2 must nest under y@1: {representable:?}"
+    );
+
+    // Conflicting direct dependency and peer dependency on the same slot of one
+    // consumer cannot be soundly represented in a flat tree and must fail closed.
+    let p1 = target("shared", "1.0.0", "sha512-s1", false);
+    let p2 = target("shared", "2.0.0", "sha512-s2", false);
+    let mut conflicted = target("conflicted", "1.0.0", "sha512-conflicted", true);
+    conflicted
+        .dependency_targets
+        .insert("shared".to_string(), p1.instance_id);
+    conflicted
+        .peer_targets
+        .insert("shared".to_string(), p2.instance_id);
+    let peer_err =
+        crate::v2::flat_hoist::plan_flat_hoist(&[Arc::new(conflicted), Arc::new(p1), Arc::new(p2)])
+            .expect_err("conflicting direct dep and peer on same slot must fail closed");
+    assert!(
+        peer_err.to_string().contains("--linker=linked"),
+        "peer slot conflict error must recommend virtual-store linkers, got: {peer_err}"
+    );
+
+    // Reserved direct workspace link `foo` forces `bar -> foo@1` to nest under `bar`.
+    let mut bar = target("bar", "1.0.0", "sha512-bar", true);
+    let foo1 = target("foo", "1.0.0", "sha512-foo1", false);
+    bar.dependency_targets
+        .insert("foo".to_string(), foo1.instance_id);
+    let reserved = HashSet::from(["foo".to_string()]);
+    let ws_placements = crate::v2::flat_hoist::plan_flat_hoist_with_reserved(
+        &[Arc::new(bar), Arc::new(foo1)],
+        &reserved,
+    )
+    .unwrap();
+    assert!(
+        ws_placements
+            .iter()
+            .any(|p| p.rel_path == "bar/node_modules/foo"),
+        "transitive dep colliding with reserved workspace link must nest under consumer: {ws_placements:?}"
+    );
+    assert!(
+        !ws_placements.iter().any(|p| p.rel_path == "foo"),
+        "reserved root slot must not be claimed by transitive dep"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn flat_hoist_planner_handles_case_colliding_slot_names_on_case_insensitive_os() {
+    let mut a = target("a", "1.0.0", "sha512-a", true);
+    let mut b = target("b", "1.0.0", "sha512-b", true);
+    let upper = target("JSONStream", "1.0.0", "sha512-u", false);
+    let lower = target("jsonstream", "1.0.0", "sha512-l", false);
+    a.dependency_targets
+        .insert("JSONStream".to_string(), upper.instance_id);
+    b.dependency_targets
+        .insert("jsonstream".to_string(), lower.instance_id);
+
+    let placements = crate::v2::flat_hoist::plan_flat_hoist(&[
+        Arc::new(a),
+        Arc::new(b),
+        Arc::new(upper),
+        Arc::new(lower),
+    ])
+    .unwrap();
+    assert_eq!(
+        placements
+            .iter()
+            .filter(|p| p.depth == 1 && p.rel_path.eq_ignore_ascii_case("jsonstream"))
+            .count(),
+        1,
+        "at most one case-colliding package may occupy root on case-insensitive OS: {placements:?}"
+    );
+    assert_eq!(
+        placements
+            .iter()
+            .filter(|p| p.depth == 2 && p.rel_path.to_ascii_lowercase().ends_with("/jsonstream"))
+            .count(),
+        1,
+        "second case-colliding package must nest under its consumer: {placements:?}"
+    );
+
+    // Two distinct direct root dependencies colliding only by case must fail
+    // closed instead of silently dropping one of them.
+    let direct_upper = target("JSONStream", "1.0.0", "sha512-du", true);
+    let direct_lower = target("jsonstream", "1.0.0", "sha512-dl", true);
+    let direct_err =
+        crate::v2::flat_hoist::plan_flat_hoist(&[Arc::new(direct_upper), Arc::new(direct_lower)])
+            .expect_err("case-colliding direct root dependencies must return a conflict error");
+    assert!(
+        direct_err.to_string().contains("collide"),
+        "expected case-collision error, got: {direct_err}"
+    );
+}
+
+#[test]
+fn flat_hoisted_preserves_bundled_dependencies_on_fresh_and_warm_installs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    // `outer@1` ships a bundled `node_modules/foo` (`foo@3.0.0`) and depends on
+    // `bar@1.0.0` which depends on `foo@1.0.0`. Root also depends on `bar@2.0.0`
+    // and `foo@2.0.0`, forcing `bar@1.0.0` under `outer/node_modules/bar`.
+    // Because `outer` bundles `foo@3.0.0`, `foo@1.0.0` must nest under
+    // `outer/node_modules/bar/node_modules/foo` instead of colliding with or
+    // overwriting `outer/node_modules/foo`.
+    let outer_sri = synthetic_sri(b"bundled/outer@1");
+    write_object(
+        &store,
+        &outer_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"outer","version":"1.0.0","dependencies":{"bar":"1.0.0"},"bundleDependencies":["foo"]}"#,
+            ),
+            (
+                "node_modules/foo/package.json",
+                br#"{"name":"foo","version":"3.0.0"}"#,
+            ),
+            ("node_modules/foo/index.js", b"module.exports = '3.0.0';\n"),
+        ],
+    );
+    let bar1_sri = synthetic_sri(b"bundled/bar@1");
+    write_object(
+        &store,
+        &bar1_sri,
+        &[(
+            "package.json",
+            br#"{"name":"bar","version":"1.0.0","dependencies":{"foo":"1.0.0"}}"#,
+        )],
+    );
+    let bar2_sri = synthetic_sri(b"bundled/bar@2");
+    write_object(
+        &store,
+        &bar2_sri,
+        &[("package.json", br#"{"name":"bar","version":"2.0.0"}"#)],
+    );
+    let foo1_sri = synthetic_sri(b"bundled/foo@1");
+    write_object(
+        &store,
+        &foo1_sri,
+        &[
+            ("package.json", br#"{"name":"foo","version":"1.0.0"}"#),
+            ("index.js", b"module.exports = '1.0.0';\n"),
+        ],
+    );
+    let foo2_sri = synthetic_sri(b"bundled/foo@2");
+    write_object(
+        &store,
+        &foo2_sri,
+        &[
+            ("package.json", br#"{"name":"foo","version":"2.0.0"}"#),
+            ("index.js", b"module.exports = '2.0.0';\n"),
+        ],
+    );
+
+    let foo1 = target("foo", "1.0.0", &foo1_sri, false);
+    let foo2 = target("foo", "2.0.0", &foo2_sri, true);
+    let mut bar1 = target("bar", "1.0.0", &bar1_sri, false);
+    Arc::make_mut(&mut bar1.target)
+        .dependencies
+        .push(LinkDependency::registry("foo", "1.0.0"));
+    bar1.dependency_targets
+        .insert("foo".to_string(), foo1.instance_id);
+    let bar2 = target("bar", "2.0.0", &bar2_sri, true);
+    let mut outer = target("outer", "1.0.0", &outer_sri, true);
+    Arc::make_mut(&mut outer.target)
+        .dependencies
+        .push(LinkDependency::registry("bar", "1.0.0"));
+    outer
+        .dependency_targets
+        .insert("bar".to_string(), bar1.instance_id);
+
+    let targets = vec![outer, bar1, bar2, foo1, foo2];
+
+    // Fresh install (no pre-existing node_modules).
+    link_packages_v2(&project, targets.clone(), &store, LinkerMode::Hoisted, None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.join("node_modules/outer/node_modules/foo/index.js"))
+            .unwrap(),
+        "module.exports = '3.0.0';\n",
+        "fresh flat install must preserve outer's bundled foo@3.0.0"
+    );
+    assert_eq!(
+        std::fs::read_to_string(
+            project.join("node_modules/outer/node_modules/bar/node_modules/foo/index.js")
+        )
+        .unwrap(),
+        "module.exports = '1.0.0';\n",
+        "bar@1.0.0's foo@1.0.0 must nest below outer's bundled foo@3.0.0"
+    );
+
+    // Warm relink over existing node_modules must also preserve bundled foo@3.0.0.
+    link_packages_v2(&project, targets, &store, LinkerMode::Hoisted, None).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.join("node_modules/outer/node_modules/foo/index.js"))
+            .unwrap(),
+        "module.exports = '3.0.0';\n",
+        "warm flat relink must preserve outer's bundled foo@3.0.0"
+    );
+}
+
+#[test]
+fn flat_hoisted_replaces_undeclared_shipped_node_modules_for_declared_dependency() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+
+    let leaf1_sri = synthetic_sri(b"undeclared-shipped/leaf@1");
+    write_object(
+        &store,
+        &leaf1_sri,
+        &[
+            ("package.json", br#"{"name":"leaf","version":"1.0.0"}"#),
+            ("index.js", b"module.exports = '1.0.0';\n"),
+        ],
+    );
+    let leaf2_sri = synthetic_sri(b"undeclared-shipped/leaf@2");
+    write_object(
+        &store,
+        &leaf2_sri,
+        &[
+            ("package.json", br#"{"name":"leaf","version":"2.0.0"}"#),
+            ("index.js", b"module.exports = '2.0.0';\n"),
+        ],
+    );
+    // `host` declares `"leaf": "1.0.0"` in dependencies while its tarball
+    // ships an undeclared `node_modules/leaf` (`3.0.0`).
+    let host_sri = synthetic_sri(b"undeclared-shipped/host@1");
+    write_object(
+        &store,
+        &host_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"host","version":"1.0.0","dependencies":{"leaf":"1.0.0"}}"#,
+            ),
+            (
+                "node_modules/leaf/package.json",
+                br#"{"name":"leaf","version":"3.0.0"}"#,
+            ),
+            ("node_modules/leaf/index.js", b"module.exports = '3.0.0';\n"),
+        ],
+    );
+
+    // Case A: `leaf@1.0.0` would otherwise hoist to root (also a direct root dep).
+    // `host` must nest `leaf@1.0.0` on top of its shipped `node_modules/leaf` so
+    // the stale `3.0.0` copy never shadows root `leaf@1.0.0`.
+    let project_hoisted = tmp.path().join("project-hoisted");
+    std::fs::create_dir_all(&project_hoisted).unwrap();
+    let leaf1_root = target("leaf", "1.0.0", &leaf1_sri, true);
+    let mut host_a = target("host", "1.0.0", &host_sri, true);
+    Arc::make_mut(&mut host_a.target)
+        .dependencies
+        .push(LinkDependency::registry("leaf", "1.0.0"));
+    host_a
+        .dependency_targets
+        .insert("leaf".to_string(), leaf1_root.instance_id);
+    link_packages_v2(
+        &project_hoisted,
+        vec![host_a, leaf1_root],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(
+            project_hoisted.join("node_modules/host/node_modules/leaf/index.js")
+        )
+        .unwrap(),
+        "module.exports = '1.0.0';\n",
+        "declared leaf@1.0.0 must replace undeclared tarball-shipped leaf@3.0.0 even when root has leaf@1.0.0"
+    );
+
+    // Case B: root has `leaf@2.0.0`, forcing `host`'s `leaf@1.0.0` to nest.
+    let project_nested = tmp.path().join("project-nested");
+    std::fs::create_dir_all(&project_nested).unwrap();
+    let leaf1 = target("leaf", "1.0.0", &leaf1_sri, false);
+    let leaf2 = target("leaf", "2.0.0", &leaf2_sri, true);
+    let mut host_b = target("host", "1.0.0", &host_sri, true);
+    Arc::make_mut(&mut host_b.target)
+        .dependencies
+        .push(LinkDependency::registry("leaf", "1.0.0"));
+    host_b
+        .dependency_targets
+        .insert("leaf".to_string(), leaf1.instance_id);
+    link_packages_v2(
+        &project_nested,
+        vec![host_b, leaf1, leaf2],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(
+            project_nested.join("node_modules/host/node_modules/leaf/index.js")
+        )
+        .unwrap(),
+        "module.exports = '1.0.0';\n",
+        "nested declared leaf@1.0.0 must replace undeclared tarball-shipped leaf@3.0.0"
+    );
+}
+
+#[test]
+fn restore_pristine_prefers_manifest_nested_slot_and_validates_linked_targets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let project = tmp.path().join("project");
+    let src_obj = tmp.path().join("store-obj");
+    let real_ws_target = project.join("packages/local-lib");
+    let evil_target = tmp.path().join("evil-outside");
+    std::fs::create_dir_all(&real_ws_target).unwrap();
+    std::fs::create_dir_all(&evil_target).unwrap();
+    std::fs::write(real_ws_target.join("index.js"), b"real-ws").unwrap();
+    std::fs::write(evil_target.join("index.js"), b"evil").unwrap();
+
+    // Pristine tarball ships `node_modules/foo` (`0.9.0`).
+    std::fs::create_dir_all(src_obj.join("node_modules/foo")).unwrap();
+    std::fs::write(src_obj.join("index.js"), b"pristine-outer").unwrap();
+    std::fs::write(src_obj.join("node_modules/foo/index.js"), b"0.9.0").unwrap();
+
+    // Live flat package has planned nested `foo` (`1.0.0`) and valid linked `good-link`.
+    let live_pkg = project.join("node_modules/outer");
+    std::fs::create_dir_all(live_pkg.join("node_modules/foo")).unwrap();
+    std::fs::write(live_pkg.join("index.js"), b"tampered-outer").unwrap();
+    std::fs::write(live_pkg.join("node_modules/foo/index.js"), b"1.0.0").unwrap();
+    let expected_rel = "../../../packages/local-lib";
+    let good_link = live_pkg.join("node_modules/good-link");
+    lpm_common::symlink::create_dir_symlink_or_junction(
+        std::path::Path::new(expected_rel),
+        &good_link,
+    )
+    .unwrap();
+
+    crate::v2::HoistedV2Manifest {
+        schema_version: crate::v2::flat_hoist::HOISTED_V2_SCHEMA_VERSION,
+        generation_id: "g1".to_string(),
+        entries: vec![
+            crate::v2::HoistedV2Entry {
+                rel_path: "outer".to_string(),
+                name: "outer".to_string(),
+                version: "1.0.0".to_string(),
+                source_sri: "sha512-outer".to_string(),
+                fingerprint: "fp0".to_string(),
+                kind: "cas".to_string(),
+                link_target: None,
+                detached: true,
+                patch_fingerprint: None,
+                instance_id: None,
+            },
+            crate::v2::HoistedV2Entry {
+                rel_path: "outer/node_modules/foo".to_string(),
+                name: "foo".to_string(),
+                version: "1.0.0".to_string(),
+                source_sri: "sha512-foo1".to_string(),
+                fingerprint: "fp1".to_string(),
+                kind: "cas".to_string(),
+                link_target: None,
+                detached: true,
+                patch_fingerprint: None,
+                instance_id: None,
+            },
+            crate::v2::HoistedV2Entry {
+                rel_path: "outer/node_modules/good-link".to_string(),
+                name: "good-link".to_string(),
+                version: "1.0.0".to_string(),
+                source_sri: String::new(),
+                fingerprint: "fp2".to_string(),
+                kind: "linked".to_string(),
+                link_target: Some(expected_rel.to_string()),
+                detached: false,
+                patch_fingerprint: None,
+                instance_id: None,
+            },
+        ],
+    }
+    .write_atomic(&project)
+    .unwrap();
+
+    crate::v2::restore_pristine_project_package_dir(&project, &live_pkg, &src_obj).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(live_pkg.join("index.js")).unwrap(),
+        "pristine-outer"
+    );
+    assert_eq!(
+        std::fs::read_to_string(live_pkg.join("node_modules/foo/index.js")).unwrap(),
+        "1.0.0",
+        "manifest-declared nested foo@1.0.0 must win over tarball-shipped foo@0.9.0"
+    );
+    assert!(
+        good_link.symlink_metadata().is_ok(),
+        "linked nested symlink matching recorded link_target must be preserved"
+    );
+
+    // 1. Tampering `good-link` to point to `evil_target` must fail closed.
+    lpm_common::symlink::remove_symlink_or_junction_entry(&good_link).unwrap();
+    lpm_common::symlink::create_dir_symlink_or_junction(&evil_target, &good_link).unwrap();
+    let err = crate::v2::restore_pristine_project_package_dir(&project, &live_pkg, &src_obj)
+        .expect_err("tampered linked nested symlink must fail closed");
+    assert!(
+        err.to_string().contains("invalid or tampered"),
+        "expected tampered restore error, got: {err}"
+    );
+
+    // 2. On Unix, backslash is a literal filename character and must NOT match `/`.
+    #[cfg(unix)]
+    {
+        assert!(
+            !crate::v2::project_store::linked_target_paths_match(
+                &live_pkg,
+                "good-link",
+                std::path::Path::new(r"../../../packages\local-lib"),
+                "../../../packages/local-lib",
+            ),
+            "Unix link target comparison must treat backslash as a literal character"
+        );
+        assert!(
+            lpm_common::link_targets_equivalent(
+                &real_ws_target,
+                &good_link,
+                std::path::Path::new(expected_rel),
+            ),
+            "link_targets_equivalent must match resolved target against relative `..` path"
+        );
+    }
+
+    // 3. Deleting a declared nested slot (`foo`) must fail closed rather than
+    //    silently falling back to the pristine tarball's shipped `foo@0.9.0`.
+    lpm_common::symlink::remove_symlink_or_junction_entry(&good_link).unwrap();
+    lpm_common::symlink::create_dir_symlink_or_junction(
+        std::path::Path::new(expected_rel),
+        &good_link,
+    )
+    .unwrap();
+    std::fs::remove_dir_all(live_pkg.join("node_modules/foo")).unwrap();
+    let missing_err =
+        crate::v2::restore_pristine_project_package_dir(&project, &live_pkg, &src_obj)
+            .expect_err("missing declared nested slot must fail closed");
+    assert!(
+        missing_err.to_string().contains("missing"),
+        "expected missing declared slot error, got: {missing_err}"
+    );
+    assert!(
+        !live_pkg.join("node_modules/foo").exists(),
+        "failed restore must roll back rather than leaving shipped foo@0.9.0 behind"
+    );
+}
+
+#[test]
+fn flat_hoisted_pruning_nested_override_of_shipped_slot_restores_parent_shipped_copy() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    // `host` ships `node_modules/leaf` (`3.0.0`) inside its tarball.
+    let host_sri = synthetic_sri(b"prune-shipped/host@1");
+    write_object(
+        &store,
+        &host_sri,
+        &[
+            ("package.json", br#"{"name":"host","version":"1.0.0"}"#),
+            (
+                "node_modules/leaf/package.json",
+                br#"{"name":"leaf","version":"3.0.0"}"#,
+            ),
+            ("node_modules/leaf/index.js", b"module.exports = '3.0.0';\n"),
+        ],
+    );
+    let leaf1_sri = synthetic_sri(b"prune-shipped/leaf@1");
+    write_object(
+        &store,
+        &leaf1_sri,
+        &[
+            ("package.json", br#"{"name":"leaf","version":"1.0.0"}"#),
+            ("index.js", b"module.exports = '1.0.0';\n"),
+        ],
+    );
+
+    // Install 1: `host` declares `leaf@1.0.0`, replacing its shipped `leaf@3.0.0`.
+    let leaf1 = target("leaf", "1.0.0", &leaf1_sri, false);
+    let mut host_with_dep = target("host", "1.0.0", &host_sri, true);
+    Arc::make_mut(&mut host_with_dep.target)
+        .dependencies
+        .push(LinkDependency::registry("leaf", "1.0.0"));
+    host_with_dep
+        .dependency_targets
+        .insert("leaf".to_string(), leaf1.instance_id);
+    link_packages_v2(
+        &project,
+        vec![host_with_dep, leaf1],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.join("node_modules/host/node_modules/leaf/index.js"))
+            .unwrap(),
+        "module.exports = '1.0.0';\n"
+    );
+
+    // Install 2 (warm incremental): `host` no longer has a planned nested `leaf`;
+    // pruning `host/node_modules/leaf` must mark `host` dirty and restore its
+    // tarball-shipped `leaf@3.0.0` so incremental state matches a fresh install.
+    let host_without_dep = target("host", "1.0.0", &host_sri, true);
+    link_packages_v2(
+        &project,
+        vec![host_without_dep],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(project.join("node_modules/host/node_modules/leaf/index.js"))
+            .unwrap(),
+        "module.exports = '3.0.0';\n",
+        "pruning a nested override of a tarball-shipped slot must restore the parent's shipped copy"
+    );
+}
+
+#[test]
+fn flat_hoisted_defers_virtual_store_deletion_under_workspace_transaction_and_reports_healthy_layout()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let ws_root = tmp.path().join("ws");
+    let member = ws_root.join("packages/app");
+    std::fs::create_dir_all(&member).unwrap();
+    std::fs::write(
+        ws_root.join("package.json"),
+        r#"{"name":"ws-root","private":true,"version":"1.0.0","workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        member.join("package.json"),
+        r#"{"name":"app","version":"1.0.0"}"#,
+    )
+    .unwrap();
+
+    let sri_a = synthetic_sri(b"defer-prune/a@1");
+    write_object(
+        &store,
+        &sri_a,
+        &[("package.json", br#"{"name":"a","version":"1.0.0"}"#)],
+    );
+
+    // Part A: Unreferenced `node_modules/.lpm` (no sibling member symlinks):
+    // `defer_store_pruning = true` must keep `.lpm` intact; `false` removes it.
+    let standalone = tmp.path().join("standalone");
+    let standalone_lpm = standalone.join("node_modules/.lpm");
+    std::fs::create_dir_all(&standalone_lpm).unwrap();
+    std::fs::write(standalone_lpm.join(".store-id"), b"s1\n").unwrap();
+    let deferred_plan = link_v2_prepare(
+        &standalone,
+        vec![target("a", "1.0.0", &sri_a, true)],
+        &store,
+        LinkerMode::Hoisted,
+    )
+    .unwrap()
+    .with_deferred_store_pruning(true);
+    crate::v2::link_packages_v2_with_plan(&standalone, deferred_plan, &store, None).unwrap();
+    assert!(
+        standalone_lpm.is_dir(),
+        "defer_store_pruning=true must preserve even an unreferenced node_modules/.lpm"
+    );
+    let immediate_plan = link_v2_prepare(
+        &standalone,
+        vec![target("a", "1.0.0", &sri_a, true)],
+        &store,
+        LinkerMode::Hoisted,
+    )
+    .unwrap()
+    .with_deferred_store_pruning(false);
+    crate::v2::link_packages_v2_with_plan(&standalone, immediate_plan, &store, None).unwrap();
+    assert!(
+        !standalone_lpm.exists(),
+        "defer_store_pruning=false must remove an unreferenced node_modules/.lpm"
+    );
+
+    // Part B: Shared `<root>/node_modules/.lpm` referenced by linked `member`.
+    let root_lpm = ws_root.join("node_modules/.lpm");
+    std::fs::create_dir_all(root_lpm.join("a@1/node_modules/a")).unwrap();
+    std::fs::write(
+        root_lpm.join(".manifest.json"),
+        r#"{"schema_version":1,"layout":"project-local-virtual-store","linker_mode":"linked","strict_hoist":false,"root_entries":[],"store_keys":[]}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(member.join("node_modules")).unwrap();
+    lpm_common::symlink::create_dir_symlink_or_junction(
+        std::path::Path::new("../../../node_modules/.lpm/a@1/node_modules/a"),
+        &member.join("node_modules/a"),
+    )
+    .unwrap();
+
+    // Link root as flat hoisted with `defer_store_pruning = true` (active workspace transaction).
+    let plan = link_v2_prepare(
+        &ws_root,
+        vec![target("a", "1.0.0", &sri_a, true)],
+        &store,
+        LinkerMode::Hoisted,
+    )
+    .unwrap()
+    .with_deferred_store_pruning(true);
+    crate::v2::link_packages_v2_with_plan(&ws_root, plan, &store, None).unwrap();
+
+    assert!(
+        root_lpm.is_dir(),
+        "defer_store_pruning must keep root node_modules/.lpm intact until workspace commit"
+    );
+    // Layout health (used by `lpm doctor`) must report healthy Hoisted, not Mixed,
+    // when root `.lpm` is intentionally kept for linked sibling workspace members.
+    assert_eq!(
+        crate::LayoutPaths::for_project(&ws_root).install_appears_healthy(),
+        crate::InstallHealth::Healthy {
+            layout: crate::LinkerLayout::Hoisted
+        },
+        "hoisted root keeping shared .lpm for linked workspace members must not report Mixed"
+    );
+}
+
+#[test]
+fn flat_hoisted_generation_id_invalidates_when_node_modules_is_removed_or_emptied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let sri_a = synthetic_sri(b"gen-id-rm/a@1");
+    write_object(
+        &store,
+        &sri_a,
+        &[("package.json", br#"{"name":"a","version":"1.0.0"}"#)],
+    );
+    link_packages_v2(
+        &project,
+        vec![target("a", "1.0.0", &sri_a, true)],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+    assert!(
+        crate::v2::hoisted_v2_nm_id_path(&project).is_file(),
+        "flat hoisted install must bind generation ID inside node_modules/.lpm-hoisted-id"
+    );
+    assert!(crate::v2::read_hoisted_v2_generation_id(&project).is_some());
+
+    std::fs::remove_dir_all(project.join("node_modules")).unwrap();
+    assert!(
+        crate::v2::read_hoisted_v2_generation_id(&project).is_none(),
+        "deleting node_modules must invalidate flat generation ID"
+    );
+    std::fs::create_dir_all(project.join("node_modules")).unwrap();
+    assert!(
+        crate::v2::read_hoisted_v2_generation_id(&project).is_none(),
+        "empty recreated node_modules without .lpm-hoisted-id must invalidate flat generation ID"
+    );
+}
+
+#[test]
+fn flat_hoisted_generation_id_returns_none_for_orphaned_id_sidecar_without_manifest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let sri_a = synthetic_sri(b"gen-id-orphan/a@1");
+    write_object(
+        &store,
+        &sri_a,
+        &[("package.json", br#"{"name":"a","version":"1.0.0"}"#)],
+    );
+    link_packages_v2(
+        &project,
+        vec![target("a", "1.0.0", &sri_a, true)],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+    std::fs::remove_file(crate::v2::hoisted_v2_manifest_path(&project)).unwrap();
+    assert!(
+        crate::v2::read_hoisted_v2_generation_id(&project).is_none(),
+        "orphaned ID sidecars without .lpm/hoisted-v2.json must return None"
+    );
+}
+
+#[test]
+fn flat_hoisted_relink_sweeps_abandoned_nested_stage_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let sri_a = synthetic_sri(b"nested-stage/a@1");
+    let sri_b1 = synthetic_sri(b"nested-stage/b@1");
+    let sri_b2 = synthetic_sri(b"nested-stage/b@2");
+    write_object(
+        &store,
+        &sri_a,
+        &[(
+            "package.json",
+            br#"{"name":"a","version":"1.0.0","dependencies":{"b":"1.0.0"}}"#,
+        )],
+    );
+    write_object(
+        &store,
+        &sri_b1,
+        &[("package.json", br#"{"name":"b","version":"1.0.0"}"#)],
+    );
+    write_object(
+        &store,
+        &sri_b2,
+        &[("package.json", br#"{"name":"b","version":"2.0.0"}"#)],
+    );
+
+    let b1 = target("b", "1.0.0", &sri_b1, false);
+    let b2 = target("b", "2.0.0", &sri_b2, true);
+    let mut a = target("a", "1.0.0", &sri_a, true);
+    Arc::make_mut(&mut a.target)
+        .dependencies
+        .push(LinkDependency::registry("b", "1.0.0"));
+    a.dependency_targets.insert("b".to_string(), b1.instance_id);
+    let targets = vec![a, b1, b2];
+
+    link_packages_v2(&project, targets.clone(), &store, LinkerMode::Hoisted, None).unwrap();
+    // Force a nested relink by removing `.lpm/hoisted-v2.json` and planting an
+    // abandoned nested `.lpm-flat-stage-*` directory inside `node_modules/a/node_modules/`.
+    std::fs::remove_file(crate::v2::hoisted_v2_manifest_path(&project)).unwrap();
+    let nested_stage = project.join("node_modules/a/node_modules/.lpm-flat-stage-99999-1");
+    std::fs::create_dir_all(&nested_stage).unwrap();
+    std::fs::write(nested_stage.join("leftover.js"), b"stale").unwrap();
+
+    link_packages_v2(&project, targets, &store, LinkerMode::Hoisted, None).unwrap();
+    assert!(
+        !nested_stage.exists(),
+        "nested abandoned .lpm-flat-stage-* directory must be swept on relink"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn flat_hoisted_install_and_restore_round_trips_unix_linked_target_with_literal_backslash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"));
+    let project = tmp.path().join("project");
+    let weird_target = project.join(r"packages/we\ird");
+    std::fs::create_dir_all(&weird_target).unwrap();
+    std::fs::write(
+        weird_target.join("package.json"),
+        br#"{"name":"weird-lib","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        weird_target.join("index.js"),
+        b"module.exports = 'weird';\n",
+    )
+    .unwrap();
+
+    // `outer` depends on `weird-lib` (LinkedDirectory at `packages/we\ird`),
+    // while root has a different `weird-lib@2.0.0` so the linked copy nests
+    // at `outer/node_modules/weird-lib`.
+    let outer_sri = synthetic_sri(b"backslash-roundtrip/outer@1");
+    write_object(
+        &store,
+        &outer_sri,
+        &[
+            (
+                "package.json",
+                br#"{"name":"outer","version":"1.0.0","dependencies":{"weird-lib":"1.0.0"}}"#,
+            ),
+            ("index.js", b"pristine-outer\n"),
+        ],
+    );
+    let root_weird_sri = synthetic_sri(b"backslash-roundtrip/weird-lib@2");
+    write_object(
+        &store,
+        &root_weird_sri,
+        &[("package.json", br#"{"name":"weird-lib","version":"2.0.0"}"#)],
+    );
+
+    let root_weird = target("weird-lib", "2.0.0", &root_weird_sri, true);
+    let mut nested_weird = target("weird-lib", "1.0.0", "", false);
+    nested_weird.instance_id =
+        lpm_common::PackageInstanceId::derive("weird-lib", "1.0.0", "link:weird", "local");
+    {
+        let inner = Arc::make_mut(&mut nested_weird.target);
+        inner.materialization = Materialization::LinkedDirectory;
+        inner.store_path = weird_target;
+    }
+    let mut outer = target("outer", "1.0.0", &outer_sri, true);
+    Arc::make_mut(&mut outer.target)
+        .dependencies
+        .push(LinkDependency::registry("weird-lib", "1.0.0"));
+    outer
+        .dependency_targets
+        .insert("weird-lib".to_string(), nested_weird.instance_id);
+
+    link_packages_v2(
+        &project,
+        vec![outer, root_weird, nested_weird],
+        &store,
+        LinkerMode::Hoisted,
+        None,
+    )
+    .unwrap();
+
+    let live_outer = project.join("node_modules/outer");
+    let nested_link = live_outer.join("node_modules/weird-lib");
+    assert_eq!(
+        std::fs::read_link(&nested_link).unwrap(),
+        std::path::Path::new(r"../../../packages/we\ird")
+    );
+
+    // Tamper `outer/index.js` and restore pristine; restore must succeed and
+    // preserve the nested `"linked"` symlink containing the literal backslash.
+    std::fs::write(live_outer.join("index.js"), b"tampered\n").unwrap();
+    let source_obj = store.paths().object_dir(&outer_sri).unwrap();
+    crate::v2::restore_pristine_project_package_dir(&project, &live_outer, &source_obj)
+        .expect("restore must round-trip Unix linked target containing literal backslash");
+    assert_eq!(
+        std::fs::read_to_string(live_outer.join("index.js")).unwrap(),
+        "pristine-outer\n"
+    );
+    assert_eq!(
+        std::fs::read_link(&nested_link).unwrap(),
+        std::path::Path::new(r"../../../packages/we\ird")
     );
 }

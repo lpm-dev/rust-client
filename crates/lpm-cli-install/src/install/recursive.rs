@@ -1185,7 +1185,21 @@ async fn run_selected_workspace_install(
         let pre_install_root_strict_hoist =
             capture_pre_install_workspace_root_strict_hoist(&workspace_root);
         let root_selected = targets.iter().any(|target| target.kind == "root");
-        let shared_virtual_store_created = if root_selected && !dedupe_skip_workspace_mutation {
+        let root_uses_flat_hoisted = {
+            let global_cfg = lpm_cli_config::GlobalConfig::load();
+            crate::linker_config::resolve_effective_linker(
+                options
+                    .linker_override
+                    .or_else(crate::linker_config::current_linker_override),
+                &workspace.root_package,
+                &global_cfg,
+                &workspace_root,
+            )
+            .ok()
+                == Some(lpm_linker::LinkerMode::Hoisted)
+        };
+        let shared_virtual_store_created =
+            if root_selected && !dedupe_skip_workspace_mutation && !root_uses_flat_hoisted {
             let root_nm = workspace_root.join("node_modules");
             let root_lpm = root_nm.join(".lpm");
             if let Ok(meta) = root_nm.symlink_metadata()
@@ -1635,6 +1649,7 @@ async fn run_selected_workspace_install(
                     &workspace.members,
                     targets_changed_state,
                     fallback_cache,
+                    options.linker_override,
                 ) {
                     Ok(result) => result,
                     Err(error) => {
@@ -1713,6 +1728,7 @@ async fn run_selected_workspace_install(
                 &installed_paths,
                 shared_workspace_scan.as_ref(),
                 shared_virtual_store_created.is_some(),
+                options.linker_override,
             );
         }
         if lockfile_committed && !workspace_frozen && !dedupe_capture_only {
@@ -2022,6 +2038,9 @@ fn spawn_workspace_target_install(
     let committed_approval_scope = crate::security_approval::current_committed_approval_scope();
     let target_platform_scope = lpm_common::platform::TargetPlatform::effective();
     let strict_hoist_scope = crate::linker_config::current_strict_hoist_override();
+    let linker_override_scope = options
+        .linker_override
+        .or_else(crate::linker_config::current_linker_override);
     let recorded_resolution = resolution_task
         .as_ref()
         .map(|(coordinator, task_index)| (Arc::clone(coordinator), *task_index));
@@ -2047,17 +2066,23 @@ fn spawn_workspace_target_install(
             ));
             let install = lpm_common::platform::scope_target_platform(
                 target_platform_scope,
-                crate::linker_config::scope_strict_hoist_override(strict_hoist_scope, async move {
-                    if let Some(committed_scope) = committed_approval_scope {
-                        crate::security_approval::scope_committed_approval_options(
-                            committed_scope,
-                            install,
-                        )
-                        .await
-                    } else {
-                        install.await
-                    }
-                }),
+                crate::linker_config::scope_linker_override(
+                    linker_override_scope,
+                    crate::linker_config::scope_strict_hoist_override(
+                        strict_hoist_scope,
+                        async move {
+                            if let Some(committed_scope) = committed_approval_scope {
+                                crate::security_approval::scope_committed_approval_options(
+                                    committed_scope,
+                                    install,
+                                )
+                                .await
+                            } else {
+                                install.await
+                            }
+                        },
+                    ),
+                ),
             );
             let install = crate::trust_snapshot::with_spawned_scope(
                 trust_snapshot_scope,
@@ -2711,6 +2736,11 @@ fn reconcile_workspace_hidden_fallback_with_strict_hoist(
     root_strict_hoist: bool,
     in_memory_entries: Option<&HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>>,
 ) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
+    if lpm_linker::v2::hoisted_v2_manifest_path(workspace_root).is_file()
+        || !lpm_linker::v2::project_virtual_store_root(workspace_root).is_dir()
+    {
+        return Ok((false, None));
+    }
     let should_reconcile = targets_changed_state
         || (root_strict_hoist
             && lpm_linker::v2::project_hidden_node_modules_dir(workspace_root).exists());
@@ -2733,9 +2763,31 @@ fn reconcile_workspace_hidden_fallback_before_commit_with_cache(
     members: &[lpm_workspace::WorkspaceMember],
     targets_changed_state: bool,
     in_memory_entries: Option<&HashMap<String, lpm_linker::v2::SharedFallbackEntryMeta>>,
+    linker_override: Option<lpm_linker::LinkerMode>,
 ) -> Result<(bool, Option<lpm_linker::v2::SharedWorkspaceScan>), LpmError> {
-    let root_strict_hoist =
-        crate::linker_config::resolve_effective_strict_hoist_for_project(workspace_root);
+    let global_cfg = lpm_cli_config::GlobalConfig::load();
+    let root_pkg = lpm_workspace::read_package_json(&workspace_root.join("package.json")).ok();
+    let effective_linker_override =
+        linker_override.or_else(crate::linker_config::current_linker_override);
+    let root_linker = root_pkg
+        .as_ref()
+        .and_then(|pkg| {
+            crate::linker_config::resolve_effective_linker(
+                effective_linker_override,
+                pkg,
+                &global_cfg,
+                workspace_root,
+            )
+            .ok()
+        })
+        .unwrap_or(lpm_linker::LinkerMode::Linked);
+    let root_strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+        root_linker,
+        crate::linker_config::current_strict_hoist_override(),
+        root_pkg.as_ref(),
+        &global_cfg,
+        workspace_root,
+    );
     reconcile_workspace_hidden_fallback_with_strict_hoist(
         workspace_root,
         members,
@@ -2757,6 +2809,7 @@ fn reconcile_workspace_hidden_fallback_before_commit(
             workspace_root,
             members,
             targets_changed_state,
+            None,
             None,
         )?
         .0,
@@ -2786,8 +2839,11 @@ fn finalize_workspace_virtual_stores_after_commit(
     installed_paths: &[&Path],
     shared_scan: Option<&lpm_linker::v2::SharedWorkspaceScan>,
     shared_store_created_fresh: bool,
+    linker_override: Option<lpm_linker::LinkerMode>,
 ) {
-    if !shared_store_created_fresh {
+    let root_uses_flat_hoisted = lpm_linker::v2::hoisted_v2_manifest_path(workspace_root).is_file()
+        || !lpm_linker::v2::project_virtual_store_root(workspace_root).is_dir();
+    if !shared_store_created_fresh && !root_uses_flat_hoisted {
         let prune_result = if let Some(scan) = shared_scan {
             lpm_linker::v2::prune_shared_workspace_virtual_store_with_scan(workspace_root, scan)
         } else {
@@ -2799,9 +2855,21 @@ fn finalize_workspace_virtual_stores_after_commit(
                 "failed to prune stale entries in shared workspace virtual store: {error}"
             );
         }
+    } else if lpm_linker::v2::hoisted_v2_manifest_path(workspace_root).is_file() {
+        let root_lpm = lpm_linker::v2::project_virtual_store_root(workspace_root);
+        if root_lpm.symlink_metadata().is_ok()
+            && !lpm_linker::v2::workspace_members_reference_shared_store(workspace_root, &root_lpm)
+            && let Err(error) = lpm_common::symlink::remove_path_entry(&root_lpm)
+        {
+            tracing::warn!(
+                "failed to clean up unreferenced root virtual store after flat hoisted migration: {error}"
+            );
+        }
     }
     let global_cfg = lpm_cli_config::GlobalConfig::load();
     let cli_strict_override = crate::linker_config::current_strict_hoist_override();
+    let effective_linker_override =
+        linker_override.or_else(crate::linker_config::current_linker_override);
     let shared_store_root = lpm_linker::v2::project_virtual_store_root(workspace_root);
     for member in members {
         if member.path == workspace_root || !installed_paths.contains(&member.path.as_path()) {
@@ -2811,6 +2879,19 @@ fn finalize_workspace_virtual_stores_after_commit(
         let Ok(local_meta) = local_store.symlink_metadata() else {
             continue;
         };
+        // Clean up any deferred `<member>/node_modules/.lpm` for flat-hoisted
+        // members BEFORE the `shared_store_created_fresh` fast-skip so a member
+        // switching to hoisted while root `.lpm` was freshly created never
+        // retains a stale virtual store.
+        if lpm_linker::v2::hoisted_v2_manifest_path(&member.path).is_file() {
+            if let Err(error) = lpm_common::symlink::remove_path_entry(&local_store) {
+                tracing::warn!(
+                    "failed to clean up deferred member virtual store for {}: {error}",
+                    member.path.display()
+                );
+            }
+            continue;
+        }
         // On a fresh shared-store install, each member's `<member>/node_modules/.lpm`
         // only contains its newly written `.manifest.json`; skip per-member config
         // reloads, `find_workspace_location`, and `.store-index.lock` orphan pruning
@@ -2822,7 +2903,24 @@ fn finalize_workspace_virtual_stores_after_commit(
         {
             continue;
         }
-        let member_strict_hoist = crate::linker_config::resolve_effective_strict_hoist(
+        let member_linker = crate::linker_config::resolve_effective_linker(
+            effective_linker_override,
+            &member.package,
+            &global_cfg,
+            &member.path,
+        )
+        .unwrap_or(lpm_linker::LinkerMode::Linked);
+        if member_linker == lpm_linker::LinkerMode::Hoisted {
+            if let Err(error) = lpm_common::symlink::remove_path_entry(&local_store) {
+                tracing::warn!(
+                    "failed to clean up deferred member virtual store for {}: {error}",
+                    member.path.display()
+                );
+            }
+            continue;
+        }
+        let member_strict_hoist = crate::linker_config::resolve_effective_strict_hoist_for_linker(
+            member_linker,
             cli_strict_override,
             Some(&member.package),
             &global_cfg,
@@ -6070,5 +6168,53 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn finalize_workspace_virtual_stores_cleans_hoisted_member_lpm_when_shared_store_created_fresh()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path().join("ws");
+        let member_dir = ws_root.join("packages/app");
+        std::fs::create_dir_all(ws_root.join("node_modules/.lpm")).unwrap();
+        std::fs::create_dir_all(member_dir.join("node_modules/.lpm")).unwrap();
+        // Seed a manifest-only stale `<member>/node_modules/.lpm/.manifest.json`
+        // alongside `.lpm/hoisted-v2.json` on the member (matching a member that
+        // switched to flat hoisted while root's shared store was freshly created).
+        std::fs::write(
+            member_dir.join("node_modules/.lpm/.manifest.json"),
+            br#"{"schema_version":1,"layout":"project-local-v2","linker_mode":"linked","strict_hoist":false,"root_entries":[],"store_keys":[]}"#,
+        )
+        .unwrap();
+        lpm_linker::v2::HoistedV2Manifest {
+            schema_version: lpm_linker::v2::flat_hoist::HOISTED_V2_SCHEMA_VERSION,
+            generation_id: "gen-1".to_string(),
+            entries: Vec::new(),
+        }
+        .write_atomic(&member_dir)
+        .unwrap();
+
+        let member_pkg: lpm_workspace::PackageJson =
+            serde_json::from_str(r#"{"name":"app","version":"1.0.0","lpm":{"linker":"hoisted"}}"#)
+                .unwrap();
+        let members = vec![lpm_workspace::WorkspaceMember {
+            path: member_dir.clone(),
+            package: member_pkg,
+        }];
+        let installed_paths = vec![member_dir.as_path()];
+
+        finalize_workspace_virtual_stores_after_commit(
+            &ws_root,
+            &members,
+            &installed_paths,
+            None,
+            true,
+            None,
+        );
+
+        assert!(
+            !member_dir.join("node_modules/.lpm").exists(),
+            "hoisted member's deferred node_modules/.lpm must be cleaned even when shared_store_created_fresh is true"
+        );
     }
 }

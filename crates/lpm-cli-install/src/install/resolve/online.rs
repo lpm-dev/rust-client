@@ -1980,10 +1980,11 @@ pub(in crate::install) async fn run_online_resolution_phase(
     if !used_lockfile && peer_conflict_auto_isolation_allowed {
         auto_isolated_peer_conflicts = !peer_conflicts.is_empty();
         linker_mode = if auto_isolated_peer_conflicts {
-            if matches!(configured_linker_mode, lpm_linker::LinkerMode::Hoisted) && !json_output {
-                output::info("Peer conflicts detected; using isolated linker for this install.");
+            if lpm_store::StoreVersion::from_env() == lpm_store::StoreVersion::V1 {
+                lpm_linker::LinkerMode::Isolated
+            } else {
+                lpm_linker::LinkerMode::Linked
             }
-            lpm_linker::LinkerMode::Isolated
         } else {
             configured_linker_mode
         };

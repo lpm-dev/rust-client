@@ -1595,6 +1595,7 @@ mod cancellation_tests {
                 super::super::lifecycle_tools::ToolScope::Dependencies,
                 None,
                 &Default::default(),
+                None,
             )
             .unwrap(),
             "cancel-probe",
@@ -1632,6 +1633,7 @@ mod cancellation_tests {
                 super::super::lifecycle_tools::ToolScope::Dependencies,
                 None,
                 &Default::default(),
+                None,
             )
             .unwrap(),
             "exit-probe",

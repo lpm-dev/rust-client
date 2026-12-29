@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use lpm_common::LpmError;
-use lpm_common::symlink::{
-    create_dir_symlink_or_junction, is_symlink_or_junction, remove_path_entry,
-};
+use lpm_common::symlink::{is_symlink_or_junction, remove_path_entry};
 use lpm_store::v2::Store;
 
 use super::V2Target;
@@ -57,7 +55,7 @@ pub(super) fn cleanup_v1_state(project_dir: &Path) -> Result<(), LpmError> {
 pub(super) fn reconcile_project_node_modules(
     project_dir: &Path,
     targets: &[Arc<V2Target>],
-    self_package_name: Option<&str>,
+    _self_package_name: Option<&str>,
     preserve_internal_lpm_dir: bool,
 ) -> Result<(), LpmError> {
     let nm = project_dir.join("node_modules");
@@ -75,11 +73,6 @@ pub(super) fn reconcile_project_node_modules(
     let mut desired = HashSet::new();
     for v2t in targets {
         desired.extend(root_link_names(&v2t.target));
-    }
-    if let Some(self_name) = self_package_name
-        && is_safe_root_link_name(self_name)
-    {
-        desired.insert(self_name.to_string());
     }
 
     for entry in entries.flatten() {
@@ -421,57 +414,6 @@ pub(super) fn is_direct(target: &LinkTarget) -> bool {
     target.is_direct
 }
 
-/// `<project>/node_modules/<self_name>` → `<project_dir>` symlink.
-/// Skipped if `claimed_by_direct_dep` is true or a non-symlink entry occupies
-/// the slot. Replaces stale/dangling absolute self-ref symlinks with the
-/// portable relative target (`..` or `../..`).
-pub(super) fn create_self_ref(
-    project_dir: &Path,
-    self_name: &str,
-    claimed_by_direct_dep: bool,
-) -> Result<bool, LpmError> {
-    if !is_safe_root_link_name(self_name) {
-        tracing::warn!(
-            "virtual-store linker: skipping self-reference for unsafe package name: {self_name:?}"
-        );
-        return Ok(false);
-    }
-    if claimed_by_direct_dep {
-        return Ok(false);
-    }
-
-    let nm = ensure_node_modules_dir(project_dir)?;
-    let link_path = nm.join(self_name);
-    let relative_target = if self_name.contains('/') {
-        Path::new("../..")
-    } else {
-        Path::new("..")
-    };
-    if let Ok(meta) = link_path.symlink_metadata() {
-        if !lpm_common::is_symlink_or_junction(&meta) {
-            return Ok(false);
-        }
-        #[cfg(unix)]
-        if std::fs::read_link(&link_path).ok().as_deref() == Some(relative_target) {
-            return Ok(false);
-        }
-        #[cfg(windows)]
-        if symlink_points_to(&link_path, project_dir) {
-            return Ok(false);
-        }
-        remove_node_modules_entry(&link_path, "stale self-reference")?;
-    }
-    ensure_link_parent_dir(&nm, &link_path, "self-reference")?;
-    create_dir_symlink_or_junction(relative_target, &link_path).map_err(|e| {
-        LpmError::Store(format!(
-            "virtual-store linker: failed to create self-ref symlink {} → {}: {e}",
-            link_path.display(),
-            relative_target.display()
-        ))
-    })?;
-    Ok(true)
-}
-
 pub(super) fn ensure_node_modules_dir(project_dir: &Path) -> Result<PathBuf, LpmError> {
     let nm = project_dir.join("node_modules");
     ensure_project_node_modules_dir(&nm)?;
@@ -541,7 +483,7 @@ mod tests {
 
         let link_path = scope_dir.join("pkg");
         let relative_target = Path::new("../.lpm/compat/pkg");
-        create_dir_symlink_or_junction(relative_target, &link_path).unwrap();
+        lpm_common::symlink::create_dir_symlink_or_junction(relative_target, &link_path).unwrap();
 
         assert!(
             symlink_points_to(&link_path, &target_dir),

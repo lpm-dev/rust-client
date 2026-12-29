@@ -29,58 +29,46 @@ pub struct FinalizeResult {
     /// was created on this call.
     pub self_referenced: bool,
 }
-/// Linking strategy for node_modules.
+/// Linking strategy for `node_modules`.
 ///
-/// The default is [`Hoisted`]. With the virtual store, both modes symlink
-/// project `node_modules/<dep>` entries into shared graph-keyed
-/// materializations, so warm
-/// installs are equivalent while hoisted keeps npm-compatible root
-/// links for declared dependencies.
+/// All three modes are backed by the v2 global content-addressed store:
 ///
-/// `Hoisted` gives users:
-///
-/// - Faster cold installs on large fixtures.
-/// - Same warm-install shape as isolated with virtual-store links.
-/// - npm-compatible root links for declared dependencies while keeping
-///   transitives inside their shared link entries instead of
-///   flattening every transitive to the project root.
-///
-/// [`Isolated`] remains a valid opt-in via `LPM_LINKER=isolated`,
-/// `package.json > lpm > linker`, `~/.lpm/config.toml > linker`,
-/// or `--linker isolated`. Use it when you want strict
-/// no-phantom-deps semantics — the layout that catches "I forgot
-/// to declare this dep" bugs early.
+/// - [`Linked`] (default): fast project-local virtual store with direct-dep
+///   root symlinks and a hidden private fallback (`node_modules/.lpm/node_modules/`).
+/// - [`Isolated`]: strict pnpm-style virtual store with zero hidden fallback
+///   (`strict_hoist = true`), catching undeclared phantom dependencies.
+/// - [`Hoisted`]: real npm-v3 flat `node_modules` with physical directories
+///   materialized directly under `node_modules/`, nested version/peer conflicts,
+///   and zero `node_modules/.lpm/` symlinks (accepts `"flat"` as an alias).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LinkerMode {
-    /// pnpm-style isolated layout. Strict, no phantom deps.
-    /// Available via explicit `--linker isolated` /
-    /// `LPM_LINKER=isolated` / `package.json > lpm > linker`.
-    Isolated,
-    /// v2 hoisted virtual-store layout. Root dependencies are linked at
-    /// project `node_modules`, while transitives are hoisted within shared
-    /// link entries rather than flattened to the project root. Default.
+    /// Default project-local virtual store with hidden private fallback.
     #[default]
+    Linked,
+    /// Strict pnpm-style isolated virtual store (`strict_hoist = true`, zero
+    /// hidden fallback, zero phantom deps).
+    Isolated,
+    /// Real npm-v3 flat `node_modules` backed by the v2 CAS store (zero `.lpm/`
+    /// symlinks; physical directories + nested conflicts).
     Hoisted,
 }
 
 impl LinkerMode {
-    /// Accepted string values across every config surface: the `--linker`
-    /// CLI flag (clamped at parse time by clap), `package.json > lpm > linker`,
-    /// `~/.lpm/config.toml > linker`, and the `LPM_LINKER` env var.
-    pub const ACCEPTED_VALUES: &'static [&'static str] = &["isolated", "hoisted"];
+    /// Accepted canonical string values across every config surface.
+    /// `"flat"` is also accepted as an alias for `"hoisted"`.
+    pub const ACCEPTED_VALUES: &'static [&'static str] = &["linked", "isolated", "hoisted"];
 
     /// Parse a linker mode string from any non-CLI config surface
     /// (`package.json`, `config.toml`, env). Unknown values produce a
     /// human-readable error so the install entry point can surface them
-    /// loudly before any work begins. The CLI surface is parsed by clap
-    /// directly via the `LinkerCli` value-enum and never reaches this
-    /// function as a free string.
+    /// loudly before any work begins.
     pub fn parse_str(s: &str) -> Result<Self, String> {
         match s {
+            "linked" => Ok(Self::Linked),
             "isolated" => Ok(Self::Isolated),
-            "hoisted" => Ok(Self::Hoisted),
+            "hoisted" | "flat" => Ok(Self::Hoisted),
             other => Err(format!(
-                "unknown linker mode {other:?}. Accepted values: {accepted}.",
+                "unknown linker mode {other:?}. Accepted values: {accepted} (alias: \"flat\" for \"hoisted\").",
                 accepted = Self::ACCEPTED_VALUES
                     .iter()
                     .map(|v| format!("{v:?}"))
@@ -90,9 +78,10 @@ impl LinkerMode {
         }
     }
 
-    /// Stable string representation that round-trips through `parse_str`.
+    /// Stable canonical string representation that round-trips through `parse_str`.
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Linked => "linked",
             Self::Isolated => "isolated",
             Self::Hoisted => "hoisted",
         }
@@ -104,7 +93,9 @@ mod linker_mode_tests {
     use super::LinkerMode;
 
     #[test]
-    fn parse_str_accepts_canonical_values() {
+    fn parse_str_accepts_canonical_values_and_flat_alias() {
+        assert_eq!(LinkerMode::default(), LinkerMode::Linked);
+        assert_eq!(LinkerMode::parse_str("linked").unwrap(), LinkerMode::Linked);
         assert_eq!(
             LinkerMode::parse_str("isolated").unwrap(),
             LinkerMode::Isolated
@@ -113,22 +104,30 @@ mod linker_mode_tests {
             LinkerMode::parse_str("hoisted").unwrap(),
             LinkerMode::Hoisted
         );
+        assert_eq!(LinkerMode::parse_str("flat").unwrap(), LinkerMode::Hoisted);
+        assert_eq!(LinkerMode::parse_str("flat").unwrap().as_str(), "hoisted");
     }
 
     #[test]
     fn parse_str_rejects_legacy_symlink_alias() {
-        // "symlink" was documented as a legacy alias on the package.json
-        // schema but never recognized by the install dispatch — typing it
-        // silently fell back to Isolated. The new contract is fail-loud.
         let err = LinkerMode::parse_str("symlink").unwrap_err();
         assert!(err.contains("unknown linker mode"));
+        assert!(err.contains("\"linked\""));
         assert!(err.contains("\"isolated\""));
         assert!(err.contains("\"hoisted\""));
     }
 
     #[test]
     fn parse_str_rejects_typos_loudly() {
-        for bad in ["hosited", "Isolated", "HOISTED", "", " hoisted ", "default"] {
+        for bad in [
+            "hosited",
+            "Isolated",
+            "HOISTED",
+            "LINKED",
+            "",
+            " hoisted ",
+            "default",
+        ] {
             let err = LinkerMode::parse_str(bad).unwrap_err();
             assert!(
                 err.contains("unknown linker mode"),
@@ -139,7 +138,11 @@ mod linker_mode_tests {
 
     #[test]
     fn as_str_round_trips() {
-        for mode in [LinkerMode::Isolated, LinkerMode::Hoisted] {
+        for mode in [
+            LinkerMode::Linked,
+            LinkerMode::Isolated,
+            LinkerMode::Hoisted,
+        ] {
             assert_eq!(LinkerMode::parse_str(mode.as_str()).unwrap(), mode);
         }
     }

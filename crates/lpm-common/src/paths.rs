@@ -2392,6 +2392,61 @@ pub fn is_local_fs(path: &Path) -> FsKind {
     }
 }
 
+/// Whether `name` is a safe single package slot under `node_modules/`
+/// (either an unscoped `<pkg>` or a scoped `@<scope>/<pkg>`).
+///
+/// Rejects path traversal, separators, drive prefixes (`:`), control
+/// characters, and reserved `node_modules` internals (`.bin`, `.lpm`,
+/// `node_modules`).
+pub fn is_safe_node_modules_entry_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.contains('\\')
+        || name.contains(':')
+        || name.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let slash_count = name.matches('/').count();
+    if slash_count == 0 {
+        if name.starts_with('@')
+            || matches!(name, "." | "..")
+            || name.eq_ignore_ascii_case(".bin")
+            || name.eq_ignore_ascii_case(".lpm")
+            || name.eq_ignore_ascii_case("node_modules")
+        {
+            return false;
+        }
+        return true;
+    }
+    if slash_count == 1 && name.starts_with('@') {
+        let Some((scope, pkg)) = name.split_once('/') else {
+            return false;
+        };
+        if scope.len() <= 1
+            || matches!(scope, "@." | "@..")
+            || pkg.is_empty()
+            || matches!(pkg, "." | "..")
+            || pkg.eq_ignore_ascii_case(".bin")
+            || pkg.eq_ignore_ascii_case(".lpm")
+            || pkg.eq_ignore_ascii_case("node_modules")
+        {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Whether `rel_path` matches the strict flat-hoisted placement grammar
+/// `<slot>(/node_modules/<slot>)*` where every `<slot>` satisfies
+/// [`is_safe_node_modules_entry_name`].
+pub fn is_valid_hoisted_rel_path(rel_path: &str) -> bool {
+    !rel_path.is_empty()
+        && rel_path
+            .split("/node_modules/")
+            .all(is_safe_node_modules_entry_name)
+}
+
 /// Serializes the crate's tests that change the process environment.
 #[cfg(test)]
 pub(crate) fn test_env_lock() -> std::sync::MutexGuard<'static, ()> {

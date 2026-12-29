@@ -1264,7 +1264,7 @@ fn link_experimental_targets(
 
     let v1_targets: Vec<LinkTarget> = link_targets.iter().map(|t| (**t).clone()).collect();
     let result = match linker_mode {
-        lpm_linker::LinkerMode::Hoisted => {
+        lpm_linker::LinkerMode::Linked | lpm_linker::LinkerMode::Hoisted => {
             lpm_linker::link_packages_hoisted(project_dir, &v1_targets, force, self_package_name)?
         }
         lpm_linker::LinkerMode::Isolated => {

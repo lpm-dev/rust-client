@@ -1,21 +1,12 @@
 //! `node_modules` layout manager for LPM.
 //!
-//! The virtual-store linker creates project root symlinks into reusable graph
-//! entries under the active store's `links/<graph-key>/` directory. Both
-//! [`LinkerMode::Hoisted`] (the default) and [`LinkerMode::Isolated`] use
-//! those shared entries while applying their own root-link semantics.
-//!
-//! ```text
-//! <project>/node_modules/<dep>
-//!   -> ~/.lpm/store/v{2,3}/links/<graph-key>/node_modules/<dep>
-//! ```
+//! LPM supports three honest linker modes:
+//! - [`LinkerMode::Linked`] (default): virtual store with hidden transitive fallback
+//! - [`LinkerMode::Isolated`]: virtual store with strict isolation (`strict_hoist = true`)
+//! - [`LinkerMode::Hoisted`]: flat npm-v3 physical `node_modules` tree backed by the v2 CAS store
 //!
 //! The [`link_packages`] and [`link_packages_hoisted`] exports are the v1
-//! implementations retained for `LPM_STORE_VERSION=v1` rollback. They
-//! materialize project-local state under `.lpm/wrappers/` or `.lpm/hoisted/`
-//! and must remain paired with the v1 store writer for the rollback lifetime.
-//! The virtual-store linker also recognizes and removes that project-local state during
-//! migration; those compatibility readers outlive the rollback writer.
+//! implementations retained for `LPM_STORE_VERSION=v1` rollback.
 
 pub mod layout;
 mod materialize;
@@ -38,7 +29,8 @@ pub use v1_isolated::{
     link_workspace_member,
 };
 pub use validation::{
-    ensure_project_node_modules, validate_bin_name, validate_project_node_modules,
+    cleanup_stale_self_link, ensure_project_node_modules, is_safe_node_modules_entry_name,
+    is_valid_hoisted_rel_path, validate_bin_name, validate_project_node_modules,
 };
 
 /// What a project's command shims look like, recorded with each install so
