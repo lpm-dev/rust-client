@@ -707,7 +707,7 @@ impl ViewState {
         if self
             .relaunch_logs
             .get(key)
-            .is_some_and(|existing| existing.attempt_id > attempt_id)
+            .is_some_and(|existing| existing.attempt_id >= attempt_id)
         {
             return;
         }
@@ -1145,13 +1145,15 @@ impl ViewState {
         let recorded_at_ms = self
             .active_relaunch_attempts
             .get(&attempt_id)
-            .map_or_else(now_ms, |attempt| attempt.started_at_ms);
+            .map(|attempt| attempt.started_at_ms);
         match result {
             Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
                 child_pid,
                 log_path,
             }) => {
-                self.record_relaunch_log(key, attempt_id, log_path.as_deref(), recorded_at_ms);
+                if let Some(started_at_ms) = recorded_at_ms {
+                    self.record_relaunch_log(key, attempt_id, log_path.as_deref(), started_at_ms);
+                }
                 if let Some(attempt) = self.active_relaunch_attempts.get_mut(&attempt_id) {
                     attempt.child_pid = Some(child_pid);
                 }
@@ -1161,7 +1163,9 @@ impl ViewState {
                 (is_current_pending, true)
             }
             Ok(crate::relaunch::RelaunchSpawnOutcome::ExitedCleanly { log_path }) => {
-                self.record_relaunch_log(key, attempt_id, log_path.as_deref(), recorded_at_ms);
+                if let Some(started_at_ms) = recorded_at_ms {
+                    self.record_relaunch_log(key, attempt_id, log_path.as_deref(), started_at_ms);
+                }
                 self.active_relaunch_attempts.remove(&attempt_id);
                 if is_current_pending {
                     self.relaunching_sessions.remove(key);
@@ -1174,7 +1178,9 @@ impl ViewState {
                 message,
                 ..
             }) => {
-                self.record_relaunch_log(key, attempt_id, log_path.as_deref(), recorded_at_ms);
+                if let Some(started_at_ms) = recorded_at_ms {
+                    self.record_relaunch_log(key, attempt_id, log_path.as_deref(), started_at_ms);
+                }
                 self.active_relaunch_attempts.remove(&attempt_id);
                 if is_current_pending {
                     self.relaunching_sessions.remove(key);
@@ -10859,6 +10865,19 @@ mod tests {
             Some(std::path::Path::new(
                 "/tmp/home/sessions/logs/relaunch-1000-11111111.log",
             )),
+        );
+        // Even if `Running` arrives after `Exited` for the same attempt_id, it must not
+        // restamp the log with `now_ms()`.
+        let _ = state.apply_relaunch_finished(
+            &late_key,
+            10,
+            "LateApp",
+            Ok(crate::relaunch::RelaunchSpawnOutcome::Running {
+                child_pid: 4001,
+                log_path: Some(std::path::PathBuf::from(
+                    "/tmp/home/sessions/logs/relaunch-1000-11111111.log",
+                )),
+            }),
         );
         let newer_terminal_after_late = InactiveSessionView {
             project_dir: std::path::PathBuf::from("/tmp/project-late"),

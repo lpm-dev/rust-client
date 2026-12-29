@@ -2390,28 +2390,43 @@ pub enum StopSessionOutcome {
 
 /// Returns the set of validated relaunch log basenames currently referenced by
 /// active session record files under `root`, without running a listener scan.
-pub fn active_session_log_files(root: &LpmRoot) -> HashSet<String> {
+///
+/// Returns `None` if the directory scan is incomplete (I/O error, more than
+/// `MAX_SESSION_RECORDS` published records, or an unreadable/corrupt record),
+/// so log pruning skips deletion rather than risking removing a live log.
+pub fn active_session_log_files(root: &LpmRoot) -> Option<HashSet<String>> {
     let directory = root.dev_sessions_dir();
-    let Ok(entries) = std::fs::read_dir(&directory) else {
-        return HashSet::new();
+    let entries = match std::fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(HashSet::new()),
+        Err(_) => return None,
     };
     let mut active = HashSet::new();
     let mut seen = 0usize;
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.ok()?;
         let name = entry.file_name();
         if !is_published_record_name(&name) {
             continue;
         }
         seen += 1;
         if seen > MAX_SESSION_RECORDS {
-            break;
+            return None;
         }
-        let Ok(bytes) = read_session_file(&entry.path()) else {
-            continue;
+        let path = entry.path();
+        let bytes = match read_session_file(&path) {
+            Ok(bytes) => bytes,
+            Err(_)
+                if matches!(
+                    std::fs::symlink_metadata(&path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
         };
-        let Ok(record) = serde_json::from_slice::<PersistedDevSession>(&bytes) else {
-            continue;
-        };
+        let record = serde_json::from_slice::<PersistedDevSession>(&bytes).ok()?;
         if let Some(log_file) = record
             .launch
             .as_ref()
@@ -2421,7 +2436,7 @@ pub fn active_session_log_files(root: &LpmRoot) -> HashSet<String> {
             active.insert(log_file.to_string());
         }
     }
-    active
+    Some(active)
 }
 
 #[cfg(unix)]
@@ -2582,9 +2597,9 @@ fn verify_lpm_controller_executable(pid: u32) -> ControllerCheck {
         let err = std::io::Error::last_os_error().raw_os_error();
         return match err {
             Some(libc::ESRCH) => ControllerCheck::NotFound,
-            // When `lpm self-update` replaces and deletes the previous app bundle,
-            // `proc_pidpath` returns ENOENT for still-running sessions; fall back
-            // to the kernel-held process name in `proc_bsdinfo`.
+            // When the running executable has been unlinked (for example after an
+            // upgrade deletes the old install), `proc_pidpath` returns ENOENT while
+            // the process is still alive; fall back to `proc_bsdinfo`.
             Some(libc::ENOENT) => proc_bsd_comm_is_lpm(pid),
             _ if ports::process_identity_for_pid(pid).is_none() => ControllerCheck::NotFound,
             _ => ControllerCheck::NotLpm,
@@ -2667,21 +2682,39 @@ fn inspect_controller_records(
         }
         seen_records += 1;
         if seen_records > MAX_SESSION_RECORDS {
-            return Err("Could not verify all session records. Try again.".to_string());
+            return Err("Could not verify all session records.".to_string());
         }
-        let bytes = read_session_file(&entry.path())
-            .map_err(|_| "Could not verify all session records. Try again.".to_string())?;
+        let path = entry.path();
+        let bytes = match read_session_file(&path) {
+            Ok(bytes) => bytes,
+            Err(_)
+                if matches!(
+                    std::fs::symlink_metadata(&path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err("Could not verify all session records.".to_string()),
+        };
         let record = serde_json::from_slice::<PersistedDevSession>(&bytes)
-            .map_err(|_| "Could not verify all session records. Try again.".to_string())?;
-        if record.origin() == RecordOrigin::Here
-            && record.session.lpm_pid == target.expected_pid
-            && record.lpm_identity.as_ref() == Some(&target.expected_identity)
-        {
-            controller_count = controller_count.saturating_add(1);
-            if record.launch.as_ref().is_some_and(|launch| {
-                launch.session_id == target.id && launch.generation == target.generation
-            }) {
-                target_matches += 1;
+            .map_err(|_| "Could not verify all session records.".to_string())?;
+        if record.origin() == RecordOrigin::Here && record.session.lpm_pid == target.expected_pid {
+            match record.lpm_identity.as_ref() {
+                None => {
+                    return Err(
+                        "Another session with an unverified identity shares this PID.".to_string(),
+                    );
+                }
+                Some(identity) if identity == &target.expected_identity => {
+                    controller_count = controller_count.saturating_add(1);
+                    if record.launch.as_ref().is_some_and(|launch| {
+                        launch.session_id == target.id && launch.generation == target.generation
+                    }) {
+                        target_matches += 1;
+                    }
+                }
+                Some(_) => {}
             }
         }
     }
@@ -7433,7 +7466,7 @@ mod tests {
 
         // Adding a third sibling also blocks when only 2 sessions were approved.
         let third_launch = sample_launch();
-        let mut third_rec = child_rec;
+        let mut third_rec = child_rec.clone();
         third_rec.launch = Some(third_launch);
         let third_path = root.dev_sessions_dir().join("child-c.json");
         std::fs::write(&third_path, serde_json::to_vec(&third_rec).unwrap()).unwrap();
@@ -7455,6 +7488,71 @@ mod tests {
         );
         let _ = std::fs::remove_file(&third_path);
 
+        // A same-PID local record missing `lpm_identity` must fail closed before signaling.
+        let unverified_launch = sample_launch();
+        let mut unverified_rec = child_rec;
+        unverified_rec.lpm_identity = None;
+        unverified_rec.launch = Some(unverified_launch);
+        let unverified_path = root.dev_sessions_dir().join("child-unverified.json");
+        std::fs::write(
+            &unverified_path,
+            serde_json::to_vec(&unverified_rec).unwrap(),
+        )
+        .unwrap();
+        let unverified_err = stop_dev_session_with(
+            &root,
+            &StopSessionTarget {
+                id: child_launch.session_id.clone(),
+                generation: child_launch.generation,
+                expected_pid: child_pid,
+                expected_identity: child_identity.clone(),
+                expected_controller_sessions: 3,
+            },
+            |_| ControllerCheck::Verified,
+        )
+        .unwrap_err();
+        assert!(
+            unverified_err.contains("unverified identity"),
+            "expected unverified same-PID rejection, got: {unverified_err}"
+        );
+        let _ = std::fs::remove_file(&unverified_path);
+
+        // Removing the target record while a sibling remains returns TargetMissing (AlreadyStopped).
+        let missing_target_check = inspect_controller_records(
+            &root,
+            &StopSessionTarget {
+                id: DevSessionId::generate(),
+                generation: 1,
+                expected_pid: child_pid,
+                expected_identity: child_identity.clone(),
+                expected_controller_sessions: 2,
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            missing_target_check,
+            ControllerRecordsCheck::TargetMissing
+        ));
+
+        // Corrupt published record fails closed during controller inspection.
+        let corrupt_path = root.dev_sessions_dir().join("corrupt.json");
+        std::fs::write(&corrupt_path, b"not-json").unwrap();
+        assert!(
+            inspect_controller_records(
+                &root,
+                &StopSessionTarget {
+                    id: child_launch.session_id.clone(),
+                    generation: child_launch.generation,
+                    expected_pid: child_pid,
+                    expected_identity: child_identity.clone(),
+                    expected_controller_sessions: 2,
+                },
+            )
+            .is_err()
+        );
+        assert!(active_session_log_files(&root).is_none());
+        let _ = std::fs::remove_file(&corrupt_path);
+
         // With expected_controller_sessions = 2 and a reaper thread, identity-bound SIGTERM cleanly stops the child.
         let reaper = std::thread::spawn(move || child.wait().expect("wait child"));
         let outcome = stop_dev_session_with(
@@ -7472,6 +7570,15 @@ mod tests {
         let status = reaper.join().expect("join reaper");
         assert_eq!(outcome, StopSessionOutcome::Stopped);
         assert!(!status.success(), "child should have exited from SIGTERM");
+
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                proc_bsd_comm_is_lpm(std::process::id()),
+                ControllerCheck::NotLpm
+            );
+            assert_eq!(proc_bsd_comm_is_lpm(child_pid), ControllerCheck::NotFound);
+        }
 
         assert!(is_lpm_controller_executable_path(Path::new(
             "/usr/local/bin/lpm"
@@ -7538,7 +7645,9 @@ mod tests {
 
         assert_eq!(
             active_session_log_files(&root),
-            HashSet::from(["relaunch-1798488384-11223344.log".to_string()])
+            Some(HashSet::from([
+                "relaunch-1798488384-11223344.log".to_string()
+            ]))
         );
 
         let mut replacement = identity.next(DevLaunchDetails::new(ReadinessEvidence::Listener));

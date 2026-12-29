@@ -479,7 +479,9 @@ fn prune_old_logs(root: &LpmRoot, logs_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(logs_dir) else {
         return;
     };
-    let protected = lpm_runner::dev_session::active_session_log_files(root);
+    let Some(protected) = lpm_runner::dev_session::active_session_log_files(root) else {
+        return;
+    };
     let mut protected_present = 0usize;
     let mut files: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
