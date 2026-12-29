@@ -2428,34 +2428,59 @@ async fn http_frontend_caps_idle_connections_and_closes_them_on_shutdown() {
 
 #[tokio::test]
 async fn http_frontend_switches_to_a_republished_child_endpoint() {
-    let upstream_port = spawn_echo_upstream().await;
+    let first_upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_port = first_upstream.local_addr().unwrap().port();
+    let first_app = axum::Router::new().fallback(axum::routing::any(|| async { "before" }));
+    tokio::spawn(async move {
+        axum::serve(first_upstream, first_app).await.unwrap();
+    });
+
+    let second_upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_port = second_upstream.local_addr().unwrap().port();
+    let second_app = axum::Router::new().fallback(axum::routing::any(|| async { "after" }));
+    tokio::spawn(async move {
+        axum::serve(second_upstream, second_app).await.unwrap();
+    });
+
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let initial = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, upstream_port)
-        .with_base_path("/before");
+    let initial = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, first_port);
     let frontend = start_http_frontend_on_listener(listener, initial).unwrap();
     let url = format!("http://127.0.0.1:{}/check", frontend.port());
 
     let before = reqwest::get(&url).await.unwrap().text().await.unwrap();
     frontend
-        .update_upstream(
-            lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, upstream_port)
-                .with_base_path("/after"),
-        )
+        .update_upstream(lpm_common::LocalTarget::loopback(
+            lpm_common::LocalScheme::Http,
+            second_port,
+        ))
         .unwrap();
     let after = reqwest::get(&url).await.unwrap().text().await.unwrap();
 
-    assert!(before.contains("GET /before/check"));
-    assert!(after.contains("GET /after/check"));
+    assert_eq!(before, "before");
+    assert_eq!(after, "after");
     frontend.shutdown();
 }
 
 #[tokio::test]
 async fn shared_frontends_switch_to_one_republished_child_atomically() {
-    let upstream_port = spawn_echo_upstream().await;
-    let upstream = FrontendUpstream::new(
-        lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, upstream_port)
-            .with_base_path("/before"),
-    )
+    let first_upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_port = first_upstream.local_addr().unwrap().port();
+    let first_app = axum::Router::new().fallback(axum::routing::any(|| async { "before" }));
+    tokio::spawn(async move {
+        axum::serve(first_upstream, first_app).await.unwrap();
+    });
+
+    let second_upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_port = second_upstream.local_addr().unwrap().port();
+    let second_app = axum::Router::new().fallback(axum::routing::any(|| async { "after" }));
+    tokio::spawn(async move {
+        axum::serve(second_upstream, second_app).await.unwrap();
+    });
+
+    let upstream = FrontendUpstream::new(lpm_common::LocalTarget::loopback(
+        lpm_common::LocalScheme::Http,
+        first_port,
+    ))
     .unwrap();
     let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2469,31 +2494,21 @@ async fn shared_frontends_switch_to_one_republished_child_atomically() {
     ];
 
     for url in &urls {
-        assert!(
-            reqwest::get(url)
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap()
-                .contains("GET /before/check")
+        assert_eq!(
+            reqwest::get(url).await.unwrap().text().await.unwrap(),
+            "before"
         );
     }
     upstream
-        .update(
-            lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, upstream_port)
-                .with_base_path("/after"),
-        )
+        .update(lpm_common::LocalTarget::loopback(
+            lpm_common::LocalScheme::Http,
+            second_port,
+        ))
         .unwrap();
     for url in &urls {
-        assert!(
-            reqwest::get(url)
-                .await
-                .unwrap()
-                .text()
-                .await
-                .unwrap()
-                .contains("GET /after/check")
+        assert_eq!(
+            reqwest::get(url).await.unwrap().text().await.unwrap(),
+            "after"
         );
     }
 
@@ -3744,4 +3759,336 @@ fn canonical_host_cow_borrows_canonical_hosts_and_allocates_only_when_normalizin
 
     let header_borrowed = canonical_host_from_header_cow("app.localhost:8443").unwrap();
     assert!(matches!(header_borrowed, Cow::Borrowed("app.localhost")));
+}
+
+#[tokio::test]
+async fn http_frontend_preserves_browser_host_header_for_http_and_websocket_requests() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream_listener = tokio::net::TcpListener::bind("[::1]:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let head = String::from_utf8_lossy(&read_raw_http_head(&mut stream).await).into_owned();
+            let is_upgrade = head.to_ascii_lowercase().contains("upgrade: websocket");
+            seen.push(head);
+            if is_upgrade {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\n\
+                          connection: upgrade\r\n\
+                          upgrade: websocket\r\n\
+                          sec-websocket-accept: test\r\n\
+                          \r\n",
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        }
+        seen
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = lpm_common::LocalTarget {
+        scheme: lpm_common::LocalScheme::Http,
+        address: std::net::Ipv6Addr::LOCALHOST.into(),
+        port: upstream_port,
+        base_path: "/".to_string(),
+        any_loopback_family: false,
+    };
+    let frontend = start_http_frontend_on_listener(listener, upstream).unwrap();
+    let public_host = format!("localhost:{}", frontend.port());
+
+    let response = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/form", frontend.port()))
+        .header("host", &public_host)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let mut ws = tokio::net::TcpStream::connect(("127.0.0.1", frontend.port()))
+        .await
+        .unwrap();
+    ws.write_all(
+        format!(
+            "GET /hmr HTTP/1.1\r\nHost: {public_host}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut buf = [0u8; 256];
+    let n = ws.read(&mut buf).await.unwrap();
+    assert!(
+        String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 101"),
+        "expected 101 switching protocols"
+    );
+
+    let heads = upstream_task.await.unwrap();
+    let expected = format!("\r\nhost: {}\r\n", public_host.to_ascii_lowercase());
+    for head in &heads {
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            lower.contains(&expected),
+            "expected upstream to see browser Host `{public_host}`, got:\n{head}"
+        );
+        assert!(
+            !lower.contains(&format!("\r\nhost: [::1]:{upstream_port}\r\n")),
+            "upstream must not receive internal authority as Host:\n{head}"
+        );
+    }
+    frontend.shutdown();
+}
+
+#[tokio::test]
+async fn frontend_rejects_foreign_host_header_to_prevent_dns_rebinding() {
+    let upstream_port = spawn_echo_upstream().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, upstream_port);
+    let frontend = start_http_frontend_on_listener(listener, upstream).unwrap();
+
+    let blocked = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/src/App.tsx", frontend.port()))
+        .header("host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let allowed_ip = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/src/App.tsx", frontend.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed_ip.status(), reqwest::StatusCode::OK);
+
+    let allowed_sub_localhost = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/src/App.tsx", frontend.port()))
+        .header("host", format!("app.localhost:{}", frontend.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed_sub_localhost.status(), reqwest::StatusCode::OK);
+
+    frontend.shutdown();
+}
+
+#[tokio::test]
+async fn frontend_forwards_root_relative_asset_paths_without_prefixing_base_path() {
+    let upstream_port = spawn_echo_upstream().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, upstream_port)
+        .with_base_path("/docs/");
+    let frontend = start_http_frontend_on_listener(listener, upstream).unwrap();
+
+    let page = reqwest::get(format!("http://127.0.0.1:{}/docs/", frontend.port()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("GET /docs/ "), "got {page}");
+
+    let asset = reqwest::get(format!("http://127.0.0.1:{}/bundle.js", frontend.port()))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        asset.contains("GET /bundle.js "),
+        "root-relative asset must not be rewritten under /docs/: {asset}"
+    );
+    frontend.shutdown();
+}
+
+#[tokio::test]
+async fn local_domain_bridge_prefixes_non_root_base_path_for_http_and_websocket() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_port = upstream_listener.local_addr().unwrap().port();
+    let upstream_task = tokio::spawn(async move {
+        let mut request_lines = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let head = String::from_utf8_lossy(&read_raw_http_head(&mut stream).await).into_owned();
+            let first_line = head.lines().next().unwrap_or_default().to_string();
+            let is_upgrade = head.to_ascii_lowercase().contains("upgrade: websocket");
+            request_lines.push(first_line);
+            if is_upgrade {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 101 Switching Protocols\r\n\
+                          connection: upgrade\r\n\
+                          upgrade: websocket\r\n\
+                          sec-websocket-accept: test\r\n\
+                          \r\n",
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                    .await
+                    .unwrap();
+            }
+        }
+        request_lines
+    });
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, upstream_port)
+        .with_base_path("/app");
+    let bridge =
+        start_http_bridge_on_listener_for_host(listener, upstream, "app.localhost").unwrap();
+
+    let resp = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/health", bridge.port()))
+        .header("host", format!("127.0.0.1:{}", bridge.port()))
+        .header("x-forwarded-host", "app.localhost:8443")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    let mut ws = tokio::net::TcpStream::connect(("127.0.0.1", bridge.port()))
+        .await
+        .unwrap();
+    ws.write_all(
+        format!(
+            "GET /hmr HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Forwarded-Host: app.localhost:8443\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            bridge.port()
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let mut buf = [0u8; 256];
+    let n = ws.read(&mut buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 101"));
+
+    let lines = upstream_task.await.unwrap();
+    assert_eq!(lines[0], "GET /app/health HTTP/1.1");
+    assert_eq!(lines[1], "GET /app/hmr HTTP/1.1");
+    bridge.shutdown();
+}
+
+#[tokio::test]
+async fn frontend_and_bridge_allow_configured_wildcards_and_reject_foreign_hosts_with_hint() {
+    let upstream_port = spawn_echo_upstream().await;
+    let target = lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, upstream_port);
+
+    let frontend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let frontend_upstream = FrontendUpstream::new(target.clone())
+        .unwrap()
+        .with_allowed_hosts(["*.dev.test".to_string(), "shop.test".to_string()]);
+    let frontend =
+        start_http_frontend_on_listener_with_upstream(frontend_listener, frontend_upstream)
+            .unwrap();
+
+    let allowed_exact = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/", frontend.port()))
+        .header("host", format!("shop.test:{}", frontend.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed_exact.status(), reqwest::StatusCode::OK);
+
+    let allowed_wildcard = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/", frontend.port()))
+        .header("host", format!("api.dev.test:{}", frontend.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(allowed_wildcard.status(), reqwest::StatusCode::OK);
+
+    for rejected in ["a.b.dev.test", "dev.test", "evil.example"] {
+        let resp = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}/", frontend.port()))
+            .header("host", rejected)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN, "{rejected}");
+        let body = resp.text().await.unwrap();
+        assert!(
+            body.contains("lpm.json") && !body.contains("--host"),
+            "plain-HTTP 403 body should mention lpm.json without misleading --host hint for {rejected}: {body}"
+        );
+    }
+    frontend.shutdown();
+
+    let cert_project = tempfile::tempdir().unwrap();
+    write_project_cert(cert_project.path(), &["shop.test"]);
+    let cert_dir = cert_project.path().join(".lpm").join("certs");
+    let cert_pem = std::fs::read(cert_dir.join("cert.pem")).unwrap();
+    let key_pem = std::fs::read(cert_dir.join("key.pem")).unwrap();
+    let tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_frontend = start_tls_frontend_on_listener_with_pem_and_upstream(
+        tls_listener,
+        &cert_pem,
+        &key_pem,
+        FrontendUpstream::new(target.clone())
+            .unwrap()
+            .with_allowed_hosts(["shop.test".to_string()]),
+    )
+    .await
+    .unwrap();
+    let tls_client = reqwest::Client::builder()
+        .danger_accept_invalid_certs(true)
+        .build()
+        .unwrap();
+    let tls_rejected = tls_client
+        .get(format!("https://127.0.0.1:{}/", tls_frontend.port()))
+        .header("host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tls_rejected.status(), reqwest::StatusCode::FORBIDDEN);
+    let tls_body = tls_rejected.text().await.unwrap();
+    assert!(
+        tls_body.contains("--host") && tls_body.contains("lpm.json"),
+        "HTTPS 403 body should mention --host and lpm.json: {tls_body}"
+    );
+    tls_frontend.shutdown();
+
+    let bridge_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bridge =
+        start_http_bridge_on_listener_for_host(bridge_listener, target, "shop.test").unwrap();
+
+    let foreign_host = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/", bridge.port()))
+        .header("host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_host.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let foreign_xfh = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/", bridge.port()))
+        .header("host", format!("127.0.0.1:{}", bridge.port()))
+        .header("x-forwarded-host", "evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(foreign_xfh.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let valid_bridge = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{}/", bridge.port()))
+        .header("host", format!("127.0.0.1:{}", bridge.port()))
+        .header("x-forwarded-host", "shop.test:8443")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(valid_bridge.status(), reqwest::StatusCode::OK);
+    bridge.shutdown();
 }

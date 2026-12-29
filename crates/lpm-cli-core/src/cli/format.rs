@@ -917,6 +917,13 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             "Sign in with LPM credentials before retrying.",
             Some("lpm login"),
         )),
+        lpm_common::LpmError::CredentialRequired(message) if message.contains("`lpm login`") => {
+            Some(entry(
+                "human",
+                "Sign in with LPM credentials before retrying.",
+                Some("lpm login"),
+            ))
+        }
         lpm_common::LpmError::SessionExpired => Some(entry(
             "human",
             "Re-authenticate your expired LPM session before retrying.",
@@ -973,11 +980,21 @@ fn remediation_for_error(error: &lpm_common::LpmError) -> Option<serde_json::Val
             "Replace or unset the invalid LPM_TOKEN environment variable.",
             None,
         )),
-        lpm_common::LpmError::SessionsWaitTimeout(_) => Some(entry(
-            "agent",
-            "Start a dev server in this directory or increase --timeout before retrying.",
-            Some("lpm dev"),
-        )),
+        lpm_common::LpmError::SessionsWaitTimeout(message) => {
+            if message.contains("running session") || message.contains("remained not ready") {
+                Some(entry(
+                    "agent",
+                    "Inspect running sessions and available service names before retrying.",
+                    Some("lpm sessions list"),
+                ))
+            } else {
+                Some(entry(
+                    "agent",
+                    "Start a dev server in this directory or increase --timeout before retrying.",
+                    Some("lpm dev"),
+                ))
+            }
+        }
         lpm_common::LpmError::StandaloneSelfUpdate {
             recovery,
             reinstall_command,
@@ -4098,5 +4115,46 @@ mod tests {
         assert!(!is_stdout_broken_pipe_message(
             "failed writing to child stdin: Broken pipe (os error 32)"
         ));
+    }
+
+    #[test]
+    fn sessions_wait_timeout_for_running_session_suggests_sessions_list_not_lpm_dev() {
+        let running_err = lpm_common::LpmError::SessionsWaitTimeout(
+            "timed out after 1s waiting for service `wbe`: service was not found (running session `abcdef01` has services: web)".into(),
+        );
+        let rem = remediation_for_error(&running_err).expect("should have remediation");
+        assert_ne!(
+            rem["command"].as_str(),
+            Some("lpm dev"),
+            "must not advise starting lpm dev when a session is already running: {rem}"
+        );
+        assert_eq!(rem["command"].as_str(), Some("lpm sessions list"));
+
+        let empty_err = lpm_common::LpmError::SessionsWaitTimeout(
+            "timed out after 1s waiting for any running dev session: no matching session was found"
+                .into(),
+        );
+        let empty_rem = remediation_for_error(&empty_err).expect("should have remediation");
+        assert_eq!(empty_rem["command"].as_str(), Some("lpm dev"));
+    }
+
+    #[test]
+    fn credential_required_remediation_matches_lpm_login_without_hijacking_third_party_login() {
+        let tunnel_err = lpm_common::LpmError::CredentialRequired(
+            "tunnel requires a refresh-backed `lpm login` session. Run `lpm login` first.".into(),
+        );
+        let tunnel_rem = remediation_for_error(&tunnel_err).expect("tunnel auth needs remediation");
+        assert_eq!(tunnel_rem["command"].as_str(), Some("lpm login"));
+
+        for third_party in [
+            "npm registry needs credentials; run `lpm login --npm`",
+            "custom registry needs credentials; run `lpm login --login-registry https://example.com`",
+        ] {
+            let err = lpm_common::LpmError::CredentialRequired(third_party.into());
+            assert!(
+                remediation_for_error(&err).is_none(),
+                "third-party login guidance must not be hijacked to plain `lpm login`: {third_party}"
+            );
+        }
     }
 }

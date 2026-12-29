@@ -279,6 +279,7 @@ enum WaitPollOutcome {
         matched_states: Vec<String>,
         discovery_incomplete: bool,
         ignored_passive_count: usize,
+        running_sessions_summary: Option<String>,
     },
 }
 
@@ -345,6 +346,7 @@ fn evaluate_wait_snapshot(
                     matched_states: vec!["unproven_prefix".to_string()],
                     discovery_incomplete: true,
                     ignored_passive_count: 0,
+                    running_sessions_summary: None,
                 });
             }
         }
@@ -390,6 +392,52 @@ fn evaluate_wait_snapshot(
             .collect()
     };
 
+    let running_sessions_summary = if matched.is_empty() && service.is_some() {
+        let in_scope: Vec<&SessionView> = snapshot
+            .sessions
+            .iter()
+            .filter(|session| {
+                if let Some(prefix) = session_prefix
+                    && !session
+                        .id
+                        .as_ref()
+                        .is_some_and(|id| id.as_str().starts_with(prefix))
+                {
+                    return false;
+                }
+                if let Some(root) = scope_root
+                    && resolved_session_worktree_root(session, scope_cache) != root
+                {
+                    return false;
+                }
+                session_prefix.is_some() || !session.is_passive_script
+            })
+            .collect();
+        if in_scope.is_empty() {
+            None
+        } else {
+            let details: Vec<String> = in_scope
+                .iter()
+                .map(|s| {
+                    let id = s.id.as_ref().map_or_else(
+                        || s.title(),
+                        |id| id.as_str().chars().take(8).collect::<String>(),
+                    );
+                    if s.services.is_empty() {
+                        format!("running session `{id}` has no named port-backed services")
+                    } else {
+                        let names: Vec<&str> =
+                            s.services.iter().map(|ep| ep.name.as_str()).collect();
+                        format!("running session `{id}` has services: {}", names.join(", "))
+                    }
+                })
+                .collect();
+            Some(details.join("; "))
+        }
+    } else {
+        None
+    };
+
     matched.sort_by(|(_, a), (_, b)| {
         b.ready_at_ms
             .cmp(&a.ready_at_ms)
@@ -431,9 +479,11 @@ fn evaluate_wait_snapshot(
         matched_states,
         discovery_incomplete: !snapshot.discovery.complete(),
         ignored_passive_count,
+        running_sessions_summary,
     })
 }
 
+#[expect(clippy::too_many_arguments)]
 fn format_wait_timeout(
     timeout_secs: u64,
     worktree_root: Option<&Path>,
@@ -442,6 +492,7 @@ fn format_wait_timeout(
     last_matched_states: &[String],
     discovery_incomplete: bool,
     ignored_passive_count: usize,
+    running_sessions_summary: Option<&str>,
 ) -> String {
     let mut filters = Vec::new();
     if let Some(root) = worktree_root {
@@ -459,7 +510,9 @@ fn format_wait_timeout(
         filters.join(", ")
     };
     let mut state_note = if last_matched_states.is_empty() {
-        if ignored_passive_count > 0 {
+        if let Some(summary) = running_sessions_summary {
+            format!("service was not found ({summary})")
+        } else if ignored_passive_count > 0 {
             format!(
                 "no native `lpm dev` session was found ({ignored_passive_count} passive script session(s) were ignored; pass `--session <id>` to wait on a script session)"
             )
@@ -517,7 +570,7 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
     let mut labels = lpm_sessions::LabelCache::default();
     let mut scope_cache: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut first_poll = true;
-    let mut last_waiting: (Vec<String>, bool, usize) = (Vec::new(), false, 0);
+    let mut last_waiting: (Vec<String>, bool, usize, Option<String>) = (Vec::new(), false, 0, None);
 
     loop {
         let (observation, snapshot) =
@@ -549,6 +602,7 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
                             &last_waiting.0,
                             last_waiting.1,
                             last_waiting.2,
+                            last_waiting.3.as_deref(),
                         )));
                     }
                     continue;
@@ -617,6 +671,7 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
                 matched_states,
                 discovery_incomplete,
                 ignored_passive_count,
+                running_sessions_summary,
             } => {
                 let now = Instant::now();
                 if now >= deadline {
@@ -628,9 +683,15 @@ fn wait(root: &LpmRoot, options: WaitOptions<'_>, json: bool) -> Result<(), LpmE
                         &matched_states,
                         discovery_incomplete,
                         ignored_passive_count,
+                        running_sessions_summary.as_deref(),
                     )));
                 }
-                last_waiting = (matched_states, discovery_incomplete, ignored_passive_count);
+                last_waiting = (
+                    matched_states,
+                    discovery_incomplete,
+                    ignored_passive_count,
+                    running_sessions_summary,
+                );
                 std::thread::sleep(WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
             }
         }
@@ -1637,5 +1698,53 @@ mod tests {
         // of falling back to an unrelated leftover bundle.
         std::fs::remove_file(&brew_bin).unwrap();
         assert_eq!(resolve_post_update_executable(None, Some(&brew_bin)), None);
+    }
+
+    #[test]
+    fn wait_timeout_for_unknown_service_names_running_session_and_available_services() {
+        let mut s1 = session('a', BranchLabel::Branch("main".to_string()));
+        s1.services = vec![lpm_sessions::ServiceView {
+            name: "web".to_string(),
+            url: "http://127.0.0.1:3000/".to_string(),
+            port: 3000,
+            ready: true,
+            primary: true,
+        }];
+        let snapshot = Snapshot {
+            sessions: vec![s1],
+            inactive: Vec::new(),
+            discovery: lpm_sessions::Discovery::default(),
+            observed_at_ms: 0,
+        };
+        let mut scope_cache = HashMap::new();
+        let outcome =
+            evaluate_wait_snapshot(&snapshot, None, Some("wbe"), None, &mut scope_cache).unwrap();
+        let WaitPollOutcome::Waiting {
+            matched_states,
+            discovery_incomplete,
+            ignored_passive_count,
+            running_sessions_summary,
+        } = outcome
+        else {
+            panic!("expected Waiting outcome for unknown service");
+        };
+        let message = format_wait_timeout(
+            1,
+            None,
+            Some("wbe"),
+            None,
+            &matched_states,
+            discovery_incomplete,
+            ignored_passive_count,
+            running_sessions_summary.as_deref(),
+        );
+        assert!(
+            !message.contains("no matching session was found"),
+            "timeout must not claim no session is running when one is active: {message}"
+        );
+        assert!(
+            message.contains("web"),
+            "timeout should list available services from the running session: {message}"
+        );
     }
 }

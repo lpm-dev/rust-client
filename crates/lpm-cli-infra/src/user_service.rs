@@ -456,19 +456,28 @@ pub(crate) fn uninstall_windows_user_task(
 }
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
+fn is_missing_macos_gui_domain_error(code: Option<i32>, stderr: &str) -> bool {
+    matches!(code, Some(3 | 112 | 113))
+        || stderr.contains("Could not find domain")
+        || stderr.contains("Could not find service")
+        || (code == Some(125) && stderr.contains("Domain does not support specified action"))
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
 pub(crate) fn run_macos_bootout(command: &mut Command) -> Result<(), UserServiceError> {
     let output = command
         .stdin(std::process::Stdio::inherit())
         .output()
         .map_err(UserServiceError::Io)?;
-    if output.status.success() || output.status.code() == Some(3) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.success() || is_missing_macos_gui_domain_error(output.status.code(), &stderr) {
         return Ok(());
     }
     Err(UserServiceError::Message(format!(
         "`{}` failed with {}: {}",
         format_command_for_error(command),
         output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        stderr.trim()
     )))
 }
 
@@ -518,6 +527,19 @@ mod tests {
         assert_eq!(
             linux_systemd_user_dir_from(Some(OsString::from("/custom/cfg")), home).unwrap(),
             PathBuf::from("/custom/cfg/systemd/user")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_bootout_tolerates_missing_gui_domain_exit_125_over_ssh() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "echo 'Boot-out failed: 125: Domain does not support specified action' >&2; exit 125",
+        ]);
+        run_macos_bootout(&mut cmd).expect(
+            "bootout in a headless SSH session without an Aqua GUI domain must succeed as a no-op",
         );
     }
 }

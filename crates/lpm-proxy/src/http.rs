@@ -7,6 +7,7 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 pub struct FrontendUpstream {
     target: Arc<RwLock<lpm_common::LocalTarget>>,
+    allowed_hosts: Arc<Vec<String>>,
 }
 
 impl FrontendUpstream {
@@ -14,7 +15,24 @@ impl FrontendUpstream {
         validate_frontend_upstream(&target)?;
         Ok(Self {
             target: Arc::new(RwLock::new(target)),
+            allowed_hosts: Arc::new(Vec::new()),
         })
+    }
+
+    pub fn with_allowed_hosts(mut self, hosts: impl IntoIterator<Item = String>) -> Self {
+        let mut normalized = Vec::new();
+        for host in hosts {
+            let trimmed = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !trimmed.is_empty() && !normalized.contains(&trimmed) {
+                normalized.push(trimmed);
+            }
+        }
+        self.allowed_hosts = Arc::new(normalized);
+        self
+    }
+
+    fn allowed_hosts(&self) -> Arc<Vec<String>> {
+        Arc::clone(&self.allowed_hosts)
     }
 
     pub fn update(&self, target: lpm_common::LocalTarget) -> Result<(), ProxyError> {
@@ -44,6 +62,7 @@ pub struct HttpProxyState {
     forwarded_proto: &'static str,
     preserve_forwarded_headers: bool,
     fallback_upstream: Option<FrontendUpstream>,
+    allowed_hosts: Arc<Vec<String>>,
     upstream_header_timeout: Duration,
     upgrade_capacity: Arc<tokio::sync::Semaphore>,
     shutdown: tokio::sync::watch::Sender<bool>,
@@ -71,6 +90,7 @@ impl HttpProxyState {
             forwarded_proto,
             preserve_forwarded_headers: false,
             fallback_upstream: None,
+            allowed_hosts: Arc::new(Vec::new()),
             upstream_header_timeout: Duration::from_secs(10),
             upgrade_capacity: Arc::new(tokio::sync::Semaphore::new(64)),
             shutdown,
@@ -82,6 +102,7 @@ impl HttpProxyState {
             Arc::new(RwLock::new(RouteRegistry::new())),
             forwarded_proto,
         );
+        state.allowed_hosts = upstream.allowed_hosts();
         state.fallback_upstream = Some(upstream);
         state
     }
@@ -231,7 +252,30 @@ pub fn start_http_bridge_on_listener(
     listener: tokio::net::TcpListener,
     upstream: lpm_common::LocalTarget,
 ) -> Result<HttpProxyHandle, ProxyError> {
-    let upstream = FrontendUpstream::new(upstream)?;
+    start_http_bridge_on_listener_with_allowed_hosts(listener, upstream, std::iter::empty())
+}
+
+/// Start an internal loopback bridge bound to a specific route host so inbound
+/// `Host` and `X-Forwarded-Host` headers are restricted to loopback literals,
+/// `localhost`/`*.localhost`, and the configured route host.
+pub fn start_http_bridge_on_listener_for_host(
+    listener: tokio::net::TcpListener,
+    upstream: lpm_common::LocalTarget,
+    host: &str,
+) -> Result<HttpProxyHandle, ProxyError> {
+    start_http_bridge_on_listener_with_allowed_hosts(
+        listener,
+        upstream,
+        std::iter::once(host.to_string()),
+    )
+}
+
+fn start_http_bridge_on_listener_with_allowed_hosts(
+    listener: tokio::net::TcpListener,
+    upstream: lpm_common::LocalTarget,
+    allowed_hosts: impl IntoIterator<Item = String>,
+) -> Result<HttpProxyHandle, ProxyError> {
+    let upstream = FrontendUpstream::new(upstream)?.with_allowed_hosts(allowed_hosts);
     let addr = listener
         .local_addr()
         .map_err(|err| ProxyError::Http(format!("read HTTP bridge bind addr: {err}")))?;
@@ -511,21 +555,22 @@ pub(crate) async fn proxy_http_request_inner(
     let Some(host_header_str) = request_host_str(&request) else {
         return Err((StatusCode::MISDIRECTED_REQUEST, "missing Host header").into_response());
     };
-    let upstream = state
+    let registry_upstream = state
         .registry
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .lookup_host_header(host_header_str)
         .map(|route| {
             lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, route.upstream_port)
-        })
-        .or_else(|| {
-            state
-                .fallback_upstream
-                .as_ref()
-                .map(|upstream| upstream.current())
         });
-    let Some(upstream) = upstream else {
+    let upstream = if let Some(upstream) = registry_upstream {
+        upstream
+    } else if let Some(fallback) = state.fallback_upstream.as_ref() {
+        if !is_allowed_frontend_host(host_header_str, &state.allowed_hosts) {
+            return Err(blocked_host_response(state.forwarded_proto));
+        }
+        fallback.current()
+    } else {
         return Err((StatusCode::MISDIRECTED_REQUEST, "unknown local proxy host").into_response());
     };
     let host_header = host_header_str.to_string();
@@ -538,11 +583,16 @@ pub(crate) async fn proxy_http_request_inner(
     let method = parts.method;
     let is_head = method == axum::http::Method::HEAD;
     let path = parts.uri.path_and_query().map_or("/", |p| p.as_str());
+    let upstream_path = if state.preserve_forwarded_headers {
+        upstream.upstream_path(path)
+    } else {
+        path.to_string()
+    };
     let upstream_url = format!(
         "{}://{}{}",
         upstream.scheme,
         upstream.authority(),
-        upstream.upstream_path(path)
+        upstream_path
     );
     let req_nominated = ConnectionNominated::from_headers(&parts.headers);
     let mut forward_headers = axum::http::HeaderMap::with_capacity(parts.headers.len() + 5);
@@ -557,9 +607,6 @@ pub(crate) async fn proxy_http_request_inner(
     if let Some(cookie) = joined_cookie_header(&parts.headers) {
         forward_headers.append(header::COOKIE, cookie);
     }
-    let host_val = axum::http::HeaderValue::try_from(upstream.authority()).map_err(|_| {
-        (StatusCode::BAD_GATEWAY, "failed to build upstream request").into_response()
-    })?;
     let (effective_for, effective_host, effective_proto) = resolve_forwarded_headers(
         &parts.headers,
         state.preserve_forwarded_headers,
@@ -567,7 +614,16 @@ pub(crate) async fn proxy_http_request_inner(
         &host_header,
         state.forwarded_proto,
     )?;
-    forward_headers.append(header::HOST, host_val);
+    if state.preserve_forwarded_headers
+        && state.fallback_upstream.is_some()
+        && effective_host
+            .to_str()
+            .ok()
+            .is_none_or(|h| !is_allowed_frontend_host(h, &state.allowed_hosts))
+    {
+        return Err(blocked_host_response(state.forwarded_proto));
+    }
+    forward_headers.append(header::HOST, effective_host.clone());
     forward_headers.append("x-forwarded-for", effective_for);
     forward_headers.append("x-forwarded-host", effective_host);
     forward_headers.append("x-forwarded-proto", effective_proto);
@@ -658,9 +714,14 @@ async fn proxy_upgrade_request(
         .uri()
         .path_and_query()
         .map_or("/", |path| path.as_str());
+    let upstream_path = if state.preserve_forwarded_headers {
+        upstream.upstream_path(path)
+    } else {
+        path.to_string()
+    };
     let mut upstream_builder = axum::http::Request::builder()
         .method(request.method())
-        .uri(upstream.upstream_path(path));
+        .uri(upstream_path);
     let upgrade_req_nominated = ConnectionNominated::from_headers(request.headers());
     for (name, value) in request.headers() {
         if is_forwardable_upgrade_request_header(name.as_str())
@@ -676,8 +737,17 @@ async fn proxy_upgrade_request(
         &host_header,
         state.forwarded_proto,
     )?;
+    if state.preserve_forwarded_headers
+        && state.fallback_upstream.is_some()
+        && effective_host
+            .to_str()
+            .ok()
+            .is_none_or(|h| !is_allowed_frontend_host(h, &state.allowed_hosts))
+    {
+        return Err(blocked_host_response(state.forwarded_proto));
+    }
     upstream_builder = upstream_builder
-        .header(header::HOST, upstream.authority())
+        .header(header::HOST, effective_host.clone())
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, requested_upgrade.clone())
         .header("x-forwarded-for", effective_for)
@@ -863,6 +933,97 @@ fn is_forwardable_http_header(name: &str) -> bool {
 #[inline]
 fn is_forwardable_request_header(name: &str) -> bool {
     is_forwardable_http_header(name) && !is_forwarding_identity_header(name)
+}
+
+fn blocked_host_response(forwarded_proto: &str) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let body = if forwarded_proto == "https" {
+        "blocked request: host is not allowed (use localhost, *.localhost, a local IP address, or configure the host via --host or lpm.json)"
+    } else {
+        "blocked request: host is not allowed (use localhost, *.localhost, a local IP address, or configure the host in lpm.json)"
+    };
+    (StatusCode::FORBIDDEN, body).into_response()
+}
+
+fn matches_allowed_host(host: &str, allowed: &str) -> bool {
+    if host == allowed {
+        return true;
+    }
+    if let Some(suffix) = allowed.strip_prefix("*.")
+        && let Some(prefix) = host
+            .strip_suffix(suffix)
+            .and_then(|rest| rest.strip_suffix('.'))
+    {
+        return !prefix.is_empty() && !prefix.contains('.');
+    }
+    false
+}
+
+fn is_allowed_frontend_host(host_header: &str, allowed_hosts: &[String]) -> bool {
+    let trimmed = host_header.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(',')
+        || trimmed.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
+        return false;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port_str) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        return ip_part.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+
+    let host_part = match trimmed.rsplit_once(':') {
+        Some((host, port_str)) => {
+            if port_str.is_empty() || port_str.parse::<u16>().is_err() {
+                return false;
+            }
+            host
+        }
+        None => trimmed,
+    };
+
+    if host_part.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+
+    let bare = host_part.strip_suffix('.').unwrap_or(host_part);
+    if bare.is_empty() || bare.len() > 253 {
+        return false;
+    }
+    if !bare.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return false;
+    }
+
+    let lower = bare.to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || allowed_hosts
+            .iter()
+            .any(|allowed| matches_allowed_host(&lower, allowed))
 }
 
 fn is_valid_forwarded_host(raw: &str) -> bool {

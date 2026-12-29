@@ -168,19 +168,103 @@ fn enable_locked(
     let agents_dir = launch_agents_dir()?;
     let path = agents_dir.join(format!("{label}.plist"));
     let exe = resolve_launch_agent_executable(root, preferred_exe)?;
+    let skip = skip_launchctl();
+    enable_locked_at(
+        root,
+        &label,
+        &path,
+        &exe,
+        |service| {
+            if skip {
+                Ok(())
+            } else {
+                enable_in_launchd(service)
+            }
+        },
+        |service| {
+            if skip {
+                Ok(())
+            } else {
+                disable_in_launchd(service)
+            }
+        },
+        |service| {
+            if skip {
+                false
+            } else {
+                is_disabled_in_launchd(service)
+            }
+        },
+    )
+}
+
+fn enable_locked_at(
+    root: &LpmRoot,
+    label: &str,
+    path: &Path,
+    exe: &Path,
+    enable_launchd: impl FnOnce(&str) -> Result<(), LpmError>,
+    disable_launchd: impl FnOnce(&str) -> Result<(), LpmError>,
+    check_disabled: impl Fn(&str) -> bool,
+) -> Result<AutostartStatus, LpmError> {
     let canonical_home = root.identity();
     let no_update_check = std::env::var_os("LPM_NO_UPDATE_CHECK").is_some_and(|v| !v.is_empty());
-    clear_opt_out_marker(root)?;
-    let _ = write_plist_at(&label, &path, &exe, &canonical_home, no_update_check)?;
-    if !skip_launchctl() {
-        enable_in_launchd(&label)?;
-    }
-    let disabled_in_launchd = if skip_launchctl() {
-        false
-    } else {
-        is_disabled_in_launchd(&label)
+    let previous_plist = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Some(read_plist_bytes(path)?),
+        Ok(_) => {
+            return Err(LpmError::Sessions(format!(
+                "refusing to overwrite non-regular LaunchAgent path: {}",
+                path.display()
+            )));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(LpmError::Io(error)),
     };
-    status_at(&label, &path, disabled_in_launchd, false)
+    let was_disabled = check_disabled(label);
+    let _ = write_plist_at(label, path, exe, &canonical_home, no_update_check)?;
+
+    let rollback_plist = |previous: Option<Vec<u8>>| -> Option<String> {
+        match previous {
+            Some(bytes) => write_file_atomic_with_options(
+                path,
+                &bytes,
+                AtomicWriteOptions::new().unix_mode(0o644).sync_file(),
+            )
+            .err()
+            .map(|e| format!("restore previous plist: {e}")),
+            None => remove_plist_at(path)
+                .err()
+                .map(|e| format!("remove newly written plist: {e}")),
+        }
+    };
+
+    if let Err(err) = enable_launchd(label) {
+        return match rollback_plist(previous_plist) {
+            Some(rb) => Err(LpmError::Sessions(format!(
+                "{err}; rollback also failed: {rb}"
+            ))),
+            None => Err(err),
+        };
+    }
+    if let Err(err) = clear_opt_out_marker(root) {
+        let mut rollback_errors = Vec::new();
+        if let Some(rb) = rollback_plist(previous_plist) {
+            rollback_errors.push(rb);
+        }
+        if was_disabled && let Err(rb) = disable_launchd(label) {
+            rollback_errors.push(format!("restore launchd disabled state: {rb}"));
+        }
+        return if rollback_errors.is_empty() {
+            Err(err)
+        } else {
+            Err(LpmError::Sessions(format!(
+                "{err}; rollback also failed: {}",
+                rollback_errors.join("; ")
+            )))
+        };
+    }
+    let disabled_in_launchd = check_disabled(label);
+    status_at(label, path, disabled_in_launchd, false)
 }
 
 /// Enables Start at login unless the user previously disabled it explicitly
@@ -1057,7 +1141,9 @@ fn parse_launchctl_print_disabled(output: &str, label: &str) -> bool {
 }
 
 fn is_missing_launchd_domain_error(code: Option<i32>, stderr: &str) -> bool {
-    matches!(code, Some(112 | 113)) || stderr.contains("Could not find domain")
+    matches!(code, Some(112 | 113))
+        || stderr.contains("Could not find domain")
+        || (code == Some(125) && stderr.contains("Domain does not support specified action"))
 }
 
 fn is_disabled_in_launchd(label: &str) -> bool {
@@ -1094,6 +1180,27 @@ fn enable_in_launchd(label: &str) -> Result<(), LpmError> {
     }
     Err(LpmError::Sessions(format!(
         "launchctl enable {target} failed ({}): {}",
+        output.status,
+        stderr.trim()
+    )))
+}
+
+fn disable_in_launchd(label: &str) -> Result<(), LpmError> {
+    let target = macos_launchctl_target(label);
+    let output = Command::new("/bin/launchctl")
+        .args(["disable", &target])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(LpmError::Io)?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if is_missing_launchd_domain_error(output.status.code(), &stderr) {
+        return Ok(());
+    }
+    Err(LpmError::Sessions(format!(
+        "launchctl disable {target} failed ({}): {}",
         output.status,
         stderr.trim()
     )))
@@ -1556,5 +1663,102 @@ disabled services = {
         assert!(write_plist_at(SERVICE_LABEL, &plist_path, &exe, &home, false).is_err());
         assert!(remove_plist_at(&plist_path).is_err());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn launchctl_missing_domain_detector_handles_exit_125_in_headless_ssh_sessions() {
+        assert!(is_missing_launchd_domain_error(
+            Some(125),
+            "Domain does not support specified action"
+        ));
+        assert!(is_missing_launchd_domain_error(Some(112), ""));
+        assert!(is_missing_launchd_domain_error(Some(113), ""));
+        assert!(!is_missing_launchd_domain_error(
+            Some(1),
+            "permission denied"
+        ));
+    }
+
+    #[test]
+    fn failed_autostart_enable_restores_previous_plist_and_preserves_opt_out_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(temp.path().join("home"));
+        let plist_path = temp
+            .path()
+            .join("LaunchAgents")
+            .join("dev.lpm.sessions.plist");
+        std::fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+        std::fs::write(&plist_path, b"<plist>previous</plist>").unwrap();
+        let exe = temp.path().join("lpm-rs");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_opt_out_marker(&root).unwrap();
+
+        let err = enable_locked_at(
+            &root,
+            SERVICE_LABEL,
+            &plist_path,
+            &exe,
+            |_| Err(LpmError::Sessions("launchctl enable failed".into())),
+            |_| Ok(()),
+            |_| false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("launchctl enable failed"), "{err}");
+        assert_eq!(
+            std::fs::read(&plist_path).unwrap(),
+            b"<plist>previous</plist>",
+            "failed enable must restore previous plist atomically"
+        );
+        assert!(
+            is_opted_out(&root),
+            "failed enable must preserve prior opt-out marker"
+        );
+    }
+
+    #[test]
+    fn failed_opt_out_marker_removal_rolls_back_plist_and_launchd_disabled_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(temp.path().join("home"));
+        let plist_path = temp
+            .path()
+            .join("LaunchAgents")
+            .join("dev.lpm.sessions.plist");
+        std::fs::create_dir_all(plist_path.parent().unwrap()).unwrap();
+        std::fs::write(&plist_path, b"<plist>previous</plist>").unwrap();
+        let exe = temp.path().join("lpm-rs");
+        std::fs::write(&exe, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Replace opt-out marker with a directory so clearing it fails.
+        std::fs::create_dir_all(opt_out_path(&root)).unwrap();
+
+        let mut disable_called = false;
+        let err = enable_locked_at(
+            &root,
+            SERVICE_LABEL,
+            &plist_path,
+            &exe,
+            |_| Ok(()),
+            |_| {
+                disable_called = true;
+                Ok(())
+            },
+            |_| true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("non-regular opt-out marker"),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read(&plist_path).unwrap(),
+            b"<plist>previous</plist>",
+            "failed opt-out clear must restore previous plist"
+        );
+        assert!(
+            disable_called,
+            "failed opt-out clear must re-disable launchd when it was previously disabled"
+        );
     }
 }

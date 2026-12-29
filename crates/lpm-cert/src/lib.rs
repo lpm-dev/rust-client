@@ -694,6 +694,41 @@ fn trust_install_error(error: LpmError) -> LpmError {
     }
 }
 
+pub fn validate_hostname(hostname: &str) -> Result<(), LpmError> {
+    if hostname.is_empty()
+        || hostname != hostname.trim()
+        || hostname.bytes().any(|b| b <= 0x20 || b >= 0x7f)
+    {
+        return Err(LpmError::Cert(format!(
+            "`{hostname}` is not a valid host name"
+        )));
+    }
+    if hostname.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let without_wildcard = hostname.strip_prefix("*.").unwrap_or(hostname);
+    let bare = without_wildcard
+        .strip_suffix('.')
+        .unwrap_or(without_wildcard);
+    let valid_labels = !bare.is_empty()
+        && bare.len() <= 253
+        && bare.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if !valid_labels {
+        return Err(LpmError::Cert(format!(
+            "`{hostname}` is not a valid host name"
+        )));
+    }
+    Ok(())
+}
+
 fn ensure_https_locked(
     operation: &paths::CertificateOperation,
     project_dir: &Path,
@@ -701,6 +736,9 @@ fn ensure_https_locked(
     extra_permitted_dns_subtrees: &[String],
     consent: TrustStoreConsent<'_>,
 ) -> Result<HttpsSetup, LpmError> {
+    for hostname in extra_hostnames {
+        validate_hostname(hostname)?;
+    }
     let project_cert_dir = paths::open_project_cert_directory(project_dir, true)?
         .ok_or_else(|| LpmError::Cert("failed to create project certificate directory".into()))?;
     let root = ensure_root_ca_pair_locked(&operation.ca)?;
@@ -1325,5 +1363,46 @@ mod tests {
             env.iter().any(|(k, _)| k == "VITE_DEV_SERVER_HTTPS_KEY"),
             "SvelteKit should include VITE_DEV_SERVER_HTTPS_KEY, got: {env:?}"
         );
+    }
+
+    #[test]
+    fn ensure_https_rejects_invalid_hostname_without_advising_unconstrained_ca() {
+        struct HomeEnvGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeEnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: guarded by `test_env_lock()` for the duration of this test.
+                unsafe {
+                    match self.0.take() {
+                        Some(v) => std::env::set_var("LPM_HOME", v),
+                        None => std::env::remove_var("LPM_HOME"),
+                    }
+                }
+            }
+        }
+
+        let _serial = test_env_lock();
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let _home_guard = HomeEnvGuard(std::env::var_os("LPM_HOME"));
+        // SAFETY: guarded by `test_env_lock()` for the duration of this test.
+        unsafe { std::env::set_var("LPM_HOME", home.path()) };
+
+        for invalid in ["", "bad host", "http://example.test", "foo/bar"] {
+            let err = ensure_https_with_consent(
+                project.path(),
+                &[invalid.to_string()],
+                TrustStoreConsent::Decline,
+            )
+            .unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                !msg.contains("--no-name-constraints"),
+                "invalid host `{invalid}` must not advise an unconstrained CA: {msg}"
+            );
+            assert!(
+                msg.contains("not a valid host name"),
+                "invalid host `{invalid}` should report invalid host name: {msg}"
+            );
+        }
     }
 }

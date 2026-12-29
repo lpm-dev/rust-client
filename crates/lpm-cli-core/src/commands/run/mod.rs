@@ -24,7 +24,8 @@ pub use dlx::{DlxOptions, dlx, initializer_package};
 pub(crate) use runtime::{
     dev_engine_constraints_require_probe, enforce_dev_engine_runtime_checks,
     ensure_detected_runtimes_for_project, ensure_member_runtimes_with_root, ensure_runtime_bounded,
-    load_locked_runtimes_for_project, validate_dev_engine_runtime_constraints,
+    inherit_workspace_root_runtimes, load_locked_runtimes_for_project,
+    validate_dev_engine_runtime_constraints,
     validate_runtime_requirements_with_cache_and_root_constraints,
     validate_runtime_with_cache_and_bun, verify_runtime_hint_against_locked,
 };

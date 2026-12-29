@@ -301,7 +301,7 @@ pub fn verified_local_url(session: &SessionView) -> Result<String, OpenError> {
             (preview.owners.as_slice(), preview.listeners.as_slice())
         });
     let table = std::cell::OnceCell::new();
-    verified_local_url_checked(
+    let (url, verified_ip) = verified_local_url_and_ip(
         session,
         |address| {
             reach_verdict(
@@ -328,7 +328,81 @@ pub fn verified_local_url(session: &SessionView) -> Result<String, OpenError> {
             let listeners = table.get()?.as_ref()?;
             Some(table_verdict(listeners, owners, preview_listeners, address))
         },
-    )
+    )?;
+    if (session.is_passive_script || session.script.is_some())
+        && url.starts_with("http://")
+        && let Some(preview) = session.preview.as_ref()
+        && probe_listener_speaks_tls(
+            SocketAddr::new(verified_ip, preview.port),
+            CONNECT_PROBE_TIMEOUT,
+        )
+    {
+        let host_for_url = if url == preview.url {
+            preview.host.clone()
+        } else {
+            verified_ip.to_string()
+        };
+        if let Some(https_url) = crate::model::preview_url(
+            lpm_common::LocalScheme::Https,
+            &host_for_url,
+            preview.port,
+            &preview.base_path,
+        ) {
+            return Ok(https_url);
+        }
+    }
+    Ok(url)
+}
+
+fn probe_listener_speaks_tls(address: SocketAddr, timeout: std::time::Duration) -> bool {
+    use std::io::{ErrorKind, Read, Write};
+    use std::net::TcpStream;
+
+    // Minimal TLS 1.2 ClientHello; triggers a TLS ServerHello (0x16) or Alert
+    // (0x15) on TLS listeners and HTTP 400 on plain HTTP servers without
+    // executing application routes.
+    const CLIENT_HELLO: &[u8] = &[
+        0x16, 0x03, 0x01, 0x00, 0x35, // TLS record: Handshake, TLS 1.0, len 53
+        0x01, 0x00, 0x00, 0x31, // Handshake: ClientHello, len 49
+        0x03, 0x03, // Client version: TLS 1.2
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+        0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+        0x1e, 0x1f, 0x00, // Session ID len: 0
+        0x00, 0x08, // Cipher suites len: 8 (4 suites)
+        0x13, 0x01, // TLS_AES_128_GCM_SHA256
+        0xc0, 0x2f, // TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        0xc0, 0x2b, // TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        0x00, 0x2f, // TLS_RSA_WITH_AES_128_CBC_SHA
+        0x01, 0x00, // Compression methods: null
+        0x00, 0x00, // Extensions len: 0
+    ];
+
+    let deadline = std::time::Instant::now() + timeout;
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(timeout));
+    if stream.write_all(CLIENT_HELLO).is_err() {
+        return false;
+    }
+    let mut header = [0u8; 3];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        if remaining.is_zero() {
+            return false;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+        match stream.read(&mut header[filled..]) {
+            Ok(0) => return false,
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    matches!(header[0], 0x16 | 0x15) && header[1] == 0x03 && header[2] <= 0x04
 }
 
 /// Whether `open` connects to an address before reading the listener table.
@@ -532,18 +606,27 @@ fn verified_local_url_with(
     session: &SessionView,
     probe: impl Fn(SocketAddr) -> Probe,
 ) -> Result<String, OpenError> {
-    verified_local_url_checked(session, probe, |_| None)
+    verified_local_url_and_ip(session, probe, |_| None).map(|(url, _)| url)
+}
+
+#[cfg(test)]
+fn verified_local_url_checked(
+    session: &SessionView,
+    probe: impl Fn(SocketAddr) -> Probe,
+    recheck: impl Fn(IpAddr) -> Option<Probe>,
+) -> Result<String, OpenError> {
+    verified_local_url_and_ip(session, probe, recheck).map(|(url, _)| url)
 }
 
 /// `probe` tells who answers at an address the preview's listeners don't
 /// name exactly. `recheck` tells it again, once a listener table read
 /// during this check can say, and `None` before: for an address they do
 /// name, and for one that refused before the table was read.
-fn verified_local_url_checked(
+fn verified_local_url_and_ip(
     session: &SessionView,
     probe: impl Fn(SocketAddr) -> Probe,
     recheck: impl Fn(IpAddr) -> Option<Probe>,
-) -> Result<String, OpenError> {
+) -> Result<(String, IpAddr), OpenError> {
     match session.state {
         SessionState::Ready => {}
         SessionState::NotListening => return Err(OpenError::NotListening),
@@ -606,8 +689,10 @@ fn verified_local_url_checked(
             Probe::Nobody => {}
         }
     }
-    if own.is_some() && !stranger {
-        return Ok(preview.url.clone());
+    if let Some(own) = own
+        && !stranger
+    {
+        return Ok((preview.url.clone(), own));
     }
     let Some(own) = own.or_else(|| {
         loopback_candidates(&preview.listeners).find(|&address| verdict(address) == Probe::Session)
@@ -620,13 +705,14 @@ fn verified_local_url_checked(
             },
         );
     };
-    crate::model::preview_url(
+    let url = crate::model::preview_url(
         preview.scheme,
         &own.to_string(),
         preview.port,
         &preview.base_path,
     )
-    .ok_or(OpenError::NoPreview)
+    .ok_or(OpenError::NoPreview)?;
+    Ok((url, own))
 }
 
 /// The loopback addresses the preview's listeners could serve it on, each
@@ -1362,5 +1448,69 @@ mod tests {
             |_| Some(ConnectProbe::Accepted),
         );
         assert_eq!(explicit_v4, Err(OpenError::Contested { port: 3000 }));
+    }
+
+    #[test]
+    fn passive_script_session_open_upgrades_url_to_https_when_listener_speaks_tls() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+            let mut buf = [0u8; 64];
+            if let Ok(n) = stream.read(&mut buf)
+                && n > 0
+                && buf[0] == 0x16
+            {
+                let _ = stream.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+            }
+        });
+
+        let mut view = session(&"a".repeat(32), 1, IPV4);
+        view.script = Some("preview".to_string());
+        view.is_passive_script = true;
+        if let Some(preview) = view.preview.as_mut() {
+            preview.host = "127.0.0.1".to_string();
+            preview.port = port;
+            preview.base_path = "/".to_string();
+            preview.url = format!("http://127.0.0.1:{port}/");
+            preview.owners = vec![std::process::id()];
+        }
+
+        let url = verified_local_url(&view).unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            url,
+            format!("https://127.0.0.1:{port}/"),
+            "passive script session speaking TLS must open with https://"
+        );
+    }
+
+    #[test]
+    fn tls_scheme_probe_handles_fragmented_three_byte_record_header() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+            for byte in [0x16u8, 0x03, 0x03] {
+                let _ = stream.write_all(&[byte]);
+                let _ = stream.flush();
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        });
+
+        assert!(probe_listener_speaks_tls(
+            addr,
+            std::time::Duration::from_millis(500)
+        ));
+        server.join().unwrap();
     }
 }

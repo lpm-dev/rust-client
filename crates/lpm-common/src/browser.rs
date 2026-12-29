@@ -34,7 +34,21 @@ pub fn open(target: impl AsRef<OsStr>) -> io::Result<()> {
 
 fn open_with(browser: Option<&OsStr>, target: &OsStr, grace: Duration) -> io::Result<()> {
     let Some(browser) = browser.filter(|value| !value.is_empty()) else {
-        return open::that(target);
+        #[cfg(unix)]
+        {
+            let mut failure = io::Error::other("no platform browser opener is available");
+            for command in open::commands(target) {
+                match run_browser_command(command, grace, "the browser opener command") {
+                    Ok(()) => return Ok(()),
+                    Err(error) => failure = error,
+                }
+            }
+            return Err(failure);
+        }
+        #[cfg(not(unix))]
+        {
+            return open::that(target);
+        }
     };
     let browser = browser
         .to_str()
@@ -44,7 +58,7 @@ fn open_with(browser: Option<&OsStr>, target: &OsStr, grace: Duration) -> io::Re
         let Some(command) = browser_command(entry, target) else {
             continue;
         };
-        match run_browser_command(command, grace) {
+        match run_browser_command(command, grace, "the BROWSER command") {
             Ok(()) => return Ok(()),
             Err(error) => failure = error,
         }
@@ -80,7 +94,7 @@ fn browser_command(entry: &str, target: &OsStr) -> Option<Command> {
     Some(command)
 }
 
-fn run_browser_command(mut command: Command, grace: Duration) -> io::Result<()> {
+fn run_browser_command(mut command: Command, grace: Duration, label: &str) -> io::Result<()> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -96,9 +110,7 @@ fn run_browser_command(mut command: Command, grace: Duration) -> io::Result<()> 
             return if status.success() {
                 Ok(())
             } else {
-                Err(io::Error::other(format!(
-                    "the BROWSER command exited with {status}"
-                )))
+                Err(io::Error::other(format!("{label} exited with {status}")))
             };
         }
         if Instant::now() >= deadline {

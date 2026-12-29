@@ -3252,6 +3252,38 @@ fn dev_tunnel_auth_defaults_false() {
 }
 
 #[test]
+fn dev_options_after_service_name_parse_as_dev_flags_and_global_json() {
+    let cli = Cli::try_parse_from([
+        "lpm",
+        "dev",
+        "web",
+        "--no-open",
+        "--port",
+        "42822",
+        "--json",
+    ])
+    .unwrap();
+    assert!(
+        cli.json,
+        "--json after a service name must still enable JSON output"
+    );
+    match cli.command.expect("test parse missing subcommand") {
+        Commands::Dev(boxed) => {
+            let build::DevArgs {
+                no_open,
+                port,
+                args,
+                ..
+            } = *boxed;
+            assert!(no_open, "--no-open after a service name must be parsed");
+            assert_eq!(port, Some(42822));
+            assert_eq!(args, vec!["web"]);
+        }
+        _ => panic!("expected Dev command"),
+    }
+}
+
+#[test]
 fn tunnel_tunnel_auth_flag_parses() {
     let cli = Cli::try_parse_from(["lpm", "tunnel", "start", "--tunnel-auth"]).unwrap();
     match cli.command.expect("test parse missing subcommand") {

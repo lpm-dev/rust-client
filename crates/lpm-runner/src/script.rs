@@ -1271,6 +1271,9 @@ pub struct DevScriptEndpointOptions {
     /// Low-precedence fallback `PORT` exported only when neither CLI flags,
     /// `.env`/vault layers, nor the inherited shell environment set `PORT`.
     pub default_port: Option<u16>,
+    /// Low-precedence fallback environment variables exported only when neither
+    /// `.env`/vault layers, `extra_envs`, nor the inherited shell environment set them.
+    pub default_envs: Vec<(String, String)>,
     pub discovery: shell::EndpointDiscovery,
     pub stop_requested: Arc<AtomicBool>,
     pub on_endpoint: shell::EndpointResultCallback,
@@ -1365,6 +1368,13 @@ pub fn run_dev_script_with_envs_and_config(
     }
     for (key, value) in extra_envs {
         env_vars.insert_runtime(key.clone(), value.clone());
+    }
+    for (key, value) in &endpoint_options.default_envs {
+        let already_set = env_vars_contains_key(env_vars.vars(), key, cfg!(windows))
+            || std::env::var_os(key).is_some_and(|v| !v.is_empty());
+        if !already_set {
+            env_vars.insert_runtime(key.clone(), value.clone());
+        }
     }
     if let Some(default_port) = endpoint_options.default_port
         && should_apply_dev_default_port(
@@ -3849,6 +3859,7 @@ mod tests {
         DevScriptEndpointOptions {
             requested_port: None,
             default_port: None,
+            default_envs: Vec::new(),
             discovery: shell::EndpointDiscovery::required(false),
             stop_requested: Arc::new(AtomicBool::new(stop_requested)),
             on_endpoint: Box::new(move |_| endpoint_reported.store(true, Ordering::Release)),
@@ -5348,5 +5359,50 @@ mod tests {
         run_task_command(dir.path(), "build", &direct_cmd, &[], None, &Unknown)
             .expect("direct task runner");
         assert_eq!(fs::read_to_string(&out_file).unwrap().trim(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dev_script_default_envs_do_not_override_dotenv_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("vite_hosts.out");
+        fs::write(
+            dir.path().join(".env"),
+            "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS=custom.from.dotenv\n",
+        )
+        .unwrap();
+        write_package_scripts(
+            dir.path(),
+            &[(
+                "dev",
+                &format!(
+                    "printf '%s|%s' \"$__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS\" \"$LPM_TEST_DEFAULT_ONLY\" > \"{}\"",
+                    out_file.display()
+                ),
+            )],
+        );
+        let endpoint_reported = Arc::new(AtomicBool::new(false));
+        let mut opts = dev_endpoint_options(false, &endpoint_reported);
+        opts.default_envs = vec![
+            (
+                "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS".to_string(),
+                "shop.test".to_string(),
+            ),
+            ("LPM_TEST_DEFAULT_ONLY".to_string(), "fallback".to_string()),
+        ];
+        run_dev_script_with_envs_and_config(
+            dir.path(),
+            &[],
+            None,
+            &[],
+            &ManagedRuntimeHint::Unknown,
+            None,
+            opts,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&out_file).unwrap(),
+            "custom.from.dotenv|fallback"
+        );
     }
 }

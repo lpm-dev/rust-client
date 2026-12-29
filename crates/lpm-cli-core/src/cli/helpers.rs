@@ -1338,12 +1338,12 @@ pub(super) async fn resolve_tunnel_bearer(
         .map_err(|error| match error {
             lpm_common::LpmError::AuthRequired | lpm_common::LpmError::SessionExpired => {
                 if auth_requirement == lpm_auth::AuthRequirement::TokenRequired {
-                    lpm_common::LpmError::Tunnel(
-                        "authentication required for tunnel. Run `lpm login` first.".into(),
+                    lpm_common::LpmError::CredentialRequired(
+                        "tunnel requires authentication. Run `lpm login` first.".into(),
                     )
                 } else {
-                    lpm_common::LpmError::Tunnel(
-                        "tunnel requires a refresh-backed `lpm login` session.\n  \
+                    lpm_common::LpmError::CredentialRequired(
+                        "tunnel requires a refresh-backed `lpm login` session. Run `lpm login` first.\n  \
                          `--token` / `LPM_TOKEN` / CI tokens are not accepted."
                             .into(),
                     )
@@ -2370,6 +2370,34 @@ mod tests {
             err.to_string()
                 .contains("requires a refresh-backed `lpm login` session"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn signed_out_tunnel_bearer_returns_auth_required_without_network_hint() {
+        use miette::Diagnostic as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let _env = crate::test_env::ScopedEnv::set([
+            ("HOME", home.path().as_os_str().to_owned()),
+            ("LPM_HOME", home.path().join(".lpm").into_os_string()),
+            ("LPM_FORCE_FILE_AUTH", "1".into()),
+        ]);
+        let session = lpm_auth::SessionManager::new("https://registry.lpm.dev", None);
+
+        let err = resolve_tunnel_bearer(Some(&session), "wss://relay.lpm.fyi/connect")
+            .await
+            .expect_err("signed-out tunnel must fail");
+
+        assert_eq!(
+            err.error_code(),
+            "auth_required",
+            "signed-out tunnel must report auth_required, not generic tunnel: {err}"
+        );
+        let help = err.help().map(|h| h.to_string()).unwrap_or_default();
+        assert!(
+            !help.contains("Check your network connection"),
+            "signed-out tunnel must not blame the network: {help}"
         );
     }
 

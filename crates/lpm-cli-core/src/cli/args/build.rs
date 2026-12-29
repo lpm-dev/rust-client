@@ -681,8 +681,7 @@ pub(crate) struct DevArgs {
     #[arg(long)]
     pub(crate) allow_ca_bootstrap: bool,
 
-    /// Extra arguments passed to the dev script.
-    #[arg(trailing_var_arg = true)]
+    /// Service names to start (in services mode) or extra arguments after `--`.
     pub(crate) args: Vec<String>,
 }
 

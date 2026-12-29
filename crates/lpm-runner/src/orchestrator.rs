@@ -194,6 +194,10 @@ pub struct OrchestratorOptions {
     /// Extra environment variables to inject into all services (e.g., HTTPS cert paths).
     /// Passed via `Command::envs()` — no unsafe `set_var` needed.
     pub extra_envs: Vec<(String, String)>,
+    /// Per-service low-precedence fallback environment variables exported only when
+    /// neither `.env`/vault layers, `services.<name>.env`, `extra_envs`, nor the
+    /// inherited shell environment set them.
+    pub service_default_envs: HashMap<String, Vec<(String, String)>>,
     /// Environment selected by `lpm dev --env`. When absent, the `dev`
     /// mapping in `lpm.json` is used before falling back to the default files.
     pub env_mode: Option<String>,
@@ -382,7 +386,11 @@ macro_rules! terminal_println {
 }
 
 fn ui_paint(color: &str, text: &str) -> String {
-    format!("{color}{text}{RESET}")
+    if lpm_common::color::enabled() {
+        format!("{color}{text}{RESET}")
+    } else {
+        text.to_string()
+    }
 }
 
 fn ui_phase(msg: &str) {
@@ -401,7 +409,30 @@ pub(crate) fn ui_warn(msg: &str) {
 
 fn ui_service_prefix(color: &str, name: &str) -> String {
     let name = sanitize_terminal_inline(name);
-    format!("{color}[{name}]{RESET}")
+    if lpm_common::color::enabled() {
+        format!("{color}[{name}]{RESET}")
+    } else {
+        format!("[{name}]")
+    }
+}
+
+fn format_multiline_service_error(error: &str) -> (String, Vec<String>) {
+    let mut lines = error
+        .lines()
+        .map(|line| sanitize_terminal_inline(line).into_owned());
+    let first = lines.next().unwrap_or_default();
+    let rest = lines.collect();
+    (first, rest)
+}
+
+fn ui_service_error_details(detail_lines: &[String]) {
+    for line in detail_lines {
+        if line.is_empty() {
+            terminal_eprintln!();
+        } else {
+            terminal_eprintln!("    {line}");
+        }
+    }
 }
 
 fn ui_service_status(color: &str, name: &str, status_color: &str, glyph: &str, msg: &str) {
@@ -1629,6 +1660,20 @@ pub fn run_services_with_config(
         for (key, value) in &options.extra_envs {
             env.insert_runtime(key.clone(), value.clone());
         }
+        if let Some(defaults) = options.service_default_envs.get(name) {
+            for (key, value) in defaults {
+                let already_set = env.vars().contains_key(key)
+                    || (cfg!(windows)
+                        && env
+                            .vars()
+                            .keys()
+                            .any(|existing| existing.eq_ignore_ascii_case(key)))
+                    || std::env::var_os(key).is_some_and(|v| !v.is_empty());
+                if !already_set {
+                    env.insert_runtime(key.clone(), value.clone());
+                }
+            }
+        }
         let runtime_hint = options
             .service_runtime_hints
             .get(name)
@@ -2008,19 +2053,20 @@ pub fn run_services_with_config(
                         if group_failed.load(Ordering::Relaxed) {
                             continue;
                         }
-                        let display_error = sanitize_terminal_inline(&error).into_owned();
+                        let (first_line, detail_lines) = format_multiline_service_error(&error);
                         ui_service_status(
                             RESET,
                             &name,
                             RED,
                             "✗",
-                            &format!("readiness failed - {display_error}"),
+                            &format!("readiness failed - {first_line}"),
                         );
+                        ui_service_error_details(&detail_lines);
                         send_status(
                             &options.event_tx,
                             &service_names,
                             &name,
-                            ServiceStatus::ReadinessFailed(display_error),
+                            ServiceStatus::ReadinessFailed(first_line),
                         );
                         readiness_failure.get_or_insert((name, error));
                     }
@@ -2230,13 +2276,13 @@ fn spawn_output_readers(
 
         std::thread::spawn(move || {
             if let Some(stdout) = stdout {
+                let prefix = ui_service_prefix(&color, &name);
                 drain_service_output_with_masker(stdout, masker, |line| {
                     if let Some(ref candidates) = endpoint_candidates {
                         candidates.send_line_candidates(line);
                     }
-                    let safe_name = sanitize_terminal_inline(&name);
                     let safe_line = sanitize_terminal_inline(line);
-                    terminal_println!("  {color}[{safe_name}]{RESET} {safe_line}");
+                    terminal_println!("  {prefix} {safe_line}");
                     if let Some(ref tx) = event_tx {
                         let _ = tx.try_send(OrchestratorEvent::ServiceLog {
                             service_index,
@@ -2258,13 +2304,13 @@ fn spawn_output_readers(
 
         std::thread::spawn(move || {
             if let Some(stderr) = stderr {
+                let prefix = ui_service_prefix(&color, &name);
                 drain_service_output_with_masker(stderr, masker, |line| {
                     if let Some(ref candidates) = stderr_endpoint_candidates {
                         candidates.send_line_candidates(line);
                     }
-                    let safe_name = sanitize_terminal_inline(&name);
                     let safe_line = sanitize_terminal_inline(line);
-                    terminal_eprintln!("  {color}[{safe_name}]{RESET} {safe_line}");
+                    terminal_eprintln!("  {prefix} {safe_line}");
                     if let Some(ref tx) = event_tx {
                         let _ = tx.try_send(OrchestratorEvent::ServiceLog {
                             service_index,
@@ -2978,6 +3024,18 @@ fn stopped_note(status: std::process::ExitStatus) -> String {
     #[cfg(windows)]
     if status.code() == Some(crate::execution::STATUS_CONTROL_C_EXIT as i32) {
         return "stopped".to_string();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if status.code().is_none() {
+            return match status.signal() {
+                Some(libc::SIGTERM | libc::SIGINT | libc::SIGHUP | libc::SIGKILL) | None => {
+                    "stopped".to_string()
+                }
+                Some(sig) => format!("stopped (signal {sig})"),
+            };
+        }
     }
     format!("stopped (exit {})", status.code().unwrap_or(-1))
 }
@@ -7392,5 +7450,154 @@ setInterval(() => {{}}, 1000);
         );
 
         assert_eq!(std::fs::read_to_string(observation).unwrap().trim(), "gone");
+    }
+
+    #[test]
+    fn service_ui_helpers_omit_ansi_escape_codes_when_color_is_disabled() {
+        static COLOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        struct ColorGuard {
+            prev: bool,
+            _lock: std::sync::MutexGuard<'static, ()>,
+        }
+        impl Drop for ColorGuard {
+            fn drop(&mut self) {
+                lpm_common::color::set_enabled(self.prev);
+            }
+        }
+        let lock = COLOR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ColorGuard {
+            prev: lpm_common::color::enabled(),
+            _lock: lock,
+        };
+        lpm_common::color::set_enabled(false);
+        let painted = ui_paint(GREEN, "✓");
+        let prefix = ui_service_prefix(CYAN, "web");
+
+        assert!(
+            !painted.contains('\x1b'),
+            "ui_paint must not emit ANSI escapes when color is disabled: {painted:?}"
+        );
+        assert_eq!(painted, "✓");
+        assert!(
+            !prefix.contains('\x1b'),
+            "ui_service_prefix must not emit ANSI escapes when color is disabled: {prefix:?}"
+        );
+        assert_eq!(prefix, "[web]");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopped_note_reports_clean_stopped_status_for_signal_terminated_service() {
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        // SAFETY: `pid` is the positive PID of the child spawned by this test.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        let status = child.wait().unwrap();
+        let note = stopped_note(status);
+        assert_eq!(
+            note, "stopped",
+            "signal-terminated service during shutdown must not display exit -1: {note:?}"
+        );
+    }
+
+    #[test]
+    fn multiline_readiness_error_preserves_line_breaks_without_question_marks() {
+        let raw = "timed out waiting for http://localhost:41980/ (2s)\n\nPossible causes:\n  • The service crashed";
+        let (first, rest) = format_multiline_service_error(raw);
+        assert_eq!(first, "timed out waiting for http://localhost:41980/ (2s)");
+        assert_eq!(
+            rest,
+            vec!["", "Possible causes:", "  • The service crashed"]
+        );
+        assert!(!first.contains('?'));
+        assert!(rest.iter().all(|line| !line.contains('?')));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn service_default_envs_do_not_override_service_env_or_dotenv_and_stay_scoped_per_service() {
+        let dir = tempfile::tempdir().unwrap();
+        let web_out = dir.path().join("web.out");
+        let admin_out = dir.path().join("admin.out");
+        let api_out = dir.path().join("api.out");
+
+        let mut services = HashMap::new();
+        services.insert(
+            "web".to_string(),
+            ServiceConfig {
+                command: format!(
+                    "printf '%s' \"$__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS\" > \"{}\"",
+                    web_out.display()
+                ),
+                ..Default::default()
+            },
+        );
+        let mut admin_env = HashMap::new();
+        admin_env.insert(
+            "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS".to_string(),
+            "override.test".to_string(),
+        );
+        services.insert(
+            "admin".to_string(),
+            ServiceConfig {
+                command: format!(
+                    "printf '%s' \"$__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS\" > \"{}\"",
+                    admin_out.display()
+                ),
+                env: admin_env,
+                ..Default::default()
+            },
+        );
+        services.insert(
+            "api".to_string(),
+            ServiceConfig {
+                command: format!(
+                    "printf '%s' \"$__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS\" > \"{}\"",
+                    api_out.display()
+                ),
+                ..Default::default()
+            },
+        );
+
+        let mut service_default_envs = HashMap::new();
+        service_default_envs.insert(
+            "web".to_string(),
+            vec![(
+                "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS".to_string(),
+                "web.test".to_string(),
+            )],
+        );
+        service_default_envs.insert(
+            "admin".to_string(),
+            vec![(
+                "__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS".to_string(),
+                "admin.test".to_string(),
+            )],
+        );
+
+        run_services_with_config(
+            dir.path(),
+            &services,
+            None,
+            OrchestratorOptions {
+                service_default_envs,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&web_out).unwrap(), "web.test");
+        assert_eq!(
+            std::fs::read_to_string(&admin_out).unwrap(),
+            "override.test",
+            "services.<name>.env must override fallback default"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&api_out).unwrap(),
+            "",
+            "other services must not receive another service's Vite allowed host"
+        );
     }
 }

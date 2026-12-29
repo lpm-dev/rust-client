@@ -524,14 +524,25 @@ fn existing_hosts_backup(path: &Path) -> Result<bool, String> {
     }
 }
 
+fn resolve_hosts_write_target(path: &Path) -> Result<PathBuf, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::canonicalize(path)
+            .map_err(|err| format!("resolve hosts symlink {}: {err}", path.display())),
+        Ok(_) => Ok(path.to_path_buf()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(err) => Err(format!("inspect hosts file {}: {err}", path.display())),
+    }
+}
+
 fn write_hosts_file_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    let target = resolve_hosts_write_target(path)?;
+    if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|err| format!("create hosts file directory {}: {err}", parent.display()))?;
     }
 
-    lpm_common::write_file_atomic(path, content)
-        .map_err(|err| format!("replace hosts file {}: {err}", path.display()))
+    lpm_common::write_file_atomic(&target, content)
+        .map_err(|err| format!("replace hosts file {}: {err}", target.display()))
 }
 
 fn strip_line_ending(raw_line: &str) -> &str {
@@ -1434,6 +1445,36 @@ mod tests {
             "{} is not {}",
             hosts.display(),
             expected.display(),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hosts_clean_updates_symlink_target_without_replacing_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-hosts");
+        let link = dir.path().join("hosts");
+        std::fs::write(
+            &real,
+            "127.0.0.1 localhost\n\n# >>> lpm:proj-1 >>>\n127.0.0.1 app.test\n# <<< lpm:proj-1 <<<\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        let outcome = clean_hosts_file_without_backup(&link, 1).unwrap();
+        assert!(outcome.changed);
+        assert_eq!(outcome.removed_blocks, 1);
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "hosts symlink must remain a symlink after cleaning"
+        );
+        let real_contents = std::fs::read_to_string(&real).unwrap();
+        assert!(
+            !real_contents.contains("lpm:proj-1"),
+            "symlink target must have LPM managed block removed: {real_contents:?}"
         );
     }
 }

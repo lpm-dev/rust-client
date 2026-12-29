@@ -1115,23 +1115,29 @@ fn report_restart_failure(
     error: &str,
     readiness_failure: bool,
 ) {
-    let display_error = sanitize_terminal_inline(error).into_owned();
+    let (first_line, detail_lines) = super::format_multiline_service_error(error);
+    let display_error = if detail_lines.is_empty() {
+        first_line.clone()
+    } else {
+        format!("{first_line}\n{}", detail_lines.join("\n"))
+    };
     if let Some(state) = states.get_mut(name) {
-        state.terminal_error = Some(display_error.clone());
+        state.terminal_error = Some(display_error);
     }
     ui_service_status(
         RESET,
         name,
         YELLOW,
         "!",
-        &format!("restart failed - {display_error}"),
+        &format!("restart failed - {first_line}"),
     );
+    super::ui_service_error_details(&detail_lines);
     if readiness_failure {
         send_status(
             context.event_tx,
             context.service_names,
             name,
-            ServiceStatus::ReadinessFailed(display_error),
+            ServiceStatus::ReadinessFailed(first_line),
         );
     }
     schedule_after_failure(context, states, name);

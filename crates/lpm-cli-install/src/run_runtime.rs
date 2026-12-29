@@ -1389,6 +1389,24 @@ pub fn validate_runtime_requirements_with_cache_and_root_constraints(
     )
 }
 
+/// Merge workspace-root runtime pins for any runtime not explicitly selected
+/// in `project_dir`, matching `lpm run` and `lpm test`.
+pub fn inherit_workspace_root_runtimes(
+    project_dir: &Path,
+    mut detected: Vec<lpm_runtime::detect::DetectedRuntimeVersion>,
+) -> Result<Vec<lpm_runtime::detect::DetectedRuntimeVersion>, LpmError> {
+    let Some(root) = find_parent_workspace_root(project_dir) else {
+        return Ok(detected);
+    };
+    for inherited in lpm_runtime::detect::detect_runtime_versions(&root)? {
+        let selected_here = detected.iter().any(|own| own.runtime == inherited.runtime);
+        if !selected_here {
+            detected.push(inherited);
+        }
+    }
+    Ok(detected)
+}
+
 /// Ensure already-detected managed runtimes for `project_dir`, lazily loading
 /// `runtime-auto-download` config and lockfile `[runtimes]` pins when a download
 /// is required.
@@ -2010,6 +2028,73 @@ mod tests {
         assert!(
             resolve_managed_runtimes_for_rebuild(bad_selector.path()).is_err(),
             "invalid lpm.json runtime config must propagate instead of silently falling back"
+        );
+    }
+
+    #[test]
+    fn inherit_workspace_root_runtimes_inherits_root_node_pin_unless_member_overrides() {
+        let ws = tempfile::tempdir().unwrap();
+        let member = ws.path().join("apps/web");
+        let override_member = ws.path().join("apps/api");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::create_dir_all(&override_member).unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["apps/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(ws.path().join("lpm.json"), r#"{"runtime":{"node":"22"}}"#).unwrap();
+        std::fs::write(
+            member.join("package.json"),
+            r#"{"name":"web","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            override_member.join("package.json"),
+            r#"{"name":"api","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            override_member.join("lpm.json"),
+            r#"{"runtime":{"node":"20"}}"#,
+        )
+        .unwrap();
+
+        let web_own = lpm_runtime::detect::detect_runtime_versions(&member).unwrap();
+        let web_merged = inherit_workspace_root_runtimes(&member, web_own).unwrap();
+        let web_node = web_merged
+            .iter()
+            .find(|entry| entry.runtime == lpm_runtime::detect::RuntimeKind::Node)
+            .expect("workspace member without local pin must inherit root Node pin");
+        assert_eq!(web_node.spec, "22");
+
+        let api_own = lpm_runtime::detect::detect_runtime_versions(&override_member).unwrap();
+        let api_merged = inherit_workspace_root_runtimes(&override_member, api_own).unwrap();
+        let api_node = api_merged
+            .iter()
+            .find(|entry| entry.runtime == lpm_runtime::detect::RuntimeKind::Node)
+            .expect("workspace member with local pin must keep its own Node pin");
+        assert_eq!(api_node.spec, "20");
+
+        // An unlisted subproject with its own authoritative lockfile that omits
+        // `[runtimes]` must not silently inherit the parent workspace's lockfile pin.
+        let standalone = ws.path().join("tools/standalone");
+        std::fs::create_dir_all(&standalone).unwrap();
+        std::fs::write(
+            ws.path().join("lpm.lock"),
+            "version = 1\n\n[runtimes.node]\nversion = \"22.12.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            standalone.join("package.json"),
+            r#"{"name":"standalone","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(standalone.join("lpm.lock"), "version = 1\n").unwrap();
+        let locked = load_locked_runtimes(&standalone).unwrap();
+        assert!(
+            locked.is_empty(),
+            "authoritative empty member lockfile must not fall back to parent workspace lockfile: {locked:?}"
         );
     }
 }
