@@ -2371,9 +2371,10 @@ pub struct StopSessionTarget {
     pub generation: u64,
     pub expected_pid: u32,
     pub expected_identity: ProcessIdentity,
-    /// Must be `true` when multiple live session records share this `lpm`
-    /// controller process (for example `lpm run --parallel --stream`).
-    pub allow_shared_controller: bool,
+    /// Number of live sessions the user approved stopping for this controller
+    /// (`1` for a normal single-session command, `>= 2` when the user saw
+    /// `"Stop all N sessions from this command"`).
+    pub expected_controller_sessions: usize,
 }
 
 /// Outcome of requesting a running `lpm dev` / `lpm run` session to stop.
@@ -2395,12 +2396,17 @@ pub fn active_session_log_files(root: &LpmRoot) -> HashSet<String> {
         return HashSet::new();
     };
     let mut active = HashSet::new();
+    let mut seen = 0usize;
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        let name = entry.file_name();
+        if !is_published_record_name(&name) {
             continue;
         }
-        let Ok(bytes) = read_record_bytes(&path) else {
+        seen += 1;
+        if seen > MAX_SESSION_RECORDS {
+            break;
+        }
+        let Ok(bytes) = read_session_file(&entry.path()) else {
             continue;
         };
         let Ok(record) = serde_json::from_slice::<PersistedDevSession>(&bytes) else {
@@ -2502,12 +2508,61 @@ enum ControllerCheck {
 }
 
 #[cfg(unix)]
-fn is_lpm_controller_executable_path(path: &Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
+fn is_lpm_controller_executable_name(name: &str) -> bool {
     let normalized = name.strip_suffix(" (deleted)").unwrap_or(name);
     matches!(normalized, "lpm" | "lpm-rs")
+}
+
+#[cfg(unix)]
+fn is_lpm_controller_executable_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_lpm_controller_executable_name)
+}
+
+#[cfg(target_os = "macos")]
+fn proc_bsd_comm_is_lpm(pid: u32) -> ControllerCheck {
+    let Ok(raw_pid) = libc::c_int::try_from(pid) else {
+        return ControllerCheck::NotLpm;
+    };
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let Ok(expected) = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()) else {
+        return ControllerCheck::NotLpm;
+    };
+    // SAFETY: `info` points to writable memory of exactly `expected` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            raw_pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            expected,
+        )
+    };
+    if written != expected {
+        let err = std::io::Error::last_os_error().raw_os_error();
+        return match err {
+            Some(libc::ESRCH) => ControllerCheck::NotFound,
+            _ if ports::process_identity_for_pid(pid).is_none() => ControllerCheck::NotFound,
+            _ => ControllerCheck::NotLpm,
+        };
+    }
+    // SAFETY: `proc_pidinfo` initialized the full `proc_bsdinfo` struct.
+    let info = unsafe { info.assume_init() };
+    let extract_cstr = |buf: &[libc::c_char]| -> Option<&str> {
+        // SAFETY: `c_char` and `u8` have identical size and alignment.
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), buf.len()) };
+        let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        std::str::from_utf8(&bytes[..len]).ok()
+    };
+    let name = extract_cstr(&info.pbi_name)
+        .filter(|s| !s.is_empty())
+        .or_else(|| extract_cstr(&info.pbi_comm));
+    if name.is_some_and(is_lpm_controller_executable_name) {
+        ControllerCheck::Verified
+    } else {
+        ControllerCheck::NotLpm
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -2527,6 +2582,10 @@ fn verify_lpm_controller_executable(pid: u32) -> ControllerCheck {
         let err = std::io::Error::last_os_error().raw_os_error();
         return match err {
             Some(libc::ESRCH) => ControllerCheck::NotFound,
+            // When `lpm self-update` replaces and deletes the previous app bundle,
+            // `proc_pidpath` returns ENOENT for still-running sessions; fall back
+            // to the kernel-held process name in `proc_bsdinfo`.
+            Some(libc::ENOENT) => proc_bsd_comm_is_lpm(pid),
             _ if ports::process_identity_for_pid(pid).is_none() => ControllerCheck::NotFound,
             _ => ControllerCheck::NotLpm,
         };
@@ -2582,37 +2641,61 @@ fn verify_dev_sessions_dir_owned(directory: &Path) -> Result<bool, String> {
 }
 
 #[cfg(unix)]
-fn count_local_sessions_for_controller(
+enum ControllerRecordsCheck {
+    Approved,
+    TargetMissing,
+}
+
+#[cfg(unix)]
+fn inspect_controller_records(
     root: &LpmRoot,
-    pid: u32,
-    expected_identity: &ProcessIdentity,
-) -> Result<usize, String> {
+    target: &StopSessionTarget,
+) -> Result<ControllerRecordsCheck, String> {
     let directory = root.dev_sessions_dir();
     let entries = std::fs::read_dir(&directory)
         .map_err(|error| format!("Could not read session records: {error}"))?;
-    let mut count = 0usize;
+    let mut seen_records = 0usize;
+    let mut target_matches = 0usize;
+    let mut controller_count = 0usize;
     for entry in entries {
         let Ok(entry) = entry else {
             return Err("Could not read all session records. Try again.".to_string());
         };
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+        let name = entry.file_name();
+        if !is_published_record_name(&name) {
             continue;
         }
-        let Ok(bytes) = read_record_bytes(&path) else {
-            continue;
-        };
-        let Ok(record) = serde_json::from_slice::<PersistedDevSession>(&bytes) else {
-            continue;
-        };
+        seen_records += 1;
+        if seen_records > MAX_SESSION_RECORDS {
+            return Err("Could not verify all session records. Try again.".to_string());
+        }
+        let bytes = read_session_file(&entry.path())
+            .map_err(|_| "Could not verify all session records. Try again.".to_string())?;
+        let record = serde_json::from_slice::<PersistedDevSession>(&bytes)
+            .map_err(|_| "Could not verify all session records. Try again.".to_string())?;
         if record.origin() == RecordOrigin::Here
-            && record.session.lpm_pid == pid
-            && record.lpm_identity.as_ref() == Some(expected_identity)
+            && record.session.lpm_pid == target.expected_pid
+            && record.lpm_identity.as_ref() == Some(&target.expected_identity)
         {
-            count = count.saturating_add(1);
+            controller_count = controller_count.saturating_add(1);
+            if record.launch.as_ref().is_some_and(|launch| {
+                launch.session_id == target.id && launch.generation == target.generation
+            }) {
+                target_matches += 1;
+            }
         }
     }
-    Ok(count)
+    if target_matches == 0 {
+        return Ok(ControllerRecordsCheck::TargetMissing);
+    }
+    if target_matches > 1 {
+        return Err("Multiple session records match this session.".to_string());
+    }
+    let approved = target.expected_controller_sessions.max(1);
+    if controller_count > approved {
+        return Err("Another session shares this command. Refresh and try again.".to_string());
+    }
+    Ok(ControllerRecordsCheck::Approved)
 }
 
 /// Gracefully stops a verified local `lpm dev` / `lpm run` session by sending
@@ -2679,10 +2762,9 @@ fn stop_dev_session_with(
     if pid <= 1 || pid == std::process::id() {
         return Err("Refusing to stop this session process.".to_string());
     }
-    if !target.allow_shared_controller
-        && count_local_sessions_for_controller(root, pid, &target.expected_identity)? > 1
-    {
-        return Err("Another session shares this command. Refresh and try again.".to_string());
+    match inspect_controller_records(root, target)? {
+        ControllerRecordsCheck::Approved => {}
+        ControllerRecordsCheck::TargetMissing => return Ok(StopSessionOutcome::AlreadyStopped),
     }
 
     match pid_ownership(pid) {
@@ -7156,7 +7238,7 @@ mod tests {
             generation: 1,
             expected_pid: 999_999,
             expected_identity: serde_json::from_str("\"macos:1:1\"").unwrap(),
-            allow_shared_controller: false,
+            expected_controller_sessions: 1,
         };
         assert_eq!(
             stop_dev_session(&root, &target).unwrap(),
@@ -7192,7 +7274,7 @@ mod tests {
                 generation: foreign_launch.generation,
                 expected_pid: my_pid,
                 expected_identity: my_identity.clone(),
-                allow_shared_controller: false,
+                expected_controller_sessions: 1,
             },
         )
         .unwrap_err();
@@ -7216,7 +7298,7 @@ mod tests {
                 generation: self_launch.generation,
                 expected_pid: my_pid,
                 expected_identity: my_identity.clone(),
-                allow_shared_controller: false,
+                expected_controller_sessions: 1,
             },
         )
         .unwrap_err();
@@ -7233,7 +7315,7 @@ mod tests {
                 generation: self_launch.generation + 1,
                 expected_pid: my_pid,
                 expected_identity: my_identity.clone(),
-                allow_shared_controller: false,
+                expected_controller_sessions: 1,
             },
         )
         .unwrap_err();
@@ -7254,7 +7336,7 @@ mod tests {
                 generation: self_launch.generation,
                 expected_pid: my_pid,
                 expected_identity: my_identity,
-                allow_shared_controller: false,
+                expected_controller_sessions: 1,
             },
         )
         .unwrap_err();
@@ -7299,7 +7381,7 @@ mod tests {
                 generation: child_launch.generation,
                 expected_pid: child_pid,
                 expected_identity: child_identity.clone(),
-                allow_shared_controller: false,
+                expected_controller_sessions: 1,
             },
         )
         .unwrap_err();
@@ -7316,7 +7398,7 @@ mod tests {
                 generation: child_launch.generation,
                 expected_pid: child_pid,
                 expected_identity: serde_json::from_str("\"macos:0:0\"").unwrap(),
-                allow_shared_controller: false,
+                expected_controller_sessions: 1,
             },
             |_| ControllerCheck::Verified,
         )
@@ -7326,9 +7408,9 @@ mod tests {
             "expected identity drift error, got: {drift_err}"
         );
 
-        // Second record sharing the same controller PID blocks stop unless allow_shared_controller is true.
+        // Second record sharing the same controller PID blocks stop unless expected_controller_sessions >= 2.
         let sibling_launch = sample_launch();
-        let mut sibling_rec = child_rec;
+        let mut sibling_rec = child_rec.clone();
         sibling_rec.launch = Some(sibling_launch);
         let sibling_path = root.dev_sessions_dir().join("child-b.json");
         std::fs::write(&sibling_path, serde_json::to_vec(&sibling_rec).unwrap()).unwrap();
@@ -7339,7 +7421,7 @@ mod tests {
                 generation: child_launch.generation,
                 expected_pid: child_pid,
                 expected_identity: child_identity.clone(),
-                allow_shared_controller: false,
+                expected_controller_sessions: 1,
             },
             |_| ControllerCheck::Verified,
         )
@@ -7349,7 +7431,31 @@ mod tests {
             "expected shared-controller error, got: {shared_err}"
         );
 
-        // With allow_shared_controller = true and a reaper thread, identity-bound SIGTERM cleanly stops the child.
+        // Adding a third sibling also blocks when only 2 sessions were approved.
+        let third_launch = sample_launch();
+        let mut third_rec = child_rec;
+        third_rec.launch = Some(third_launch);
+        let third_path = root.dev_sessions_dir().join("child-c.json");
+        std::fs::write(&third_path, serde_json::to_vec(&third_rec).unwrap()).unwrap();
+        let third_err = stop_dev_session_with(
+            &root,
+            &StopSessionTarget {
+                id: child_launch.session_id.clone(),
+                generation: child_launch.generation,
+                expected_pid: child_pid,
+                expected_identity: child_identity.clone(),
+                expected_controller_sessions: 2,
+            },
+            |_| ControllerCheck::Verified,
+        )
+        .unwrap_err();
+        assert!(
+            third_err.contains("shares this command"),
+            "expected third-sibling error, got: {third_err}"
+        );
+        let _ = std::fs::remove_file(&third_path);
+
+        // With expected_controller_sessions = 2 and a reaper thread, identity-bound SIGTERM cleanly stops the child.
         let reaper = std::thread::spawn(move || child.wait().expect("wait child"));
         let outcome = stop_dev_session_with(
             &root,
@@ -7358,7 +7464,7 @@ mod tests {
                 generation: child_launch.generation,
                 expected_pid: child_pid,
                 expected_identity: child_identity,
-                allow_shared_controller: true,
+                expected_controller_sessions: 2,
             },
             |_| ControllerCheck::Verified,
         )
@@ -7376,7 +7482,31 @@ mod tests {
         assert!(is_lpm_controller_executable_path(Path::new(
             "/usr/local/bin/lpm (deleted)"
         )));
+        assert!(is_lpm_controller_executable_name("lpm"));
+        assert!(is_lpm_controller_executable_name("lpm-rs"));
         assert!(!is_lpm_controller_executable_path(Path::new("/bin/sleep")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_dev_sessions_dir_owned_rejects_symlinks_and_world_writable_dirs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_dev_sessions_dir_owned(&real_dir).unwrap());
+        assert!(!verify_dev_sessions_dir_owned(&dir.path().join("missing")).unwrap());
+
+        let link_dir = dir.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(verify_dev_sessions_dir_owned(&link_dir).is_err());
+
+        let world_dir = dir.path().join("world");
+        std::fs::create_dir(&world_dir).unwrap();
+        std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(verify_dev_sessions_dir_owned(&world_dir).is_err());
     }
 
     #[test]

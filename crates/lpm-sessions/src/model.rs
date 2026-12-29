@@ -886,24 +886,7 @@ fn snapshot_from(
             session_view(observed, project, &mut check_for, now)
         })
         .collect();
-    let mut controller_counts: HashMap<(u32, ProcessIdentity), usize> = HashMap::new();
-    for session in &sessions {
-        if session.local_origin
-            && let Some(identity) = session.lpm_identity.as_ref()
-        {
-            *controller_counts
-                .entry((session.lpm_pid, identity.clone()))
-                .or_insert(0) += 1;
-        }
-    }
-    for session in &mut sessions {
-        if session.local_origin
-            && let Some(identity) = session.lpm_identity.as_ref()
-            && let Some(&count) = controller_counts.get(&(session.lpm_pid, identity.clone()))
-        {
-            session.shared_controller_sessions = count;
-        }
-    }
+    assign_shared_controller_counts(&mut sessions);
     mark_ambiguous_titles(&mut sessions);
     Snapshot {
         sessions,
@@ -916,6 +899,39 @@ fn snapshot_from(
             stale_records: observation.stale_records(),
         },
         observed_at_ms: now,
+    }
+}
+
+fn assign_shared_controller_counts(sessions: &mut [SessionView]) {
+    let counts: Vec<usize> = {
+        let mut by_controller: HashMap<(u32, &str), usize> = HashMap::new();
+        for session in sessions.iter() {
+            if session.local_origin
+                && let Some(identity) = session.lpm_identity.as_ref()
+            {
+                *by_controller
+                    .entry((session.lpm_pid, identity.as_str()))
+                    .or_insert(0) += 1;
+            }
+        }
+        sessions
+            .iter()
+            .map(|session| {
+                if session.local_origin
+                    && let Some(identity) = session.lpm_identity.as_ref()
+                {
+                    by_controller
+                        .get(&(session.lpm_pid, identity.as_str()))
+                        .copied()
+                        .unwrap_or(1)
+                } else {
+                    1
+                }
+            })
+            .collect()
+    };
+    for (session, count) in sessions.iter_mut().zip(counts) {
+        session.shared_controller_sessions = count;
     }
 }
 
@@ -2314,5 +2330,31 @@ mod tests {
         assert!(is_foreign_address(" [2001:db8::1] "));
         assert!(!is_foreign_address(" 127.0.0.1 "));
         assert!(!is_foreign_address(" [::1] "));
+    }
+
+    #[test]
+    fn shared_controller_sessions_counts_only_local_siblings_with_same_pid_and_identity() {
+        let shared_id: ProcessIdentity = serde_json::from_str("\"macos:10:1\"").unwrap();
+        let other_id: ProcessIdentity = serde_json::from_str("\"macos:20:1\"").unwrap();
+        let mut a = row("/code/api", SessionState::Ready, None);
+        a.lpm_pid = 500;
+        a.lpm_identity = Some(shared_id.clone());
+        let mut b = row("/code/web", SessionState::Ready, None);
+        b.lpm_pid = 500;
+        b.lpm_identity = Some(shared_id.clone());
+        let mut remote = row("/code/remote", SessionState::Ready, None);
+        remote.lpm_pid = 500;
+        remote.lpm_identity = Some(shared_id);
+        remote.local_origin = false;
+        let mut solo = row("/code/solo", SessionState::Ready, None);
+        solo.lpm_pid = 600;
+        solo.lpm_identity = Some(other_id);
+
+        let mut sessions = vec![a, b, remote, solo];
+        assign_shared_controller_counts(&mut sessions);
+        assert_eq!(sessions[0].shared_controller_sessions, 2);
+        assert_eq!(sessions[1].shared_controller_sessions, 2);
+        assert_eq!(sessions[2].shared_controller_sessions, 1);
+        assert_eq!(sessions[3].shared_controller_sessions, 1);
     }
 }

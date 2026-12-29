@@ -474,10 +474,13 @@ fn open_relaunch_log_stdio(root: &LpmRoot) -> (Stdio, Stdio, Option<PathBuf>) {
 }
 
 fn prune_old_logs(root: &LpmRoot, logs_dir: &Path) {
+    const MIN_UNPROTECTED_LOGS: usize = 4;
+
     let Ok(entries) = std::fs::read_dir(logs_dir) else {
         return;
     };
     let protected = lpm_runner::dev_session::active_session_log_files(root);
+    let mut protected_present = 0usize;
     let mut files: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
@@ -486,19 +489,23 @@ fn prune_old_logs(root: &LpmRoot, logs_dir: &Path) {
             if !name_str.starts_with("relaunch-") || !name_str.ends_with(".log") {
                 return None;
             }
-            if protected.contains(name_str) {
-                return None;
-            }
             let meta = entry.metadata().ok()?;
             if !meta.is_file() {
+                return None;
+            }
+            if protected.contains(name_str) {
+                protected_present += 1;
                 return None;
             }
             let modified = meta.modified().unwrap_or(UNIX_EPOCH);
             Some((modified, entry.path()))
         })
         .collect();
-    let unprotected_limit =
-        MAX_RELAUNCH_LOG_FILES.saturating_sub(protected.len().min(MAX_RELAUNCH_LOG_FILES - 1));
+    // Always keep at least a small floor of recent unprotected logs so a newly
+    // spawned relaunch that hasn't published its session record yet is never pruned.
+    let unprotected_limit = MAX_RELAUNCH_LOG_FILES
+        .saturating_sub(protected_present)
+        .max(MIN_UNPROTECTED_LOGS);
     if files.len() < unprotected_limit {
         return;
     }
