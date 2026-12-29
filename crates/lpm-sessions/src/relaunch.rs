@@ -1341,6 +1341,23 @@ mod tests {
             .count();
         assert!(count <= MAX_RELAUNCH_LOG_FILES);
         lease.suppress_recent_history();
+
+        // When a corrupt published session record makes the protection scan incomplete,
+        // `prune_old_logs` must skip deletion so no live log can be removed.
+        let corrupt = root.dev_sessions_dir().join("corrupt.json");
+        std::fs::write(&corrupt, b"not-json").unwrap();
+        let before = std::fs::read_dir(root.sessions_dir().join("logs"))
+            .unwrap()
+            .count();
+        for _ in 0..3 {
+            let (_out, _err, path) = open_relaunch_log_stdio(&root);
+            assert!(path.is_some());
+        }
+        let after = std::fs::read_dir(root.sessions_dir().join("logs"))
+            .unwrap()
+            .count();
+        assert_eq!(after, before + 3);
+        let _ = std::fs::remove_file(&corrupt);
     }
 
     #[test]

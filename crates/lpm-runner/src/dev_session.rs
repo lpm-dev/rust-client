@@ -2427,6 +2427,9 @@ pub fn active_session_log_files(root: &LpmRoot) -> Option<HashSet<String>> {
             Err(_) => return None,
         };
         let record = serde_json::from_slice::<PersistedDevSession>(&bytes).ok()?;
+        if record.unreadable_launch {
+            return None;
+        }
         if let Some(log_file) = record
             .launch
             .as_ref()
@@ -7550,7 +7553,6 @@ mod tests {
             )
             .is_err()
         );
-        assert!(active_session_log_files(&root).is_none());
         let _ = std::fs::remove_file(&corrupt_path);
 
         // With expected_controller_sessions = 2 and a reaper thread, identity-bound SIGTERM cleanly stops the child.
@@ -7658,5 +7660,29 @@ mod tests {
             Some("relaunch-1798488384-11223344.log")
         );
         lease.suppress_recent_history();
+    }
+
+    #[test]
+    fn active_session_log_files_returns_none_on_corrupt_or_unreadable_launch_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        std::fs::create_dir_all(root.dev_sessions_dir()).unwrap();
+
+        let corrupt_path = root.dev_sessions_dir().join("corrupt.json");
+        std::fs::write(&corrupt_path, b"not-json").unwrap();
+        assert!(active_session_log_files(&root).is_none());
+        std::fs::remove_file(&corrupt_path).unwrap();
+
+        // A record whose `launch` cannot be parsed (e.g. invalid `sessionId` from a
+        // newer/malformed CLI while still carrying `logFile`) sets `unreadable_launch = true`
+        // and must make the protection scan return `None` so pruning skips deletion.
+        let mut persisted = persisted_session();
+        persisted.launch = Some(sample_launch());
+        let mut raw_value = serde_json::to_value(&persisted).unwrap();
+        raw_value["launch"]["sessionId"] = serde_json::json!("not-a-valid-session-id");
+        raw_value["launch"]["logFile"] = serde_json::json!("relaunch-1798488384-deadbeef.log");
+        let unreadable_path = root.dev_sessions_dir().join("unreadable-launch.json");
+        std::fs::write(&unreadable_path, serde_json::to_vec(&raw_value).unwrap()).unwrap();
+        assert!(active_session_log_files(&root).is_none());
     }
 }
