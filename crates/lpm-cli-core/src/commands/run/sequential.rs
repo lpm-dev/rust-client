@@ -301,6 +301,9 @@ pub(super) fn run_tasks_sequential(
                 });
                 print_task_result(results.last().unwrap());
             }
+            Err(error @ LpmError::EnvNotFound(_)) => {
+                return Err(error);
+            }
             Err(error) => {
                 let (exit_code, phase) = task_failure(&error);
                 let failure_tail = failure_tail_from_error(&error);

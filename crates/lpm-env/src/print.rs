@@ -26,6 +26,129 @@ pub fn is_valid_env_var_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+fn looks_like_secret_token(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    const TOKEN_PREFIXES: &[&str] = &[
+        "sk_live",
+        "sk_test",
+        "pk_live",
+        "pk_test",
+        "rk_live",
+        "rk_test",
+        "whsec_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat_",
+        "glpat-",
+        "xoxb",
+        "xoxp",
+        "xoxa",
+        "xoxr",
+        "xoxs",
+        "xapp",
+        "akia",
+        "asia",
+        "aida",
+        "aroa",
+        "aiza",
+        "ya29",
+        "eyj",
+        "npm_",
+        "pypi_",
+        "hf_",
+        "sg_",
+        "sq0",
+        "bearer",
+        "basic",
+    ];
+    TOKEN_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+}
+
+fn is_safe_typo_key_for_display(name: &str) -> bool {
+    if name.is_empty() || name.len() > 24 || looks_like_secret_token(name) {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    // Only reveal short, separator-free identifier typos (e.g. `MY-VAR`, `APP.HOST`).
+    // Never display anything containing spaces, colons, `=`, `/`, `@`, `+`, or mixed
+    // upper+lower+digit high-entropy token shapes.
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return false;
+    }
+    let has_upper = name.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = name.chars().any(|c| c.is_ascii_lowercase());
+    let has_digit = name.chars().any(|c| c.is_ascii_digit());
+    !(has_upper && has_lower && has_digit)
+}
+
+/// Produce a value-safe description of an invalid env var name without printing
+/// credentials, URLs, or PEM/base64 material that may follow the offending character.
+pub fn describe_invalid_env_var_name(name: &str) -> String {
+    if name.is_empty() {
+        return "<empty>".to_owned();
+    }
+    if name.chars().count() <= 32 {
+        let shown = crate::show_hidden_characters(name);
+        if !shown.marks.is_empty() {
+            let cleaned = crate::remove_hidden_characters(name);
+            let trimmed = crate::trim_ends(&cleaned);
+            if is_valid_env_var_name(trimmed) && !looks_like_secret_token(trimmed) {
+                return shown.text;
+            }
+        }
+    }
+    let mut bad_idx = None;
+    let mut bad_char = None;
+    for (idx, ch) in name.char_indices() {
+        let valid = if idx == 0 {
+            ch.is_ascii_alphabetic() || ch == '_'
+        } else {
+            ch.is_ascii_alphanumeric() || ch == '_'
+        };
+        if !valid {
+            bad_idx = Some(idx);
+            bad_char = Some(ch);
+            break;
+        }
+    }
+    let (Some(idx), Some(ch)) = (bad_idx, bad_char) else {
+        return "<invalid>".to_owned();
+    };
+    let shown_char = crate::show_hidden_characters(&ch.to_string()).text;
+    if is_safe_typo_key_for_display(name) {
+        return format!("{name} (invalid character '{shown_char}')");
+    }
+    let valid_prefix = &name[..idx];
+    let is_upper_snake_prefix = !valid_prefix.is_empty()
+        && valid_prefix.len() <= 16
+        && valid_prefix
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && valid_prefix.chars().any(|c| c.is_ascii_uppercase())
+        && !looks_like_secret_token(valid_prefix);
+    let safe_separator_prefix = matches!(ch, ':' | ' ' | '\t') && is_upper_snake_prefix;
+    if safe_separator_prefix {
+        format!("{valid_prefix}... (invalid character '{shown_char}')")
+    } else {
+        format!("<redacted> (invalid character '{shown_char}')")
+    }
+}
+
 /// Output formats for resolved environment variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrintFormat {
@@ -75,32 +198,52 @@ pub fn format_env(
     format: PrintFormat,
     secrets: &std::collections::HashSet<String>,
 ) -> String {
-    // Sort for deterministic output; invalid keys are filtered here so
-    // every downstream `format_*` helper sees a sanitized map.
-    let mut sorted: Vec<(&str, &str)> = vars
-        .iter()
+    match try_format_env(vars, format, secrets) {
+        Ok(rendered) => rendered,
+        Err(reason) => {
+            tracing::warn!("{reason}");
+            let mut sorted = sorted_valid_vars(vars);
+            sorted.sort_unstable_by(|left, right| left.0.cmp(right.0));
+            format_dotenv_lossy_fallback(&sorted)
+        }
+    }
+}
+
+/// Like [`format_env`], failing closed with an error naming the offending key
+/// if `PrintFormat::Dotenv` cannot represent a value losslessly.
+pub fn try_format_env(
+    vars: &std::collections::HashMap<String, String>,
+    format: PrintFormat,
+    secrets: &std::collections::HashSet<String>,
+) -> Result<String, String> {
+    let mut sorted = sorted_valid_vars(vars);
+    sorted.sort_unstable_by(|left, right| left.0.cmp(right.0));
+
+    match format {
+        PrintFormat::Shell => Ok(format_shell(&sorted)),
+        PrintFormat::Dotenv => try_format_dotenv(&sorted),
+        PrintFormat::Json => Ok(format_json(&sorted)),
+        PrintFormat::Docker => Ok(format_docker(&sorted)),
+        PrintFormat::GithubActions => Ok(format_github_actions(&sorted, secrets)),
+    }
+}
+
+fn sorted_valid_vars(vars: &std::collections::HashMap<String, String>) -> Vec<(&str, &str)> {
+    vars.iter()
         .filter(|(k, _)| {
             if is_valid_env_var_name(k) {
                 true
             } else {
+                let redacted = describe_invalid_env_var_name(k);
                 tracing::warn!(
-                    key = %k,
+                    key = %redacted,
                     "lpm env print: skipping variable with invalid name (must match [A-Za-z_][A-Za-z0-9_]*)"
                 );
                 false
             }
         })
         .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
-    sorted.sort_unstable_by(|left, right| left.0.cmp(right.0));
-
-    match format {
-        PrintFormat::Shell => format_shell(&sorted),
-        PrintFormat::Dotenv => format_dotenv(&sorted),
-        PrintFormat::Json => format_json(&sorted),
-        PrintFormat::Docker => format_docker(&sorted),
-        PrintFormat::GithubActions => format_github_actions(&sorted, secrets),
-    }
+        .collect()
 }
 
 fn format_shell(vars: &[(&str, &str)]) -> String {
@@ -115,11 +258,46 @@ fn format_shell(vars: &[(&str, &str)]) -> String {
     output
 }
 
-pub(crate) fn format_dotenv(vars: &[(&str, &str)]) -> String {
-    let mut output = String::with_capacity(output_capacity(vars, 4));
-    for (key, value) in vars {
+fn try_format_dotenv(vars: &[(&str, &str)]) -> Result<String, String> {
+    let mut entries = Vec::with_capacity(vars.len());
+    let mut capacity = 0usize;
+    for (index, &(key, value)) in vars.iter().enumerate() {
+        let quotes = DotenvQuotes::try_of(value).ok_or_else(|| {
+            format!(
+                "cannot losslessly format environment variable `{key}` in dotenv syntax ({}; use JSON or shell output instead)",
+                DotenvQuotes::unquotable_dotenv_reason(value),
+            )
+        })?;
+        let escapes = match quotes {
+            DotenvQuotes::Double => value
+                .chars()
+                .filter(|character| matches!(character, '"' | '\n' | '\r'))
+                .count(),
+            DotenvQuotes::None | DotenvQuotes::Single | DotenvQuotes::Backtick => 0,
+        };
+        capacity = capacity
+            .saturating_add(usize::from(index > 0))
+            .saturating_add(key.len())
+            .saturating_add(1)
+            .saturating_add(value.len())
+            .saturating_add(escapes)
+            .saturating_add(if quotes == DotenvQuotes::None { 0 } else { 2 });
+        entries.push((key, value, quotes));
+    }
+    let mut output = String::with_capacity(capacity);
+    for (key, value, quotes) in entries {
         start_line(&mut output);
-        append_dotenv_entry(&mut output, key, value);
+        append_dotenv_entry_with_quotes(&mut output, key, value, quotes);
+    }
+    Ok(output)
+}
+
+fn format_dotenv_lossy_fallback(vars: &[(&str, &str)]) -> String {
+    let mut output = String::with_capacity(output_capacity(vars, 4));
+    for &(key, value) in vars {
+        start_line(&mut output);
+        let quotes = DotenvQuotes::try_of(value).unwrap_or(DotenvQuotes::Double);
+        append_dotenv_entry_with_quotes(&mut output, key, value, quotes);
     }
     output
 }
@@ -128,47 +306,96 @@ pub(crate) fn format_dotenv(vars: &[(&str, &str)]) -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DotenvQuotes {
     None,
-    /// The value as it is. dotenv tools undo only the escape for a line break,
-    /// so a value with a backslash or a double quote in it reads back exactly
-    /// only between these.
+    /// Single-quoted literal value (supports multiline, preserves every byte literally).
     Single,
-    /// The value with escapes.
+    /// Backtick-quoted literal value (supports multiline and single quotes, preserves every byte literally).
+    Backtick,
+    /// Double-quoted value with `\n`, `\r`, and `\"` escapes.
     Double,
 }
 
 impl DotenvQuotes {
-    pub fn of(value: &str) -> Self {
+    /// Whether putting `value` inside double quotes would corrupt it on re-parse
+    /// because dotenv double-quoted parsing decodes `\n`, `\r`, and `\"` and
+    /// treats a trailing `\` before `"` specially.
+    pub fn has_double_quote_backslash_hazard(value: &str) -> bool {
+        value.contains("\\n")
+            || value.contains("\\r")
+            || value.contains("\\\"")
+            || value.ends_with('\\')
+    }
+
+    /// Choose a lossless dotenv quoting style for `value`, or `None` when no
+    /// lossless dotenv quoting exists (e.g. a value combining `'`, `` ` ``, and
+    /// a double-quote backslash hazard or `\r`).
+    pub fn try_of(value: &str) -> Option<Self> {
         if !value.chars().any(|character| {
             character.is_whitespace() || matches!(character, '"' | '\'' | '`' | '#')
         }) {
-            Self::None
-        } else if value.contains(['\\', '"']) && !value.contains(['\'', '\n', '\r']) {
-            Self::Single
-        } else {
-            Self::Double
+            return Some(Self::None);
         }
+        if Self::has_double_quote_backslash_hazard(value) {
+            if !value.contains(['\'', '\r']) {
+                return Some(Self::Single);
+            }
+            if !value.contains(['`', '\r']) {
+                return Some(Self::Backtick);
+            }
+            return None;
+        }
+        if value.contains(['\\', '"']) && !value.contains(['\'', '\n', '\r']) {
+            Some(Self::Single)
+        } else {
+            Some(Self::Double)
+        }
+    }
+
+    /// Human-readable reason why [`Self::try_of`] returned `None` for `value`.
+    pub fn unquotable_dotenv_reason(value: &str) -> &'static str {
+        if value.contains('\r') {
+            "value combines carriage returns with double-quote backslash sequences"
+        } else {
+            "value combines single quotes, backticks, and double-quote backslash sequences"
+        }
+    }
+
+    pub fn of(value: &str) -> Self {
+        Self::try_of(value).unwrap_or(Self::Double)
     }
 }
 
 pub(crate) fn append_dotenv_entry(output: &mut String, key: &str, value: &str) {
+    let quotes = DotenvQuotes::of(value);
+    append_dotenv_entry_with_quotes(output, key, value, quotes);
+}
+
+fn append_dotenv_entry_with_quotes(
+    output: &mut String,
+    key: &str,
+    value: &str,
+    quotes: DotenvQuotes,
+) {
     output.push_str(key);
     output.push('=');
-    match DotenvQuotes::of(value) {
+    match quotes {
         DotenvQuotes::None => output.push_str(value),
         DotenvQuotes::Single => {
             output.push('\'');
             output.push_str(value);
             output.push('\'');
         }
+        DotenvQuotes::Backtick => {
+            output.push('`');
+            output.push_str(value);
+            output.push('`');
+        }
         DotenvQuotes::Double => {
             output.push('"');
             for character in value.chars() {
                 match character {
-                    '\\' => output.push_str("\\\\"),
                     '"' => output.push_str("\\\""),
                     '\n' => output.push_str("\\n"),
                     '\r' => output.push_str("\\r"),
-                    '\t' => output.push_str("\\t"),
                     other => output.push(other),
                 }
             }
@@ -445,7 +672,7 @@ mod tests {
             (r#"say "hello""#, r#"VAL='say "hello"'"#),
             (r"p\ss#word", r"VAL='p\ss#word'"),
             (r#"it's "fine""#, r#"VAL="it's \"fine\"""#),
-            ("a \\ b\nc", r#"VAL="a \\ b\nc""#),
+            ("a \\ b\nc", r#"VAL="a \ b\nc""#),
             ("two words", r#"VAL="two words""#),
         ] {
             let output = format_env(
@@ -462,8 +689,97 @@ mod tests {
         let vars = make_vars(&[("VAL", "\tleft\rright\nend\t")]);
         let output = format_env(&vars, PrintFormat::Dotenv, &HashSet::new());
 
-        assert_eq!(output, r#"VAL="\tleft\rright\nend\t""#);
+        assert_eq!(output, "VAL=\"\tleft\\rright\\nend\t\"");
         assert_eq!(output.lines().count(), 1);
+    }
+
+    #[test]
+    fn invalid_env_var_name_description_redacts_password_tokens_and_pem_material() {
+        let colon_line = "DATABASE_URL: postgres://admin:SECRET_MARKER_42@db.example/app?sslmode";
+        let described = describe_invalid_env_var_name(colon_line);
+        assert!(described.contains("DATABASE_URL"), "{described}");
+        assert!(described.contains("':'"), "{described}");
+        assert!(!described.contains("SECRET_MARKER_42"), "{described}");
+        assert!(!described.contains("db.example"), "{described}");
+
+        let token_line = "sk_live_51Habcdef1234567890-extra";
+        let token_described = describe_invalid_env_var_name(token_line);
+        assert!(
+            token_described.starts_with("<redacted>"),
+            "token-like key must be fully redacted: {token_described}"
+        );
+        assert!(!token_described.contains("sk_live"), "{token_described}");
+        assert!(!token_described.contains("51Habc"), "{token_described}");
+
+        for secret_with_sep in [
+            "sk_live_51Habc: secret_value",
+            "ghp_1234567890: token_value",
+            "ghp_1234567890 token_value",
+            "AKIA1234567890: aws_key",
+            "sk_live_abc-def",
+        ] {
+            let redacted = describe_invalid_env_var_name(secret_with_sep);
+            assert!(
+                redacted.starts_with("<redacted>"),
+                "token-like prefix must be redacted regardless of separator ({secret_with_sep}): {redacted}"
+            );
+        }
+
+        let typo_described = describe_invalid_env_var_name("MY-VAR");
+        assert!(
+            typo_described.contains("MY-VAR") && typo_described.contains("'-'"),
+            "safe non-secret typo key should remain helpful: {typo_described}"
+        );
+
+        let pem_line = "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC+/secretkey";
+        let pem_described = describe_invalid_env_var_name(pem_line);
+        assert!(
+            pem_described.starts_with("<redacted>"),
+            "base64/PEM line must be fully redacted: {pem_described}"
+        );
+        assert!(!pem_described.contains("MIIEvgIB"), "{pem_described}");
+        assert!(!pem_described.contains("secretkey"), "{pem_described}");
+    }
+
+    #[test]
+    fn try_format_env_dotenv_selects_lossless_quotes_and_rejects_unquotable_values() {
+        let json_val = "{\n  \"msg\": \"line1\\nline2\"\n}";
+        let win_quote = r"C:\Users\O'Brien\new\repo";
+        let trailing_bs = r"it's\";
+        let vars = make_vars(&[
+            ("JSON_DOC", json_val),
+            ("WIN_PATH", win_quote),
+            ("TRAILING", trailing_bs),
+        ]);
+        let rendered = try_format_env(&vars, PrintFormat::Dotenv, &HashSet::new())
+            .expect("all three values have lossless dotenv quoting");
+        assert!(
+            rendered.contains(&format!("JSON_DOC='{json_val}'")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("WIN_PATH=`{win_quote}`")),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!("TRAILING=`{trailing_bs}`")),
+            "{rendered}"
+        );
+
+        let impossible = make_vars(&[("IMPOSSIBLE_KEY", "it's `quoted` and \\n literal")]);
+        let err = try_format_env(&impossible, PrintFormat::Dotenv, &HashSet::new())
+            .expect_err("unquotable value must fail closed");
+        assert!(err.contains("IMPOSSIBLE_KEY"), "{err}");
+        assert!(!err.contains("quoted"), "error must not print value: {err}");
+        let cr_unquotable = make_vars(&[("CR_HAZARD", "line1\\nline2\rcarriage")]);
+        let cr_err = try_format_env(&cr_unquotable, PrintFormat::Dotenv, &HashSet::new())
+            .expect_err("CR + backslash hazard must fail closed");
+        assert!(cr_err.contains("CR_HAZARD"), "{cr_err}");
+        assert!(cr_err.contains("carriage returns"), "{cr_err}");
+        assert!(
+            !cr_err.contains("--format"),
+            "dotenv format error must not reference nonexistent --format flag on export: {cr_err}"
+        );
     }
 
     #[test]
@@ -565,6 +881,20 @@ mod tests {
         assert!(
             output.contains("KEY<<__LPM_GHA_EOF__") && output.contains("__LPM_GHA_EOF__"),
             "expected heredoc form, got: {output}",
+        );
+    }
+
+    #[test]
+    fn dotenv_format_keeps_literal_tabs_and_backslashes_for_dotenv_parity() {
+        let vars = make_vars(&[("TAB", "a\tb"), ("BACKSLASH", "line1\nC:\\tools\\app")]);
+        let output = format_env(&vars, PrintFormat::Dotenv, &HashSet::new());
+        assert!(
+            output.contains("TAB=\"a\tb\""),
+            "literal tab must not be escaped as \\t, got: {output}"
+        );
+        assert!(
+            output.contains("BACKSLASH=\"line1\\nC:\\tools\\app\""),
+            "backslash must not be doubled inside double quotes, got: {output}"
         );
     }
 

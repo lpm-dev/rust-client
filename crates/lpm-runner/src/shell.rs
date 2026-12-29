@@ -1677,6 +1677,7 @@ fn configure_command_env(
     // and set PATH last so `.env` cannot replace the bounded tool PATH.
     strip_inherited_env_hooks(command);
     strip_inherited_npm_managed_vars(command, envs, cfg!(windows));
+    command.env_remove(crate::dotenv::LPM_INJECTED_ENV_MANIFEST);
     strip_command_env_keys(command, remove_envs);
     #[cfg(unix)]
     if set_unix_pwd

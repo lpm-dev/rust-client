@@ -12,9 +12,10 @@ pub(crate) mod environment;
 use environment::print_env_context;
 pub(crate) use environment::resolve_and_load_env_with_schema_validation;
 pub use environment::{
-    ProjectMaskingFailClosedKind, ProjectMaskingState, ScriptChildEnv, load_project_mask_patterns,
-    load_script_child_env_with_config, load_script_child_env_with_config_opts, load_script_env,
-    load_script_env_with_config,
+    ProjectMaskingFailClosedKind, ProjectMaskingState, ScriptChildEnv,
+    ScriptEnvPrevalidationTarget, load_project_mask_patterns, load_script_child_env_with_config,
+    load_script_child_env_with_config_opts, load_script_env, load_script_env_with_config,
+    resolve_script_env_for_prevalidation,
 };
 
 use crate::bin_path;
@@ -1172,7 +1173,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, pre_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         })?;
 
         if !status.success() {
@@ -1213,7 +1214,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         &script_cmd,
         extra_args,
@@ -1243,7 +1244,7 @@ pub fn run_script_with_envs_config_and_package(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, post_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         })?;
 
         if !status.success() {
@@ -1420,7 +1421,7 @@ pub fn run_dev_script_with_envs_and_config(
                 cwd: project_dir,
                 path: &path,
                 envs: &env_vars.vars_for(project_dir, project_dir, pre_cmd),
-                remove_envs: env_vars.stripped_vault_keys(),
+                remove_envs: &env_vars.removed_env_keys(),
             },
             &endpoint_options.stop_requested,
         )?;
@@ -1457,7 +1458,7 @@ pub fn run_dev_script_with_envs_and_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         endpoint_options.requested_port,
         endpoint_options.discovery,
@@ -1491,7 +1492,7 @@ pub fn run_dev_script_with_envs_and_config(
                 cwd: project_dir,
                 path: &path,
                 envs: &env_vars.vars_for(project_dir, project_dir, post_cmd),
-                remove_envs: env_vars.stripped_vault_keys(),
+                remove_envs: &env_vars.removed_env_keys(),
             },
             &endpoint_options.stop_requested,
         )?;
@@ -1887,7 +1888,7 @@ fn run_script_with_output_at_path_and_config(
                 cwd: project_dir,
                 path,
                 envs: &environment.vars_for(project_dir, project_dir, command),
-                remove_envs: environment.stripped_vault_keys(),
+                remove_envs: &environment.removed_env_keys(),
             },
             passive_session,
         ) {
@@ -2093,7 +2094,7 @@ fn run_command_buffered_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         passive_session,
     )?;
@@ -2304,7 +2305,7 @@ fn run_command_prefixed_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         prefix,
         color,
@@ -2507,7 +2508,7 @@ fn run_command_named_with_envs_and_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         command,
         extra_args,
@@ -2764,45 +2765,28 @@ fn build_configured_local_bin_command(
 ) -> Result<BuiltLocalBinCommand, LpmError> {
     let config = lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
         .map_err(lpm_json::LpmJsonContractError::into_lpm_error)?;
-    let explicit_mode = env_mode.or_else(|| {
-        config
-            .as_ref()?
-            .tasks
-            .get(script_name?)
-            .and_then(|task| task.env.as_deref())
-    });
-    let resolved = if explicit_mode.is_some() {
-        dotenv::resolve_project_environment(explicit_mode, config.as_ref())?
-    } else if let Some(resolved) = config.as_ref().and_then(|config| {
-        lpm_env::resolver::resolve_from_script(
-            script_name?,
-            &config.env,
-            config.environments.as_ref(),
-        )
-    }) {
-        lpm_env::resolver::validate_env_name(&resolved.canonical).map_err(|_| {
-            LpmError::EnvValidation(lpm_env::resolver::invalid_identity_message(
-                &resolved.canonical,
-                resolved.alias.as_deref(),
-            ))
-        })?;
-        resolved
-    } else {
-        dotenv::resolve_project_environment(None, config.as_ref())?
-    };
-
-    let vault_env = config
-        .as_ref()
-        .and_then(|config| config.tasks.get(script_name?))
-        .and_then(|task| task.vault_env.as_deref());
+    let environment::ResolvedScriptEnv {
+        resolved,
+        vault_env,
+        inherited_outer,
+        requested_label,
+        ..
+    } = environment::resolve_env_for_script_in_project(
+        Some(project_dir),
+        script_name,
+        env_mode,
+        config.as_ref(),
+    )?;
     let load_mode = dotenv::resolved_load_mode(&resolved);
-    let mut layers = dotenv::load_project_env_layers_with_vault_env(
+    let mut layers = dotenv::load_project_env_layers_with_vault_env_and_metadata(
         project_dir,
         load_mode,
         resolved.file_path.as_deref(),
+        requested_label.as_deref(),
         config.as_ref(),
         dotenv::OverridePolicy::Apply,
         vault_env,
+        inherited_outer.then_some(true),
     )?;
     let classification = layers.classify_hidden_values(
         load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
@@ -2874,7 +2858,7 @@ fn build_configured_local_bin_command(
         !no_env_check,
         broker_guard.trusted_env(),
     )?;
-    let stripped_vault_keys = env_vars.stripped_vault_keys().to_vec();
+    let stripped_vault_keys = env_vars.removed_env_keys().into_owned();
     let mut command_line = bin_label.to_owned();
     for argument in extra_args {
         command_line.push(' ');
@@ -2886,6 +2870,7 @@ fn build_configured_local_bin_command(
 
     let mut command = Command::new(&bin_path);
     shell::strip_inherited_env_hooks(&mut command);
+    command.env_remove(dotenv::LPM_INJECTED_ENV_MANIFEST);
     shell::strip_command_env_keys(&mut command, &stripped_vault_keys);
     command
         .args(extra_args)
@@ -3228,7 +3213,7 @@ fn run_command_captured_named_with_config(
             cwd: project_dir,
             path: &path,
             envs: &env_vars.vars_for(project_dir, project_dir, &full_cmd),
-            remove_envs: env_vars.stripped_vault_keys(),
+            remove_envs: &env_vars.removed_env_keys(),
         },
         reserve_stdout,
         passive_session,

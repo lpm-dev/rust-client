@@ -592,6 +592,37 @@ impl fmt::Display for EnvWriteValidationErrorContext {
     }
 }
 
+/// Structured context when a requested environment or configured env file is missing.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct EnvNotFoundContext {
+    pub requested: String,
+    pub available: Vec<String>,
+    pub did_you_mean: Option<String>,
+    pub missing_file: Option<String>,
+    pub config_key: Option<String>,
+    pub allow_missing_env_hint: bool,
+    pub message: String,
+}
+
+impl fmt::Display for EnvNotFoundContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Structured context when `lpm fmt` finds a Prettier configuration without an Oxfmt config.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct FmtPrettierConfigConflictContext {
+    pub prettier_config: String,
+    pub message: String,
+}
+
+impl fmt::Display for FmtPrettierConfigConflictContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// Top-level error type for all LPM operations.
 ///
 /// Integrates with `miette` for rich, user-friendly error display.
@@ -1418,6 +1449,16 @@ pub enum LpmError {
     #[diagnostic(code(lpm::env_write_validation))]
     EnvWriteValidation(Box<EnvWriteValidationErrorContext>),
 
+    /// Requested environment or explicitly configured `.env` file does not exist.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::env_not_found))]
+    EnvNotFound(Box<EnvNotFoundContext>),
+
+    /// `lpm fmt` refused to format with Oxfmt defaults while a Prettier config is present.
+    #[error("{0}")]
+    #[diagnostic(code(lpm::fmt_prettier_config_conflict))]
+    FmtPrettierConfigConflict(Box<FmtPrettierConfigConflictContext>),
+
     #[error("environment generation failed:\n{reason}")]
     #[diagnostic(code(lpm::env_generation), help("{help}"))]
     EnvGeneration { reason: String, help: &'static str },
@@ -2125,6 +2166,8 @@ impl LpmError {
             LpmError::EnvHidden(context) => context.code,
             LpmError::EnvBroker(context) => context.code,
             LpmError::EnvWriteValidation(context) => context.code,
+            LpmError::EnvNotFound(_) => "env_not_found",
+            LpmError::FmtPrettierConfigConflict(_) => "fmt_prettier_config_conflict",
             LpmError::EnvGeneration { .. } => "env_generation",
             LpmError::EngineMismatch(_) | LpmError::RunEngineMismatch(_) => "engine_mismatch",
             LpmError::SelfUpdatePaused(_) => "self_update_paused",
@@ -2601,6 +2644,19 @@ mod tests {
             LpmError::NativeApproval("x".into()),
             LpmError::BrowserAuth("x".into()),
             LpmError::Tidy("x".into()),
+            LpmError::EnvNotFound(Box::new(EnvNotFoundContext {
+                requested: "stagng".into(),
+                available: vec!["staging".into()],
+                did_you_mean: Some("staging".into()),
+                missing_file: None,
+                config_key: None,
+                allow_missing_env_hint: true,
+                message: "environment 'stagng' not found".into(),
+            })),
+            LpmError::FmtPrettierConfigConflict(Box::new(FmtPrettierConfigConflictContext {
+                prettier_config: ".prettierrc".into(),
+                message: "found Prettier configuration '.prettierrc'".into(),
+            })),
         ];
 
         for variant in &variants {

@@ -429,6 +429,13 @@ pub(super) fn env_import(
         (imported, warnings)
     };
     let count = imported.count;
+    let mut warnings = warnings;
+    for skipped in &imported.skipped_lines {
+        warnings.push(format!(
+            "line {}: skipped unreadable line ({})",
+            skipped.line, skipped.reason
+        ));
+    }
 
     if json_output {
         let mut envelope = super::history::with_history_field(serde_json::json!({
@@ -439,6 +446,9 @@ pub(super) fn env_import(
             "warnings": warnings,
             "value_warnings": super::characters::json_list(&imported.characters),
         }));
+        if !imported.skipped_lines.is_empty() {
+            envelope["skipped_lines"] = serde_json::json!(imported.skipped_lines);
+        }
         if !imported.fallback_dropped_keys.is_empty() {
             envelope["fallback_dropped_keys"] = serde_json::json!(imported.fallback_dropped_keys);
         }
@@ -469,6 +479,7 @@ pub(super) fn env_export(
     env_input: Option<&str>,
     file: &str,
     ci: bool,
+    allow_missing_env: bool,
     project_dir: &std::path::Path,
     json_output: bool,
 ) -> Result<(), LpmError> {
@@ -477,6 +488,7 @@ pub(super) fn env_export(
             project_dir,
             env_input,
             super::ci::CiEnvDestination::DotenvFile(file),
+            allow_missing_env,
             json_output,
         );
     }
@@ -569,7 +581,12 @@ pub(super) fn env_export(
         .values
         .get(env_label)
         .filter(|secrets| !secrets.is_empty())
-        .map(|secrets| (lpm_vault::format_env_file_content(secrets), secrets.len()));
+        .map(|secrets| {
+            lpm_vault::try_format_env_file_content(secrets)
+                .map(|rendered| (rendered, secrets.len()))
+        })
+        .transpose()
+        .map_err(LpmError::Env)?;
     let (count, warnings) = match content {
         None => (0, Vec::new()),
         Some((content, count)) => {

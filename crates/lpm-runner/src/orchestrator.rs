@@ -1829,7 +1829,8 @@ pub fn run_services_with_config(
                 let mut cmd = crate::shell::shell_process(&service_command)?;
                 cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
                 crate::shell::strip_inherited_env_hooks(&mut cmd);
-                crate::shell::strip_command_env_keys(&mut cmd, env.stripped_vault_keys());
+                cmd.env_remove(crate::dotenv::LPM_INJECTED_ENV_MANIFEST);
+                crate::shell::strip_command_env_keys(&mut cmd, &env.removed_env_keys());
                 cmd.envs(&*env.vars_for(project_dir, &cwd, &service_command));
                 cmd.env(crate::passive_session::LPM_NO_SESSION_ENV, "1");
 

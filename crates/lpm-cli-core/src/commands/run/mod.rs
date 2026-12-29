@@ -234,6 +234,150 @@ fn list_scripts(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
     Ok(())
 }
 
+#[derive(Eq, Hash, PartialEq)]
+struct InheritedTaskPrevalidationKey {
+    storage_key: String,
+    file_path: Option<String>,
+    requested_label: Option<String>,
+    inherited_outer: bool,
+    root_inherited: bool,
+}
+
+fn prevalidate_inherited_workspace_task_envs<'a>(
+    project_dir: &Path,
+    task_names: impl IntoIterator<Item = &'a str>,
+    env_mode: Option<&str>,
+    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+) -> Result<Option<lpm_runner::dotenv::ScopedWorkspaceAllowedMissingEnvs>, LpmError> {
+    if env_mode.is_some() || lpm_runner::dotenv::is_cron_env_preloaded() {
+        return Ok(None);
+    }
+    let Some(config) = lpm_config else {
+        return Ok(None);
+    };
+    let Some(workspace_root) = config.inherited_from_workspace_root.as_deref() else {
+        return Ok(None);
+    };
+
+    let mut root_inherited_tasks: Vec<(&str, &str)> = Vec::new();
+    let mut non_inherited_tasks: Vec<&str> = Vec::new();
+    for task_name in task_names {
+        let member_set_env = config
+            .task_fields_set
+            .get(task_name)
+            .is_some_and(|fields| fields.env);
+        if !member_set_env
+            && let Some(inherited_env) = config
+                .tasks
+                .get(task_name)
+                .and_then(|task| task.env.as_deref())
+        {
+            root_inherited_tasks.push((task_name, inherited_env));
+        } else {
+            non_inherited_tasks.push(task_name);
+        }
+    }
+
+    if root_inherited_tasks.is_empty() {
+        return Ok(None);
+    }
+
+    let global_allow_missing = lpm_runner::dotenv::allow_missing_env();
+    let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+    let mut checked_keys: HashSet<InheritedTaskPrevalidationKey> = HashSet::new();
+    let mut verified_root_envs: HashSet<(String, bool)> = HashSet::new();
+    let mut allowed_pairs: Vec<(std::path::PathBuf, String)> = Vec::new();
+
+    // 1. Validate root-inherited tasks: enforce this member's configured files first,
+    //    then check whether the current member already knows the env BEFORE scanning
+    //    workspace siblings (still validating root configured files).
+    for (task_name, inherited_env) in root_inherited_tasks {
+        let target = lpm_runner::script::resolve_script_env_for_prevalidation(
+            project_dir,
+            task_name,
+            None,
+            Some(config),
+        )?;
+        let key = InheritedTaskPrevalidationKey {
+            storage_key: target.resolved.storage_key.clone(),
+            file_path: target.resolved.file_path.clone(),
+            requested_label: target.requested_label.clone(),
+            inherited_outer: target.inherited_outer,
+            root_inherited: true,
+        };
+        if !checked_keys.insert(key) {
+            continue;
+        }
+        // Enforce this member's configured files first (even with `--allow-missing-env`).
+        lpm_runner::dotenv::prevalidate_resolved_environment(
+            project_dir,
+            &target.resolved,
+            target.requested_label.as_deref(),
+            Some(config),
+            Some(true),
+            &mut cache,
+        )?;
+        let member_knows_env = lpm_runner::dotenv::project_knows_environment(
+            project_dir,
+            &target.resolved,
+            Some(config),
+        )?;
+        let needs_workspace_existence = !global_allow_missing && !member_knows_env;
+        if verified_root_envs.insert((inherited_env.to_owned(), needs_workspace_existence)) {
+            workspace::validate_workspace_root_inherited_env(
+                workspace_root,
+                inherited_env,
+                needs_workspace_existence,
+            )?;
+        }
+        if needs_workspace_existence
+            && !target.resolved.implicit_default
+            && target.resolved.storage_key != lpm_env::DEFAULT_ENVIRONMENT
+        {
+            allowed_pairs.push((project_dir.to_path_buf(), target.resolved.storage_key));
+        }
+    }
+
+    // 2. BEFORE activating `ScopedWorkspaceAllowedMissingEnvs::allow`, strictly
+    //    pre-validate every non-inherited task in the plan so a member-own
+    //    `tasks.<name>.env` or `env.<script>` cannot ride on a sibling task's
+    //    root-inherited allowance.
+    for task_name in non_inherited_tasks {
+        let target = lpm_runner::script::resolve_script_env_for_prevalidation(
+            project_dir,
+            task_name,
+            None,
+            Some(config),
+        )?;
+        let key = InheritedTaskPrevalidationKey {
+            storage_key: target.resolved.storage_key.clone(),
+            file_path: target.resolved.file_path.clone(),
+            requested_label: target.requested_label.clone(),
+            inherited_outer: target.inherited_outer,
+            root_inherited: false,
+        };
+        if !checked_keys.insert(key) {
+            continue;
+        }
+        lpm_runner::dotenv::prevalidate_resolved_environment(
+            project_dir,
+            &target.resolved,
+            target.requested_label.as_deref(),
+            Some(config),
+            target.inherited_outer.then_some(true),
+            &mut cache,
+        )?;
+    }
+
+    if allowed_pairs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(
+            lpm_runner::dotenv::ScopedWorkspaceAllowedMissingEnvs::allow(allowed_pairs),
+        ))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_package_plan_sync(
     project_dir: &Path,
@@ -251,6 +395,22 @@ fn run_single_package_plan_sync(
 ) -> PlanRun {
     let tasks = plan.tasks();
     let levels = &plan.levels;
+
+    let _inherited_workspace_env_guard = match prevalidate_inherited_workspace_task_envs(
+        project_dir,
+        levels.iter().flatten().map(String::as_str),
+        env_mode,
+        plan.config.as_ref(),
+    ) {
+        Ok(guard) => guard,
+        Err(error) => {
+            return PlanRun {
+                succeeded: Vec::new(),
+                result: Err(error),
+                json_report: None,
+            };
+        }
+    };
 
     let total_tasks: usize = levels.iter().map(|l| l.len()).sum();
 
@@ -634,6 +794,41 @@ fn execute_single_package_task_plan(
     let lpm_config = plan.config.as_ref();
     let pkg_scripts = plan.package.as_ref().map(|p| &p.scripts);
     let levels = &plan.levels;
+    // For multi-task plans, fail closed before spawning any task if `--env` or
+    // any selected task's configured environment (`tasks.<name>.env`, `env.<script>`,
+    // or configured default) is missing (even in `--parallel` / `--stream` / `--json`).
+    // Single-task runs skip this pass because the single-task loader validates
+    // before spawning with zero duplicate file or vault reads.
+    let total_tasks: usize = levels.iter().map(Vec::len).sum();
+    if total_tasks > 1 {
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        let mut checked_envs: HashSet<(String, Option<String>, Option<String>, bool)> =
+            HashSet::new();
+        for task_name in levels.iter().flatten() {
+            let target = lpm_runner::script::resolve_script_env_for_prevalidation(
+                project_dir,
+                task_name,
+                env_mode,
+                lpm_config,
+            )?;
+            let key = (
+                target.resolved.storage_key.clone(),
+                target.resolved.file_path.clone(),
+                target.requested_label.clone(),
+                target.inherited_outer,
+            );
+            if checked_envs.insert(key) {
+                lpm_runner::dotenv::prevalidate_resolved_environment(
+                    project_dir,
+                    &target.resolved,
+                    target.requested_label.as_deref(),
+                    lpm_config,
+                    target.inherited_outer.then_some(true),
+                    &mut cache,
+                )?;
+            }
+        }
+    }
     let mut workspace_dependency_identities = HashMap::new();
     for task_name in levels.iter().flatten() {
         if tasks

@@ -1545,7 +1545,13 @@ fn brokered_key_on_fallback_default_environment_and_leftover_dotenv_are_hidden_o
     // `staging` has no values and falls back to `default`; required converted
     // key in `default` must still trigger `env_hidden.required_key_hidden`.
     let fail_staging = lpm_protected(&project)
-        .args(["env", "print", "--env=staging", "--json"])
+        .args([
+            "env",
+            "print",
+            "--env=staging",
+            "--allow-missing-env",
+            "--json",
+        ])
         .output()
         .unwrap();
     assert!(!fail_staging.status.success());
@@ -1574,7 +1580,7 @@ fn brokered_key_on_fallback_default_environment_and_leftover_dotenv_are_hidden_o
     project.write_file(".env", "BROKERED_DB_URL=leftover_plain_db_pw_4455\n");
 
     let print_staging = lpm_protected(&project)
-        .args(["env", "print", "--env=staging"])
+        .args(["env", "print", "--env=staging", "--allow-missing-env"])
         .output()
         .unwrap();
     assert!(

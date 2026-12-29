@@ -132,13 +132,43 @@ pub use error::{
     ENV_HIDDEN_REVEAL_UNAVAILABLE, ENV_HIDDEN_REVEAL_UNAVAILABLE_MESSAGE,
     ENV_HIDDEN_WEAKEN_REFUSED, ENV_PAYLOAD_CHANGED, ENV_SOURCE_CHANGED,
     ENV_WRITE_VALIDATION_FAILED, EngineMismatchErrorContext, EnvBrokerErrorContext,
-    EnvHiddenErrorContext, EnvWriteValidationErrorContext, EnvWriteValidationProblem, LpmError,
+    EnvHiddenErrorContext, EnvNotFoundContext, EnvWriteValidationErrorContext,
+    EnvWriteValidationProblem, FmtPrettierConfigConflictContext, LpmError,
     ManagedPolicyDeniedContext, NpmFirewallBlockSource, NpmFirewallBlockedErrorContext,
     NpmFirewallBlockedPackage, NpmFirewallBypassedPackage, OTP_REQUIRED_HELP, PoolAttributionRetry,
     ReleaseAgeUnverifiableContext, ResolutionErrorContext, ResolutionFailureKind,
     SecurityApprovalRequiredErrorContext, SocketFirewallBlockedErrorContext,
     SocketFirewallBlockedPackage, TyposquatErrorContext, TyposquatErrorFinding, UsageKind,
 };
+/// Optimal string alignment (restricted Damerau-Levenshtein) edit distance
+/// between two strings, treating adjacent character transpositions as a single edit.
+pub fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let n = a.len();
+    let m = b.len();
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for (i, row) in dp.iter_mut().enumerate().take(n + 1) {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate().take(m + 1) {
+        *cell = j;
+    }
+    for i in 1..=n {
+        for j in 1..=m {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = best;
+        }
+    }
+    dp[n][m]
+}
+
 pub use global_fs::{
     GlobalInstallDirectory, GlobalInstallsDirectory, GlobalStateDirectories, ensure_owner_only_dir,
     ensure_owner_only_state_dir, ensure_owner_only_state_dir_from_env, ensure_owner_only_store_dir,

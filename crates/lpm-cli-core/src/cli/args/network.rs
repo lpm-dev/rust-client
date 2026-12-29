@@ -103,6 +103,10 @@ pub(crate) struct RunArgs {
     #[arg(long, requires = "scripts")]
     pub(crate) no_env_check: bool,
 
+    /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+    #[arg(long = "allow-missing-env", requires = "scripts")]
+    pub(crate) allow_missing_env: bool,
+
     /// Skip checking whether installed dependencies are up to date before running.
     #[arg(long, requires = "scripts")]
     pub(crate) no_verify_deps: bool,
@@ -129,6 +133,10 @@ pub(crate) struct ExecArgs {
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
     #[arg(long)]
     pub(crate) no_env_check: bool,
+
+    /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+    #[arg(long = "allow-missing-env")]
+    pub(crate) allow_missing_env: bool,
 
     /// Skip checking whether installed dependencies are up to date before executing.
     #[arg(long)]
@@ -159,6 +167,10 @@ pub(crate) struct RunFileArgs {
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
     #[arg(long)]
     pub(crate) no_env_check: bool,
+
+    /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+    #[arg(long = "allow-missing-env")]
+    pub(crate) allow_missing_env: bool,
 
     /// Skip checking whether installed dependencies are up to date before executing.
     #[arg(long)]

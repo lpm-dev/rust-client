@@ -294,6 +294,7 @@ pub fn inspect_project_env_key(
         resolved,
         source: resolution_source,
         vault_env,
+        ..
     } = resolve_env_for_script(options.script, options.env, config.as_ref())?;
 
     let canonical_env = resolved.canonical.clone();

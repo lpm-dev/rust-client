@@ -1330,7 +1330,7 @@ pub(super) async fn vars_oidc_pull(
         .map_err(LpmError::Env)?;
 
     if let Some(file) = output_file {
-        let content = format_oidc_dotenv(&vars, &env_name);
+        let content = format_oidc_dotenv(&vars, &env_name).map_err(LpmError::Env)?;
         let mut keys: Vec<&String> = vars.keys().collect();
         keys.sort();
         let destination = std::path::absolute(file)
@@ -1426,18 +1426,22 @@ fn canonical_pull_env(project_dir: &std::path::Path, input: &str) -> String {
         .map_or_else(|_| input.to_owned(), |resolved| resolved.canonical)
 }
 
-fn format_oidc_dotenv(vars: &std::collections::HashMap<String, String>, env_name: &str) -> String {
-    let mut content =
-        format!("# LPM vault secrets (env: {env_name})\n# Pulled via OIDC CI escrow\n");
-    content.push_str(&lpm_env::format_env(
+fn format_oidc_dotenv(
+    vars: &std::collections::HashMap<String, String>,
+    env_name: &str,
+) -> Result<String, String> {
+    let rendered = lpm_env::try_format_env(
         vars,
         lpm_env::PrintFormat::Dotenv,
         &std::collections::HashSet::new(),
-    ));
+    )?;
+    let mut content =
+        format!("# LPM vault secrets (env: {env_name})\n# Pulled via OIDC CI escrow\n");
+    content.push_str(&rendered);
     if !vars.is_empty() {
         content.push('\n');
     }
-    content
+    Ok(content)
 }
 
 fn resolve_oidc_pull_vault_id(project_dir: &std::path::Path) -> Result<String, LpmError> {
@@ -1623,7 +1627,8 @@ mod oidc_error_hint_tests {
             ("BACKTICK".to_owned(), "`command`".to_owned()),
         ]);
 
-        let output = format_oidc_dotenv(&vars, "production");
+        let output = format_oidc_dotenv(&vars, "production")
+            .expect("all values should serialize losslessly");
         let parsed = lpm_runner::dotenv::parse_env_str(&output);
 
         assert_eq!(parsed, vars);
@@ -1631,6 +1636,15 @@ mod oidc_error_hint_tests {
             lpm_env::format_env(&vars, lpm_env::PrintFormat::Dotenv, &HashSet::new()),
             output.lines().skip(2).collect::<Vec<_>>().join("\n")
         );
+
+        let unquotable = HashMap::from([(
+            "BAD_SECRET".to_owned(),
+            "it's `token` and \\n literal".to_owned(),
+        )]);
+        let err = format_oidc_dotenv(&unquotable, "production")
+            .expect_err("unquotable value must fail closed before replacing file");
+        assert!(err.contains("BAD_SECRET"), "{err}");
+        assert!(!err.contains("token"), "{err}");
     }
 
     #[test]

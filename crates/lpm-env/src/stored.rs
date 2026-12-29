@@ -193,6 +193,7 @@ const PROCESS_ENV_VARS: &[&str] = &[
     "TERM",
     "COMSPEC",
     "LPM_PERSONAL_OVERRIDES_MARKER",
+    "LPM_INJECTED_ENV",
     "LPM_SESSION_PROXY",
     "LPM_INTERNAL_NESTED_PM_TRANSLATED",
     "LPM_PM_SWITCHED",
@@ -2148,5 +2149,11 @@ mod tests {
             worsening.is_blocked(),
             "adding another member to an already over-full exactlyOne group must block"
         );
+    }
+
+    #[test]
+    fn internal_injected_env_manifest_name_is_denied_from_project_env() {
+        assert!(is_denied_env_var("LPM_INJECTED_ENV"));
+        assert!(is_denied_env_var("lpm_injected_env"));
     }
 }

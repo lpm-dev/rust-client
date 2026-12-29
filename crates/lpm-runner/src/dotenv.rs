@@ -18,7 +18,84 @@ use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+
+static ALLOW_MISSING_ENV: AtomicBool = AtomicBool::new(false);
+
+/// Configure whether an explicit `--env <name>` that matches no declared
+/// environment, `.env.<name>` file, or stored vault environment is allowed.
+pub fn set_allow_missing_env(allow: bool) {
+    ALLOW_MISSING_ENV.store(allow, Ordering::Relaxed);
+}
+
+static WORKSPACE_ALLOWED_MISSING_ENVS: Mutex<BTreeSet<(PathBuf, String)>> =
+    Mutex::new(BTreeSet::new());
+
+/// Returns whether `--allow-missing-env` is currently active for this process.
+pub fn allow_missing_env() -> bool {
+    ALLOW_MISSING_ENV.load(Ordering::Relaxed)
+}
+
+fn canonical_project_key(project_dir: &Path) -> PathBuf {
+    project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf())
+}
+
+fn is_workspace_missing_env_allowed(project_dir: &Path, env_name: &str) -> bool {
+    let guard = WORKSPACE_ALLOWED_MISSING_ENVS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if guard.is_empty() {
+        return false;
+    }
+    let key = (canonical_project_key(project_dir), env_name.to_owned());
+    guard.contains(&key)
+}
+
+/// RAII guard that temporarily permits missing unconfigured environment names
+/// only for specific `(member_dir, canonical_env)` pairs validated at the
+/// workspace level (without widening process-global `--allow-missing-env`).
+pub struct ScopedWorkspaceAllowedMissingEnvs {
+    inserted: Vec<(PathBuf, String)>,
+}
+
+impl ScopedWorkspaceAllowedMissingEnvs {
+    pub fn allow(entries: impl IntoIterator<Item = (PathBuf, String)>) -> Self {
+        let mut guard = WORKSPACE_ALLOWED_MISSING_ENVS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut inserted = Vec::new();
+        for (dir, env_name) in entries {
+            let key = (canonical_project_key(&dir), env_name);
+            if guard.insert(key.clone()) {
+                inserted.push(key);
+            }
+        }
+        Self { inserted }
+    }
+}
+
+impl Drop for ScopedWorkspaceAllowedMissingEnvs {
+    fn drop(&mut self) {
+        if self.inserted.is_empty() {
+            return;
+        }
+        let mut guard = WORKSPACE_ALLOWED_MISSING_ENVS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for key in &self.inserted {
+            guard.remove(key);
+        }
+    }
+}
+
+/// Returns whether a cron runner already preloaded the environment into this process.
+pub fn is_cron_env_preloaded() -> bool {
+    std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
+        && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
+}
 
 /// The error an env store failure becomes: an env project's refusal as
 /// itself, so its message and next step stand alone, anything else as
@@ -148,9 +225,74 @@ pub fn load_project_env_with_config_and_context(
     service: Option<&str>,
     policy: OverridePolicy,
 ) -> Result<ChildEnv, LpmError> {
+    load_project_env_with_config_context_and_missing_policy(
+        project_dir,
+        env_name,
+        config,
+        stage,
+        service,
+        policy,
+        None,
+    )
+}
+
+/// Like [`load_project_env_with_config_and_context`], with an explicit
+/// `allow_missing_env` override (`None` falls back to the process flag).
+pub fn load_project_env_with_config_context_and_missing_policy(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    stage: lpm_env::EnvStage,
+    service: Option<&str>,
+    policy: OverridePolicy,
+    allow_missing_env_override: Option<bool>,
+) -> Result<ChildEnv, LpmError> {
     let resolved = resolve_project_environment(env_name, config)?;
-    let mut child = load_project_env_layers_for_resolved(project_dir, &resolved, config, policy)?
-        .compose(config, service)?;
+    load_project_env_for_resolved_with_context_and_missing_policy(
+        project_dir,
+        &resolved,
+        env_name,
+        config,
+        stage,
+        service,
+        policy,
+        allow_missing_env_override,
+    )
+}
+
+/// Load and validate a previously resolved environment identity with explicit
+/// stage, service, override policy, missing-env policy, and typed requested
+/// label (used by execution-aware commands like `env print` that resolve outer
+/// inheritance before loading).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public entry point accepts explicit resolved identity, requested label, config, schema scope, override policy, and missing-env policy"
+)]
+pub fn load_project_env_for_resolved_with_context_and_missing_policy(
+    project_dir: &Path,
+    resolved: &lpm_env::ResolvedEnv,
+    requested_label: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    stage: lpm_env::EnvStage,
+    service: Option<&str>,
+    policy: OverridePolicy,
+    allow_missing_env_override: Option<bool>,
+) -> Result<ChildEnv, LpmError> {
+    let mut cache = DotenvFileCache::default();
+    let mut child = load_project_env_layers_with_options(
+        project_dir,
+        resolved_load_mode(resolved),
+        resolved.file_path.as_deref(),
+        config,
+        policy,
+        LayerLoadOptions {
+            allow_missing_env_override,
+            requested_label: requested_label.or(resolved.alias.as_deref()),
+            ..LayerLoadOptions::default()
+        },
+        &mut cache,
+    )?
+    .compose(config, service)?;
     let validator = config
         .and_then(|config| config.env_schema.as_ref())
         .map(lpm_env::EnvValidator::new);
@@ -194,14 +336,17 @@ pub fn load_project_env_child_for_resolved_with_config_unfiltered(
     policy: OverridePolicy,
 ) -> Result<ChildEnv, LpmError> {
     let mut cache = DotenvFileCache::default();
-    let mut child = load_project_env_layers_with_vault_env_cached(
+    let mut child = load_project_env_layers_with_options(
         project_dir,
         resolved_load_mode(resolved),
         resolved.file_path.as_deref(),
         config,
         policy,
-        None,
-        false,
+        LayerLoadOptions {
+            apply_strict_closure: false,
+            requested_label: resolved.alias.as_deref(),
+            ..LayerLoadOptions::default()
+        },
         &mut cache,
     )?
     .compose(None, None)?;
@@ -323,6 +468,10 @@ pub struct ProjectEnvLayers {
     /// Whether nothing chose an environment, so that a tool reading `.env`
     /// files itself still picks its own mode.
     environment_unchosen: bool,
+    /// Project directory these layers belong to (for nested env-inheritance tracking).
+    project_dir: Option<PathBuf>,
+    /// Unchanged outer project-injected env keys to strip when spawning a child.
+    outer_injected_keys_to_strip: Vec<String>,
 }
 
 /// Cached classification `(hidden_keys, pattern_set)` reused across
@@ -351,6 +500,8 @@ impl Default for ProjectEnvLayers {
             stripped_vault_keys: Vec::new(),
             vault_env_allowlist: None,
             broker_binding_ids: None,
+            project_dir: None,
+            outer_injected_keys_to_strip: Vec::new(),
         }
     }
 }
@@ -423,6 +574,14 @@ pub struct ChildEnv {
     environment_unchosen: bool,
     /// The names a service's static values and LPM's runtime values set.
     set_for_child: BTreeSet<String>,
+    /// Keys set by LPM itself (runtime/tool markers) rather than project env layers.
+    runtime_keys: BTreeSet<String>,
+    /// Project directory this child environment belongs to.
+    project_dir: Option<PathBuf>,
+    /// Resolved canonical environment name (always populated, even on unprotected projects).
+    manifest_environment: String,
+    /// Unchanged outer project-injected env keys to strip before spawning this child.
+    outer_injected_keys_to_strip: Vec<String>,
 }
 
 impl Default for ChildEnv {
@@ -446,6 +605,10 @@ impl Default for ChildEnv {
             vault_keys: Vec::new(),
             environment_unchosen: false,
             set_for_child: BTreeSet::new(),
+            runtime_keys: BTreeSet::new(),
+            project_dir: None,
+            manifest_environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+            outer_injected_keys_to_strip: Vec::new(),
         }
     }
 }
@@ -509,43 +672,110 @@ impl ChildEnv {
         cwd: &Path,
         command: &str,
     ) -> Cow<'_, HashMap<String, String>> {
-        if !self.environment_unchosen {
-            return Cow::Borrowed(&self.vars);
+        let mut owned: Option<HashMap<String, String>> = None;
+        if self.environment_unchosen {
+            let vault_keys = build_vault_key_set(&self.vault_keys);
+            let candidates: HashMap<&str, &str> = self
+                .vars
+                .iter()
+                .filter(|(key, _)| {
+                    !env_key_in_set(&self.set_for_child, key)
+                        && !key_in_vault_key_set(key, &vault_keys)
+                        && self.origins.decides(key).is_none()
+                })
+                .map(|(key, value)| (key.as_str(), value.as_str()))
+                .collect();
+            if !candidates.is_empty() {
+                let left = crate::env_file_tools::names_left_to_tools(
+                    &candidates,
+                    project_dir,
+                    cwd,
+                    command,
+                );
+                if !left.is_empty() {
+                    tracing::debug!(
+                        "leaving {} to the tool that reads .env files itself",
+                        left.iter().cloned().collect::<Vec<_>>().join(", ")
+                    );
+                    let mut vars = self.vars.clone();
+                    for key in &left {
+                        remove_project_env(&mut vars, key);
+                    }
+                    owned = Some(vars);
+                }
+            }
         }
-        let vault_keys = build_vault_key_set(&self.vault_keys);
-        let candidates: HashMap<&str, &str> = self
-            .vars
-            .iter()
-            .filter(|(key, _)| {
-                !env_key_in_set(&self.set_for_child, key)
-                    && !key_in_vault_key_set(key, &vault_keys)
-                    && self.origins.decides(key).is_none()
-            })
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
-        if candidates.is_empty() {
-            return Cow::Borrowed(&self.vars);
+        let target = owned.as_ref().unwrap_or(&self.vars);
+        if let Some(manifest) = self.encode_manifest_for(target, Some(project_dir)) {
+            let mut vars = owned.unwrap_or_else(|| self.vars.clone());
+            vars.insert(LPM_INJECTED_ENV_MANIFEST.to_owned(), manifest);
+            return Cow::Owned(vars);
         }
-        let left =
-            crate::env_file_tools::names_left_to_tools(&candidates, project_dir, cwd, command);
-        if left.is_empty() {
-            return Cow::Borrowed(&self.vars);
+        match owned {
+            Some(vars) => Cow::Owned(vars),
+            None => Cow::Borrowed(&self.vars),
         }
-        tracing::debug!(
-            "leaving {} to the tool that reads .env files itself",
-            left.iter().cloned().collect::<Vec<_>>().join(", ")
-        );
-        let mut vars = self.vars.clone();
-        for key in &left {
-            remove_project_env(&mut vars, key);
+    }
+
+    pub(crate) fn into_spawn_vars(mut self) -> HashMap<String, String> {
+        if let Some(manifest) = self.encode_manifest_for(&self.vars, None) {
+            self.vars
+                .insert(LPM_INJECTED_ENV_MANIFEST.to_owned(), manifest);
         }
-        Cow::Owned(vars)
+        self.vars
+    }
+
+    fn encode_manifest_for(
+        &self,
+        vars: &HashMap<String, String>,
+        fallback_project_dir: Option<&Path>,
+    ) -> Option<String> {
+        let project_dir = self.project_dir.as_deref().or(fallback_project_dir);
+        let env_name = if self.manifest_environment.is_empty() {
+            lpm_env::DEFAULT_ENVIRONMENT
+        } else {
+            self.manifest_environment.as_str()
+        };
+        let explicit = !self.environment_unchosen;
+        encode_injected_env_manifest(
+            vars,
+            project_dir,
+            env_name,
+            explicit,
+            &self.runtime_keys,
+            &self.validated,
+            &self.set_for_child,
+        )
     }
 
     /// Vault/override keys excluded by `tasks.<name>.vaultEnv` so child
     /// launchers also remove any copy inherited from the parent environment.
     pub fn stripped_vault_keys(&self) -> &[String] {
         &self.stripped_vault_keys
+    }
+
+    /// Unchanged outer project-injected env keys that must be stripped before
+    /// spawning this child (empty when no outer manifest applies or all outer
+    /// values were modified inline).
+    pub fn outer_injected_keys_to_strip(&self) -> &[String] {
+        &self.outer_injected_keys_to_strip
+    }
+
+    /// Combined keys to remove from the child command's inherited environment:
+    /// `stripped_vault_keys` plus `outer_injected_keys_to_strip`.
+    pub(crate) fn removed_env_keys(&self) -> Cow<'_, [String]> {
+        if self.outer_injected_keys_to_strip.is_empty() {
+            return Cow::Borrowed(&self.stripped_vault_keys);
+        }
+        if self.stripped_vault_keys.is_empty() {
+            return Cow::Borrowed(&self.outer_injected_keys_to_strip);
+        }
+        let mut combined = Vec::with_capacity(
+            self.stripped_vault_keys.len() + self.outer_injected_keys_to_strip.len(),
+        );
+        combined.extend(self.stripped_vault_keys.iter().cloned());
+        combined.extend(self.outer_injected_keys_to_strip.iter().cloned());
+        Cow::Owned(combined)
     }
 
     /// Effective secret-protection policy for this environment.
@@ -683,6 +913,7 @@ impl ChildEnv {
     /// Layer 5: one of LPM's runtime values.
     pub fn insert_runtime(&mut self, key: String, value: String) {
         self.origins.release(&key);
+        self.runtime_keys.insert(key.clone());
         if self.environment_unchosen {
             self.set_for_child.insert(key.clone());
         }
@@ -697,6 +928,7 @@ impl ChildEnv {
     ) -> Result<(), LpmError> {
         for key in values.keys() {
             self.origins.release(key);
+            self.runtime_keys.insert(key.clone());
         }
         if self.environment_unchosen {
             self.set_for_child.extend(values.keys().cloned());
@@ -723,9 +955,11 @@ impl ChildEnv {
     ) {
         for key in crate::npm_context::KEYS {
             self.origins.release(key);
+            self.runtime_keys.insert((*key).to_owned());
         }
         for key in context.extra_keys() {
             self.origins.release(key);
+            self.runtime_keys.insert(key.to_owned());
         }
         let stale_managed: Vec<String> = self
             .vars
@@ -735,6 +969,7 @@ impl ChildEnv {
             .collect();
         for key in stale_managed {
             self.origins.release(&key);
+            self.runtime_keys.insert(key);
         }
         context.apply_with_path(
             &mut self.vars,
@@ -804,6 +1039,8 @@ impl ProjectEnvLayers {
         let requested_environment = child.requested_environment.clone();
         let stripped_vault_keys = child.stripped_vault_keys.clone();
         let vault_env_allowlist = child.vault_env_allowlist.clone();
+        let project_dir = child.project_dir.clone();
+        let outer_injected_keys_to_strip = child.outer_injected_keys_to_strip.clone();
         Self {
             vars: HashMap::new(),
             overrides: Arc::clone(&child.overrides),
@@ -821,6 +1058,8 @@ impl ProjectEnvLayers {
             stripped_vault_keys,
             vault_env_allowlist,
             broker_binding_ids: None,
+            project_dir,
+            outer_injected_keys_to_strip,
         }
     }
 
@@ -1087,6 +1326,8 @@ impl ProjectEnvLayers {
                 let stripped_vault_keys = layers.stripped_vault_keys.clone();
                 let vault_env_allowlist = layers.vault_env_allowlist.clone();
                 let broker_binding_ids = layers.broker_binding_ids.clone();
+                let project_dir = layers.project_dir.clone();
+                let outer_injected_keys_to_strip = layers.outer_injected_keys_to_strip.clone();
                 let child = layers.compose(None, None)?;
                 *self = Self {
                     overrides,
@@ -1098,6 +1339,8 @@ impl ProjectEnvLayers {
                     stripped_vault_keys,
                     vault_env_allowlist,
                     broker_binding_ids,
+                    project_dir,
+                    outer_injected_keys_to_strip,
                     ..Self::default()
                 };
                 Ok(child)
@@ -1143,6 +1386,7 @@ impl ProjectEnvLayers {
         } else {
             String::new()
         };
+        let manifest_environment = self.requested_environment.clone();
         let requested_environment = if self.protection.is_protected() {
             self.requested_environment
         } else {
@@ -1160,9 +1404,12 @@ impl ProjectEnvLayers {
         child.brokered = self.brokered;
         child.values_environment = values_environment;
         child.requested_environment = requested_environment;
+        child.manifest_environment = manifest_environment;
         child.hidden_keys = hidden_keys;
         child.taint_patterns = taint_patterns;
         child.vault_keys = vault_keys;
+        child.project_dir = self.project_dir;
+        child.outer_injected_keys_to_strip = self.outer_injected_keys_to_strip;
         Ok(child)
     }
 
@@ -1202,6 +1449,7 @@ impl ProjectEnvLayers {
         } else {
             String::new()
         };
+        let manifest_environment = self.requested_environment.clone();
         let requested_environment = if self.protection.is_protected() {
             self.requested_environment.clone()
         } else {
@@ -1221,9 +1469,12 @@ impl ProjectEnvLayers {
         child.brokered = self.brokered.clone();
         child.values_environment = values_environment;
         child.requested_environment = requested_environment;
+        child.manifest_environment = manifest_environment;
         child.hidden_keys = hidden_keys;
         child.taint_patterns = taint_patterns;
         child.vault_keys = vault_keys;
+        child.project_dir = self.project_dir.clone();
+        child.outer_injected_keys_to_strip = self.outer_injected_keys_to_strip.clone();
         Ok(child)
     }
 }
@@ -1275,6 +1526,10 @@ fn apply_layer_four(
         vault_keys: Vec::new(),
         environment_unchosen: false,
         set_for_child: BTreeSet::new(),
+        runtime_keys: BTreeSet::new(),
+        project_dir: None,
+        manifest_environment: lpm_env::DEFAULT_ENVIRONMENT.to_owned(),
+        outer_injected_keys_to_strip: Vec::new(),
     }
 }
 
@@ -1968,43 +2223,55 @@ fn filter_vault_env(
     stripped
 }
 
-/// Read layers 1, 2 and 4 of `env_name`, leaving layer 4 apart.
-pub(crate) fn load_project_env_layers(
-    project_dir: &Path,
-    env_name: Option<&str>,
-    configured_file_path: Option<&str>,
-    lpm_config: Option<&lpm_json::LpmJsonConfig>,
-    policy: OverridePolicy,
-) -> Result<ProjectEnvLayers, LpmError> {
-    load_project_env_layers_with_vault_env(
-        project_dir,
-        env_name,
-        configured_file_path,
-        lpm_config,
-        policy,
-        None,
-    )
+struct LayerLoadOptions<'a> {
+    vault_env: Option<&'a [String]>,
+    apply_strict_closure: bool,
+    allow_missing_env_override: Option<bool>,
+    shell_precedence: bool,
+    validate_raw_var_names: bool,
+    requested_label: Option<&'a str>,
 }
 
-/// Read layers 1, 2 and 4 of `env_name`, stripping any Vault keys not listed in
-/// `vault_env` when `Some`.
-pub(crate) fn load_project_env_layers_with_vault_env(
+impl Default for LayerLoadOptions<'_> {
+    fn default() -> Self {
+        Self {
+            vault_env: None,
+            apply_strict_closure: true,
+            allow_missing_env_override: None,
+            shell_precedence: true,
+            validate_raw_var_names: false,
+            requested_label: None,
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal execution loader threads env mode, configured path, typed requested label, config, override policy, vaultEnv, and missing-env policy"
+)]
+pub(crate) fn load_project_env_layers_with_vault_env_and_metadata(
     project_dir: &Path,
     env_name: Option<&str>,
     configured_file_path: Option<&str>,
+    requested_label: Option<&str>,
     lpm_config: Option<&lpm_json::LpmJsonConfig>,
     policy: OverridePolicy,
     vault_env: Option<&[String]>,
+    allow_missing_env_override: Option<bool>,
 ) -> Result<ProjectEnvLayers, LpmError> {
     let mut cache = DotenvFileCache::default();
-    load_project_env_layers_with_vault_env_cached(
+    load_project_env_layers_with_options(
         project_dir,
         env_name,
         configured_file_path,
         lpm_config,
         policy,
-        vault_env,
-        true,
+        LayerLoadOptions {
+            vault_env,
+            allow_missing_env_override,
+            requested_label,
+            ..LayerLoadOptions::default()
+        },
         &mut cache,
     )
 }
@@ -2021,20 +2288,20 @@ pub(crate) fn load_project_env_layers_for_inspect(
     vault_env: Option<&[String]>,
     target_key: &str,
 ) -> Result<(ProjectEnvLayers, Option<String>), LpmError> {
-    if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
-        && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
-    {
+    if is_cron_env_preloaded() {
         return Ok((ProjectEnvLayers::default(), None));
     }
     let mut cache = DotenvFileCache::default();
-    let layers = load_project_env_layers_with_vault_env_cached(
+    let layers = load_project_env_layers_with_options(
         project_dir,
         env_name,
         configured_file_path,
         lpm_config,
         policy,
-        vault_env,
-        true,
+        LayerLoadOptions {
+            vault_env,
+            ..LayerLoadOptions::default()
+        },
         &mut cache,
     )?;
     let source = find_key_in_dotenv_cascade_cached(
@@ -2048,23 +2315,16 @@ pub(crate) fn load_project_env_layers_for_inspect(
     Ok((layers, source))
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal layer loader coordinates env mode, vaultEnv allowlist, strictClosure policy, and file cache"
-)]
-fn load_project_env_layers_with_vault_env_cached(
+fn load_project_env_layers_with_options(
     project_dir: &Path,
     env_name: Option<&str>,
     configured_file_path: Option<&str>,
     lpm_config: Option<&lpm_json::LpmJsonConfig>,
     policy: OverridePolicy,
-    vault_env: Option<&[String]>,
-    apply_strict_closure: bool,
+    options: LayerLoadOptions<'_>,
     cache: &mut DotenvFileCache,
 ) -> Result<ProjectEnvLayers, LpmError> {
-    if std::env::var_os("LPM_CRON").is_some_and(|v| v == "1")
-        && std::env::var_os("LPM_CRON_ENV_PRELOADED").is_some_and(|v| v == "1")
-    {
+    if is_cron_env_preloaded() {
         return Ok(ProjectEnvLayers::default());
     }
 
@@ -2073,15 +2333,30 @@ fn load_project_env_layers_with_vault_env_cached(
             .verify_dependencies()
             .map_err(|error| LpmError::EnvValidation(error.to_string()))?;
     }
+
     if let Some(env_name) = env_name {
         lpm_env::resolver::validate_env_name(env_name).map_err(LpmError::EnvValidation)?;
     }
 
-    let mut loaded = load_project_env_files_with_config_cached(
+    let outer_injected_set = if options.shell_precedence {
+        unchanged_outer_injected_env_keys()
+    } else {
+        BTreeSet::new()
+    };
+
+    let diff_env_label = options
+        .validate_raw_var_names
+        .then_some(env_name.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT));
+    let mut loaded = load_project_env_files_with_config_cached_inner(
         project_dir,
         env_name,
         configured_file_path,
+        options.requested_label,
         lpm_config,
+        true,
+        &outer_injected_set,
+        options.shell_precedence,
+        diff_env_label,
         cache,
     )?;
 
@@ -2120,16 +2395,47 @@ fn load_project_env_layers_with_vault_env_cached(
         .map(Arc::new)
     })
     .map_err(vault_error(LpmError::EnvValidation))?;
+
+    if let Some(requested_name) = env_name {
+        let effective_allow_missing = options.allow_missing_env_override.unwrap_or_else(|| {
+            allow_missing_env() || is_workspace_missing_env_allowed(project_dir, requested_name)
+        });
+        if !effective_allow_missing {
+            let has_brokered_for_env = matches!(
+                &read.brokered,
+                lpm_vault::EffectiveBrokered::Mirror(mirror)
+                    if mirror.0.get(requested_name).is_some_and(|entries| !entries.is_empty())
+            );
+            let matched_in_vault_read = (read.values_environment == requested_name
+                && !read.values.is_empty())
+                || !read.overrides.is_empty()
+                || has_brokered_for_env;
+            if !matched_in_vault_read {
+                ensure_requested_env_exists(
+                    project_dir,
+                    requested_name,
+                    configured_file_path,
+                    lpm_config,
+                    false,
+                )?;
+            }
+        }
+    }
     let raw_vault_read = Some(Arc::clone(&read));
     let mut vault_vars = read.values.clone();
     let mut overrides = read.overrides.clone();
+    if let Some(env_label) = diff_env_label {
+        validate_raw_diff_var_names(env_label, &vault_vars)?;
+        validate_raw_diff_var_names(env_label, &overrides.set)?;
+    }
     let overrides_identity = read.overrides_identity;
     let protection = read.protection.clone();
     let brokered = read.brokered.clone();
     let has_brokered_credentials = read.has_brokered_credentials;
     let requested_environment = env_name.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT).to_owned();
 
-    let contract_closure_allowlist: Option<Vec<String>> = apply_strict_closure
+    let contract_closure_allowlist: Option<Vec<String>> = options
+        .apply_strict_closure
         .then(|| {
             lpm_config
                 .and_then(|config| config.env_schema.as_ref())
@@ -2137,7 +2443,7 @@ fn load_project_env_layers_with_vault_env_cached(
                 .map(|schema| {
                     let mut keys: Vec<String> = schema.vars.keys().cloned().collect();
                     keys.sort();
-                    match vault_env {
+                    match options.vault_env {
                         Some(task_allowed) => {
                             let task_set = build_vault_key_set(task_allowed);
                             keys.into_iter()
@@ -2150,7 +2456,7 @@ fn load_project_env_layers_with_vault_env_cached(
         })
         .flatten();
     let effective_vault_env: Option<&[String]> =
-        contract_closure_allowlist.as_deref().or(vault_env);
+        contract_closure_allowlist.as_deref().or(options.vault_env);
 
     let (stripped_vault_keys, broker_binding_ids) = if let Some(allowed) = effective_vault_env {
         let allowed_set = build_vault_key_set(allowed);
@@ -2220,6 +2526,8 @@ fn load_project_env_layers_with_vault_env_cached(
         environment_unchosen: env_name.is_none() && configured_file_path.is_none(),
         broker_binding_ids,
         cached_classification: None,
+        project_dir: Some(project_dir.to_path_buf()),
+        outer_injected_keys_to_strip: outer_injected_set.into_iter().collect(),
     })
 }
 
@@ -2371,6 +2679,37 @@ pub fn load_project_env_files_with_config_cached(
     lpm_config: Option<&lpm_json::LpmJsonConfig>,
     cache: &mut DotenvFileCache,
 ) -> Result<HashMap<String, String>, LpmError> {
+    let outer_injected = unchanged_outer_injected_env_keys();
+    load_project_env_files_with_config_cached_inner(
+        project_dir,
+        env_name,
+        configured_file_path,
+        None,
+        lpm_config,
+        false,
+        &outer_injected,
+        true,
+        None,
+        cache,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal file loader coordinates env mode, configured path, typed requested label, missing-file check, outer-injected set, shell precedence, diff name validation, and cache"
+)]
+fn load_project_env_files_with_config_cached_inner(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    configured_file_path: Option<&str>,
+    requested_label: Option<&str>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    require_configured_files: bool,
+    outer_injected: &BTreeSet<String>,
+    shell_precedence: bool,
+    validate_diff_label: Option<&str>,
+    cache: &mut DotenvFileCache,
+) -> Result<HashMap<String, String>, LpmError> {
     // Load .env files — use inheritance chain if `environments` is configured
     let loaded = if let Some(env_name) = env_name
         && let Some(config) = lpm_config
@@ -2379,7 +2718,31 @@ pub fn load_project_env_files_with_config_cached(
         match lpm_env::resolve_chain(envs_config, env_name) {
             Ok(chain) => {
                 tracing::debug!("resolved env chain for '{env_name}': {}", chain.join(" → "));
-                load_env_from_chain_cached(project_dir, &chain, cache)?
+                if chain.is_empty()
+                    && let Some(path) = configured_file_path
+                {
+                    load_env_from_configured_path_cached_inner(
+                        project_dir,
+                        path,
+                        require_configured_files.then_some((env_name, requested_label)),
+                        lpm_config,
+                        outer_injected,
+                        shell_precedence,
+                        validate_diff_label,
+                        cache,
+                    )?
+                } else {
+                    load_env_from_chain_cached_inner(
+                        project_dir,
+                        &chain,
+                        require_configured_files.then_some((env_name, requested_label)),
+                        lpm_config,
+                        outer_injected,
+                        shell_precedence,
+                        validate_diff_label,
+                        cache,
+                    )?
+                }
             }
             Err(_) if !envs_config.envs.contains_key(env_name) => {
                 // An undeclared environment must preserve an explicit file mapping.
@@ -2387,8 +2750,24 @@ pub fn load_project_env_files_with_config_cached(
                     "env '{env_name}' not in environments config, using file mapping or standard loading"
                 );
                 match configured_file_path {
-                    Some(path) => load_env_from_configured_path_cached(project_dir, path, cache)?,
-                    None => load_env_files_cached(project_dir, Some(env_name), cache)?,
+                    Some(path) => load_env_from_configured_path_cached_inner(
+                        project_dir,
+                        path,
+                        require_configured_files.then_some((env_name, requested_label)),
+                        lpm_config,
+                        outer_injected,
+                        shell_precedence,
+                        validate_diff_label,
+                        cache,
+                    )?,
+                    None => load_env_files_cached_inner(
+                        project_dir,
+                        Some(env_name),
+                        outer_injected,
+                        shell_precedence,
+                        validate_diff_label,
+                        cache,
+                    )?,
                 }
             }
             Err(e) => {
@@ -2397,10 +2776,26 @@ pub fn load_project_env_files_with_config_cached(
             }
         }
     } else if let Some(file_path) = configured_file_path {
-        load_env_from_configured_path_cached(project_dir, file_path, cache)?
+        load_env_from_configured_path_cached_inner(
+            project_dir,
+            file_path,
+            require_configured_files.then_some((env_name.unwrap_or("default"), requested_label)),
+            lpm_config,
+            outer_injected,
+            shell_precedence,
+            validate_diff_label,
+            cache,
+        )?
     } else {
         // Standard loading (no environments config or no env name)
-        load_env_files_cached(project_dir, env_name, cache)?
+        load_env_files_cached_inner(
+            project_dir,
+            env_name,
+            outer_injected,
+            shell_precedence,
+            validate_diff_label,
+            cache,
+        )?
     };
 
     Ok(loaded)
@@ -2505,6 +2900,29 @@ pub fn resolve_project_environment(
     Ok(resolved)
 }
 
+/// Resolve an environment for an execution entry point (`run`, `exec`,
+/// `run-file`, `dev`, or `env print`).
+///
+/// When `env_name` is `None` and an outer `lpm` in the same project explicitly
+/// selected `--env <canonical>`, inherits that canonical identity directly
+/// without re-resolving it as an alias and without letting a configured
+/// default (`env.default` / `environments.default`) displace it.
+///
+/// Returns `(resolved, inherited_from_outer)`.
+pub fn resolve_execution_environment(
+    project_dir: &Path,
+    env_name: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<(lpm_env::ResolvedEnv, bool), LpmError> {
+    if env_name.is_none()
+        && let Some(outer_canonical) = outer_selected_env_for_project(project_dir)
+    {
+        let resolved = resolve_stored_project_environment(&outer_canonical, config)?;
+        return Ok((resolved, true));
+    }
+    Ok((resolve_project_environment(env_name, config)?, false))
+}
+
 /// Load values without schema validation using an existing configuration
 /// snapshot: layers 1, 2 and 4, without service values.
 pub fn load_project_env_unvalidated_with_config(
@@ -2529,6 +2947,391 @@ pub fn load_project_env_unvalidated_for_resolved(
     load_project_env_layers_for_resolved(project_dir, resolved, config, policy)?.compose(None, None)
 }
 
+/// Like [`load_project_env_unvalidated_for_resolved`], with an explicit
+/// `allow_missing_env` override (`None` falls back to the process flag).
+pub fn load_project_env_unvalidated_for_resolved_with_missing_policy(
+    project_dir: &Path,
+    resolved: &lpm_env::ResolvedEnv,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    policy: OverridePolicy,
+    allow_missing_env_override: Option<bool>,
+) -> Result<ChildEnv, LpmError> {
+    let mut cache = DotenvFileCache::default();
+    load_project_env_layers_with_options(
+        project_dir,
+        resolved_load_mode(resolved),
+        resolved.file_path.as_deref(),
+        config,
+        policy,
+        LayerLoadOptions {
+            allow_missing_env_override,
+            requested_label: resolved.alias.as_deref(),
+            ..LayerLoadOptions::default()
+        },
+        &mut cache,
+    )?
+    .compose(None, None)
+}
+
+/// Load a resolved project environment for `lpm env diff`, comparing the
+/// project's own `.env` files, vault values, and overrides without hiding keys
+/// that happen to be exported in the caller's shell, and validating raw keys
+/// before warnings or process-value checks so malformed lines never leak values.
+pub fn load_project_env_for_diff(
+    project_dir: &Path,
+    resolved: &lpm_env::ResolvedEnv,
+    requested_label: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    policy: OverridePolicy,
+    allow_missing_env_override: Option<bool>,
+) -> Result<ChildEnv, LpmError> {
+    let mut cache = DotenvFileCache::default();
+    load_project_env_layers_with_options(
+        project_dir,
+        resolved_load_mode(resolved),
+        resolved.file_path.as_deref(),
+        config,
+        policy,
+        LayerLoadOptions {
+            allow_missing_env_override,
+            shell_precedence: false,
+            validate_raw_var_names: true,
+            requested_label: requested_label.or(resolved.alias.as_deref()),
+            ..LayerLoadOptions::default()
+        },
+        &mut cache,
+    )?
+    .compose(None, None)
+}
+
+/// Pre-validate a resolved environment selection (configured files + existence)
+/// before spawning tasks, reusing `cache` across tasks in the same project.
+pub fn prevalidate_resolved_environment(
+    project_dir: &Path,
+    resolved: &lpm_env::ResolvedEnv,
+    requested_label: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    allow_missing_env_override: Option<bool>,
+    cache: &mut DotenvFileCache,
+) -> Result<(), LpmError> {
+    if is_cron_env_preloaded() {
+        return Ok(());
+    }
+    let mode = resolved_load_mode(resolved);
+    let configured_path = resolved.file_path.as_deref();
+    if mode.is_none() && configured_path.is_none() {
+        return Ok(());
+    }
+    // Always enforce configured file existence (even when --allow-missing-env is set).
+    let _ = load_project_env_files_with_config_cached_inner(
+        project_dir,
+        mode,
+        configured_path,
+        requested_label.or(resolved.alias.as_deref()),
+        config,
+        true,
+        &BTreeSet::new(),
+        false,
+        None,
+        cache,
+    )?;
+    if let Some(canonical) = mode {
+        let effective_allow_missing = allow_missing_env_override.unwrap_or_else(|| {
+            allow_missing_env() || is_workspace_missing_env_allowed(project_dir, canonical)
+        });
+        ensure_requested_env_exists(
+            project_dir,
+            canonical,
+            configured_path,
+            config,
+            effective_allow_missing,
+        )?;
+    }
+    Ok(())
+}
+
+/// Returns whether `project_dir` recognizes `resolved` via `environments.<name>`,
+/// an explicit `env` mapping, `.env.<name>` / `.env.<name>.local`, or a stored
+/// vault environment.
+pub fn project_knows_environment(
+    project_dir: &Path,
+    resolved: &lpm_env::ResolvedEnv,
+    config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<bool, LpmError> {
+    let Some(canonical) = resolved_load_mode(resolved) else {
+        return Ok(true);
+    };
+    if canonical == lpm_env::DEFAULT_ENVIRONMENT || resolved.file_path.is_some() {
+        return Ok(true);
+    }
+    if config
+        .and_then(|c| c.environments.as_ref())
+        .is_some_and(|envs| envs.envs.contains_key(canonical))
+    {
+        return Ok(true);
+    }
+    if project_dir.join(format!(".env.{canonical}")).is_file()
+        || project_dir
+            .join(format!(".env.{canonical}.local"))
+            .is_file()
+    {
+        return Ok(true);
+    }
+    let stored_names = lpm_vault::list_stored_environment_names_for_env(project_dir, canonical)
+        .map_err(vault_error(LpmError::EnvValidation))?;
+    Ok(stored_names.iter().any(|name| name == canonical))
+}
+
+/// Return available environment names for `project_dir` (for building workspace-level
+/// `env_not_found` suggestions when none of the selected members know `--env`).
+pub fn available_environments_for_project(
+    project_dir: &Path,
+    requested_name: &str,
+    config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<Vec<String>, LpmError> {
+    let stored_names =
+        lpm_vault::list_stored_environment_names_for_env(project_dir, requested_name)
+            .map_err(vault_error(LpmError::EnvValidation))?;
+    Ok(discover_available_environments(
+        project_dir,
+        config,
+        &stored_names,
+    ))
+}
+
+/// Build the structured `LpmError::EnvNotFound` envelope for a missing environment name.
+pub fn build_env_not_found_error(requested_name: &str, available: Vec<String>) -> LpmError {
+    let did_you_mean = closest_env_name(requested_name, &available);
+    let mut message = format!(
+        "environment `{requested_name}` was not found (no declared `environments.{requested_name}` in lpm.json, no `.env.{requested_name}` file, and no stored `{requested_name}` environment)"
+    );
+    if let Some(suggestion) = &did_you_mean {
+        message.push_str(&format!("; did you mean `{suggestion}`?"));
+    } else if !available.is_empty() {
+        message.push_str(&format!("; available: {}", available.join(", ")));
+    }
+    LpmError::EnvNotFound(Box::new(lpm_common::EnvNotFoundContext {
+        requested: requested_name.to_owned(),
+        available,
+        did_you_mean,
+        missing_file: None,
+        config_key: None,
+        allow_missing_env_hint: true,
+        message,
+    }))
+}
+
+/// Verify that an explicitly requested environment matches at least one of:
+/// a declared `environments.<name>` in `lpm.json`, an explicit `env` mapping,
+/// `.env.<name>` / `.env.<name>.local` on disk, or a stored vault environment.
+///
+/// Exposed publicly so `run`, `exec`, `env print`, `env diff`, and `dev` all
+/// enforce the same fail-closed contract and `--allow-missing-env` escape hatch.
+pub fn ensure_requested_env_exists(
+    project_dir: &Path,
+    requested_name: &str,
+    configured_file_path: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    allow_missing_env: bool,
+) -> Result<(), LpmError> {
+    if allow_missing_env {
+        return Ok(());
+    }
+    if requested_name == lpm_env::DEFAULT_ENVIRONMENT {
+        return Ok(());
+    }
+    if configured_file_path.is_some() {
+        return Ok(());
+    }
+    if config
+        .and_then(|c| c.environments.as_ref())
+        .is_some_and(|envs| envs.envs.contains_key(requested_name))
+    {
+        return Ok(());
+    }
+    if project_dir.join(format!(".env.{requested_name}")).is_file()
+        || project_dir
+            .join(format!(".env.{requested_name}.local"))
+            .is_file()
+    {
+        return Ok(());
+    }
+
+    let stored_names =
+        lpm_vault::list_stored_environment_names_for_env(project_dir, requested_name)
+            .map_err(vault_error(LpmError::EnvValidation))?;
+    if stored_names.iter().any(|name| name == requested_name) {
+        return Ok(());
+    }
+
+    let available = discover_available_environments(project_dir, config, &stored_names);
+    Err(build_env_not_found_error(requested_name, available))
+}
+
+fn configured_env_alias_key(
+    env_name: &str,
+    file_path: &str,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> Option<String> {
+    let config = lpm_config?;
+    if config.env.get(env_name).is_some_and(|p| p == file_path) {
+        return Some(format!("env.{env_name}"));
+    }
+    config
+        .env
+        .iter()
+        .filter(|(_, configured)| configured.as_str() == file_path)
+        .map(|(alias, _)| alias.as_str())
+        .min()
+        .map(|alias| format!("env.{alias}"))
+}
+
+fn configured_environment_file_key(
+    env_name: &str,
+    file_path: &str,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> String {
+    if let Some(envs) = lpm_config.and_then(|c| c.environments.as_ref()) {
+        if envs
+            .envs
+            .get(env_name)
+            .is_some_and(|def| def.file() == Some(file_path))
+        {
+            return format!("environments.{env_name}.file");
+        }
+        if let Some(owner) = envs
+            .envs
+            .iter()
+            .filter(|(_, def)| def.file() == Some(file_path))
+            .map(|(name, _)| name.as_str())
+            .min()
+        {
+            return format!("environments.{owner}.file");
+        }
+    }
+    format!("environments.{env_name}.file")
+}
+
+fn discover_available_environments(
+    project_dir: &Path,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    stored_names: &[String],
+) -> Vec<String> {
+    let mut names = BTreeSet::new();
+    if project_dir.join(".env").is_file() || project_dir.join(".env.local").is_file() {
+        names.insert(lpm_env::DEFAULT_ENVIRONMENT.to_owned());
+    }
+    if let Some(config) = config {
+        if let Some(envs) = &config.environments {
+            for key in envs.envs.keys() {
+                names.insert(key.clone());
+            }
+        }
+        for (alias, file_path) in &config.env {
+            if !project_dir.join(file_path).is_file() {
+                continue;
+            }
+            if let Some(mode) = lpm_env::resolver::extract_mode_from_env_path(file_path) {
+                names.insert(mode.to_owned());
+            } else {
+                names.insert(alias.clone());
+            }
+        }
+    }
+    for stored in stored_names {
+        names.insert(stored.clone());
+    }
+    if let Ok(entries) = std::fs::read_dir(project_dir) {
+        for entry in entries.flatten() {
+            let file_type = entry.file_type();
+            if !file_type.is_ok_and(|ft| ft.is_file() || ft.is_symlink()) {
+                continue;
+            }
+            let Some(file_name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if let Some(rest) = file_name.strip_prefix(".env.") {
+                let candidate = rest.strip_suffix(".local").unwrap_or(rest);
+                if matches!(
+                    candidate,
+                    "" | "local" | "example" | "sample" | "template" | "dist"
+                ) {
+                    continue;
+                }
+                if lpm_env::resolver::validate_env_name(candidate).is_ok() {
+                    names.insert(candidate.to_owned());
+                }
+            }
+        }
+    }
+    names.into_iter().collect()
+}
+
+fn discover_dotenv_file_names(project_dir: &Path) -> Vec<String> {
+    let mut files = BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(project_dir) {
+        for entry in entries.flatten() {
+            if !entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_file() || ft.is_symlink())
+            {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && (name == ".env" || name.starts_with(".env."))
+                && !matches!(name, ".env.example" | ".env.sample" | ".env.template")
+            {
+                files.insert(name.to_owned());
+            }
+        }
+    }
+    files.into_iter().collect()
+}
+
+fn closest_env_name(requested: &str, available: &[String]) -> Option<String> {
+    let req_lower = requested.to_ascii_lowercase();
+    let max_distance = (req_lower.len() / 2).clamp(1, 3);
+    available
+        .iter()
+        .filter_map(|candidate| {
+            let cand_lower = candidate.to_ascii_lowercase();
+            let dist = lpm_common::damerau_levenshtein(&req_lower, &cand_lower);
+            (dist > 0 && dist <= max_distance).then_some((dist, candidate))
+        })
+        .min_by(|(d1, c1), (d2, c2)| d1.cmp(d2).then_with(|| c1.cmp(c2)))
+        .map(|(_, candidate)| candidate.clone())
+}
+
+fn missing_configured_file_error(
+    project_dir: &Path,
+    requested: &str,
+    missing_file: &str,
+    config_key: String,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+) -> LpmError {
+    let stored_names = lpm_vault::list_stored_environment_names_for_env(project_dir, requested)
+        .unwrap_or_default();
+    let available = discover_available_environments(project_dir, lpm_config, &stored_names);
+    let dotenv_files = discover_dotenv_file_names(project_dir);
+    let did_you_mean = closest_env_name(missing_file, &dotenv_files)
+        .or_else(|| closest_env_name(requested, &available));
+    let mut message = format!(
+        "configured environment file `{missing_file}` (from `{config_key}` in lpm.json) does not exist"
+    );
+    if let Some(suggestion) = &did_you_mean {
+        message.push_str(&format!("; did you mean `{suggestion}`?"));
+    }
+    LpmError::EnvNotFound(Box::new(lpm_common::EnvNotFoundContext {
+        requested: requested.to_owned(),
+        available,
+        did_you_mean,
+        missing_file: Some(missing_file.to_owned()),
+        config_key: Some(config_key),
+        allow_missing_env_hint: false,
+        message,
+    }))
+}
+
 /// Layers 1, 2 and 4 of a resolved identity, for a caller that merges
 /// service values before the personal overrides.
 pub fn load_project_env_layers_for_resolved(
@@ -2537,12 +3340,40 @@ pub fn load_project_env_layers_for_resolved(
     config: Option<&lpm_json::LpmJsonConfig>,
     policy: OverridePolicy,
 ) -> Result<ProjectEnvLayers, LpmError> {
-    load_project_env_layers(
+    load_project_env_layers_with_vault_env_and_metadata(
+        project_dir,
+        resolved_load_mode(resolved),
+        resolved.file_path.as_deref(),
+        resolved.alias.as_deref(),
+        config,
+        policy,
+        None,
+        None,
+    )
+}
+
+/// Like [`load_project_env_layers_for_resolved`], with an explicit
+/// `allow_missing_env` override (`None` falls back to the process flag).
+pub fn load_project_env_layers_for_resolved_with_missing_policy(
+    project_dir: &Path,
+    resolved: &lpm_env::ResolvedEnv,
+    config: Option<&lpm_json::LpmJsonConfig>,
+    policy: OverridePolicy,
+    allow_missing_env_override: Option<bool>,
+) -> Result<ProjectEnvLayers, LpmError> {
+    let mut cache = DotenvFileCache::default();
+    load_project_env_layers_with_options(
         project_dir,
         resolved_load_mode(resolved),
         resolved.file_path.as_deref(),
         config,
         policy,
+        LayerLoadOptions {
+            allow_missing_env_override,
+            requested_label: resolved.alias.as_deref(),
+            ..LayerLoadOptions::default()
+        },
+        &mut cache,
     )
 }
 
@@ -2720,11 +3551,34 @@ fn evaluate_child_env_with_case_policy(
             }
         };
         let mut inherited_values = Vec::with_capacity(schema.vars.len().min(32));
+        let outer_injected_set: std::collections::HashSet<std::borrow::Cow<'_, str>> = child
+            .outer_injected_keys_to_strip
+            .iter()
+            .map(|k| {
+                if case_insensitive {
+                    std::borrow::Cow::Owned(k.to_ascii_lowercase())
+                } else {
+                    std::borrow::Cow::Borrowed(k.as_str())
+                }
+            })
+            .collect();
+        let is_outer_injected = |key: &str| {
+            if outer_injected_set.is_empty() {
+                return false;
+            }
+            if case_insensitive {
+                let lower = key.to_ascii_lowercase();
+                outer_injected_set.contains(lower.as_str())
+            } else {
+                outer_injected_set.contains(key)
+            }
+        };
         // The marker an outer lpm passed this one is LPM's, never a value the
-        // schema checks. Keys stripped by vaultEnv or npm lifecycle context are
-        // also removed before spawn.
+        // schema checks. Keys stripped by vaultEnv, outer project env injection,
+        // or npm lifecycle context are also removed before spawn.
         let inherited_is_checked = |key: &str| {
             !is_stripped_key(key)
+                && !is_outer_injected(key)
                 && !crate::shell::inherited_env_is_stripped(key)
                 && !(strips_inherited_npm
                     && crate::npm_context::is_managed_key_with_case_policy(
@@ -2942,6 +3796,31 @@ fn merge_env_with_case_policy(
     Ok(())
 }
 
+fn validate_raw_diff_var_names(
+    env_label: &str,
+    vars: &HashMap<String, String>,
+) -> Result<(), LpmError> {
+    if let Some(bad) = vars
+        .keys()
+        .filter(|key| !lpm_env::is_valid_env_var_name(key))
+        .min()
+    {
+        let described = lpm_env::describe_invalid_env_var_name(bad);
+        return Err(LpmError::EnvValidation(format!(
+            "environment `{env_label}` contains invalid variable name `{described}` (must match [A-Za-z_][A-Za-z0-9_]*)"
+        )));
+    }
+    Ok(())
+}
+
+fn format_key_for_error(key: &str) -> String {
+    if lpm_env::is_valid_env_var_name(key) {
+        key.to_owned()
+    } else {
+        lpm_env::describe_invalid_env_var_name(key)
+    }
+}
+
 fn validate_process_values(values: &HashMap<String, String>) -> Result<(), LpmError> {
     if let Some(key) = values
         .keys()
@@ -2950,7 +3829,7 @@ fn validate_process_values(values: &HashMap<String, String>) -> Result<(), LpmEr
     {
         return Err(LpmError::EnvValidation(format!(
             "{}: process environment keys must be nonempty and cannot contain NUL or '='",
-            key.escape_debug()
+            format_key_for_error(key)
         )));
     }
     if let Some((key, _)) = values
@@ -2960,7 +3839,7 @@ fn validate_process_values(values: &HashMap<String, String>) -> Result<(), LpmEr
     {
         return Err(LpmError::EnvValidation(format!(
             "{}: values cannot contain NUL bytes",
-            key.escape_debug()
+            format_key_for_error(key)
         )));
     }
     Ok(())
@@ -2993,8 +3872,182 @@ fn insert_env_with_case_policy(
     target.insert(key, value);
 }
 
-fn retain_project_env_value(key: &str) -> bool {
-    crate::shell::inherited_env_is_stripped(key) || std::env::var_os(key).is_none()
+pub const LPM_INJECTED_ENV_MANIFEST: &str = "LPM_INJECTED_ENV";
+
+fn hash_project_dir(project_dir: &Path) -> String {
+    let canonical = project_dir
+        .canonicalize()
+        .unwrap_or_else(|_| project_dir.to_path_buf());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lpm-project-dir-v2:");
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest.as_bytes()[..8])
+}
+
+fn hash_injected_env_entry(salt: &[u8], key: &str, value: &str) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lpm-injected-env-v2:");
+    hasher.update(salt);
+    hasher.update(&[0]);
+    hasher.update(key.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(value.as_bytes());
+    let digest = hasher.finalize();
+    hex::encode(&digest.as_bytes()[..8])
+}
+
+/// Encodes outer project identity, environment selection, and uniform per-spawn
+/// salted BLAKE3 fingerprints of all project env vars injected into the child
+/// environment (`.env`, vault, personal overrides, and brokered placeholders)
+/// for nested `lpm` invocations.
+/// Returns `None` when there are no project env keys and no explicit `--env`
+/// selection, keeping ordinary `lpm run` zero-cost.
+fn encode_injected_env_manifest(
+    vars: &HashMap<String, String>,
+    project_dir: Option<&Path>,
+    env_name: &str,
+    explicit: bool,
+    runtime_keys: &BTreeSet<String>,
+    validated_keys: &[String],
+    service_keys: &BTreeSet<String>,
+) -> Option<String> {
+    let mut keys: Vec<(&String, &String)> = vars
+        .iter()
+        .filter(|(key, _)| {
+            let k = key.as_str();
+            k != "PATH"
+                && k != "INIT_CWD"
+                && k != LPM_INJECTED_ENV_MANIFEST
+                && !env_key_in_set(runtime_keys, key)
+                && !env_key_in_set(service_keys, key)
+                && !validated_keys.iter().any(|v| v == k)
+                && !crate::npm_context::is_managed_key(std::ffi::OsStr::new(k))
+        })
+        .collect();
+    if keys.is_empty() && !explicit {
+        return None;
+    }
+    let proj_hash = project_dir.map_or_else(|| "0000000000000000".to_owned(), hash_project_dir);
+    let explicit_flag = if explicit { '1' } else { '0' };
+    if keys.is_empty() {
+        return Some(format!("v2:{proj_hash}:{env_name}:{explicit_flag}::"));
+    }
+    keys.sort_unstable_by_key(|(a, _)| *a);
+    let salt: [u8; 16] = rand::random();
+    let salt_hex = hex::encode(salt);
+    let mut manifest = format!("v2:{proj_hash}:{env_name}:{explicit_flag}:{salt_hex}:");
+    for (index, (key, value)) in keys.into_iter().enumerate() {
+        if index > 0 {
+            manifest.push(',');
+        }
+        manifest.push_str(key);
+        manifest.push('=');
+        manifest.push_str(&hash_injected_env_entry(&salt, key, value));
+    }
+    Some(manifest)
+}
+
+struct ParsedOuterManifest<'a> {
+    project_hash: &'a str,
+    env_name: &'a str,
+    explicit: bool,
+    salt: Option<Vec<u8>>,
+    entries: &'a str,
+}
+
+fn parse_outer_manifest(manifest_raw: &str) -> Option<ParsedOuterManifest<'_>> {
+    let rest = manifest_raw.strip_prefix("v2:")?;
+    let mut parts = rest.splitn(5, ':');
+    let project_hash = parts.next()?;
+    let env_name = parts.next()?;
+    let explicit_raw = parts.next()?;
+    let salt_hex = parts.next()?;
+    let entries = parts.next()?;
+    if project_hash.len() != 16 || env_name.is_empty() {
+        return None;
+    }
+    let explicit = match explicit_raw {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let salt = if salt_hex.is_empty() {
+        None
+    } else {
+        let decoded = hex::decode(salt_hex).ok()?;
+        if decoded.len() != 16 {
+            return None;
+        }
+        Some(decoded)
+    };
+    Some(ParsedOuterManifest {
+        project_hash,
+        env_name,
+        explicit,
+        salt,
+        entries,
+    })
+}
+
+fn outer_selected_env_from_manifest(manifest_raw: &str, project_dir: &Path) -> Option<String> {
+    let parsed = parse_outer_manifest(manifest_raw)?;
+    if parsed.explicit && parsed.project_hash == hash_project_dir(project_dir) {
+        Some(parsed.env_name.to_owned())
+    } else {
+        None
+    }
+}
+
+/// If an outer `lpm` in the same project explicitly selected `--env <name>`,
+/// returns that canonical environment name so nested execution entry points
+/// without their own `--env` inherit it.
+pub fn outer_selected_env_for_project(project_dir: &Path) -> Option<String> {
+    let manifest_raw = std::env::var(LPM_INJECTED_ENV_MANIFEST).ok()?;
+    outer_selected_env_from_manifest(&manifest_raw, project_dir)
+}
+
+fn unchanged_outer_injected_env_keys_from(
+    manifest_raw: &str,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> BTreeSet<String> {
+    let mut unchanged = BTreeSet::new();
+    let Some(parsed) = parse_outer_manifest(manifest_raw) else {
+        return unchanged;
+    };
+    let Some(ref salt) = parsed.salt else {
+        return unchanged;
+    };
+    if parsed.entries.is_empty() {
+        return unchanged;
+    }
+    for entry in parsed.entries.split(',') {
+        let Some((key, expected)) = entry.split_once('=') else {
+            continue;
+        };
+        if key.is_empty() || expected.len() != 16 {
+            continue;
+        }
+        if let Some(current_value) = lookup(key)
+            && hash_injected_env_entry(salt, key, &current_value) == expected
+        {
+            unchanged.insert(key.to_owned());
+        }
+    }
+    unchanged
+}
+
+pub(crate) fn unchanged_outer_injected_env_keys() -> BTreeSet<String> {
+    let Ok(manifest_raw) = std::env::var(LPM_INJECTED_ENV_MANIFEST) else {
+        return BTreeSet::new();
+    };
+    unchanged_outer_injected_env_keys_from(&manifest_raw, |key| std::env::var(key).ok())
+}
+
+fn retain_project_env_value(key: &str, outer_injected: &BTreeSet<String>) -> bool {
+    crate::shell::inherited_env_is_stripped(key)
+        || env_key_in_set(outer_injected, key)
+        || std::env::var_os(key).is_none()
 }
 
 /// Parse a `.env` file into a key-value map.
@@ -3060,27 +4113,54 @@ fn load_env_files_cached(
     mode: Option<&str>,
     cache: &mut DotenvFileCache,
 ) -> Result<HashMap<String, String>, LpmError> {
+    let outer_injected = unchanged_outer_injected_env_keys();
+    load_env_files_cached_inner(project_dir, mode, &outer_injected, true, None, cache)
+}
+
+fn load_env_files_cached_inner(
+    project_dir: &Path,
+    mode: Option<&str>,
+    outer_injected: &BTreeSet<String>,
+    shell_precedence: bool,
+    validate_diff_label: Option<&str>,
+    cache: &mut DotenvFileCache,
+) -> Result<HashMap<String, String>, LpmError> {
     let mut merged = HashMap::new();
 
     // 1. .env
-    merge_cached_env_file(&mut merged, project_dir, ".env", cache)?;
+    merge_cached_env_file(&mut merged, project_dir, ".env", validate_diff_label, cache)?;
 
     // 2. .env.local
-    merge_cached_env_file(&mut merged, project_dir, ".env.local", cache)?;
+    merge_cached_env_file(
+        &mut merged,
+        project_dir,
+        ".env.local",
+        validate_diff_label,
+        cache,
+    )?;
 
     // 3 & 4. Mode-specific files
     if let Some(mode) = mode {
-        merge_cached_env_file(&mut merged, project_dir, &format!(".env.{mode}"), cache)?;
+        merge_cached_env_file(
+            &mut merged,
+            project_dir,
+            &format!(".env.{mode}"),
+            validate_diff_label,
+            cache,
+        )?;
         merge_cached_env_file(
             &mut merged,
             project_dir,
             &format!(".env.{mode}.local"),
+            validate_diff_label,
             cache,
         )?;
     }
 
-    // Only inherited values retained by the child take precedence.
-    merged.retain(|key, _| retain_project_env_value(key));
+    if shell_precedence {
+        // Only inherited values retained by the child take precedence.
+        merged.retain(|key, _| retain_project_env_value(key, outer_injected));
+    }
 
     remove_dangerous_env_vars(&mut merged, ".env file");
 
@@ -3100,18 +4180,58 @@ pub fn load_env_from_chain(
     file_chain: &[String],
 ) -> Result<HashMap<String, String>, LpmError> {
     let mut cache = DotenvFileCache::default();
-    load_env_from_chain_cached(project_dir, file_chain, &mut cache)
+    let outer_injected = unchanged_outer_injected_env_keys();
+    load_env_from_chain_cached_inner(
+        project_dir,
+        file_chain,
+        None,
+        None,
+        &outer_injected,
+        true,
+        None,
+        &mut cache,
+    )
 }
 
-fn load_env_from_chain_cached(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal chain loader coordinates project dir, chain, required env/label, config, outer-injected set, shell precedence, diff validation, and cache"
+)]
+fn load_env_from_chain_cached_inner(
     project_dir: &Path,
     file_chain: &[String],
+    require_for_env: Option<(&str, Option<&str>)>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    outer_injected: &BTreeSet<String>,
+    shell_precedence: bool,
+    validate_diff_label: Option<&str>,
     cache: &mut DotenvFileCache,
 ) -> Result<HashMap<String, String>, LpmError> {
     let mut merged = HashMap::new();
 
     for file_path in file_chain {
-        merge_cached_env_file(&mut merged, project_dir, file_path, cache)?;
+        if let Some((env_name, requested_label)) = require_for_env {
+            let resolved = cache
+                .contained_path(project_dir, file_path)
+                .map_err(LpmError::EnvValidation)?;
+            if !resolved.exists() {
+                let owner_key = configured_environment_file_key(env_name, file_path, lpm_config);
+                return Err(missing_configured_file_error(
+                    project_dir,
+                    requested_label.unwrap_or(env_name),
+                    file_path,
+                    owner_key,
+                    lpm_config,
+                ));
+            }
+        }
+        merge_cached_env_file(
+            &mut merged,
+            project_dir,
+            file_path,
+            validate_diff_label,
+            cache,
+        )?;
 
         // Also load the .local variant for each file in the chain
         // e.g., .env.staging → .env.staging.local
@@ -3119,23 +4239,54 @@ fn load_env_from_chain_cached(
             &mut merged,
             project_dir,
             &format!("{file_path}.local"),
+            validate_diff_label,
             cache,
         )?;
     }
 
-    // Only inherited values retained by the child take precedence.
-    merged.retain(|key, _| retain_project_env_value(key));
+    if shell_precedence {
+        // Only inherited values retained by the child take precedence.
+        merged.retain(|key, _| retain_project_env_value(key, outer_injected));
+    }
 
     remove_dangerous_env_vars(&mut merged, ".env file");
 
     Ok(merged)
 }
 
-fn load_env_from_configured_path_cached(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal configured-path loader coordinates project dir, path, required env/label, config, outer-injected set, shell precedence, diff validation, and cache"
+)]
+fn load_env_from_configured_path_cached_inner(
     project_dir: &Path,
     file_path: &str,
+    require_for_env: Option<(&str, Option<&str>)>,
+    lpm_config: Option<&lpm_json::LpmJsonConfig>,
+    outer_injected: &BTreeSet<String>,
+    shell_precedence: bool,
+    validate_diff_label: Option<&str>,
     cache: &mut DotenvFileCache,
 ) -> Result<HashMap<String, String>, LpmError> {
+    if let Some((env_name, requested_label)) = require_for_env {
+        let lookup_name = requested_label.unwrap_or(env_name);
+        if let Some(config_key) = configured_env_alias_key(lookup_name, file_path, lpm_config)
+            .or_else(|| configured_env_alias_key(env_name, file_path, lpm_config))
+        {
+            let resolved = cache
+                .contained_path(project_dir, file_path)
+                .map_err(LpmError::EnvValidation)?;
+            if !resolved.exists() {
+                return Err(missing_configured_file_error(
+                    project_dir,
+                    lookup_name,
+                    file_path,
+                    config_key,
+                    lpm_config,
+                ));
+            }
+        }
+    }
     let mut merged = HashMap::new();
     for path in [
         ".env",
@@ -3143,9 +4294,11 @@ fn load_env_from_configured_path_cached(
         file_path,
         &format!("{file_path}.local"),
     ] {
-        merge_cached_env_file(&mut merged, project_dir, path, cache)?;
+        merge_cached_env_file(&mut merged, project_dir, path, validate_diff_label, cache)?;
     }
-    merged.retain(|key, _| retain_project_env_value(key));
+    if shell_precedence {
+        merged.retain(|key, _| retain_project_env_value(key, outer_injected));
+    }
     remove_dangerous_env_vars(&mut merged, ".env file");
     Ok(merged)
 }
@@ -3154,9 +4307,13 @@ fn merge_cached_env_file(
     target: &mut HashMap<String, String>,
     project_dir: &Path,
     file_path: &str,
+    validate_diff_label: Option<&str>,
     cache: &mut DotenvFileCache,
 ) -> Result<(), LpmError> {
     let vars = cache.load_file(project_dir, file_path)?;
+    if let Some(env_label) = validate_diff_label {
+        validate_raw_diff_var_names(env_label, vars)?;
+    }
     merge_project_env(target, vars)
 }
 
@@ -3205,7 +4362,8 @@ pub(crate) fn remove_dangerous_env_vars(vars: &mut HashMap<String, String>, sour
         return;
     };
     denied.sort_unstable();
-    warn_ignored_once(&denied, source);
+    let display_denied: Vec<String> = denied.iter().map(|k| format_key_for_error(k)).collect();
+    warn_ignored_once(&display_denied, source);
 }
 
 /// Warns that LPM ignored `keys` from `source` unless this process already
@@ -3477,12 +4635,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_double_quoted_value_decodes_canonical_escapes() {
+    fn parse_double_quoted_value_matches_dotenv_escape_rules() {
         let vars = parse_env_str(r#"KEY="tab\tcr\rlf\nquote\"slash\\unknown\q""#);
 
         assert_eq!(
             vars.get("KEY").unwrap(),
-            "tab\tcr\rlf\nquote\"slash\\unknown\\q"
+            "tab\\tcr\rlf\nquote\"slash\\\\unknown\\q"
         );
     }
 
@@ -4395,6 +5553,8 @@ mod tests {
             broker_binding_ids: None,
             environment_unchosen: false,
             cached_classification: None,
+            project_dir: None,
+            outer_injected_keys_to_strip: Vec::new(),
         };
         layers.cache_classification(&classified);
 
@@ -4841,5 +6001,258 @@ mod tests {
         let err = validate_project_env_with_case_policy(&mut vars, Some(&cfg), true)
             .expect_err("case-aligned NPM_LIFECYCLE_EVENT must still block inherited managed keys");
         assert!(err.to_string().contains(KEY), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn missing_configured_env_file_in_script_mapping_returns_env_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "DB=dev-database\n").unwrap();
+        let cfg = lpm_json::parse_lpm_json(r#"{"env":{"migrate":".env.stagng"}}"#).unwrap();
+
+        let err = load_project_env_with_config(
+            dir.path(),
+            Some("migrate"),
+            Some(&cfg),
+            OverridePolicy::Exclude,
+        )
+        .expect_err("missing configured file in env.<script> must fail closed");
+        assert_eq!(err.error_code(), "env_not_found", "got error: {err}");
+    }
+
+    #[test]
+    fn missing_configured_env_file_in_environments_definition_returns_env_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "DB=dev-database\n").unwrap();
+        let cfg = lpm_json::parse_lpm_json(
+            r#"{"environments":{"base":".env","staging":{"extends":"base","file":"config/staging.env"}}}"#,
+        )
+        .unwrap();
+
+        let err = load_project_env_with_config(
+            dir.path(),
+            Some("staging"),
+            Some(&cfg),
+            OverridePolicy::Exclude,
+        )
+        .expect_err("missing configured file in environments.<name>.file must fail closed");
+        assert_eq!(err.error_code(), "env_not_found", "got error: {err}");
+    }
+
+    #[test]
+    fn explicit_unknown_env_name_returns_env_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "DB=dev-database\n").unwrap();
+        fs::write(dir.path().join(".env.staging"), "DB=staging-database\n").unwrap();
+
+        let err =
+            load_project_env_with_config(dir.path(), Some("stagng"), None, OverridePolicy::Exclude)
+                .expect_err("misspelled --env must fail closed");
+        assert_eq!(err.error_code(), "env_not_found", "got error: {err}");
+    }
+
+    #[test]
+    fn declared_environment_without_file_stays_valid_for_ci() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = lpm_json::parse_lpm_json(r#"{"environments":{"production":{}}}"#).unwrap();
+
+        let vars = load_project_env_with_config(
+            dir.path(),
+            Some("production"),
+            Some(&cfg),
+            OverridePolicy::Exclude,
+        )
+        .expect("declared environment without file must stay valid for CI");
+        assert!(vars.is_empty());
+    }
+
+    #[test]
+    fn allow_missing_env_permits_unknown_env_name_but_rejects_missing_configured_file() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "DB=dev-database\n").unwrap();
+        fs::write(dir.path().join(".env.staging"), "DB=staging-database\n").unwrap();
+
+        let err = load_project_env_with_config_context_and_missing_policy(
+            dir.path(),
+            Some("stagng"),
+            None,
+            lpm_env::EnvStage::Runtime,
+            None,
+            OverridePolicy::Exclude,
+            Some(false),
+        )
+        .expect_err("unknown --env must fail without --allow-missing-env");
+        match &err {
+            LpmError::EnvNotFound(ctx) => {
+                assert_eq!(ctx.requested, "stagng");
+                assert_eq!(ctx.did_you_mean.as_deref(), Some("staging"));
+                assert!(ctx.available.contains(&"staging".to_owned()));
+            }
+            other => panic!("expected EnvNotFound, got: {other:?}"),
+        }
+
+        let allowed = load_project_env_with_config_context_and_missing_policy(
+            dir.path(),
+            Some("stagng"),
+            None,
+            lpm_env::EnvStage::Runtime,
+            None,
+            OverridePolicy::Exclude,
+            Some(true),
+        )
+        .expect("--allow-missing-env should allow unknown --env name");
+        assert_eq!(
+            allowed.vars().get("DB").map(String::as_str),
+            Some("dev-database")
+        );
+
+        let cfg = lpm_json::parse_lpm_json(r#"{"env":{"migrate":".env.stagng"}}"#).unwrap();
+        let configured_err = load_project_env_with_config_context_and_missing_policy(
+            dir.path(),
+            Some("migrate"),
+            Some(&cfg),
+            lpm_env::EnvStage::Runtime,
+            None,
+            OverridePolicy::Exclude,
+            Some(true),
+        )
+        .expect_err("explicitly configured missing file must error even with --allow-missing-env");
+        assert_eq!(configured_err.error_code(), "env_not_found");
+    }
+
+    #[test]
+    fn outer_injected_env_manifest_identifies_unchanged_keys_and_preserves_overrides() {
+        let project = tempfile::tempdir().unwrap();
+        let other_project = tempfile::tempdir().unwrap();
+        let mut child = ChildEnv::plain(HashMap::from([
+            ("DATABASE_URL".to_owned(), "db-of-dev".to_owned()),
+            ("DEV_ONLY".to_owned(), "dev-secret".to_owned()),
+            ("VAULT_SECRET".to_owned(), "super-vault-secret".to_owned()),
+        ]));
+        child.project_dir = Some(project.path().to_path_buf());
+        child.manifest_environment = "development".to_owned();
+        child.environment_unchosen = false;
+        child.vault_keys = vec!["VAULT_SECRET".to_owned()];
+        child.insert_runtime("LPM_SCRIPT_CHILD".to_owned(), "1".to_owned());
+
+        let spawn_vars = child.into_spawn_vars();
+        let manifest = spawn_vars
+            .get(LPM_INJECTED_ENV_MANIFEST)
+            .expect("project env keys must produce an injected env manifest");
+        assert!(
+            !manifest.contains("dev-secret"),
+            "manifest must not contain raw secret values"
+        );
+        assert!(
+            !manifest.contains("super-vault-secret"),
+            "manifest must not contain raw vault secret values"
+        );
+        assert!(
+            !manifest.contains("VAULT_SECRET=*"),
+            "vault keys must use uniform salted BLAKE3 fingerprints instead of name-only `*` markers: {manifest}"
+        );
+        assert!(
+            !manifest.contains("LPM_SCRIPT_CHILD"),
+            "runtime markers must not be tracked as project env keys"
+        );
+
+        // Same project with NO inner env selection inherits outer explicit `--env`.
+        assert_eq!(
+            outer_selected_env_from_manifest(manifest, project.path()).as_deref(),
+            Some("development")
+        );
+        // Unchanged outer keys (including vault keys) are always detected so inheriting
+        // levels reload them cleanly and strip unchanged outer copies, while inline
+        // overrides (including vault overrides) are preserved.
+        let unchanged_all = unchanged_outer_injected_env_keys_from(manifest, |key| match key {
+            "DATABASE_URL" => Some("db-of-dev".to_owned()),
+            "DEV_ONLY" => Some("dev-secret".to_owned()),
+            "VAULT_SECRET" => Some("super-vault-secret".to_owned()),
+            _ => None,
+        });
+        assert!(unchanged_all.contains("DATABASE_URL"));
+        assert!(unchanged_all.contains("DEV_ONLY"));
+        assert!(unchanged_all.contains("VAULT_SECRET"));
+
+        // Inline overrides (for both plain `.env` and vault keys) do not match the
+        // salted BLAKE3 fingerprint and are preserved across env/project switches.
+        let with_overrides = unchanged_outer_injected_env_keys_from(manifest, |key| match key {
+            "DATABASE_URL" => Some("db-of-dev".to_owned()),
+            "DEV_ONLY" => Some("overridden-by-script".to_owned()),
+            "VAULT_SECRET" => Some("inline-vault-override".to_owned()),
+            _ => None,
+        });
+        assert!(with_overrides.contains("DATABASE_URL"));
+        assert!(
+            !with_overrides.contains("DEV_ONLY"),
+            "values modified by the outer script must be kept as script overrides"
+        );
+        assert!(
+            !with_overrides.contains("VAULT_SECRET"),
+            "vault keys overridden inline by the outer script must be preserved"
+        );
+
+        // Different project (e.g. workspace member) does not inherit outer env.
+        assert_eq!(
+            outer_selected_env_from_manifest(manifest, other_project.path()),
+            None
+        );
+    }
+
+    #[test]
+    fn ordinary_run_without_dotenv_or_explicit_env_emits_no_injected_env_manifest() {
+        let mut child = ChildEnv::plain(HashMap::from([
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+            ("INIT_CWD".to_owned(), "/tmp/project".to_owned()),
+            ("npm_lifecycle_event".to_owned(), "build".to_owned()),
+        ]));
+        child.environment_unchosen = true;
+        child.insert_runtime("LPM_SCRIPT_CHILD".to_owned(), "1".to_owned());
+
+        let spawn_vars = child.into_spawn_vars();
+        assert!(
+            !spawn_vars.contains_key(LPM_INJECTED_ENV_MANIFEST),
+            "ordinary run without project env or explicit --env must emit no manifest"
+        );
+    }
+
+    #[test]
+    fn alias_explicit_file_still_fails_closed_when_canonical_environment_has_empty_definition() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = lpm_json::parse_lpm_json(
+            r#"{"env":{"release":".env.production"},"environments":{"production":{}}}"#,
+        )
+        .unwrap();
+
+        let err = load_project_env_with_config_context_and_missing_policy(
+            dir.path(),
+            Some("release"),
+            Some(&cfg),
+            lpm_env::EnvStage::Runtime,
+            None,
+            OverridePolicy::Exclude,
+            Some(true),
+        )
+        .expect_err("missing alias file must fail closed even when canonical environment is {} and --allow-missing-env is set");
+        match &err {
+            LpmError::EnvNotFound(ctx) => {
+                assert_eq!(ctx.missing_file.as_deref(), Some(".env.production"));
+                assert_eq!(ctx.config_key.as_deref(), Some("env.release"));
+            }
+            other => panic!("expected EnvNotFound, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ensure_requested_env_exists_short_circuits_before_vault_when_allowed() {
+        let dir = tempfile::tempdir().unwrap();
+        // Plant an invalid vault ID that would error if vault storage were touched.
+        fs::write(
+            dir.path().join("lpm.json"),
+            r#"{"vault":"../bad-vault-id"}"#,
+        )
+        .unwrap();
+
+        ensure_requested_env_exists(dir.path(), "nonexistent", None, None, true)
+            .expect("allow_missing_env must short-circuit before touching the vault");
     }
 }

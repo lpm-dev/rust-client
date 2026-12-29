@@ -276,13 +276,18 @@ pub fn execute_exec_plan_with_config_and_signals(
     config: Option<&crate::lpm_json::LpmJsonConfig>,
     signals: &crate::execution::ExecutionSignals,
 ) -> Result<(), LpmError> {
-    let resolved = dotenv::resolve_project_environment(plan.env_mode.as_deref(), config)?;
+    let (resolved, inherited_outer) =
+        dotenv::resolve_execution_environment(project_dir, plan.env_mode.as_deref(), config)?;
     let load_mode = dotenv::resolved_load_mode(&resolved);
-    let mut layers = dotenv::load_project_env_layers_for_resolved(
+    let mut layers = dotenv::load_project_env_layers_with_vault_env_and_metadata(
         project_dir,
-        &resolved,
+        load_mode,
+        resolved.file_path.as_deref(),
+        plan.env_mode.as_deref().or(resolved.alias.as_deref()),
         config,
         dotenv::OverridePolicy::Apply,
+        None,
+        inherited_outer.then_some(true),
     )?;
     let classification = layers.classify_hidden_values(
         load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
@@ -354,13 +359,15 @@ pub fn execute_exec_plan_with_config_and_signals(
         !plan.no_env_check,
         _broker_guard.trusted_env(),
     )?;
-    let env_vars = env_vars.into_vars();
+    let removed_keys = env_vars.removed_env_keys().into_owned();
+    let env_vars = env_vars.into_spawn_vars();
 
     let mut command = Command::new(&plan.command.program);
     command.args(&plan.command.args).current_dir(project_dir);
 
     shell::strip_inherited_env_hooks(&mut command);
-    shell::strip_command_env_keys(&mut command, layers.stripped_vault_keys());
+    command.env_remove(dotenv::LPM_INJECTED_ENV_MANIFEST);
+    shell::strip_command_env_keys(&mut command, &removed_keys);
     if !env_vars.is_empty() {
         command.envs(&env_vars);
     }

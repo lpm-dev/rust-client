@@ -204,6 +204,12 @@ pub(crate) async fn run_with_reserved_stdout(
             .flatten()
     };
     let lpm_config = super::read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
+    let _inherited_workspace_env_guard = super::prevalidate_inherited_workspace_task_envs(
+        project_dir,
+        std::iter::once(script_name),
+        env_mode,
+        lpm_config.as_ref(),
+    )?;
     run_with_loaded_context(
         project_dir,
         script_name,
@@ -569,6 +575,13 @@ pub fn run_watch(
                 )?;
                 cycle_filter
                     .replace(task_watch_filter(&dir, &plan)?.with_config_dependencies(&root_watch));
+                let _inherited_workspace_env_guard =
+                    super::prevalidate_inherited_workspace_task_envs(
+                        &dir,
+                        plan.levels.iter().flatten().map(String::as_str),
+                        mode.as_deref(),
+                        plan.config.as_ref(),
+                    )?;
                 let report = super::execute_single_package_task_plan(
                     &dir,
                     &plan,

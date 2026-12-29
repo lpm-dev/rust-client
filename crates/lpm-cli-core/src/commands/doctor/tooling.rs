@@ -369,6 +369,17 @@ pub(super) fn run_fmt_check(
 }
 
 fn run_fmt_check_with_binary(bin: &Path, project_dir: &Path) -> Check {
+    if let Err(lpm_common::LpmError::FmtPrettierConfigConflict(ctx)) =
+        crate::commands::tools::check_prettier_config_conflict(project_dir, &[], false)
+    {
+        return Check::warn(
+            &doctor_catalog::FMT_OTHER_ISSUE,
+            &format!(
+                "Prettier configuration `{}` found without `.oxfmtrc.json` — migrate to `.oxfmtrc.json` or run `lpm fmt --use-oxfmt-defaults`",
+                ctx.prettier_config
+            ),
+        );
+    }
     let output = match run_tool_output_with_timeout(
         bin,
         &["--list-different", "--no-error-on-unmatched-pattern", "."],

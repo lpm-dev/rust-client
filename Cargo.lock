@@ -4813,6 +4813,7 @@ dependencies = [
 name = "lpm-runner"
 version = "0.91.0"
 dependencies = [
+ "blake3",
  "cap-std",
  "core-foundation 0.10.1",
  "dirs",

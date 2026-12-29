@@ -5801,3 +5801,216 @@ fn strict_closure_narrows_vault_injection_to_composed_workspace_env_contract() {
         String::from_utf8_lossy(&empty_check.stderr)
     );
 }
+
+#[test]
+fn env_diff_compares_dotenv_files_and_rejects_unknown_environment_names() {
+    let project = TempProject::empty(r#"{"name":"env-diff-dotenv","version":"1.0.0"}"#);
+    project.write_file(".env", "API_URL=https://dev.example\nSHARED=same\n");
+    project.write_file(
+        ".env.staging",
+        "API_URL=https://staging.example\nSHARED=same\nEXTRA=1\n",
+    );
+
+    let diff = lpm(&project)
+        .args(["env", "diff", "default", "staging", "--json"])
+        .output()
+        .expect("run lpm env diff default staging --json");
+    assert!(
+        diff.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let json = parse_json_stdout(&diff, "env diff dotenv");
+    assert_eq!(json["success"], true);
+    assert_eq!(json["changed"], serde_json::json!(["API_URL"]));
+    assert_eq!(json["removed"], serde_json::json!(["EXTRA"]));
+    assert_eq!(json["unchanged"], 1);
+
+    let typo = lpm(&project)
+        .args(["env", "diff", "default", "stagng", "--json"])
+        .output()
+        .expect("run lpm env diff with typo");
+    assert!(!typo.status.success());
+    let err = parse_json_stdout(&typo, "env diff typo");
+    assert_eq!(err["error_code"], "env_not_found");
+    assert_eq!(err["did_you_mean"], "staging");
+
+    // Typed diff argument is preserved as `requested` even when resolved through an alias mapping.
+    let alias_missing =
+        TempProject::empty(r#"{"name":"env-diff-alias-requested","version":"1.0.0"}"#);
+    alias_missing.write_file("lpm.json", r#"{"env":{"migrate":".env.staging"}}"#);
+    alias_missing.write_file(".env.production", "API_URL=https://prod.example\n");
+    let alias_out = lpm(&alias_missing)
+        .args(["env", "diff", "staging", "production", "--json"])
+        .output()
+        .expect("run lpm env diff staging production with missing env.migrate target");
+    assert!(!alias_out.status.success());
+    let alias_err = parse_json_stdout(&alias_out, "env diff typed requested");
+    assert_eq!(alias_err["error_code"], "env_not_found");
+    assert_eq!(alias_err["requested"], "staging");
+    assert_eq!(alias_err["config_key"], "env.migrate");
+    assert_eq!(alias_err["missing_file"], ".env.staging");
+}
+
+#[test]
+fn env_import_warns_with_line_numbers_for_unreadable_lines_and_redacts_colon_values() {
+    let project = TempProject::empty(r#"{"name":"env-import-diagnostics","version":"1.0.0"}"#);
+    project.write_file(
+        "mixed.env",
+        "A=1\nDB_HOST: localhost\n# comment\nSMTP_PASS: hunter\n",
+    );
+
+    let imported = lpm(&project)
+        .args(["env", "import", "mixed.env", "--json"])
+        .output()
+        .expect("import mixed.env");
+    assert!(
+        imported.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let json = parse_json_stdout(&imported, "env import diagnostics");
+    assert_eq!(json["imported"], 1);
+    let warnings = json["warnings"].as_array().expect("warnings array");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("line 2"))),
+        "warnings should mention line 2: {json}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("line 4"))),
+        "warnings should mention line 4: {json}"
+    );
+
+    project.write_file(
+        "colon_secret.env",
+        "DATABASE_URL: postgres://admin:SECRET_MARKER_77@db.example/app?sslmode=require\n",
+    );
+    let colon_import = lpm(&project)
+        .args(["env", "import", "colon_secret.env", "--json"])
+        .output()
+        .expect("import colon_secret.env");
+    assert!(!colon_import.status.success());
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&colon_import.stdout),
+        String::from_utf8_lossy(&colon_import.stderr)
+    );
+    assert!(
+        !combined.contains("SECRET_MARKER_77"),
+        "password must never appear in error output:\n{combined}"
+    );
+    assert!(
+        !combined.contains("db.example"),
+        "URL host must never appear in error output:\n{combined}"
+    );
+}
+
+#[test]
+fn env_print_preserves_double_quoted_backslashes_and_backslash_t() {
+    let project = TempProject::empty(r#"{"name":"env-dotenv-backslashes","version":"1.0.0"}"#);
+    project.write_file(
+        ".env",
+        "DIR=\"C:\\tools\\app\"\nPW=\"ab\\tcd9\"\nRX=\"^\\\\d+$\"\n",
+    );
+
+    let printed = lpm(&project)
+        .args(["env", "print", "--format=json"])
+        .output()
+        .expect("lpm env print --format=json");
+    assert!(
+        printed.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&printed.stderr)
+    );
+    let json = parse_json_stdout(&printed, "dotenv backslash parity");
+    assert_eq!(json["DIR"], r"C:\tools\app");
+    assert_eq!(json["PW"], r"ab\tcd9");
+    assert_eq!(json["RX"], r"^\\d+$");
+}
+
+#[test]
+fn env_diff_ignores_shell_exports_and_redacts_invalid_variable_names() {
+    let project = TempProject::empty(r#"{"name":"env-diff-shell-and-redact","version":"1.0.0"}"#);
+    project.write_file(".env", "API_URL=https://dev.example\n");
+    project.write_file(".env.staging", "API_URL=https://staging.example\n");
+
+    let diff = lpm(&project)
+        .env("API_URL", "https://exported-in-shell.example")
+        .args(["env", "diff", "default", "staging", "--json"])
+        .output()
+        .expect("run env diff with exported API_URL in shell");
+    assert!(
+        diff.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let json = parse_json_stdout(&diff, "shell-independent env diff");
+    assert_eq!(
+        json["changed"],
+        serde_json::json!(["API_URL"]),
+        "shell-exported API_URL must not hide dotenv differences: {json}"
+    );
+
+    let malformed = TempProject::empty(r#"{"name":"env-diff-redacted-error","version":"1.0.0"}"#);
+    malformed.write_file(
+        ".env",
+        "DATABASE_URL: postgres://admin:DIFF_SECRET_88@db.example/app?sslmode=require\n",
+    );
+    malformed.write_file(".env.staging", "API_URL=https://staging.example\n");
+    for extra in [vec![], vec!["--json"]] {
+        let out = lpm(&malformed)
+            .args(["env", "diff", "default", "staging"])
+            .args(&extra)
+            .output()
+            .expect("run env diff on malformed colon URL");
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("DIFF_SECRET_88"),
+            "password must never appear in env diff output:\n{combined}"
+        );
+        assert!(
+            !combined.contains("db.example"),
+            "URL host must never appear in env diff output:\n{combined}"
+        );
+    }
+
+    // Malformed key matching a denied prefix (e.g. GIT_CONFIG_VALUE_0) must be rejected
+    // before dangerous-var warnings or process-value checks can emit credentials.
+    let denied_malformed =
+        TempProject::empty(r#"{"name":"env-diff-denied-prefix-redact","version":"1.0.0"}"#);
+    denied_malformed.write_file(
+        ".env",
+        "GIT_CONFIG_VALUE_0: https://user:TOP_SECRET_GIT_PASS@git.internal/org/repo?ref=main\n",
+    );
+    denied_malformed.write_file(".env.staging", "API_URL=https://staging.example\n");
+    for extra in [vec![], vec!["--json"]] {
+        let out = lpm(&denied_malformed)
+            .args(["env", "diff", "default", "staging"])
+            .args(&extra)
+            .output()
+            .expect("run env diff on malformed denied-prefix URL");
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("TOP_SECRET_GIT_PASS"),
+            "password must never appear in warnings or error output:\n{combined}"
+        );
+        assert!(
+            !combined.contains("git.internal"),
+            "host must never appear in warnings or error output:\n{combined}"
+        );
+    }
+}

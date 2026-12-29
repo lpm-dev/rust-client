@@ -803,6 +803,35 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
             }
             json
         }
+        lpm_common::LpmError::EnvNotFound(context) => {
+            let mut json = serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error": context.message,
+                "error_code": error.error_code(),
+                "requested": context.requested,
+                "available": context.available,
+                "did_you_mean": context.did_you_mean,
+            });
+            if let Some(missing_file) = &context.missing_file {
+                json["missing_file"] = serde_json::json!(missing_file);
+            }
+            if let Some(config_key) = &context.config_key {
+                json["config_key"] = serde_json::json!(config_key);
+            }
+            json
+        }
+        lpm_common::LpmError::FmtPrettierConfigConflict(context) => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error": context.message,
+            "error_code": error.error_code(),
+            "prettier_config": context.prettier_config,
+            "suggested_actions": [
+                "Create .oxfmtrc.json with your formatting rules",
+                "Pass --use-oxfmt-defaults to format with Oxfmt defaults",
+            ],
+        }),
         _ => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -1641,6 +1670,63 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             };
             diagnostic_lines(heading, Some(&context.message), error)
         }
+        lpm_common::LpmError::EnvNotFound(context) => {
+            let heading = if context.missing_file.is_some() {
+                "Configured environment file not found"
+            } else {
+                "Environment not found"
+            };
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                heading,
+            ))];
+            push_untrusted_detail(&mut lines, "reason", &context.message);
+            push_untrusted_detail(&mut lines, "requested", &context.requested);
+            if let Some(missing_file) = &context.missing_file {
+                push_untrusted_detail(&mut lines, "file", missing_file);
+            }
+            if let Some(config_key) = &context.config_key {
+                push_untrusted_detail(&mut lines, "config", config_key);
+            }
+            if !context.available.is_empty() {
+                push_untrusted_detail(&mut lines, "available", &context.available.join(", "));
+            }
+            if let Some(suggestion) = &context.did_you_mean {
+                push_untrusted_detail(&mut lines, "did you mean", suggestion);
+            }
+            if context.allow_missing_env_hint {
+                push_detail(
+                    &mut lines,
+                    "hint",
+                    install_ui::dim(
+                        "Pass --allow-missing-env to proceed without a matching environment, or declare it in lpm.json.",
+                    ),
+                );
+            } else if context.missing_file.is_some() {
+                push_detail(
+                    &mut lines,
+                    "hint",
+                    install_ui::dim(
+                        "Create the configured file or update lpm.json (omit `file` under `environments.<name>` for CI-only environments).",
+                    ),
+                );
+            }
+            lines
+        }
+        lpm_common::LpmError::FmtPrettierConfigConflict(context) => {
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Prettier configuration conflict",
+            ))];
+            push_untrusted_detail(&mut lines, "config", &context.prettier_config);
+            push_untrusted_detail(&mut lines, "reason", &context.message);
+            push_detail(
+                &mut lines,
+                "hint",
+                install_ui::dim(
+                    "Create .oxfmtrc.json with your formatting rules, or pass --use-oxfmt-defaults to format with Oxfmt defaults.",
+                ),
+            );
+            lines
+        }
         lpm_common::LpmError::EnvProjectRefused(reason) => {
             diagnostic_lines("This env project needs attention", Some(reason), error)
         }
@@ -2408,6 +2494,24 @@ fn strip_suppressed_flags_from_usage(usage: &str) -> String {
     kept.join(" ")
 }
 
+fn is_plausible_flag_suggestion(invalid_arg: &str, suggestion: &str) -> bool {
+    let invalid = strip_usage_wrappers(invalid_arg)
+        .split_once('=')
+        .map_or(strip_usage_wrappers(invalid_arg), |(f, _)| f)
+        .trim_start_matches('-');
+    let candidate = strip_usage_wrappers(suggestion)
+        .split_once('=')
+        .map_or(strip_usage_wrappers(suggestion), |(f, _)| f)
+        .trim_start_matches('-');
+    if invalid.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    let a = invalid.to_ascii_lowercase();
+    let b = candidate.to_ascii_lowercase();
+    let max_distance = (a.chars().count().max(b.chars().count()) / 3).clamp(1, 2);
+    lpm_common::damerau_levenshtein(&a, &b) <= max_distance
+}
+
 fn clap_context_values(error: &clap::Error, kind: clap::error::ContextKind) -> Vec<String> {
     let Some(value) = error.get(kind) else {
         return Vec::new();
@@ -2430,7 +2534,13 @@ fn clap_context_values(error: &clap::Error, kind: clap::error::ContextKind) -> V
         _ => one_non_empty(&value.to_string()),
     };
     if kind == clap::error::ContextKind::SuggestedArg {
-        values.retain(|suggestion| !is_suppressed_security_suggestion(suggestion));
+        let invalid_arg = clap_context_first(error, clap::error::ContextKind::InvalidArg);
+        values.retain(|suggestion| {
+            !is_suppressed_security_suggestion(suggestion)
+                && invalid_arg
+                    .as_deref()
+                    .is_none_or(|invalid| is_plausible_flag_suggestion(invalid, suggestion))
+        });
     }
     values
 }
@@ -2545,10 +2655,18 @@ fn clap_help_hint(error: &clap::Error, fallback: Option<&str>) -> String {
         }
     }
 
-    if let Some(invalid_arg) = clap_context_first(error, clap::error::ContextKind::InvalidArg)
-        && let Some(curated) = curated_npm_flag_hint(&invalid_arg, &command_path)
-    {
-        return curated.to_owned();
+    if let Some(invalid_arg) = clap_context_first(error, clap::error::ContextKind::InvalidArg) {
+        if let Some(curated) = curated_npm_flag_hint(&invalid_arg, &command_path) {
+            return curated.to_owned();
+        }
+        if command_path.first().copied() == Some("run")
+            && error.kind() == clap::error::ErrorKind::UnknownArgument
+            && invalid_arg.starts_with('-')
+        {
+            return format!(
+                "To forward `{invalid_arg}` to a script, place it after a single script name (`lpm run <script> {invalid_arg}`) or after `--` (`lpm run <scripts...> -- {invalid_arg}`). Run `lpm run --help` for LPM flags."
+            );
+        }
     }
 
     if command_path.is_empty() {

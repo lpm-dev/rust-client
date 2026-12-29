@@ -57,6 +57,9 @@ pub(crate) struct FmtArgs {
     /// Check formatting without writing (CI mode, exits non-zero if unformatted).
     #[arg(long)]
     pub(crate) check: bool,
+    /// Format with Oxfmt defaults even when a Prettier configuration is present.
+    #[arg(long = "use-oxfmt-defaults")]
+    pub(crate) use_oxfmt_defaults: bool,
     /// Run in all workspace packages. Mutually exclusive with filters
     /// and `--affected` — pick one selection mode.
     #[arg(long, conflicts_with_all = ["filter", "filter_prod", "affected"])]
@@ -623,6 +626,10 @@ pub(crate) struct DevArgs {
     /// Skip environment value checks and schema defaults. Declarations must remain valid.
     #[arg(long)]
     pub(crate) no_env_check: bool,
+
+    /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+    #[arg(long = "allow-missing-env")]
+    pub(crate) allow_missing_env: bool,
 
     /// Strictly scrub inherited app secrets (*_KEY, *_SECRET, *_TOKEN) and runtime hooks (NODE_OPTIONS).
     #[arg(long)]

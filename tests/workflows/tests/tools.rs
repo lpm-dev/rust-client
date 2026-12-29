@@ -3857,3 +3857,118 @@ fn test_detects_bun_via_bunfig_and_node_test_via_imports_while_preserving_packag
         "expected Node.js test runner banner, got:\n{stderr}"
     );
 }
+
+#[test]
+fn fmt_refuses_prettier_config_in_write_and_check_modes_until_explicit_override() {
+    let project = TempProject::empty(r#"{"name":"fmt-prettier-conflict","version":"1.0.0"}"#);
+    project.write_file(".prettierrc", "{\"semi\":false,\"singleQuote\":true}\n");
+    project.write_file("index.js", "const a = 'x'\n");
+
+    for args in [vec!["fmt", "--json"], vec!["fmt", "--check", "--json"]] {
+        let output = lpm(&project)
+            .args(&args)
+            .output()
+            .expect("run lpm fmt with .prettierrc");
+        assert!(
+            !output.status.success(),
+            "{args:?} must refuse when .prettierrc is present"
+        );
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("valid JSON error envelope");
+        assert_eq!(envelope["error_code"], "fmt_prettier_config_conflict");
+        assert_eq!(envelope["prettier_config"], ".prettierrc");
+        assert_eq!(
+            project.read_file("index.js"),
+            "const a = 'x'\n",
+            "refused fmt must not rewrite files"
+        );
+    }
+
+    let pkg_project = TempProject::empty(
+        r#"{"name":"fmt-pkg-prettier","version":"1.0.0","prettier":{"semi":false}}"#,
+    );
+    pkg_project.write_file("index.js", "const a = 'x'\n");
+    let pkg_output = lpm(&pkg_project)
+        .args(["fmt", "--check", "--json"])
+        .output()
+        .expect("run lpm fmt with package.json prettier");
+    assert!(!pkg_output.status.success());
+    let pkg_envelope: serde_json::Value =
+        serde_json::from_slice(&pkg_output.stdout).expect("valid JSON error envelope");
+    assert_eq!(pkg_envelope["error_code"], "fmt_prettier_config_conflict");
+    assert_eq!(pkg_envelope["prettier_config"], "package.json#prettier");
+
+    // `lpm fmt -- sub -- --help` must NOT bypass the Prettier guard.
+    let after_sep_help = lpm(&project)
+        .args(["fmt", "--json", "--", "sub", "--", "--help"])
+        .output()
+        .expect("run lpm fmt -- sub -- --help");
+    assert!(!after_sep_help.status.success());
+    let sep_env: serde_json::Value =
+        serde_json::from_slice(&after_sep_help.stdout).expect("json error after --");
+    assert_eq!(sep_env["error_code"], "fmt_prettier_config_conflict");
+
+    // Glob prefix and relative `..` paths into Prettier-configured packages must also refuse.
+    let ws = TempProject::empty(
+        r#"{"name":"fmt-ws-prettier","private":true,"workspaces":["packages/*"]}"#,
+    );
+    ws.write_file("packages/app/.prettierrc", "{\"semi\":false}\n");
+    ws.write_file("packages/app/index.js", "const a = 'x'\n");
+    ws.write_file("packages/clean/package.json", r#"{"name":"clean"}"#);
+
+    let glob_out = lpm(&ws)
+        .args(["fmt", "--json", "packages/app/**/*.js"])
+        .output()
+        .expect("run lpm fmt with glob prefix into Prettier member");
+    assert!(!glob_out.status.success());
+    let glob_env: serde_json::Value =
+        serde_json::from_slice(&glob_out.stdout).expect("json error for glob prefix");
+    assert_eq!(glob_env["error_code"], "fmt_prettier_config_conflict");
+
+    let rel_out = lpm(&ws)
+        .current_dir(ws.path().join("packages/clean"))
+        .args(["fmt", "--json", "../app/index.js"])
+        .output()
+        .expect("run lpm fmt with relative .. path into sibling Prettier member");
+    assert!(!rel_out.status.success());
+    let rel_env: serde_json::Value =
+        serde_json::from_slice(&rel_out.stdout).expect("json error for relative .. path");
+    assert_eq!(rel_env["error_code"], "fmt_prettier_config_conflict");
+}
+
+#[test]
+fn bench_scrub_env_strips_inherited_secrets_and_does_not_pass_flag_to_script() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "bench-scrub-env",
+            "version": "1.0.0",
+            "scripts": {
+                "bench": "node -e \"console.log('SECRET=' + (process.env.DEMO_SECRET || '') + ' ARGS=' + process.argv.slice(1).join(','))\""
+            }
+        }"#,
+    );
+
+    let output = lpm(&project)
+        .env("DEMO_SECRET", "supersecret-value")
+        .args(["bench", "--scrub-env"])
+        .output()
+        .expect("run lpm bench --scrub-env");
+    assert!(
+        output.status.success(),
+        "stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("SECRET= ARGS="),
+        "bench --scrub-env must strip DEMO_SECRET and not forward --scrub-env:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("supersecret-value"),
+        "secret value must not reach bench script:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("--scrub-env"),
+        "--scrub-env must not be forwarded as a script argument:\n{stdout}"
+    );
+}

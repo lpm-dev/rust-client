@@ -1049,6 +1049,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         }
         Commands::Run(args) => {
             lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(args.allow_missing_env);
             if !args.scripts.is_empty() {
                 announce_stripped_inherited_env_once(cli.json);
             }
@@ -1093,6 +1094,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         }
         Commands::Exec(args) => {
             lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(args.allow_missing_env);
             announce_stripped_inherited_env_once(cli.json);
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
@@ -1118,6 +1120,7 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
         }
         Commands::RunFile(args) if !args.watch => {
             lpm_runner::shell::set_strict_scrub_env(args.scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(args.allow_missing_env);
             announce_stripped_inherited_env_once(cli.json);
             let cwd = match std::env::current_dir() {
                 Ok(dir) => dir,
@@ -1185,7 +1188,13 @@ pub(super) fn try_run_sync_command(cli: Cli) -> SyncDispatch {
                 }
             };
             tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
-            match commands::tools::try_fmt_sync(&cwd, &args.args, args.check, cli.json) {
+            match commands::tools::try_fmt_sync(
+                &cwd,
+                &args.args,
+                args.check,
+                args.use_oxfmt_defaults,
+                cli.json,
+            ) {
                 Ok(Some(())) => Some(Ok(())),
                 Ok(None) => None,
                 Err(error) => Some(Err(error)),
@@ -3580,12 +3589,14 @@ async fn async_main(
                 test_pattern,
                 no_cache,
                 no_env_check,
+                allow_missing_env,
                 no_verify_deps,
                 scrub_env,
                 watch,
                 args,
             } = *args;
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(allow_missing_env);
             if !scripts.is_empty() {
                 announce_stripped_inherited_env_once(cli.json);
             }
@@ -3698,12 +3709,14 @@ async fn async_main(
             let network_args::ExecArgs {
                 env,
                 no_env_check,
+                allow_missing_env,
                 no_verify_deps,
                 scrub_env,
                 command,
                 args,
             } = args;
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(allow_missing_env);
             announce_stripped_inherited_env_once(cli.json);
             let cwd = std::env::current_dir().map_err(lpm_common::LpmError::Io)?;
             crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
@@ -3724,6 +3737,7 @@ async fn async_main(
                 env,
                 file,
                 no_env_check,
+                allow_missing_env,
                 no_verify_deps,
                 scrub_env,
                 plain_node,
@@ -3731,6 +3745,7 @@ async fn async_main(
                 args,
             } = args;
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(allow_missing_env);
             announce_stripped_inherited_env_once(cli.json);
             lpm_runner::script::set_skip_env_validation(no_env_check);
             lpm_runner::script::set_skip_verify_deps(no_verify_deps);
@@ -4056,6 +4071,7 @@ async fn async_main(
         Commands::Fmt(args) => {
             let build_args::FmtArgs {
                 check,
+                use_oxfmt_defaults,
                 all,
                 filter,
                 filter_prod,
@@ -4070,11 +4086,12 @@ async fn async_main(
             tool_pin_validation::warn_unsupported_tool_pins_once(&cwd);
             if all || affected || !filter.is_empty() || !filter_prod.is_empty() {
                 let affected_ref = if affected { Some(base.as_str()) } else { None };
-                commands::tools::tool_workspace(
+                commands::tools::tool_workspace_with_fmt_defaults(
                     &cwd,
                     "fmt",
                     &args,
                     check,
+                    use_oxfmt_defaults,
                     None,
                     &filter,
                     &filter_prod,
@@ -4087,7 +4104,7 @@ async fn async_main(
                 )
                 .await
             } else {
-                commands::tools::fmt(&cwd, &args, check, cli.json).await
+                commands::tools::fmt(&cwd, &args, check, use_oxfmt_defaults, cli.json).await
             }
         }
         Commands::Check(args) => {
@@ -4676,6 +4693,7 @@ async fn async_main(
                 no_tunnel,
                 no_https,
                 no_env_check,
+                allow_missing_env,
                 scrub_env,
                 tunnel_auth,
                 quiet,
@@ -4688,6 +4706,7 @@ async fn async_main(
                 args,
             } = *args;
             lpm_runner::shell::set_strict_scrub_env(scrub_env);
+            lpm_runner::dotenv::set_allow_missing_env(allow_missing_env);
             if !quiet {
                 announce_stripped_inherited_env_once(cli.json);
             }

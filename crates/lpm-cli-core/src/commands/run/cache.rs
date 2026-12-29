@@ -783,6 +783,7 @@ fn evaluate_non_fs_cache_contract(
         hidden_vault_keys,
         pattern_set,
         stripped_vault_keys,
+        outer_injected_keys_to_strip,
     } = lpm_runner::script::load_script_child_env_with_config_opts(
         project_dir,
         script_name,
@@ -867,6 +868,20 @@ fn evaluate_non_fs_cache_contract(
             .map(|name| std::ffi::OsStr::new(name.as_str()))
             .collect::<HashSet<_>>()
     });
+    let stripped_set: HashSet<std::borrow::Cow<'_, str>> = stripped_vault_keys
+        .iter()
+        .chain(outer_injected_keys_to_strip.iter())
+        .map(|k| {
+            #[cfg(windows)]
+            {
+                std::borrow::Cow::Owned(k.to_ascii_lowercase())
+            }
+            #[cfg(not(windows))]
+            {
+                std::borrow::Cow::Borrowed(k.as_str())
+            }
+        })
+        .collect();
     // The fingerprint keeps each value's exact bytes, so inherited values that
     // are not valid UTF-8 still distinguish cache entries.
     let mut child_env: HashMap<std::ffi::OsString, std::ffi::OsString> =
@@ -881,18 +896,16 @@ fn evaluate_non_fs_cache_contract(
                     .is_none_or(|names| names.contains(key.as_os_str()))
             })
             .filter(|(key, _)| {
-                stripped_vault_keys.is_empty()
+                stripped_set.is_empty()
                     || key.to_str().is_none_or(|k| {
-                        !stripped_vault_keys.iter().any(|stripped| {
-                            #[cfg(windows)]
-                            {
-                                k.eq_ignore_ascii_case(stripped)
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                k == stripped
-                            }
-                        })
+                        #[cfg(windows)]
+                        {
+                            !stripped_set.contains(k.to_ascii_lowercase().as_str())
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            !stripped_set.contains(k)
+                        }
                     })
             })
             .map(|(key, value)| (key.clone(), value.clone())),
@@ -1321,6 +1334,7 @@ fn is_internal_lpm_marker_env(key: &std::ffi::OsStr) -> bool {
         lpm_runner::script::LPM_DEPS_VERIFIED_ENV,
         lpm_runner::script::LPM_PM_POLICY_WARNED_ENV,
         lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV,
+        lpm_runner::dotenv::LPM_INJECTED_ENV_MANIFEST,
     ]
     .iter()
     .any(|name| {

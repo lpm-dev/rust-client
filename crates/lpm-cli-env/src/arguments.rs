@@ -242,6 +242,9 @@ pub(super) enum LocalAction {
         file: String,
         #[arg(long)]
         ci: bool,
+        /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+        #[arg(long = "allow-missing-env")]
+        allow_missing_env: bool,
     },
     Print {
         #[command(flatten)]
@@ -257,6 +260,9 @@ pub(super) enum LocalAction {
         client_only: bool,
         #[arg(long, conflicts_with_all = ["format", "schema_only", "client_only", "stage", "service"])]
         ci: bool,
+        /// Proceed even when `--env` matches no declared environment, `.env.<name>` file, or stored environment.
+        #[arg(long = "allow-missing-env")]
+        allow_missing_env: bool,
     },
     Example {
         #[command(flatten)]
@@ -398,6 +404,9 @@ pub(super) enum LocalAction {
     Diff {
         #[arg(num_args = 0..=2)]
         environments: Vec<String>,
+        /// Proceed even when a requested environment matches no declared environment, `.env.<name>` file, or stored environment.
+        #[arg(long = "allow-missing-env")]
+        allow_missing_env: bool,
     },
     #[command(alias = "cp")]
     Copy {

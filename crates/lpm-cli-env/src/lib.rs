@@ -266,10 +266,12 @@ fn run_local_sync_action(
             environment,
             file,
             ci,
+            allow_missing_env,
         } => local::env_export(
             environment.env.as_deref(),
             &file,
             ci,
+            allow_missing_env,
             project_dir,
             json_output,
         ),
@@ -280,12 +282,14 @@ fn run_local_sync_action(
             schema_only,
             client_only,
             ci,
+            allow_missing_env,
         } => schema::vars_print(
             environment.env.as_deref(),
             format,
             schema_only,
             client_only,
             ci,
+            allow_missing_env,
             &scope,
             project_dir,
             json_output,
@@ -441,13 +445,23 @@ async fn run_action(
             LocalAction::Unpair => {
                 return reported(pairing::env_unpair(client, json_output).await);
             }
-            LocalAction::Diff { ref environments } => {
+            LocalAction::Diff {
+                ref environments,
+                allow_missing_env,
+            } => {
                 if action.uses_project_values() {
                     links::ensure_folder_linked(project_dir, json_output)?;
                 }
                 let environments: Vec<&str> = environments.iter().map(String::as_str).collect();
                 return reported(
-                    remote::vars_diff(client, &environments, project_dir, json_output).await,
+                    remote::vars_diff(
+                        client,
+                        &environments,
+                        allow_missing_env,
+                        project_dir,
+                        json_output,
+                    )
+                    .await,
                 );
             }
             local_action => {

@@ -464,6 +464,7 @@ pub(super) fn run_tasks_parallel(
                         });
                         print_result(all_results.last().unwrap());
                     }
+                    Err(error @ LpmError::EnvNotFound(_)) => return Err(error),
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
@@ -540,6 +541,7 @@ pub(super) fn run_tasks_parallel(
                         });
                         print_result(all_results.last().unwrap());
                     }
+                    Err(error @ LpmError::EnvNotFound(_)) => return Err(error),
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
@@ -593,6 +595,7 @@ pub(super) fn run_tasks_parallel(
                         });
                         print_result(all_results.last().unwrap());
                     }
+                    Err(error @ LpmError::EnvNotFound(_)) => return Err(error),
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
@@ -850,6 +853,7 @@ pub(super) fn run_tasks_parallel(
                             cache_identity,
                         ))
                     }
+                    Err(error @ LpmError::EnvNotFound(_)) => Err(error),
                     Err(error) => {
                         let (exit_code, phase) = task_failure(&error);
                         let (stdout, stderr) = match error {

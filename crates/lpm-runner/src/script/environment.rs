@@ -375,6 +375,37 @@ pub(crate) struct ResolvedScriptEnv<'a> {
     pub(crate) resolved: lpm_env::ResolvedEnv,
     pub(crate) source: &'static str,
     pub(crate) vault_env: Option<&'a [String]>,
+    pub(crate) inherited_outer: bool,
+    pub(crate) requested_label: Option<String>,
+}
+
+/// Resolved environment identity for multi-task / workspace pre-validation.
+/// Uses the exact same precedence as script execution (`--env`, `tasks.<name>.env`,
+/// `env.<script>`, inherited outer `--env`, then configured/implicit default).
+pub struct ScriptEnvPrevalidationTarget {
+    pub resolved: lpm_env::ResolvedEnv,
+    pub inherited_outer: bool,
+    pub requested_label: Option<String>,
+}
+
+/// Resolve a script's execution environment for pre-validation before spawning tasks.
+pub fn resolve_script_env_for_prevalidation(
+    project_dir: &Path,
+    script_name: &str,
+    explicit_mode: Option<&str>,
+    config: Option<&lpm_json::LpmJsonConfig>,
+) -> Result<ScriptEnvPrevalidationTarget, LpmError> {
+    let resolved = resolve_env_for_script_in_project(
+        Some(project_dir),
+        Some(script_name),
+        explicit_mode,
+        config,
+    )?;
+    Ok(ScriptEnvPrevalidationTarget {
+        resolved: resolved.resolved,
+        inherited_outer: resolved.inherited_outer,
+        requested_label: resolved.requested_label,
+    })
 }
 
 pub(crate) fn resolve_env_for_script<'a>(
@@ -382,14 +413,23 @@ pub(crate) fn resolve_env_for_script<'a>(
     explicit_mode: Option<&str>,
     config: Option<&'a lpm_json::LpmJsonConfig>,
 ) -> Result<ResolvedScriptEnv<'a>, LpmError> {
-    let (resolved, source) = if let Some(m) = explicit_mode {
+    resolve_env_for_script_in_project(None, script_name, explicit_mode, config)
+}
+
+pub(crate) fn resolve_env_for_script_in_project<'a>(
+    inherit_project_dir: Option<&Path>,
+    script_name: Option<&str>,
+    explicit_mode: Option<&str>,
+    config: Option<&'a lpm_json::LpmJsonConfig>,
+) -> Result<ResolvedScriptEnv<'a>, LpmError> {
+    let (resolved, source, inherited_outer, requested_label) = if let Some(m) = explicit_mode {
         let resolved = match config {
             Some(c) => lpm_env::resolver::resolve_checked(m, &c.env, c.environments.as_ref())
                 .map_err(LpmError::EnvValidation)?,
             None => lpm_env::resolver::resolve_checked(m, &Default::default(), None)
                 .map_err(LpmError::EnvValidation)?,
         };
-        (resolved, "--env flag")
+        (resolved, "--env flag", false, Some(m.to_owned()))
     } else if let Some(script) = script_name
         && let Some(task_mode) = config
             .and_then(|config| config.tasks.get(script))
@@ -402,17 +442,24 @@ pub(crate) fn resolve_env_for_script<'a>(
             config.environments.as_ref(),
         )
         .map_err(LpmError::EnvValidation)?;
-        (resolved, "lpm.json task")
+        (resolved, "lpm.json task", false, Some(task_mode.to_owned()))
     } else if let Some(script) = script_name
         && let Some(resolved) = config.and_then(|c| {
             lpm_env::resolver::resolve_from_script(script, &c.env, c.environments.as_ref())
         })
     {
-        (resolved, "lpm.json")
+        (resolved, "lpm.json", false, Some(script.to_owned()))
+    } else if let Some(project_dir) = inherit_project_dir
+        && let Some(outer_canonical) = dotenv::outer_selected_env_for_project(project_dir)
+    {
+        let resolved = dotenv::resolve_stored_project_environment(&outer_canonical, config)?;
+        (resolved, "inherited --env", true, None)
     } else {
         (
             dotenv::resolve_project_environment(None, config)?,
             "default",
+            false,
+            None,
         )
     };
     lpm_env::resolver::validate_env_name(&resolved.canonical).map_err(|_| {
@@ -428,6 +475,8 @@ pub(crate) fn resolve_env_for_script<'a>(
         resolved,
         source,
         vault_env,
+        inherited_outer,
+        requested_label,
     })
 }
 
@@ -446,18 +495,27 @@ fn resolve_and_load_env_inner(
         resolved,
         source,
         vault_env,
-    } = resolve_env_for_script(Some(script_name), explicit_mode, config)?;
+        inherited_outer,
+        requested_label,
+    } = resolve_env_for_script_in_project(
+        Some(project_dir),
+        Some(script_name),
+        explicit_mode,
+        config,
+    )?;
     let resolved = Some(resolved);
     let env_name = resolved.as_ref().map(|env| env.canonical.as_str());
     let load_mode = resolved.as_ref().and_then(dotenv::resolved_load_mode);
     let file_path = resolved.as_ref().and_then(|env| env.file_path.as_deref());
-    let mut layers = dotenv::load_project_env_layers_with_vault_env(
+    let mut layers = dotenv::load_project_env_layers_with_vault_env_and_metadata(
         project_dir,
         load_mode,
         file_path,
+        requested_label.as_deref(),
         config,
         policy,
         vault_env,
+        inherited_outer.then_some(true),
     )?;
     let classification = layers.classify_hidden_values_opts(
         load_mode.unwrap_or(lpm_env::DEFAULT_ENVIRONMENT),
@@ -573,6 +631,9 @@ pub struct ScriptChildEnv {
     /// Vault/override keys excluded by `tasks.<name>.vaultEnv` so task-cache
     /// fingerprinting and launchers also strip inherited parent copies.
     pub stripped_vault_keys: Vec<String>,
+    /// Unchanged outer project-injected env keys stripped for this child so
+    /// task-cache fingerprinting ignores outer `.env` leakage too.
+    pub outer_injected_keys_to_strip: Vec<String>,
 }
 
 /// Load the validated final script environment for task-cache fingerprinting.
@@ -664,6 +725,7 @@ pub fn load_script_child_env_with_config_opts(
         validate_schema,
     )?;
     let stripped_vault_keys = vars.stripped_vault_keys().to_vec();
+    let outer_injected_keys_to_strip = vars.outer_injected_keys_to_strip().to_vec();
     let final_vars = vars.into_vars();
     let hidden_keys: std::collections::BTreeSet<String> = loaded
         .classification
@@ -694,6 +756,7 @@ pub fn load_script_child_env_with_config_opts(
         hidden_vault_keys,
         pattern_set: loaded.classification.pattern_set,
         stripped_vault_keys,
+        outer_injected_keys_to_strip,
     })
 }
 

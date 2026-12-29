@@ -63,6 +63,378 @@ fn empty_task_config() -> &'static HashMap<String, lpm_runner::lpm_json::TaskCon
     EMPTY.get_or_init(HashMap::new)
 }
 
+fn annotate_workspace_env_error(member_name: &str, err: LpmError) -> LpmError {
+    match err {
+        LpmError::EnvNotFound(mut ctx) => {
+            ctx.message = format!("workspace package `{member_name}`: {}", ctx.message);
+            LpmError::EnvNotFound(ctx)
+        }
+        other => other,
+    }
+}
+
+fn prevalidate_root_configured_env_file(
+    workspace_root: &Path,
+    requested_env: &str,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+) -> Result<lpm_env::ResolvedEnv, LpmError> {
+    let root_resolved =
+        lpm_runner::dotenv::resolve_project_environment(Some(requested_env), root_lpm_config)?;
+    let mut root_cache = lpm_runner::dotenv::DotenvFileCache::default();
+    lpm_runner::dotenv::prevalidate_resolved_environment(
+        workspace_root,
+        &root_resolved,
+        Some(requested_env),
+        root_lpm_config,
+        Some(true),
+        &mut root_cache,
+    )?;
+    Ok(root_resolved)
+}
+
+/// Validate root configured files for `requested_env` (even under `--allow-missing-env`)
+/// and, when `check_existence` is true, confirm that at least one workspace member or
+/// the workspace root recognizes `requested_env`. Used by direct member runs when
+/// `tasks.<name>.env` was inherited from the workspace root `lpm.json`.
+pub(super) fn validate_workspace_root_inherited_env(
+    workspace_root: &Path,
+    requested_env: &str,
+    check_existence: bool,
+) -> Result<(), LpmError> {
+    let root_lpm_config = super::read_workspace_root_tasks_config(workspace_root)?;
+    let root_resolved = prevalidate_root_configured_env_file(
+        workspace_root,
+        requested_env,
+        root_lpm_config.as_ref(),
+    )?;
+    if !check_existence {
+        return Ok(());
+    }
+    if lpm_runner::dotenv::project_knows_environment(
+        workspace_root,
+        &root_resolved,
+        root_lpm_config.as_ref(),
+    )? {
+        return Ok(());
+    }
+    let workspace = lpm_workspace::discover_workspace(workspace_root)
+        .map_err(|error| LpmError::Workspace(error.to_string()))?;
+    let mut member_configs = Vec::new();
+    if let Some(ws) = &workspace {
+        for member in &ws.members {
+            let member_config = lpm_runner::lpm_json::read_lpm_json(&member.path)
+                .ok()
+                .flatten();
+            let resolved = lpm_runner::dotenv::resolve_project_environment(
+                Some(requested_env),
+                member_config.as_ref(),
+            )?;
+            let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+            if lpm_runner::dotenv::prevalidate_resolved_environment(
+                &member.path,
+                &resolved,
+                Some(requested_env),
+                member_config.as_ref(),
+                Some(true),
+                &mut cache,
+            )
+            .is_ok()
+                && lpm_runner::dotenv::project_knows_environment(
+                    &member.path,
+                    &resolved,
+                    member_config.as_ref(),
+                )?
+            {
+                return Ok(());
+            }
+            member_configs.push((&member.path, member_config));
+        }
+    }
+    let mut available = std::collections::BTreeSet::new();
+    available.extend(lpm_runner::dotenv::available_environments_for_project(
+        workspace_root,
+        requested_env,
+        root_lpm_config.as_ref(),
+    )?);
+    for (member_dir, member_config) in &member_configs {
+        available.extend(lpm_runner::dotenv::available_environments_for_project(
+            member_dir,
+            requested_env,
+            member_config.as_ref(),
+        )?);
+    }
+    Err(lpm_runner::dotenv::build_env_not_found_error(
+        requested_env,
+        available.into_iter().collect(),
+    ))
+}
+
+fn ensure_workspace_knows_env(
+    requested_env: &str,
+    workspace: &lpm_workspace::Workspace,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    member_task_plans: &[Option<Arc<WorkspaceMemberTaskPlan>>],
+    runnable_indices: &[usize],
+) -> Result<(), LpmError> {
+    // 1. Validate root mappings/chains BEFORE counting the root as knowing `requested_env`.
+    let root_resolved =
+        prevalidate_root_configured_env_file(&workspace.root, requested_env, root_lpm_config)?;
+    if lpm_runner::dotenv::project_knows_environment(
+        &workspace.root,
+        &root_resolved,
+        root_lpm_config,
+    )? {
+        return Ok(());
+    }
+
+    // 2. Check selected runnable members using their already-loaded configs.
+    let runnable_set: HashSet<usize> = runnable_indices.iter().copied().collect();
+    for &idx in runnable_indices {
+        let member_dir = &ws_graph.members[idx].path;
+        let member_config = member_task_plans[idx]
+            .as_ref()
+            .and_then(|plan| plan.config.lpm_config.as_ref());
+        let resolved =
+            lpm_runner::dotenv::resolve_project_environment(Some(requested_env), member_config)?;
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        if lpm_runner::dotenv::prevalidate_resolved_environment(
+            member_dir,
+            &resolved,
+            Some(requested_env),
+            member_config,
+            Some(true),
+            &mut cache,
+        )
+        .is_ok()
+            && lpm_runner::dotenv::project_knows_environment(member_dir, &resolved, member_config)?
+        {
+            return Ok(());
+        }
+    }
+
+    // 3. Check remaining (unaffected/filtered-out) workspace members so `--affected`
+    //    or `--filter` on a member without `.env.<name>` succeeds when another
+    //    workspace member owns that environment.
+    let mut extra_member_configs: Vec<(usize, Option<lpm_runner::lpm_json::LpmJsonConfig>)> =
+        Vec::new();
+    for (idx, member) in ws_graph.members.iter().enumerate() {
+        if runnable_set.contains(&idx) {
+            continue;
+        }
+        let member_config = lpm_runner::lpm_json::read_lpm_json(&member.path)
+            .ok()
+            .flatten();
+        let resolved = lpm_runner::dotenv::resolve_project_environment(
+            Some(requested_env),
+            member_config.as_ref(),
+        )?;
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        if lpm_runner::dotenv::prevalidate_resolved_environment(
+            &member.path,
+            &resolved,
+            Some(requested_env),
+            member_config.as_ref(),
+            Some(true),
+            &mut cache,
+        )
+        .is_ok()
+            && lpm_runner::dotenv::project_knows_environment(
+                &member.path,
+                &resolved,
+                member_config.as_ref(),
+            )?
+        {
+            return Ok(());
+        }
+        extra_member_configs.push((idx, member_config));
+    }
+
+    // Collect available environments across the root and all workspace members.
+    let mut available = std::collections::BTreeSet::new();
+    available.extend(lpm_runner::dotenv::available_environments_for_project(
+        &workspace.root,
+        requested_env,
+        root_lpm_config,
+    )?);
+    for &idx in runnable_indices {
+        let member_dir = &ws_graph.members[idx].path;
+        let member_config = member_task_plans[idx]
+            .as_ref()
+            .and_then(|plan| plan.config.lpm_config.as_ref());
+        available.extend(lpm_runner::dotenv::available_environments_for_project(
+            member_dir,
+            requested_env,
+            member_config,
+        )?);
+    }
+    for (idx, member_config) in &extra_member_configs {
+        let member_dir = &ws_graph.members[*idx].path;
+        available.extend(lpm_runner::dotenv::available_environments_for_project(
+            member_dir,
+            requested_env,
+            member_config.as_ref(),
+        )?);
+    }
+    Err(lpm_runner::dotenv::build_env_not_found_error(
+        requested_env,
+        available.into_iter().collect(),
+    ))
+}
+
+#[derive(Eq, Hash, PartialEq)]
+struct WorkspacePrevalidationKey {
+    storage_key: String,
+    file_path: Option<String>,
+    requested_label: Option<String>,
+    inherited_outer: bool,
+    workspace_scoped: bool,
+}
+
+fn prevalidate_workspace_environments(
+    workspace: &lpm_workspace::Workspace,
+    root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    member_task_plans: &[Option<Arc<WorkspaceMemberTaskPlan>>],
+    runnable_indices: &[usize],
+    env_mode: Option<&str>,
+) -> Result<Option<lpm_runner::dotenv::ScopedWorkspaceAllowedMissingEnvs>, LpmError> {
+    if runnable_indices.is_empty() || lpm_runner::dotenv::is_cron_env_preloaded() {
+        return Ok(None);
+    }
+
+    let global_allow_missing = lpm_runner::dotenv::allow_missing_env();
+    let mut workspace_scoped_checks: Vec<(String, PathBuf, String, bool)> = Vec::new();
+    let mut member_strict_checks: Vec<(usize, lpm_runner::script::ScriptEnvPrevalidationTarget)> =
+        Vec::new();
+
+    // Pass 1: Validate EVERY runnable member's explicitly configured env files BEFORE
+    // running workspace-wide discovery, so a member's missing configured file error
+    // (`missing_file`, `config_key`, member name) is always surfaced deterministically
+    // regardless of member sort order.
+    for &idx in runnable_indices {
+        let member_dir = &ws_graph.members[idx].path;
+        let member_name = &ws_graph.members[idx].name;
+        let Some(plan) = &member_task_plans[idx] else {
+            continue;
+        };
+        let member_config = plan.config.lpm_config.as_ref();
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        let mut checked_envs: HashSet<WorkspacePrevalidationKey> = HashSet::new();
+        for task_name in plan.task_levels.iter().flatten() {
+            let target = lpm_runner::script::resolve_script_env_for_prevalidation(
+                member_dir,
+                task_name,
+                env_mode,
+                member_config,
+            )?;
+            let inherited_root_task_env = env_mode
+                .is_none()
+                .then(|| {
+                    let member_set_env = member_config
+                        .and_then(|cfg| cfg.task_fields_set.get(task_name))
+                        .is_some_and(|fields| fields.env);
+                    if member_set_env {
+                        None
+                    } else {
+                        root_lpm_config
+                            .and_then(|root| root.tasks.get(task_name))
+                            .and_then(|task| task.env.as_deref())
+                    }
+                })
+                .flatten();
+            let workspace_scoped_env = env_mode.or(inherited_root_task_env);
+            let key = WorkspacePrevalidationKey {
+                storage_key: target.resolved.storage_key.clone(),
+                file_path: target.resolved.file_path.clone(),
+                requested_label: target.requested_label.clone(),
+                inherited_outer: target.inherited_outer,
+                workspace_scoped: workspace_scoped_env.is_some(),
+            };
+            if !checked_envs.insert(key) {
+                continue;
+            }
+            // Enforce configured file existence on this member (even with `--allow-missing-env`).
+            lpm_runner::dotenv::prevalidate_resolved_environment(
+                member_dir,
+                &target.resolved,
+                target.requested_label.as_deref(),
+                member_config,
+                Some(true),
+                &mut cache,
+            )
+            .map_err(|err| annotate_workspace_env_error(member_name, err))?;
+
+            if let Some(ws_env_name) = workspace_scoped_env {
+                let needs_allowance = !target.resolved.implicit_default
+                    && target.resolved.storage_key != lpm_env::DEFAULT_ENVIRONMENT;
+                workspace_scoped_checks.push((
+                    ws_env_name.to_owned(),
+                    member_dir.clone(),
+                    target.resolved.storage_key,
+                    needs_allowance,
+                ));
+            } else {
+                member_strict_checks.push((idx, target));
+            }
+        }
+    }
+
+    // Pass 2: Validate root configured files unconditionally (even under `--allow-missing-env`),
+    // then verify workspace-wide env existence and member-own env existence.
+    let mut verified_workspace_envs: HashSet<String> = HashSet::new();
+    let mut allowed_member_envs: Vec<(PathBuf, String)> = Vec::new();
+    for (ws_env_name, member_dir, storage_key, needs_allowance) in workspace_scoped_checks {
+        if verified_workspace_envs.insert(ws_env_name.clone()) {
+            if global_allow_missing {
+                let _ = prevalidate_root_configured_env_file(
+                    &workspace.root,
+                    &ws_env_name,
+                    root_lpm_config,
+                )?;
+            } else {
+                ensure_workspace_knows_env(
+                    &ws_env_name,
+                    workspace,
+                    root_lpm_config,
+                    ws_graph,
+                    member_task_plans,
+                    runnable_indices,
+                )?;
+            }
+        }
+        if !global_allow_missing && needs_allowance {
+            allowed_member_envs.push((member_dir, storage_key));
+        }
+    }
+
+    for (idx, target) in member_strict_checks {
+        let member_dir = &ws_graph.members[idx].path;
+        let member_name = &ws_graph.members[idx].name;
+        let member_config = member_task_plans[idx]
+            .as_ref()
+            .and_then(|plan| plan.config.lpm_config.as_ref());
+        let mut cache = lpm_runner::dotenv::DotenvFileCache::default();
+        lpm_runner::dotenv::prevalidate_resolved_environment(
+            member_dir,
+            &target.resolved,
+            target.requested_label.as_deref(),
+            member_config,
+            target.inherited_outer.then_some(true),
+            &mut cache,
+        )
+        .map_err(|err| annotate_workspace_env_error(member_name, err))?;
+    }
+
+    if allowed_member_envs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(
+            lpm_runner::dotenv::ScopedWorkspaceAllowedMissingEnvs::allow(allowed_member_envs),
+        ))
+    }
+}
+
 fn load_workspace_member_task_config(
     workspace: &lpm_workspace::Workspace,
     root_lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
@@ -718,12 +1090,23 @@ pub async fn run_workspace(
         std::collections::BTreeMap<lpm_runtime::detect::RuntimeKind, lpm_runtime::LockedRuntimePin>,
     > = None;
     let mut cached_root_selectors: Option<Vec<lpm_runtime::detect::DetectedRuntimeVersion>> = None;
-    for idx in levels
+    let runnable_indices: Vec<usize> = levels
         .iter()
         .flatten()
         .copied()
         .filter(|idx| runnable_members[*idx])
-    {
+        .collect();
+
+    let _workspace_allow_missing_guard = prevalidate_workspace_environments(
+        &workspace,
+        root_lpm_config.as_ref(),
+        &ws_graph,
+        &member_task_plans,
+        &runnable_indices,
+        env_mode,
+    )?;
+
+    for idx in runnable_indices {
         let member_dir = &ws_graph.members[idx].path;
         let member_selectors = lpm_runtime::detect::detect_runtime_versions(member_dir)?;
         let member_has_local_lock = member_dir.join(lpm_lockfile::LOCKFILE_NAME).is_file();
@@ -1315,6 +1698,7 @@ fn run_workspace_package(
             lpm_config,
         ) {
             Ok(()) => (true, None, None, None),
+            Err(e @ LpmError::EnvNotFound(_)) => return Err(e),
             Err(e) => {
                 let (code, phase) = super::format::task_failure(&e);
                 let tail = super::format::failure_tail_from_error(&e);

@@ -3911,3 +3911,151 @@ fn approved_exclusion_removal_and_delete_tighten_floor_and_fail_closed_when_stor
         "denied trust-policy-exclude delete must leave signed store unchanged"
     );
 }
+
+#[test]
+fn env_not_found_and_fmt_prettier_conflict_and_env_diff_and_import_json_contracts() {
+    // 1. env_not_found for misspelled --env
+    let env_project = TempProject::empty(
+        r#"{"name":"json-env-not-found","version":"1.0.0","scripts":{"show":"echo ok"}}"#,
+    );
+    env_project.write_file(".env", "DB=dev\n");
+    env_project.write_file(".env.staging", "DB=staging\n");
+
+    let typo_out = lpm(&env_project)
+        .args(["run", "show", "--env", "stagng", "--json"])
+        .output()
+        .expect("run with misspelled --env");
+    assert!(!typo_out.status.success());
+    let typo_json = parse_json_output(&typo_out.stdout);
+    assert_eq!(typo_json["error_code"], "env_not_found");
+    assert_eq!(typo_json["did_you_mean"], "staging");
+    insta::assert_json_snapshot!(typo_json, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "environment `stagng` was not found (no declared `environments.stagng` in lpm.json, no `.env.stagng` file, and no stored `stagng` environment); did you mean `staging`?",
+      "error_code": "env_not_found",
+      "requested": "stagng",
+      "available": [
+        "default",
+        "staging"
+      ],
+      "did_you_mean": "staging"
+    }
+    "###);
+
+    // 2. env_not_found for missing configured file
+    env_project.write_file("lpm.json", r#"{"env":{"migrate":".env.stagng"}}"#);
+    let missing_file_out = lpm(&env_project)
+        .args(["run", "show", "--env", "migrate", "--json"])
+        .output()
+        .expect("run with missing configured env file");
+    assert!(!missing_file_out.status.success());
+    let missing_file_json = parse_json_output(&missing_file_out.stdout);
+    assert_eq!(missing_file_json["error_code"], "env_not_found");
+    assert_eq!(missing_file_json["missing_file"], ".env.stagng");
+    insta::assert_json_snapshot!(missing_file_json, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "configured environment file `.env.stagng` (from `env.migrate` in lpm.json) does not exist; did you mean `.env.staging`?",
+      "error_code": "env_not_found",
+      "requested": "migrate",
+      "available": [
+        "default",
+        "staging"
+      ],
+      "did_you_mean": ".env.staging",
+      "missing_file": ".env.stagng",
+      "config_key": "env.migrate"
+    }
+    "###);
+
+    // 3. fmt_prettier_config_conflict
+    let fmt_project = TempProject::empty(r#"{"name":"json-fmt-prettier","version":"1.0.0"}"#);
+    fmt_project.write_file(".prettierrc", "{\"semi\":false}\n");
+    let fmt_out = lpm(&fmt_project)
+        .args(["fmt", "--check", "--json"])
+        .output()
+        .expect("run lpm fmt --check --json with .prettierrc");
+    assert!(!fmt_out.status.success());
+    let fmt_json = parse_json_output(&fmt_out.stdout);
+    assert_eq!(fmt_json["error_code"], "fmt_prettier_config_conflict");
+    assert_eq!(fmt_json["prettier_config"], ".prettierrc");
+    insta::assert_json_snapshot!(fmt_json, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "found Prettier configuration `.prettierrc` and no Oxfmt configuration; `lpm fmt` uses Oxfmt and does not read Prettier config files. Create `.oxfmtrc.json` with your formatting rules or pass `--use-oxfmt-defaults` to format with Oxfmt defaults.",
+      "error_code": "fmt_prettier_config_conflict",
+      "prettier_config": ".prettierrc",
+      "suggested_actions": [
+        "Create .oxfmtrc.json with your formatting rules",
+        "Pass --use-oxfmt-defaults to format with Oxfmt defaults"
+      ]
+    }
+    "###);
+
+    // 4. env diff --json comparing .env files
+    let diff_project = TempProject::empty(r#"{"name":"json-env-diff","version":"1.0.0"}"#);
+    diff_project.write_file(".env", "API_URL=https://dev.example\nSHARED=1\n");
+    diff_project.write_file(
+        ".env.staging",
+        "API_URL=https://staging.example\nSHARED=1\nEXTRA=2\n",
+    );
+    let diff_out = lpm(&diff_project)
+        .args(["env", "diff", "default", "staging", "--json"])
+        .output()
+        .expect("run lpm env diff default staging --json");
+    assert!(diff_out.status.success());
+    let diff_json = parse_json_output(&diff_out.stdout);
+    assert_eq!(diff_json["success"], true);
+    insta::assert_json_snapshot!(diff_json, @r###"
+    {
+      "success": true,
+      "left": "default (local)",
+      "right": "staging (local)",
+      "added": [],
+      "removed": [
+        "EXTRA"
+      ],
+      "changed": [
+        "API_URL"
+      ],
+      "unchanged": 1
+    }
+    "###);
+
+    // 5. env import --json with skipped_lines
+    let import_project = TempProject::empty(r#"{"name":"json-env-import","version":"1.0.0"}"#);
+    import_project.write_file("mixed.env", "A=1\nDB_HOST: localhost\n");
+    let import_out = lpm(&import_project)
+        .args(["env", "import", "mixed.env", "--json"])
+        .output()
+        .expect("run lpm env import mixed.env --json");
+    assert!(import_out.status.success());
+    let mut import_json = parse_json_output(&import_out.stdout);
+    assert_eq!(import_json["success"], true);
+    assert_eq!(import_json["imported"], 1);
+    if import_json.get("history_id").is_some() {
+        import_json["history_id"] = serde_json::json!("<redacted>");
+    }
+    insta::assert_json_snapshot!(import_json, @r###"
+    {
+      "success": true,
+      "imported": 1,
+      "from": "mixed.env",
+      "env": "default",
+      "warnings": [
+        "line 2: skipped unreadable line (uses ':' instead of '=' (expected KEY=value))"
+      ],
+      "value_warnings": [],
+      "skipped_lines": [
+        {
+          "line": 2,
+          "reason": "uses ':' instead of '=' (expected KEY=value)"
+        }
+      ]
+    }
+    "###);
+}

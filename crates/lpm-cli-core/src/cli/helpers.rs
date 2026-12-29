@@ -380,7 +380,12 @@ fn top_level_global_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
 
 fn run_file_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--watch" | "--no-env-check" | "--no-verify-deps" | "--plain-node" | "--no-augment"
+        "--watch"
+        | "--no-env-check"
+        | "--allow-missing-env"
+        | "--no-verify-deps"
+        | "--plain-node"
+        | "--no-augment"
         | "--scrub-env" => Some(1),
         "--env" => Some(2),
         value if value.starts_with("--env=") => Some(1),
@@ -390,18 +395,63 @@ fn run_file_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
 
 fn exec_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--no-env-check" | "--no-verify-deps" | "--scrub-env" => Some(1),
+        "--no-env-check" | "--allow-missing-env" | "--no-verify-deps" | "--scrub-env" => Some(1),
         "--env" => Some(2),
         value if value.starts_with("--env=") => Some(1),
         _ => None,
     }
 }
 
-fn test_or_bench_flag_width(arg: &std::ffi::OsStr, is_test: bool) -> Option<usize> {
+fn run_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
     match arg.to_str()? {
-        "--all" | "--affected" | "--fail-if-no-match" | "--no-verify-deps" | "--json"
+        "--parallel"
+        | "-p"
+        | "--no-bail"
+        | "--stream"
+        | "--all"
+        | "--fail-if-no-match"
+        | "--affected"
+        | "--no-cache"
+        | "--no-env-check"
+        | "--allow-missing-env"
+        | "--no-verify-deps"
+        | "--scrub-env"
+        | "--watch"
+        | "--json"
+        | "--verbose"
         | "--insecure" => Some(1),
-        "--scrub-env" if is_test => Some(1),
+        "--env"
+        | "--workspace-concurrency"
+        | "--filter"
+        | "--filter-prod"
+        | "--base"
+        | "--changed-files-ignore-pattern"
+        | "--test-pattern"
+        | "--registry"
+        | "--token"
+        | "--color" => Some(2),
+        value
+            if value.starts_with("--env=")
+                || value.starts_with("--workspace-concurrency=")
+                || value.starts_with("--filter=")
+                || value.starts_with("--filter-prod=")
+                || value.starts_with("--base=")
+                || value.starts_with("--changed-files-ignore-pattern=")
+                || value.starts_with("--test-pattern=")
+                || value.starts_with("--registry=")
+                || value.starts_with("--token=")
+                || value.starts_with("--color=") =>
+        {
+            Some(1)
+        }
+        _ => None,
+    }
+}
+
+fn test_or_bench_flag_width(arg: &std::ffi::OsStr) -> Option<usize> {
+    match arg.to_str()? {
+        "--all" | "--affected" | "--fail-if-no-match" | "--no-verify-deps" | "--scrub-env"
+        | "--json" | "--insecure" => Some(1),
         "--filter"
         | "--filter-prod"
         | "--base"
@@ -447,6 +497,38 @@ fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsSt
         };
         let mut cursor = index + 1;
         match subcommand {
+            "run" => {
+                let mut script_count = 0usize;
+                while cursor < args.len() {
+                    let token = args[cursor].as_os_str();
+                    if token == std::ffi::OsStr::new("--")
+                        || matches!(token.to_str(), Some("-h" | "--help"))
+                    {
+                        return;
+                    }
+                    let known_width =
+                        run_flag_width(token).or_else(|| top_level_global_flag_width(token));
+                    if let Some(skip) = known_width {
+                        if skip == 2
+                            && (cursor + 1 >= args.len()
+                                || args[cursor + 1].as_os_str() == std::ffi::OsStr::new("--"))
+                        {
+                            return;
+                        }
+                        cursor += skip;
+                        continue;
+                    }
+                    if token.to_str().is_some_and(|s| s.starts_with('-')) {
+                        if script_count == 1 {
+                            args.insert(cursor, std::ffi::OsString::from("--"));
+                        }
+                        return;
+                    }
+                    script_count += 1;
+                    cursor += 1;
+                }
+                return;
+            }
             "exec" => {
                 while cursor < args.len() {
                     let token = args[cursor].as_os_str();
@@ -516,7 +598,6 @@ fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsSt
                 return;
             }
             "test" | "bench" => {
-                let is_test = subcommand == "test";
                 while cursor < args.len() {
                     let token = args[cursor].as_os_str();
                     if token == std::ffi::OsStr::new("--")
@@ -524,7 +605,7 @@ fn insert_passthrough_separator_for_child_commands(args: &mut Vec<std::ffi::OsSt
                     {
                         return;
                     }
-                    if let Some(skip) = test_or_bench_flag_width(token, is_test) {
+                    if let Some(skip) = test_or_bench_flag_width(token) {
                         cursor += skip;
                         continue;
                     }
@@ -2498,6 +2579,143 @@ mod tests {
                 assert_eq!(args.args, vec!["src/a.js", "--out-dir", "--", "--json"]);
             }
             _ => panic!("expected Bundle command"),
+        }
+    }
+
+    #[test]
+    fn run_forwards_unknown_flags_after_single_script_while_keeping_known_lpm_flags() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        let qwik = parse(&["lpm", "run", "build.types", "--pretty"]);
+        match qwik.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.scripts, vec!["build.types"]);
+                assert_eq!(args.args, vec!["--pretty"]);
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        let mixed = parse(&[
+            "lpm",
+            "run",
+            "build",
+            "--env",
+            "production",
+            "--no-cache",
+            "--pretty",
+            "--env",
+            "script-env",
+        ]);
+        match mixed.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.scripts, vec!["build"]);
+                assert_eq!(args.env.as_deref(), Some("production"));
+                assert!(args.no_cache);
+                assert_eq!(args.args, vec!["--pretty", "--env", "script-env"]);
+            }
+            _ => panic!("expected Run command"),
+        }
+    }
+
+    #[test]
+    fn run_keeps_unknown_flags_before_script_as_usage_errors() {
+        use clap::Parser;
+
+        let argv = args_for_cli_parse(
+            ["lpm", "run", "--pretty", "build"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        let err = super::super::args::Cli::try_parse_from(argv)
+            .err()
+            .expect("unknown flag before script must remain a usage error");
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn run_multiple_scripts_still_require_double_dash_for_extra_flags() {
+        use clap::Parser;
+
+        let argv = args_for_cli_parse(
+            ["lpm", "run", "lint", "test", "--pretty"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        assert!(
+            super::super::args::Cli::try_parse_from(argv).is_err(),
+            "multiple script names must still require explicit -- before script flags"
+        );
+    }
+
+    #[test]
+    fn bench_keeps_scrub_env_as_lpm_flag_instead_of_forwarding_to_runner() {
+        use clap::Parser;
+
+        let argv = args_for_cli_parse(
+            ["lpm", "bench", "--scrub-env", "--all"]
+                .into_iter()
+                .map(std::ffi::OsString::from),
+        );
+        let cli = super::super::args::Cli::try_parse_from(argv).expect("bench args should parse");
+        match cli.command {
+            Some(Commands::Bench(args)) => {
+                assert!(args.scrub_env, "--scrub-env must be parsed by lpm bench");
+                assert!(args.all, "--all after --scrub-env must stay an lpm flag");
+                assert!(args.args.is_empty(), "flags must not leak to bench runner");
+            }
+            _ => panic!("expected Bench command"),
+        }
+    }
+
+    #[test]
+    fn run_recognizes_global_version_flags_before_first_unknown_flag() {
+        use clap::Parser;
+
+        let parse = |raw: &[&str]| {
+            let argv = args_for_cli_parse(raw.iter().map(std::ffi::OsString::from));
+            super::super::args::Cli::try_parse_from(argv).expect("args should parse")
+        };
+
+        for raw in [
+            &["lpm", "run", "-v", "build"][..],
+            &["lpm", "run", "-V", "build"][..],
+            &["lpm", "run", "build", "-v"][..],
+            &["lpm", "run", "build", "-V"][..],
+        ] {
+            let parsed = parse(raw);
+            assert!(parsed.version_flag, "{raw:?} must set global version_flag");
+            match parsed.command {
+                Some(Commands::Run(args)) => {
+                    assert_eq!(args.scripts, vec!["build"]);
+                    assert!(args.args.is_empty());
+                }
+                _ => panic!("expected Run command for {raw:?}"),
+            }
+        }
+
+        let after_unknown = parse(&["lpm", "run", "build", "--pretty", "-v", "-V"]);
+        assert!(!after_unknown.version_flag);
+        match after_unknown.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.scripts, vec!["build"]);
+                assert_eq!(args.args, vec!["--pretty", "-v", "-V"]);
+            }
+            _ => panic!("expected Run command"),
+        }
+
+        let after_sep = parse(&["lpm", "run", "build", "--", "-v", "-V"]);
+        assert!(!after_sep.version_flag);
+        match after_sep.command {
+            Some(Commands::Run(args)) => {
+                assert_eq!(args.scripts, vec!["build"]);
+                assert_eq!(args.args, vec!["-v", "-V"]);
+            }
+            _ => panic!("expected Run command"),
         }
     }
 }
