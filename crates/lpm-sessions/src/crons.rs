@@ -560,7 +560,7 @@ fn open_cron_log_strict(
     Ok((file, path))
 }
 
-fn trim_partial_utf8_and_first_line(bytes: &[u8]) -> &[u8] {
+pub(crate) fn trim_partial_utf8_and_first_line(bytes: &[u8]) -> &[u8] {
     let mut start = 0usize;
     while start < bytes.len() && start < 4 && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
         start += 1;
@@ -574,7 +574,7 @@ fn trim_partial_utf8_and_first_line(bytes: &[u8]) -> &[u8] {
     tail
 }
 
-fn sanitize_multiline_log(raw: &str, max_chars: usize) -> String {
+pub(crate) fn sanitize_multiline_log(raw: &str, max_chars: usize) -> String {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
     let stripped = lpm_common::sanitize_terminal_multiline(&normalized);
     let mut out = String::with_capacity(stripped.len());

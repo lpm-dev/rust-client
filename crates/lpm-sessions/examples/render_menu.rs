@@ -32,6 +32,8 @@ fn main() {
         service: None,
         services: Vec::new(),
         script: None,
+        is_passive_script: false,
+        worktree_root: None,
         state: SessionState::Ready,
         readiness: Some(ReadinessEvidence::Listener),
         started_at_ms: Some(now - 42 * 60_000),
@@ -51,6 +53,11 @@ fn main() {
         lan: None,
         tunnel: None,
         cache: None,
+        log_file: None,
+        lpm_pid: std::process::id(),
+        lpm_identity: None,
+        local_origin: true,
+        shared_controller_sessions: 1,
     };
     let mut main = session("a1", "storefront", "main", "shop", 9443);
     main.cache = Some(CacheBadge::Remote {

@@ -164,6 +164,11 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
+            lpm_pid: 0,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         };
         Snapshot {
             sessions: vec![session; sessions],
@@ -285,6 +290,7 @@ mod tests {
                 },
                 stopped_at_ms,
                 exit_code: Some(0),
+                log_file: None,
             });
             snap
         };

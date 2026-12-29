@@ -3,9 +3,9 @@
 
 use crate::private_dir::ensure_private_directory;
 use lpm_common::LpmRoot;
-use lpm_runner::dev_session::RelaunchSpec;
+use lpm_runner::dev_session::{RelaunchSpec, SESSION_LOG_FILE_ENV, is_safe_session_log_filename};
 use std::ffi::{CString, OsString};
-use std::io::Read as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::unix::fs::OpenOptionsExt as _;
@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_IDENTIFIER_LEN: usize = 128;
 const MAX_RELAUNCH_LOG_FILES: usize = 20;
+const MAX_SESSION_LOG_READ_BYTES: u64 = 64 * 1024;
 const LOGIN_PATH_TIMEOUT: Duration = Duration::from_secs(2);
 const LOGIN_PATH_RESOLVED_TTL: Duration = Duration::from_secs(300);
 const LOGIN_PATH_RETRY_COOLDOWN: Duration = Duration::from_secs(60);
@@ -52,6 +53,13 @@ pub enum RelaunchSpawnOutcome {
     /// The child exited cleanly during the early probe window (`on_exit` is
     /// not invoked).
     ExitedCleanly { log_path: Option<PathBuf> },
+    /// The child exited with a failure status during the early probe window
+    /// (`on_exit` is not invoked), preserving any captured log file path.
+    FailedImmediate {
+        exit_code: Option<i32>,
+        log_path: Option<PathBuf>,
+        message: String,
+    },
 }
 
 /// Validates that a typed [`RelaunchSpec`] contains safe, non-flag identifiers
@@ -361,6 +369,12 @@ pub fn spawn_session_detached(
         .map_err(|error| format!("Could not locate the lpm executable: {error}"))?;
     let effective_path = resolve_relaunch_path_for_spec(spec);
     let (stdout_cfg, stderr_cfg, log_path) = open_relaunch_log_stdio(root);
+    let log_file_name = log_path
+        .as_deref()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|name| is_safe_session_log_filename(name))
+        .map(str::to_owned);
     let raw_dir_fd = dir_fd.as_raw_fd();
 
     let mut command = Command::new(&exe);
@@ -374,6 +388,11 @@ pub fn spawn_session_detached(
         .stdin(Stdio::null())
         .stdout(stdout_cfg)
         .stderr(stderr_cfg);
+    if let Some(ref name) = log_file_name {
+        command.env(SESSION_LOG_FILE_ENV, name);
+    } else {
+        command.env_remove(SESSION_LOG_FILE_ENV);
+    }
 
     // SAFETY: `setsid()` and `fchdir()` are async-signal-safe. `dir_fd` stays
     // open in the parent until after `command.spawn()` returns, and `O_CLOEXEC`
@@ -408,9 +427,14 @@ pub fn spawn_session_detached(
             .and_then(|n| n.to_str())
             .map(|name| format!(" (see sessions/logs/{name})"))
             .unwrap_or_default();
-        return Err(match code {
+        let message = match code {
             Some(code) => format!("Session exited immediately with code {code}{suffix}."),
             None => format!("Session exited immediately{suffix}."),
+        };
+        return Ok(RelaunchSpawnOutcome::FailedImmediate {
+            exit_code: code,
+            log_path,
+            message,
         });
     }
 
@@ -433,7 +457,7 @@ fn open_relaunch_log_stdio(root: &LpmRoot) -> (Stdio, Stdio, Option<PathBuf>) {
     if ensure_private_directory(&logs_dir).is_err() {
         return (Stdio::null(), Stdio::null(), None);
     }
-    prune_old_logs(&logs_dir);
+    prune_old_logs(root, &logs_dir);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -449,10 +473,16 @@ fn open_relaunch_log_stdio(root: &LpmRoot) -> (Stdio, Stdio, Option<PathBuf>) {
     }
 }
 
-fn prune_old_logs(logs_dir: &Path) {
+fn prune_old_logs(root: &LpmRoot, logs_dir: &Path) {
+    const MIN_UNPROTECTED_LOGS: usize = 4;
+
     let Ok(entries) = std::fs::read_dir(logs_dir) else {
         return;
     };
+    let Some(protected) = lpm_runner::dev_session::active_session_log_files(root) else {
+        return;
+    };
+    let mut protected_present = 0usize;
     let mut files: Vec<(SystemTime, PathBuf)> = entries
         .flatten()
         .filter_map(|entry| {
@@ -465,17 +495,195 @@ fn prune_old_logs(logs_dir: &Path) {
             if !meta.is_file() {
                 return None;
             }
+            if protected.contains(name_str) {
+                protected_present += 1;
+                return None;
+            }
             let modified = meta.modified().unwrap_or(UNIX_EPOCH);
             Some((modified, entry.path()))
         })
         .collect();
-    if files.len() < MAX_RELAUNCH_LOG_FILES {
+    // Always keep at least a small floor of recent unprotected logs so a newly
+    // spawned relaunch that hasn't published its session record yet is never pruned.
+    let unprotected_limit = MAX_RELAUNCH_LOG_FILES
+        .saturating_sub(protected_present)
+        .max(MIN_UNPROTECTED_LOGS);
+    if files.len() < unprotected_limit {
         return;
     }
     files.sort_by_key(|a| std::cmp::Reverse(a.0));
-    for (_, path) in files.into_iter().skip(MAX_RELAUNCH_LOG_FILES - 1) {
+    for (_, path) in files.into_iter().skip(unprotected_limit.saturating_sub(1)) {
         let _ = std::fs::remove_file(path);
     }
+}
+
+fn open_session_log_strict(
+    root: &LpmRoot,
+    log_file: &str,
+) -> Result<(std::fs::File, PathBuf), String> {
+    if !is_safe_session_log_filename(log_file) {
+        return Err("Invalid session log path.".to_string());
+    }
+
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+
+    let verify_owned_dir = |fd: RawFd| -> Result<(), String> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `fd` is an open file descriptor and `st` is writable.
+        if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+            return Err("Could not verify session logs directory.".to_string());
+        }
+        // SAFETY: `fstat` succeeded and initialized `st`.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+            return Err("Invalid session log path.".to_string());
+        }
+        if st.st_uid != euid {
+            return Err("Refusing to read a session log owned by another user.".to_string());
+        }
+        Ok(())
+    };
+
+    let open_dir_at = |dirfd: RawFd, name: &str| -> Result<OwnedFd, std::io::Error> {
+        let c_name = CString::new(name).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path component")
+        })?;
+        let flags = libc::O_RDONLY
+            | libc::O_DIRECTORY
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC;
+        // SAFETY: `c_name` is a valid NUL-terminated string and `dirfd` is an open directory fd.
+        let fd = unsafe { libc::openat(dirfd, c_name.as_ptr(), flags) };
+        if fd < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            // SAFETY: `fd` is a newly opened descriptor exclusively owned here.
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+        }
+    };
+
+    let map_step_err = |error: std::io::Error| -> String {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "The log file for this session is no longer on disk.".to_string()
+        } else if error.raw_os_error() == Some(libc::ELOOP)
+            || error.raw_os_error() == Some(libc::ENOTDIR)
+        {
+            "Invalid session log path.".to_string()
+        } else {
+            format!("Could not read session log: {error}")
+        }
+    };
+
+    let root_c = CString::new(root.root().as_os_str().as_bytes())
+        .map_err(|_| "Invalid LPM home path.".to_string())?;
+    // SAFETY: `root_c` is a valid NUL-terminated path string.
+    let root_raw = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_raw < 0 {
+        return Err("The log file for this session is no longer on disk.".to_string());
+    }
+    // SAFETY: `root_raw` is a newly opened descriptor exclusively owned here.
+    let root_fd = unsafe { OwnedFd::from_raw_fd(root_raw) };
+
+    let sessions_fd = open_dir_at(root_fd.as_raw_fd(), "sessions").map_err(map_step_err)?;
+    verify_owned_dir(sessions_fd.as_raw_fd())?;
+    let logs_fd = open_dir_at(sessions_fd.as_raw_fd(), "logs").map_err(map_step_err)?;
+    verify_owned_dir(logs_fd.as_raw_fd())?;
+
+    let c_leaf = CString::new(log_file).map_err(|_| "Invalid session log path.".to_string())?;
+    // SAFETY: `logs_fd` was verified step-by-step without symlinks.
+    let file_raw = unsafe {
+        libc::openat(
+            logs_fd.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if file_raw < 0 {
+        return Err(map_step_err(std::io::Error::last_os_error()));
+    }
+    // SAFETY: `file_raw` is a newly opened descriptor exclusively owned by `File`.
+    let file = unsafe { std::fs::File::from_raw_fd(file_raw) };
+
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `file` is open and `st` is writable.
+    if unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return Err("Could not verify session log file.".to_string());
+    }
+    // SAFETY: `fstat` succeeded and initialized `st`.
+    let st = unsafe { st.assume_init() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err("Session log path is not a regular file.".to_string());
+    }
+    if st.st_uid != euid {
+        return Err("Refusing to read a session log owned by another user.".to_string());
+    }
+
+    let verified_path = root.sessions_dir().join("logs").join(log_file);
+    Ok((file, verified_path))
+}
+
+/// Safely reads up to the final 64 KiB of a detached session relaunch log
+/// using descriptor-relative `openat` with `O_NOFOLLOW` across
+/// `sessions` -> `logs` -> `<log_file>`, stripping ANSI and bidi controls.
+pub fn read_session_log_content(
+    root: &LpmRoot,
+    log_file: &str,
+) -> Result<(String, PathBuf), String> {
+    let (mut file, verified_path) = open_session_log_strict(root, log_file)?;
+    let meta = file
+        .metadata()
+        .map_err(|error| format!("Could not read session log: {error}"))?;
+    if !meta.is_file() {
+        return Err("Session log path is not a regular file.".to_string());
+    }
+
+    let total_len = meta.len();
+    let mut truncated_head = total_len > MAX_SESSION_LOG_READ_BYTES;
+    if truncated_head {
+        let _ = file.seek(SeekFrom::Start(total_len - MAX_SESSION_LOG_READ_BYTES));
+    }
+    let mut bytes = Vec::with_capacity(total_len.min(MAX_SESSION_LOG_READ_BYTES) as usize);
+    (&mut file)
+        .take(MAX_SESSION_LOG_READ_BYTES)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read session log: {error}"))?;
+    if bytes.is_empty() && truncated_head {
+        truncated_head = false;
+        let _ = file.seek(SeekFrom::Start(0));
+        (&mut file)
+            .take(MAX_SESSION_LOG_READ_BYTES)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("Could not read session log: {error}"))?;
+    }
+
+    let slice = if truncated_head {
+        crate::crons::trim_partial_utf8_and_first_line(&bytes)
+    } else {
+        &bytes[..]
+    };
+    let raw = String::from_utf8_lossy(slice);
+    let mut cleaned = crate::crons::sanitize_multiline_log(&raw, 12_000);
+    if cleaned.trim().is_empty() {
+        return Ok(("(No output captured yet.)".to_string(), verified_path));
+    }
+    if truncated_head && !cleaned.starts_with("…\n") {
+        cleaned = format!("…\n{cleaned}");
+    }
+    Ok((cleaned, verified_path))
+}
+
+/// Verifies that `sessions/logs/<log_file>` is a non-symlink regular file
+/// owned by the current user before revealing it in Finder.
+pub fn verify_session_log_for_reveal(root: &LpmRoot, log_file: &str) -> Result<PathBuf, String> {
+    let (_file, path) = open_session_log_strict(root, log_file)?;
+    Ok(path)
 }
 
 fn sanitized_captured_path(raw: &str) -> Option<String> {
@@ -1086,16 +1294,70 @@ mod tests {
     fn open_relaunch_log_stdio_creates_owner_only_files_and_prunes_oldest() {
         let dir = tempfile::tempdir().unwrap();
         let root = LpmRoot::from_dir(dir.path().join("home"));
+        let project = dir.path().join("live-app");
+        std::fs::create_dir_all(&project).unwrap();
+
+        let (_out, _err, protected_path) = open_relaunch_log_stdio(&root);
+        let protected_path = protected_path.expect("protected log file");
+        let protected_name = protected_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap()
+            .to_string();
+
+        let identity = lpm_runner::dev_session::DevLaunchIdentity::new();
+        let mut launch = identity.next(lpm_runner::dev_session::DevLaunchDetails::new(
+            lpm_runner::dev_session::ReadinessEvidence::Listener,
+        ));
+        launch.log_file = Some(protected_name);
+        let mut lease = lpm_runner::dev_session::PreparedDevSession::prepare_in(
+            &root,
+            lpm_runner::dev_session::DevSessionEndpoint {
+                project_dir: &project,
+                target: lpm_common::LocalTarget::loopback(lpm_common::LocalScheme::Http, 4321),
+                owner_pid: None,
+                owner_identity: None,
+                service: None,
+                https_active: false,
+            },
+            Some(launch),
+        )
+        .unwrap()
+        .commit()
+        .unwrap();
+
         for _ in 0..23 {
             let (_out, _err, path) = open_relaunch_log_stdio(&root);
             let path = path.expect("log file should be created");
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        assert!(
+            protected_path.exists(),
+            "log referenced by a live session must never be pruned"
+        );
         let count = std::fs::read_dir(root.sessions_dir().join("logs"))
             .unwrap()
             .count();
         assert!(count <= MAX_RELAUNCH_LOG_FILES);
+        lease.suppress_recent_history();
+
+        // When a corrupt published session record makes the protection scan incomplete,
+        // `prune_old_logs` must skip deletion so no live log can be removed.
+        let corrupt = root.dev_sessions_dir().join("corrupt.json");
+        std::fs::write(&corrupt, b"not-json").unwrap();
+        let before = std::fs::read_dir(root.sessions_dir().join("logs"))
+            .unwrap()
+            .count();
+        for _ in 0..3 {
+            let (_out, _err, path) = open_relaunch_log_stdio(&root);
+            assert!(path.is_some());
+        }
+        let after = std::fs::read_dir(root.sessions_dir().join("logs"))
+            .unwrap()
+            .count();
+        assert_eq!(after, before + 3);
+        let _ = std::fs::remove_file(&corrupt);
     }
 
     #[test]
@@ -1163,5 +1425,94 @@ mod tests {
         assert!(is_allowed_login_shell(Path::new("/bin/sh")));
         assert!(!is_allowed_login_shell(Path::new("sh")));
         assert!(!is_allowed_login_shell(Path::new("/usr/bin/env")));
+    }
+
+    #[test]
+    fn read_session_log_content_reads_regular_log_sanitizes_ansi_and_tails_large_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        let logs_dir = root.sessions_dir().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let empty_name = "relaunch-1798488384-00000001.log";
+        std::fs::write(logs_dir.join(empty_name), "").unwrap();
+        let (empty_text, verified) = read_session_log_content(&root, empty_name).unwrap();
+        assert_eq!(empty_text, "(No output captured yet.)");
+        assert_eq!(verified, logs_dir.join(empty_name));
+        assert_eq!(
+            verify_session_log_for_reveal(&root, empty_name).unwrap(),
+            verified
+        );
+
+        let ansi_name = "relaunch-1798488384-00000002.log";
+        std::fs::write(
+            logs_dir.join(ansi_name),
+            "\x1b[32mready\x1b[0m on \u{202e}localhost:3000\r\nline 2\n",
+        )
+        .unwrap();
+        let (cleaned, _) = read_session_log_content(&root, ansi_name).unwrap();
+        assert!(!cleaned.contains('\x1b'));
+        assert!(!cleaned.contains('\u{202e}'));
+        assert!(!cleaned.contains('\r'));
+        assert!(cleaned.contains("ready on "));
+        assert!(cleaned.contains("localhost:3000\nline 2\n"));
+
+        let large_name = "relaunch-1798488384-00000003.log";
+        let mut large = String::new();
+        for i in 0..4_000 {
+            large.push_str(&format!("line {i:04} — café server log\n"));
+        }
+        assert!(large.len() as u64 > MAX_SESSION_LOG_READ_BYTES);
+        std::fs::write(logs_dir.join(large_name), &large).unwrap();
+        let (tailed, _) = read_session_log_content(&root, large_name).unwrap();
+        assert!(tailed.starts_with("…\n"));
+        assert!(tailed.contains("line 3999 — café server log"));
+    }
+
+    #[test]
+    fn read_session_log_content_rejects_traversal_symlinks_and_fifos() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path().join("home"));
+        let logs_dir = root.sessions_dir().join("logs");
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let outside = dir.path().join("outside-secret.log");
+        std::fs::write(&outside, "secret").unwrap();
+
+        for bad in [
+            "../outside-secret.log",
+            "other.log",
+            "relaunch-../outside.log",
+            "relaunch-foo/bar.log",
+        ] {
+            assert!(read_session_log_content(&root, bad).is_err(), "{bad}");
+            assert!(verify_session_log_for_reveal(&root, bad).is_err(), "{bad}");
+        }
+
+        // Leaf symlink must be rejected.
+        let leaf_link_name = "relaunch-1798488384-deadbeef.log";
+        std::os::unix::fs::symlink(&outside, logs_dir.join(leaf_link_name)).unwrap();
+        assert!(read_session_log_content(&root, leaf_link_name).is_err());
+        assert!(verify_session_log_for_reveal(&root, leaf_link_name).is_err());
+        std::fs::remove_file(logs_dir.join(leaf_link_name)).unwrap();
+
+        // FIFO must be rejected without blocking.
+        let fifo_name = "relaunch-1798488384-f1f00001.log";
+        let fifo_c = CString::new(logs_dir.join(fifo_name).as_os_str().as_bytes()).unwrap();
+        // SAFETY: `fifo_c` is NUL-terminated inside our temp dir.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert!(read_session_log_content(&root, fifo_name).is_err());
+        assert!(verify_session_log_for_reveal(&root, fifo_name).is_err());
+        std::fs::remove_file(logs_dir.join(fifo_name)).unwrap();
+
+        // Symlinked `logs` directory must be rejected.
+        let alt_logs = dir.path().join("alt-logs");
+        std::fs::create_dir_all(&alt_logs).unwrap();
+        let valid_name = "relaunch-1798488384-cafebabe.log";
+        std::fs::write(alt_logs.join(valid_name), "hi").unwrap();
+        std::fs::remove_dir_all(&logs_dir).unwrap();
+        std::os::unix::fs::symlink(&alt_logs, &logs_dir).unwrap();
+        assert!(read_session_log_content(&root, valid_name).is_err());
+        assert!(verify_session_log_for_reveal(&root, valid_name).is_err());
     }
 }

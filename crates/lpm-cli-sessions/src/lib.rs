@@ -1422,6 +1422,11 @@ mod tests {
             lan: None,
             tunnel: None,
             cache: None,
+            log_file: None,
+            lpm_pid: 10,
+            lpm_identity: None,
+            local_origin: true,
+            shared_controller_sessions: 1,
         }
     }
 

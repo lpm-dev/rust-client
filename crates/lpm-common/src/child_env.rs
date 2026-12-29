@@ -86,8 +86,13 @@ const PROJECT_COMMAND_LOADER_HOOKS: &[&str] = &["LD_PRELOAD", "LD_AUDIT", "DYLD_
 
 pub const LPM_PM_SWITCHED_ENV: &str = "LPM_PM_SWITCHED";
 
-const STRIPPED_INHERITED_INTERNAL_MARKERS: &[&str] =
-    &["LPM_INTERNAL_NESTED_PM_TRANSLATED", LPM_PM_SWITCHED_ENV];
+pub const LPM_SESSION_LOG_FILE_ENV: &str = "LPM_SESSION_LOG_FILE";
+
+const STRIPPED_INHERITED_INTERNAL_MARKERS: &[&str] = &[
+    "LPM_INTERNAL_NESTED_PM_TRANSLATED",
+    LPM_PM_SWITCHED_ENV,
+    LPM_SESSION_LOG_FILE_ENV,
+];
 
 const STRIPPED_INHERITED_ENV_SUFFIXES: &[&str] = &[
     "_SECRET",
@@ -707,5 +712,17 @@ mod policy_tests {
                 "--disable-warning=ExperimentalWarning --max-old-space-size=1234".to_string()
             )
         );
+    }
+
+    #[test]
+    fn session_log_file_env_is_stripped_under_both_child_env_policies() {
+        assert!(inherited_env_is_stripped_with_policy(
+            LPM_SESSION_LOG_FILE_ENV,
+            ChildEnvPolicy::ProjectCommand
+        ));
+        assert!(inherited_env_is_stripped_with_policy(
+            LPM_SESSION_LOG_FILE_ENV,
+            ChildEnvPolicy::StrictScrub
+        ));
     }
 }
