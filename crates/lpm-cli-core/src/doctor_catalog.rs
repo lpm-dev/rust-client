@@ -969,10 +969,10 @@ pub static LPM_JSON_SCHEMA_WARNINGS: CheckEntry = CheckEntry {
     name: "lpm.json",
     category: Category::LpmJson,
     tier: Tier::Fast,
-    description: "`lpm.json` parsed but contained unknown or off-schema fields.",
-    when_fires: "Validator surfaced warnings — typo, removed field, or undocumented key.",
+    description: "`lpm.json` contained unknown keys or off-schema fields.",
+    when_fires: "Validator surfaced unknown keys (error) or off-schema warnings.",
     remediation: "Inspect the listed fields and align with the documented schema.",
-    possible_severities: &[Severity::Warn],
+    possible_severities: &[Severity::Warn, Severity::Fail],
     auto_fix: None,
 };
 

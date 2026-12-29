@@ -320,8 +320,10 @@ fn build_single_package_context(project_dir: &Path) -> Result<WorkspaceContextRe
     let pkg = lpm_workspace::read_package_json(&pkg_path).map_err(|error| {
         LpmError::PackageJson(format!("failed to read {}: {error}", pkg_path.display()))
     })?;
-    let lpm_json = lpm_runner::lpm_json::read_lpm_json(project_dir)
-        .map_err(|error| LpmError::Task(format!("failed to read lpm.json: {error}")))?;
+    let lpm_json =
+        lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(project_dir, |error| {
+            LpmError::Task(format!("failed to read lpm.json: {error}"))
+        })?;
 
     let mut scripts: Vec<String> = pkg.scripts.keys().cloned().collect();
     scripts.sort();
@@ -384,8 +386,10 @@ fn build_workspace_context(
     workspace: &lpm_workspace::Workspace,
 ) -> Result<WorkspaceContextReport, LpmError> {
     let graph = WorkspaceGraph::from_workspace(workspace);
-    let root_lpm_json = lpm_runner::lpm_json::read_lpm_json(&workspace.root)
-        .map_err(|error| LpmError::Task(format!("failed to read root lpm.json: {error}")))?;
+    let root_lpm_json =
+        lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(&workspace.root, |error| {
+            LpmError::Task(format!("failed to read root lpm.json: {error}"))
+        })?;
     let mut root_tasks: Vec<String> = root_lpm_json
         .as_ref()
         .map(|cfg| cfg.tasks.keys().cloned().collect())
@@ -417,12 +421,13 @@ fn build_workspace_context(
         let mut scripts: Vec<String> = member.package.scripts.keys().cloned().collect();
         scripts.sort();
 
-        let member_lpm_json = lpm_runner::lpm_json::read_lpm_json(&member.path).map_err(|err| {
-            LpmError::Task(format!(
-                "failed to read {}: {err}",
-                member.path.join("lpm.json").display()
-            ))
-        })?;
+        let member_lpm_json =
+            lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(&member.path, |err| {
+                LpmError::Task(format!(
+                    "failed to read {}: {err}",
+                    member.path.join("lpm.json").display()
+                ))
+            })?;
         let effective_lpm_json = match root_lpm_json.as_ref() {
             Some(root_cfg) if !lpm_workspace::is_same_directory(&workspace.root, &member.path) => {
                 lpm_runner::lpm_json::inherit_workspace_root_tasks(

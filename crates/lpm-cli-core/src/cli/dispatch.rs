@@ -4743,8 +4743,7 @@ async fn async_main(
             )?;
             crate::workspace_focus::check_project_dir_within_focus(&cwd)?;
             commands::env::links::ensure_folder_linked(&cwd, cli.json)?;
-            let lpm_config = lpm_runner::lpm_json::read_lpm_json(&cwd)
-                .map_err(lpm_common::LpmError::Task)?;
+            let lpm_config = lpm_runner::lpm_json::read_lpm_json_for_task(&cwd)?;
             let runtime_spec = |runtime| {
                 lpm_config
                     .as_ref()

@@ -8,7 +8,8 @@
 //! - Node.js version
 
 use crate::package_files::{
-    TaskInputs, is_dotenv_file, may_hold_secrets, package_files, root_dotenv_files,
+    TaskInputs, is_dotenv_file, is_state_directory, is_tool_residue, may_hold_secrets,
+    package_files, package_source_files, root_dotenv_files,
 };
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 use cap_fs_ext::DirExt;
@@ -60,6 +61,8 @@ pub struct FilesystemValidation {
     root: PathBuf,
     fixed_names: &'static [&'static str],
     inputs: TaskInputs,
+    workspace_shared_configs: bool,
+    local_dep_names: Vec<String>,
     fingerprint: [u8; 32],
 }
 
@@ -67,10 +70,13 @@ impl FilesystemValidation {
     /// Whether nothing wrote the files since. One written with the contents it
     /// had counts as changed: a task may have read it in between.
     pub fn is_unchanged(&self) -> Result<bool, LpmError> {
-        Ok(
-            compute_validation_fingerprint(&self.root, self.fixed_names, &self.inputs)?
-                == self.fingerprint,
-        )
+        Ok(compute_validation_fingerprint_canonical(
+            &self.root,
+            self.fixed_names,
+            &self.inputs,
+            self.workspace_shared_configs,
+            &self.local_dep_names,
+        )? == self.fingerprint)
     }
 
     /// The first file of the package, in path order, changed at or after
@@ -109,16 +115,14 @@ impl FilesystemValidation {
         }
         let mut first: Option<PathBuf> = None;
         for pattern in &self.inputs.globs {
-            for expanded in expand_glob(pattern) {
-                for_each_cache_glob_match(&self.root, &expanded, |relative| {
-                    if outputs.contains(&relative)
-                        && first.as_ref().is_none_or(|current| relative < *current)
-                    {
-                        first = Some(relative);
-                    }
-                    Ok(())
-                })?;
-            }
+            for_each_input_pattern_match(&self.root, pattern, |relative| {
+                if outputs.contains(&relative)
+                    && first.as_ref().is_none_or(|current| relative < *current)
+                {
+                    first = Some(relative);
+                }
+                Ok(())
+            })?;
         }
         Ok(first)
     }
@@ -139,6 +143,8 @@ pub struct CacheKeySnapshot {
     pub may_change_unseen: bool,
     /// Package-relative `.env` files covered by the key.
     pub dotenv_files: Vec<PathBuf>,
+    /// Explicit `inputs` patterns that matched zero files.
+    pub unmatched_input_globs: Vec<String>,
 }
 
 /// The names of a package's `.env` files and a digest of each one's contents.
@@ -284,11 +290,13 @@ pub fn compute_cache_key_snapshot_with_workspace_contract(
     package_json: &str,
     dotenv_digest: DotenvDigest<'_>,
 ) -> Result<CacheKeySnapshot, LpmError> {
+    let local_dep_names = local_dependency_names_from_package_json_str(package_json);
     for _ in 0..3 {
         let (before, mut captured) =
-            capture_cache_input_validation_with_entries(project_dir, inputs)?;
+            capture_cache_input_validation_with_entries(project_dir, inputs, &local_dep_names)?;
         let has_private_dotenv_files = captured.has_private_dotenv_files;
         let may_change_unseen = captured.may_change_unseen;
+        let unmatched_input_globs = std::mem::take(&mut captured.unmatched_input_globs);
         let Some(key) = compute_cache_key_inner(
             workspace_contract,
             dependency_identities,
@@ -310,6 +318,7 @@ pub fn compute_cache_key_snapshot_with_workspace_contract(
             has_private_dotenv_files,
             may_change_unseen,
             dotenv_files: captured.dotenv,
+            unmatched_input_globs,
         });
     }
     Err(LpmError::Task(
@@ -321,7 +330,7 @@ pub fn compute_cache_key_snapshot_with_workspace_contract(
 /// earlier version stored can't stand for one this version stores: an
 /// earlier entry may stand for a package whose `.env.*` files, or files outside
 /// the source folders it looked in, have changed since.
-const KEY_VERSION: &[u8] = b"cache-v13";
+const KEY_VERSION: &[u8] = b"cache-v14";
 
 #[expect(
     clippy::too_many_arguments,
@@ -451,11 +460,83 @@ pub fn compute_workspace_contract_snapshot(
     ))
 }
 
+fn is_shared_workspace_config_file(name: &str) -> bool {
+    if name.starts_with(".env") || CACHE_INPUT_FIXED_NAMES.contains(&name) {
+        return false;
+    }
+    if name == "tsconfig.json"
+        || (name.starts_with("tsconfig.") && name.ends_with(".json"))
+        || name == "jsconfig.json"
+        || (name.starts_with("jsconfig.") && name.ends_with(".json"))
+        || name.starts_with("vitest.workspace.")
+        || name.starts_with(".eslintrc")
+        || name.starts_with(".babelrc")
+        || name.starts_with(".prettierrc")
+        || name.starts_with(".oxlintrc")
+        || name.starts_with(".oxfmtrc")
+    {
+        return true;
+    }
+    if matches!(
+        name,
+        ".swcrc"
+            | ".nvmrc"
+            | ".node-version"
+            | ".tool-versions"
+            | "biome.json"
+            | "biome.jsonc"
+            | "oxlint.json"
+            | "oxfmt.json"
+            | "lpm.toml"
+            | "turbo.json"
+            | "nx.json"
+    ) {
+        return true;
+    }
+    if name.contains(".config.") {
+        return matches!(
+            Path::new(name).extension().and_then(OsStr::to_str),
+            Some("js" | "cjs" | "mjs" | "ts" | "cts" | "mts" | "json" | "yaml" | "yml")
+        );
+    }
+    false
+}
+
+fn workspace_root_shared_config_files(workspace_root: &Path) -> Result<Vec<String>, LpmError> {
+    let entries = std::fs::read_dir(workspace_root).map_err(|error| {
+        LpmError::Task(format!(
+            "failed to read workspace root {}: {error}",
+            workspace_root.display()
+        ))
+    })?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            LpmError::Task(format!(
+                "failed to read workspace root {}: {error}",
+                workspace_root.display()
+            ))
+        })?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !is_shared_workspace_config_file(name) {
+            continue;
+        }
+        if std::fs::symlink_metadata(entry.path()).is_ok_and(|meta| meta.is_file()) {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
+
 fn compute_workspace_contract_fingerprint_inner(
     workspace_root: &Path,
 ) -> Result<WorkspaceContractFingerprint, LpmError> {
     let mut hasher = Sha256::new();
-    hash_record(&mut hasher, 0, &[b"workspace-contract-v2"]);
+    hash_record(&mut hasher, 0, &[b"workspace-contract-v3"]);
     let workspace = open_project_directory(workspace_root)?;
     let mut read_buf = Vec::new();
     for name in ["package.json", "pnpm-workspace.yaml", ".yarnrc.yml"] {
@@ -481,6 +562,15 @@ fn compute_workspace_contract_fingerprint_inner(
             &workspace,
             "workspace-lockfile",
             name,
+            &mut read_buf,
+        )?;
+    }
+    for name in workspace_root_shared_config_files(workspace_root)? {
+        hash_implicit_project_file(
+            &mut hasher,
+            &workspace,
+            "workspace-shared-config",
+            &name,
             &mut read_buf,
         )?;
     }
@@ -576,17 +666,19 @@ pub fn capture_package_source_validation(
     dotenv_digest: DotenvDigest<'_>,
 ) -> Result<CacheKeySnapshot, LpmError> {
     let inputs = TaskInputs {
-        globs: vec!["**/*".to_string()],
-        package_files_except: None,
+        globs: Vec::new(),
+        package_files_except: Some(Vec::new()),
+        include_gitignored_package_files: true,
         dotenv_files: true,
         env_files: Vec::new(),
     };
+    let local_dep_names = local_dependency_names_from_root(project_dir);
     let (validation, mut captured) =
-        capture_cache_input_validation_with_entries(project_dir, &inputs)?;
+        capture_cache_input_validation_with_entries(project_dir, &inputs, &local_dep_names)?;
     let has_private_dotenv_files = captured.has_private_dotenv_files;
     let may_change_unseen = captured.may_change_unseen;
     let mut hasher = Sha256::new();
-    hash_record(&mut hasher, 0, &[b"package-source-v2"]);
+    hash_record(&mut hasher, 0, &[b"package-source-v3"]);
     if !hash_captured_inputs(
         &mut hasher,
         &validation.root,
@@ -604,6 +696,7 @@ pub fn capture_package_source_validation(
         has_private_dotenv_files,
         may_change_unseen,
         dotenv_files: captured.dotenv,
+        unmatched_input_globs: Vec::new(),
     })
 }
 
@@ -646,6 +739,131 @@ fn hash_captured_inputs(
         for (path, identity_hex) in &hashed_links {
             encode_relative_path_into(path, &mut path_buf)?;
             hash_record(hasher, 11, &[&path_buf, identity_hex]);
+        }
+    }
+    let local_dep_entries = std::mem::take(&mut captured.local_dep_entries);
+    if !local_dep_entries.is_empty() {
+        let cache_enabled = hash_cache.is_enabled();
+        let mut local_key_buf = Vec::with_capacity(64);
+        for entry in local_dep_entries {
+            match entry {
+                CapturedLocalDepEntry::Missing(dep_name) => {
+                    hash_record(hasher, 13, &[dep_name.as_bytes(), b"missing"]);
+                }
+                CapturedLocalDepEntry::RootSymlink {
+                    dep_name,
+                    target_bytes,
+                } => {
+                    hash_record(
+                        hasher,
+                        13,
+                        &[dep_name.as_bytes(), b"root-symlink", &target_bytes],
+                    );
+                }
+                CapturedLocalDepEntry::Symlink {
+                    dep_name,
+                    relative,
+                    target_bytes,
+                } => {
+                    encode_relative_path_into(&relative, &mut path_buf)?;
+                    hash_record(
+                        hasher,
+                        13,
+                        &[dep_name.as_bytes(), b"symlink", &path_buf, &target_bytes],
+                    );
+                }
+                CapturedLocalDepEntry::File {
+                    dep_name,
+                    relative,
+                    resolved,
+                } => {
+                    let read_started = std::time::SystemTime::now();
+                    let allow_cache = cache_enabled
+                        && !may_hold_secrets(&relative)
+                        && !may_hold_secrets(&resolved);
+                    let digest = if allow_cache {
+                        let pre_meta = match std::fs::metadata(&resolved) {
+                            Ok(meta) if meta.is_file() => meta,
+                            Ok(_) => continue,
+                            Err(error) if is_vanished_input_error(&error) => return Ok(false),
+                            Err(error) => {
+                                return Err(LpmError::Task(format!(
+                                    "failed to inspect local dependency file {}: {error}",
+                                    resolved.display()
+                                )));
+                            }
+                        };
+                        let pre_identity =
+                            validation_metadata_identity_bytes(&resolved, true, &pre_meta, false);
+                        local_key_buf.clear();
+                        local_key_buf.extend_from_slice(b"\0localdep\0");
+                        local_key_buf.extend_from_slice(dep_name.as_bytes());
+                        local_key_buf.push(0);
+                        local_key_buf.extend_from_slice(&os_str_bytes_ref(relative.as_os_str()));
+                        if let Some(cached) =
+                            hash_cache.lookup(&local_key_buf, pre_identity.as_slice())
+                        {
+                            cached
+                        } else {
+                            let mut file = match std::fs::File::open(&resolved) {
+                                Ok(file) => file,
+                                Err(error) if is_vanished_input_error(&error) => return Ok(false),
+                                Err(error) => {
+                                    return Err(LpmError::Task(format!(
+                                        "failed to open local dependency file {}: {error}",
+                                        resolved.display()
+                                    )));
+                                }
+                            };
+                            let file_meta = file.metadata()?;
+                            if !file_meta.is_file() {
+                                continue;
+                            }
+                            let digest = file_content_sha256_with_metadata(
+                                &mut file,
+                                &file_meta,
+                                read_started,
+                                read_buf,
+                            )?;
+                            if let Some((k, id, d)) = maybe_build_cache_update(
+                                &file,
+                                &file_meta,
+                                read_started,
+                                local_key_buf.clone(),
+                                pre_identity.to_vec(),
+                                digest,
+                            ) {
+                                hash_cache.insert_settled(k, id, d);
+                            }
+                            digest
+                        }
+                    } else {
+                        let mut file = match std::fs::File::open(&resolved) {
+                            Ok(file) => file,
+                            Err(error) if is_vanished_input_error(&error) => return Ok(false),
+                            Err(error) => {
+                                return Err(LpmError::Task(format!(
+                                    "failed to open local dependency file {}: {error}",
+                                    resolved.display()
+                                )));
+                            }
+                        };
+                        let file_meta = file.metadata()?;
+                        if !file_meta.is_file() {
+                            continue;
+                        }
+                        file_content_sha256_with_metadata(
+                            &mut file,
+                            &file_meta,
+                            read_started,
+                            read_buf,
+                        )?
+                    };
+                    let content_hex = encode_sha256_hex(&digest);
+                    encode_relative_path_into(&relative, &mut path_buf)?;
+                    hash_record(hasher, 13, &[dep_name.as_bytes(), &path_buf, &content_hex]);
+                }
+            }
         }
     }
     hash_cache.save_if_dirty();
@@ -828,6 +1046,26 @@ struct CapturedInputs {
     dotenv: Vec<PathBuf>,
     has_private_dotenv_files: bool,
     may_change_unseen: bool,
+    local_dep_entries: Vec<CapturedLocalDepEntry>,
+    unmatched_input_globs: Vec<String>,
+}
+
+enum CapturedLocalDepEntry {
+    Missing(String),
+    RootSymlink {
+        dep_name: String,
+        target_bytes: Vec<u8>,
+    },
+    Symlink {
+        dep_name: String,
+        relative: PathBuf,
+        target_bytes: Vec<u8>,
+    },
+    File {
+        dep_name: String,
+        relative: PathBuf,
+        resolved: PathBuf,
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -897,6 +1135,7 @@ struct CapturedBehindLink {
 fn capture_cache_input_validation_with_entries(
     project_dir: &Path,
     inputs: &TaskInputs,
+    local_dep_names: &[String],
 ) -> Result<(FilesystemValidation, CapturedInputs), LpmError> {
     let root = project_dir.canonicalize().map_err(|error| {
         LpmError::Task(format!(
@@ -908,6 +1147,8 @@ fn capture_cache_input_validation_with_entries(
         &root,
         CACHE_INPUT_FIXED_NAMES,
         inputs,
+        false,
+        local_dep_names,
         true,
     )?;
     Ok((
@@ -915,6 +1156,8 @@ fn capture_cache_input_validation_with_entries(
             root,
             fixed_names: CACHE_INPUT_FIXED_NAMES,
             inputs: inputs.clone(),
+            workspace_shared_configs: false,
+            local_dep_names: local_dep_names.to_vec(),
             fingerprint,
         },
         entries,
@@ -924,11 +1167,28 @@ fn capture_cache_input_validation_with_entries(
 fn capture_workspace_contract_validation(
     workspace_root: &Path,
 ) -> Result<FilesystemValidation, LpmError> {
-    capture_filesystem_validation(
-        workspace_root,
+    let root = workspace_root.canonicalize().map_err(|error| {
+        LpmError::Task(format!(
+            "failed to resolve task cache validation root {}: {error}",
+            workspace_root.display()
+        ))
+    })?;
+    let inputs = TaskInputs::default();
+    let fingerprint = compute_validation_fingerprint_canonical(
+        &root,
         CACHE_INPUT_FIXED_NAMES,
-        TaskInputs::default(),
-    )
+        &inputs,
+        true,
+        &[],
+    )?;
+    Ok(FilesystemValidation {
+        root,
+        fixed_names: CACHE_INPUT_FIXED_NAMES,
+        inputs,
+        workspace_shared_configs: true,
+        local_dep_names: Vec::new(),
+        fingerprint,
+    })
 }
 
 fn capture_filesystem_validation(
@@ -942,19 +1202,24 @@ fn capture_filesystem_validation(
             root.display()
         ))
     })?;
-    let fingerprint = compute_validation_fingerprint_canonical(&root, fixed_names, &inputs)?;
+    let fingerprint =
+        compute_validation_fingerprint_canonical(&root, fixed_names, &inputs, false, &[])?;
     Ok(FilesystemValidation {
         root,
         fixed_names,
         inputs,
+        workspace_shared_configs: false,
+        local_dep_names: Vec::new(),
         fingerprint,
     })
 }
 
+#[cfg(test)]
 fn compute_validation_fingerprint(
     root: &Path,
     fixed_names: &[&str],
     inputs: &TaskInputs,
+    workspace_shared_configs: bool,
 ) -> Result<[u8; 32], LpmError> {
     let canonical_root = root.canonicalize().map_err(|error| {
         LpmError::Task(format!(
@@ -962,7 +1227,13 @@ fn compute_validation_fingerprint(
             root.display()
         ))
     })?;
-    compute_validation_fingerprint_canonical(&canonical_root, fixed_names, inputs)
+    compute_validation_fingerprint_canonical(
+        &canonical_root,
+        fixed_names,
+        inputs,
+        workspace_shared_configs,
+        &[],
+    )
 }
 
 const PARALLEL_STAT_THRESHOLD: usize = 256;
@@ -1240,20 +1511,359 @@ fn compute_validation_fingerprint_canonical(
     canonical_root: &Path,
     fixed_names: &[&str],
     inputs: &TaskInputs,
+    workspace_shared_configs: bool,
+    local_dep_names: &[String],
 ) -> Result<[u8; 32], LpmError> {
     let (fingerprint, _) = compute_validation_fingerprint_canonical_with_entries(
         canonical_root,
         fixed_names,
         inputs,
+        workspace_shared_configs,
+        local_dep_names,
         false,
     )?;
     Ok(fingerprint)
+}
+
+fn path_to_glob_prefix(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn for_each_input_pattern_match(
+    canonical_root: &Path,
+    pattern: &str,
+    mut visit: impl FnMut(PathBuf) -> Result<(), LpmError>,
+) -> Result<(), LpmError> {
+    let expand_dirs = crate::cache::pattern_targets_directory_tree(pattern);
+    let mut literal_matched = false;
+    let mut has_brackets = false;
+    if let Some((root_prefix, dir_only)) = crate::cache::literal_glob_root_prefix(pattern) {
+        has_brackets = root_prefix.contains(['[', ']']);
+        let full = canonical_root.join(root_prefix);
+        if let Ok(meta) = std::fs::symlink_metadata(&full) {
+            if meta.is_dir()
+                || (dir_only && std::fs::metadata(&full).is_ok_and(|target| target.is_dir()))
+            {
+                let escaped = glob::Pattern::escape(root_prefix);
+                for child_pattern in expand_glob(&format!("{escaped}/**")) {
+                    for_each_cache_glob_match(canonical_root, &child_pattern, &mut visit)?;
+                }
+                literal_matched = true;
+            } else if !dir_only {
+                visit(PathBuf::from(root_prefix))?;
+                literal_matched = true;
+            } else if !has_brackets {
+                return Ok(());
+            }
+        } else if !has_brackets {
+            return Ok(());
+        }
+    }
+    if literal_matched && !has_brackets {
+        return Ok(());
+    }
+    for expanded in expand_glob(pattern) {
+        for_each_cache_glob_match(canonical_root, &expanded, |relative| {
+            if expand_dirs
+                && std::fs::symlink_metadata(canonical_root.join(&relative))
+                    .is_ok_and(|meta| meta.is_dir())
+            {
+                let escaped = glob::Pattern::escape(&path_to_glob_prefix(&relative));
+                for child_pattern in expand_glob(&format!("{escaped}/**")) {
+                    for_each_cache_glob_match(canonical_root, &child_pattern, &mut visit)?;
+                }
+            } else {
+                visit(relative)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn local_dependency_names_from_package_json_str(content: &str) -> Vec<String> {
+    let Ok(value) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(content))
+    else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for section in ["dependencies", "devDependencies", "optionalDependencies"] {
+        let Some(deps) = value.get(section).and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        for (name, spec) in deps {
+            let Some(spec) = spec.as_str() else {
+                continue;
+            };
+            if !spec.starts_with("file:") && !spec.starts_with("link:") {
+                continue;
+            }
+            if is_safe_node_modules_dep_name(name) {
+                names.push(name.clone());
+            }
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn local_dependency_names_from_root(canonical_root: &Path) -> Vec<String> {
+    let pkg_path = canonical_root.join("package.json");
+    let Ok(content) =
+        lpm_common::read_text_file_capped(&pkg_path, lpm_common::CONFIG_FILE_SIZE_CAP_BYTES)
+    else {
+        return Vec::new();
+    };
+    local_dependency_names_from_package_json_str(&content)
+}
+
+fn resolve_installed_local_dep_dir(canonical_root: &Path, dep_name: &str) -> Option<PathBuf> {
+    for ancestor in canonical_root.ancestors() {
+        let candidate = ancestor.join("node_modules").join(dep_name);
+        if std::fs::metadata(&candidate).is_ok_and(|meta| meta.is_dir()) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn is_safe_node_modules_dep_name(name: &str) -> bool {
+    if name.is_empty() || name.contains('\\') || name.contains('\0') {
+        return false;
+    }
+    let parts: Vec<&str> = name.split('/').collect();
+    if parts.len() > 2
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
+        return false;
+    }
+    if parts.len() == 2 && !parts[0].starts_with('@') {
+        return false;
+    }
+    true
+}
+
+enum WalkedLocalDepEntry {
+    Symlink {
+        relative: PathBuf,
+        link_path: PathBuf,
+        target_bytes: Vec<u8>,
+    },
+    File {
+        relative: PathBuf,
+        full_path: PathBuf,
+    },
+}
+
+const MAX_LOCAL_DEP_ENTRIES: usize = 5_000;
+
+fn bump_local_dep_entry_count(entry_count: &mut usize, dir: &Path) -> Result<(), LpmError> {
+    if *entry_count >= MAX_LOCAL_DEP_ENTRIES {
+        return Err(LpmError::Task(format!(
+            "local dependency directory {} exceeds entry limit ({MAX_LOCAL_DEP_ENTRIES} entries); caching disabled",
+            dir.display()
+        )));
+    }
+    *entry_count += 1;
+    Ok(())
+}
+
+fn is_lpm_store_wrapper_path(path: &Path) -> bool {
+    let mut prev_node_modules = false;
+    let mut seen_normal = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(name) => {
+                if name == ".lpm" && (prev_node_modules || !seen_normal) {
+                    return true;
+                }
+                seen_normal = true;
+                prev_node_modules = name == "node_modules";
+            }
+            std::path::Component::ParentDir | std::path::Component::CurDir => {
+                prev_node_modules = false;
+            }
+            _ => {
+                seen_normal = true;
+                prev_node_modules = false;
+            }
+        }
+    }
+    false
+}
+
+fn relative_slash_path_between(base: &Path, target: &Path) -> Option<String> {
+    use std::path::Component;
+    let base_parts: Vec<Component<'_>> = base.components().collect();
+    let target_parts: Vec<Component<'_>> = target.components().collect();
+    let mut common = 0usize;
+    while common < base_parts.len()
+        && common < target_parts.len()
+        && base_parts[common] == target_parts[common]
+    {
+        common += 1;
+    }
+    if common == 0 {
+        return None;
+    }
+    let mut segments = Vec::with_capacity(base_parts.len() - common + target_parts.len() - common);
+    for part in &base_parts[common..] {
+        if matches!(part, Component::Normal(_)) {
+            segments.push("..".to_string());
+        }
+    }
+    for part in &target_parts[common..] {
+        match part {
+            Component::Normal(name) => segments.push(name.to_string_lossy().into_owned()),
+            Component::ParentDir => segments.push("..".to_string()),
+            _ => {}
+        }
+    }
+    if segments.is_empty() {
+        Some(".".to_string())
+    } else {
+        Some(segments.join("/"))
+    }
+}
+
+fn portable_local_dep_root_symlink_bytes(
+    dep_root: &Path,
+    canonical_root: &Path,
+    raw_target: &Path,
+) -> Option<Vec<u8>> {
+    if is_lpm_store_wrapper_path(raw_target) {
+        return None;
+    }
+    if let Ok(canonical_target) = std::fs::canonicalize(dep_root) {
+        if is_lpm_store_wrapper_path(&canonical_target) {
+            return None;
+        }
+        if let Some(rel) = relative_slash_path_between(canonical_root, &canonical_target) {
+            return Some(rel.into_bytes());
+        }
+    }
+    let normalized = raw_target
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+            std::path::Component::ParentDir => Some("..".to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(normalized.into_bytes())
+}
+
+fn walk_local_dependency_dir(
+    dir: &Path,
+    relative: &mut PathBuf,
+    visited_dirs: &mut HashSet<PathBuf>,
+    entry_count: &mut usize,
+    out: &mut Vec<WalkedLocalDepEntry>,
+) -> Result<(), LpmError> {
+    let canonical = match std::fs::canonicalize(dir) {
+        Ok(canonical) => canonical,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(LpmError::Task(format!(
+                "failed to resolve local dependency directory {}: {error}",
+                dir.display()
+            )));
+        }
+    };
+    if !visited_dirs.insert(canonical) {
+        return Ok(());
+    }
+    let read_dir = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(LpmError::Task(format!(
+                "failed to read local dependency directory {}: {error}",
+                dir.display()
+            )));
+        }
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        bump_local_dep_entry_count(entry_count, dir)?;
+        let entry = entry.map_err(|error| {
+            LpmError::Task(format!(
+                "failed to read local dependency directory {}: {error}",
+                dir.display()
+            ))
+        })?;
+        entries.push(entry);
+    }
+    entries.sort_unstable_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if is_state_directory(&name) || is_tool_residue(&name) {
+            continue;
+        }
+        let path = entry.path();
+        let sym_meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(LpmError::Task(format!(
+                    "failed to inspect local dependency entry {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        relative.push(&name);
+        if lpm_common::is_symlink_or_junction(&sym_meta) {
+            let target_bytes = match std::fs::read_link(&path) {
+                Ok(target) => os_str_bytes(target.as_os_str()),
+                Err(_) => Vec::new(),
+            };
+            out.push(WalkedLocalDepEntry::Symlink {
+                relative: relative.clone(),
+                link_path: path.clone(),
+                target_bytes,
+            });
+        }
+        let meta = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                relative.pop();
+                continue;
+            }
+            Err(error) => {
+                relative.pop();
+                return Err(LpmError::Task(format!(
+                    "failed to inspect local dependency entry {}: {error}",
+                    path.display()
+                )));
+            }
+        };
+        if meta.is_dir() {
+            walk_local_dependency_dir(&path, relative, visited_dirs, entry_count, out)?;
+        } else if meta.is_file() {
+            out.push(WalkedLocalDepEntry::File {
+                relative: relative.clone(),
+                full_path: path,
+            });
+        }
+        relative.pop();
+    }
+    Ok(())
 }
 
 fn compute_validation_fingerprint_canonical_with_entries(
     canonical_root: &Path,
     fixed_names: &[&str],
     inputs: &TaskInputs,
+    workspace_shared_configs: bool,
+    local_dep_names: &[String],
     collect_entries: bool,
 ) -> Result<([u8; 32], CapturedInputs), LpmError> {
     use rayon::prelude::*;
@@ -1280,18 +1890,116 @@ fn compute_validation_fingerprint_canonical_with_entries(
         }
     }
 
+    if workspace_shared_configs {
+        for name in workspace_root_shared_config_files(canonical_root)? {
+            let path = canonical_root.join(&name);
+            if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                hash_validation_metadata(&mut hasher, name.as_bytes(), &path, false, &metadata)?;
+            }
+        }
+    }
+
+    let mut local_dep_entries = Vec::new();
+    if !workspace_shared_configs && !local_dep_names.is_empty() {
+        for dep_name in local_dep_names {
+            if let Some(dep_root) = resolve_installed_local_dep_dir(canonical_root, dep_name) {
+                if let Ok(root_sym_meta) = std::fs::symlink_metadata(&dep_root) {
+                    let root_key = format!("local-dep-root:{dep_name}");
+                    hash_validation_metadata(
+                        &mut hasher,
+                        root_key.as_bytes(),
+                        &dep_root,
+                        false,
+                        &root_sym_meta,
+                    )?;
+                    if lpm_common::is_symlink_or_junction(&root_sym_meta)
+                        && collect_entries
+                        && let Ok(raw_target) = std::fs::read_link(&dep_root)
+                        && let Some(target_bytes) = portable_local_dep_root_symlink_bytes(
+                            &dep_root,
+                            canonical_root,
+                            &raw_target,
+                        )
+                    {
+                        local_dep_entries.push(CapturedLocalDepEntry::RootSymlink {
+                            dep_name: dep_name.clone(),
+                            target_bytes,
+                        });
+                    }
+                }
+                let mut walked = Vec::new();
+                let mut rel = PathBuf::new();
+                let mut visited_dirs = HashSet::new();
+                let mut entry_count = 0usize;
+                walk_local_dependency_dir(
+                    &dep_root,
+                    &mut rel,
+                    &mut visited_dirs,
+                    &mut entry_count,
+                    &mut walked,
+                )?;
+                for entry in walked {
+                    match entry {
+                        WalkedLocalDepEntry::Symlink {
+                            relative,
+                            link_path,
+                            target_bytes,
+                        } => {
+                            let key = format!(
+                                "local-dep-link:{dep_name}:{}",
+                                path_to_glob_prefix(&relative)
+                            );
+                            hash_validation_path(&mut hasher, key.as_bytes(), &link_path, false)?;
+                            hash_record(&mut hasher, 24, &[key.as_bytes(), &target_bytes]);
+                            if collect_entries {
+                                local_dep_entries.push(CapturedLocalDepEntry::Symlink {
+                                    dep_name: dep_name.clone(),
+                                    relative,
+                                    target_bytes,
+                                });
+                            }
+                        }
+                        WalkedLocalDepEntry::File {
+                            relative,
+                            full_path,
+                        } => {
+                            let key =
+                                format!("local-dep:{dep_name}:{}", path_to_glob_prefix(&relative));
+                            hash_validation_path(&mut hasher, key.as_bytes(), &full_path, true)?;
+                            if collect_entries {
+                                local_dep_entries.push(CapturedLocalDepEntry::File {
+                                    dep_name: dep_name.clone(),
+                                    relative,
+                                    resolved: full_path,
+                                });
+                            }
+                        }
+                    }
+                }
+            } else {
+                hash_record(&mut hasher, 23, &[dep_name.as_bytes(), b"missing"]);
+                if collect_entries {
+                    local_dep_entries.push(CapturedLocalDepEntry::Missing(dep_name.clone()));
+                }
+            }
+        }
+    }
+
     let mut entries = Vec::new();
+    let mut unmatched_input_globs = Vec::new();
     for pattern in &inputs.globs {
         if !crate::cache::validate_glob_pattern(pattern) {
             return Err(LpmError::Task(format!(
                 "invalid task cache validation glob: {pattern}"
             )));
         }
-        for expanded in expand_glob(pattern) {
-            for_each_cache_glob_match(canonical_root, &expanded, |relative| {
-                entries.push(relative);
-                Ok(())
-            })?;
+        let before_len = entries.len();
+        for_each_input_pattern_match(canonical_root, pattern, |relative| {
+            entries.push(relative);
+            Ok(())
+        })?;
+        if collect_entries && entries.len() == before_len {
+            unmatched_input_globs.push(pattern.clone());
         }
     }
 
@@ -1318,7 +2026,11 @@ fn compute_validation_fingerprint_canonical_with_entries(
         }
     }
     if let Some(outputs) = &inputs.package_files_except {
-        let found = package_files(canonical_root, outputs)?;
+        let found = if inputs.include_gitignored_package_files {
+            package_source_files(canonical_root)?
+        } else {
+            package_files(canonical_root, outputs)?
+        };
         entries.extend(found.files);
         dotenv.extend(found.dotenv);
         #[cfg(target_os = "macos")]
@@ -1856,6 +2568,8 @@ fn compute_validation_fingerprint_canonical_with_entries(
             has_private_dotenv_files,
             may_change_unseen,
             dotenv,
+            local_dep_entries,
+            unmatched_input_globs,
         },
     ))
 }
@@ -2277,7 +2991,7 @@ fn collect_input_files(
     globs: &[String],
 ) -> Result<Vec<(PathBuf, String)>, LpmError> {
     let (validation, captured) =
-        capture_cache_input_validation_with_entries(project_dir, &globs.into())?;
+        capture_cache_input_validation_with_entries(project_dir, &globs.into(), &[])?;
     let mut read_buf = Vec::new();
     let mut hash_cache = crate::hash_cache::InputHashCache::load_for_project(&validation.root);
     let files = collect_input_files_from_captured(
@@ -3586,6 +4300,7 @@ mod tests {
         let inputs = TaskInputs {
             globs: Vec::new(),
             package_files_except: Some(Vec::new()),
+            include_gitignored_package_files: false,
             dotenv_files: true,
             env_files: Vec::new(),
         };
@@ -3680,9 +4395,13 @@ mod tests {
         let key = compute_cache_key(dir.path(), "build", &[], &[], &[], &HashMap::new(), "{}");
         assert_eq!(
             key,
+            "8f649f5569da17693e8f3d6e89ea16db2284cfb961ec38e7a4607d9a1428803f"
+        );
+        // The keys earlier cache versions (v13, v12, v11, v10, v9) computed for the same empty project.
+        assert_ne!(
+            key,
             "c8af99746430efb3c9da3960aa80b418644688f03647ccbc8200968c8dbc274c"
         );
-        // The keys earlier cache versions (v12, v11, v10, v9) computed for the same empty project.
         assert_ne!(
             key,
             "2ea1b10cbe082f400dd1cc96e9c6610555dc8f9a380cd314c80756598b008df0"
@@ -4298,12 +5017,13 @@ mod tests {
             .join("src")
             .join(std::ffi::OsString::from_vec(vec![0x80]));
         fs::write(&input, "first").unwrap();
-        let first =
-            compute_validation_fingerprint(project.path(), &[], &globs(&["src/**"])).unwrap();
+        let first = compute_validation_fingerprint(project.path(), &[], &globs(&["src/**"]), false)
+            .unwrap();
 
         fs::write(&input, "second-longer").unwrap();
         let second =
-            compute_validation_fingerprint(project.path(), &[], &globs(&["src/**"])).unwrap();
+            compute_validation_fingerprint(project.path(), &[], &globs(&["src/**"]), false)
+                .unwrap();
 
         assert_ne!(first, second);
     }
@@ -4383,7 +5103,7 @@ mod tests {
         let resolved_before = INPUT_CANONICALIZATIONS.with(std::cell::Cell::get);
 
         let files = super::collect_input_files(project.path(), &["src/**".into()]).unwrap();
-        compute_validation_fingerprint(project.path(), &[], &globs(&["src/**"])).unwrap();
+        compute_validation_fingerprint(project.path(), &[], &globs(&["src/**"]), false).unwrap();
 
         assert_eq!(files.len(), 12);
         assert_eq!(
@@ -4439,12 +5159,14 @@ mod tests {
         }
         symlink("first", project.path().join("alias")).unwrap();
         let before =
-            compute_validation_fingerprint(project.path(), &[], &globs(&["alias/**"])).unwrap();
+            compute_validation_fingerprint(project.path(), &[], &globs(&["alias/**"]), false)
+                .unwrap();
         fs::remove_file(project.path().join("alias")).unwrap();
         symlink("second", project.path().join("alias")).unwrap();
 
         let after =
-            compute_validation_fingerprint(project.path(), &[], &globs(&["alias/**"])).unwrap();
+            compute_validation_fingerprint(project.path(), &[], &globs(&["alias/**"]), false)
+                .unwrap();
 
         assert_ne!(before, after);
     }
@@ -5018,7 +5740,7 @@ mod tests {
                 .unwrap();
 
             let (_, captured) =
-                capture_cache_input_validation_with_entries(&root, &inputs).unwrap();
+                capture_cache_input_validation_with_entries(&root, &inputs, &[]).unwrap();
 
             assert_eq!(captured.may_change_unseen, expected, "{seconds}.{nanos}");
         }
@@ -5030,7 +5752,8 @@ mod tests {
             .unwrap()
             .set_modified(before_the_epoch)
             .unwrap();
-        let (_, captured) = capture_cache_input_validation_with_entries(&root, &inputs).unwrap();
+        let (_, captured) =
+            capture_cache_input_validation_with_entries(&root, &inputs, &[]).unwrap();
         assert!(!captured.may_change_unseen);
     }
 
@@ -5068,6 +5791,7 @@ mod tests {
         let inputs = TaskInputs {
             globs: Vec::new(),
             package_files_except: Some(vec!["dist/**".into()]),
+            include_gitignored_package_files: false,
             dotenv_files: true,
             env_files: Vec::new(),
         };
@@ -5164,5 +5888,965 @@ mod tests {
 
         fs::write(project.path().join("src/index.ts"), "export const a = 22;").unwrap();
         assert!(!snapshot.validation.is_unchanged().unwrap());
+    }
+
+    #[test]
+    fn bare_folder_name_in_inputs_hashes_descendant_files() {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("src/nested")).unwrap();
+        fs::write(project.path().join("src/a.txt"), "one").unwrap();
+        fs::write(project.path().join("src/nested/b.txt"), "x").unwrap();
+
+        let key_before = compute_cache_key(
+            project.path(),
+            "build",
+            &[],
+            &[],
+            &["src".to_string()],
+            &HashMap::new(),
+            "{}",
+        );
+        fs::write(project.path().join("src/a.txt"), "two").unwrap();
+        let key_after = compute_cache_key(
+            project.path(),
+            "build",
+            &[],
+            &[],
+            &["src".to_string()],
+            &HashMap::new(),
+            "{}",
+        );
+        assert_ne!(
+            key_before, key_after,
+            "editing src/a.txt must invalidate a task with inputs: [\"src\"]"
+        );
+
+        let slash_before = compute_cache_key(
+            project.path(),
+            "build",
+            &[],
+            &[],
+            &["src/".to_string()],
+            &HashMap::new(),
+            "{}",
+        );
+        fs::write(project.path().join("src/nested/b.txt"), "y").unwrap();
+        let slash_after = compute_cache_key(
+            project.path(),
+            "build",
+            &[],
+            &[],
+            &["src/".to_string()],
+            &HashMap::new(),
+            "{}",
+        );
+        assert_ne!(
+            slash_before, slash_after,
+            "editing src/nested/b.txt must invalidate a task with inputs: [\"src/\"]"
+        );
+    }
+
+    #[test]
+    fn shared_root_tsconfig_change_invalidates_workspace_contract_fingerprint() {
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("tsconfig.base.json"),
+            r#"{"compilerOptions":{"strict":false}}"#,
+        )
+        .unwrap();
+
+        let snap_before = compute_workspace_contract_snapshot(ws.path()).unwrap();
+        fs::write(
+            ws.path().join("tsconfig.base.json"),
+            r#"{"compilerOptions":{"strict":true}}"#,
+        )
+        .unwrap();
+        assert!(
+            !snap_before.validation.is_unchanged().unwrap(),
+            "editing root tsconfig.base.json must invalidate workspace contract validation"
+        );
+        let snap_after = compute_workspace_contract_snapshot(ws.path()).unwrap();
+        assert_ne!(
+            snap_before.fingerprint, snap_after.fingerprint,
+            "editing root tsconfig.base.json must change workspace contract fingerprint"
+        );
+    }
+
+    #[test]
+    fn file_dependency_content_change_invalidates_cache_key() {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("node_modules/lib")).unwrap();
+        fs::write(
+            project.path().join("node_modules/lib/package.json"),
+            r#"{"name":"lib","version":"1.0.0","main":"i.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("node_modules/lib/i.js"),
+            "module.exports='old'",
+        )
+        .unwrap();
+        let pkg_json = r#"{"name":"p","version":"1.0.0","dependencies":{"lib":"file:../lib"}}"#;
+        fs::write(project.path().join("package.json"), pkg_json).unwrap();
+
+        let inputs = TaskInputs {
+            globs: vec![],
+            package_files_except: Some(vec!["dist/**".to_string()]),
+            include_gitignored_package_files: false,
+            dotenv_files: true,
+            env_files: vec![],
+        };
+        let snap_before = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "node b.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("node_modules/lib/i.js"),
+            "module.exports='new'",
+        )
+        .unwrap();
+        assert!(
+            !snap_before.validation.is_unchanged().unwrap(),
+            "editing installed file: dependency must invalidate filesystem validation"
+        );
+        let snap_after = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "node b.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert_ne!(
+            snap_before.key, snap_after.key,
+            "editing installed file: dependency must change the cache key"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn source_only_package_with_external_and_broken_symlinks_captures_identity() {
+        let ws = tempfile::tempdir().unwrap();
+        let pkg = ws.path().join("packages/lib");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::write(ws.path().join("LICENSE"), "MIT v1").unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(pkg.join("src/a.js"), "export const x = 1;").unwrap();
+        std::os::unix::fs::symlink("../../LICENSE", pkg.join("LICENSE")).unwrap();
+        std::os::unix::fs::symlink("does-not-exist", pkg.join("BROKEN")).unwrap();
+
+        let snap_before = capture_package_source_validation(&pkg, &plain_dotenv_digest)
+            .expect("source-only package with external and broken symlinks must remain cacheable");
+        fs::write(ws.path().join("LICENSE"), "MIT v2").unwrap();
+        assert!(
+            !snap_before.validation.is_unchanged().unwrap(),
+            "changing file behind external symlink must invalidate source-only package validation"
+        );
+        let snap_after = capture_package_source_validation(&pkg, &plain_dotenv_digest).unwrap();
+        assert_ne!(
+            snap_before.key, snap_after.key,
+            "changing file behind external symlink must change source-only package identity"
+        );
+    }
+
+    #[test]
+    fn bracketed_directory_input_paths_hash_descendants() {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("src/app/[id]")).unwrap();
+        fs::write(
+            project.path().join("package.json"),
+            r#"{"name":"next-app","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("src/app/[id]/page.tsx"),
+            "export default function Page() { return 1; }\n",
+        )
+        .unwrap();
+
+        let inputs = TaskInputs {
+            globs: vec!["src/app/[id]".to_string()],
+            package_files_except: None,
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let snap_before = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "next build",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            r#"{"name":"next-app","version":"1.0.0"}"#,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert!(
+            snap_before.unmatched_input_globs.is_empty(),
+            "literal bracketed directory must match its descendants without warning: {:?}",
+            snap_before.unmatched_input_globs
+        );
+
+        fs::write(
+            project.path().join("src/app/[id]/page.tsx"),
+            "export default function Page() { return 2; }\n",
+        )
+        .unwrap();
+        assert!(!snap_before.validation.is_unchanged().unwrap());
+        let snap_after = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "next build",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            r#"{"name":"next-app","version":"1.0.0"}"#,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert_ne!(snap_before.key, snap_after.key);
+    }
+
+    #[test]
+    fn hoisted_workspace_root_file_dependency_invalidates_member_cache_key() {
+        let ws = tempfile::tempdir().unwrap();
+        let member = ws.path().join("packages/app");
+        fs::create_dir_all(&member).unwrap();
+        fs::create_dir_all(ws.path().join("node_modules/@local/util")).unwrap();
+        fs::write(
+            ws.path().join("node_modules/@local/util/package.json"),
+            r#"{"name":"@local/util","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("node_modules/@local/util/index.js"),
+            "module.exports = 'v1';\n",
+        )
+        .unwrap();
+        let pkg_json = r#"{"name":"app","version":"1.0.0","dependencies":{"@local/util":"file:../../vendor/util"}}"#;
+        fs::write(member.join("package.json"), pkg_json).unwrap();
+
+        let inputs = TaskInputs {
+            globs: vec![],
+            package_files_except: Some(vec!["dist/**".to_string()]),
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let snap_before = compute_cache_key_snapshot_with_workspace_contract(
+            &member,
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+
+        fs::write(
+            ws.path().join("node_modules/@local/util/index.js"),
+            "module.exports = 'v2';\n",
+        )
+        .unwrap();
+        assert!(
+            !snap_before.validation.is_unchanged().unwrap(),
+            "editing workspace-root hoisted file: dependency must invalidate validation"
+        );
+        let snap_after = compute_cache_key_snapshot_with_workspace_contract(
+            &member,
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert_ne!(snap_before.key, snap_after.key);
+    }
+
+    #[test]
+    fn npmrc_edit_does_not_invalidate_workspace_cache_contract() {
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"ws","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join(".npmrc"),
+            "//registry.npmjs.org/:_authToken=token1\n",
+        )
+        .unwrap();
+        let before = capture_workspace_contract_validation(ws.path()).unwrap();
+        fs::write(
+            ws.path().join(".npmrc"),
+            "//registry.npmjs.org/:_authToken=token2\n",
+        )
+        .unwrap();
+        assert!(
+            before.is_unchanged().unwrap(),
+            "rotating .npmrc auth token must not invalidate workspace cache contract"
+        );
+        let after = capture_workspace_contract_validation(ws.path()).unwrap();
+        assert_eq!(before.fingerprint, after.fingerprint);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeting_local_dependency_symlink_invalidates_cache_key_and_validation() {
+        let project = tempfile::tempdir().unwrap();
+        let dep_root = project.path().join("node_modules/lib");
+        fs::create_dir_all(dep_root.join("a")).unwrap();
+        fs::create_dir_all(dep_root.join("b")).unwrap();
+        fs::write(
+            dep_root.join("package.json"),
+            r#"{"name":"lib","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(dep_root.join("a/val.js"), "module.exports = 'from-a';\n").unwrap();
+        fs::write(dep_root.join("b/val.js"), "module.exports = 'from-b';\n").unwrap();
+        std::os::unix::fs::symlink("a", dep_root.join("current")).unwrap();
+
+        let pkg_json = r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"file:../lib"}}"#;
+        fs::write(project.path().join("package.json"), pkg_json).unwrap();
+
+        let inputs = TaskInputs {
+            globs: vec![],
+            package_files_except: Some(vec!["dist/**".to_string()]),
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let snap_a = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+
+        fs::remove_file(dep_root.join("current")).unwrap();
+        std::os::unix::fs::symlink("b", dep_root.join("current")).unwrap();
+
+        assert!(
+            !snap_a.validation.is_unchanged().unwrap(),
+            "retargeting local dependency symlink from a to b must invalidate filesystem validation"
+        );
+        let snap_b = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert_ne!(
+            snap_a.key, snap_b.key,
+            "retargeting local dependency symlink from a to b must change the cache key"
+        );
+    }
+
+    #[test]
+    fn literal_bracketed_input_globs_hash_matching_files_with_no_unmatched_warnings() {
+        let project = tempfile::tempdir().unwrap();
+        let pkg_json = r#"{"name":"next-app","version":"1.0.0"}"#;
+        fs::write(project.path().join("package.json"), pkg_json).unwrap();
+        fs::create_dir_all(project.path().join("app/[id]")).unwrap();
+        fs::write(
+            project.path().join("app/[id]/page.tsx"),
+            "export default function Page() { return 1; }\n",
+        )
+        .unwrap();
+
+        let inputs = TaskInputs {
+            globs: vec!["app/[id]/**".to_string()],
+            package_files_except: None,
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let snap1 = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "next build",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert!(
+            snap1.unmatched_input_globs.is_empty(),
+            "app/[id]/** must match app/[id]/page.tsx without unmatched warning: {:?}",
+            snap1.unmatched_input_globs
+        );
+
+        fs::write(
+            project.path().join("app/[id]/page.tsx"),
+            "export default function Page() { return 2; }\n",
+        )
+        .unwrap();
+        assert!(
+            !snap1.validation.is_unchanged().unwrap(),
+            "editing app/[id]/page.tsx must invalidate filesystem validation"
+        );
+        let snap2 = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "next build",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert_ne!(
+            snap1.key, snap2.key,
+            "editing app/[id]/page.tsx must change cache key"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn double_symlink_fanout_in_local_dependency_is_bounded_and_completes_quickly() {
+        let project = tempfile::tempdir().unwrap();
+        let dep_root = project.path().join("node_modules/fanout");
+        let depth = 17usize;
+        for level in 0..=depth {
+            fs::create_dir_all(dep_root.join(format!("d{level}"))).unwrap();
+        }
+        fs::write(
+            dep_root.join("package.json"),
+            r#"{"name":"fanout","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dep_root.join(format!("d{depth}/leaf.js")),
+            "module.exports = 42;\n",
+        )
+        .unwrap();
+        for level in 0..depth {
+            let next_target = format!("../d{}", level + 1);
+            std::os::unix::fs::symlink(&next_target, dep_root.join(format!("d{level}/left")))
+                .unwrap();
+            std::os::unix::fs::symlink(&next_target, dep_root.join(format!("d{level}/right")))
+                .unwrap();
+        }
+
+        let pkg_json =
+            r#"{"name":"app","version":"1.0.0","dependencies":{"fanout":"file:../fanout"}}"#;
+        fs::write(project.path().join("package.json"), pkg_json).unwrap();
+
+        let inputs = TaskInputs {
+            globs: vec![],
+            package_files_except: Some(vec!["dist/**".to_string()]),
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let started = std::time::Instant::now();
+        let snap = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "depth-17 double-symlink fanout must complete boundedly, took {:?}",
+            started.elapsed()
+        );
+        assert!(snap.validation.is_unchanged().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn retargeting_local_dependency_root_symlink_invalidates_cache_key_and_validation() {
+        let root = tempfile::tempdir().unwrap();
+        let v1 = root.path().join("v1");
+        let v2 = root.path().join("v2");
+        let project = root.path().join("app");
+        fs::create_dir_all(&v1).unwrap();
+        fs::create_dir_all(&v2).unwrap();
+        fs::create_dir_all(project.join("node_modules")).unwrap();
+
+        for dir in [&v1, &v2] {
+            fs::write(
+                dir.join("package.json"),
+                r#"{"name":"lib","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            fs::write(dir.join("index.js"), "module.exports = __dirname;\n").unwrap();
+        }
+        std::os::unix::fs::symlink("../../v1", project.join("node_modules/lib")).unwrap();
+
+        let pkg_json = r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"link:../v1"}}"#;
+        fs::write(project.join("package.json"), pkg_json).unwrap();
+
+        let inputs = TaskInputs {
+            globs: vec![],
+            package_files_except: Some(vec!["dist/**".to_string()]),
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let snap_v1 = compute_cache_key_snapshot_with_workspace_contract(
+            &project,
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+
+        fs::remove_file(project.join("node_modules/lib")).unwrap();
+        std::os::unix::fs::symlink("../../v2", project.join("node_modules/lib")).unwrap();
+
+        assert!(
+            !snap_v1.validation.is_unchanged().unwrap(),
+            "retargeting node_modules/lib symlink from ../v1 to ../v2 must invalidate validation"
+        );
+        let snap_v2 = compute_cache_key_snapshot_with_workspace_contract(
+            &project,
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert_ne!(
+            snap_v1.key, snap_v2.key,
+            "retargeting node_modules/lib symlink from ../v1 to ../v2 must change cache key"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identical_lpm_store_file_and_link_dependencies_share_cache_key_across_different_checkouts() {
+        let checkout_a = tempfile::tempdir().unwrap();
+        let checkout_b = tempfile::tempdir().unwrap();
+
+        let pkg_json = r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"file:../lib","ext":"link:../ext"}}"#;
+        let inputs = TaskInputs {
+            globs: vec![],
+            package_files_except: Some(vec!["dist/**".to_string()]),
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+
+        for (root, suffix) in [
+            (checkout_a.path(), "aaaa1111bbbb2222"),
+            (checkout_b.path(), "cccc3333dddd4444"),
+        ] {
+            let app = root.join("app");
+            let store_pkg = app
+                .join("node_modules/.lpm")
+                .join(format!("lib@1.0.0+{suffix}"))
+                .join("node_modules/lib");
+            let ext_pkg = root.join("ext");
+            fs::create_dir_all(&store_pkg).unwrap();
+            fs::create_dir_all(&ext_pkg).unwrap();
+            fs::write(app.join("package.json"), pkg_json).unwrap();
+            fs::write(
+                store_pkg.join("package.json"),
+                r#"{"name":"lib","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            fs::write(store_pkg.join("index.js"), "module.exports = 'same';\n").unwrap();
+            fs::write(
+                ext_pkg.join("package.json"),
+                r#"{"name":"ext","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            fs::write(ext_pkg.join("index.js"), "module.exports = 'ext';\n").unwrap();
+
+            // Store wrapper symlink uses a checkout-specific +<hash> suffix.
+            std::os::unix::fs::symlink(
+                format!(".lpm/lib@1.0.0+{suffix}/node_modules/lib"),
+                app.join("node_modules/lib"),
+            )
+            .unwrap();
+            // Non-store link uses an absolute target (like Windows junctions).
+            std::os::unix::fs::symlink(&ext_pkg, app.join("node_modules/ext")).unwrap();
+        }
+
+        let snap_a = compute_cache_key_snapshot_with_workspace_contract(
+            &checkout_a.path().join("app"),
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        let snap_b = compute_cache_key_snapshot_with_workspace_contract(
+            &checkout_b.path().join("app"),
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert_eq!(
+            snap_a.key, snap_b.key,
+            "two checkouts with identical file:/link: deps must share the exact same cache key"
+        );
+    }
+
+    #[test]
+    fn bracketed_output_pattern_keeps_lookalike_implicit_input_before_after_creation_and_after_deletion()
+     {
+        let project = tempfile::tempdir().unwrap();
+        let pkg_json = r#"{"name":"next-app","version":"1.0.0"}"#;
+        fs::write(project.path().join("package.json"), pkg_json).unwrap();
+        fs::create_dir_all(project.path().join("app/i")).unwrap();
+        fs::write(
+            project.path().join("app/i/source.js"),
+            "export const value = 1;\n",
+        )
+        .unwrap();
+
+        let outputs = vec!["././app/[id]/**".to_string()];
+        let inputs = TaskInputs {
+            globs: vec![],
+            package_files_except: Some(outputs.clone()),
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+
+        // 1. Before `app/[id]` exists on disk.
+        let files_before = crate::package_files::package_files(project.path(), &outputs).unwrap();
+        assert!(
+            files_before
+                .files
+                .iter()
+                .any(|p| p == Path::new("app/i/source.js")),
+            "before creation: app/i/source.js must stay an implicit input: {:?}",
+            files_before.files
+        );
+        let snap_before = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "next build",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+
+        // 2. After `app/[id]/out.js` is created.
+        fs::create_dir_all(project.path().join("app/[id]")).unwrap();
+        fs::write(
+            project.path().join("app/[id]/out.js"),
+            "export const generated = true;\n",
+        )
+        .unwrap();
+        let files_after = crate::package_files::package_files(project.path(), &outputs).unwrap();
+        assert!(
+            files_after
+                .files
+                .iter()
+                .any(|p| p == Path::new("app/i/source.js")),
+            "after creation: app/i/source.js must stay an implicit input: {:?}",
+            files_after.files
+        );
+        assert!(
+            !files_after
+                .files
+                .iter()
+                .any(|p| p == Path::new("app/[id]/out.js")),
+            "after creation: app/[id]/out.js must be excluded as an output: {:?}",
+            files_after.files
+        );
+        let snap_after = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "next build",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+
+        // 3. After `app/[id]` is deleted.
+        fs::remove_dir_all(project.path().join("app/[id]")).unwrap();
+        let files_deleted = crate::package_files::package_files(project.path(), &outputs).unwrap();
+        assert!(
+            files_deleted
+                .files
+                .iter()
+                .any(|p| p == Path::new("app/i/source.js")),
+            "after deletion: app/i/source.js must stay an implicit input: {:?}",
+            files_deleted.files
+        );
+        let snap_deleted = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "next build",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+
+        assert_eq!(snap_before.key, snap_after.key);
+        assert_eq!(snap_after.key, snap_deleted.key);
+    }
+
+    #[test]
+    fn oversized_local_dependency_with_ordinary_files_fails_closed_at_entry_limit() {
+        let project = tempfile::tempdir().unwrap();
+        let dep_root = project.path().join("node_modules/huge");
+        fs::create_dir_all(&dep_root).unwrap();
+        for idx in 0..=MAX_LOCAL_DEP_ENTRIES {
+            fs::write(dep_root.join(format!("f{idx}.js")), "").unwrap();
+        }
+        let pkg_json = r#"{"name":"app","version":"1.0.0","dependencies":{"huge":"file:../huge"}}"#;
+        fs::write(project.path().join("package.json"), pkg_json).unwrap();
+
+        let inputs = TaskInputs {
+            globs: vec![],
+            package_files_except: Some(vec!["dist/**".to_string()]),
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let err = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .err()
+        .expect("directory exceeding MAX_LOCAL_DEP_ENTRIES ordinary files must fail closed");
+        assert!(
+            err.to_string().contains("exceeds entry limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn oversized_local_dependency_with_ignored_residue_files_fails_closed_at_entry_limit() {
+        let project = tempfile::tempdir().unwrap();
+        let dep_root = project.path().join("node_modules/huge-ignored");
+        fs::create_dir_all(&dep_root).unwrap();
+        for idx in 0..=MAX_LOCAL_DEP_ENTRIES {
+            fs::write(dep_root.join(format!("tmp{idx}.swp")), "").unwrap();
+        }
+        let pkg_json = r#"{"name":"app","version":"1.0.0","dependencies":{"huge-ignored":"file:../huge-ignored"}}"#;
+        fs::write(project.path().join("package.json"), pkg_json).unwrap();
+
+        let inputs = TaskInputs {
+            globs: vec![],
+            package_files_except: Some(vec!["dist/**".to_string()]),
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let err = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "node build.js",
+            &[],
+            &[],
+            &inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .err()
+        .expect("directory exceeding MAX_LOCAL_DEP_ENTRIES ignored entries must fail closed");
+        assert!(
+            err.to_string().contains("exceeds entry limit"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn character_class_input_globs_match_and_invalidate_on_edits() {
+        let project = tempfile::tempdir().unwrap();
+        let pkg_json = r#"{"name":"char-class-inputs","version":"1.0.0"}"#;
+        fs::write(project.path().join("package.json"), pkg_json).unwrap();
+        fs::create_dir_all(project.path().join("src/a")).unwrap();
+        fs::write(project.path().join("src/a/foo.ts"), "export const x = 1;\n").unwrap();
+        fs::write(project.path().join("src/a.js"), "module.exports = 1;\n").unwrap();
+
+        let dir_inputs = TaskInputs {
+            globs: vec!["src/[ab]/**".to_string()],
+            package_files_except: None,
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let snap1 = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "build",
+            &[],
+            &[],
+            &dir_inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert!(snap1.unmatched_input_globs.is_empty());
+
+        fs::write(project.path().join("src/a/foo.ts"), "export const x = 2;\n").unwrap();
+        assert!(!snap1.validation.is_unchanged().unwrap());
+        let snap2 = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "build",
+            &[],
+            &[],
+            &dir_inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert_ne!(snap1.key, snap2.key);
+
+        let file_inputs = TaskInputs {
+            globs: vec!["src/[ab].js".to_string()],
+            package_files_except: None,
+            include_gitignored_package_files: false,
+            dotenv_files: false,
+            env_files: vec![],
+        };
+        let fsnap1 = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "build",
+            &[],
+            &[],
+            &file_inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert!(fsnap1.unmatched_input_globs.is_empty());
+
+        fs::write(project.path().join("src/a.js"), "module.exports = 2;\n").unwrap();
+        assert!(!fsnap1.validation.is_unchanged().unwrap());
+        let fsnap2 = compute_cache_key_snapshot_with_workspace_contract(
+            project.path(),
+            None,
+            &[],
+            "build",
+            &[],
+            &[],
+            &file_inputs,
+            &HashMap::new(),
+            pkg_json,
+            &plain_dotenv_digest,
+        )
+        .unwrap();
+        assert_ne!(fsnap1.key, fsnap2.key);
     }
 }

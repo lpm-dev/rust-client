@@ -623,6 +623,24 @@ impl fmt::Display for FmtPrettierConfigConflictContext {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct UnknownConfigKeyError {
+    pub file: String,
+    pub path: String,
+    pub key: String,
+    pub did_you_mean: Option<String>,
+}
+
+pub use lpm_env::{
+    format_unknown_key_serde_error, nearest_known_config_key, parse_unknown_key_serde_error,
+};
+
+#[derive(Debug, Clone)]
+pub struct InvalidCacheEnvError {
+    pub path: String,
+    pub pattern: String,
+    pub message: String,
+}
 /// Top-level error type for all LPM operations.
 ///
 /// Integrates with `miette` for rich, user-friendly error display.
@@ -1485,6 +1503,16 @@ pub enum LpmError {
     )]
     RunEngineMismatch(Box<EngineMismatchErrorContext>),
 
+    /// Unknown key found while parsing a strict configuration file such as `lpm.json`.
+    #[error("{}", format_unknown_config_key(&.0.file, &.0.path, &.0.key, .0.did_you_mean.as_deref()))]
+    #[diagnostic(code(lpm::unknown_config_key))]
+    UnknownConfigKey(Box<UnknownConfigKeyError>),
+
+    /// Invalid `cacheEnv` pattern (for example, a wildcard) in `lpm.json`.
+    #[error("{}", .0.message)]
+    #[diagnostic(code(lpm::invalid_cache_env))]
+    InvalidCacheEnv(Box<InvalidCacheEnvError>),
+
     /// `lpm self-update` is in cooldown after a previous failed probe.
     /// Distinct from `Network` because the failure isn't a live network
     /// problem — it's a local cache decision to back off and not
@@ -2180,7 +2208,23 @@ impl LpmError {
             LpmError::ReleaseAgeUnverifiable(_) => "release_age_unverifiable",
             LpmError::SecurityApprovalStore(_) => "security_approval_store",
             LpmError::SecurityApprovalRequired(_) => "security_approval_required",
+            LpmError::UnknownConfigKey(_) => "unknown_config_key",
+            LpmError::InvalidCacheEnv(_) => "invalid_cache_env",
         }
+    }
+}
+
+fn format_unknown_config_key(
+    file: &str,
+    path: &str,
+    key: &str,
+    did_you_mean: Option<&str>,
+) -> String {
+    match did_you_mean {
+        Some(suggestion) => {
+            format!("unknown key `{key}` at `{path}` in {file} (did you mean `{suggestion}`?)")
+        }
+        None => format!("unknown key `{key}` at `{path}` in {file}"),
     }
 }
 

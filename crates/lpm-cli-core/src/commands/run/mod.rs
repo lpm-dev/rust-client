@@ -74,8 +74,12 @@ pub fn try_run_multi_sync(
         let (pkg_content, package) = read_optional_package_with_content(project_dir);
         let (lpm_config, workspace_root) =
             read_effective_lpm_json_and_root(project_dir, package.as_ref())?;
-        let plan =
-            prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package.clone())?;
+        let plan = prepare_single_package_task_plan_with_loaded(
+            project_dir,
+            scripts,
+            lpm_config,
+            package.clone(),
+        )?;
         // Remote task cache requires an authenticated SessionManager and async
         // background-upload drain (`finish_background_work`); fall back before
         // probing runtimes so engine warnings are never emitted twice.
@@ -518,6 +522,10 @@ pub(crate) fn read_workspace_root_tasks_config(
     match lpm_runner::lpm_json::read_lpm_json_detailed(workspace_root) {
         Ok(config) => Ok(config),
         Err(lpm_runner::lpm_json::ConfigReadError::Schema { config, .. }) => Ok(Some(*config)),
+        Err(
+            err @ (lpm_runner::lpm_json::ConfigReadError::UnknownKey { .. }
+            | lpm_runner::lpm_json::ConfigReadError::InvalidCacheEnv { .. }),
+        ) => Err(err.into_lpm_error()),
         Err(lpm_runner::lpm_json::ConfigReadError::Configuration(message)) => {
             Err(LpmError::Task(format!(
                 "failed to read {}: {message}",
@@ -531,7 +539,7 @@ fn read_local_and_root_tasks_lpm_json_for_project(
     project_dir: &Path,
     package: Option<&lpm_workspace::PackageJson>,
 ) -> Result<(Option<lpm_runner::lpm_json::LpmJsonConfig>, bool), LpmError> {
-    let member_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let member_config = lpm_runner::lpm_json::read_lpm_json_for_task(project_dir)?;
     merge_local_and_root_tasks_lpm_json(project_dir, member_config, package)
 }
 
@@ -547,7 +555,7 @@ fn read_effective_lpm_json_and_root(
     ),
     LpmError,
 > {
-    let member_config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let member_config = lpm_runner::lpm_json::read_lpm_json_for_task(project_dir)?;
     let Some((location, root)) = lpm_workspace::find_workspace_location_with_package(project_dir)
         .map_err(|error| LpmError::Workspace(error.to_string()))?
     else {
@@ -584,7 +592,26 @@ fn inherit_tasks(
     location: &lpm_workspace::WorkspaceLocation<'_>,
 ) -> Result<(Option<lpm_runner::lpm_json::LpmJsonConfig>, bool), LpmError> {
     if lpm_workspace::is_same_directory(&location.root, project_dir) {
-        return Ok((member_config, true));
+        let adjusted = member_config.map(|mut config| {
+            for (name, task) in &mut config.tasks {
+                let effective_cmd = task.command.as_deref().or_else(|| {
+                    package
+                        .and_then(|pkg| pkg.scripts.get(name))
+                        .map(String::as_str)
+                });
+                if effective_cmd
+                    .is_some_and(crate::commands::verify::script_delegates_to_workspace_fanout)
+                {
+                    task.cache = false;
+                    task.outputs.clear();
+                    if task.command.is_none() {
+                        task.depends_on.retain(|dep| !dep.starts_with('^'));
+                    }
+                }
+            }
+            config
+        });
+        return Ok((adjusted, true));
     }
     let Some(member_dir) = location.member else {
         return Ok((member_config, false));
@@ -651,7 +678,7 @@ fn prepare_single_package_task_plan(
         }
     };
     let lpm_config = read_effective_lpm_json_for_project(project_dir, package.as_ref())?;
-    prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)
+    prepare_single_package_task_plan_with_loaded(project_dir, scripts, lpm_config, package)
 }
 
 fn read_optional_package_with_content(
@@ -683,10 +710,87 @@ fn prepare_single_package_task_plan_with_config(
             None
         }
     };
-    prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)
+    prepare_single_package_task_plan_with_loaded(project_dir, scripts, lpm_config, package)
+}
+
+struct UpstreamWorkspaceLookup {
+    workspace: lpm_workspace::Workspace,
+    ws_graph: lpm_task::graph::WorkspaceGraph,
+    reachable_upstreams: Vec<usize>,
+    member_lpm_configs: HashMap<usize, Option<lpm_runner::lpm_json::LpmJsonConfig>>,
+}
+
+impl UpstreamWorkspaceLookup {
+    fn discover(project_dir: &Path) -> Result<Option<Self>, LpmError> {
+        let Some(workspace) = lpm_workspace::discover_workspace(project_dir)
+            .map_err(|e| LpmError::Workspace(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
+        let Some(member_idx) = ws_graph
+            .members
+            .iter()
+            .position(|member| lpm_workspace::is_same_directory(&member.path, project_dir))
+        else {
+            return Ok(None);
+        };
+        let mut visited = HashSet::new();
+        let mut queue = std::collections::VecDeque::new();
+        for &dep_idx in &ws_graph.edges[member_idx] {
+            if visited.insert(dep_idx) {
+                queue.push_back(dep_idx);
+            }
+        }
+        let mut reachable_upstreams = Vec::new();
+        while let Some(idx) = queue.pop_front() {
+            reachable_upstreams.push(idx);
+            for &transitive_idx in &ws_graph.edges[idx] {
+                if visited.insert(transitive_idx) {
+                    queue.push_back(transitive_idx);
+                }
+            }
+        }
+        Ok(Some(Self {
+            workspace,
+            ws_graph,
+            reachable_upstreams,
+            member_lpm_configs: HashMap::new(),
+        }))
+    }
+
+    fn upstreams_defining_task(&mut self, upstream_task: &str) -> Result<Vec<String>, LpmError> {
+        let mut defining = Vec::new();
+        for &idx in &self.reachable_upstreams {
+            let upstream = &self.workspace.members[idx];
+            let has_script = upstream.package.scripts.contains_key(upstream_task);
+            let has_local_task = if has_script {
+                false
+            } else {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.member_lpm_configs.entry(idx)
+                {
+                    let cfg = lpm_runner::lpm_json::read_lpm_json_for_task(&upstream.path)?;
+                    entry.insert(cfg);
+                }
+                self.member_lpm_configs
+                    .get(&idx)
+                    .and_then(Option::as_ref)
+                    .and_then(|cfg| cfg.tasks.get(upstream_task))
+                    .is_some_and(|task| task.command.is_some() || !task.depends_on.is_empty())
+            };
+            if has_script || has_local_task {
+                defining.push(self.ws_graph.members[idx].name.clone());
+            }
+        }
+        defining.sort();
+        defining.dedup();
+        Ok(defining)
+    }
 }
 
 fn prepare_single_package_task_plan_with_loaded(
+    project_dir: &Path,
     scripts: &[String],
     lpm_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
     package: Option<lpm_workspace::PackageJson>,
@@ -738,14 +842,44 @@ fn prepare_single_package_task_plan_with_loaded(
                 }
             }
         })?;
+
+    let package_has_any_deps = package.as_ref().is_some_and(|pkg| {
+        !pkg.dependencies.is_empty()
+            || !pkg.dev_dependencies.is_empty()
+            || !pkg.optional_dependencies.is_empty()
+            || !pkg.peer_dependencies.is_empty()
+    });
+    let mut workspace_lookup: Option<Option<UpstreamWorkspaceLookup>> = None;
+
     for name in levels.iter().flatten() {
-        if let Some(task) = tasks.get(name)
-            && !task.inherited_depends_on
-            && let Some(dependency) = task.depends_on.iter().find(|dep| dep.starts_with('^'))
-        {
-            return Err(LpmError::Task(format!(
-                "task '{name}' requires workspace dependency '{dependency}'; use --filter or --all to select workspace tasks"
-            )));
+        if let Some(task) = tasks.get(name) {
+            for dependency in task.depends_on.iter().filter(|dep| dep.starts_with('^')) {
+                if !task.inherited_depends_on {
+                    return Err(LpmError::Task(format!(
+                        "task '{name}' requires workspace dependency '{dependency}'; use --filter or --all to select workspace tasks"
+                    )));
+                }
+                if !package_has_any_deps {
+                    continue;
+                }
+                let lookup = match &mut workspace_lookup {
+                    Some(existing) => existing,
+                    None => {
+                        workspace_lookup.insert(UpstreamWorkspaceLookup::discover(project_dir)?)
+                    }
+                };
+                let Some(lookup) = lookup.as_mut() else {
+                    continue;
+                };
+                let upstream_task = dependency.trim_start_matches('^');
+                let defining_upstreams = lookup.upstreams_defining_task(upstream_task)?;
+                if !defining_upstreams.is_empty() {
+                    return Err(LpmError::Task(format!(
+                        "task '{name}' requires workspace dependency '{dependency}' (defined by {}); use --filter or --all to select workspace tasks",
+                        defining_upstreams.join(", ")
+                    )));
+                }
+            }
         }
     }
 
@@ -1004,7 +1138,12 @@ fn try_run_external_shortcut_sync_inner(
             return Ok(None);
         };
         let scripts = std::slice::from_ref(command_name);
-        let plan = prepare_single_package_task_plan_with_loaded(scripts, lpm_config, package)?;
+        let plan = prepare_single_package_task_plan_with_loaded(
+            project_dir,
+            scripts,
+            lpm_config,
+            package,
+        )?;
         if sync_injected::may_follow(workspace_root.as_ref(), &plan.task_names()) {
             return Ok(None);
         }

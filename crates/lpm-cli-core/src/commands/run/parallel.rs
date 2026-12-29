@@ -1,11 +1,13 @@
 use super::cache::{
-    CacheContext, CacheStoreRequest, CompletedTaskCacheIdentity, WorkspaceCacheContract,
-    WorkspaceDependencyIdentities, complete_task_cache_identity, prepare_cache_context_with_config,
-    resolve_task_dependency_identities, try_cache_hit_with_context, try_cache_store_with_context,
-    watch_task,
+    CacheContext, CacheLookupOutcome, CacheStoreRequest, CompletedTaskCacheIdentity,
+    WorkspaceCacheContract, WorkspaceDependencyIdentities, capture_pre_execution_outputs_for_task,
+    complete_task_cache_identity, prepare_cache_context_with_config,
+    record_uncached_outputs_for_task, resolve_task_dependency_identities,
+    try_cache_hit_with_context, try_cache_store_with_context, watch_task,
 };
 use super::format::{
-    TaskOutputPolicy, TaskResult, TaskRunReport, build_rerun_argv, compact_failure_tail,
+    TaskCacheNotice, TaskOutputPolicy, TaskResult, TaskRunReport, build_rerun_argv,
+    compact_failure_tail, emit_output_conflict_notice, emit_untracked_outputs_notice,
     failure_tail_from_error, format_failed_task_output_footer, format_failed_task_output_header,
     format_rerun_command, format_run_failure_detail, print_captured_stderr, print_json_summary,
     print_results_summary, print_task_result_as, print_task_stdout, task_failure,
@@ -155,10 +157,14 @@ pub(super) fn run_tasks_parallel(
         Some(scope) => format!("{scope}:{name}"),
         None => name.to_owned(),
     };
-    let print_result = |result: &TaskResult| print_task_result_as(result, &label(&result.name));
     let env_access = lpm_runner::env_access::EnvAccessScope::current_or_new();
     let _env_access_binding = env_access.bind();
     let json_output = output_policy.reserve_stdout;
+    let print_result = |result: &TaskResult| {
+        if !json_output {
+            print_task_result_as(result, &label(&result.name));
+        }
+    };
     let total_start = std::time::Instant::now();
     let mut all_results: Vec<TaskResult> = Vec::new();
     let mut failed_tasks = initially_failed_tasks.clone();
@@ -166,7 +172,7 @@ pub(super) fn run_tasks_parallel(
 
     // Show execution plan when there's parallelism
     let total_tasks: usize = levels.iter().map(|l| l.len()).sum();
-    if levels.len() > 1 || levels.first().map_or(0, |l| l.len()) > 1 {
+    if !json_output && (levels.len() > 1 || levels.first().map_or(0, |l| l.len()) > 1) {
         install_ui::phase_line(crate::install_ui::terminal_line!(
             "Running {} tasks",
             install_ui::yellow(&total_tasks.to_string())
@@ -230,23 +236,32 @@ pub(super) fn run_tasks_parallel(
                     }
                     print_result(&result);
                     if !result.success && !stderr.is_empty() && (!stream || json_output) {
-                        install_ui::detail("");
-                        install_ui::detail_line(format_failed_task_output_header(&result.name));
+                        if !json_output {
+                            install_ui::detail("");
+                            install_ui::detail_line(format_failed_task_output_header(&result.name));
+                        }
                         print_captured_stderr(&stderr);
-                        install_ui::detail_line(format_failed_task_output_footer());
+                        if !json_output {
+                            install_ui::detail_line(format_failed_task_output_footer());
+                        }
                     }
                     all_results.push(result);
                 }
                 Ok(Err(error)) => {
                     // The others may never end, so this can't wait for them.
-                    if !running.is_empty() {
+                    if !json_output && !running.is_empty() {
                         install_ui::detail_line(format_run_failure_detail(&task.name, &error));
                     }
                     preparation_error.get_or_insert(error);
                 }
                 Err(_) => {
                     let name = task.name;
-                    install_ui::detail_line(format_run_failure_detail(&name, "thread panicked"));
+                    if !json_output {
+                        install_ui::detail_line(format_run_failure_detail(
+                            &name,
+                            "thread panicked",
+                        ));
+                    }
                     failed_tasks.insert(name.clone());
                     let (rerun_command, rerun_argv) =
                         if lpm_runner::script::is_hidden_script_name(&name) {
@@ -267,6 +282,7 @@ pub(super) fn run_tasks_parallel(
                         failure_tail: Some("thread panicked".to_string()),
                         rerun_command,
                         rerun_argv,
+                        cache_notice: TaskCacheNotice::default(),
                     });
                 }
             }
@@ -291,6 +307,7 @@ pub(super) fn run_tasks_parallel(
                 failure_tail: None,
                 rerun_command: None,
                 rerun_argv: None,
+                cache_notice: TaskCacheNotice::default(),
             });
             print_result(all_results.last().unwrap());
             failed_tasks.insert(task.clone());
@@ -345,6 +362,7 @@ pub(super) fn run_tasks_parallel(
                     failure_tail: None,
                     rerun_command: None,
                     rerun_argv: None,
+                    cache_notice: TaskCacheNotice::default(),
                 });
                 print_result(all_results.last().unwrap());
                 continue;
@@ -364,57 +382,78 @@ pub(super) fn run_tasks_parallel(
                     bin_hint,
                     lpm_config,
                     session.clone(),
+                    json_output,
                 )?,
                 None => None,
             };
             let _cache_mask_guard = cache_context.as_ref().map(CacheContext::activate_masking);
-            let cache_hit = cache_context
+            let mut cache_notice = TaskCacheNotice {
+                warnings: cache_context
+                    .as_ref()
+                    .map_or_else(Vec::new, CacheContext::unmatched_input_warnings),
+                ..TaskCacheNotice::default()
+            };
+            let cache_lookup = cache_context
                 .as_ref()
                 .map(|context| try_cache_hit_with_context(project_dir, context))
-                .transpose()?
-                .flatten();
-            if let Some(hit) = cache_hit {
-                if !hit.stdout.is_empty() {
-                    print_task_stdout(&hit.stdout, json_output);
+                .transpose()?;
+            match cache_lookup {
+                Some(CacheLookupOutcome::Hit(hit)) => {
+                    emit_untracked_outputs_notice(task_name, &hit.untracked_outputs, json_output);
+                    cache_notice.untracked_outputs = hit.untracked_outputs;
+                    if !hit.stdout.is_empty() {
+                        print_task_stdout(&hit.stdout, json_output);
+                    }
+                    if !hit.stderr.is_empty() {
+                        print_captured_stderr(&hit.stderr);
+                    }
+                    all_results.push(TaskResult {
+                        name: task_name.clone(),
+                        success: true,
+                        exit_code: None,
+                        phase: None,
+                        duration: start.elapsed(),
+                        cached: true,
+                        skipped: false,
+                        failure_tail: None,
+                        rerun_command: None,
+                        rerun_argv: None,
+                        cache_notice,
+                    });
+                    let context = cache_context.as_ref().ok_or_else(|| {
+                        LpmError::Task(format!("cache context missing for task '{task_name}'"))
+                    })?;
+                    if let Some(identity) = complete_task_cache_identity(
+                        project_dir,
+                        task_name,
+                        context,
+                        &hit.meta.folders_without_env_project,
+                    ) {
+                        cache_identities.insert(task_name.clone(), identity);
+                    }
+                    print_result(all_results.last().unwrap());
+                    continue;
                 }
-                if !hit.stderr.is_empty() {
-                    print_captured_stderr(&hit.stderr);
+                Some(CacheLookupOutcome::Conflict(paths)) => {
+                    emit_output_conflict_notice(task_name, &paths, json_output);
+                    cache_notice.cache_miss_reason = Some("output_conflict".to_string());
+                    cache_notice.conflict_outputs = paths;
                 }
-                all_results.push(TaskResult {
-                    name: task_name.clone(),
-                    success: true,
-                    exit_code: None,
-                    phase: None,
-                    duration: start.elapsed(),
-                    cached: true,
-                    skipped: false,
-                    failure_tail: None,
-                    rerun_command: None,
-                    rerun_argv: None,
-                });
-                let context = cache_context.as_ref().ok_or_else(|| {
-                    LpmError::Task(format!("cache context missing for task '{task_name}'"))
-                })?;
-                if let Some(identity) = complete_task_cache_identity(
-                    project_dir,
-                    task_name,
-                    context,
-                    &hit.meta.folders_without_env_project,
-                ) {
-                    cache_identities.insert(task_name.clone(), identity);
-                }
-                print_result(all_results.last().unwrap());
-                continue;
+                Some(CacheLookupOutcome::Miss) | None => {}
             }
 
-            install_ui::phase_untrusted(&format!(
-                "Running {}",
-                lpm_common::sanitize_terminal_inline(task_name)
-            ));
+            if !json_output {
+                install_ui::phase_untrusted(&format!(
+                    "Running {}",
+                    lpm_common::sanitize_terminal_inline(task_name)
+                ));
+            }
 
             // Use captured execution when caching is enabled.
             let caching_enabled = cache_context.is_some();
             let task_marker = caching_enabled.then(watch_task).transpose()?;
+            let pre_outputs =
+                capture_pre_execution_outputs_for_task(project_dir, task_name, lpm_config);
 
             if json_output {
                 match run_task_captured_with_reserved_stdout_retaining_error(
@@ -431,7 +470,8 @@ pub(super) fn run_tasks_parallel(
                         let duration_ms = start.elapsed().as_millis() as u64;
                         if !output.stdout_truncated
                             && let (Some(context), Some(task)) = (&cache_context, &task_marker)
-                            && let Some(identity) = try_cache_store_with_context(
+                        {
+                            let outcome = try_cache_store_with_context(
                                 CacheStoreRequest {
                                     task,
                                     project_dir,
@@ -443,11 +483,23 @@ pub(super) fn run_tasks_parallel(
                                     duration_ms,
                                     stdout: &output.stdout,
                                     stderr: &output.stderr,
+                                    pre_outputs: &pre_outputs,
+                                    json_output,
                                 },
                                 context,
-                            )
-                        {
-                            cache_identities.insert(task_name.clone(), identity);
+                            );
+                            cache_notice.warnings.extend(outcome.warnings);
+                            if let Some(identity) = outcome.identity {
+                                cache_identities.insert(task_name.clone(), identity);
+                            }
+                        } else {
+                            record_uncached_outputs_for_task(
+                                project_dir,
+                                task_name,
+                                lpm_config,
+                                &pre_outputs,
+                                task_marker.as_ref(),
+                            );
                         }
                         env_access.check()?;
                         all_results.push(TaskResult {
@@ -461,11 +513,19 @@ pub(super) fn run_tasks_parallel(
                             failure_tail: None,
                             rerun_command: None,
                             rerun_argv: None,
+                            cache_notice,
                         });
                         print_result(all_results.last().unwrap());
                     }
                     Err(error @ LpmError::EnvNotFound(_)) => return Err(error),
                     Err(error) => {
+                        record_uncached_outputs_for_task(
+                            project_dir,
+                            task_name,
+                            lpm_config,
+                            &pre_outputs,
+                            task_marker.as_ref(),
+                        );
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
                         let (rerun_command, rerun_argv) =
@@ -476,7 +536,9 @@ pub(super) fn run_tasks_parallel(
                                 let cmd = format_rerun_command(&argv);
                                 (Some(cmd), Some(argv))
                             };
-                        install_ui::detail_line(format_run_failure_detail(task_name, &error));
+                        if !json_output {
+                            install_ui::detail_line(format_run_failure_detail(task_name, &error));
+                        }
                         all_results.push(TaskResult {
                             name: task_name.clone(),
                             success: false,
@@ -488,6 +550,7 @@ pub(super) fn run_tasks_parallel(
                             failure_tail,
                             rerun_command,
                             rerun_argv,
+                            cache_notice,
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -508,7 +571,8 @@ pub(super) fn run_tasks_parallel(
                         let duration_ms = start.elapsed().as_millis() as u64;
                         if !output.stdout_truncated
                             && let (Some(context), Some(task)) = (&cache_context, &task_marker)
-                            && let Some(identity) = try_cache_store_with_context(
+                        {
+                            let outcome = try_cache_store_with_context(
                                 CacheStoreRequest {
                                     task,
                                     project_dir,
@@ -520,11 +584,23 @@ pub(super) fn run_tasks_parallel(
                                     duration_ms,
                                     stdout: &output.stdout,
                                     stderr: &output.stderr,
+                                    pre_outputs: &pre_outputs,
+                                    json_output,
                                 },
                                 context,
-                            )
-                        {
-                            cache_identities.insert(task_name.clone(), identity);
+                            );
+                            cache_notice.warnings.extend(outcome.warnings);
+                            if let Some(identity) = outcome.identity {
+                                cache_identities.insert(task_name.clone(), identity);
+                            }
+                        } else {
+                            record_uncached_outputs_for_task(
+                                project_dir,
+                                task_name,
+                                lpm_config,
+                                &pre_outputs,
+                                task_marker.as_ref(),
+                            );
                         }
                         env_access.check()?;
                         all_results.push(TaskResult {
@@ -538,11 +614,19 @@ pub(super) fn run_tasks_parallel(
                             failure_tail: None,
                             rerun_command: None,
                             rerun_argv: None,
+                            cache_notice,
                         });
                         print_result(all_results.last().unwrap());
                     }
                     Err(error @ LpmError::EnvNotFound(_)) => return Err(error),
                     Err(error) => {
+                        record_uncached_outputs_for_task(
+                            project_dir,
+                            task_name,
+                            lpm_config,
+                            &pre_outputs,
+                            task_marker.as_ref(),
+                        );
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
                         let (rerun_command, rerun_argv) =
@@ -553,7 +637,9 @@ pub(super) fn run_tasks_parallel(
                                 let cmd = format_rerun_command(&argv);
                                 (Some(cmd), Some(argv))
                             };
-                        install_ui::detail_line(format_run_failure_detail(task_name, &error));
+                        if !json_output {
+                            install_ui::detail_line(format_run_failure_detail(task_name, &error));
+                        }
                         all_results.push(TaskResult {
                             name: task_name.clone(),
                             success: false,
@@ -565,6 +651,7 @@ pub(super) fn run_tasks_parallel(
                             failure_tail,
                             rerun_command,
                             rerun_argv,
+                            cache_notice,
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -581,6 +668,13 @@ pub(super) fn run_tasks_parallel(
                     lpm_config,
                 ) {
                     Ok(()) => {
+                        record_uncached_outputs_for_task(
+                            project_dir,
+                            task_name,
+                            lpm_config,
+                            &pre_outputs,
+                            task_marker.as_ref(),
+                        );
                         all_results.push(TaskResult {
                             name: task_name.clone(),
                             success: true,
@@ -592,11 +686,19 @@ pub(super) fn run_tasks_parallel(
                             failure_tail: None,
                             rerun_command: None,
                             rerun_argv: None,
+                            cache_notice,
                         });
                         print_result(all_results.last().unwrap());
                     }
                     Err(error @ LpmError::EnvNotFound(_)) => return Err(error),
                     Err(error) => {
+                        record_uncached_outputs_for_task(
+                            project_dir,
+                            task_name,
+                            lpm_config,
+                            &pre_outputs,
+                            task_marker.as_ref(),
+                        );
                         let (exit_code, phase) = task_failure(&error);
                         let failure_tail = failure_tail_from_error(&error);
                         let (rerun_command, rerun_argv) =
@@ -607,7 +709,9 @@ pub(super) fn run_tasks_parallel(
                                 let cmd = format_rerun_command(&argv);
                                 (Some(cmd), Some(argv))
                             };
-                        install_ui::detail_line(format_run_failure_detail(task_name, &error));
+                        if !json_output {
+                            install_ui::detail_line(format_run_failure_detail(task_name, &error));
+                        }
                         all_results.push(TaskResult {
                             name: task_name.clone(),
                             success: false,
@@ -619,6 +723,7 @@ pub(super) fn run_tasks_parallel(
                             failure_tail,
                             rerun_command,
                             rerun_argv,
+                            cache_notice,
                         });
                         print_result(all_results.last().unwrap());
                         failed_tasks.insert(task_name.clone());
@@ -697,6 +802,7 @@ pub(super) fn run_tasks_parallel(
                             failure_tail: None,
                             rerun_command: None,
                             rerun_argv: None,
+                            cache_notice: TaskCacheNotice::default(),
                         },
                         String::new(),
                         String::new(),
@@ -718,45 +824,64 @@ pub(super) fn run_tasks_parallel(
                         &hint_clone,
                         config_clone.as_deref(),
                         session,
+                        json_output,
                     )?,
                     None => None,
                 };
                 let _cache_mask_guard = cache_context.as_ref().map(CacheContext::activate_masking);
-                let cache_hit = cache_context
+                let mut cache_notice = TaskCacheNotice {
+                    warnings: cache_context
+                        .as_ref()
+                        .map_or_else(Vec::new, CacheContext::unmatched_input_warnings),
+                    ..TaskCacheNotice::default()
+                };
+                let cache_lookup = cache_context
                     .as_ref()
                     .map(|context| try_cache_hit_with_context(&dir, context))
-                    .transpose()?
-                    .flatten();
-                if let Some(hit) = cache_hit {
-                    let context = cache_context.as_ref().ok_or_else(|| {
-                        LpmError::Task(format!("cache context missing for task '{name}'"))
-                    })?;
-                    let cache_identity = complete_task_cache_identity(
-                        &dir,
-                        &name,
-                        context,
-                        &hit.meta.folders_without_env_project,
-                    );
-                    return Ok((
-                        TaskResult {
-                            name,
-                            success: true,
-                            exit_code: None,
-                            phase: None,
-                            duration: start.elapsed(),
-                            cached: true,
-                            skipped: false,
-                            failure_tail: None,
-                            rerun_command: None,
-                            rerun_argv: None,
-                        },
-                        hit.stdout,
-                        hit.stderr,
-                        cache_identity,
-                    ));
+                    .transpose()?;
+                match cache_lookup {
+                    Some(CacheLookupOutcome::Hit(hit)) => {
+                        emit_untracked_outputs_notice(&name, &hit.untracked_outputs, json_output);
+                        cache_notice.untracked_outputs = hit.untracked_outputs;
+                        let context = cache_context.as_ref().ok_or_else(|| {
+                            LpmError::Task(format!("cache context missing for task '{name}'"))
+                        })?;
+                        let cache_identity = complete_task_cache_identity(
+                            &dir,
+                            &name,
+                            context,
+                            &hit.meta.folders_without_env_project,
+                        );
+                        return Ok((
+                            TaskResult {
+                                name,
+                                success: true,
+                                exit_code: None,
+                                phase: None,
+                                duration: start.elapsed(),
+                                cached: true,
+                                skipped: false,
+                                failure_tail: None,
+                                rerun_command: None,
+                                rerun_argv: None,
+                                cache_notice,
+                            },
+                            hit.stdout,
+                            hit.stderr,
+                            cache_identity,
+                        ));
+                    }
+                    Some(CacheLookupOutcome::Conflict(paths)) => {
+                        emit_output_conflict_notice(&name, &paths, json_output);
+                        cache_notice.cache_miss_reason = Some("output_conflict".to_string());
+                        cache_notice.conflict_outputs = paths;
+                    }
+                    Some(CacheLookupOutcome::Miss) | None => {}
                 }
 
                 let task_marker = cache_context.is_some().then(watch_task).transpose()?;
+                let pre_outputs =
+                    capture_pre_execution_outputs_for_task(&dir, &name, config_clone.as_deref());
                 // Resolve command from lpm.json or package.json
                 let command_override = tasks_clone.get(&name).and_then(|tc| tc.command.clone());
 
@@ -816,7 +941,7 @@ pub(super) fn run_tasks_parallel(
                             && let (Some(context), Some(task)) = (&cache_context, &task_marker)
                         {
                             let duration_ms = start.elapsed().as_millis() as u64;
-                            try_cache_store_with_context(
+                            let outcome = try_cache_store_with_context(
                                 CacheStoreRequest {
                                     task,
                                     project_dir: &dir,
@@ -828,10 +953,21 @@ pub(super) fn run_tasks_parallel(
                                     duration_ms,
                                     stdout: &output.stdout,
                                     stderr: &output.stderr,
+                                    pre_outputs: &pre_outputs,
+                                    json_output,
                                 },
                                 context,
-                            )
+                            );
+                            cache_notice.warnings.extend(outcome.warnings);
+                            outcome.identity
                         } else {
+                            record_uncached_outputs_for_task(
+                                &dir,
+                                &name,
+                                config_clone.as_deref(),
+                                &pre_outputs,
+                                task_marker.as_ref(),
+                            );
                             None
                         };
                         worker_env_access.check()?;
@@ -847,6 +983,7 @@ pub(super) fn run_tasks_parallel(
                                 failure_tail: None,
                                 rerun_command: None,
                                 rerun_argv: None,
+                                cache_notice,
                             },
                             truncate_output(output.stdout),
                             truncate_output(output.stderr),
@@ -855,6 +992,13 @@ pub(super) fn run_tasks_parallel(
                     }
                     Err(error @ LpmError::EnvNotFound(_)) => Err(error),
                     Err(error) => {
+                        record_uncached_outputs_for_task(
+                            &dir,
+                            &name,
+                            config_clone.as_deref(),
+                            &pre_outputs,
+                            task_marker.as_ref(),
+                        );
                         let (exit_code, phase) = task_failure(&error);
                         let (stdout, stderr) = match error {
                             LpmError::ScriptWithOutput { stdout, stderr, .. }
@@ -890,6 +1034,7 @@ pub(super) fn run_tasks_parallel(
                                 failure_tail,
                                 rerun_command,
                                 rerun_argv,
+                                cache_notice,
                             },
                             truncate_output(stdout),
                             truncate_output(stderr),
@@ -938,6 +1083,7 @@ pub(super) fn run_tasks_parallel(
                 failure_tail: None,
                 rerun_command: None,
                 rerun_argv: None,
+                cache_notice: TaskCacheNotice::default(),
             });
             print_result(all_results.last().unwrap());
         }
@@ -946,7 +1092,9 @@ pub(super) fn run_tasks_parallel(
     all_results.sort_by_key(|result| plan.iter().position(|task| **task == result.name));
 
     env_access.check()?;
-    print_results_summary(&all_results, total_start.elapsed());
+    if !json_output {
+        print_results_summary(&all_results, total_start.elapsed());
+    }
 
     if output_policy.report_json {
         print_json_summary(&all_results, total_start.elapsed())?;

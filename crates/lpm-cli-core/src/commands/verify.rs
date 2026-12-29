@@ -21,9 +21,10 @@ use lpm_runner::execution::ExecutionSignals;
 use lpm_task::graph::WorkspaceGraph;
 
 use crate::commands::run::cache::{
-    CacheStoreRequest, CompletedTaskCacheIdentity, TaskDependencyIdentity, WorkspaceCacheContract,
-    WorkspaceDependencyIdentities, complete_task_cache_identity, is_task_cached_with_config,
-    prepare_cache_context_with_config, resolve_task_dependency_identities,
+    CacheLookupOutcome, CacheStoreRequest, CompletedTaskCacheIdentity, TaskDependencyIdentity,
+    WorkspaceCacheContract, WorkspaceDependencyIdentities, capture_pre_execution_outputs_for_task,
+    complete_task_cache_identity, is_task_cached_with_config, prepare_cache_context_with_config,
+    record_uncached_outputs_for_task, resolve_task_dependency_identities,
     try_cache_hit_with_context, try_cache_store_with_context, watch_task,
 };
 use crate::commands::run::format::{build_rerun_argv, compact_failure_tail, format_rerun_command};
@@ -96,6 +97,8 @@ struct VerifyReport {
     scope: VerifyScope,
     steps: Vec<VerifyStepReport>,
     failures: Vec<VerifyFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     log_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -154,7 +157,7 @@ impl VerifyPlan {
             return Ok(());
         }
         let dir = &self.targets[idx].dir;
-        let member_lpm = lpm_runner::lpm_json::read_lpm_json(dir).map_err(|err| {
+        let member_lpm = lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(dir, |err| {
             LpmError::Task(format!(
                 "failed to read {}: {err}",
                 dir.join("lpm.json").display()
@@ -329,6 +332,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                 plan.focus.clone(),
                 steps,
                 failures,
+                Vec::new(),
                 log_writer,
                 total_start,
                 options.json,
@@ -426,6 +430,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                         plan.focus.clone(),
                         steps,
                         failures,
+                        Vec::new(),
                         log_writer,
                         total_start,
                         options.json,
@@ -458,6 +463,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                         plan.focus.clone(),
                         steps,
                         failures,
+                        Vec::new(),
                         log_writer,
                         total_start,
                         options.json,
@@ -565,12 +571,14 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
     };
 
     let focus_envelope = plan.focus.clone();
+    let json_output = options.json;
     let stage_result = tokio::task::spawn_blocking(move || {
         let signals = ExecutionSignals::new()?;
         let env_access = EnvAccessScope::current_or_new();
         let log_writer = Mutex::new(log_writer);
         let mut stage_steps = Vec::with_capacity(3);
         let mut stage_failures = Vec::new();
+        let mut stage_warnings = Vec::new();
         let mut interrupted_code: Option<i32> = None;
 
         for (stage_name, expansion) in stage_expansions {
@@ -588,11 +596,13 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
                 &target_bin_hints,
                 workspace_contract.as_ref(),
                 no_cache,
+                json_output,
                 concurrency,
                 &signals,
                 &env_access,
                 &mut stage_steps,
                 &mut stage_failures,
+                &mut stage_warnings,
                 &log_writer,
             ) {
                 interrupted_code = Some(code);
@@ -610,12 +620,18 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         if interrupted_code.is_none() {
             env_access.check()?;
         }
-        Ok::<_, LpmError>((stage_steps, stage_failures, log_writer, interrupted_code))
+        Ok::<_, LpmError>((
+            stage_steps,
+            stage_failures,
+            stage_warnings,
+            log_writer,
+            interrupted_code,
+        ))
     })
     .await
     .map_err(|err| LpmError::Internal(format!("verify stage worker panicked: {err}")))??;
 
-    let (stage_steps, stage_failures, log_writer, interrupted_code) = stage_result;
+    let (stage_steps, stage_failures, stage_warnings, log_writer, interrupted_code) = stage_result;
     if let Some(code) = interrupted_code {
         return Err(LpmError::ExitCode(code));
     }
@@ -627,6 +643,7 @@ pub async fn run(cwd: &Path, options: VerifyOptions) -> Result<(), LpmError> {
         focus_envelope,
         steps,
         failures,
+        stage_warnings,
         log_writer,
         total_start,
         options.json,
@@ -770,6 +787,7 @@ fn emit_focus_exclusion_verify(
         scope,
         steps: Vec::new(),
         failures: Vec::new(),
+        warnings: Vec::new(),
         log_path: None,
         remediation: Some(VerifyRemediation {
             actor: "agent",
@@ -812,8 +830,7 @@ fn resolve_verify_plan(
             LpmError::PackageJson(format!("failed to read {}: {error}", pkg_path.display()))
         })?;
         let name = pkg.name.clone().unwrap_or_else(|| "project".to_string());
-        let lpm_config =
-            lpm_runner::lpm_json::read_lpm_json(&project_dir).map_err(LpmError::Task)?;
+        let lpm_config = lpm_runner::lpm_json::read_lpm_json_for_task(&project_dir)?;
         let target = VerifyTarget {
             name: name.clone(),
             filter_spec: None,
@@ -1250,11 +1267,19 @@ fn target_has_any_verify_stage(target: &VerifyTarget, skip_root_lpm_delegation: 
 /// Returns true only when a root workspace script fans out across workspace
 /// members (e.g. `lpm verify`, `lpm run --all test`, `lpm test --filter ...`)
 /// rather than running root-specific work like `lpm run integration` or `lpm exec vitest`.
-fn script_delegates_to_workspace_fanout(cmd: &str) -> bool {
+pub(crate) fn script_delegates_to_workspace_fanout(cmd: &str) -> bool {
     let tokens: Vec<&str> = cmd.split_whitespace().collect();
     let Some(lpm_pos) = tokens.iter().position(|tok| {
-        let lower = tok.to_ascii_lowercase();
-        matches!(lower.as_str(), "lpm" | "lpm.cmd" | "lpm.exe")
+        let trimmed = tok.trim_matches(|c| c == '"' || c == '\'');
+        let basename = std::path::Path::new(trimmed)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(trimmed);
+        let lower = basename.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "lpm" | "lpm.cmd" | "lpm.exe" | "lpm-rs" | "lpm-rs.exe"
+        )
     }) else {
         return false;
     };
@@ -1509,6 +1534,7 @@ struct MemberStageResult {
     failed_tasks: Vec<String>,
     completed_identities: HashMap<String, Arc<CompletedTaskCacheIdentity>>,
     failures: Vec<VerifyFailure>,
+    warnings: Vec<serde_json::Value>,
     interrupted: Option<i32>,
     env_denied: bool,
 }
@@ -1524,11 +1550,13 @@ fn run_script_stage(
     target_bin_hints: &[Arc<ManagedRuntimeHint>],
     workspace_contract: Option<&WorkspaceCacheContract>,
     no_cache: bool,
+    json_output: bool,
     concurrency: usize,
     signals: &ExecutionSignals,
     env_access: &EnvAccessScope,
     steps: &mut Vec<VerifyStepReport>,
     failures: &mut Vec<VerifyFailure>,
+    warnings: &mut Vec<serde_json::Value>,
     log_writer: &Mutex<FailureLogWriter>,
 ) -> Option<i32> {
     let stage_start = Instant::now();
@@ -1611,6 +1639,7 @@ fn run_script_stage(
                         target_bin_hints[idx].as_ref(),
                         workspace_contract,
                         no_cache,
+                        json_output,
                         signals,
                         env_access,
                         &stage_identities,
@@ -1650,6 +1679,7 @@ fn run_script_stage(
                                 target_bin_hints[member_idx].as_ref(),
                                 workspace_contract,
                                 no_cache,
+                                json_output,
                                 signals,
                                 env_access,
                                 &stage_identities,
@@ -1690,6 +1720,9 @@ fn run_script_stage(
             if !res.failures.is_empty() {
                 stage_failed = true;
                 failures.extend(res.failures);
+            }
+            if !res.warnings.is_empty() {
+                warnings.extend(res.warnings);
             }
             for task_name in res.failed_tasks {
                 stage_failed = true;
@@ -1732,6 +1765,7 @@ fn execute_member_stage_tasks(
     bin_hint: &ManagedRuntimeHint,
     workspace_contract: Option<&WorkspaceCacheContract>,
     no_cache: bool,
+    json_output: bool,
     signals: &ExecutionSignals,
     env_access: &EnvAccessScope,
     stage_identities: &HashMap<(usize, String), Arc<CompletedTaskCacheIdentity>>,
@@ -1748,6 +1782,7 @@ fn execute_member_stage_tasks(
         failed_tasks: Vec::new(),
         completed_identities: HashMap::new(),
         failures: Vec::new(),
+        warnings: Vec::new(),
         interrupted: None,
         env_denied: false,
     };
@@ -1869,6 +1904,7 @@ fn execute_member_stage_tasks(
             continue;
         }
 
+        let mut task_warnings = Vec::new();
         match run_single_task_with_cache(
             target,
             task_name,
@@ -1877,12 +1913,15 @@ fn execute_member_stage_tasks(
             workspace_contract,
             dependency_identities.as_deref(),
             no_cache,
+            json_output,
+            &mut task_warnings,
         ) {
             Ok((cached, identity)) => {
                 if env_access.check().is_err() {
                     result.env_denied = true;
                     return result;
                 }
+                result.warnings.extend(task_warnings);
                 if let Some(identity) = identity {
                     result
                         .completed_identities
@@ -1891,6 +1930,7 @@ fn execute_member_stage_tasks(
                 local_cached.insert(task_name.clone(), cached);
             }
             Err(err) => {
+                result.warnings.extend(task_warnings);
                 if let Err(LpmError::ExitCode(code)) = signals.check() {
                     result.interrupted = Some(code);
                     return result;
@@ -2003,6 +2043,12 @@ fn build_workspace_dependency_identities(
     map
 }
 
+type SingleTaskVerifyOutcome = (bool, Option<Arc<CompletedTaskCacheIdentity>>);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-task verify execution passes target, task graph, runtime hint, cache contract, output mode, and warning sink"
+)]
 fn run_single_task_with_cache(
     target: &VerifyTarget,
     task_name: &str,
@@ -2011,7 +2057,9 @@ fn run_single_task_with_cache(
     workspace_contract: Option<&WorkspaceCacheContract>,
     dependency_identities: Option<&[TaskDependencyIdentity]>,
     no_cache: bool,
-) -> Result<(bool, Option<Arc<CompletedTaskCacheIdentity>>), LpmError> {
+    json_output: bool,
+    warnings: &mut Vec<serde_json::Value>,
+) -> Result<SingleTaskVerifyOutcome, LpmError> {
     let _pinned = lpm_runner::env_access::pin_vault_reads();
 
     let cache_context = if !no_cache
@@ -2028,6 +2076,7 @@ fn run_single_task_with_cache(
             bin_hint,
             target.lpm_config(),
             None,
+            json_output,
         )?
     } else {
         None
@@ -2036,16 +2085,63 @@ fn run_single_task_with_cache(
         .as_ref()
         .map(crate::commands::run::cache::CacheContext::activate_masking);
 
-    if let Some(ctx) = cache_context.as_ref()
-        && let Some(hit) = try_cache_hit_with_context(&target.dir, ctx)?
-    {
-        let identity = complete_task_cache_identity(
-            &target.dir,
-            task_name,
-            ctx,
-            &hit.meta.folders_without_env_project,
-        );
-        return Ok((true, identity));
+    let attach_package = |mut warning: serde_json::Value| -> serde_json::Value {
+        if target.is_workspace_member
+            && let Some(obj) = warning.as_object_mut()
+        {
+            obj.insert("package".to_string(), serde_json::json!(target.name));
+        }
+        warning
+    };
+
+    warnings.extend(
+        cache_context
+            .as_ref()
+            .map_or_else(Vec::new, |ctx| ctx.unmatched_input_warnings())
+            .into_iter()
+            .map(attach_package),
+    );
+
+    if let Some(ctx) = cache_context.as_ref() {
+        match try_cache_hit_with_context(&target.dir, ctx)? {
+            CacheLookupOutcome::Hit(hit) => {
+                crate::commands::run::format::emit_untracked_outputs_notice(
+                    task_name,
+                    &hit.untracked_outputs,
+                    json_output,
+                );
+                if !hit.untracked_outputs.is_empty() {
+                    warnings.push(attach_package(serde_json::json!({
+                        "code": "untracked_outputs",
+                        "task": task_name,
+                        "paths": hit.untracked_outputs,
+                    })));
+                }
+                let identity = complete_task_cache_identity(
+                    &target.dir,
+                    task_name,
+                    ctx,
+                    &hit.meta.folders_without_env_project,
+                );
+                return Ok((true, identity));
+            }
+            CacheLookupOutcome::Conflict(paths) => {
+                crate::commands::run::format::emit_output_conflict_notice(
+                    task_name,
+                    &paths,
+                    json_output,
+                );
+                if !paths.is_empty() {
+                    warnings.push(attach_package(serde_json::json!({
+                        "code": "output_conflict",
+                        "task": task_name,
+                        "cache_miss_reason": "output_conflict",
+                        "paths": paths,
+                    })));
+                }
+            }
+            CacheLookupOutcome::Miss => {}
+        }
     }
 
     let start = Instant::now();
@@ -2054,8 +2150,10 @@ fn run_single_task_with_cache(
     } else {
         None
     };
+    let pre_outputs =
+        capture_pre_execution_outputs_for_task(&target.dir, task_name, target.lpm_config());
 
-    let output = run_task_buffered_with_config(
+    let output = match run_task_buffered_with_config(
         &target.dir,
         task_name,
         &[],
@@ -2063,11 +2161,23 @@ fn run_single_task_with_cache(
         tasks,
         bin_hint,
         target.lpm_config(),
-    )?;
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            record_uncached_outputs_for_task(
+                &target.dir,
+                task_name,
+                target.lpm_config(),
+                &pre_outputs,
+                task_marker.as_ref(),
+            );
+            return Err(error);
+        }
+    };
 
     let identity = if let (Some(ctx), Some(marker)) = (cache_context.as_ref(), task_marker.as_ref())
     {
-        try_cache_store_with_context(
+        let outcome = try_cache_store_with_context(
             CacheStoreRequest {
                 task: marker,
                 project_dir: &target.dir,
@@ -2079,10 +2189,21 @@ fn run_single_task_with_cache(
                 duration_ms: start.elapsed().as_millis() as u64,
                 stdout: &output.stdout,
                 stderr: &output.stderr,
+                pre_outputs: &pre_outputs,
+                json_output,
             },
             ctx,
-        )
+        );
+        warnings.extend(outcome.warnings.into_iter().map(attach_package));
+        outcome.identity
     } else {
+        record_uncached_outputs_for_task(
+            &target.dir,
+            task_name,
+            target.lpm_config(),
+            &pre_outputs,
+            task_marker.as_ref(),
+        );
         None
     };
 
@@ -2182,11 +2303,16 @@ fn git_stdout_bytes(dir: &Path, args: &[&str]) -> Option<Vec<u8>> {
     Some(output.stdout)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "verify completion gathers scope, focus, steps, failures, warnings, log writer, timing, and output mode"
+)]
 fn finish_verify(
     scope: VerifyScope,
     focus: Option<crate::workspace_focus::WorkspaceFocusEnvelope>,
     steps: Vec<VerifyStepReport>,
     failures: Vec<VerifyFailure>,
+    warnings: Vec<serde_json::Value>,
     log_writer: FailureLogWriter,
     total_start: Instant,
     json_output: bool,
@@ -2217,6 +2343,7 @@ fn finish_verify(
         scope,
         steps,
         failures,
+        warnings,
         log_path,
         remediation,
         duration_ms: total_start.elapsed().as_millis() as u64,

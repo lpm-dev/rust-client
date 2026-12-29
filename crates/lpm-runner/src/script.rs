@@ -151,6 +151,12 @@ fn mark_script_child_env(env_vars: &mut dotenv::ChildEnv) {
     {
         env_vars.insert_runtime(LPM_VERIFY_ACTIVE_ENV.to_string(), root.clone());
     }
+    if let Some(active_run_ids) = crate::override_marker::current_child_active_run_ids() {
+        env_vars.insert_runtime(
+            crate::override_marker::ACTIVE_TASK_RUN_IDS_ENV.to_string(),
+            active_run_ids,
+        );
+    }
     mark_verified_deps_env(env_vars);
 }
 
@@ -3240,7 +3246,7 @@ fn run_command_captured_named_with_config(
 
 /// Resolve a development command, preferring an explicit lpm.json task command.
 pub fn script_command(project_dir: &Path, script_name: &str) -> Result<String, LpmError> {
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let config = lpm_json::read_lpm_json_for_task(project_dir)?;
     script_command_with_config(project_dir, script_name, config.as_ref())
 }
 
@@ -3425,7 +3431,7 @@ pub fn list_scripts(project_dir: &Path) -> Result<Vec<ListedScript>, LpmError> {
             )));
         }
     };
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let config = lpm_json::read_lpm_json_for_task(project_dir)?;
     let tasks = config.as_ref().map(|config| &config.tasks);
 
     let mut listed: HashMap<String, ListedScript> =

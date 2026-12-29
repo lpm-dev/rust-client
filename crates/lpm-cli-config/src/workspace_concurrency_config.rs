@@ -23,21 +23,31 @@ pub fn resolve_workspace_concurrency(
     workspace_root: &Path,
     cli_value: Option<NonZeroUsize>,
 ) -> Result<NonZeroUsize, LpmError> {
+    resolve_workspace_concurrency_with_explicit(workspace_root, cli_value).map(|(value, _)| value)
+}
+
+/// Like [`resolve_workspace_concurrency`], also reporting whether the value
+/// came from explicit user configuration (CLI, `lpm.toml`, or global config)
+/// rather than the built-in default.
+pub fn resolve_workspace_concurrency_with_explicit(
+    workspace_root: &Path,
+    cli_value: Option<NonZeroUsize>,
+) -> Result<(NonZeroUsize, bool), LpmError> {
     if let Some(value) = cli_value {
-        return Ok(value);
+        return Ok((value, true));
     }
 
     let project_path = workspace_root.join("lpm.toml");
     if let Some(value) = read_project_workspace_concurrency_from_file(&project_path)? {
-        return Ok(value);
+        return Ok((value, true));
     }
 
     let global_path = LpmRoot::from_env()?.root().join("config.toml");
     if let Some(value) = read_global_workspace_concurrency_from_file(&global_path)? {
-        return Ok(value);
+        return Ok((value, true));
     }
 
-    Ok(default_workspace_concurrency())
+    Ok((default_workspace_concurrency(), false))
 }
 
 pub fn resolve_workspace_concurrency_from_tables(

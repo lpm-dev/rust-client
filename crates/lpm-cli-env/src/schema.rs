@@ -122,8 +122,8 @@ pub(super) fn vars_example(
     env_input: Option<&str>,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(|err| err.into_lpm_error_with_read_fallback(LpmError::Env))?;
 
     let schema = config
         .as_ref()
@@ -230,8 +230,8 @@ pub(super) fn vars_print(
     } else {
         lpm_env::PrintFormat::Dotenv
     });
-    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::Env)?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(|err| err.into_lpm_error_with_read_fallback(LpmError::Env))?;
     if (schema_only || client_only)
         && config
             .as_ref()
@@ -381,8 +381,9 @@ pub(super) fn vars_check(
     scope: &super::arguments::Scope,
     json_output: bool,
 ) -> Result<(), LpmError> {
-    let lpm_config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(LpmError::Env)?;
+    let lpm_config =
+        lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+            .map_err(|err| err.into_lpm_error_with_read_fallback(LpmError::Env))?;
     let contract_origins = lpm_config
         .as_ref()
         .and_then(|config| config.env_contract_origins.as_ref());

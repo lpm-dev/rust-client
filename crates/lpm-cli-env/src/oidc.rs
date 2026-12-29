@@ -423,7 +423,10 @@ pub(super) async fn vars_oidc_allow(
     };
 
     if !envs.is_empty() {
-        let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+        let config = lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(
+            project_dir,
+            LpmError::Env,
+        )?;
         let empty = std::collections::HashMap::new();
         let env_map = config.as_ref().map_or(&empty, |c| &c.env);
         let environments = config.as_ref().and_then(|c| c.environments.as_ref());

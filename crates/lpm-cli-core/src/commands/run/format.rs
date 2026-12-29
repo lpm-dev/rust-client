@@ -7,12 +7,26 @@ use super::cache::CompletedTaskCacheIdentity;
 
 pub(super) fn print_captured_stdout(output: &str) {
     let masked = lpm_common::secret_mask::mask_active_str(output);
-    print!("{}", lpm_common::sanitize_terminal_multiline(&masked));
+    print!(
+        "{}",
+        lpm_common::sanitize_task_output_block(&masked, lpm_common::color::enabled())
+    );
 }
 
 pub(super) fn print_captured_stderr(output: &str) {
     let masked = lpm_common::secret_mask::mask_active_str(output);
-    eprint!("{}", lpm_common::sanitize_terminal_multiline(&masked));
+    eprint!(
+        "{}",
+        lpm_common::sanitize_task_output_block(&masked, lpm_common::color::enabled())
+    );
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct TaskCacheNotice {
+    pub(super) untracked_outputs: Vec<String>,
+    pub(super) cache_miss_reason: Option<String>,
+    pub(super) conflict_outputs: Vec<String>,
+    pub(super) warnings: Vec<serde_json::Value>,
 }
 
 pub(super) struct TaskResult {
@@ -26,6 +40,57 @@ pub(super) struct TaskResult {
     pub(super) failure_tail: Option<String>,
     pub(super) rerun_command: Option<String>,
     pub(super) rerun_argv: Option<Vec<String>>,
+    pub(super) cache_notice: TaskCacheNotice,
+}
+
+pub(crate) fn emit_untracked_outputs_notice(
+    task_name: &str,
+    untracked: &[String],
+    json_output: bool,
+) {
+    if untracked.is_empty() || json_output {
+        return;
+    }
+    let safe_task = lpm_common::sanitize_terminal_inline(task_name);
+    let shown: Vec<String> = untracked
+        .iter()
+        .take(5)
+        .map(|p| lpm_common::sanitize_terminal_inline(p).into_owned())
+        .collect();
+    let suffix = if untracked.len() > 5 {
+        format!(" (+{} more)", untracked.len() - 5)
+    } else {
+        String::new()
+    };
+    install_ui::warn_untrusted(&format!(
+        "task '{safe_task}' cache hit kept untracked file(s) in output directory: {}{suffix}",
+        shown.join(", ")
+    ));
+}
+
+pub(crate) fn emit_output_conflict_notice(
+    task_name: &str,
+    conflicts: &[String],
+    json_output: bool,
+) {
+    if conflicts.is_empty() || json_output {
+        return;
+    }
+    let safe_task = lpm_common::sanitize_terminal_inline(task_name);
+    let shown: Vec<String> = conflicts
+        .iter()
+        .take(5)
+        .map(|p| lpm_common::sanitize_terminal_inline(p).into_owned())
+        .collect();
+    let suffix = if conflicts.len() > 5 {
+        format!(" (+{} more)", conflicts.len() - 5)
+    } else {
+        String::new()
+    };
+    install_ui::warn_untrusted(&format!(
+        "task '{safe_task}' cache restore skipped (output conflict on {}{suffix}); running task",
+        shown.join(", ")
+    ));
 }
 
 const FAILURE_TAIL_MAX_LINES: usize = 30;
@@ -595,6 +660,7 @@ pub(super) fn print_json_summary(
 }
 
 fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_json::Value {
+    let mut warnings: Vec<serde_json::Value> = Vec::new();
     let tasks: Vec<serde_json::Value> = results
         .iter()
         .map(|r| {
@@ -605,6 +671,11 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
                 "skipped": r.skipped,
                 "duration_ms": r.duration.as_millis() as u64,
             });
+            if r.cache_notice.cache_miss_reason.is_some()
+                || !r.cache_notice.untracked_outputs.is_empty()
+            {
+                task["cache_hit"] = r.cached.into();
+            }
             if let Some(code) = r.exit_code {
                 task["exit_code"] = code.into();
             }
@@ -620,6 +691,21 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
             if let Some(rerun_argv) = &r.rerun_argv {
                 task["rerun_argv"] = serde_json::json!(rerun_argv);
             }
+            if !r.cache_notice.untracked_outputs.is_empty() {
+                task["untracked_outputs"] = serde_json::json!(r.cache_notice.untracked_outputs);
+                warnings.push(serde_json::json!({
+                    "code": "untracked_outputs",
+                    "task": r.name,
+                    "paths": r.cache_notice.untracked_outputs,
+                }));
+            }
+            if let Some(reason) = &r.cache_notice.cache_miss_reason {
+                task["cache_miss_reason"] = reason.clone().into();
+            }
+            if !r.cache_notice.conflict_outputs.is_empty() {
+                task["conflict_outputs"] = serde_json::json!(r.cache_notice.conflict_outputs);
+            }
+            warnings.extend(r.cache_notice.warnings.iter().cloned());
             task
         })
         .collect();
@@ -639,6 +725,9 @@ fn json_summary(results: &[TaskResult], elapsed: std::time::Duration) -> serde_j
         "cached": cached,
         "duration_ms": elapsed.as_millis() as u64,
     });
+    if !warnings.is_empty() {
+        json["warnings"] = serde_json::Value::Array(warnings);
+    }
     let stripped_env = lpm_common::child_env::stripped_inherited_env_names_for_policy(
         lpm_runner::shell::active_child_env_policy(),
     );

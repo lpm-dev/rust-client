@@ -30,6 +30,24 @@ fn copy_with_reusable_buffer(
     }
 }
 
+fn copy_and_hash_with_reusable_buffer(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    buf: &mut [u8],
+) -> std::io::Result<[u8; 32]> {
+    let mut hasher = blake3::Hasher::new();
+    loop {
+        let bytes_read = match reader.read(buf) {
+            Ok(0) => return Ok(*hasher.finalize().as_bytes()),
+            Ok(bytes_read) => bytes_read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        hasher.update(&buf[..bytes_read]);
+        writer.write_all(&buf[..bytes_read])?;
+    }
+}
+
 /// Restore a cache archive only after all entries pass validation.
 #[cfg(test)]
 pub(super) fn restore_archive(
@@ -45,22 +63,172 @@ pub(super) fn restore_archive(
     staged.apply(output_globs)
 }
 
+pub(super) enum ApplyOutcome {
+    Applied {
+        restored_files: Vec<PathBuf>,
+        restored_hashes: std::collections::BTreeMap<PathBuf, [u8; 32]>,
+        untracked_outputs: Vec<String>,
+        precomputed_stamps:
+            Option<HashMap<PathBuf, (owned::OwnedFileStamp, Option<owned::OwnedFileIdentity>)>>,
+    },
+    Conflict(Vec<PathBuf>),
+    Declined,
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: blake3::Hasher,
+    bytes_read: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            hasher: blake3::Hasher::new(),
+            bytes_read: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.hasher.update(&buf[..n]);
+            self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transactional archive restore needs cache root, archive handle, project, expected count, output globs, empty dirs, ownership state, and validation callback"
+)]
 pub(super) fn restore_archive_with_expected_count_if(
     root: &LpmRoot,
     archive: std::fs::File,
     project: &OpenProject,
     expected_count: usize,
     output_globs: &[String],
+    empty_dirs: &[PathBuf],
+    owned_manifest: Option<&owned::OwnedOutputsManifest>,
+    sibling_owned: &owned::LazySiblingOwned<'_>,
+    hash_staged_files: bool,
+    sidecar_hashes: Option<std::collections::BTreeMap<PathBuf, [u8; 32]>>,
+    expected_archive: Option<(u64, [u8; 32])>,
     validate: impl FnOnce() -> Result<bool, LpmError>,
-) -> Result<bool, LpmError> {
-    let staged = stage_cache_archive_with_project(root, archive, project, "task cache archive")?;
+) -> Result<ApplyOutcome, LpmError> {
+    let (mut staged, archive_verified) = stage_cache_archive_with_project(
+        root,
+        archive,
+        project,
+        "task cache archive",
+        hash_staged_files,
+        expected_archive,
+    )?;
     if staged.file_count() != expected_count {
         return Err(LpmError::Task(format!(
             "cache entry output count mismatch (expected {expected_count}, found {})",
             staged.file_count()
         )));
     }
-    staged.apply_if(output_globs, validate)
+    if archive_verified && let Some(hashes) = sidecar_hashes {
+        staged.file_hashes = hashes;
+    } else if !archive_verified && sidecar_hashes.is_some() {
+        staged.hash_staged_output_files();
+    }
+    staged.apply_if_with_options(
+        output_globs,
+        empty_dirs,
+        owned_manifest,
+        sibling_owned,
+        validate,
+    )
+}
+
+pub(super) fn apply_empty_archive_restore_if(
+    root: &LpmRoot,
+    project: &OpenProject,
+    output_globs: &[String],
+    empty_dirs: &[PathBuf],
+    owned_manifest: Option<&owned::OwnedOutputsManifest>,
+    sibling_owned: &owned::LazySiblingOwned<'_>,
+    validate: impl FnOnce() -> Result<bool, LpmError>,
+) -> Result<ApplyOutcome, LpmError> {
+    if output_globs.is_empty() && empty_dirs.is_empty() {
+        verify_open_directory_path(&project.dir, &project.path, "task cache project directory")?;
+        return if validate()? {
+            Ok(ApplyOutcome::Applied {
+                restored_files: Vec::new(),
+                restored_hashes: std::collections::BTreeMap::new(),
+                untracked_outputs: Vec::new(),
+                precomputed_stamps: None,
+            })
+        } else {
+            Ok(ApplyOutcome::Declined)
+        };
+    }
+
+    // Avoid creating a staging directory or restore registration when no
+    // stale owned file needs removal and no empty directory needs creation.
+    if empty_dirs.is_empty() && !has_pending_restore_registration(root, &project.path)? {
+        verify_open_directory_path(&project.dir, &project.path, "task cache project directory")?;
+        let stored_outputs = collect_output_files(&project.path, output_globs)?;
+        verify_open_directory_path(&project.dir, &project.path, "task cache project directory")?;
+        if let Some(owned) = owned_manifest {
+            let plan = owned::plan_restore_ownership(
+                owned,
+                sibling_owned,
+                &project.path,
+                &[],
+                empty_dirs,
+                &stored_outputs,
+                &|_, _| None,
+            );
+            if !plan.conflicts.is_empty() {
+                return Ok(ApplyOutcome::Conflict(plan.conflicts));
+            }
+            if plan.safe_stale_to_remove.is_empty() {
+                let untracked_outputs = plan
+                    .untracked_outputs
+                    .iter()
+                    .map(|p| owned::path_display_slash(p))
+                    .collect();
+                return if validate()? {
+                    Ok(ApplyOutcome::Applied {
+                        restored_files: Vec::new(),
+                        restored_hashes: std::collections::BTreeMap::new(),
+                        untracked_outputs,
+                        precomputed_stamps: None,
+                    })
+                } else {
+                    Ok(ApplyOutcome::Declined)
+                };
+            }
+        } else if stored_outputs.is_empty() {
+            return if validate()? {
+                Ok(ApplyOutcome::Applied {
+                    restored_files: Vec::new(),
+                    restored_hashes: std::collections::BTreeMap::new(),
+                    untracked_outputs: Vec::new(),
+                    precomputed_stamps: None,
+                })
+            } else {
+                Ok(ApplyOutcome::Declined)
+            };
+        }
+    }
+
+    let staged = StagedOutputs::new_with_project(root, project)?;
+    staged.apply_if_with_options(
+        output_globs,
+        empty_dirs,
+        owned_manifest,
+        sibling_owned,
+        validate,
+    )
 }
 
 #[cfg(test)]
@@ -71,7 +239,9 @@ fn stage_cache_archive(
     label: &str,
 ) -> Result<StagedOutputs, LpmError> {
     let project = open_project(project_dir)?;
-    stage_cache_archive_with_project(root, archive_file, &project, label)
+    let (staged, _) =
+        stage_cache_archive_with_project(root, archive_file, &project, label, false, None)?;
+    Ok(staged)
 }
 
 fn stage_cache_archive_with_project(
@@ -79,30 +249,54 @@ fn stage_cache_archive_with_project(
     archive_file: std::fs::File,
     project: &OpenProject,
     label: &str,
-) -> Result<StagedOutputs, LpmError> {
-    let dec = archive_decoder(archive_file, label)?;
+    hash_staged_files: bool,
+    expected_archive: Option<(u64, [u8; 32])>,
+) -> Result<(StagedOutputs, bool), LpmError> {
     let mut total_bytes: u64 = 0;
-    let mut staged = StagedOutputs::new_with_project(root, project)?;
+    let mut staged = StagedOutputs::new_with_project_and_hashing(root, project, hash_staged_files)?;
     let archive_limits = lpm_extractor::TarArchiveLimits {
         max_entry_bytes: MAX_CACHE_ENTRY_BYTES,
         max_total_entry_bytes: MAX_CACHE_ARCHIVE_BYTES,
         ..lpm_extractor::TarArchiveLimits::new(MAX_CACHE_ARCHIVE_ENTRIES)
     };
 
-    let (dec, _) = lpm_extractor::visit_tar_archive(dec, archive_limits, |mut entry| {
-        let path = entry.path().to_path_buf();
-        validate_archive_path(&path, label)?;
-        validate_archive_entry_type(entry.header().entry_type(), &path, label)?;
+    let archive_verified = if let Some((expected_size, expected_blake3)) = expected_archive {
+        let dec = archive_decoder(HashingReader::new(archive_file), label)?;
+        let (mut dec, _) = lpm_extractor::visit_tar_archive(dec, archive_limits, |mut entry| {
+            let path = entry.path().to_path_buf();
+            validate_archive_path(&path, label)?;
+            validate_archive_entry_type(entry.header().entry_type(), &path, label)?;
 
-        let entry_size = entry.header().size().unwrap_or(0);
-        check_archive_size_limits(entry_size, &mut total_bytes, &path, label)?;
-        let header = entry.header().clone();
-        staged.append(&mut entry, &header, &path)?;
-        Ok(std::ops::ControlFlow::<()>::Continue(()))
-    })?;
-    finish_archive_stream(dec, label)?;
+            let entry_size = entry.header().size().unwrap_or(0);
+            check_archive_size_limits(entry_size, &mut total_bytes, &path, label)?;
+            let header = entry.header().clone();
+            staged.append(&mut entry, &header, &path)?;
+            Ok(std::ops::ControlFlow::<()>::Continue(()))
+        })?;
+        finish_archive_stream(&mut dec, label)?;
+        let mut hr = dec.into_inner().inner.finish().into_inner();
+        let drained_ok = std::io::copy(&mut hr, &mut std::io::sink()).is_ok();
+        drained_ok
+            && hr.bytes_read == expected_size
+            && *hr.hasher.finalize().as_bytes() == expected_blake3
+    } else {
+        let dec = archive_decoder(archive_file, label)?;
+        let (dec, _) = lpm_extractor::visit_tar_archive(dec, archive_limits, |mut entry| {
+            let path = entry.path().to_path_buf();
+            validate_archive_path(&path, label)?;
+            validate_archive_entry_type(entry.header().entry_type(), &path, label)?;
 
-    Ok(staged)
+            let entry_size = entry.header().size().unwrap_or(0);
+            check_archive_size_limits(entry_size, &mut total_bytes, &path, label)?;
+            let header = entry.header().clone();
+            staged.append(&mut entry, &header, &path)?;
+            Ok(std::ops::ControlFlow::<()>::Continue(()))
+        })?;
+        finish_archive_stream(dec, label)?;
+        true
+    };
+
+    Ok((staged, archive_verified))
 }
 
 pub(super) fn scan_cache_archive(
@@ -200,6 +394,8 @@ pub(super) struct StagedOutputs {
     cleanup_registry_on_drop: bool,
     seen_paths: HashSet<PathBuf>,
     files: Vec<PathBuf>,
+    file_hashes: std::collections::BTreeMap<PathBuf, [u8; 32]>,
+    hash_staged_files: bool,
     io_buf: Vec<u8>,
 }
 
@@ -213,6 +409,14 @@ impl StagedOutputs {
     pub(super) fn new_with_project(
         root: &LpmRoot,
         open_project: &OpenProject,
+    ) -> Result<Self, LpmError> {
+        Self::new_with_project_and_hashing(root, open_project, false)
+    }
+
+    pub(super) fn new_with_project_and_hashing(
+        root: &LpmRoot,
+        open_project: &OpenProject,
+        hash_staged_files: bool,
     ) -> Result<Self, LpmError> {
         let canonical_project = open_project.path.clone();
         let project = open_project.dir.try_clone()?;
@@ -265,6 +469,8 @@ impl StagedOutputs {
             cleanup_registry_on_drop: true,
             seen_paths: HashSet::new(),
             files: Vec::new(),
+            file_hashes: std::collections::BTreeMap::new(),
+            hash_staged_files,
             io_buf: vec![0u8; ARCHIVE_IO_BUFFER_BYTES],
         })
     }
@@ -335,12 +541,27 @@ impl StagedOutputs {
                 archive_path.display()
             ))
         })?;
-        copy_with_reusable_buffer(entry, &mut staged_file, &mut self.io_buf).map_err(|error| {
-            LpmError::Task(format!(
-                "failed to stage task cache output {}: {error}",
-                archive_path.display()
-            ))
-        })?;
+        let file_hash = if self.hash_staged_files {
+            Some(
+                copy_and_hash_with_reusable_buffer(entry, &mut staged_file, &mut self.io_buf)
+                    .map_err(|error| {
+                        LpmError::Task(format!(
+                            "failed to stage task cache output {}: {error}",
+                            archive_path.display()
+                        ))
+                    })?,
+            )
+        } else {
+            copy_with_reusable_buffer(entry, &mut staged_file, &mut self.io_buf).map_err(
+                |error| {
+                    LpmError::Task(format!(
+                        "failed to stage task cache output {}: {error}",
+                        archive_path.display()
+                    ))
+                },
+            )?;
+            None
+        };
         staged_file.set_times(
             std::fs::FileTimes::new().set_modified(
                 std::time::SystemTime::UNIX_EPOCH
@@ -375,6 +596,9 @@ impl StagedOutputs {
                 relative.display()
             ))
         })?;
+        if let Some(hash) = file_hash {
+            self.file_hashes.insert(relative.clone(), hash);
+        }
         self.files.push(relative);
         Ok(())
     }
@@ -383,23 +607,40 @@ impl StagedOutputs {
         self.files.len()
     }
 
-    #[cfg(test)]
-    pub(super) fn apply(self, output_globs: &[String]) -> Result<(), LpmError> {
-        if self.apply_if(output_globs, || Ok(true))? {
-            Ok(())
-        } else {
-            Err(LpmError::Task(
-                "task cache restore validation unexpectedly rejected an unconditional restore"
-                    .into(),
-            ))
+    fn hash_staged_output_files(&mut self) {
+        let staged_outputs_dir = self.temp_path.join("outputs");
+        for (rel, result) in owned::hash_files_blake3_parallel(&staged_outputs_dir, &self.files) {
+            if let Ok((digest, _)) = result {
+                self.file_hashes.insert(rel, digest);
+            }
         }
     }
 
-    pub(super) fn apply_if(
+    #[cfg(test)]
+    pub(super) fn apply(self, output_globs: &[String]) -> Result<(), LpmError> {
+        let project_path = self.canonical_project.clone();
+        let dummy_root = LpmRoot::from_dir(&project_path);
+        let no_siblings = owned::LazySiblingOwned::new(&dummy_root, &project_path, None);
+        match self.apply_if_with_options(output_globs, &[], None, &no_siblings, || Ok(true))? {
+            ApplyOutcome::Applied { .. } => Ok(()),
+            ApplyOutcome::Conflict(paths) => Err(LpmError::Task(format!(
+                "task cache restore hit unexpected output conflict: {paths:?}"
+            ))),
+            ApplyOutcome::Declined => Err(LpmError::Task(
+                "task cache restore validation unexpectedly rejected an unconditional restore"
+                    .into(),
+            )),
+        }
+    }
+
+    pub(super) fn apply_if_with_options(
         self,
         output_globs: &[String],
+        empty_dirs: &[PathBuf],
+        owned_manifest: Option<&owned::OwnedOutputsManifest>,
+        sibling_owned: &owned::LazySiblingOwned<'_>,
         validate: impl FnOnce() -> Result<bool, LpmError>,
-    ) -> Result<bool, LpmError> {
+    ) -> Result<ApplyOutcome, LpmError> {
         let mut this = self;
         // Release any cached staged-parent directory handle before moving or
         // cleaning up staged trees (Windows refuses renames of open dirs).
@@ -426,6 +667,7 @@ impl StagedOutputs {
         if this
             .files
             .iter()
+            .chain(empty_dirs.iter())
             .any(|relative| short_named.reaches_withheld(&this.canonical_project, relative))
         {
             return Err(LpmError::Task(
@@ -437,6 +679,7 @@ impl StagedOutputs {
         if let Some(relative) = this
             .files
             .iter()
+            .chain(empty_dirs.iter())
             .find(|relative| git_directories.contain(&this.canonical_project, relative))
         {
             return Err(LpmError::Task(format!(
@@ -450,17 +693,62 @@ impl StagedOutputs {
             "task cache project directory",
         )?;
         let install_count = this.files.len();
+        let restored_files = this.files.clone();
         let stored_outputs = collect_output_files(&this.canonical_project, output_globs)?;
         verify_open_directory_path(
             &this.project,
             &this.canonical_project,
             "task cache project directory",
         )?;
-        let stale_outputs: Vec<PathBuf> = stored_outputs
-            .iter()
-            .filter(|relative| !this.seen_paths.contains(*relative))
-            .cloned()
-            .collect();
+        let (stale_outputs, untracked_outputs, expected_stamps) =
+            if let Some(owned) = owned_manifest {
+                let plan = owned::plan_restore_ownership(
+                    owned,
+                    sibling_owned,
+                    &this.canonical_project,
+                    &this.files,
+                    empty_dirs,
+                    &stored_outputs,
+                    &|rel, disk_size| {
+                        let staged_path = staging_outputs.join(rel);
+                        let meta = std::fs::symlink_metadata(&staged_path).ok()?;
+                        if !meta.is_file() || meta.len() != disk_size {
+                            return None;
+                        }
+                        let mut file = std::fs::File::open(&staged_path).ok()?;
+                        let mut hasher = blake3::Hasher::new();
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let n = file.read(&mut buf).ok()?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        Some(*hasher.finalize().as_bytes())
+                    },
+                );
+                if !plan.conflicts.is_empty() {
+                    return Ok(ApplyOutcome::Conflict(plan.conflicts));
+                }
+                let untracked = plan
+                    .untracked_outputs
+                    .iter()
+                    .map(|p| owned::path_display_slash(p))
+                    .collect();
+                (
+                    plan.safe_stale_to_remove,
+                    untracked,
+                    Some(plan.expected_stamps),
+                )
+            } else {
+                let stale = stored_outputs
+                    .iter()
+                    .filter(|relative| !this.seen_paths.contains(*relative))
+                    .cloned()
+                    .collect();
+                (stale, Vec::new(), None)
+            };
         if install_count.saturating_add(stale_outputs.len()) > MAX_CACHE_ARCHIVE_ENTRIES {
             return Err(LpmError::Task(format!(
                 "task cache restore exceeds entry-count cap ({MAX_CACHE_ARCHIVE_ENTRIES} entries)"
@@ -510,19 +798,42 @@ impl StagedOutputs {
             if installed_as_tree {
                 continue;
             }
+            let expected_stamp = expected_stamps
+                .as_ref()
+                .and_then(|stamps| stamps.get(relative).copied());
             let operation = if index < install_count {
-                transaction.install(relative, had_existing)
+                transaction.install_checked(relative, had_existing, expected_stamp)
             } else {
-                transaction.remove(relative, had_existing)
+                transaction.remove_checked(relative, had_existing, expected_stamp)
             };
-            if let Err(error) = operation {
-                let (error, rollback_failed) = transaction.rollback_error(error);
-                drop(transaction);
-                if rollback_failed {
-                    return Err(this.preserve_recovery_data(error));
+            match operation {
+                Ok(()) => {}
+                Err(RestoreStepFailure::Conflict(conflict_path)) => {
+                    let dummy = LpmError::Task("task cache restore ownership conflict".into());
+                    let (error, rollback_failed) = transaction.rollback_error(dummy);
+                    drop(transaction);
+                    if rollback_failed {
+                        return Err(this.preserve_recovery_data(error));
+                    }
+                    return Ok(ApplyOutcome::Conflict(vec![conflict_path]));
                 }
-                return Err(error);
+                Err(RestoreStepFailure::Error(error)) => {
+                    let (error, rollback_failed) = transaction.rollback_error(error);
+                    drop(transaction);
+                    if rollback_failed {
+                        return Err(this.preserve_recovery_data(error));
+                    }
+                    return Err(error);
+                }
             }
+        }
+        if let Err(error) = transaction.create_empty_dirs(empty_dirs) {
+            let (error, rollback_failed) = transaction.rollback_error(error);
+            drop(transaction);
+            if rollback_failed {
+                return Err(this.preserve_recovery_data(error));
+            }
+            return Err(error);
         }
         match validate() {
             Ok(true) => {}
@@ -535,7 +846,7 @@ impl StagedOutputs {
                 if rollback_failed {
                     return Err(this.preserve_recovery_data(error));
                 }
-                return Ok(false);
+                return Ok(ApplyOutcome::Declined);
             }
             Err(error) => {
                 let (error, rollback_failed) = transaction.rollback_error(error);
@@ -584,7 +895,12 @@ impl StagedOutputs {
         )? {
             remove_restore_registration(&this.registry_record)?;
         }
-        Ok(true)
+        Ok(ApplyOutcome::Applied {
+            restored_files,
+            restored_hashes: std::mem::take(&mut this.file_hashes),
+            untracked_outputs,
+            precomputed_stamps: None,
+        })
     }
 
     fn open_staging(&self) -> &OpenStaging {
@@ -2308,6 +2624,23 @@ struct AppliedOutput {
     installed: bool,
 }
 
+enum RestoreStepFailure {
+    Conflict(PathBuf),
+    Error(LpmError),
+}
+
+impl From<LpmError> for RestoreStepFailure {
+    fn from(error: LpmError) -> Self {
+        Self::Error(error)
+    }
+}
+
+impl From<std::io::Error> for RestoreStepFailure {
+    fn from(error: std::io::Error) -> Self {
+        Self::Error(error.into())
+    }
+}
+
 /// An output the restore gave the archived mtime in place, with the mtime
 /// a rollback puts back.
 struct RetimedOutput {
@@ -2526,13 +2859,30 @@ impl RestoreTransaction {
         Ok(HashSet::new())
     }
 
+    #[cfg(test)]
     pub(super) fn install(&mut self, relative: &Path, had_existing: bool) -> Result<(), LpmError> {
+        self.install_checked(relative, had_existing, None)
+            .map_err(|failure| match failure {
+                RestoreStepFailure::Conflict(path) => LpmError::Task(format!(
+                    "task cache restore destination changed during restore: {}",
+                    path.display()
+                )),
+                RestoreStepFailure::Error(error) => error,
+            })
+    }
+
+    fn install_checked(
+        &mut self,
+        relative: &Path,
+        had_existing: bool,
+        expected_stamp: Option<Option<owned::OwnedFileStamp>>,
+    ) -> Result<(), RestoreStepFailure> {
         let destination_parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
         let destination_name = relative.file_name().ok_or_else(|| {
-            LpmError::Task(format!(
+            RestoreStepFailure::Error(LpmError::Task(format!(
                 "invalid empty task cache restore path: {}",
                 relative.display()
-            ))
+            )))
         })?;
         self.ensure_project_parent(destination_parent_path, true)?;
         self.ensure_output_parent(destination_parent_path)?;
@@ -2556,11 +2906,25 @@ impl RestoreTransaction {
         )?;
         let has_existing_now = existing.is_some();
         if has_existing_now != had_existing {
-            return Err(LpmError::Task(format!(
+            if expected_stamp.is_some() {
+                return Err(RestoreStepFailure::Conflict(relative.to_path_buf()));
+            }
+            return Err(RestoreStepFailure::Error(LpmError::Task(format!(
                 "task cache restore destination changed during restore: {}",
                 destination.display()
-            )));
+            ))));
         }
+        let stamp_changed = match (expected_stamp, &existing) {
+            (Some(None), Some(_)) => true,
+            (Some(Some(expected)), Some(file)) => {
+                let actual = file
+                    .metadata()
+                    .ok()
+                    .and_then(|meta| owned::OwnedFileStamp::from_cap_metadata(&meta));
+                actual != Some(expected)
+            }
+            _ => false,
+        };
         // Replacing an output backs it up and removes it. One that already
         // holds what the restore would leave stays as it is, and one that
         // differs only below the archived second gets the archived mtime in
@@ -2588,7 +2952,11 @@ impl RestoreTransaction {
                     });
                     return Ok(());
                 }
-                ExistingOutput::Replace => {}
+                ExistingOutput::Replace => {
+                    if stamp_changed {
+                        return Err(RestoreStepFailure::Conflict(relative.to_path_buf()));
+                    }
+                }
             }
         }
         let output_file = match staged {
@@ -2640,13 +3008,18 @@ impl RestoreTransaction {
         Ok(())
     }
 
-    fn remove(&mut self, relative: &Path, had_existing: bool) -> Result<(), LpmError> {
+    fn remove_checked(
+        &mut self,
+        relative: &Path,
+        had_existing: bool,
+        expected_stamp: Option<Option<owned::OwnedFileStamp>>,
+    ) -> Result<(), RestoreStepFailure> {
         let destination_parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
         let destination_name = relative.file_name().ok_or_else(|| {
-            LpmError::Task(format!(
+            RestoreStepFailure::Error(LpmError::Task(format!(
                 "invalid empty task cache restore path: {}",
                 relative.display()
-            ))
+            )))
         })?;
         self.ensure_project_parent(destination_parent_path, false)?;
         let destination_parent = &self
@@ -2662,10 +3035,22 @@ impl RestoreTransaction {
         )?;
         let has_existing_now = existing.is_some();
         if has_existing_now != had_existing {
-            return Err(LpmError::Task(format!(
+            if expected_stamp.is_some() {
+                return Err(RestoreStepFailure::Conflict(relative.to_path_buf()));
+            }
+            return Err(RestoreStepFailure::Error(LpmError::Task(format!(
                 "task cache restore destination changed during restore: {}",
                 destination.display()
-            )));
+            ))));
+        }
+        if let (Some(Some(expected)), Some(file)) = (expected_stamp, &existing) {
+            let actual = file
+                .metadata()
+                .ok()
+                .and_then(|meta| owned::OwnedFileStamp::from_cap_metadata(&meta));
+            if actual != Some(expected) {
+                return Err(RestoreStepFailure::Conflict(relative.to_path_buf()));
+            }
         }
         if let Some(existing) = existing {
             self.back_up_and_remove(existing, relative, destination_name)?;
@@ -2678,6 +3063,13 @@ impl RestoreTransaction {
         }
         self.mutated_dirs
             .insert(destination_parent_path.to_path_buf());
+        Ok(())
+    }
+
+    fn create_empty_dirs(&mut self, empty_dirs: &[PathBuf]) -> Result<(), LpmError> {
+        for relative in empty_dirs {
+            self.ensure_project_parent(relative, true)?;
+        }
         Ok(())
     }
 

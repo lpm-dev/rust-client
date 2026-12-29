@@ -2007,7 +2007,8 @@ fn resolve_env_name(
     project_dir: &std::path::Path,
     input: Option<&str>,
 ) -> Result<Option<String>, LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Env)?;
+    let config =
+        lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(project_dir, LpmError::Env)?;
     resolve_env_name_with_config(input, config.as_ref())
 }
 

@@ -180,7 +180,9 @@ fn read_configured_check_engine(dir: &Path) -> Result<Option<CheckEngine>, LpmEr
     if !dir.join("lpm.json").exists() {
         return Ok(None);
     }
-    let Some(config) = lpm_runner::lpm_json::read_lpm_json(dir).map_err(LpmError::Config)? else {
+    let Some(config) =
+        lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(dir, LpmError::Config)?
+    else {
         return Ok(None);
     };
     Ok(config

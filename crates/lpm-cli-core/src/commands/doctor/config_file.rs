@@ -134,7 +134,8 @@ pub(super) fn load_lpm_json(project_dir: &Path) -> DiagnosticLpmJson {
     let mut bun_spec = None;
 
     // 2. Check for unknown fields against the canonical generated contract.
-    for path in lpm_runner::lpm_json::unknown_field_paths(&doc) {
+    let unknown_paths = lpm_runner::lpm_json::unknown_field_paths(&doc);
+    for path in &unknown_paths {
         warnings.push(format!("unknown field \"{path}\""));
     }
     if obj.contains_key("vaultSync") {
@@ -265,13 +266,27 @@ pub(super) fn load_lpm_json(project_dir: &Path) -> DiagnosticLpmJson {
         match lpm_runner::lpm_json::parse_lpm_json_from_value_in(project_dir, &content, &doc) {
             Ok(config) => Some(config),
             Err(error) => {
-                warnings.push(format!("schema error: {error}"));
+                if unknown_paths.is_empty() || !error.starts_with("unknown key `") {
+                    warnings.push(format!("schema error: {error}"));
+                }
                 None
             }
         };
 
     let check = if warnings.is_empty() {
         Check::pass(&doctor_catalog::LPM_JSON_VALID, "valid")
+    } else if !unknown_paths.is_empty() {
+        if warnings.len() == 1 {
+            Check::fail(
+                &doctor_catalog::LPM_JSON_SCHEMA_WARNINGS,
+                &warnings.rendered(),
+            )
+        } else {
+            Check::fail(
+                &doctor_catalog::LPM_JSON_SCHEMA_WARNINGS,
+                &format!("{} issues: {}", warnings.len(), warnings.rendered()),
+            )
+        }
     } else if warnings.len() == 1 {
         Check::warn(
             &doctor_catalog::LPM_JSON_SCHEMA_WARNINGS,
@@ -341,11 +356,11 @@ mod tests {
     }
 
     #[test]
-    fn validate_lpm_json_unknown_field_warns() {
+    fn validate_lpm_json_unknown_field_fails() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("lpm.json"), r#"{ "bogus_field": true }"#).unwrap();
         let result = validate_lpm_json(dir.path()).unwrap();
-        assert!(matches!(result.severity, Severity::Warn));
+        assert!(matches!(result.severity, Severity::Fail));
         assert!(result.detail.contains("unknown field \"bogus_field\""));
     }
 
@@ -466,7 +481,7 @@ mod tests {
             std::fs::write(dir.path().join("lpm.json"), input).unwrap();
             let result = validate_lpm_json(dir.path()).unwrap();
             assert!(
-                matches!(result.severity, Severity::Warn),
+                matches!(result.severity, Severity::Fail),
                 "{path}: {}",
                 result.detail
             );
@@ -616,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_lpm_json_task_unknown_field_warns() {
+    fn validate_lpm_json_task_unknown_field_fails() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("lpm.json"),
@@ -624,7 +639,7 @@ mod tests {
         )
         .unwrap();
         let result = validate_lpm_json(dir.path()).unwrap();
-        assert!(matches!(result.severity, Severity::Warn));
+        assert!(matches!(result.severity, Severity::Fail));
         assert!(
             result
                 .detail
@@ -728,7 +743,7 @@ mod tests {
         )
         .unwrap();
         let result = validate_lpm_json(dir.path()).unwrap();
-        assert!(matches!(result.severity, Severity::Warn));
+        assert!(matches!(result.severity, Severity::Fail));
         assert!(
             result.detail.contains("issues"),
             "should report multiple issues: {}",

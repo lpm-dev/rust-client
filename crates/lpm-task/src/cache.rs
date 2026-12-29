@@ -315,6 +315,7 @@ fn ensure_cache_format_version(
             if name == std::ffi::OsStr::new(".locks")
                 || name == std::ffi::OsStr::new(CACHE_FORMAT_VERSION_FILE)
                 || name == std::ffi::OsStr::new(crate::hash_cache::INPUT_HASH_CACHE_DIR_NAME)
+                || name == std::ffi::OsStr::new(owned::OWNED_OUTPUTS_DIR_NAME)
             {
                 continue;
             }
@@ -683,9 +684,16 @@ fn hash_path_identity(hasher: &mut Sha256, path: &Path) {
 
 /// What a restore from this computer's task cache did.
 #[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Hit is the hot-path variant returned directly by value on cache hits"
+)]
 pub enum LocalRestore {
     /// The entry's outputs were restored.
     Hit(CacheHit),
+    /// Restoring would overwrite one or more files not owned by LPM (or edited
+    /// since LPM wrote them); restore was aborted without modifying disk.
+    Conflict(Vec<PathBuf>),
     /// The entry was turned down: `applies` refused it, or `validate` did
     /// once its outputs were staged.
     Declined,
@@ -713,6 +721,9 @@ pub fn restore_cache(
 fn unconditional_hit(restored: LocalRestore) -> Result<CacheHit, LpmError> {
     match restored {
         LocalRestore::Hit(hit) => Ok(hit),
+        LocalRestore::Conflict(paths) => Err(LpmError::Task(format!(
+            "task cache restore aborted due to output conflict: {paths:?}"
+        ))),
         LocalRestore::Declined => Err(LpmError::Task(
             "unconditional task cache restore was unexpectedly rejected".into(),
         )),
@@ -732,7 +743,37 @@ pub fn restore_cache_if(
 ) -> Result<LocalRestore, LpmError> {
     let root = LpmRoot::from_env()
         .map_err(|error| LpmError::Task(format!("could not determine LPM home: {error}")))?;
-    restore_cache_with_root_if(&root, key, project_dir, output_globs, applies, validate)
+    restore_cache_with_root_and_task_if(
+        &root,
+        key,
+        project_dir,
+        None,
+        output_globs,
+        applies,
+        validate,
+    )
+}
+
+/// Restore the entry under `key` enforcing per-task owned-output safety.
+pub fn restore_cache_for_task_if(
+    key: &str,
+    project_dir: &Path,
+    task_name: &str,
+    output_globs: &[String],
+    applies: impl FnOnce(&CacheMeta) -> bool,
+    validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
+) -> Result<LocalRestore, LpmError> {
+    let root = LpmRoot::from_env()
+        .map_err(|error| LpmError::Task(format!("could not determine LPM home: {error}")))?;
+    restore_cache_with_root_and_task_if(
+        &root,
+        key,
+        project_dir,
+        Some(task_name),
+        output_globs,
+        applies,
+        validate,
+    )
 }
 
 #[cfg(test)]
@@ -742,24 +783,46 @@ fn restore_cache_with_root(
     project_dir: &Path,
     output_globs: &[String],
 ) -> Result<CacheHit, LpmError> {
-    unconditional_hit(restore_cache_with_root_if(
+    unconditional_hit(restore_cache_with_root_and_task_if(
         root,
         key,
         project_dir,
+        None,
         output_globs,
         |_| true,
         |_| Ok(true),
     )?)
 }
 
-/// Restores under the shared locks a store or clean waits for, so neither
-/// replaces an entry the restore holds open, which Windows refuses. A
-/// missing entry is answered before the project's lock is taken, so it
-/// doesn't hold up restores in the project.
+#[cfg(test)]
 fn restore_cache_with_root_if(
     root: &LpmRoot,
     key: &str,
     project_dir: &Path,
+    output_globs: &[String],
+    applies: impl FnOnce(&CacheMeta) -> bool,
+    validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
+) -> Result<LocalRestore, LpmError> {
+    restore_cache_with_root_and_task_if(
+        root,
+        key,
+        project_dir,
+        None,
+        output_globs,
+        applies,
+        validate,
+    )
+}
+
+/// Restores under the shared locks a store or clean waits for, so neither
+/// replaces an entry the restore holds open, which Windows refuses. A
+/// missing entry is answered before the project's lock is taken, so it
+/// doesn't hold up restores in the project.
+fn restore_cache_with_root_and_task_if(
+    root: &LpmRoot,
+    key: &str,
+    project_dir: &Path,
+    task_name: Option<&str>,
     output_globs: &[String],
     applies: impl FnOnce(&CacheMeta) -> bool,
     validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
@@ -781,15 +844,80 @@ fn restore_cache_with_root_if(
         #[cfg(test)]
         wait_for_cache_race_barrier(&PROJECT_PATH_RACE_BARRIER, &project.path);
         verify_open_project(&project)?;
-        restore_cache_locked_if(root, &entry, key, &project, output_globs, applies, validate)
+        restore_cache_locked_if(
+            root,
+            &entry,
+            key,
+            &project,
+            task_name,
+            output_globs,
+            applies,
+            validate,
+        )
     })
 }
 
+fn validated_empty_dirs_for_project(
+    meta: &CacheMeta,
+    canonical_project: &Path,
+    output_globs: &[String],
+) -> Result<Vec<PathBuf>, LpmError> {
+    if meta.output_empty_dirs.len() > MAX_CACHE_ARCHIVE_ENTRIES {
+        return Err(LpmError::Task(format!(
+            "task cache metadata empty directory count exceeds cap ({MAX_CACHE_ARCHIVE_ENTRIES})"
+        )));
+    }
+    let output_matcher = crate::watch::OutputGlobs::new_expanding_bare_dirs_additive_in(
+        canonical_project,
+        output_globs,
+    )
+    .map_err(LpmError::Task)?;
+    let mut short_named = ShortNamedDirectories::default();
+    let mut git_directories = GitDirectories::default();
+    let mut seen = HashSet::with_capacity(meta.output_empty_dirs.len());
+    let mut dirs = Vec::with_capacity(meta.output_empty_dirs.len());
+    for raw in &meta.output_empty_dirs {
+        let rel = PathBuf::from(raw);
+        validate_archive_path(&rel, "task cache metadata empty directory")?;
+        let normalized = normalize_archive_path(&rel, "task cache metadata empty directory")?;
+        if normalized != rel {
+            return Err(LpmError::Task(format!(
+                "task cache metadata contains non-normalized empty directory: {raw}"
+            )));
+        }
+        if !seen.insert(normalized.clone()) {
+            return Err(LpmError::Task(format!(
+                "task cache metadata contains duplicate empty directory: {raw}"
+            )));
+        }
+        if is_never_an_output(&normalized)
+            || short_named.reaches_withheld(canonical_project, &normalized)
+            || git_directories.contain(canonical_project, &normalized)
+        {
+            return Err(LpmError::Task(format!(
+                "task cache metadata contains forbidden empty directory: {raw}"
+            )));
+        }
+        if !output_matcher.contains(&normalized) && !output_matcher.contains_tree(&normalized) {
+            return Err(LpmError::Task(format!(
+                "task cache metadata contains empty directory outside declared outputs: {raw}"
+            )));
+        }
+        dirs.push(normalized);
+    }
+    Ok(dirs)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "restore context requires root, entry, key, project, optional task ownership, globs, and callbacks"
+)]
 fn restore_cache_locked_if(
     root: &LpmRoot,
     entry: &OpenCacheEntry,
     key: &str,
     project: &OpenProject,
+    task_name: Option<&str>,
     output_globs: &[String],
     applies: impl FnOnce(&CacheMeta) -> bool,
     validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
@@ -801,15 +929,47 @@ fn restore_cache_locked_if(
     let stdout = read_cache_log(entry, "stdout.log")?;
     let stderr = read_cache_log(entry, "stderr.log")?;
     let archive = open_cache_entry_file(entry, OUTPUTS_ARCHIVE_NAME, "task cache archive")?;
-
+    let empty_dirs = validated_empty_dirs_for_project(&meta, &project.path, output_globs)?;
     if meta.output_file_count > 0 && archive.is_none() {
         return Err(LpmError::Task(
             "cache entry is missing outputs archive".into(),
         ));
     }
+
+    if output_globs.is_empty() && archive.is_none() && empty_dirs.is_empty() {
+        verify_open_directory_path(&project.dir, &project.path, "task cache project directory")?;
+        return if validate(&meta)? {
+            if let Some(name) = task_name {
+                owned::remove_owned_manifest_if_exists(root, &project.path, name);
+            }
+            Ok(LocalRestore::Hit(CacheHit {
+                meta,
+                stdout,
+                stderr,
+                untracked_outputs: Vec::new(),
+                restored_files: Vec::new(),
+                restored_empty_dirs: Vec::new(),
+            }))
+        } else {
+            Ok(LocalRestore::Declined)
+        };
+    }
+
+    let track_owned = !output_globs.is_empty();
+    let owned_manifest = if track_owned {
+        task_name.map(|name| owned::load_owned_manifest(root, &project.path, name))
+    } else {
+        None
+    };
+    let sibling_owned = owned::LazySiblingOwned::new(
+        root,
+        &project.path,
+        track_owned.then_some(task_name).flatten(),
+    );
+
     let mut validate = Some(validate);
-    let accepted = if let Some(mut archive) = archive {
-        if let Some(fast_accepted) = manifest::try_fast_noop_restore(
+    let outcome = if let Some(mut archive) = archive {
+        match manifest::try_fast_noop_restore(
             root,
             entry,
             key,
@@ -817,36 +977,90 @@ fn restore_cache_locked_if(
             meta.output_file_count,
             project,
             output_globs,
+            &empty_dirs,
+            owned_manifest.as_ref(),
+            &sibling_owned,
+            track_owned,
             || validate.take().expect("validate called once")(&meta),
         )? {
-            fast_accepted
-        } else {
-            #[cfg(test)]
-            wait_for_cache_race_barrier(
-                &CACHE_FILE_READ_RACE_BARRIER,
-                &entry.path.join(OUTPUTS_ARCHIVE_NAME),
-            );
-            restore_archive_with_expected_count_if(
-                root,
-                archive,
-                project,
-                meta.output_file_count,
-                output_globs,
-                || validate.take().expect("validate called once")(&meta),
-            )?
+            manifest::FastNoopAttempt::Resolved(fast_outcome) => fast_outcome,
+            manifest::FastNoopAttempt::Fallback {
+                sidecar_hashes,
+                expected_archive,
+            } => {
+                let hash_staged_files = track_owned && sidecar_hashes.is_none();
+                #[cfg(test)]
+                wait_for_cache_race_barrier(
+                    &CACHE_FILE_READ_RACE_BARRIER,
+                    &entry.path.join(OUTPUTS_ARCHIVE_NAME),
+                );
+                restore_archive_with_expected_count_if(
+                    root,
+                    archive,
+                    project,
+                    meta.output_file_count,
+                    output_globs,
+                    &empty_dirs,
+                    owned_manifest.as_ref(),
+                    &sibling_owned,
+                    hash_staged_files,
+                    sidecar_hashes,
+                    expected_archive,
+                    || validate.take().expect("validate called once")(&meta),
+                )?
+            }
         }
     } else {
-        validate.take().expect("validate called once")(&meta)?
+        restore::apply_empty_archive_restore_if(
+            root,
+            project,
+            output_globs,
+            &empty_dirs,
+            owned_manifest.as_ref(),
+            &sibling_owned,
+            || validate.take().expect("validate called once")(&meta),
+        )?
     };
-    if !accepted {
-        return Ok(LocalRestore::Declined);
+    match outcome {
+        restore::ApplyOutcome::Declined => Ok(LocalRestore::Declined),
+        restore::ApplyOutcome::Conflict(paths) => Ok(LocalRestore::Conflict(paths)),
+        restore::ApplyOutcome::Applied {
+            restored_files,
+            restored_hashes,
+            untracked_outputs,
+            precomputed_stamps,
+        } => {
+            let restored_file_stamps = if track_owned {
+                let updated = owned::capture_manifest_for_files(
+                    &project.path,
+                    &restored_files,
+                    &empty_dirs,
+                    precomputed_stamps.as_ref(),
+                    Some(&restored_hashes),
+                );
+                if let Some(name) = task_name {
+                    owned::save_owned_manifest_if_changed(
+                        root,
+                        &project.path,
+                        name,
+                        owned_manifest.as_ref(),
+                        &updated,
+                    );
+                }
+                updated.entries.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            Ok(LocalRestore::Hit(CacheHit {
+                meta,
+                stdout,
+                stderr,
+                untracked_outputs,
+                restored_files: restored_file_stamps,
+                restored_empty_dirs: empty_dirs,
+            }))
+        }
     }
-
-    Ok(LocalRestore::Hit(CacheHit {
-        meta,
-        stdout,
-        stderr,
-    }))
 }
 
 /// What [`store_cache`] did with a task's result.
@@ -860,6 +1074,10 @@ pub enum StoredCacheEntry {
     /// The check given to [`store_cache_checked`] refused the result once
     /// its outputs were taken, so nothing was published.
     Withdrawn,
+    /// The output directory contained pre-existing untouched files not owned by
+    /// LPM, so publishing a partial entry was skipped to avoid restoring an
+    /// incomplete artifact later.
+    SkippedUnowned(Vec<String>),
 }
 
 /// The cache entry one [`store_cache`] call published. A remote artifact is
@@ -981,8 +1199,62 @@ pub fn store_cache_checked_with_patterns<'a>(
         &root,
         key,
         project_dir,
+        None,
         command,
         output_globs,
+        None,
+        stdout,
+        stderr,
+        duration_ms,
+        folders_without_env_project,
+        extra_patterns,
+        publishable,
+    )
+}
+
+/// Like [`store_cache_checked_with_patterns`], filtering outputs against
+/// `pre_snapshot` and updating the local per-task owned-output manifest so
+/// hand-written files never enter the cache archive.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cache publication needs the complete entry payload and pre-execution snapshot"
+)]
+pub fn store_cache_for_task_with_patterns<'a>(
+    key: &str,
+    project_dir: &Path,
+    task_name: &str,
+    command: &str,
+    output_globs: &[String],
+    pre_snapshot: &PreExecutionOutputSnapshot,
+    child_claimed: &ChildClaimedOutputs,
+    parent_claim_dirs: &[PathBuf],
+    stdout: &'a str,
+    stderr: &'a str,
+    duration_ms: u64,
+    folders_without_env_project: &[FolderWithoutEnvProject],
+    extra_patterns: Option<&std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+    publishable: &dyn Fn() -> bool,
+) -> Result<
+    (
+        StoredCacheEntry,
+        std::borrow::Cow<'a, str>,
+        std::borrow::Cow<'a, str>,
+        usize,
+    ),
+    LpmError,
+> {
+    let root = LpmRoot::from_env()
+        .map_err(|error| LpmError::Task(format!("could not determine LPM home: {error}")))?;
+    store_cache_with_root_and_patterns_counted_with_claims(
+        &root,
+        key,
+        project_dir,
+        Some(task_name),
+        command,
+        output_globs,
+        Some(pre_snapshot),
+        child_claimed,
+        parent_claim_dirs,
         stdout,
         stderr,
         duration_ms,
@@ -1013,8 +1285,10 @@ fn store_cache_with_root(
         root,
         key,
         project_dir,
+        None,
         command,
         output_globs,
+        None,
         stdout,
         stderr,
         duration_ms,
@@ -1033,8 +1307,10 @@ fn store_cache_with_root_and_patterns<'a>(
     root: &LpmRoot,
     key: &str,
     project_dir: &Path,
+    task_name: Option<&str>,
     command: &str,
     output_globs: &[String],
+    pre_snapshot: Option<&PreExecutionOutputSnapshot>,
     stdout: &'a str,
     stderr: &'a str,
     duration_ms: u64,
@@ -1046,6 +1322,99 @@ fn store_cache_with_root_and_patterns<'a>(
         StoredCacheEntry,
         std::borrow::Cow<'a, str>,
         std::borrow::Cow<'a, str>,
+    ),
+    LpmError,
+> {
+    store_cache_with_root_and_patterns_counted(
+        root,
+        key,
+        project_dir,
+        task_name,
+        command,
+        output_globs,
+        pre_snapshot,
+        stdout,
+        stderr,
+        duration_ms,
+        folders_without_env_project,
+        extra_patterns,
+        publishable,
+    )
+    .map(|(entry, out, err, _)| (entry, out, err))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cache publication needs the complete entry payload"
+)]
+fn store_cache_with_root_and_patterns_counted<'a>(
+    root: &LpmRoot,
+    key: &str,
+    project_dir: &Path,
+    task_name: Option<&str>,
+    command: &str,
+    output_globs: &[String],
+    pre_snapshot: Option<&PreExecutionOutputSnapshot>,
+    stdout: &'a str,
+    stderr: &'a str,
+    duration_ms: u64,
+    folders_without_env_project: &[FolderWithoutEnvProject],
+    extra_patterns: Option<&std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+    publishable: &dyn Fn() -> bool,
+) -> Result<
+    (
+        StoredCacheEntry,
+        std::borrow::Cow<'a, str>,
+        std::borrow::Cow<'a, str>,
+        usize,
+    ),
+    LpmError,
+> {
+    store_cache_with_root_and_patterns_counted_with_claims(
+        root,
+        key,
+        project_dir,
+        task_name,
+        command,
+        output_globs,
+        pre_snapshot,
+        &ChildClaimedOutputs::default(),
+        &[],
+        stdout,
+        stderr,
+        duration_ms,
+        folders_without_env_project,
+        extra_patterns,
+        publishable,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cache publication needs the complete entry payload, pre-execution snapshot, and child claims"
+)]
+fn store_cache_with_root_and_patterns_counted_with_claims<'a>(
+    root: &LpmRoot,
+    key: &str,
+    project_dir: &Path,
+    task_name: Option<&str>,
+    command: &str,
+    output_globs: &[String],
+    pre_snapshot: Option<&PreExecutionOutputSnapshot>,
+    child_claimed: &ChildClaimedOutputs,
+    parent_claim_dirs: &[PathBuf],
+    stdout: &'a str,
+    stderr: &'a str,
+    duration_ms: u64,
+    folders_without_env_project: &[FolderWithoutEnvProject],
+    extra_patterns: Option<&std::sync::Arc<lpm_common::secret_mask::PatternSet>>,
+    publishable: &dyn Fn() -> bool,
+) -> Result<
+    (
+        StoredCacheEntry,
+        std::borrow::Cow<'a, str>,
+        std::borrow::Cow<'a, str>,
+        usize,
     ),
     LpmError,
 > {
@@ -1061,10 +1430,96 @@ fn store_cache_with_root_and_patterns<'a>(
         stderr,
     ));
     let canonical_project = canonical_project_dir(project_dir)?;
+    let (selected_outputs, selected_empty_dirs, mut owned_manifest_update) = if !output_globs
+        .is_empty()
+        && let (Some(name), Some(snapshot)) = (task_name, pre_snapshot)
+    {
+        let previous = owned::load_owned_manifest(root, &canonical_project, name);
+        let selected = owned::select_owned_outputs_after_run(
+            root,
+            &canonical_project,
+            name,
+            output_globs,
+            snapshot,
+            child_claimed,
+        )?;
+        let owned_file_stamps: Vec<(PathBuf, owned::OwnedFileStamp)> = selected
+            .manifest
+            .entries
+            .iter()
+            .map(|(path, stamp)| (path.clone(), *stamp))
+            .collect();
+        let empty_dir_paths: Vec<PathBuf> = selected
+            .owned_empty_dirs
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        owned::write_child_claimed_outputs(
+            parent_claim_dirs,
+            &canonical_project,
+            &owned_file_stamps,
+            &empty_dir_paths,
+        );
+        if !selected.untouched_unowned_files.is_empty() {
+            snapshot.finish_active_run();
+            let mut manifest = selected.manifest;
+            owned::populate_missing_windows_entry_identities(&canonical_project, &mut manifest);
+            owned::save_owned_manifest_if_changed(
+                root,
+                &canonical_project,
+                name,
+                Some(&previous),
+                &manifest,
+            );
+            let paths: Vec<String> = selected
+                .untouched_unowned_files
+                .iter()
+                .map(|p| owned::path_display_slash(p))
+                .collect();
+            let count = selected.owned_files.len() + selected.owned_empty_dirs.len();
+            return Ok((
+                StoredCacheEntry::SkippedUnowned(paths),
+                masked_stdout,
+                masked_stderr,
+                count,
+            ));
+        }
+        (
+            Some(selected.owned_files),
+            Some(selected.owned_empty_dirs),
+            Some((name, previous, selected.manifest)),
+        )
+    } else {
+        if let Some(snapshot) = pre_snapshot {
+            snapshot.finish_active_run();
+        }
+        if output_globs.is_empty()
+            && let Some(name) = task_name
+        {
+            owned::remove_owned_manifest_if_exists(root, &canonical_project, name);
+        }
+        (None, None, None)
+    };
+    let archive_conflicts = std::cell::RefCell::new(Vec::<PathBuf>::new());
+    let skip_without_contesting = std::cell::RefCell::new(Vec::<PathBuf>::new());
+    let archived_hashes =
+        std::cell::RefCell::new(std::collections::BTreeMap::<PathBuf, [u8; 32]>::new());
+    let archived_identities = std::cell::RefCell::new(std::collections::BTreeMap::<
+        PathBuf,
+        owned::OwnedFileIdentity,
+    >::new());
+    let caller_rejected = std::cell::Cell::new(false);
     let cache = open_task_cache(root, true)?.expect("created task cache directory");
-    let entry = lpm_common::with_shared_lock(root.cache_clean_lock(), || {
+    let (entry, archived_total) = lpm_common::with_shared_lock(root.cache_clean_lock(), || {
         let _entry_lock =
             lpm_common::acquire_single_file_exclusive_lock(cache_entry_lock_path(root, key)?)?;
+        let previous_manifest = owned_manifest_update.as_ref().map(|(_, prev, _)| prev);
+        let current_entries = owned_manifest_update
+            .as_ref()
+            .map(|(_, _, manifest)| &manifest.entries);
+        let carried_hashes = owned_manifest_update
+            .as_ref()
+            .map(|(_, _, manifest)| &manifest.content_hashes);
         // An entry another run stored is kept only while it names the same
         // folders: one a hit just turned down for a folder that has an env
         // project now is replaced by a run that names that folder no more,
@@ -1073,26 +1528,236 @@ fn store_cache_with_root_and_patterns<'a>(
             .and_then(|entry| read_cache_meta(&entry, key))
             .is_ok_and(|kept| kept.folders_without_env_project == folders_without_env_project);
         if names_the_same_folders && validate_local_cache_entry(&cache, key).is_ok() {
-            return Ok(StoredCacheEntry::KeptExisting);
+            if let Some(snapshot) = pre_snapshot {
+                let final_concurrent = snapshot.collect_concurrent_sibling_state_and_finish();
+                let check = owned::find_concurrent_sibling_conflicts(
+                    &canonical_project,
+                    &final_concurrent,
+                    output_globs,
+                    selected_outputs.as_deref().unwrap_or(&[]),
+                    selected_empty_dirs.as_deref().unwrap_or(&[]),
+                    previous_manifest,
+                    current_entries,
+                    None,
+                    snapshot.pre_snapshot_files(),
+                    snapshot.pre_run_bang_roots(),
+                );
+                if check.has_blockers() {
+                    archive_conflicts.borrow_mut().extend(check.contested_paths);
+                    skip_without_contesting
+                        .borrow_mut()
+                        .extend(check.skip_without_contesting);
+                    let count = selected_outputs.as_ref().map_or(0, Vec::len)
+                        + selected_empty_dirs.as_ref().map_or(0, Vec::len);
+                    return Ok((StoredCacheEntry::Withdrawn, count));
+                }
+            }
+            let count = selected_outputs.as_ref().map_or(0, Vec::len)
+                + selected_empty_dirs.as_ref().map_or(0, Vec::len);
+            return Ok((StoredCacheEntry::KeptExisting, count));
         }
         let _project_lock = lpm_common::acquire_single_file_shared_lock(
             canonical_project_restore_lock_path(root, &canonical_project),
         )?;
+        let publishable_with_active_check = || {
+            let caller_ok = publishable();
+            if !caller_ok {
+                caller_rejected.set(true);
+            }
+            if let Some(expected_hashes) = carried_hashes {
+                let hashes_ref = archived_hashes.borrow();
+                for (rel, &expected_hash) in expected_hashes {
+                    if let Some(&archived_hash) = hashes_ref.get(rel)
+                        && archived_hash != expected_hash
+                    {
+                        archive_conflicts.borrow_mut().push(rel.clone());
+                    }
+                }
+            }
+            if let Some(snapshot) = pre_snapshot {
+                let final_concurrent = snapshot.collect_concurrent_sibling_state_and_finish();
+                let hashes_ref = archived_hashes.borrow();
+                let check = owned::find_concurrent_sibling_conflicts(
+                    &canonical_project,
+                    &final_concurrent,
+                    output_globs,
+                    selected_outputs.as_deref().unwrap_or(&[]),
+                    selected_empty_dirs.as_deref().unwrap_or(&[]),
+                    previous_manifest,
+                    current_entries,
+                    Some(&hashes_ref),
+                    snapshot.pre_snapshot_files(),
+                    snapshot.pre_run_bang_roots(),
+                );
+                if check.has_blockers() {
+                    archive_conflicts.borrow_mut().extend(check.contested_paths);
+                    skip_without_contesting
+                        .borrow_mut()
+                        .extend(check.skip_without_contesting);
+                }
+            }
+            caller_ok
+                && archive_conflicts.borrow().is_empty()
+                && skip_without_contesting.borrow().is_empty()
+        };
         store_cache_locked(
             key,
             &cache,
             &canonical_project,
             command,
             output_globs,
+            selected_outputs.as_deref(),
+            selected_empty_dirs.as_deref(),
+            current_entries,
+            &archive_conflicts,
+            &archived_hashes,
+            &archived_identities,
             &masked_stdout,
             &masked_stderr,
             duration_ms,
             folders_without_env_project,
-            publishable,
+            &publishable_with_active_check,
         )
-        .map(|published| published.map_or(StoredCacheEntry::Withdrawn, StoredCacheEntry::Published))
+        .map(|(published, total)| {
+            (
+                published.map_or(StoredCacheEntry::Withdrawn, StoredCacheEntry::Published),
+                total,
+            )
+        })
     })?;
-    Ok((entry, masked_stdout, masked_stderr))
+    if let Some(snapshot) = pre_snapshot {
+        snapshot.finish_active_run();
+    }
+    let contested_conflicts = archive_conflicts.into_inner();
+    let non_contested_skips = skip_without_contesting.into_inner();
+    let recorded_hashes = archived_hashes.into_inner();
+    let recorded_identities = archived_identities.into_inner();
+    if !contested_conflicts.is_empty() || !non_contested_skips.is_empty() {
+        if let Some((name, previous, mut manifest)) = owned_manifest_update.take() {
+            let empty_pre = std::collections::HashMap::new();
+            let pre_files = pre_snapshot.map_or(
+                &empty_pre,
+                owned::PreExecutionOutputSnapshot::pre_snapshot_files,
+            );
+            let captured_wall_clock_secs = pre_snapshot.map_or(
+                0,
+                owned::PreExecutionOutputSnapshot::captured_wall_clock_secs,
+            );
+            let mut contested_hash_queue = Vec::new();
+            for rel in &contested_conflicts {
+                manifest.entries.remove(rel);
+                manifest.empty_dirs.remove(rel);
+                manifest.content_hashes.remove(rel);
+                manifest.entry_identities.remove(rel);
+                let full = canonical_project.join(rel);
+                if let Ok(meta) = std::fs::symlink_metadata(&full)
+                    && let Some(stamp) = owned::OwnedFileStamp::from_metadata(&meta)
+                {
+                    let same_mtime = owned::same_mtime_as_known(
+                        rel,
+                        stamp,
+                        Some(&previous),
+                        pre_files,
+                        captured_wall_clock_secs,
+                    );
+                    manifest.contested.insert(rel.clone(), stamp);
+                    if let Some(id) =
+                        owned::OwnedFileIdentity::from_path_and_metadata(&full, &meta, false)
+                    {
+                        manifest.contested_identities.insert(rel.clone(), id);
+                    }
+                    if same_mtime {
+                        contested_hash_queue.push(rel.clone());
+                    }
+                }
+            }
+            for (rel, result) in
+                owned::hash_files_blake3_parallel(&canonical_project, &contested_hash_queue)
+            {
+                if let Ok((live, open_id)) = result {
+                    manifest.contested_hashes.insert(rel.clone(), live);
+                    if let Some(id) = open_id {
+                        manifest.contested_identities.insert(rel, id);
+                    }
+                }
+            }
+            for rel in &non_contested_skips {
+                if previous.entries.get(rel) != manifest.entries.get(rel) {
+                    manifest.entries.remove(rel);
+                    manifest.content_hashes.remove(rel);
+                    manifest.entry_identities.remove(rel);
+                }
+                if !previous.empty_dirs.contains(rel) {
+                    manifest.empty_dirs.remove(rel);
+                }
+            }
+            let non_contested_set: HashSet<&Path> =
+                non_contested_skips.iter().map(PathBuf::as_path).collect();
+            for (rel, digest) in &recorded_hashes {
+                if manifest.entries.contains_key(rel) && !non_contested_set.contains(rel.as_path())
+                {
+                    manifest
+                        .content_hashes
+                        .entry(rel.clone())
+                        .or_insert(*digest);
+                }
+            }
+            for (rel, identity) in &recorded_identities {
+                if manifest.entries.contains_key(rel) && !non_contested_set.contains(rel.as_path())
+                {
+                    manifest
+                        .entry_identities
+                        .entry(rel.clone())
+                        .or_insert(*identity);
+                }
+            }
+            owned::populate_missing_windows_entry_identities(&canonical_project, &mut manifest);
+            owned::save_owned_manifest_if_changed(
+                root,
+                &canonical_project,
+                name,
+                Some(&previous),
+                &manifest,
+            );
+        }
+        if caller_rejected.get() {
+            return Ok((entry, masked_stdout, masked_stderr, archived_total));
+        }
+        let mut paths: Vec<String> = contested_conflicts
+            .iter()
+            .chain(non_contested_skips.iter())
+            .map(|p| owned::path_display_slash(p))
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        return Ok((
+            StoredCacheEntry::SkippedUnowned(paths),
+            masked_stdout,
+            masked_stderr,
+            archived_total,
+        ));
+    }
+    if let Some((name, previous, mut manifest)) = owned_manifest_update {
+        for (rel, digest) in recorded_hashes {
+            if manifest.entries.contains_key(&rel) {
+                manifest.content_hashes.insert(rel, digest);
+            }
+        }
+        for (rel, identity) in recorded_identities {
+            if manifest.entries.contains_key(&rel) {
+                manifest.entry_identities.insert(rel, identity);
+            }
+        }
+        owned::populate_missing_windows_entry_identities(&canonical_project, &mut manifest);
+        owned::save_owned_manifest_if_changed(
+            root,
+            &canonical_project,
+            name,
+            Some(&previous),
+            &manifest,
+        );
+    }
+    Ok((entry, masked_stdout, masked_stderr, archived_total))
 }
 
 /// Ensures a masked cache log never exceeds `MAX_CACHE_LOG_BYTES` even when
@@ -1124,12 +1789,25 @@ fn store_cache_locked(
     project_dir: &Path,
     command: &str,
     output_globs: &[String],
+    explicit_files: Option<&[PathBuf]>,
+    explicit_empty_dirs: Option<&[String]>,
+    expected_stamps: Option<&std::collections::BTreeMap<PathBuf, owned::OwnedFileStamp>>,
+    archive_conflicts: &std::cell::RefCell<Vec<PathBuf>>,
+    archived_hashes: &std::cell::RefCell<std::collections::BTreeMap<PathBuf, [u8; 32]>>,
+    archived_identities: &std::cell::RefCell<
+        std::collections::BTreeMap<PathBuf, owned::OwnedFileIdentity>,
+    >,
     stdout: &str,
     stderr: &str,
     duration_ms: u64,
     folders_without_env_project: &[FolderWithoutEnvProject],
     publishable: &dyn Fn() -> bool,
-) -> Result<Option<PublishedCacheEntry>, LpmError> {
+) -> Result<(Option<PublishedCacheEntry>, usize), LpmError> {
+    let output_empty_dirs = match explicit_empty_dirs {
+        Some(dirs) => dirs.to_vec(),
+        None if output_globs.is_empty() => Vec::new(),
+        None => collect_output_empty_dirs(project_dir, output_globs)?,
+    };
     // The metadata is written last, once the outputs are counted, so its
     // largest size is checked before anything is written.
     cache_meta_json(&CacheMeta {
@@ -1138,22 +1816,46 @@ fn store_cache_locked(
         cache_key: key.to_string(),
         duration_ms,
         output_file_count: usize::MAX,
+        output_empty_dirs: output_empty_dirs.clone(),
         folders_without_env_project: folders_without_env_project.to_vec(),
     })?;
-    publish_cache_entry(cache, key, publishable, |open| {
+    let mut archived_total = 0usize;
+    let published = publish_cache_entry(cache, key, publishable, |open| {
         write_private_cache_file(open, "stdout.log", stdout.as_bytes())?;
         write_private_cache_file(open, "stderr.log", stderr.as_bytes())?;
         let output_file_count = if output_globs.is_empty() {
             0
         } else {
             let mut archive = create_private_cache_file(open, OUTPUTS_ARCHIVE_NAME)?;
-            let (count, output_manifest) =
-                create_archive_in_file_with_manifest(key, project_dir, output_globs, &mut archive)?;
+            let mut changed = Vec::new();
+            let mut identities = std::collections::BTreeMap::new();
+            let (count, output_manifest) = create_archive_in_file_with_manifest(
+                key,
+                project_dir,
+                output_globs,
+                explicit_files,
+                expected_stamps,
+                Some(&mut changed),
+                Some(&mut identities),
+                &mut archive,
+            )?;
+            if !changed.is_empty() {
+                archive_conflicts.borrow_mut().extend(changed);
+                return Ok(());
+            }
+            {
+                let mut hashes = archived_hashes.borrow_mut();
+                for entry in &output_manifest.entries {
+                    hashes.insert(entry.relative.clone(), entry.blake3);
+                }
+            }
+            archived_identities.borrow_mut().extend(identities);
             if let Some(manifest_bytes) = output_manifest.encode() {
                 write_private_cache_file(open, manifest::OUTPUTS_MANIFEST_NAME, &manifest_bytes)?;
             }
             count
         };
+        archived_total = output_file_count + output_empty_dirs.len();
         write_cache_meta(
             open,
             &CacheMeta {
@@ -1162,10 +1864,12 @@ fn store_cache_locked(
                 cache_key: key.to_string(),
                 duration_ms,
                 output_file_count,
+                output_empty_dirs,
                 folders_without_env_project: folders_without_env_project.to_vec(),
             },
         )
-    })
+    })?;
+    Ok((published, archived_total))
 }
 
 fn write_cache_meta(dir: &Dir, meta: &CacheMeta) -> Result<(), LpmError> {
@@ -1702,6 +2406,7 @@ fn write_remote_artifact(
         Some(Path::new("outputs")),
     )?;
     let output_file_count = output_files.len();
+    let output_empty_dirs = collect_output_empty_dirs(args.project_dir, args.output_globs)?;
 
     let meta = CacheMeta {
         version: CACHE_ENTRY_FORMAT_VERSION,
@@ -1709,6 +2414,7 @@ fn write_remote_artifact(
         cache_key: args.key.to_string(),
         duration_ms: args.duration_ms,
         output_file_count,
+        output_empty_dirs,
         folders_without_env_project: Vec::new(),
     };
     let meta_json = serde_json::to_string_pretty(&meta)
@@ -1809,6 +2515,29 @@ pub fn restore_remote_artifact_from_file_if(
     )
 }
 
+pub fn restore_remote_artifact_for_task_if(
+    expected_key: &str,
+    artifact: std::fs::File,
+    project_dir: &Path,
+    task_name: &str,
+    output_globs: &[String],
+    applies: impl FnOnce(&CacheMeta) -> bool,
+    validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
+) -> Result<LocalRestore, LpmError> {
+    let root = LpmRoot::from_env()
+        .map_err(|error| LpmError::Task(format!("could not determine LPM home: {error}")))?;
+    restore_remote_artifact_file_with_root_and_task_if(
+        &root,
+        expected_key,
+        artifact,
+        project_dir,
+        Some(task_name),
+        output_globs,
+        applies,
+        validate,
+    )
+}
+
 #[cfg(test)]
 fn restore_remote_artifact_with_root(
     root: &LpmRoot,
@@ -1828,29 +2557,56 @@ fn restore_remote_artifact_file_with_root(
     project_dir: &Path,
     output_globs: &[String],
 ) -> Result<CacheHit, LpmError> {
-    restore_remote_artifact_file_with_root_if(
+    unconditional_hit(restore_remote_artifact_file_with_root_and_task_if(
         root,
         expected_key,
         artifact,
         project_dir,
+        None,
         output_globs,
         |_| true,
         |_| Ok(true),
-    )?
-    .ok_or_else(|| {
-        LpmError::Task("unconditional remote cache restore was unexpectedly rejected".into())
-    })
+    )?)
 }
 
 fn restore_remote_artifact_file_with_root_if(
     root: &LpmRoot,
     expected_key: &str,
-    mut artifact: std::fs::File,
+    artifact: std::fs::File,
     project_dir: &Path,
     output_globs: &[String],
     applies: impl FnOnce(&CacheMeta) -> bool,
     validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
 ) -> Result<Option<CacheHit>, LpmError> {
+    match restore_remote_artifact_file_with_root_and_task_if(
+        root,
+        expected_key,
+        artifact,
+        project_dir,
+        None,
+        output_globs,
+        applies,
+        validate,
+    )? {
+        LocalRestore::Hit(hit) => Ok(Some(hit)),
+        LocalRestore::Declined | LocalRestore::Missing | LocalRestore::Conflict(_) => Ok(None),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "remote restore carries root, key, artifact, project, optional task ownership, globs, and callbacks"
+)]
+fn restore_remote_artifact_file_with_root_and_task_if(
+    root: &LpmRoot,
+    expected_key: &str,
+    mut artifact: std::fs::File,
+    project_dir: &Path,
+    task_name: Option<&str>,
+    output_globs: &[String],
+    applies: impl FnOnce(&CacheMeta) -> bool,
+    validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
+) -> Result<LocalRestore, LpmError> {
     validate_cache_key(expected_key)?;
     artifact.rewind()?;
     let project = open_project(project_dir)?;
@@ -1864,6 +2620,7 @@ fn restore_remote_artifact_file_with_root_if(
             expected_key,
             artifact,
             &project,
+            task_name,
             output_globs,
             applies,
             validate,
@@ -1890,15 +2647,20 @@ fn parse_remote_cache_meta(json: &str, expected_key: &str) -> Result<CacheMeta, 
     Ok(meta)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "remote restore carries root, key, artifact, project, optional task ownership, globs, and callbacks"
+)]
 fn restore_remote_artifact_locked_if(
     root: &LpmRoot,
     expected_key: &str,
     file: std::fs::File,
     project: &OpenProject,
+    task_name: Option<&str>,
     output_globs: &[String],
     applies: impl FnOnce(&CacheMeta) -> bool,
     validate: impl FnOnce(&CacheMeta) -> Result<bool, LpmError>,
-) -> Result<Option<CacheHit>, LpmError> {
+) -> Result<LocalRestore, LpmError> {
     let dec = archive_decoder(file, "remote cache artifact")?;
     let mut total_bytes: u64 = 0;
     let mut meta: Option<CacheMeta> = None;
@@ -1976,28 +2738,28 @@ fn restore_remote_artifact_locked_if(
         let header = entry.header().clone();
         let staging = match &mut staged {
             Some(staging) => staging,
-            None => staged.insert(StagedOutputs::new_with_project(root, project)?),
+            None => staged.insert(StagedOutputs::new_with_project_and_hashing(
+                root,
+                project,
+                !output_globs.is_empty(),
+            )?),
         };
         staging.append(&mut entry, &header, rel)?;
         Ok(std::ops::ControlFlow::Continue(()))
     })?;
     if refused.is_some() {
-        return Ok(None);
+        return Ok(LocalRestore::Declined);
     }
     finish_archive_stream(dec, "remote cache artifact")?;
-    let staged_outputs = match staged {
-        Some(staged) => staged,
-        None => StagedOutputs::new_with_project(root, project)?,
-    };
 
     let meta = meta.ok_or_else(|| {
         LpmError::Task("remote cache artifact is missing .lpm-cache/meta.json".into())
     })?;
-    if meta.output_file_count != staged_outputs.file_count() {
+    let staged_file_count = staged.as_ref().map_or(0, StagedOutputs::file_count);
+    if meta.output_file_count != staged_file_count {
         return Err(LpmError::Task(format!(
-            "remote cache artifact output count mismatch (expected {}, found {})",
+            "remote cache artifact output count mismatch (expected {}, found {staged_file_count})",
             meta.output_file_count,
-            staged_outputs.file_count()
         )));
     }
     let stdout = stdout.ok_or_else(|| {
@@ -2007,15 +2769,95 @@ fn restore_remote_artifact_locked_if(
         LpmError::Task("remote cache artifact is missing .lpm-cache/stderr.log".into())
     })?;
 
-    if !staged_outputs.apply_if(output_globs, || validate(&meta))? {
-        return Ok(None);
+    let empty_dirs = validated_empty_dirs_for_project(&meta, &project.path, output_globs)?;
+    if staged.is_none() && output_globs.is_empty() && empty_dirs.is_empty() {
+        verify_open_directory_path(&project.dir, &project.path, "task cache project directory")?;
+        return if validate(&meta)? {
+            if let Some(name) = task_name {
+                owned::remove_owned_manifest_if_exists(root, &project.path, name);
+            }
+            Ok(LocalRestore::Hit(CacheHit {
+                meta,
+                stdout,
+                stderr,
+                untracked_outputs: Vec::new(),
+                restored_files: Vec::new(),
+                restored_empty_dirs: Vec::new(),
+            }))
+        } else {
+            Ok(LocalRestore::Declined)
+        };
     }
 
-    Ok(Some(CacheHit {
-        meta,
-        stdout,
-        stderr,
-    }))
+    let track_owned = !output_globs.is_empty();
+    let owned_manifest = if track_owned {
+        task_name.map(|name| owned::load_owned_manifest(root, &project.path, name))
+    } else {
+        None
+    };
+    let sibling_owned = owned::LazySiblingOwned::new(
+        root,
+        &project.path,
+        track_owned.then_some(task_name).flatten(),
+    );
+    let outcome = match staged {
+        Some(staged_outputs) => staged_outputs.apply_if_with_options(
+            output_globs,
+            &empty_dirs,
+            owned_manifest.as_ref(),
+            &sibling_owned,
+            || validate(&meta),
+        )?,
+        None => restore::apply_empty_archive_restore_if(
+            root,
+            project,
+            output_globs,
+            &empty_dirs,
+            owned_manifest.as_ref(),
+            &sibling_owned,
+            || validate(&meta),
+        )?,
+    };
+    match outcome {
+        restore::ApplyOutcome::Declined => Ok(LocalRestore::Declined),
+        restore::ApplyOutcome::Conflict(paths) => Ok(LocalRestore::Conflict(paths)),
+        restore::ApplyOutcome::Applied {
+            restored_files,
+            restored_hashes,
+            untracked_outputs,
+            precomputed_stamps,
+        } => {
+            let restored_file_stamps = if track_owned {
+                let updated = owned::capture_manifest_for_files(
+                    &project.path,
+                    &restored_files,
+                    &empty_dirs,
+                    precomputed_stamps.as_ref(),
+                    Some(&restored_hashes),
+                );
+                if let Some(name) = task_name {
+                    owned::save_owned_manifest_if_changed(
+                        root,
+                        &project.path,
+                        name,
+                        owned_manifest.as_ref(),
+                        &updated,
+                    );
+                }
+                updated.entries.into_iter().collect()
+            } else {
+                Vec::new()
+            };
+            Ok(LocalRestore::Hit(CacheHit {
+                meta,
+                stdout,
+                stderr,
+                untracked_outputs,
+                restored_files: restored_file_stamps,
+                restored_empty_dirs: empty_dirs,
+            }))
+        }
+    }
 }
 
 fn open_file_path_nofollow(path: &Path, label: &str) -> Result<std::fs::File, LpmError> {
@@ -2073,7 +2915,13 @@ fn clean_cache_locked(dir: &Path) -> Result<u64, LpmError> {
 }
 
 fn clean_open_cache(dir: &Dir) -> Result<u64, LpmError> {
-    clear_open_directory(dir, true)
+    let removed = clear_open_directory_preserving(
+        dir,
+        true,
+        Some(std::ffi::OsStr::new(owned::OWNED_OUTPUTS_DIR_NAME)),
+    )?;
+    owned::prune_stale_owned_manifests(dir)?;
+    Ok(removed)
 }
 
 fn clean_open_cache_ephemeral(dir: &Dir) -> Result<u64, LpmError> {
@@ -2081,10 +2929,22 @@ fn clean_open_cache_ephemeral(dir: &Dir) -> Result<u64, LpmError> {
 }
 
 fn clear_open_directory(dir: &Dir, durable: bool) -> Result<u64, LpmError> {
+    clear_open_directory_preserving(dir, durable, None)
+}
+
+fn clear_open_directory_preserving(
+    dir: &Dir,
+    durable: bool,
+    preserve_name: Option<&std::ffi::OsStr>,
+) -> Result<u64, LpmError> {
     let mut count = 0u64;
     for entry in dir.entries()? {
         let entry = entry?;
-        remove_open_directory_entry_inner(dir, &entry.file_name(), durable)?;
+        let name = entry.file_name();
+        if preserve_name.is_some_and(|keep| name == keep) {
+            continue;
+        }
+        remove_open_directory_entry_inner(dir, &name, durable)?;
         count += 1;
     }
     if durable {
@@ -2146,6 +3006,14 @@ pub struct CacheHit {
     pub meta: CacheMeta,
     pub stdout: String,
     pub stderr: String,
+    /// Untracked or user-modified files present in the output directory that
+    /// were preserved untouched on cache hit.
+    pub untracked_outputs: Vec<String>,
+    /// Files restored or confirmed by this cache hit with their live stamps,
+    /// relative to the project.
+    pub restored_files: Vec<(PathBuf, owned::OwnedFileStamp)>,
+    /// Empty output directories restored or confirmed by this cache hit.
+    pub restored_empty_dirs: Vec<PathBuf>,
 }
 
 fn is_legacy_cache_version(version: &u32) -> bool {
@@ -2163,6 +3031,10 @@ pub struct CacheMeta {
     /// Number of output files archived (for integrity check on restore).
     #[serde(default)]
     pub output_file_count: usize,
+    /// Relative paths of empty output directories produced by the task, stored
+    /// with forward slashes and restored alongside output files.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output_empty_dirs: Vec<String>,
     /// The folders an `lpm` the task started found no env project for,
     /// sorted. The entry is used only while each still has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2208,14 +3080,31 @@ fn create_archive_in_file(
     output_globs: &[String],
     file: &mut std::fs::File,
 ) -> Result<usize, LpmError> {
-    create_archive_in_file_with_manifest("0", project_dir, output_globs, file)
-        .map(|(count, _)| count)
+    create_archive_in_file_with_manifest(
+        "0",
+        project_dir,
+        output_globs,
+        None,
+        None,
+        None,
+        None,
+        file,
+    )
+    .map(|(count, _)| count)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "archive builder needs key, project dir, globs, explicit files, expected stamps, conflict sink, identity map, and output file"
+)]
 fn create_archive_in_file_with_manifest(
     cache_key: &str,
     project_dir: &Path,
     output_globs: &[String],
+    explicit_files: Option<&[PathBuf]>,
+    expected_stamps: Option<&std::collections::BTreeMap<PathBuf, owned::OwnedFileStamp>>,
+    changed_during_archive: Option<&mut Vec<PathBuf>>,
+    archived_identities: Option<&mut std::collections::BTreeMap<PathBuf, owned::OwnedFileIdentity>>,
     file: &mut std::fs::File,
 ) -> Result<(usize, manifest::OutputManifest), LpmError> {
     #[cfg(test)]
@@ -2232,8 +3121,12 @@ fn create_archive_in_file_with_manifest(
         &mut builder,
         project_dir,
         output_globs,
+        explicit_files,
+        expected_stamps,
+        changed_during_archive,
         None,
         Some(&mut manifest_entries),
+        archived_identities,
     )?;
 
     builder
@@ -2262,12 +3155,20 @@ fn create_archive_in_file_with_manifest(
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "archive appender needs builder, project dir, globs, explicit files, expected stamps, conflict sink, prefix, and manifest"
+)]
 fn append_output_files_with_manifest<W: Write>(
     builder: &mut tar::Builder<W>,
     project_dir: &Path,
     output_globs: &[String],
+    explicit_files: Option<&[PathBuf]>,
+    expected_stamps: Option<&std::collections::BTreeMap<PathBuf, owned::OwnedFileStamp>>,
+    changed_during_archive: Option<&mut Vec<PathBuf>>,
     archive_prefix: Option<&Path>,
     manifest_entries: Option<&mut Vec<manifest::OutputManifestEntry>>,
+    archived_identities: Option<&mut std::collections::BTreeMap<PathBuf, owned::OwnedFileIdentity>>,
 ) -> Result<usize, LpmError> {
     let canonical_project = std::fs::canonicalize(project_dir).map_err(|error| {
         LpmError::Task(format!(
@@ -2276,15 +3177,25 @@ fn append_output_files_with_manifest<W: Write>(
         ))
     })?;
     let project = Dir::open_ambient_dir(&canonical_project, cap_std::ambient_authority())?;
-    let output_files = collect_output_files(project_dir, output_globs)?;
+    let collected;
+    let output_files: &[PathBuf] = match explicit_files {
+        Some(files) => files,
+        None => {
+            collected = collect_output_files(project_dir, output_globs)?;
+            &collected
+        }
+    };
 
     append_collected_output_files_with_manifest(
         builder,
         project_dir,
         &project,
-        &output_files,
+        output_files,
+        expected_stamps,
+        changed_during_archive,
         archive_prefix,
         manifest_entries,
+        archived_identities,
     )?;
 
     Ok(output_files.len())
@@ -2303,18 +3214,30 @@ fn append_collected_output_files<W: Write>(
         project_dir,
         project,
         output_files,
+        None,
+        None,
         archive_prefix,
+        None,
         None,
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "archive appender needs builder, project dir, open dir, files, expected stamps, conflict sink, prefix, manifest, and identity map"
+)]
 fn append_collected_output_files_with_manifest<W: Write>(
     builder: &mut tar::Builder<W>,
     project_dir: &Path,
     project: &Dir,
     output_files: &[PathBuf],
+    expected_stamps: Option<&std::collections::BTreeMap<PathBuf, owned::OwnedFileStamp>>,
+    mut changed_during_archive: Option<&mut Vec<PathBuf>>,
     archive_prefix: Option<&Path>,
     mut manifest_entries: Option<&mut Vec<manifest::OutputManifestEntry>>,
+    mut archived_identities: Option<
+        &mut std::collections::BTreeMap<PathBuf, owned::OwnedFileIdentity>,
+    >,
 ) -> Result<(), LpmError> {
     let mut total_bytes = 0;
     let mut cached_parent: Option<(PathBuf, Dir)> = None;
@@ -2327,12 +3250,39 @@ fn append_collected_output_files_with_manifest<W: Write>(
             archive_prefix.map_or_else(|| relative.clone(), |prefix| prefix.join(relative));
         #[cfg(test)]
         wait_for_cache_race_barrier(&SNAPSHOT_RACE_BARRIER, &project_dir.join(relative));
-        let (mut source, metadata) = open_project_file_nofollow_cached(
+        let (mut source, metadata) = match open_project_file_nofollow_classified(
             project,
             &mut cached_parent,
             relative,
             "task output",
-        )?;
+        ) {
+            Ok(opened) => opened,
+            Err(OpenProjectFileError::ConcurrentChange(_)) if expected_stamps.is_some() => {
+                if let Some(changed) = changed_during_archive.as_deref_mut() {
+                    changed.push(relative.clone());
+                    return Ok(());
+                }
+                return Err(LpmError::Task(format!(
+                    "task output changed before archiving: {}",
+                    project_dir.join(relative).display()
+                )));
+            }
+            Err(
+                OpenProjectFileError::ConcurrentChange(error) | OpenProjectFileError::Fatal(error),
+            ) => return Err(error),
+        };
+        if let Some(stamps) = expected_stamps
+            && stamps.get(relative) != owned::OwnedFileStamp::from_metadata(&metadata).as_ref()
+        {
+            if let Some(changed) = changed_during_archive.as_deref_mut() {
+                changed.push(relative.clone());
+                return Ok(());
+            }
+            return Err(LpmError::Task(format!(
+                "task output changed before archiving: {}",
+                project_dir.join(relative).display()
+            )));
+        }
         let size = metadata.len();
         let identity = crate::hasher::archive_metadata_identity_bytes(&source, &metadata);
         check_archive_size_limits(size, &mut total_bytes, relative, "task output archive")?;
@@ -2392,9 +3342,418 @@ fn append_collected_output_files_with_manifest<W: Write>(
                 blake3,
             });
         }
+        if let Some(identities) = archived_identities.as_mut()
+            && let Some(file_id) =
+                owned::OwnedFileIdentity::from_open_file_and_metadata(&source, &final_metadata)
+        {
+            identities.insert(relative.clone(), file_id);
+        }
     }
 
     Ok(())
+}
+
+/// Returns true when a glob pattern names a directory (trailing slash or a
+/// literal final path segment with no wildcard characters) so matching a
+/// directory expands to its subtree.
+pub(crate) fn pattern_targets_directory_tree(pattern: &str) -> bool {
+    if pattern.ends_with('/') || (cfg!(windows) && pattern.ends_with('\\')) {
+        return true;
+    }
+    let last = pattern
+        .rsplit(['/', '\\'])
+        .find(|segment| !segment.is_empty())
+        .unwrap_or("");
+    !last.is_empty() && !last.contains(['*', '?', '{'])
+}
+
+fn collect_output_subtree(
+    project_dir: &Path,
+    dir_path: &Path,
+    relative_dir: &Path,
+    files: &mut HashSet<PathBuf>,
+    short_named: &mut ShortNamedDirectories,
+    git_directories: &mut GitDirectories,
+) -> Result<(), LpmError> {
+    let entries = std::fs::read_dir(dir_path).map_err(|error| {
+        LpmError::Task(format!(
+            "failed to read task output directory {}: {error}",
+            dir_path.display()
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            LpmError::Task(format!(
+                "failed to read task output directory {}: {error}",
+                dir_path.display()
+            ))
+        })?;
+        let path = entry.path();
+        let relative = relative_dir.join(entry.file_name());
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            LpmError::Task(format!(
+                "failed to inspect task output {}: {error}",
+                path.display()
+            ))
+        })?;
+        if lpm_common::is_symlink_or_junction(&metadata) {
+            return Err(LpmError::Task(format!(
+                "task output must not be a symlink or junction: {}",
+                path.display()
+            )));
+        }
+        if is_never_an_output(&relative)
+            || short_named.reaches_withheld(project_dir, &relative)
+            || git_directories.contain(project_dir, &relative)
+        {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_output_subtree(
+                project_dir,
+                &path,
+                &relative,
+                files,
+                short_named,
+                git_directories,
+            )?;
+        } else if metadata.is_file() {
+            validate_archive_path(&relative, "task output")?;
+            if files.insert(relative) && files.len() > MAX_CACHE_ARCHIVE_ENTRIES {
+                return Err(LpmError::Task(format!(
+                    "task output set exceeds entry-count cap ({MAX_CACHE_ARCHIVE_ENTRIES} entries)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_empty_dirs_in_subtree(
+    project_dir: &Path,
+    dir_path: &Path,
+    relative_dir: &Path,
+    empty_dirs: &mut HashSet<String>,
+    short_named: &mut ShortNamedDirectories,
+    git_directories: &mut GitDirectories,
+) -> Result<bool, LpmError> {
+    let entries = std::fs::read_dir(dir_path).map_err(|error| {
+        LpmError::Task(format!(
+            "failed to read task output directory {}: {error}",
+            dir_path.display()
+        ))
+    })?;
+    let mut has_any_entry = false;
+    for entry in entries {
+        let entry = entry.map_err(|error| {
+            LpmError::Task(format!(
+                "failed to read task output directory {}: {error}",
+                dir_path.display()
+            ))
+        })?;
+        has_any_entry = true;
+        let path = entry.path();
+        let relative = relative_dir.join(entry.file_name());
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            LpmError::Task(format!(
+                "failed to inspect task output {}: {error}",
+                path.display()
+            ))
+        })?;
+        if lpm_common::is_symlink_or_junction(&metadata) {
+            continue;
+        }
+        if is_never_an_output(&relative)
+            || short_named.reaches_withheld(project_dir, &relative)
+            || git_directories.contain(project_dir, &relative)
+        {
+            continue;
+        }
+        if metadata.is_dir() {
+            collect_empty_dirs_in_subtree(
+                project_dir,
+                &path,
+                &relative,
+                empty_dirs,
+                short_named,
+                git_directories,
+            )?;
+        }
+    }
+    if !has_any_entry {
+        validate_archive_path(relative_dir, "task output directory")?;
+        if empty_dirs.insert(owned::path_display_slash(relative_dir))
+            && empty_dirs.len() > MAX_CACHE_ARCHIVE_ENTRIES
+        {
+            return Err(LpmError::Task(format!(
+                "task empty output directory set exceeds entry-count cap ({MAX_CACHE_ARCHIVE_ENTRIES} entries)"
+            )));
+        }
+    }
+    Ok(has_any_entry)
+}
+
+pub(crate) fn literal_glob_root_prefix(pattern: &str) -> Option<(&str, bool)> {
+    let mut stripped = pattern;
+    loop {
+        if let Some(rest) = stripped.strip_prefix("./") {
+            stripped = rest;
+        } else if let Some(rest) = stripped.strip_prefix(".\\") {
+            stripped = rest;
+        } else {
+            break;
+        }
+    }
+    let has_trailing_slash = stripped.ends_with('/') || stripped.ends_with('\\');
+    let trimmed = stripped.trim_end_matches(['/', '\\']);
+    let (prefix, dir_only) = if let Some(prefix) = trimmed
+        .strip_suffix("/**/*")
+        .or_else(|| trimmed.strip_suffix("\\**\\*"))
+    {
+        (prefix, true)
+    } else if let Some(prefix) = trimmed
+        .strip_suffix("/**")
+        .or_else(|| trimmed.strip_suffix("\\**"))
+    {
+        (prefix, true)
+    } else {
+        (trimmed, has_trailing_slash)
+    };
+    if prefix.is_empty() || prefix == "." || prefix.contains(['*', '?', '{', '}']) {
+        return None;
+    }
+    Some((prefix, dir_only))
+}
+
+fn is_ascii_char_range(left: u8, right: u8) -> bool {
+    (left.is_ascii_lowercase() && right.is_ascii_lowercase() && left <= right)
+        || (left.is_ascii_uppercase() && right.is_ascii_uppercase() && left <= right)
+        || (left.is_ascii_digit() && right.is_ascii_digit() && left <= right)
+}
+
+fn is_glob_char_class_range_body(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || !bytes.contains(&b'-') {
+        return false;
+    }
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return true;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b != b'-' {
+            continue;
+        }
+        let left = bytes[idx - 1];
+        let right = bytes[idx + 1];
+        if !is_ascii_char_range(left, right) {
+            continue;
+        }
+        if left.is_ascii_digit() && right.is_ascii_digit() {
+            return true;
+        }
+        let left_seg_len = idx
+            - bytes[..idx]
+                .iter()
+                .rposition(|&c| c == b'-')
+                .map_or(0, |pos| pos + 1);
+        let right_seg_len = bytes[idx + 1..]
+            .iter()
+            .position(|&c| c == b'-')
+            .unwrap_or(bytes.len() - (idx + 1));
+        if left_seg_len == 1 || right_seg_len == 1 {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_route_param_ident(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if let Some((left, right)) = s.split_once('=') {
+        return !left.is_empty()
+            && !right.is_empty()
+            && !is_glob_char_class_range_body(left)
+            && left
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            && right
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    if is_glob_char_class_range_body(s) {
+        return false;
+    }
+    if s.contains('-') {
+        let parts: Vec<&str> = s.split('-').collect();
+        if parts.len() < 2
+            || parts.iter().any(|p| p.is_empty())
+            || parts.iter().all(|p| p.len() == 1)
+        {
+            return false;
+        }
+        return parts
+            .iter()
+            .all(|p| p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    }
+    s.len() >= 2 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_route_style_bracket_segment(segment: &str) -> bool {
+    if !segment.contains('[') || !segment.contains(']') {
+        return false;
+    }
+    if let Some(rest) = segment.strip_prefix("[[")
+        && let Some((body, suffix)) = rest.split_once("]]")
+        && suffix.is_empty()
+        && !body.contains(['[', ']'])
+    {
+        let inner = body.strip_prefix("...").unwrap_or(body);
+        return is_route_param_ident(inner);
+    }
+    let Some(rest) = segment.strip_prefix('[') else {
+        return false;
+    };
+    let Some((body, suffix)) = rest.split_once(']') else {
+        return false;
+    };
+    if !suffix.is_empty() {
+        return false;
+    }
+    if body.is_empty() || body.contains(['[', ']']) || body.starts_with(['!', '^']) {
+        return false;
+    }
+    if let Some(catch_all) = body.strip_prefix("...") {
+        return !catch_all.is_empty()
+            && catch_all
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    }
+    is_route_param_ident(body)
+}
+
+pub(crate) fn is_route_style_literal_brackets(path: &str) -> bool {
+    let mut saw_bracket_segment = false;
+    for segment in path.split(['/', '\\']) {
+        if !segment.contains(['[', ']']) {
+            continue;
+        }
+        if !is_route_style_bracket_segment(segment) {
+            return false;
+        }
+        saw_bracket_segment = true;
+    }
+    saw_bracket_segment
+}
+
+pub(crate) fn collect_output_empty_dirs(
+    project_dir: &Path,
+    output_globs: &[String],
+) -> Result<Vec<String>, LpmError> {
+    let mut empty_dirs = HashSet::new();
+    let mut short_named = ShortNamedDirectories::default();
+    let mut git_directories = GitDirectories::default();
+    let glob_root = lpm_common::project_glob::project_glob_root(project_dir);
+
+    for pattern in output_globs {
+        lpm_common::validate_project_glob(pattern).map_err(|reason| {
+            LpmError::Task(format!("invalid output glob {pattern:?}: {reason}"))
+        })?;
+        if let Some((root_prefix, _dir_only)) = literal_glob_root_prefix(pattern) {
+            let rel_root = Path::new(root_prefix);
+            let full_root = project_dir.join(rel_root);
+            if let Ok(meta) = std::fs::symlink_metadata(&full_root) {
+                if !lpm_common::is_symlink_or_junction(&meta)
+                    && meta.is_dir()
+                    && !is_never_an_output(rel_root)
+                    && !short_named.reaches_withheld(project_dir, rel_root)
+                    && !git_directories.contain(project_dir, rel_root)
+                {
+                    collect_empty_dirs_in_subtree(
+                        project_dir,
+                        &full_root,
+                        rel_root,
+                        &mut empty_dirs,
+                        &mut short_named,
+                        &mut git_directories,
+                    )?;
+                }
+                continue;
+            }
+            if !root_prefix.contains(['[', ']']) {
+                continue;
+            }
+        }
+        let expand_dirs = pattern_targets_directory_tree(pattern);
+        let expanded = expand_glob_pattern(pattern);
+        let rooted = lpm_common::rooted_project_glob(&glob_root, &expanded);
+        let entries = glob::glob(&rooted)
+            .map_err(|error| LpmError::Task(format!("invalid output glob {pattern:?}: {error}")))?;
+        for matched in entries {
+            let entry = matched.map_err(|error| {
+                LpmError::Task(format!("failed to expand output glob {pattern:?}: {error}"))
+            })?;
+            let relative = entry.strip_prefix(&glob_root).map_err(|_| {
+                LpmError::Task(format!(
+                    "task output is outside project path: {}",
+                    entry.display()
+                ))
+            })?;
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            let metadata = std::fs::symlink_metadata(&entry).map_err(|error| {
+                LpmError::Task(format!(
+                    "failed to inspect task output {}: {error}",
+                    entry.display()
+                ))
+            })?;
+            if lpm_common::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
+                continue;
+            }
+            if is_never_an_output(relative)
+                || short_named.reaches_withheld(project_dir, relative)
+                || git_directories.contain(project_dir, relative)
+            {
+                continue;
+            }
+            if expand_dirs {
+                collect_empty_dirs_in_subtree(
+                    project_dir,
+                    &entry,
+                    relative,
+                    &mut empty_dirs,
+                    &mut short_named,
+                    &mut git_directories,
+                )?;
+            } else {
+                let is_empty = std::fs::read_dir(&entry)
+                    .map_err(|error| {
+                        LpmError::Task(format!(
+                            "failed to read task output directory {}: {error}",
+                            entry.display()
+                        ))
+                    })?
+                    .next()
+                    .is_none();
+                if is_empty {
+                    validate_archive_path(relative, "task output directory")?;
+                    if empty_dirs.insert(owned::path_display_slash(relative))
+                        && empty_dirs.len() > MAX_CACHE_ARCHIVE_ENTRIES
+                    {
+                        return Err(LpmError::Task(format!(
+                            "task empty output directory set exceeds entry-count cap ({MAX_CACHE_ARCHIVE_ENTRIES} entries)"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut dirs: Vec<_> = empty_dirs.into_iter().collect();
+    dirs.sort_unstable();
+    Ok(dirs)
 }
 
 pub(crate) fn collect_output_files(
@@ -2410,6 +3769,58 @@ pub(crate) fn collect_output_files(
         lpm_common::validate_project_glob(pattern).map_err(|reason| {
             LpmError::Task(format!("invalid output glob {pattern:?}: {reason}"))
         })?;
+        if let Some((root_prefix, dir_only)) = literal_glob_root_prefix(pattern) {
+            let rel_root = Path::new(root_prefix);
+            let full_root = project_dir.join(rel_root);
+            if let Ok(meta) = std::fs::symlink_metadata(&full_root) {
+                if is_never_an_output(rel_root)
+                    || short_named.reaches_withheld(project_dir, rel_root)
+                    || git_directories.contain(project_dir, rel_root)
+                {
+                    continue;
+                }
+                if lpm_common::is_symlink_or_junction(&meta) {
+                    let escapes_project = std::fs::canonicalize(project_dir)
+                        .ok()
+                        .zip(std::fs::canonicalize(&full_root).ok())
+                        .is_some_and(|(proj, target)| !target.starts_with(&proj));
+                    if escapes_project {
+                        return Err(LpmError::Task(format!(
+                            "task output symlink escapes outside project: {}",
+                            full_root.display()
+                        )));
+                    }
+                    return Err(LpmError::Task(format!(
+                        "task output must not be a symlink or junction: {}",
+                        full_root.display()
+                    )));
+                }
+                if meta.is_dir() {
+                    collect_output_subtree(
+                        project_dir,
+                        &full_root,
+                        rel_root,
+                        &mut files,
+                        &mut short_named,
+                        &mut git_directories,
+                    )?;
+                } else if meta.is_file() && !dir_only {
+                    validate_archive_path(rel_root, "task output")?;
+                    if files.insert(rel_root.to_path_buf())
+                        && files.len() > MAX_CACHE_ARCHIVE_ENTRIES
+                    {
+                        return Err(LpmError::Task(format!(
+                            "task output set exceeds entry-count cap ({MAX_CACHE_ARCHIVE_ENTRIES} entries)"
+                        )));
+                    }
+                }
+                continue;
+            }
+            if !root_prefix.contains(['[', ']']) {
+                continue;
+            }
+        }
+        let expand_dirs = pattern_targets_directory_tree(pattern);
         let expanded = expand_glob_pattern(pattern);
         let rooted = lpm_common::rooted_project_glob(&glob_root, &expanded);
         let entries = glob::glob(&rooted)
@@ -2439,6 +3850,22 @@ pub(crate) fn collect_output_files(
                     entry.display()
                 )));
             }
+            if metadata.is_dir() && expand_dirs {
+                if !is_never_an_output(relative)
+                    && !short_named.reaches_withheld(project_dir, relative)
+                    && !git_directories.contain(project_dir, relative)
+                {
+                    collect_output_subtree(
+                        project_dir,
+                        &entry,
+                        relative,
+                        &mut files,
+                        &mut short_named,
+                        &mut git_directories,
+                    )?;
+                }
+                continue;
+            }
             if !metadata.is_file() {
                 continue;
             }
@@ -2462,33 +3889,86 @@ pub(crate) fn collect_output_files(
     Ok(files)
 }
 
+enum OpenProjectFileError {
+    ConcurrentChange(LpmError),
+    Fatal(LpmError),
+}
+
+fn is_concurrent_output_open_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        return false;
+    }
+    if matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::NotADirectory
+            | std::io::ErrorKind::IsADirectory
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if error.raw_os_error() == Some(62) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(40) {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(32 | 33 | 681 | 1920 | 1921)) {
+        return true;
+    }
+    false
+}
+
 fn open_project_file_nofollow_cached(
     project: &Dir,
     cached_parent: &mut Option<(PathBuf, Dir)>,
     relative: &Path,
     label: &str,
 ) -> Result<(std::fs::File, std::fs::Metadata), LpmError> {
+    open_project_file_nofollow_classified(project, cached_parent, relative, label).map_err(
+        |error| match error {
+            OpenProjectFileError::ConcurrentChange(err) | OpenProjectFileError::Fatal(err) => err,
+        },
+    )
+}
+
+fn open_project_file_nofollow_classified(
+    project: &Dir,
+    cached_parent: &mut Option<(PathBuf, Dir)>,
+    relative: &Path,
+    label: &str,
+) -> Result<(std::fs::File, std::fs::Metadata), OpenProjectFileError> {
     let parent_path = relative.parent().unwrap_or_else(|| Path::new(""));
-    let file_name = relative
-        .file_name()
-        .ok_or_else(|| LpmError::Task(format!("invalid empty {label} path")))?;
+    let file_name = relative.file_name().ok_or_else(|| {
+        OpenProjectFileError::Fatal(LpmError::Task(format!("invalid empty {label} path")))
+    })?;
     let reuse_cached = cached_parent
         .as_ref()
         .is_some_and(|(cached_path, _)| cached_path == parent_path);
     if !reuse_cached {
-        let mut parent = project.try_clone()?;
+        let mut parent = project
+            .try_clone()
+            .map_err(|error| OpenProjectFileError::Fatal(LpmError::Io(error)))?;
         for component in parent_path.components() {
             let Component::Normal(name) = component else {
-                return Err(LpmError::Task(format!(
+                return Err(OpenProjectFileError::Fatal(LpmError::Task(format!(
                     "invalid {label} path: {}",
                     relative.display()
-                )));
+                ))));
             };
             parent = parent.open_dir_nofollow(name).map_err(|error| {
-                LpmError::Task(format!(
+                let is_concurrent = is_concurrent_output_open_error(&error);
+                let lpm_err = LpmError::Task(format!(
                     "{label} parent is unsafe or resolves outside project at {}: {error}",
                     relative.display()
-                ))
+                ));
+                if is_concurrent {
+                    OpenProjectFileError::ConcurrentChange(lpm_err)
+                } else {
+                    OpenProjectFileError::Fatal(lpm_err)
+                }
             })?;
         }
         *cached_parent = Some((parent_path.to_path_buf(), parent));
@@ -2502,17 +3982,24 @@ fn open_project_file_nofollow_cached(
     let file = parent
         .open_with(file_name, &options)
         .map_err(|error| {
-            LpmError::Task(format!(
+            let is_concurrent = is_concurrent_output_open_error(&error);
+            let lpm_err = LpmError::Task(format!(
                 "failed to open {label} {} without following links: {error}",
                 relative.display()
-            ))
+            ));
+            if is_concurrent {
+                OpenProjectFileError::ConcurrentChange(lpm_err)
+            } else {
+                OpenProjectFileError::Fatal(lpm_err)
+            }
         })?
         .into_std();
-    let metadata = file.metadata()?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| OpenProjectFileError::Fatal(LpmError::Io(error)))?;
     if !metadata.is_file() {
-        return Err(LpmError::Task(format!(
-            "{label} is not a real file: {}",
-            relative.display()
+        return Err(OpenProjectFileError::ConcurrentChange(LpmError::Task(
+            format!("{label} is not a real file: {}", relative.display()),
         )));
     }
     Ok((file, metadata))
@@ -2537,7 +4024,7 @@ fn append_bytes<W: Write>(
 /// direct children and nested files in a single tree walk (the `glob` crate's
 /// `dir/**` yields only directories).
 fn expand_glob_pattern(pattern: &str) -> std::borrow::Cow<'_, str> {
-    if pattern.ends_with("/**") || (cfg!(windows) && pattern.ends_with("\\**")) {
+    if pattern == "**" || pattern.ends_with("/**") || (cfg!(windows) && pattern.ends_with("\\**")) {
         std::borrow::Cow::Owned(format!("{pattern}/*"))
     } else {
         std::borrow::Cow::Borrowed(pattern)
@@ -2795,9 +4282,15 @@ const MAX_CACHE_ARCHIVE_ENTRIES: usize = 100_000;
 const RESTORE_TEMP_PREFIX: &str = ".lpm-cache-restore-";
 mod artifact;
 mod manifest;
+mod owned;
 mod restore;
 
 pub use artifact::{store_cache_from_remote_artifact, write_remote_artifact_from_local_entry};
+pub use owned::{
+    ChildClaimedOutputs, PreExecutionOutputSnapshot, read_child_claimed_outputs,
+    record_uncached_task_outputs, remove_owned_manifest_if_exists_for_project,
+    write_child_claimed_outputs,
+};
 
 #[cfg(test)]
 use restore::{
@@ -3761,6 +5254,7 @@ mod tests {
                 cache_key: key.clone(),
                 duration_ms: 1,
                 output_file_count: 1,
+                output_empty_dirs: Vec::new(),
                 folders_without_env_project: folders(&[("../other", None)]),
             };
             append_bytes(
@@ -4691,6 +6185,7 @@ mod tests {
                 cache_key: key.clone(),
                 duration_ms: 1,
                 output_file_count: 0,
+                output_empty_dirs: Vec::new(),
                 folders_without_env_project: Vec::new(),
             };
             let meta_json = serde_json::to_string(&meta).unwrap();
@@ -4890,6 +6385,7 @@ mod tests {
                 cache_key: key.clone(),
                 duration_ms: 999,
                 output_file_count: 0,
+                output_empty_dirs: Vec::new(),
                 folders_without_env_project: Vec::new(),
             })
             .unwrap(),
@@ -6874,6 +8370,7 @@ mod tests {
                 cache_key: key.clone(),
                 duration_ms: 1,
                 output_file_count: 1,
+                output_empty_dirs: Vec::new(),
                 folders_without_env_project: Vec::new(),
             })
             .unwrap(),
@@ -6911,6 +8408,7 @@ mod tests {
                 cache_key: key.clone(),
                 duration_ms: 1,
                 output_file_count: 1,
+                output_empty_dirs: Vec::new(),
                 folders_without_env_project: Vec::new(),
             })
             .unwrap(),
@@ -6957,6 +8455,7 @@ mod tests {
                 cache_key: "deadbeef".into(),
                 duration_ms: 1,
                 output_file_count: 0,
+                output_empty_dirs: Vec::new(),
                 folders_without_env_project: Vec::new(),
             })
             .unwrap(),
@@ -6991,6 +8490,7 @@ mod tests {
                 cache_key: key.clone(),
                 duration_ms: 1,
                 output_file_count: 0,
+                output_empty_dirs: Vec::new(),
                 folders_without_env_project: Vec::new(),
             })
             .unwrap(),
@@ -7892,5 +9392,7256 @@ mod tests {
                 .join(CACHE_FORMAT_VERSION_FILE)
                 .exists()
         );
+    }
+
+    #[test]
+    fn bare_folder_name_in_outputs_collects_descendant_files() {
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("dist/nested")).unwrap();
+        fs::write(project.path().join("dist/a.txt"), "one").unwrap();
+        fs::write(project.path().join("dist/nested/b.txt"), "two").unwrap();
+
+        let bare = collect_output_files(project.path(), &["dist".to_string()]).unwrap();
+        assert_eq!(
+            bare,
+            vec![
+                PathBuf::from("dist/a.txt"),
+                PathBuf::from("dist/nested/b.txt")
+            ],
+            "bare folder name in outputs must collect descendant files"
+        );
+
+        let slash = collect_output_files(project.path(), &["dist/".to_string()]).unwrap();
+        assert_eq!(
+            slash,
+            vec![
+                PathBuf::from("dist/a.txt"),
+                PathBuf::from("dist/nested/b.txt")
+            ],
+            "trailing-slash folder name in outputs must collect descendant files"
+        );
+    }
+
+    #[test]
+    fn empty_output_directories_are_archived_and_restored() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("dist/uploads")).unwrap();
+        fs::create_dir_all(project.path().join("dist/empty/sub")).unwrap();
+        fs::write(project.path().join("dist/o"), "ok").unwrap();
+
+        let key = unique_key("empty-output-dirs");
+        let globs = vec!["dist/**".to_string()];
+        cache
+            .store(&key, project.path(), "build", &globs, "", "", 10)
+            .unwrap();
+
+        fs::remove_dir_all(project.path().join("dist")).unwrap();
+        cache.restore(&key, project.path(), &globs).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(project.path().join("dist/o")).unwrap(),
+            "ok"
+        );
+        assert!(
+            project.path().join("dist/uploads").is_dir(),
+            "empty directory dist/uploads must be restored on cache hit"
+        );
+        assert!(
+            project.path().join("dist/empty/sub").is_dir(),
+            "nested empty directory dist/empty/sub must be restored on cache hit"
+        );
+    }
+
+    #[test]
+    fn hand_written_file_before_execution_never_enters_cache_archive() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("generated")).unwrap();
+        fs::write(
+            project.path().join("generated/helpers.ts"),
+            "written by hand",
+        )
+        .unwrap();
+
+        let globs = vec!["generated/**".to_string()];
+        let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+
+        // Task writes only generated/api.ts and does not touch generated/helpers.ts.
+        fs::write(
+            project.path().join("generated/api.ts"),
+            "export const v = 1;",
+        )
+        .unwrap();
+
+        let key = unique_key("hand-written-excluded");
+        let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            10,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        let StoredCacheEntry::SkippedUnowned(unowned) = stored else {
+            panic!(
+                "expected SkippedUnowned when untouched hand-written file exists in outputs, got {stored:?}"
+            );
+        };
+        assert_eq!(unowned, vec!["generated/helpers.ts".to_string()]);
+        assert!(matches!(
+            restore_cache_with_root_and_task_if(
+                &cache.root,
+                &key,
+                project.path(),
+                Some("build"),
+                &globs,
+                |_| true,
+                |_| Ok(true),
+            )
+            .unwrap(),
+            LocalRestore::Missing
+        ));
+    }
+
+    #[test]
+    fn content_identical_unowned_output_is_adopted_into_owned_manifest_on_cache_hit() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.js"), "console.log(42);\n").unwrap();
+        let key = unique_key("adopt-identical");
+        let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            10,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored, StoredCacheEntry::Published(_)));
+
+        let canonical = canonical_project_dir(project.path()).unwrap();
+        let _ = fs::remove_file(owned::manifest_file_path(&cache.root, &canonical, "build"));
+        fs::write(project.path().join("dist/out.js"), "console.log(42);\n").unwrap();
+
+        let restored = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert!(
+            matches!(restored, LocalRestore::Hit(_)),
+            "byte-identical unowned output must be adopted instead of triggering output_conflict"
+        );
+        let manifest_path = owned::manifest_file_path(&cache.root, &canonical, "build");
+        let meta_after_first_hit = fs::metadata(&manifest_path).unwrap();
+
+        let second = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert!(matches!(second, LocalRestore::Hit(_)));
+        let meta_after_second_hit = fs::metadata(&manifest_path).unwrap();
+        assert_eq!(
+            meta_after_first_hit.modified().unwrap(),
+            meta_after_second_hit.modified().unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(meta_after_first_hit.ino(), meta_after_second_hit.ino());
+            assert_eq!(meta_after_first_hit.mtime(), meta_after_second_hit.mtime());
+            assert_eq!(
+                meta_after_first_hit.mtime_nsec(),
+                meta_after_second_hit.mtime_nsec()
+            );
+        }
+    }
+
+    #[test]
+    fn clean_cache_preserves_owned_outputs_manifests() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.js"), "ok").unwrap();
+        let key = unique_key("clean-keeps-owned");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            10,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        let canonical = canonical_project_dir(project.path()).unwrap();
+        let manifest_path = owned::manifest_file_path(&cache.root, &canonical, "build");
+        assert!(manifest_path.is_file());
+
+        clean_cache_with_root(&cache.root).unwrap();
+        assert!(
+            manifest_path.is_file(),
+            "cleaning task cache entries must preserve .owned-outputs manifests"
+        );
+    }
+
+    #[test]
+    fn ancestor_file_collision_reports_output_conflict() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("dist/sub")).unwrap();
+        fs::write(project.path().join("dist/sub/out.js"), "ok").unwrap();
+        let key = unique_key("ancestor-conflict");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            10,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        fs::remove_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist"), "hand-written file").unwrap();
+
+        let restored = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap();
+        let LocalRestore::Conflict(paths) = restored else {
+            panic!("expected Conflict when ancestor path is a regular file");
+        };
+        assert_eq!(paths, vec![PathBuf::from("dist")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chmod_on_preexisting_user_file_does_not_claim_task_ownership() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        let user_file = project.path().join("dist/manual.txt");
+        fs::write(&user_file, "hand-written").unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::set_permissions(&user_file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(project.path().join("dist/built.txt"), "generated").unwrap();
+
+        let key = unique_key("chmod-user-file");
+        let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            10,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        let StoredCacheEntry::SkippedUnowned(unowned) = stored else {
+            panic!("chmod-only ctime change must not claim ownership of pre-existing file");
+        };
+        assert_eq!(unowned, vec!["dist/manual.txt".to_string()]);
+    }
+
+    #[test]
+    fn sibling_task_outputs_are_not_reported_as_untracked_on_cache_hit() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre_types = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/index.d.ts"), "export {};").unwrap();
+        let key_types = unique_key("sibling-types");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_types,
+            project.path(),
+            Some("types"),
+            "types",
+            &globs,
+            Some(&pre_types),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        let pre_build = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::write(project.path().join("dist/index.js"), "module.exports = {};").unwrap();
+        let key_build = unique_key("sibling-build");
+        let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_build,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre_build),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored, StoredCacheEntry::Published(_)));
+
+        let LocalRestore::Hit(hit) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key_build,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected cache hit");
+        };
+        assert!(
+            hit.untracked_outputs.is_empty(),
+            "sibling task's owned output must not be reported as untracked: {:?}",
+            hit.untracked_outputs
+        );
+        assert!(project.path().join("dist/index.d.ts").is_file());
+    }
+
+    #[test]
+    fn cache_hit_preserves_untracked_user_file_and_deletes_owned_stale_file() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["generated/**".to_string()];
+
+        // First run writes generated/api.ts and generated/stale.ts.
+        let pre1 = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("generated")).unwrap();
+        fs::write(project.path().join("generated/api.ts"), "v1").unwrap();
+        fs::write(project.path().join("generated/stale.ts"), "old").unwrap();
+        let key1 = unique_key("owned-v1");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key1,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre1),
+            "",
+            "",
+            10,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        // Second run removes stale.ts and writes only generated/api.ts (v2).
+        fs::remove_file(project.path().join("generated/stale.ts")).unwrap();
+        let pre2 = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::write(project.path().join("generated/api.ts"), "v2").unwrap();
+        let key2 = unique_key("owned-v2");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key2,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre2),
+            "",
+            "",
+            10,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        // Restore v1 so both api.ts and stale.ts are on disk and owned by LPM.
+        let LocalRestore::Hit(_) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key1,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected hit restoring v1");
+        };
+        assert!(project.path().join("generated/stale.ts").is_file());
+
+        // User adds an untracked hand-written file inside generated/.
+        fs::write(project.path().join("generated/helpers.ts"), "hand-written").unwrap();
+
+        // Restore v2: owned stale.ts MUST be removed, untracked helpers.ts MUST survive.
+        let LocalRestore::Hit(hit) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key2,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected hit restoring v2 with untracked file");
+        };
+        assert_eq!(
+            fs::read_to_string(project.path().join("generated/api.ts")).unwrap(),
+            "v2"
+        );
+        assert!(
+            !project.path().join("generated/stale.ts").exists(),
+            "unmodified LPM-owned stale output must be cleaned up on cache hit"
+        );
+        assert_eq!(
+            fs::read_to_string(project.path().join("generated/helpers.ts")).unwrap(),
+            "hand-written",
+            "untracked hand-written file must be preserved untouched on cache hit"
+        );
+        assert_eq!(
+            hit.untracked_outputs,
+            vec!["generated/helpers.ts".to_string()]
+        );
+    }
+
+    #[test]
+    fn cache_hit_aborts_on_overwrite_conflict_with_user_edited_file() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["generated/**".to_string()];
+
+        let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("generated")).unwrap();
+        fs::write(project.path().join("generated/api.ts"), "generated-v1").unwrap();
+        let key = unique_key("conflict-edit");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            10,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        // User edits generated/api.ts by hand.
+        fs::write(
+            project.path().join("generated/api.ts"),
+            "hand-edited-by-developer",
+        )
+        .unwrap();
+
+        let restored = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap();
+        match restored {
+            LocalRestore::Conflict(paths) => {
+                assert_eq!(paths, vec![PathBuf::from("generated/api.ts")]);
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(project.path().join("generated/api.ts")).unwrap(),
+            "hand-edited-by-developer",
+            "conflict abort must leave the user's edited file untouched"
+        );
+    }
+
+    #[test]
+    fn consecutive_fast_noop_hits_do_not_rewrite_owned_manifest_file() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/app.js"), "console.log('ok');").unwrap();
+        let key = unique_key("fast-noop-manifest-stable");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            10,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        let canonical_project = canonical_project_dir(project.path()).unwrap();
+        let manifest_path = owned::manifest_file_path(&cache.root, &canonical_project, "build");
+        assert!(
+            manifest_path.is_file(),
+            "owned manifest file must exist after store"
+        );
+
+        // First hit (fast noop)
+        let LocalRestore::Hit(_) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected first fast-noop hit");
+        };
+        let meta_after_first = fs::metadata(&manifest_path).unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Second consecutive fast-noop hit must skip rewriting the unchanged manifest
+        let LocalRestore::Hit(_) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected second fast-noop hit");
+        };
+        let meta_after_second = fs::metadata(&manifest_path).unwrap();
+
+        assert_eq!(
+            meta_after_first.modified().unwrap(),
+            meta_after_second.modified().unwrap(),
+            "consecutive fast-noop hits must not rewrite unchanged owned manifest"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                meta_after_first.ino(),
+                meta_after_second.ino(),
+                "consecutive fast-noop hits must preserve owned manifest inode"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_sibling_tasks_do_not_claim_each_others_newly_written_outputs() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        // Both `build` and `types` start concurrently on overlapping `dist/` globs.
+        let pre_build = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        let pre_types =
+            PreExecutionOutputSnapshot::capture(project.path(), &["dist/*.d.ts".to_string()])
+                .unwrap();
+
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/index.d.ts"), "export type T = 1;").unwrap();
+        fs::write(project.path().join("dist/index.js"), "export const x = 1;").unwrap();
+
+        let key_types = unique_key("overlap-types");
+        let (stored_types, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_types,
+            project.path(),
+            Some("types"),
+            "tsc --emitDeclarationOnly",
+            &["dist/*.d.ts".to_string()],
+            Some(&pre_types),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_types, StoredCacheEntry::SkippedUnowned(_)),
+            "concurrently overlapping types must refuse publishing ambiguous outputs: {stored_types:?}"
+        );
+
+        let key_build = unique_key("overlap-build");
+        let (stored_build, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_build,
+            project.path(),
+            Some("build"),
+            "esbuild",
+            &globs,
+            Some(&pre_build),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_build, StoredCacheEntry::SkippedUnowned(_)),
+            "concurrently overlapping build must refuse publishing ambiguous outputs: {stored_build:?}"
+        );
+
+        let canonical_project = canonical_project_dir(project.path()).unwrap();
+        let build_owned = owned::load_owned_manifest(&cache.root, &canonical_project, "build");
+        assert!(
+            build_owned.entries.contains_key(Path::new("dist/index.js")),
+            "build must still own non-overlapping dist/index.js"
+        );
+        assert!(
+            !build_owned
+                .entries
+                .contains_key(Path::new("dist/index.d.ts")),
+            "build must not claim overlapping dist/index.d.ts"
+        );
+        assert!(
+            build_owned
+                .contested
+                .contains_key(Path::new("dist/index.d.ts")),
+            "ambiguous overlapping path must be persisted with its contested stamp"
+        );
+
+        let pre_types_seq =
+            PreExecutionOutputSnapshot::capture(project.path(), &["dist/*.d.ts".to_string()])
+                .unwrap();
+        fs::write(
+            project.path().join("dist/index.d.ts"),
+            "export type T = 'fresh-sequential-stamp';",
+        )
+        .unwrap();
+        let (stored_types_seq, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("overlap-types-seq"),
+            project.path(),
+            Some("types"),
+            "tsc --emitDeclarationOnly",
+            &["dist/*.d.ts".to_string()],
+            Some(&pre_types_seq),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored_types_seq, StoredCacheEntry::Published(_)));
+
+        let pre_build_seq = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::write(project.path().join("dist/index.js"), "export const x = 2;").unwrap();
+        let (stored_build_seq, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("overlap-build-seq"),
+            project.path(),
+            Some("build"),
+            "esbuild",
+            &globs,
+            Some(&pre_build_seq),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_build_seq, StoredCacheEntry::Published(_)),
+            "same build task must recover sequentially once sibling refreshes contested file: {stored_build_seq:?}"
+        );
+    }
+
+    #[test]
+    fn disjoint_parallel_output_globs_and_negated_patterns_publish_and_hit_cache() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        fs::write(project.path().join("!notes"), "unrelated bang file").unwrap();
+
+        assert_eq!(
+            owned::active_output_globs(&[
+                "dist/esm/**".to_string(),
+                "!dist/**".to_string(),
+                "!**/*.map".to_string(),
+            ]),
+            vec!["dist/esm/**".to_string(), "!dist/**".to_string()]
+        );
+
+        let esm_globs = vec!["dist/esm/**".to_string(), "!dist/*.map".to_string()];
+        let cjs_globs = vec!["dist/cjs/**".to_string(), "!dist/*.map".to_string()];
+        let pre_esm = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "esm",
+            &esm_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_cjs = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "cjs",
+            &cjs_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+
+        fs::create_dir_all(project.path().join("dist/esm")).unwrap();
+        fs::create_dir_all(project.path().join("dist/cjs")).unwrap();
+        fs::write(
+            project.path().join("dist/esm/index.mjs"),
+            "export default 1;",
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("dist/cjs/index.cjs"),
+            "module.exports = 1;",
+        )
+        .unwrap();
+
+        let key_esm = unique_key("disjoint-esm");
+        let (stored_esm, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_esm,
+            project.path(),
+            Some("esm"),
+            "build-esm",
+            &esm_globs,
+            Some(&pre_esm),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_esm, StoredCacheEntry::Published(_)),
+            "disjoint dist/esm/** with !**/*.map must publish: {stored_esm:?}"
+        );
+
+        let key_cjs = unique_key("disjoint-cjs");
+        let (stored_cjs, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_cjs,
+            project.path(),
+            Some("cjs"),
+            "build-cjs",
+            &cjs_globs,
+            Some(&pre_cjs),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_cjs, StoredCacheEntry::Published(_)),
+            "disjoint dist/cjs/** with !**/*.map must publish: {stored_cjs:?}"
+        );
+
+        let js_globs = vec!["dist/*.js".to_string()];
+        let dts_globs = vec!["dist/*.d.ts".to_string()];
+        let pre_js = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "js",
+            &js_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_dts = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "dts",
+            &dts_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/app.js"), "console.log(1);").unwrap();
+        fs::write(
+            project.path().join("dist/app.d.ts"),
+            "export const a: number;",
+        )
+        .unwrap();
+
+        let key_js = unique_key("disjoint-js");
+        let (stored_js, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_js,
+            project.path(),
+            Some("js"),
+            "build-js",
+            &js_globs,
+            Some(&pre_js),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_js, StoredCacheEntry::Published(_)),
+            "disjoint dist/*.js running beside dist/*.d.ts must publish: {stored_js:?}"
+        );
+
+        let key_dts = unique_key("disjoint-dts");
+        let (stored_dts, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_dts,
+            project.path(),
+            Some("dts"),
+            "build-dts",
+            &dts_globs,
+            Some(&pre_dts),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_dts, StoredCacheEntry::Published(_)),
+            "disjoint dist/*.d.ts running beside dist/*.js must publish: {stored_dts:?}"
+        );
+
+        for (key, name, globs) in [
+            (&key_esm, "esm", &esm_globs),
+            (&key_cjs, "cjs", &cjs_globs),
+            (&key_js, "js", &js_globs),
+            (&key_dts, "dts", &dts_globs),
+        ] {
+            let hit = restore_cache_with_root_and_task_if(
+                &cache.root,
+                key,
+                project.path(),
+                Some(name),
+                globs,
+                |_| true,
+                |_| Ok(true),
+            )
+            .unwrap();
+            assert!(
+                matches!(hit, LocalRestore::Hit(_)),
+                "disjoint task {name} must hit cache: {hit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_parallel_empty_output_dir_returns_skipped_unowned_instead_of_empty_archive() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre_a = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        let pre_b = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+
+        fs::create_dir_all(project.path().join("dist/empty")).unwrap();
+
+        let key_a = unique_key("overlap-empty-dir-a");
+        let (stored_a, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_a,
+            project.path(),
+            Some("a"),
+            "mkdir -p dist/empty",
+            &globs,
+            Some(&pre_a),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_a, StoredCacheEntry::SkippedUnowned(ref paths) if paths == &vec!["dist/empty".to_string()]),
+            "overlapping empty output dir must return SkippedUnowned instead of publishing zero-entry archive: {stored_a:?}"
+        );
+        drop(pre_b);
+    }
+
+    #[test]
+    fn character_class_output_glob_archives_and_restores_matching_files() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/[ab].js".to_string()];
+
+        let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/a.js"), "module.exports = 'a';").unwrap();
+        fs::write(project.path().join("dist/c.js"), "module.exports = 'c';").unwrap();
+
+        let key = unique_key("char-class-output-glob");
+        let (stored, _, _, count) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored, StoredCacheEntry::Published(_)));
+        assert_eq!(count, 1, "only dist/a.js matches dist/[ab].js");
+
+        fs::remove_file(project.path().join("dist/a.js")).unwrap();
+        let LocalRestore::Hit(_) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected cache hit restoring dist/a.js via dist/[ab].js");
+        };
+        assert_eq!(
+            fs::read_to_string(project.path().join("dist/a.js")).unwrap(),
+            "module.exports = 'a';"
+        );
+    }
+
+    #[test]
+    fn parallel_overlapping_dist_tasks_skip_incomplete_publication_so_clean_restore_never_drops_early_output()
+     {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre_esm = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        let pre_cjs = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/index.cjs"), "exports.a = 1;").unwrap();
+        fs::write(project.path().join("dist/index.mjs"), "export const a = 1;").unwrap();
+
+        let key_esm = unique_key("parallel-esm");
+        let (stored_esm, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_esm,
+            project.path(),
+            Some("esm"),
+            "build-esm",
+            &globs,
+            Some(&pre_esm),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_esm, StoredCacheEntry::SkippedUnowned(_)),
+            "first overlapping task esm must not claim cjs's index.cjs or publish cross-contaminated archive: {stored_esm:?}"
+        );
+
+        fs::write(project.path().join("dist/late.cjs"), "exports.b = 2;").unwrap();
+        let key_cjs = unique_key("parallel-cjs");
+        let (stored_cjs, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_cjs,
+            project.path(),
+            Some("cjs"),
+            "build-cjs",
+            &globs,
+            Some(&pre_cjs),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_cjs, StoredCacheEntry::SkippedUnowned(_)),
+            "overlapping cjs task must refuse publishing partial dist/late.cjs archive: {stored_cjs:?}"
+        );
+
+        // Even if a sibling somehow owns dist/index.cjs's live stamp later, a subsequent
+        // `cjs` run that does not rewrite `dist/index.cjs` must STILL refuse publishing
+        // an incomplete archive because `dist/index.cjs` is persisted as contested.
+        let canonical_project = canonical_project_dir(project.path()).unwrap();
+        let esm_fake_manifest = owned::capture_manifest_for_files(
+            &canonical_project,
+            &[
+                PathBuf::from("dist/index.cjs"),
+                PathBuf::from("dist/index.mjs"),
+            ],
+            &[],
+            None,
+            None,
+        );
+        owned::save_owned_manifest(&cache.root, &canonical_project, "esm", &esm_fake_manifest);
+
+        let pre_cjs_retry = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::write(project.path().join("dist/late.cjs"), "exports.b = 3;").unwrap();
+        let key_cjs_retry = unique_key("parallel-cjs-retry");
+        let (stored_cjs_retry, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_cjs_retry,
+            project.path(),
+            Some("cjs"),
+            "build-cjs",
+            &globs,
+            Some(&pre_cjs_retry),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_cjs_retry, StoredCacheEntry::SkippedUnowned(ref paths) if paths.contains(&"dist/index.cjs".to_string())),
+            "subsequent cjs run without rewriting contested index.cjs must still skip incomplete publication: {stored_cjs_retry:?}"
+        );
+
+        fs::remove_dir_all(project.path().join("dist")).unwrap();
+        let restored_esm = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key_esm,
+            project.path(),
+            Some("esm"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert!(
+            matches!(restored_esm, LocalRestore::Missing),
+            "clean restore of esm must miss instead of resurrecting cjs's output"
+        );
+        let restored_cjs = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key_cjs,
+            project.path(),
+            Some("cjs"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert!(
+            matches!(restored_cjs, LocalRestore::Missing),
+            "clean restore of cjs must miss instead of restoring an incomplete dist/"
+        );
+    }
+
+    #[test]
+    fn outputless_local_and_remote_cache_hits_remove_stale_owned_manifest() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let canonical = canonical_project_dir(project.path()).unwrap();
+
+        // Pre-populate a cached `outputs: []` entry locally and as a remote artifact.
+        let empty_key = unique_key("preexisting-outputless-entry");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &empty_key,
+            project.path(),
+            Some("check"),
+            "check-cmd",
+            &[],
+            None,
+            "empty-ok\n",
+            "",
+            4,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        let remote_source = tempfile::tempdir().unwrap();
+        let artifact_path = remote_source.path().join("outputless-hit.tar.zst");
+        cache
+            .create_remote(RemoteArtifactCreate {
+                key: &empty_key,
+                project_dir: remote_source.path(),
+                command: "check-cmd",
+                output_globs: &[],
+                stdout: "remote-empty-ok\n",
+                stderr: "",
+                duration_ms: 4,
+                artifact_path: &artifact_path,
+            })
+            .unwrap();
+
+        // Helper to seed a stale owned manifest for task `check`.
+        let seed_stale_manifest = || {
+            let globs = vec!["dist/**".to_string()];
+            let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            fs::write(project.path().join("dist/out.js"), "1").unwrap();
+            store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("with-outputs-temp"),
+                project.path(),
+                Some("check"),
+                "check-cmd",
+                &globs,
+                Some(&pre),
+                "",
+                "",
+                4,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                owned::manifest_file_path(&cache.root, &canonical, "check").is_file(),
+                "stale owned manifest should exist before output-less hit"
+            );
+        };
+
+        // 1. Local cache hit with `outputs: []` removes the stale manifest.
+        seed_stale_manifest();
+        let LocalRestore::Hit(_) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &empty_key,
+            project.path(),
+            Some("check"),
+            &[],
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected pre-existing local output-less hit");
+        };
+        assert!(
+            !owned::manifest_file_path(&cache.root, &canonical, "check").exists(),
+            "local output-less cache hit must remove stale owned manifest"
+        );
+
+        // 2. Remote cache hit with `outputs: []` removes the stale manifest.
+        seed_stale_manifest();
+        let artifact = open_file_path_nofollow(&artifact_path, "remote cache artifact").unwrap();
+        let LocalRestore::Hit(_) = restore_remote_artifact_file_with_root_and_task_if(
+            &cache.root,
+            &empty_key,
+            artifact,
+            project.path(),
+            Some("check"),
+            &[],
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected pre-existing remote output-less hit");
+        };
+        assert!(
+            !owned::manifest_file_path(&cache.root, &canonical, "check").exists(),
+            "remote output-less cache hit must remove stale owned manifest"
+        );
+    }
+
+    #[test]
+    fn manually_replaced_sibling_output_triggers_skipped_unowned_and_untracked_outputs() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre_types = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/index.d.ts"), "export type T = 1;").unwrap();
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("sibling-types"),
+            project.path(),
+            Some("types"),
+            "tsc",
+            &["dist/*.d.ts".to_string()],
+            Some(&pre_types),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        let pre_build = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::write(project.path().join("dist/index.js"), "export const x = 1;").unwrap();
+        let key_build = unique_key("sibling-build");
+        let (stored_build, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_build,
+            project.path(),
+            Some("build"),
+            "esbuild",
+            &globs,
+            Some(&pre_build),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored_build, StoredCacheEntry::Published(_)));
+
+        // Manually replace the sibling's output so its live stamp no longer matches `types`.
+        fs::write(
+            project.path().join("dist/index.d.ts"),
+            "export type T = 'hand-edited-longer';",
+        )
+        .unwrap();
+
+        let pre_build_after_edit =
+            PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        let (stored_after_edit, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("sibling-build-after-edit"),
+            project.path(),
+            Some("build"),
+            "esbuild",
+            &globs,
+            Some(&pre_build_after_edit),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_after_edit, StoredCacheEntry::SkippedUnowned(ref paths) if paths == &vec!["dist/index.d.ts".to_string()]),
+            "manually replaced sibling output must trigger SkippedUnowned: {stored_after_edit:?}"
+        );
+
+        let LocalRestore::Hit(fast_hit) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key_build,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected fast-noop hit with manually replaced sibling output");
+        };
+        assert_eq!(
+            fast_hit.untracked_outputs,
+            vec!["dist/index.d.ts".to_string()],
+            "fast-noop hit must report manually replaced sibling output as untracked"
+        );
+
+        fs::remove_file(project.path().join("dist/index.js")).unwrap();
+        let LocalRestore::Hit(full_hit) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key_build,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected full restore hit with manually replaced sibling output");
+        };
+        assert_eq!(
+            full_hit.untracked_outputs,
+            vec!["dist/index.d.ts".to_string()],
+            "full restore must report manually replaced sibling output as untracked"
+        );
+    }
+
+    #[test]
+    fn empty_output_globs_reject_nonempty_output_empty_dirs_in_local_and_remote_restore() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+        fs::create_dir_all(project.path().join("dist/empty")).unwrap();
+        let key = unique_key("empty-dir-boundary");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        fs::remove_dir_all(project.path().join("dist")).unwrap();
+        let local_err = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            &[],
+            |_| true,
+            |_| Ok(true),
+        )
+        .expect_err(
+            "local restore with empty output_globs must reject non-empty output_empty_dirs",
+        );
+        assert!(
+            local_err.to_string().contains("outside declared outputs"),
+            "{local_err}"
+        );
+        assert!(!project.path().join("dist").exists());
+
+        // Remote restore path must enforce the identical boundary check.
+        let source = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("dist/empty")).unwrap();
+        let artifact_path = source.path().join("artifact.tar.zst");
+        cache
+            .create_remote(RemoteArtifactCreate {
+                key: &key,
+                project_dir: source.path(),
+                command: "build",
+                output_globs: &["dist/**".into()],
+                stdout: "",
+                stderr: "",
+                duration_ms: 5,
+                artifact_path: &artifact_path,
+            })
+            .unwrap();
+        let remote_err = cache
+            .restore_remote(&key, &artifact_path, project.path(), &[])
+            .expect_err(
+                "remote restore with empty output_globs must reject non-empty output_empty_dirs",
+            );
+        assert!(
+            remote_err.to_string().contains("outside declared outputs"),
+            "{remote_err}"
+        );
+        assert!(!project.path().join("dist").exists());
+    }
+
+    #[test]
+    fn outputless_cache_hit_skips_staging_registration_and_owned_manifests() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let key = unique_key("outputless-fast-hit");
+        let pre = PreExecutionOutputSnapshot::default();
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("lint"),
+            "oxlint",
+            &[],
+            Some(&pre),
+            "ok\n",
+            "",
+            4,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        let owned_dir = cache.root.cache_tasks().join(owned::OWNED_OUTPUTS_DIR_NAME);
+        assert!(
+            !owned_dir.exists(),
+            "output-less task store must not create .owned-outputs manifests"
+        );
+
+        let LocalRestore::Hit(hit) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("lint"),
+            &[],
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected output-less cache hit");
+        };
+        assert_eq!(hit.stdout, "ok\n");
+        assert!(hit.untracked_outputs.is_empty());
+        assert!(
+            !owned_dir.exists(),
+            "output-less cache hit must not write .owned-outputs manifests"
+        );
+        assert!(
+            !project.path().join(".lpm").exists(),
+            "output-less cache hit must not create project staging directories"
+        );
+        assert!(
+            !restore::has_pending_restore_registration(
+                &cache.root,
+                &canonical_project_dir(project.path()).unwrap()
+            )
+            .unwrap(),
+            "output-less cache hit must not create restore registrations"
+        );
+
+        let remote_source = tempfile::tempdir().unwrap();
+        let remote_target = tempfile::tempdir().unwrap();
+        let artifact_path = remote_source.path().join("outputless.tar.zst");
+        cache
+            .create_remote(RemoteArtifactCreate {
+                key: &key,
+                project_dir: remote_source.path(),
+                command: "oxlint",
+                output_globs: &[],
+                stdout: "remote-ok\n",
+                stderr: "",
+                duration_ms: 3,
+                artifact_path: &artifact_path,
+            })
+            .unwrap();
+        let remote_hit = cache
+            .restore_remote(&key, &artifact_path, remote_target.path(), &[])
+            .unwrap();
+        assert_eq!(remote_hit.stdout, "remote-ok\n");
+        assert!(
+            !remote_target.path().join(".lpm").exists(),
+            "output-less remote cache hit must not create project .lpm staging directory"
+        );
+
+        // Switching a task from non-empty `outputs` to `outputs: []` removes its stale manifest.
+        let switch_project = tempfile::tempdir().unwrap();
+        let switch_globs = vec!["dist/**".to_string()];
+        let pre_switch =
+            PreExecutionOutputSnapshot::capture(switch_project.path(), &switch_globs).unwrap();
+        fs::create_dir_all(switch_project.path().join("dist")).unwrap();
+        fs::write(switch_project.path().join("dist/a.js"), "1").unwrap();
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("switch-with-outputs"),
+            switch_project.path(),
+            Some("switch-task"),
+            "build",
+            &switch_globs,
+            Some(&pre_switch),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        let canonical_switch = canonical_project_dir(switch_project.path()).unwrap();
+        assert!(
+            !owned::load_owned_manifest(&cache.root, &canonical_switch, "switch-task")
+                .entries
+                .is_empty(),
+            "owned manifest should exist while outputs are declared"
+        );
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("switch-empty-outputs"),
+            switch_project.path(),
+            Some("switch-task"),
+            "build",
+            &[],
+            None,
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            owned::load_owned_manifest(&cache.root, &canonical_switch, "switch-task")
+                .entries
+                .is_empty(),
+            "switching task outputs to [] must remove stale owned manifest"
+        );
+    }
+
+    #[test]
+    fn recursive_star_outputs_restore_empty_root_and_bracketed_dir_outputs_store_exclude_and_restore()
+     {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+
+        let star_globs = vec!["dist/**/*".to_string()];
+        let pre1 = PreExecutionOutputSnapshot::capture(project.path(), &star_globs).unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        let key1 = unique_key("recursive-star-empty-root");
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key1,
+            project.path(),
+            Some("empty-root"),
+            "mkdir -p dist",
+            &star_globs,
+            Some(&pre1),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        fs::remove_dir_all(project.path().join("dist")).unwrap();
+        let LocalRestore::Hit(_) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key1,
+            project.path(),
+            Some("empty-root"),
+            &star_globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected hit restoring empty root for dist/**/*");
+        };
+        assert!(
+            project.path().join("dist").is_dir(),
+            "empty root directory must be restored for outputs: [\"dist/**/*\"]"
+        );
+
+        fs::create_dir_all(project.path().join("app/i")).unwrap();
+        fs::write(
+            project.path().join("app/i/source.js"),
+            "export const keep = true;",
+        )
+        .unwrap();
+        fs::write(project.path().join("src.js"), "export const src = 1;").unwrap();
+
+        for (case_idx, pattern) in [
+            "app/[id]",
+            "app/[id]/**",
+            "app/[id]/**/*",
+            "app/[id]/out.js",
+            "app/[id].js",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let globs = vec![pattern.to_string()];
+            let _ = fs::remove_dir_all(project.path().join("app/[id]"));
+            let _ = fs::remove_file(project.path().join("app/[id].js"));
+            let pre = PreExecutionOutputSnapshot::capture(project.path(), &globs).unwrap();
+
+            if pattern == "app/[id].js" {
+                fs::write(
+                    project.path().join("app/[id].js"),
+                    "export const rootFile = 1;",
+                )
+                .unwrap();
+            } else {
+                fs::create_dir_all(project.path().join("app/[id]/empty")).unwrap();
+                fs::write(
+                    project.path().join("app/[id]/out.js"),
+                    "export const id = 1;",
+                )
+                .unwrap();
+            }
+
+            let implicit = crate::package_files::package_files(project.path(), &globs).unwrap();
+            if pattern == "app/[id].js" {
+                assert!(
+                    !implicit.files.iter().any(|p| p == Path::new("app/[id].js")),
+                    "implicit package_files must exclude literal bracketed file {pattern}: {:?}",
+                    implicit.files
+                );
+            } else {
+                assert!(
+                    !implicit
+                        .files
+                        .iter()
+                        .any(|p| p == Path::new("app/[id]/out.js")),
+                    "implicit package_files must exclude literal bracketed output {pattern}: {:?}",
+                    implicit.files
+                );
+            }
+            assert!(
+                implicit
+                    .files
+                    .iter()
+                    .any(|p| p == Path::new("app/i/source.js")),
+                "literal bracketed pattern {pattern} must not exclude character-class lookalike app/i/source.js: {:?}",
+                implicit.files
+            );
+
+            let task_name = format!("bracket-build-{case_idx}");
+            let key = unique_key(&task_name);
+            store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &key,
+                project.path(),
+                Some(&task_name),
+                "build",
+                &globs,
+                Some(&pre),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+
+            let _ = fs::remove_dir_all(project.path().join("app/[id]"));
+            let _ = fs::remove_file(project.path().join("app/[id].js"));
+            let LocalRestore::Hit(_) = restore_cache_with_root_and_task_if(
+                &cache.root,
+                &key,
+                project.path(),
+                Some(&task_name),
+                &globs,
+                |_| true,
+                |_| Ok(true),
+            )
+            .unwrap() else {
+                panic!("expected hit restoring literal bracketed output pattern {pattern}");
+            };
+            if pattern == "app/[id].js" {
+                assert_eq!(
+                    fs::read_to_string(project.path().join("app/[id].js")).unwrap(),
+                    "export const rootFile = 1;"
+                );
+            } else {
+                assert_eq!(
+                    fs::read_to_string(project.path().join("app/[id]/out.js")).unwrap(),
+                    "export const id = 1;"
+                );
+                if pattern != "app/[id]/out.js" {
+                    assert!(
+                        project.path().join("app/[id]/empty").is_dir(),
+                        "empty nested dir must be restored for {pattern}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sibling_starting_after_script_exit_and_before_output_capture_is_detected() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre_esm = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "esm",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/index.mjs"), "export const a = 1;").unwrap();
+
+        let pre_cjs = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "cjs",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/index.cjs"), "exports.a = 1;").unwrap();
+
+        let key_esm = unique_key("late-sibling-esm");
+        let (stored_esm, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_esm,
+            project.path(),
+            Some("esm"),
+            "build-esm",
+            &globs,
+            Some(&pre_esm),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_esm, StoredCacheEntry::SkippedUnowned(_)),
+            "esm must detect sibling that started before output capture: {stored_esm:?}"
+        );
+        drop(pre_cjs);
+    }
+
+    #[test]
+    fn concurrent_literal_exclamation_output_paths_detect_overlap() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["!dist/**".to_string()];
+
+        let pre_a = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "a",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_b = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "b",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+
+        fs::create_dir_all(project.path().join("!dist")).unwrap();
+        fs::write(project.path().join("!dist/a.js"), "a").unwrap();
+        fs::write(project.path().join("!dist/b.js"), "b").unwrap();
+
+        let (stored_a, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("excl-a"),
+            project.path(),
+            Some("a"),
+            "build-a",
+            &globs,
+            Some(&pre_a),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_a, StoredCacheEntry::SkippedUnowned(_)),
+            "concurrent !dist/** tasks must detect overlap: {stored_a:?}"
+        );
+
+        let (stored_b, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("excl-b"),
+            project.path(),
+            Some("b"),
+            "build-b",
+            &globs,
+            Some(&pre_b),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_b, StoredCacheEntry::SkippedUnowned(_)),
+            "concurrent !dist/** sibling must also detect overlap: {stored_b:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_sibling_output_glob_list_fails_closed() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let big_globs: Vec<String> = (0..4_097).map(|i| format!("other/f{i}.txt")).collect();
+        let small_globs = vec!["dist/**".to_string()];
+
+        let pre_small = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "small",
+            &small_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_big = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "big",
+            &big_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.js"), "console.log(1);").unwrap();
+
+        let (stored_small, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("oversized-sibling-small"),
+            project.path(),
+            Some("small"),
+            "build-small",
+            &small_globs,
+            Some(&pre_small),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_small, StoredCacheEntry::SkippedUnowned(_)),
+            "4,097-pattern sibling glob list must fail closed for concurrent task: {stored_small:?}"
+        );
+        drop(pre_big);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn case_insensitive_output_glob_overlap_detected_on_case_insensitive_platforms() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let lower_globs = vec!["dist/**".to_string()];
+        let upper_globs = vec!["Dist/**".to_string()];
+
+        let pre_lower = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "lower",
+            &lower_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_upper = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "upper",
+            &upper_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.js"), "1").unwrap();
+
+        let (stored_lower, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("case-overlap-lower"),
+            project.path(),
+            Some("lower"),
+            "build-lower",
+            &lower_globs,
+            Some(&pre_lower),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_lower, StoredCacheEntry::SkippedUnowned(_)),
+            "Dist/** and dist/** must overlap on case-insensitive platforms: {stored_lower:?}"
+        );
+        drop(pre_upper);
+    }
+
+    #[test]
+    fn child_claimed_outputs_preserve_multiple_stamps_for_same_path_regardless_of_order() {
+        let project = tempfile::tempdir().unwrap();
+        let marker_parent = tempfile::tempdir().unwrap();
+        let claim_dir = marker_parent.path().join("task-outputs");
+        let path = PathBuf::from("dist/out.js");
+        let stamp_a = owned::OwnedFileStamp {
+            size: 10,
+            mtime_secs: 1_700_000_001,
+            mtime_nanos: 111,
+        };
+        let stamp_b = owned::OwnedFileStamp {
+            size: 20,
+            mtime_secs: 1_700_000_002,
+            mtime_nanos: 222,
+        };
+
+        write_child_claimed_outputs(
+            std::slice::from_ref(&claim_dir),
+            project.path(),
+            &[(path.clone(), stamp_a)],
+            &[],
+        );
+        write_child_claimed_outputs(
+            std::slice::from_ref(&claim_dir),
+            project.path(),
+            &[(path.clone(), stamp_b)],
+            &[],
+        );
+
+        let claimed = read_child_claimed_outputs(&claim_dir, project.path());
+        assert!(claimed.files.contains(&(path.clone(), stamp_a)));
+        assert!(claimed.files.contains(&(path, stamp_b)));
+    }
+
+    #[test]
+    fn route_param_ident_rejects_multi_range_character_classes_and_character_class_outputs_overlap_and_restore_empty_dirs()
+     {
+        for char_class in ["a-z0-9", "0-9a-f", "a-zA-Z", "a-f0-9", "0-9", "a-z_"] {
+            assert!(
+                !is_route_style_literal_brackets(&format!("src/[{char_class}]")),
+                "multi-range character class [{char_class}] must not be classified as route param"
+            );
+        }
+        for route in [
+            "app/[id]",
+            "app/[post-id]",
+            "app/[blog-id]",
+            "app/[blog-slug]",
+            "app/[blog-post-id]",
+            "app/[doc-id]",
+            "app/[org-id]",
+            "app/[item-slug]",
+            "app/[user-view]",
+            "app/[api-key]",
+            "app/[...slug]",
+            "app/[id=int]",
+            "app/[blog-id=int]",
+            "app/[[opt]]",
+        ] {
+            assert!(
+                is_route_style_literal_brackets(route),
+                "route segment {route} must be classified as route-style literal brackets"
+            );
+        }
+
+        let pkg_project = tempfile::tempdir().unwrap();
+        let canonical_pkg = canonical_project_dir(pkg_project.path()).unwrap();
+        fs::create_dir_all(canonical_pkg.join("app/g")).unwrap();
+        fs::write(canonical_pkg.join("app/g/source.ts"), "export const x = 1;").unwrap();
+        let pkg_files = crate::package_files::package_files(
+            &canonical_pkg,
+            &[
+                "app/[blog-slug]/**".to_string(),
+                "app/[user-view]/**".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(
+            pkg_files.files.contains(&PathBuf::from("app/g/source.ts")),
+            "hyphenated route outputs must keep app/g/source.ts in implicit package inputs"
+        );
+
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+
+        let pre_all = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "all",
+            &["dist/**".to_string()],
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_ab = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "ab",
+            &["dist/[ab].js".to_string()],
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/a.js"), "console.log('a');").unwrap();
+
+        let (stored_all, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("charclass-overlap-all"),
+            project.path(),
+            Some("all"),
+            "build-all",
+            &["dist/**".to_string()],
+            Some(&pre_all),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_all, StoredCacheEntry::SkippedUnowned(_)),
+            "concurrent dist/** and dist/[ab].js must detect overlap on dist/a.js: {stored_all:?}"
+        );
+        drop(pre_ab);
+
+        let project_empty = tempfile::tempdir().unwrap();
+        let empty_globs = vec!["dist/[ab]/**".to_string()];
+        let pre_empty =
+            PreExecutionOutputSnapshot::capture(project_empty.path(), &empty_globs).unwrap();
+        fs::create_dir_all(project_empty.path().join("dist/a/empty")).unwrap();
+        let key_empty = unique_key("charclass-empty-dir");
+        let (stored_empty, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_empty,
+            project_empty.path(),
+            Some("ab-empty"),
+            "mkdir",
+            &empty_globs,
+            Some(&pre_empty),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored_empty, StoredCacheEntry::Published(_)));
+
+        fs::remove_dir_all(project_empty.path().join("dist")).unwrap();
+        let LocalRestore::Hit(_) = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key_empty,
+            project_empty.path(),
+            Some("ab-empty"),
+            &empty_globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("expected hit restoring dist/a/empty under dist/[ab]/**");
+        };
+        assert!(project_empty.path().join("dist/a/empty").is_dir());
+    }
+
+    #[test]
+    fn concurrent_runs_of_same_task_and_key_skip_publication_instead_of_archiving_torn_outputs() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+        let key = unique_key("same-task-same-key");
+
+        let pre_a = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/bundle.js"), "full bundle bytes").unwrap();
+
+        let pre_b = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/bundle.js"), "").unwrap();
+
+        let (stored_a, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre_a),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_a, StoredCacheEntry::SkippedUnowned(_)),
+            "concurrent same-task same-key writers must return SkippedUnowned: {stored_a:?}"
+        );
+        drop(pre_b);
+    }
+
+    #[test]
+    fn uncached_writer_modifying_output_between_selection_and_archive_read_aborts_publication() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+        let key = unique_key("mid-archive-overwrite");
+        let canonical = canonical_project_dir(project.path()).unwrap();
+
+        let pre_a = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.js"), "valid-task-a").unwrap();
+
+        let target_path = canonical.join("dist/out.js");
+        let barrier = install_race_barrier(&SNAPSHOT_RACE_BARRIER, target_path);
+
+        let root_clone = cache.root.clone();
+        let project_path = project.path().to_path_buf();
+        let globs_clone = globs.clone();
+        let key_clone = key.clone();
+        let handle = std::thread::spawn(move || {
+            store_cache_with_root_and_patterns_counted(
+                &root_clone,
+                &key_clone,
+                &project_path,
+                Some("build"),
+                "build",
+                &globs_clone,
+                Some(&pre_a),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap()
+        });
+
+        barrier.validated.wait();
+        let writer = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "writer",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/out.js"), "corrupted-by-writer").unwrap();
+        barrier.resume.wait();
+
+        let (stored, _, _, _) = handle.join().unwrap();
+        clear_race_barrier(&SNAPSHOT_RACE_BARRIER, &barrier);
+        drop(writer);
+        assert!(
+            matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+            "mid-archive modification by uncached writer must abort publication: {stored:?}"
+        );
+        let LocalRestore::Missing = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap() else {
+            panic!("aborted publication must leave no cache entry on disk");
+        };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_pre_execution_snapshot_retains_active_writer_registration_for_concurrent_siblings() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("outside.txt"), "target").unwrap();
+        std::os::unix::fs::symlink(
+            project.path().join("outside.txt"),
+            project.path().join("dist/link.txt"),
+        )
+        .unwrap();
+
+        let (_err, retained_writer) =
+            *PreExecutionOutputSnapshot::capture_for_task_retaining_writer(
+                &cache.root,
+                project.path(),
+                "failing-snap",
+                &globs,
+                None,
+                &[],
+            )
+            .expect_err("symlink in dist/** must fail pre-execution output snapshot");
+
+        fs::remove_file(project.path().join("dist/link.txt")).unwrap();
+        let pre_sibling = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "sibling",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/out.js"), "sibling").unwrap();
+
+        let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("failed-snap-sibling"),
+            project.path(),
+            Some("sibling"),
+            "build-sibling",
+            &globs,
+            Some(&pre_sibling),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+            "retained active writer from failed snapshot must block concurrent sibling publication: {stored:?}"
+        );
+        drop(retained_writer);
+    }
+
+    #[test]
+    fn solo_oversized_output_glob_list_publishes_cleanly_while_concurrent_sibling_fails_closed() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let mut big_globs: Vec<String> = (0..4_096).map(|i| format!("other/f{i}.txt")).collect();
+        big_globs.push("dist/solo.js".to_string());
+
+        let pre_solo = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "solo-big",
+            &big_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(
+            project.path().join("dist/solo.js"),
+            "export const solo = 1;",
+        )
+        .unwrap();
+
+        let (stored_solo, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("solo-oversized"),
+            project.path(),
+            Some("solo-big"),
+            "build-solo",
+            &big_globs,
+            Some(&pre_solo),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_solo, StoredCacheEntry::Published(_)),
+            "solo 4,097-pattern task with zero concurrent siblings must still publish cleanly: {stored_solo:?}"
+        );
+
+        let pre_oversized = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "solo-big",
+            &big_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let canonical = canonical_project_dir(project.path()).unwrap();
+        let active_dir = owned::project_manifests_dir_path(&cache.root, &canonical).join(".active");
+        let saw_fail_closed_record = fs::read_dir(&active_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.ends_with(".run")))
+            .any(|e| {
+                fs::read(e.path())
+                    .ok()
+                    .is_some_and(|bytes| bytes.starts_with(b"LPMACFC1"))
+            });
+        assert!(
+            saw_fail_closed_record,
+            "oversized active run must write an LPMACFC1 record on disk"
+        );
+
+        let small_globs = vec!["dist/other.js".to_string()];
+        let pre_sibling = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "small-sibling",
+            &small_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_overlapping = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "overlapping-sibling",
+            &["dist/**".to_string()],
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/solo.js"), "solo-v2").unwrap();
+        fs::write(project.path().join("dist/other.js"), "other-v1").unwrap();
+
+        let (stored_sibling, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("oversized-concurrent-sibling"),
+            project.path(),
+            Some("small-sibling"),
+            "build-sibling",
+            &small_globs,
+            Some(&pre_sibling),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_sibling, StoredCacheEntry::SkippedUnowned(_)),
+            "concurrent sibling beside 4,097-pattern run must fail closed: {stored_sibling:?}"
+        );
+        let (stored_big_concurrent, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("oversized-concurrent-self"),
+            project.path(),
+            Some("solo-big"),
+            "build-solo",
+            &big_globs,
+            Some(&pre_oversized),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(pre_overlapping);
+        assert!(
+            matches!(stored_big_concurrent, StoredCacheEntry::SkippedUnowned(_)),
+            "oversized run with overlapping concurrent sibling must return SkippedUnowned: {stored_big_concurrent:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_output_wipe_leaving_zero_outputs_skips_publication_instead_of_empty_archive() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre_a = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build-a",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/bundle.js"), "console.log(1);").unwrap();
+
+        let pre_b = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build-b",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::remove_dir_all(project.path().join("dist")).unwrap();
+
+        let key_a = unique_key("concurrent-wipe-zero");
+        let (stored_a, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_a,
+            project.path(),
+            Some("build-a"),
+            "build",
+            &globs,
+            Some(&pre_a),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(pre_b);
+        assert!(
+            matches!(stored_a, StoredCacheEntry::SkippedUnowned(_)),
+            "concurrent output wipe leaving 0 surviving outputs must return SkippedUnowned, not publish an empty archive: {stored_a:?}"
+        );
+
+        let project_fc = tempfile::tempdir().unwrap();
+        let canonical_fc = canonical_project_dir(project_fc.path()).unwrap();
+        let active_dir_fc =
+            owned::project_manifests_dir_path(&cache.root, &canonical_fc).join(".active");
+        fs::create_dir_all(&active_dir_fc).unwrap();
+        fs::write(active_dir_fc.join("ov.overflow.dead.bin"), b"corrupt").unwrap();
+        let pre_fc = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project_fc.path(),
+            "build-fc",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let (stored_fc, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("fail-closed-zero"),
+            project_fc.path(),
+            Some("build-fc"),
+            "build",
+            &globs,
+            Some(&pre_fc),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_fc, StoredCacheEntry::SkippedUnowned(_)),
+            "fail_closed with 0 surviving outputs must return SkippedUnowned: {stored_fc:?}"
+        );
+    }
+
+    #[test]
+    fn previously_owned_unchanged_output_is_not_poisoned_into_contested_by_sibling_or_fail_closed()
+    {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "tsc",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.js"), "export const v = 1;").unwrap();
+        let (stored1, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("unchanged-run1"),
+            project.path(),
+            Some("tsc"),
+            "tsc -b",
+            &globs,
+            Some(&pre1),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored1, StoredCacheEntry::Published(_)));
+
+        let dev_writer = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "dev",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "tsc",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let (stored2, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("unchanged-run2"),
+            project.path(),
+            Some("tsc"),
+            "tsc -b",
+            &globs,
+            Some(&pre2),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(dev_writer);
+        assert!(
+            matches!(stored2, StoredCacheEntry::SkippedUnowned(_)),
+            "overlapping sibling must skip publishing unchanged run without poisoning contested state: {stored2:?}"
+        );
+
+        let pre3 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "tsc",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let (stored3, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("unchanged-run3"),
+            project.path(),
+            Some("tsc"),
+            "tsc -b",
+            &globs,
+            Some(&pre3),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored3, StoredCacheEntry::Published(_)),
+            "subsequent solo unchanged run must publish cleanly without poisoned contested state: {stored3:?}"
+        );
+
+        let canonical = canonical_project_dir(project.path()).unwrap();
+        let active_dir = owned::project_manifests_dir_path(&cache.root, &canonical).join(".active");
+        fs::create_dir_all(&active_dir).unwrap();
+        fs::write(active_dir.join("ov.overflow.dead.bin"), b"overflow").unwrap();
+        let pre4 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "tsc",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let (stored4, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("unchanged-run4-fail-closed"),
+            project.path(),
+            Some("tsc"),
+            "tsc -b",
+            &globs,
+            Some(&pre4),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored4, StoredCacheEntry::SkippedUnowned(_)));
+
+        let pre5 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "tsc",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let (stored5, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("unchanged-run5-after-fail-closed"),
+            project.path(),
+            Some("tsc"),
+            "tsc -b",
+            &globs,
+            Some(&pre5),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored5, StoredCacheEntry::Published(_)),
+            "fail_closed finalization must not poison previously-owned unchanged output on next solo run: {stored5:?}"
+        );
+    }
+
+    #[test]
+    fn post_archive_empty_dir_conflict_strips_empty_dirs_from_owned_manifest() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+        let canonical = canonical_project_dir(project.path()).unwrap();
+
+        let pre = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist/empty-sub")).unwrap();
+        fs::write(project.path().join("dist/out.js"), "ok").unwrap();
+
+        let barrier = install_race_barrier(&SNAPSHOT_RACE_BARRIER, canonical.join("dist/out.js"));
+        let root_clone = cache.root.clone();
+        let project_path = project.path().to_path_buf();
+        let globs_clone = globs.clone();
+        let handle = std::thread::spawn(move || {
+            store_cache_with_root_and_patterns_counted(
+                &root_clone,
+                &unique_key("empty-dir-strip"),
+                &project_path,
+                Some("build"),
+                "build",
+                &globs_clone,
+                Some(&pre),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap()
+        });
+
+        barrier.validated.wait();
+        let sibling = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "sibling",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        barrier.resume.wait();
+
+        let (stored, _, _, _) = handle.join().unwrap();
+        clear_race_barrier(&SNAPSHOT_RACE_BARRIER, &barrier);
+        drop(sibling);
+        assert!(matches!(stored, StoredCacheEntry::SkippedUnowned(_)));
+
+        let manifest = owned::load_owned_manifest(&cache.root, &canonical, "build");
+        assert!(
+            !manifest.empty_dirs.contains(Path::new("dist/empty-sub")),
+            "conflicting empty dir must be stripped from owned manifest: {manifest:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permission_denied_opening_output_during_archive_propagates_error_instead_of_skipped_unowned()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        let out_file = project.path().join("dist/secret.js");
+        fs::write(&out_file, "data").unwrap();
+        fs::set_permissions(&out_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&out_file).is_ok() {
+            let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o644));
+            return;
+        }
+
+        let result = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("eacces-output"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        );
+        let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o644));
+        assert!(
+            result.is_err(),
+            "PermissionDenied opening output must return Err instead of SkippedUnowned: {result:?}"
+        );
+    }
+
+    #[test]
+    fn orphaned_active_overlap_notices_exceeding_scan_cap_self_heal_to_published() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+        let canonical = canonical_project_dir(project.path()).unwrap();
+        let active_dir = owned::project_manifests_dir_path(&cache.root, &canonical).join(".active");
+        fs::create_dir_all(&active_dir).unwrap();
+        for i in 0..1_050 {
+            fs::write(
+                active_dir.join(format!("ov.deadtarget{i}.deadsender{i}.bin")),
+                b"orphan",
+            )
+            .unwrap();
+        }
+
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/out.js"), "v1").unwrap();
+        let (stored1, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("orphan-heal-1"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre1),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored1, StoredCacheEntry::SkippedUnowned(_)));
+
+        let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/out.js"), "v2-healed").unwrap();
+        let (stored2, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("orphan-heal-2"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre2),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored2, StoredCacheEntry::Published(_)),
+            "pruning orphaned notices must allow subsequent run to recover to Published: {stored2:?}"
+        );
+    }
+
+    #[test]
+    fn invalid_sibling_glob_fails_closed_and_char_class_bodies_with_standalone_chars_are_not_route_params()
+     {
+        for char_class in ["0-9abc", "abc0-9", "xa-f", "0-9abcdef"] {
+            assert!(
+                !is_route_style_literal_brackets(&format!("src/[{char_class}]")),
+                "character class with standalone chars [{char_class}] must not be classified as route param"
+            );
+        }
+        assert!(
+            !is_route_style_literal_brackets("dist/[ab].js"),
+            "filename character class dist/[ab].js must not be classified as route literal"
+        );
+        assert!(
+            !is_route_style_literal_brackets("src/gen/[ab].ts"),
+            "filename character class src/gen/[ab].ts must not be classified as route literal"
+        );
+
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let invalid_sibling_globs = vec!["dist/[z-a0-9].js".to_string()];
+        let pre_invalid = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "invalid-glob-sibling",
+            &invalid_sibling_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_main = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "main",
+            &["dist/**".to_string()],
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/out.js"), "ok").unwrap();
+
+        let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("invalid-sibling-glob"),
+            project.path(),
+            Some("main"),
+            "build",
+            &["dist/**".to_string()],
+            Some(&pre_main),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(pre_invalid);
+        assert!(
+            matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+            "globset-rejected sibling glob dist/[z-a0-9].js must fail closed instead of escaping to literal: {stored:?}"
+        );
+    }
+
+    #[test]
+    fn overlapping_sibling_partial_deletes_and_same_mtime_replacement_skip_without_poisoning() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+
+        let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        fs::write(project.path().join("dist/a.js"), "aaaa").unwrap();
+        fs::write(project.path().join("dist/b.js"), "bbbb").unwrap();
+        let (stored1, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("partial-del-1"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre1),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored1, StoredCacheEntry::Published(_)));
+
+        let sibling = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "sibling",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::remove_file(project.path().join("dist/b.js")).unwrap();
+        let (stored2, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("partial-del-2"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre2),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(sibling);
+        assert!(
+            matches!(stored2, StoredCacheEntry::SkippedUnowned(_)),
+            "overlapping sibling deleting previously-owned b.js while a.js is unchanged must skip publication: {stored2:?}"
+        );
+
+        let pre3 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let (stored3, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("partial-del-3-solo"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre3),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored3, StoredCacheEntry::Published(_)),
+            "solo run after overlapping skip must recover and publish: {stored3:?}"
+        );
+
+        let sibling_c = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "sibling-c",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_c = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/c.js"), "cccc").unwrap();
+        fs::remove_file(project.path().join("dist/c.js")).unwrap();
+        let (stored_c, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("partial-del-new-c"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre_c),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(sibling_c);
+        assert!(
+            matches!(stored_c, StoredCacheEntry::SkippedUnowned(_)),
+            "overlapping sibling deleting newly-written c.js while a.js is unchanged must skip publication: {stored_c:?}"
+        );
+
+        let a_path = project.path().join("dist/a.js");
+        let orig_mtime = fs::metadata(&a_path).unwrap().modified().unwrap();
+        let sibling_rep = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "sibling-rep",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_rep = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        // Overwrite in-place (same size, same inode, restored mtime).
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&a_path)
+                .unwrap();
+            f.write_all(b"zzzz").unwrap();
+            f.sync_data().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        let (stored_rep, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("same-size-mtime-rep"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre_rep),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(sibling_rep);
+        assert!(
+            matches!(stored_rep, StoredCacheEntry::SkippedUnowned(_)),
+            "same-size/same-mtime in-place replacement beside overlapping sibling must skip publication: {stored_rep:?}"
+        );
+
+        let pre_solo_after_rep = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let (stored_solo_after_rep, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("solo-after-same-mtime-rep"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre_solo_after_rep),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(
+            matches!(stored_solo_after_rep, StoredCacheEntry::SkippedUnowned(_)),
+            "subsequent untouched solo run must not publish sibling's same-mtime in-place bytes: {stored_solo_after_rep:?}"
+        );
+
+        let proj_multi = tempfile::tempdir().unwrap();
+        let multi_globs = vec!["dist/**".to_string(), "types/**".to_string()];
+        let pre_multi = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            proj_multi.path(),
+            "multi",
+            &multi_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let sib_dist = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            proj_multi.path(),
+            "sib-dist",
+            &["dist/**".to_string()],
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(proj_multi.path().join("dist")).unwrap();
+        fs::create_dir_all(proj_multi.path().join("types")).unwrap();
+        fs::write(proj_multi.path().join("dist/index.js"), "1").unwrap();
+        fs::write(proj_multi.path().join("types/index.d.ts"), "export {};").unwrap();
+        fs::remove_dir_all(proj_multi.path().join("dist")).unwrap();
+        let (stored_multi, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("multi-pattern-partial-wipe"),
+            proj_multi.path(),
+            Some("multi"),
+            "build",
+            &multi_globs,
+            Some(&pre_multi),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(sib_dist);
+        assert!(
+            matches!(stored_multi, StoredCacheEntry::SkippedUnowned(_)),
+            "wiping dist/** while types/** survives must skip publication: {stored_multi:?}"
+        );
+
+        let proj_sub = tempfile::tempdir().unwrap();
+        let pre_sub = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            proj_sub.path(),
+            "all-dist",
+            &["dist/**".to_string()],
+            None,
+            &[],
+        )
+        .unwrap();
+        let sib_types = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            proj_sub.path(),
+            "sib-types",
+            &["dist/types/**".to_string()],
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(proj_sub.path().join("dist/types")).unwrap();
+        fs::write(proj_sub.path().join("dist/a.js"), "1").unwrap();
+        fs::write(proj_sub.path().join("dist/types/a.d.ts"), "export {};").unwrap();
+        fs::remove_dir_all(proj_sub.path().join("dist/types")).unwrap();
+        let (stored_sub, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("subtree-partial-wipe"),
+            proj_sub.path(),
+            Some("all-dist"),
+            "build",
+            &["dist/**".to_string()],
+            Some(&pre_sub),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(sib_types);
+        assert!(
+            matches!(stored_sub, StoredCacheEntry::SkippedUnowned(_)),
+            "wiping dist/types/** under dist/** while dist/a.js survives must skip publication: {stored_sub:?}"
+        );
+    }
+
+    #[test]
+    fn mid_archive_fail_closed_strips_newly_created_entries_and_empty_dirs_while_preserving_previous_owned()
+     {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let globs = vec!["dist/**".to_string()];
+        let canonical = canonical_project_dir(project.path()).unwrap();
+
+        let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist/old-empty")).unwrap();
+        fs::write(project.path().join("dist/old.js"), "old").unwrap();
+        let (stored1, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("mid-fc-1"),
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre1),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(stored1, StoredCacheEntry::Published(_)));
+
+        let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist/new-empty")).unwrap();
+        fs::write(project.path().join("dist/new.js"), "new").unwrap();
+
+        let barrier = install_race_barrier(&SNAPSHOT_RACE_BARRIER, canonical.join("dist/new.js"));
+        let root_clone = cache.root.clone();
+        let project_path = project.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            store_cache_with_root_and_patterns_counted(
+                &root_clone,
+                &unique_key("mid-fc-2"),
+                &project_path,
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap()
+        });
+
+        barrier.validated.wait();
+        let oversized_globs: Vec<String> =
+            (0..4_097).map(|i| format!("elsewhere/f{i}.txt")).collect();
+        let fc_sibling = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "oversized-fc",
+            &oversized_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        barrier.resume.wait();
+
+        let (stored2, _, _, _) = handle.join().unwrap();
+        clear_race_barrier(&SNAPSHOT_RACE_BARRIER, &barrier);
+        drop(fc_sibling);
+        assert!(
+            matches!(stored2, StoredCacheEntry::SkippedUnowned(_)),
+            "mid-archive fail_closed sibling must skip publication: {stored2:?}"
+        );
+
+        let manifest = owned::load_owned_manifest(&cache.root, &canonical, "build");
+        assert!(
+            manifest.entries.contains_key(Path::new("dist/old.js")),
+            "previously-owned unchanged file must stay in manifest.entries: {manifest:?}"
+        );
+        assert!(
+            manifest.empty_dirs.contains(Path::new("dist/old-empty")),
+            "previously-owned unchanged empty dir must stay in manifest.empty_dirs: {manifest:?}"
+        );
+        assert!(
+            !manifest.entries.contains_key(Path::new("dist/new.js")),
+            "newly created file during fail_closed run must be stripped from manifest.entries: {manifest:?}"
+        );
+        assert!(
+            !manifest.empty_dirs.contains(Path::new("dist/new-empty")),
+            "newly created empty dir during fail_closed run must be stripped from manifest.empty_dirs: {manifest:?}"
+        );
+        assert!(
+            manifest.contested.is_empty(),
+            "fail_closed skip must not poison manifest.contested: {manifest:?}"
+        );
+    }
+
+    #[test]
+    fn globset_rejected_sibling_globs_fail_closed_only_when_prefix_overlaps() {
+        let cache = TestCache::new();
+
+        for overlapping_bad in ["dist/[post-id]/**", "dist/[z-a0]/**"] {
+            let project = tempfile::tempdir().unwrap();
+            let pre_bad = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "bad-sibling",
+                &[overlapping_bad.to_string()],
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre_main = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "main",
+                &["dist/**".to_string()],
+                None,
+                &[],
+            )
+            .unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            fs::write(project.path().join("dist/out.js"), "ok").unwrap();
+            let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("bad-overlap-{overlapping_bad}")),
+                project.path(),
+                Some("main"),
+                "build",
+                &["dist/**".to_string()],
+                Some(&pre_main),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(pre_bad);
+            assert!(
+                matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+                "overlapping globset-rejected sibling {overlapping_bad} must fail closed: {stored:?}"
+            );
+        }
+
+        for disjoint_bad in ["pages/[user-id].js", "elsewhere/[z-a].js"] {
+            let project = tempfile::tempdir().unwrap();
+            let pre_bad = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "disjoint-bad",
+                &[disjoint_bad.to_string()],
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre_main = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "main",
+                &["dist/**".to_string()],
+                None,
+                &[],
+            )
+            .unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            fs::write(project.path().join("dist/out.js"), "ok").unwrap();
+            let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("bad-disjoint-{disjoint_bad}")),
+                project.path(),
+                Some("main"),
+                "build",
+                &["dist/**".to_string()],
+                Some(&pre_main),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(pre_bad);
+            assert!(
+                matches!(stored, StoredCacheEntry::Published(_)),
+                "disjoint globset-rejected sibling {disjoint_bad} must not block dist/**: {stored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_run_and_smaller_sibling_fail_closed_symmetrically_in_both_orders_with_two_writers()
+    {
+        let cache = TestCache::new();
+        let mut big_globs: Vec<String> = (0..4_096).map(|i| format!("other/f{i}.txt")).collect();
+        big_globs.push("dist/**".to_string());
+        let small_globs = vec!["dist/a.js".to_string()];
+
+        for oversized_first in [true, false] {
+            let project = tempfile::tempdir().unwrap();
+            let (pre_big, pre_small) = if oversized_first {
+                let big = PreExecutionOutputSnapshot::capture_for_task(
+                    &cache.root,
+                    project.path(),
+                    "big",
+                    &big_globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let small = PreExecutionOutputSnapshot::capture_for_task(
+                    &cache.root,
+                    project.path(),
+                    "small",
+                    &small_globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                (big, small)
+            } else {
+                let small = PreExecutionOutputSnapshot::capture_for_task(
+                    &cache.root,
+                    project.path(),
+                    "small",
+                    &small_globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let big = PreExecutionOutputSnapshot::capture_for_task(
+                    &cache.root,
+                    project.path(),
+                    "big",
+                    &big_globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                (big, small)
+            };
+
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            fs::write(project.path().join("dist/b.js"), "only-b").unwrap();
+
+            let (stored_small, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("sym-small-{oversized_first}")),
+                project.path(),
+                Some("small"),
+                "build-small",
+                &small_globs,
+                Some(&pre_small),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            let (stored_big, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("sym-big-{oversized_first}")),
+                project.path(),
+                Some("big"),
+                "build-big",
+                &big_globs,
+                Some(&pre_big),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(stored_small, StoredCacheEntry::SkippedUnowned(_)),
+                "smaller sibling must fail closed (oversized_first={oversized_first}): {stored_small:?}"
+            );
+            assert!(
+                matches!(stored_big, StoredCacheEntry::SkippedUnowned(_)),
+                "oversized run must also fail closed symmetrically with exactly 2 writers (oversized_first={oversized_first}): {stored_big:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_overlapping_runs_against_long_lived_writer_deduplicate_notices_and_keep_unrelated_tasks_publishable()
+     {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let canonical = canonical_project_dir(project.path()).unwrap();
+        let dev_writer = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "dev",
+            &["dist/**".to_string()],
+            None,
+            &[],
+        )
+        .unwrap();
+
+        let dist_globs = vec!["dist/**".to_string()];
+        for _ in 0..1_035 {
+            let short_run = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "short",
+                &dist_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            drop(short_run);
+        }
+
+        let active_dir = owned::project_manifests_dir_path(&cache.root, &canonical).join(".active");
+        let notice_count = fs::read_dir(&active_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("ov.") && n.ends_with(".bin"))
+            })
+            .count();
+        assert!(
+            notice_count <= 2,
+            "repeated overlapping runs with identical globs must deduplicate notices, got {notice_count}"
+        );
+
+        let other_globs = vec!["other/**".to_string()];
+        let pre_other = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "other-task",
+            &other_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("other")).unwrap();
+        fs::write(project.path().join("other/out.js"), "ok").unwrap();
+        let (stored_other, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("other-after-1035-runs"),
+            project.path(),
+            Some("other-task"),
+            "build-other",
+            &other_globs,
+            Some(&pre_other),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(dev_writer);
+        assert!(
+            matches!(stored_other, StoredCacheEntry::Published(_)),
+            "unrelated other/** task must still publish after >1,030 short runs against live dev writer: {stored_other:?}"
+        );
+    }
+
+    #[test]
+    fn segment_wise_glob_intersection_distinguishes_disjoint_siblings_from_partial_wipes() {
+        let cache = TestCache::new();
+
+        // All disjoint pairs must publish cleanly (both pre-archive and post-archive).
+        let disjoint_cases: &[(&str, &[&str], &[&str], &str)] = &[
+            (
+                "packages-dist-vs-coverage",
+                &["packages/*/dist/**"],
+                &["packages/*/coverage/**"],
+                "packages/app/dist/index.js",
+            ),
+            (
+                "packages-bare-dist-vs-vitepress-cache",
+                &["packages/*/dist"],
+                &["packages/docs/.vitepress/cache/**"],
+                "packages/app/dist/index.js",
+            ),
+            (
+                "dist-star-esm-vs-cjs",
+                &["dist/*/esm/**"],
+                &["dist/*/cjs/**"],
+                "dist/core/esm/index.mjs",
+            ),
+            (
+                "dist-js-css-no-css-vs-dts",
+                &["dist/*.js", "dist/*.css"],
+                &["dist/*.d.ts"],
+                "dist/app.js",
+            ),
+            (
+                "dist-js-meta-no-meta-vs-dts",
+                &["dist/*.js", "dist/meta.json"],
+                &["dist/*.d.ts"],
+                "dist/app.js",
+            ),
+            (
+                "dist-esm-neg-map-vs-cjs-neg-map",
+                &["dist/esm/**", "!dist/*.map"],
+                &["dist/cjs/**", "!dist/*.map"],
+                "dist/esm/index.mjs",
+            ),
+            (
+                "next-neg-cache-vs-tsbuildinfo",
+                &[".next/**", "!.next/cache/**"],
+                &["*.tsbuildinfo"],
+                ".next/build-manifest.json",
+            ),
+            (
+                "bracket-ab-vs-c",
+                &["dist/[ab].js"],
+                &["dist/c.js"],
+                "dist/a.js",
+            ),
+            (
+                "bracket-ab-vs-other-tree",
+                &["dist/[ab].js"],
+                &["dist/other/**"],
+                "dist/a.js",
+            ),
+        ];
+
+        for (idx, (label, self_raw, sib_raw, written_rel)) in disjoint_cases.iter().enumerate() {
+            let project = tempfile::tempdir().unwrap();
+            let self_globs: Vec<String> = self_raw.iter().map(|s| (*s).to_string()).collect();
+            let sib_globs: Vec<String> = sib_raw.iter().map(|s| (*s).to_string()).collect();
+
+            // Pre-archive overlap check.
+            let sibling = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "self-task",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let target = project.path().join(written_rel);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, "ok").unwrap();
+            let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("disjoint-pre-{idx}-{label}")),
+                project.path(),
+                Some("self-task"),
+                "build",
+                &self_globs,
+                Some(&pre),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sibling);
+            assert!(
+                matches!(stored, StoredCacheEntry::Published(_)),
+                "disjoint pre-archive case {label} must publish: {stored:?}"
+            );
+
+            // Post-archive overlap check (sibling registers mid-archive).
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            let pre_post = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "self-post",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            fs::write(&target, "ok-v2").unwrap();
+            let barrier = install_race_barrier(&SNAPSHOT_RACE_BARRIER, canonical.join(written_rel));
+            let root_clone = cache.root.clone();
+            let proj_path = project.path().to_path_buf();
+            let self_globs_clone = self_globs.clone();
+            let key_post = unique_key(&format!("disjoint-post-{idx}-{label}"));
+            let handle = std::thread::spawn(move || {
+                store_cache_with_root_and_patterns_counted(
+                    &root_clone,
+                    &key_post,
+                    &proj_path,
+                    Some("self-post"),
+                    "build",
+                    &self_globs_clone,
+                    Some(&pre_post),
+                    "",
+                    "",
+                    5,
+                    &[],
+                    None,
+                    &|| true,
+                )
+                .unwrap()
+            });
+            barrier.validated.wait();
+            let mid_sibling = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "mid-sib",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            barrier.resume.wait();
+            let (stored_post, _, _, _) = handle.join().unwrap();
+            drop(mid_sibling);
+            assert!(
+                matches!(stored_post, StoredCacheEntry::Published(_)),
+                "disjoint post-archive case {label} must publish: {stored_post:?}"
+            );
+        }
+
+        // All intersecting partial-wipe pairs must skip publication (pre-archive & post-archive).
+        type WipeCase<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a str, &'a str);
+        let wipe_cases: &[WipeCase<'_>] = &[
+            (
+                "dist-tree-vs-starstar-types",
+                &["dist/**"],
+                &["**/types/**"],
+                "dist/a.js",
+                "dist/types/foo.js",
+            ),
+            (
+                "dist-recursive-js-vs-dist-types",
+                &["dist/**/*.js"],
+                &["dist/types/**"],
+                "dist/a.js",
+                "dist/types/foo.js",
+            ),
+            (
+                "dist-star-js-vs-dist-b-js",
+                &["dist/*.js"],
+                &["dist/b.js"],
+                "dist/a.js",
+                "dist/b.js",
+            ),
+            (
+                "dist-star-vs-dist-star-js",
+                &["dist/*"],
+                &["dist/*.js"],
+                "dist/a.txt",
+                "dist/b.js",
+            ),
+            (
+                "dist-tree-vs-starstar-map",
+                &["dist/**"],
+                &["**/*.map"],
+                "dist/a.js",
+                "dist/a.js.map",
+            ),
+            (
+                "starstar-star-vs-dist-types",
+                &["**/*"],
+                &["dist/types/**"],
+                "root.txt",
+                "dist/types/foo.js",
+            ),
+        ];
+
+        for (idx, (label, self_raw, sib_raw, surviving_rel, wiped_rel)) in
+            wipe_cases.iter().enumerate()
+        {
+            let project = tempfile::tempdir().unwrap();
+            let self_globs: Vec<String> = self_raw.iter().map(|s| (*s).to_string()).collect();
+            let sib_globs: Vec<String> = sib_raw.iter().map(|s| (*s).to_string()).collect();
+
+            // Pre-archive wipe.
+            let sibling = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "self-task",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let surviving = project.path().join(surviving_rel);
+            let wiped = project.path().join(wiped_rel);
+            fs::create_dir_all(surviving.parent().unwrap()).unwrap();
+            fs::create_dir_all(wiped.parent().unwrap()).unwrap();
+            fs::write(&surviving, "surviving").unwrap();
+            fs::write(&wiped, "wiped").unwrap();
+            // Sibling wipes its intersecting output before self finishes.
+            fs::remove_file(&wiped).unwrap();
+            if wiped.parent().unwrap() != project.path()
+                && wiped.parent().unwrap() != surviving.parent().unwrap()
+            {
+                let _ = fs::remove_dir(wiped.parent().unwrap());
+            }
+            let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("wipe-pre-{idx}-{label}")),
+                project.path(),
+                Some("self-task"),
+                "build",
+                &self_globs,
+                Some(&pre),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sibling);
+            assert!(
+                matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+                "intersecting pre-archive wipe case {label} must skip publication: {stored:?}"
+            );
+
+            // Post-archive wipe (sibling registers mid-archive while wiped_rel is absent).
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            let pre_post = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "self-post",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            fs::write(&surviving, "surviving-v2").unwrap();
+            let barrier =
+                install_race_barrier(&SNAPSHOT_RACE_BARRIER, canonical.join(surviving_rel));
+            let root_clone = cache.root.clone();
+            let proj_path = project.path().to_path_buf();
+            let self_globs_clone = self_globs.clone();
+            let key_post = unique_key(&format!("wipe-post-{idx}-{label}"));
+            let handle = std::thread::spawn(move || {
+                store_cache_with_root_and_patterns_counted(
+                    &root_clone,
+                    &key_post,
+                    &proj_path,
+                    Some("self-post"),
+                    "build",
+                    &self_globs_clone,
+                    Some(&pre_post),
+                    "",
+                    "",
+                    5,
+                    &[],
+                    None,
+                    &|| true,
+                )
+                .unwrap()
+            });
+            barrier.validated.wait();
+            let mid_sibling = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "mid-sib",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            barrier.resume.wait();
+            let (stored_post, _, _, _) = handle.join().unwrap();
+            drop(mid_sibling);
+            assert!(
+                matches!(stored_post, StoredCacheEntry::SkippedUnowned(_)),
+                "intersecting post-archive wipe case {label} must skip publication: {stored_post:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn four_thousand_disjoint_sibling_globs_publish_cleanly_without_per_pattern_explosion() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let sib_globs: Vec<String> = (0..4_000).map(|i| format!("gen/p{i}/*.js")).collect();
+        let self_globs = vec!["dist/**".to_string()];
+
+        let sibling = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "many-globs",
+            &sib_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &self_globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        for i in 0..200 {
+            fs::write(project.path().join(format!("dist/f{i}.js")), "ok").unwrap();
+        }
+        let _ = owned::take_sibling_per_pattern_compiles();
+        let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("4000-disjoint-sibs"),
+            project.path(),
+            Some("build"),
+            "build",
+            &self_globs,
+            Some(&pre),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        let per_pattern_compiles = owned::take_sibling_per_pattern_compiles();
+        drop(sibling);
+        assert!(
+            matches!(stored, StoredCacheEntry::Published(_)),
+            "4,000 disjoint sibling globs must allow dist/** to publish: {stored:?}"
+        );
+        assert_eq!(
+            per_pattern_compiles, 0,
+            "disjoint sibling globs must compile zero per-pattern matchers"
+        );
+
+        let project_grid = tempfile::tempdir().unwrap();
+        let grid_self: Vec<String> = (0..400).map(|i| format!("pkg_a/m{i}/dist/**")).collect();
+        let grid_sib: Vec<String> = (0..400).map(|i| format!("pkg_b/m{i}/dist/**")).collect();
+        let sib_grid = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project_grid.path(),
+            "grid-sib",
+            &grid_sib,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_grid = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project_grid.path(),
+            "grid-self",
+            &grid_self,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(project_grid.path().join("pkg_a/m0/dist")).unwrap();
+        fs::write(project_grid.path().join("pkg_a/m0/dist/out.js"), "ok").unwrap();
+        let _ = owned::take_sibling_per_pattern_compiles();
+        let (stored_grid, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("400x400-disjoint-grid"),
+            project_grid.path(),
+            Some("grid-self"),
+            "build",
+            &grid_self,
+            Some(&pre_grid),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        let grid_compiles = owned::take_sibling_per_pattern_compiles();
+        drop(sib_grid);
+        assert!(
+            matches!(stored_grid, StoredCacheEntry::Published(_)),
+            "400x400 disjoint globs must publish cleanly: {stored_grid:?}"
+        );
+        assert_eq!(grid_compiles, 0);
+    }
+
+    #[test]
+    fn glob_intersection_supports_unicode_dotted_dirs_char_classes_route_brackets_and_literal_bang()
+    {
+        let cache = TestCache::new();
+
+        // Non-ASCII bare names on both sides must never panic and must detect disjointness/overlap.
+        let unicode_project = tempfile::tempdir().unwrap();
+        let unicode_self = vec![
+            "出力".to_string(),
+            "dist/über.js".to_string(),
+            "dist/é.js".to_string(),
+        ];
+        let unicode_sib = vec!["données-out".to_string(), "other/日本語.js".to_string()];
+        let sib_u = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            unicode_project.path(),
+            "sib-unicode",
+            &unicode_sib,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_u = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            unicode_project.path(),
+            "self-unicode",
+            &unicode_self,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::create_dir_all(unicode_project.path().join("出力")).unwrap();
+        fs::create_dir_all(unicode_project.path().join("dist")).unwrap();
+        fs::write(unicode_project.path().join("出力/out.js"), "ok").unwrap();
+        fs::write(unicode_project.path().join("dist/über.js"), "ok").unwrap();
+        fs::write(unicode_project.path().join("dist/é.js"), "ok").unwrap();
+        let (stored_u, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("unicode-disjoint"),
+            unicode_project.path(),
+            Some("self-unicode"),
+            "build",
+            &unicode_self,
+            Some(&pre_u),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(sib_u);
+        assert!(
+            matches!(stored_u, StoredCacheEntry::Published(_)),
+            "disjoint non-ASCII globs must publish without panicking: {stored_u:?}"
+        );
+
+        type IntersectCase<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a str, &'a str);
+        let intersect_cases: &[IntersectCase<'_>] = &[
+            (
+                "dotted-dir-myapp-app",
+                &["build/MyApp.app"],
+                &["build/MyApp.app/Contents/Info.plist"],
+                "build/MyApp.app/Contents/bin",
+                "build/MyApp.app/Contents/Info.plist",
+            ),
+            (
+                "dotted-dir-net8",
+                &["bin/Release/net8.0"],
+                &["bin/Release/net8.0/app.dll"],
+                "bin/Release/net8.0/main.dll",
+                "bin/Release/net8.0/app.dll",
+            ),
+            (
+                "dotted-dir-v12",
+                &["dist/v1.2"],
+                &["dist/v1.2/wiped.js"],
+                "dist/v1.2/kept.js",
+                "dist/v1.2/wiped.js",
+            ),
+            (
+                "route-catchall-bare-dir",
+                &["app/[...slug]"],
+                &["app/[...slug]/wiped.js"],
+                "app/[...slug]/kept.js",
+                "app/[...slug]/wiped.js",
+            ),
+            (
+                "trailing-dot-dir-pattern",
+                &["dist/*/."],
+                &["dist/sub/wiped.js"],
+                "dist/sub/kept.js",
+                "dist/sub/wiped.js",
+            ),
+            (
+                "caret-char-class-is-positive",
+                &["dist/[^a].js"],
+                &["dist/a.js"],
+                "dist/^.js",
+                "dist/a.js",
+            ),
+            (
+                "leading-right-bracket-char-class",
+                &["dist/[]ab].js"],
+                &["dist/a.js"],
+                "dist/b.js",
+                "dist/a.js",
+            ),
+            (
+                "route-bracket-dir-vs-escaped-class",
+                &["dist/[id]/page.js", "dist/kept.js"],
+                &["dist/[[]id[]]/page.js"],
+                "dist/kept.js",
+                "dist/[id]/page.js",
+            ),
+            (
+                "route-bracket-file-vs-question-marks",
+                &["dist/[id].js", "dist/kept.js"],
+                &["dist/????.js"],
+                "dist/kept.js",
+                "dist/[id].js",
+            ),
+        ];
+
+        for (idx, (label, self_raw, sib_raw, surviving_rel, wiped_rel)) in
+            intersect_cases.iter().enumerate()
+        {
+            let project = tempfile::tempdir().unwrap();
+            let self_globs: Vec<String> = self_raw.iter().map(|s| (*s).to_string()).collect();
+            let sib_globs: Vec<String> = sib_raw.iter().map(|s| (*s).to_string()).collect();
+
+            let sibling = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "self-task",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let surviving = project.path().join(surviving_rel);
+            let wiped = project.path().join(wiped_rel);
+            fs::create_dir_all(surviving.parent().unwrap()).unwrap();
+            fs::create_dir_all(wiped.parent().unwrap()).unwrap();
+            fs::write(&surviving, "surviving").unwrap();
+            fs::write(&wiped, "wiped").unwrap();
+            fs::remove_file(&wiped).unwrap();
+            let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("edge-intersect-{idx}-{label}")),
+                project.path(),
+                Some("self-task"),
+                "build",
+                &self_globs,
+                Some(&pre),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sibling);
+            assert!(
+                matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+                "intersecting edge case {label} must skip publication: {stored:?}"
+            );
+        }
+
+        // Literal `!dist/**` with real `!dist/` directory on disk must detect sibling wipe,
+        // while `!dist/*.map` with no `!dist` on disk still publishes.
+        let bang_proj = tempfile::tempdir().unwrap();
+        let bang_self = vec!["!dist/**".to_string(), "other/**".to_string()];
+        let bang_sib = vec!["!dist/wiped.js".to_string()];
+        fs::create_dir_all(bang_proj.path().join("!dist")).unwrap();
+        fs::create_dir_all(bang_proj.path().join("other")).unwrap();
+        let sib_bang = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            bang_proj.path(),
+            "sib-bang",
+            &bang_sib,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre_bang = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            bang_proj.path(),
+            "self-bang",
+            &bang_self,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(bang_proj.path().join("other/ok.js"), "ok").unwrap();
+        fs::write(bang_proj.path().join("!dist/wiped.js"), "x").unwrap();
+        fs::remove_file(bang_proj.path().join("!dist/wiped.js")).unwrap();
+        let (stored_bang, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("literal-bang-wipe"),
+            bang_proj.path(),
+            Some("self-bang"),
+            "build",
+            &bang_self,
+            Some(&pre_bang),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(sib_bang);
+        assert!(
+            matches!(stored_bang, StoredCacheEntry::SkippedUnowned(_)),
+            "literal !dist/** with real !dist directory on disk must detect sibling wipe: {stored_bang:?}"
+        );
+    }
+
+    #[test]
+    fn content_hash_catches_in_place_overwrite_during_publishable_and_after_overlap_while_missing_hash_recovers()
+     {
+        let cache = TestCache::new();
+        let globs = vec!["dist/**".to_string()];
+
+        let overwrite_in_place_same_mtime = |path: &Path, bytes: &[u8]| {
+            use std::io::Write as _;
+            let orig_mtime = fs::metadata(path).unwrap().modified().unwrap();
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            f.write_all(bytes).unwrap();
+            f.sync_data().unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        };
+
+        // (a) In-place same-mtime overwrite inside publishable() beside mid-archive sibling ->
+        // subsequent untouched solo run must skip.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "build",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            fs::write(&a_path, b"aaaa").unwrap();
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("pub-ov-1"),
+                project.path(),
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "build",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let root_for_cb = cache.root.clone();
+            let globs_for_cb = globs.clone();
+            let mut held_writer = std::cell::RefCell::new(None);
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("pub-ov-2"),
+                project.path(),
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| {
+                    let w = PreExecutionOutputSnapshot::register_active_writer(
+                        &root_for_cb,
+                        &canonical,
+                        "late-sib",
+                        &globs_for_cb,
+                        None,
+                        &[],
+                    )
+                    .unwrap();
+                    overwrite_in_place_same_mtime(&a_path, b"zzzz");
+                    *held_writer.borrow_mut() = Some(w);
+                    true
+                },
+            )
+            .unwrap();
+            drop(held_writer.get_mut().take());
+            assert!(
+                matches!(s2, StoredCacheEntry::SkippedUnowned(_)),
+                "late sibling during publishable must skip: {s2:?}"
+            );
+
+            let pre3 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "build",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let (s3, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("pub-ov-3"),
+                project.path(),
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre3),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s3, StoredCacheEntry::SkippedUnowned(_)),
+                "solo run after in-place overwrite inside publishable must skip instead of publishing zzzz: {s3:?}"
+            );
+        }
+
+        // (b) In-place same-mtime overwrite AFTER an overlapping run finished ->
+        // subsequent untouched solo run must abort publish as SkippedUnowned.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "build",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            fs::write(&a_path, b"aaaa").unwrap();
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("after-ov-1"),
+                project.path(),
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+            // Overwrite in-place with identical size & mtime when no sibling is active.
+            overwrite_in_place_same_mtime(&a_path, b"zzzz");
+
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "build",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("after-ov-2"),
+                project.path(),
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s2, StoredCacheEntry::SkippedUnowned(_)),
+                "solo publish must catch in-place same-mtime content divergence without extra reads: {s2:?}"
+            );
+        }
+
+        // (c) Missing hash (V1-V3 manifest / uncached record) followed by overlapping run ->
+        // next solo run must STILL publish and hydrate content_hashes.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            fs::write(&a_path, b"aaaa").unwrap();
+            let manifest_without_hashes = owned::capture_manifest_for_files(
+                &canonical,
+                &[PathBuf::from("dist/a.js")],
+                &[],
+                None,
+                None,
+            );
+            assert!(manifest_without_hashes.content_hashes.is_empty());
+            owned::save_owned_manifest(&cache.root, &canonical, "build", &manifest_without_hashes);
+
+            let sibling = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre_ov = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "build",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let (s_ov, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("missing-hash-ov"),
+                project.path(),
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre_ov),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sibling);
+            assert!(matches!(s_ov, StoredCacheEntry::SkippedUnowned(_)));
+
+            let pre_solo = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "build",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let (s_solo, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("missing-hash-solo"),
+                project.path(),
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre_solo),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s_solo, StoredCacheEntry::Published(_)),
+                "missing hash under overlapping sibling must not permanently poison solo recovery: {s_solo:?}"
+            );
+            let hydrated = owned::load_owned_manifest(&cache.root, &canonical, "build");
+            assert_eq!(
+                hydrated.content_hashes.get(Path::new("dist/a.js")),
+                Some(blake3::hash(b"aaaa").as_bytes())
+            );
+        }
+
+        // (d) Restoring `bbbb` over same-size/same-mtime `aaaa` saves `bbbb`'s digest.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            let fixed_mtime =
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+            // Publish entry B with content "bbbb" and fixed whole-second mtime.
+            let pre_b = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "build",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            fs::write(&a_path, b"bbbb").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&a_path)
+                .unwrap()
+                .set_modified(fixed_mtime)
+                .unwrap();
+            let key_b = unique_key("restore-digest-b");
+            let (sb, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &key_b,
+                project.path(),
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre_b),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(sb, StoredCacheEntry::Published(_)));
+
+            // Now publish entry A with content "aaaa" and the EXACT same size & whole-second mtime.
+            let pre_a = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "build",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let tmp_a = project.path().join("dist/.a.new");
+            fs::write(&tmp_a, b"aaaa").unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&tmp_a)
+                .unwrap()
+                .set_modified(fixed_mtime)
+                .unwrap();
+            fs::rename(&tmp_a, &a_path).unwrap();
+            let key_a = unique_key("restore-digest-a");
+            let (sa, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &key_a,
+                project.path(),
+                Some("build"),
+                "build",
+                &globs,
+                Some(&pre_a),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(sa, StoredCacheEntry::Published(_)));
+
+            // Restore entry B over same-size/same-mtime A.
+            let restored = restore_cache_with_root_and_task_if(
+                &cache.root,
+                &key_b,
+                project.path(),
+                Some("build"),
+                &globs,
+                |_| true,
+                |_| Ok(true),
+            )
+            .unwrap();
+            assert!(matches!(restored, LocalRestore::Hit(_)));
+            assert_eq!(fs::read(&a_path).unwrap(), b"bbbb");
+            let after_restore = owned::load_owned_manifest(&cache.root, &canonical, "build");
+            assert_eq!(
+                after_restore.content_hashes.get(Path::new("dist/a.js")),
+                Some(blake3::hash(b"bbbb").as_bytes()),
+                "restoring bbbb over same-size/same-mtime aaaa must record bbbb's blake3 digest"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_manifest_v4_inlines_hashes_for_hundred_thousand_entries_and_removes_stale_on_overflow()
+    {
+        let mut entries = std::collections::BTreeMap::new();
+        let mut content_hashes = std::collections::BTreeMap::new();
+        let mut entry_identities = std::collections::BTreeMap::new();
+        let stamp = owned::OwnedFileStamp {
+            size: 1024,
+            mtime_secs: 1_700_000_000,
+            mtime_nanos: 123_456_789,
+        };
+        let digest = *blake3::hash(b"sample-output-payload").as_bytes();
+        let identity = owned::OwnedFileIdentity {
+            ctime_secs: 1_700_000_000,
+            ctime_nanos: 987_654_321,
+            inode: 42_000,
+        };
+        for i in 0..100_000usize {
+            let rel = PathBuf::from(format!(
+                "packages/service-alpha/dist/chunks/bundle-segment-{i:06}.mjs"
+            ));
+            entries.insert(rel.clone(), stamp);
+            content_hashes.insert(rel.clone(), digest);
+            entry_identities.insert(rel, identity);
+        }
+        let manifest = owned::OwnedOutputsManifest {
+            entries,
+            empty_dirs: std::collections::BTreeSet::new(),
+            contested: std::collections::BTreeMap::new(),
+            content_hashes,
+            contested_hashes: std::collections::BTreeMap::new(),
+            entry_identities,
+            contested_identities: std::collections::BTreeMap::new(),
+        };
+        let encoded = manifest
+            .encode()
+            .expect("100,000-entry V5 manifest with 60-byte paths, hashes, and identities must fit under cap");
+        let decoded = owned::OwnedOutputsManifest::decode(&encoded)
+            .expect("100,000-entry V5 manifest must decode cleanly");
+        assert_eq!(decoded.entries.len(), 100_000);
+        assert_eq!(decoded.content_hashes.len(), 100_000);
+        assert_eq!(decoded.entry_identities.len(), 100_000);
+        assert_eq!(decoded, manifest);
+
+        // Overflowing manifest (> MAX_CACHE_ARCHIVE_ENTRIES) must remove any stale on-disk file.
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(project.path()).unwrap();
+        let mut small = owned::OwnedOutputsManifest::default();
+        small.entries.insert(PathBuf::from("dist/a.js"), stamp);
+        owned::save_owned_manifest(&cache.root, &canonical, "overflow-task", &small);
+        let manifest_path = owned::manifest_file_path(&cache.root, &canonical, "overflow-task");
+        assert!(manifest_path.exists());
+
+        let mut oversized = manifest;
+        oversized
+            .entries
+            .insert(PathBuf::from("dist/entry-100001.js"), stamp);
+        assert!(oversized.encode().is_none());
+        owned::save_owned_manifest(&cache.root, &canonical, "overflow-task", &oversized);
+        assert!(
+            !manifest_path.exists(),
+            "failed encode must remove stale on-disk owned manifest instead of leaving it behind"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn concurrent_output_open_error_classifies_windows_sharing_and_symlink_codes() {
+        for code in [32, 33, 681, 1920, 1921] {
+            let err = std::io::Error::from_raw_os_error(code);
+            assert!(
+                is_concurrent_output_open_error(&err),
+                "Windows raw OS error {code} must be classified as concurrent open error"
+            );
+        }
+        let access_denied = std::io::Error::from_raw_os_error(5);
+        assert!(
+            !is_concurrent_output_open_error(&access_denied),
+            "Windows ERROR_ACCESS_DENIED (5) must propagate as fatal I/O error"
+        );
+    }
+
+    #[test]
+    fn fixed_mtime_solo_rewrites_publish_while_chmod_and_unreadable_files_preserve_safety() {
+        let cache = TestCache::new();
+        let globs = vec!["dist/**".to_string()];
+        let fixed_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+
+        let write_in_place_fixed_mtime = |path: &Path, bytes: &[u8]| {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            f.write_all(bytes).unwrap();
+            f.sync_data().unwrap();
+            f.set_modified(fixed_mtime).unwrap();
+        };
+
+        // Fixed-mtime solo in-place rewrites (`aaaa`, `bbbb`, `cccc`, `dddd`) must all publish.
+        {
+            let project = tempfile::tempdir().unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            for (i, payload) in [b"aaaa", b"bbbb", b"cccc", b"dddd"].iter().enumerate() {
+                let pre = PreExecutionOutputSnapshot::capture_for_task(
+                    &cache.root,
+                    project.path(),
+                    "fixed-mtime",
+                    &globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                // Ensure ctime ticks past pre-snapshot even on coarse filesystems.
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                write_in_place_fixed_mtime(&a_path, *payload);
+                let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                    &cache.root,
+                    &unique_key(&format!("fixed-mtime-solo-{i}")),
+                    project.path(),
+                    Some("fixed-mtime"),
+                    "build",
+                    &globs,
+                    Some(&pre),
+                    "",
+                    "",
+                    5,
+                    &[],
+                    None,
+                    &|| true,
+                )
+                .unwrap();
+                assert!(
+                    matches!(stored, StoredCacheEntry::Published(_)),
+                    "fixed-mtime solo rewrite #{i} must publish: {stored:?}"
+                );
+            }
+        }
+
+        // Missing-hash manifest with ctime-changing in-place sibling overwrite during overlap must
+        // contest on overlap so next solo run skips instead of publishing `zzzz`.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            let manifest_no_hash = owned::capture_manifest_for_files(
+                &canonical,
+                &[PathBuf::from("dist/a.js")],
+                &[],
+                None,
+                None,
+            );
+            assert!(manifest_no_hash.content_hashes.is_empty());
+            owned::save_owned_manifest(&cache.root, &canonical, "v3-task", &manifest_no_hash);
+
+            let sib = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre_ov = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "v3-task",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"zzzz");
+            let (s_ov, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("v3-baseline-ov"),
+                project.path(),
+                Some("v3-task"),
+                "build",
+                &globs,
+                Some(&pre_ov),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib);
+            assert!(matches!(s_ov, StoredCacheEntry::SkippedUnowned(_)));
+
+            let pre_solo = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "v3-task",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let (s_solo, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("v3-baseline-solo"),
+                project.path(),
+                Some("v3-task"),
+                "build",
+                &globs,
+                Some(&pre_solo),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s_solo, StoredCacheEntry::SkippedUnowned(_)),
+                "missing-hash baseline must contest in-place same-mtime sibling overwrite so next solo run skips: {s_solo:?}"
+            );
+        }
+
+        // Unreadable file (`chmod 000`) during overlapping run must skip without contesting so
+        // restoring `0644` allows the next solo run to publish cleanly.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let project = tempfile::tempdir().unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "chmod-task",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("chmod-1"),
+                project.path(),
+                Some("chmod-task"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+            // Apply `chmod 000` before capturing pre2 so pre2 and post share the same ctime,
+            // testing specifically the unreadable-file error branch under an overlapping sibling.
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o000)).unwrap();
+            let is_unreadable = fs::File::open(&a_path).is_err();
+            if is_unreadable {
+                let sib = PreExecutionOutputSnapshot::register_active_writer(
+                    &cache.root,
+                    project.path(),
+                    "sib-chmod",
+                    &globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                    &cache.root,
+                    project.path(),
+                    "chmod-task",
+                    &globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                    &cache.root,
+                    &unique_key("chmod-2"),
+                    project.path(),
+                    Some("chmod-task"),
+                    "build",
+                    &globs,
+                    Some(&pre2),
+                    "",
+                    "",
+                    5,
+                    &[],
+                    None,
+                    &|| true,
+                )
+                .unwrap();
+                drop(sib);
+                assert!(matches!(s2, StoredCacheEntry::SkippedUnowned(_)));
+
+                fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+                let pre3 = PreExecutionOutputSnapshot::capture_for_task(
+                    &cache.root,
+                    project.path(),
+                    "chmod-task",
+                    &globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let (s3, _, _, _) = store_cache_with_root_and_patterns_counted(
+                    &cache.root,
+                    &unique_key("chmod-3"),
+                    project.path(),
+                    Some("chmod-task"),
+                    "build",
+                    &globs,
+                    Some(&pre3),
+                    "",
+                    "",
+                    5,
+                    &[],
+                    None,
+                    &|| true,
+                )
+                .unwrap();
+                assert!(
+                    matches!(s3, StoredCacheEntry::Published(_)),
+                    "restoring permissions after unreadable overlapping run must allow solo recovery: {s3:?}"
+                );
+            } else {
+                fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            }
+
+            // Pre-capture overwrite (`aaaa` -> `zzzz`, same mtime) followed by `chmod 0755` during
+            // execution must NOT publish `zzzz`.
+            let project_chmod_ov = tempfile::tempdir().unwrap();
+            fs::create_dir_all(project_chmod_ov.path().join("dist")).unwrap();
+            let b_path = project_chmod_ov.path().join("dist/a.js");
+            let pre_b1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project_chmod_ov.path(),
+                "chmod-ov",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&b_path, b"aaaa");
+            let (sb1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("chmod-precapture-1"),
+                project_chmod_ov.path(),
+                Some("chmod-ov"),
+                "build",
+                &globs,
+                Some(&pre_b1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(sb1, StoredCacheEntry::Published(_)));
+
+            write_in_place_fixed_mtime(&b_path, b"zzzz");
+            let pre_b2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project_chmod_ov.path(),
+                "chmod-ov",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fs::set_permissions(&b_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let (sb2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("chmod-precapture-2"),
+                project_chmod_ov.path(),
+                Some("chmod-ov"),
+                "build",
+                &globs,
+                Some(&pre_b2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(sb2, StoredCacheEntry::SkippedUnowned(_)),
+                "pre-capture overwrite followed by chmod 0755 must not publish zzzz: {sb2:?}"
+            );
+
+            // `chmod 0755` during overlap on unchanged `aaaa`, then `chmod 0644` -> next solo run
+            // must still publish cleanly.
+            let project_chmod_clean = tempfile::tempdir().unwrap();
+            fs::create_dir_all(project_chmod_clean.path().join("dist")).unwrap();
+            let c_path = project_chmod_clean.path().join("dist/a.js");
+            let pre_c1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project_chmod_clean.path(),
+                "chmod-clean",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&c_path, b"aaaa");
+            let (sc1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("chmod-clean-1"),
+                project_chmod_clean.path(),
+                Some("chmod-clean"),
+                "build",
+                &globs,
+                Some(&pre_c1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(sc1, StoredCacheEntry::Published(_)));
+
+            let sib_c = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project_chmod_clean.path(),
+                "sib-chmod-clean",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre_c2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project_chmod_clean.path(),
+                "chmod-clean",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fs::set_permissions(&c_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let (sc2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("chmod-clean-2"),
+                project_chmod_clean.path(),
+                Some("chmod-clean"),
+                "build",
+                &globs,
+                Some(&pre_c2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib_c);
+            assert!(matches!(sc2, StoredCacheEntry::SkippedUnowned(_)));
+
+            fs::set_permissions(&c_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let pre_c3 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project_chmod_clean.path(),
+                "chmod-clean",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let (sc3, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("chmod-clean-3"),
+                project_chmod_clean.path(),
+                Some("chmod-clean"),
+                "build",
+                &globs,
+                Some(&pre_c3),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(sc3, StoredCacheEntry::Published(_)),
+                "chmod 0755 on unchanged file during overlap must not poison next solo run: {sc3:?}"
+            );
+        }
+
+        // Fixed-mtime task contested during an overlapping rewrite must recover on a subsequent
+        // solo fixed-mtime rewrite with different same-size content (`bbbb`).
+        {
+            let project = tempfile::tempdir().unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "fixed-recover",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("fixed-recover-1"),
+                project.path(),
+                Some("fixed-recover"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+            let sib = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib-recover",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "fixed-recover",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"zzzz");
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("fixed-recover-2"),
+                project.path(),
+                Some("fixed-recover"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib);
+            assert!(matches!(s2, StoredCacheEntry::SkippedUnowned(_)));
+
+            let pre3 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "fixed-recover",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"bbbb");
+            let (s3, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("fixed-recover-3"),
+                project.path(),
+                Some("fixed-recover"),
+                "build",
+                &globs,
+                Some(&pre3),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s3, StoredCacheEntry::Published(_)),
+                "subsequent solo fixed-mtime rewrite with new bytes must recover from contested state: {s3:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_intersection_respects_case_folded_classes_unicode_brackets_backslashes_and_bang_roots()
+    {
+        let cache = TestCache::new();
+
+        type EdgeCase<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a str, &'a str);
+        let cases: &[EdgeCase<'_>] = &[
+            (
+                "negated-upper-matches-lower",
+                &["dist/[!A-Z]*.js", "dist/kept.txt"],
+                &["dist/foo.js"],
+                "dist/kept.txt",
+                "dist/foo.js",
+            ),
+            (
+                "negated-lower-matches-upper",
+                &["dist/[!a-z]*.js", "dist/kept.txt"],
+                &["dist/Foo.js"],
+                "dist/kept.txt",
+                "dist/Foo.js",
+            ),
+            (
+                "range-A-z-matches-underscore",
+                &["dist/[A-z]*.js", "dist/kept.txt"],
+                &["dist/_x.js"],
+                "dist/kept.txt",
+                "dist/_x.js",
+            ),
+            (
+                "non-ascii-leading-rbracket",
+                &["dist/[]éa].js", "dist/kept.txt"],
+                &["dist/a.js"],
+                "dist/kept.txt",
+                "dist/a.js",
+            ),
+            (
+                "non-ascii-negated-leading-rbracket",
+                &["dist/[!]é].js", "dist/kept.txt"],
+                &["dist/a.js"],
+                "dist/kept.txt",
+                "dist/a.js",
+            ),
+            (
+                "leading-dot-backslash",
+                &[r".\dist/**", "other/kept.txt"],
+                &["dist/wiped.js"],
+                "other/kept.txt",
+                "dist/wiped.js",
+            ),
+            (
+                "trailing-backslash",
+                &[r"dist\", "other/kept.txt"],
+                &["dist/wiped.js"],
+                "other/kept.txt",
+                "dist/wiped.js",
+            ),
+        ];
+
+        assert!(owned::globs_may_intersect_for_test(
+            r"dist\**",
+            "dist/wiped.js"
+        ));
+        assert!(owned::globs_may_intersect_for_test(
+            r"dist\**\*",
+            "dist/wiped.js"
+        ));
+        assert!(!owned::globs_may_intersect_for_test(
+            r"dist\**",
+            "other/wiped.js"
+        ));
+
+        for (idx, (label, self_raw, sib_raw, surviving_rel, wiped_rel)) in cases.iter().enumerate()
+        {
+            let project = tempfile::tempdir().unwrap();
+            let self_globs: Vec<String> = self_raw.iter().map(|s| (*s).to_string()).collect();
+            let sib_globs: Vec<String> = sib_raw.iter().map(|s| (*s).to_string()).collect();
+
+            let sib = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "self-task",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let surviving = project.path().join(surviving_rel);
+            let wiped = project.path().join(wiped_rel);
+            fs::create_dir_all(surviving.parent().unwrap()).unwrap();
+            fs::create_dir_all(wiped.parent().unwrap()).unwrap();
+            fs::write(&surviving, "kept").unwrap();
+            fs::write(&wiped, "wiped").unwrap();
+            fs::remove_file(&wiped).unwrap();
+            let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("case-fold-edge-{idx}-{label}")),
+                project.path(),
+                Some("self-task"),
+                "build",
+                &self_globs,
+                Some(&pre),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib);
+            assert!(
+                matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+                "edge case {label} must skip publication: {stored:?}"
+            );
+        }
+
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let unicode_case_cases: &[EdgeCase<'_>] = &[
+                (
+                    "ecole-tree-vs-lower",
+                    &["École/**", "other/kept.txt"],
+                    &["école/wiped.js"],
+                    "other/kept.txt",
+                    "école/wiped.js",
+                ),
+                (
+                    "uber-tree-vs-lower",
+                    &["Über/**", "other/kept.txt"],
+                    &["über/**"],
+                    "other/kept.txt",
+                    "über/wiped.js",
+                ),
+                (
+                    "accented-file-upper-vs-lower",
+                    &["dist/É.js", "other/kept.txt"],
+                    &["dist/é.js"],
+                    "other/kept.txt",
+                    "dist/é.js",
+                ),
+                (
+                    "accented-wildcard-upper-vs-lower",
+                    &["dist/Été-*.js", "other/kept.txt"],
+                    &["dist/été-a.js"],
+                    "other/kept.txt",
+                    "dist/été-a.js",
+                ),
+                (
+                    "resume-tree-vs-lower",
+                    &["RÉSUMÉ/**", "other/kept.txt"],
+                    &["résumé/x.js"],
+                    "other/kept.txt",
+                    "résumé/x.js",
+                ),
+            ];
+            for (idx, (label, self_raw, sib_raw, surviving_rel, wiped_rel)) in
+                unicode_case_cases.iter().enumerate()
+            {
+                let project = tempfile::tempdir().unwrap();
+                let self_globs: Vec<String> = self_raw.iter().map(|s| (*s).to_string()).collect();
+                let sib_globs: Vec<String> = sib_raw.iter().map(|s| (*s).to_string()).collect();
+                let sib = PreExecutionOutputSnapshot::register_active_writer(
+                    &cache.root,
+                    project.path(),
+                    "sib-uc",
+                    &sib_globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let pre = PreExecutionOutputSnapshot::capture_for_task(
+                    &cache.root,
+                    project.path(),
+                    "self-uc",
+                    &self_globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let surviving = project.path().join(surviving_rel);
+                let wiped = project.path().join(wiped_rel);
+                fs::create_dir_all(surviving.parent().unwrap()).unwrap();
+                fs::create_dir_all(wiped.parent().unwrap()).unwrap();
+                fs::write(&surviving, "kept").unwrap();
+                fs::write(&wiped, "wiped").unwrap();
+                fs::remove_file(&wiped).unwrap();
+                let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                    &cache.root,
+                    &unique_key(&format!("unicode-case-{idx}-{label}")),
+                    project.path(),
+                    Some("self-uc"),
+                    "build",
+                    &self_globs,
+                    Some(&pre),
+                    "",
+                    "",
+                    5,
+                    &[],
+                    None,
+                    &|| true,
+                )
+                .unwrap();
+                drop(sib);
+                assert!(
+                    matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+                    "Unicode case-folding edge case {label} must skip publication: {stored:?}"
+                );
+            }
+        }
+
+        // Literal `!dist/` present pre-run and completely wiped by sibling must be detected for
+        // BOTH `!dist/**` and wildcard `!d*/**`.
+        for (idx, pattern) in ["!dist/**", "!d*/**"].iter().enumerate() {
+            let project = tempfile::tempdir().unwrap();
+            let self_globs = vec![(*pattern).to_string(), "other/**".to_string()];
+            let sib_globs = vec!["!dist/**".to_string()];
+            fs::create_dir_all(project.path().join("!dist")).unwrap();
+            fs::create_dir_all(project.path().join("other")).unwrap();
+
+            let sib = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib-bang-wipe",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "self-bang-wipe",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            fs::write(project.path().join("other/ok.js"), "ok").unwrap();
+            // Sibling wipes the entire `!dist/` directory before self finishes.
+            fs::remove_dir_all(project.path().join("!dist")).unwrap();
+            let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("wiped-bang-root-{idx}")),
+                project.path(),
+                Some("self-bang-wipe"),
+                "build",
+                &self_globs,
+                Some(&pre),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib);
+            assert!(
+                matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+                "pre-existing !dist wiped by sibling must skip for {pattern}: {stored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn owned_manifest_v4_falls_back_to_hashless_encoding_when_hashes_exceed_cap() {
+        let mut entries = std::collections::BTreeMap::new();
+        let mut content_hashes = std::collections::BTreeMap::new();
+        let stamp = owned::OwnedFileStamp {
+            size: 512,
+            mtime_secs: 1_700_000_000,
+            mtime_nanos: 0,
+        };
+        let digest = *blake3::hash(b"payload").as_bytes();
+        #[cfg(windows)]
+        let long_prefix = "packages/service-alpha/sub-module-beta/dist/esm/chunks/nested-level-one/nested-level-two/asset-";
+        #[cfg(not(windows))]
+        let long_prefix = "packages/very-long-workspace-service-name-segment/sub-module-alpha/sub-module-beta/dist/esm/generated/chunks/nested-directory-level-one/nested-directory-level-two/nested-directory-level-three/asset-";
+        for i in 0..100_000usize {
+            let rel = PathBuf::from(format!("{long_prefix}{i:06}.mjs"));
+            entries.insert(rel.clone(), stamp);
+            content_hashes.insert(rel, digest);
+        }
+        let manifest = owned::OwnedOutputsManifest {
+            entries,
+            empty_dirs: std::collections::BTreeSet::new(),
+            contested: std::collections::BTreeMap::new(),
+            content_hashes,
+            contested_hashes: std::collections::BTreeMap::new(),
+            entry_identities: std::collections::BTreeMap::new(),
+            contested_identities: std::collections::BTreeMap::new(),
+        };
+        assert!(
+            manifest.encode().is_none(),
+            "100k ~207-byte paths with 32-byte hashes should exceed 24 MiB cap"
+        );
+
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(project.path()).unwrap();
+        owned::save_owned_manifest(&cache.root, &canonical, "hashless-fallback", &manifest);
+        let reloaded = owned::load_owned_manifest(&cache.root, &canonical, "hashless-fallback");
+        assert_eq!(
+            reloaded.entries.len(),
+            100_000,
+            "hashless fallback must preserve all 100,000 ownership entries instead of deleting the manifest"
+        );
+        assert!(reloaded.content_hashes.is_empty());
+    }
+
+    #[test]
+    fn fallback_local_restore_verifies_archive_blake3_before_adopting_sidecar_digests() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(project.path()).unwrap();
+        let globs = vec!["dist/**".to_string()];
+        let fixed_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        let a_path = project.path().join("dist/a.js");
+
+        // Store entry C ("cccc") first and entry B ("bbbb") second so the task's owned manifest
+        // holds B's digest ("bbbb") right before restoring C with B's stale sidecar.
+        let key_c = unique_key("sidecar-verify-c");
+        let pre_c = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(&a_path, b"cccc").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&a_path)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_c,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre_c),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+
+        let key_b = unique_key("sidecar-verify-b");
+        let pre_b = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "build",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let tmp_b = project.path().join("dist/.b.tmp");
+        fs::write(&tmp_b, b"bbbb").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&tmp_b)
+            .unwrap()
+            .set_modified(fixed_mtime)
+            .unwrap();
+        fs::rename(&tmp_b, &a_path).unwrap();
+        store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &key_b,
+            project.path(),
+            Some("build"),
+            "build",
+            &globs,
+            Some(&pre_b),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        let before = owned::load_owned_manifest(&cache.root, &canonical, "build");
+        assert_eq!(
+            before.content_hashes.get(Path::new("dist/a.js")),
+            Some(blake3::hash(b"bbbb").as_bytes()),
+            "owned manifest must start holding bbbb digest before restoring key_c"
+        );
+
+        // Pair B's sidecar (recording digest of "bbbb", re-keyed to key_c and matching C's
+        // archive size) with C's archive ("cccc").
+        let entry_b_dir = cache.root.cache_tasks().join(&key_b);
+        let entry_c_dir = cache.root.cache_tasks().join(&key_c);
+        let mut stale_sidecar = manifest::OutputManifest::decode(
+            &fs::read(entry_b_dir.join(manifest::OUTPUTS_MANIFEST_NAME)).unwrap(),
+        )
+        .unwrap();
+        let archive_c_size = fs::metadata(entry_c_dir.join(OUTPUTS_ARCHIVE_NAME))
+            .unwrap()
+            .len();
+        stale_sidecar.cache_key = key_c.clone();
+        stale_sidecar.archive_size = archive_c_size;
+        fs::write(
+            entry_c_dir.join(manifest::OUTPUTS_MANIFEST_NAME),
+            stale_sidecar.encode().unwrap(),
+        )
+        .unwrap();
+
+        // Remove dist/ so restore takes the fallback archive path.
+        fs::remove_dir_all(project.path().join("dist")).unwrap();
+        let restored = restore_cache_with_root_and_task_if(
+            &cache.root,
+            &key_c,
+            project.path(),
+            Some("build"),
+            &globs,
+            |_| true,
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert!(matches!(restored, LocalRestore::Hit(_)));
+        assert_eq!(fs::read(&a_path).unwrap(), b"cccc");
+        let after = owned::load_owned_manifest(&cache.root, &canonical, "build");
+        assert_eq!(
+            after.content_hashes.get(Path::new("dist/a.js")),
+            Some(blake3::hash(b"cccc").as_bytes()),
+            "mismatched sidecar archive_blake3 must rehash restored files and record cccc digest"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixed_mtime_ownership_blocks_pre_capture_tamper_with_noop_chmod_allows_solo_rewrite_with_chmod_and_refreshes_contested_identity()
+     {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cache = TestCache::new();
+        let globs = vec!["dist/**".to_string()];
+        let fixed_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_in_place_fixed_mtime = |path: &Path, data: &[u8]| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut f, data).unwrap();
+            f.set_modified(fixed_mtime).unwrap();
+        };
+
+        // Pre-capture tamper (`aaaa` -> `zzzz`, same fixed mtime) followed by a no-op
+        // `chmod 0755` (mode unchanged, ctime bumped) must NOT publish `zzzz`.
+        {
+            let project = tempfile::tempdir().unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "noop-chmod-tamper",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("noop-chmod-tamper-1"),
+                project.path(),
+                Some("noop-chmod-tamper"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"zzzz");
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "noop-chmod-tamper",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("noop-chmod-tamper-2"),
+                project.path(),
+                Some("noop-chmod-tamper"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s2, StoredCacheEntry::SkippedUnowned(_)),
+                "pre-capture fixed-mtime tamper followed by no-op chmod must not publish zzzz: {s2:?}"
+            );
+        }
+
+        // Solo in-place fixed-mtime rewrite (`aaaa` -> `bbbb`) PLUS `chmod 0755` in the same run
+        // must publish `bbbb`.
+        {
+            let project = tempfile::tempdir().unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "solo-rewrite-chmod",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("solo-rewrite-chmod-1"),
+                project.path(),
+                Some("solo-rewrite-chmod"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "solo-rewrite-chmod",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"bbbb");
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o755)).unwrap();
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("solo-rewrite-chmod-2"),
+                project.path(),
+                Some("solo-rewrite-chmod"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s2, StoredCacheEntry::Published(_)),
+                "solo fixed-mtime rewrite plus chmod 0755 must publish cleanly: {s2:?}"
+            );
+        }
+
+        // Repeated overlapping in-place fixed-mtime overwrite on an already contested file must
+        // refresh `contested_hashes` and `contested_identities` so a later solo no-op chmod does
+        // not falsely recover ownership.
+        {
+            let project = tempfile::tempdir().unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "contested-refresh",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("contested-refresh-1"),
+                project.path(),
+                Some("contested-refresh"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+            let sib1 = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib-refresh-1",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "contested-refresh",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"zzzz");
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("contested-refresh-2"),
+                project.path(),
+                Some("contested-refresh"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib1);
+            assert!(matches!(s2, StoredCacheEntry::SkippedUnowned(_)));
+
+            let sib2 = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib-refresh-2",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre3 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "contested-refresh",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"yyyy");
+            let (s3, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("contested-refresh-3"),
+                project.path(),
+                Some("contested-refresh"),
+                "build",
+                &globs,
+                Some(&pre3),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib2);
+            assert!(matches!(s3, StoredCacheEntry::SkippedUnowned(_)));
+
+            let pre4 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "contested-refresh",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (s4, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("contested-refresh-4"),
+                project.path(),
+                Some("contested-refresh"),
+                "build",
+                &globs,
+                Some(&pre4),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s4, StoredCacheEntry::SkippedUnowned(_)),
+                "no-op chmod after repeated overlapping overwrite on contested file must not recover ownership: {s4:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn overlapping_run_skips_contested_hashes_for_files_with_advancing_mtimes() {
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(project.path()).unwrap();
+        let globs = vec!["dist/**".to_string()];
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+
+        let sib = PreExecutionOutputSnapshot::register_active_writer(
+            &cache.root,
+            project.path(),
+            "sib-mtime",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        let pre = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "advancing-mtime",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        fs::write(project.path().join("dist/fresh.js"), b"fresh-content").unwrap();
+        let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("advancing-mtime-overlap"),
+            project.path(),
+            Some("advancing-mtime"),
+            "build",
+            &globs,
+            Some(&pre),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        drop(sib);
+        assert!(matches!(stored, StoredCacheEntry::SkippedUnowned(_)));
+
+        let manifest = owned::load_owned_manifest(&cache.root, &canonical, "advancing-mtime");
+        assert!(
+            manifest.contested.contains_key(Path::new("dist/fresh.js")),
+            "newly written overlapping file must be contested"
+        );
+        assert!(
+            manifest.contested_hashes.is_empty(),
+            "freshly written file with no matching prior mtime must not be hashed into contested_hashes"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn unicode_case_and_normalization_aliases_block_overlapping_publication_on_case_insensitive_fs()
+    {
+        for (a, b) in [
+            ("Σ/**", "ς/wiped.js"),
+            ("ß/**", "ss/wiped.js"),
+            ("straße/**", "STRASSE/a.js"),
+            ("dist/ſ.js", "dist/s.js"),
+            ("dist/µ.js", "dist/μ.js"),
+            ("ﬁle/**", "file/a.js"),
+            ("e\u{0301}cole/**", "\u{00e9}cole/a.js"),
+        ] {
+            assert!(
+                owned::globs_may_intersect_for_test(a, b),
+                "expected Unicode alias globs {a:?} and {b:?} to intersect"
+            );
+        }
+
+        let cache = TestCache::new();
+        let live_cases: &[(&str, &str, &str, &str)] = &[
+            (
+                "strasse-vs-eszett",
+                "straße/**",
+                "strasse/**",
+                "straße/x.js",
+            ),
+            ("long-s-vs-ascii-s", "dist/**", "dist/ſ.js", "dist/s.js"),
+            ("ligature-fi-vs-file", "file/**", "ﬁle/**", "file/a.js"),
+            (
+                "nfd-vs-nfc-ecole",
+                "\u{00e9}cole/**",
+                "e\u{0301}cole/**",
+                "\u{00e9}cole/a.js",
+            ),
+        ];
+        for (idx, (label, self_pat, sib_pat, written_rel)) in live_cases.iter().enumerate() {
+            let project = tempfile::tempdir().unwrap();
+            let self_globs = vec![(*self_pat).to_string()];
+            let sib_globs = vec![(*sib_pat).to_string()];
+            let sib = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib-alias",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "self-alias",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let target = project.path().join(written_rel);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, b"alias-output").unwrap();
+            let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("unicode-live-alias-{idx}-{label}")),
+                project.path(),
+                Some("self-alias"),
+                "build",
+                &self_globs,
+                Some(&pre),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib);
+            assert!(
+                matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+                "Unicode live sibling alias case {label} must block publication: {stored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn backslash_tree_globs_trim_trailing_separators_and_bare_double_star_collects_files() {
+        for pattern in [
+            r"dist\**",
+            r"dist\**\*",
+            r"dist\**/",
+            r"dist\**\",
+            r"dist\**\*/",
+            r".\dist/**",
+            r"dist\",
+        ] {
+            assert!(
+                owned::globs_may_intersect_for_test(pattern, "dist/wiped.js"),
+                "expected {pattern:?} to intersect dist/wiped.js"
+            );
+            assert!(
+                !owned::globs_may_intersect_for_test(pattern, "other/wiped.js"),
+                "expected {pattern:?} not to intersect other/wiped.js"
+            );
+        }
+
+        // Bare `**` must expand to collect nested and root output files instead of 0 files.
+        let bare_project = tempfile::tempdir().unwrap();
+        fs::create_dir_all(bare_project.path().join("dist")).unwrap();
+        fs::write(bare_project.path().join("dist/a.js"), b"bare").unwrap();
+        let collected = collect_output_files(bare_project.path(), &["**".to_string()]).unwrap();
+        assert!(
+            collected.contains(&PathBuf::from("dist/a.js")),
+            "bare ** output glob must collect dist/a.js, got: {collected:?}"
+        );
+
+        #[cfg(windows)]
+        {
+            let cache = TestCache::new();
+            for (idx, sib_pat) in [
+                r"dist\**",
+                r"dist\**\*",
+                r"dist\**/",
+                r"dist\**\",
+                r".\dist/**",
+                r"dist\",
+                r".\",
+                r".\**",
+                r".\**\*",
+            ]
+            .iter()
+            .enumerate()
+            {
+                let project = tempfile::tempdir().unwrap();
+                let self_globs = vec!["dist/**".to_string()];
+                let sib_globs = vec![(*sib_pat).to_string()];
+                let sib = PreExecutionOutputSnapshot::register_active_writer(
+                    &cache.root,
+                    project.path(),
+                    "sib-bs",
+                    &sib_globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                let pre = PreExecutionOutputSnapshot::capture_for_task(
+                    &cache.root,
+                    project.path(),
+                    "self-bs",
+                    &self_globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                fs::create_dir_all(project.path().join("dist")).unwrap();
+                fs::write(project.path().join("dist/a.js"), b"bs-out").unwrap();
+                let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                    &cache.root,
+                    &unique_key(&format!("backslash-e2e-{idx}")),
+                    project.path(),
+                    Some("self-bs"),
+                    "build",
+                    &self_globs,
+                    Some(&pre),
+                    "",
+                    "",
+                    5,
+                    &[],
+                    None,
+                    &|| true,
+                )
+                .unwrap();
+                drop(sib);
+                assert!(
+                    matches!(stored, StoredCacheEntry::SkippedUnowned(_)),
+                    "sibling registering {sib_pat:?} must block publication of dist/a.js: {stored:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_archive_conflict_with_unreadable_file_does_not_pair_archived_digest_with_live_identity()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cache = TestCache::new();
+        let project = tempfile::tempdir().unwrap();
+        let canonical = fs::canonicalize(project.path()).unwrap();
+        let globs = vec!["dist/**".to_string()];
+        let fixed_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_in_place_fixed_mtime = |path: &Path, data: &[u8]| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut f, data).unwrap();
+            f.set_modified(fixed_mtime).unwrap();
+        };
+        fs::create_dir_all(project.path().join("dist")).unwrap();
+        let a_path = project.path().join("dist/a.js");
+
+        let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "unreadable-conflict",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        write_in_place_fixed_mtime(&a_path, b"aaaa");
+        let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("unreadable-conflict-1"),
+            project.path(),
+            Some("unreadable-conflict"),
+            "build",
+            &globs,
+            Some(&pre1),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| true,
+        )
+        .unwrap();
+        assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+        let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+            &cache.root,
+            project.path(),
+            "unreadable-conflict",
+            &globs,
+            None,
+            &[],
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        write_in_place_fixed_mtime(&a_path, b"bbbb");
+
+        let sib_holder = std::cell::RefCell::new(None);
+        let became_unreadable = std::cell::Cell::new(false);
+        let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+            &cache.root,
+            &unique_key("unreadable-conflict-2"),
+            project.path(),
+            Some("unreadable-conflict"),
+            "build",
+            &globs,
+            Some(&pre2),
+            "",
+            "",
+            5,
+            &[],
+            None,
+            &|| {
+                let sib = PreExecutionOutputSnapshot::register_active_writer(
+                    &cache.root,
+                    project.path(),
+                    "sib-late",
+                    &globs,
+                    None,
+                    &[],
+                )
+                .unwrap();
+                *sib_holder.borrow_mut() = Some(sib);
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                write_in_place_fixed_mtime(&a_path, b"zzzz");
+                fs::set_permissions(&a_path, fs::Permissions::from_mode(0o000)).unwrap();
+                became_unreadable.set(fs::File::open(&a_path).is_err());
+                true
+            },
+        )
+        .unwrap();
+        drop(sib_holder);
+        assert!(matches!(s2, StoredCacheEntry::SkippedUnowned(_)));
+
+        if became_unreadable.get() {
+            let after_conflict =
+                owned::load_owned_manifest(&cache.root, &canonical, "unreadable-conflict");
+            assert_ne!(
+                after_conflict.contested_hashes.get(Path::new("dist/a.js")),
+                Some(blake3::hash(b"bbbb").as_bytes()),
+                "failed live rehash must never pair archived bbbb digest with live zzzz identity"
+            );
+
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let pre3 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "unreadable-conflict",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (s3, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("unreadable-conflict-3"),
+                project.path(),
+                Some("unreadable-conflict"),
+                "build",
+                &globs,
+                Some(&pre3),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s3, StoredCacheEntry::SkippedUnowned(_)),
+                "solo no-op chmod after failed live rehash must not publish zzzz: {s3:?}"
+            );
+        } else {
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hashless_owned_entry_after_skipped_publish_or_kept_existing_blocks_pre_capture_tamper() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let cache = TestCache::new();
+        let fixed_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_in_place_fixed_mtime = |path: &Path, data: &[u8]| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut f, data).unwrap();
+            f.set_modified(fixed_mtime).unwrap();
+        };
+
+        // Case A: `SkippedUnowned` due to sibling on `other/**` leaves `dist/a.js` owned without
+        // `content_hashes`. Pre-capture tamper must be blocked both untouched and with no-op chmod.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            let self_globs = vec!["dist/**".to_string(), "other/**".to_string()];
+            let sib_globs = vec!["other/**".to_string()];
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            fs::create_dir_all(project.path().join("other")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+
+            let sib = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib-other",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "hashless-skip",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::write(project.path().join("other/b.js"), b"b").unwrap();
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("hashless-skip-1"),
+                project.path(),
+                Some("hashless-skip"),
+                "build",
+                &self_globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib);
+            assert!(matches!(s1, StoredCacheEntry::SkippedUnowned(_)));
+            let m1 = owned::load_owned_manifest(&cache.root, &canonical, "hashless-skip");
+            assert!(m1.entries.contains_key(Path::new("dist/a.js")));
+            assert!(!m1.content_hashes.contains_key(Path::new("dist/a.js")));
+            fs::remove_file(project.path().join("other/b.js")).unwrap();
+
+            // Pre-capture tamper `aaaa -> zzzz` at the exact same fixed mtime.
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"zzzz");
+
+            // Untouched solo run must NOT publish `zzzz`.
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "hashless-skip",
+                &["dist/**".to_string()],
+                None,
+                &[],
+            )
+            .unwrap();
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("hashless-skip-2"),
+                project.path(),
+                Some("hashless-skip"),
+                "build",
+                &["dist/**".to_string()],
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s2, StoredCacheEntry::SkippedUnowned(_)),
+                "untouched hashless owned file tampered before capture must not publish zzzz: {s2:?}"
+            );
+
+            // Re-seed hashless owned manifest and verify no-op chmod also blocks `zzzz`.
+            owned::save_owned_manifest(&cache.root, &canonical, "hashless-skip", &m1);
+            let pre3 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "hashless-skip",
+                &["dist/**".to_string()],
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (s3, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("hashless-skip-3"),
+                project.path(),
+                Some("hashless-skip"),
+                "build",
+                &["dist/**".to_string()],
+                Some(&pre3),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s3, StoredCacheEntry::SkippedUnowned(_)),
+                "no-op chmod on hashless owned file tampered before capture must not publish zzzz: {s3:?}"
+            );
+        }
+
+        // Case B: `KeptExisting` leaves `dist/a.js` owned without `content_hashes`.
+        {
+            let seed_project = tempfile::tempdir().unwrap();
+            let project = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            let globs = vec!["dist/**".to_string()];
+            fs::create_dir_all(seed_project.path().join("dist")).unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let seed_a_path = seed_project.path().join("dist/a.js");
+            let a_path = project.path().join("dist/a.js");
+            let shared_key = unique_key("hashless-kept-existing-key");
+
+            // Seed cache entry under `shared_key` from a separate project directory.
+            let pre_seed = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                seed_project.path(),
+                "seed-task",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&seed_a_path, b"aaaa");
+            let (seeded, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &shared_key,
+                seed_project.path(),
+                Some("seed-task"),
+                "build",
+                &globs,
+                Some(&pre_seed),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(seeded, StoredCacheEntry::Published(_)));
+
+            // `kept-task` writes `aaaa` and stores under `shared_key` -> `KeptExisting`.
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "kept-task",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &shared_key,
+                project.path(),
+                Some("kept-task"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::KeptExisting));
+            let m1 = owned::load_owned_manifest(&cache.root, &canonical, "kept-task");
+            assert!(m1.entries.contains_key(Path::new("dist/a.js")));
+            assert!(!m1.content_hashes.contains_key(Path::new("dist/a.js")));
+
+            // Pre-capture tamper `aaaa -> zzzz` at the same fixed mtime.
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"zzzz");
+
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "kept-task",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("hashless-kept-after-tamper"),
+                project.path(),
+                Some("kept-task"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s2, StoredCacheEntry::SkippedUnowned(_)),
+                "KeptExisting hashless owned file tampered before capture must not publish zzzz: {s2:?}"
+            );
+
+            // Re-seed hashless owned manifest and verify no-op chmod also blocks `zzzz`.
+            owned::save_owned_manifest(&cache.root, &canonical, "kept-task", &m1);
+            let pre3 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "kept-task",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fs::set_permissions(&a_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let (s3, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("hashless-kept-after-tamper-chmod"),
+                project.path(),
+                Some("kept-task"),
+                "build",
+                &globs,
+                Some(&pre3),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s3, StoredCacheEntry::SkippedUnowned(_)),
+                "KeptExisting hashless owned file tampered before capture + no-op chmod must not publish zzzz: {s3:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_entry_identity_and_first_overlap_backdated_mtime_recover_on_solo_fixed_mtime_rewrite()
+     {
+        let cache = TestCache::new();
+        let globs = vec!["dist/**".to_string()];
+        let fixed_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_in_place_fixed_mtime = |path: &Path, data: &[u8]| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut f, data).unwrap();
+            f.set_modified(fixed_mtime).unwrap();
+        };
+
+        // Case A: Owned manifest missing `entry_identities` (e.g. upgraded V4 manifest) still
+        // recovers cleanly when a solo run rewrites the file at a fixed mtime.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "missing-id",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("missing-id-1"),
+                project.path(),
+                Some("missing-id"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+            let mut stripped = owned::load_owned_manifest(&cache.root, &canonical, "missing-id");
+            stripped.entry_identities.clear();
+            owned::save_owned_manifest(&cache.root, &canonical, "missing-id", &stripped);
+
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "missing-id",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"bbbb");
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("missing-id-2"),
+                project.path(),
+                Some("missing-id"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s2, StoredCacheEntry::Published(_)),
+                "solo fixed-mtime rewrite after missing entry_identities must publish: {s2:?}"
+            );
+        }
+
+        // Case B: First-ever overlapping run creating a brand-new backdated/fixed-mtime file must
+        // record `contested_hashes` so the next solo fixed-mtime rewrite recovers and publishes.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+
+            let sib = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib-first-ov",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "first-ov-fixed",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("first-ov-fixed-1"),
+                project.path(),
+                Some("first-ov-fixed"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib);
+            assert!(matches!(s1, StoredCacheEntry::SkippedUnowned(_)));
+            let m1 = owned::load_owned_manifest(&cache.root, &canonical, "first-ov-fixed");
+            assert_eq!(
+                m1.contested_hashes.get(Path::new("dist/a.js")),
+                Some(blake3::hash(b"aaaa").as_bytes()),
+                "first overlapping run writing backdated fixed-mtime file must record contested_hashes"
+            );
+
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "first-ov-fixed",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"bbbb");
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("first-ov-fixed-2"),
+                project.path(),
+                Some("first-ov-fixed"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s2, StoredCacheEntry::Published(_)),
+                "solo fixed-mtime rewrite after first overlapping backdated run must publish: {s2:?}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn disjoint_non_latin_output_folders_publish_while_unicode_aliases_skip() {
+        let cache = TestCache::new();
+        let disjoint_pairs: &[(&str, &str, &str, &str)] = &[
+            ("dist-vs-cyrillic", "dist/**", "отчёт/**", "dist/out.js"),
+            ("dist-vs-hangul", "dist/**", "한국/**", "dist/out.js"),
+            ("dist-vs-katakana", "dist/**", "レポート/**", "dist/out.js"),
+            ("cyrillic-vs-cyrillic", "дист/**", "лог/**", "дист/out.js"),
+        ];
+        for (idx, (label, self_pat, sib_pat, written_rel)) in disjoint_pairs.iter().enumerate() {
+            assert!(
+                !owned::globs_may_intersect_for_test(self_pat, sib_pat),
+                "disjoint non-Latin globs {self_pat:?} and {sib_pat:?} must not intersect"
+            );
+            let project = tempfile::tempdir().unwrap();
+            let self_globs = vec![(*self_pat).to_string()];
+            let sib_globs = vec![(*sib_pat).to_string()];
+            let sib = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib-nonlatin",
+                &sib_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "self-nonlatin",
+                &self_globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let target = project.path().join(written_rel);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, b"ok").unwrap();
+            let (stored, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key(&format!("disjoint-nonlatin-{idx}-{label}")),
+                project.path(),
+                Some("self-nonlatin"),
+                "build",
+                &self_globs,
+                Some(&pre),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib);
+            assert!(
+                matches!(stored, StoredCacheEntry::Published(_)),
+                "disjoint non-Latin case {label} must publish cleanly: {stored:?}"
+            );
+        }
+
+        // Prefix/wildcard globs over accented and multi-char-folding segments must still intersect.
+        for (a, b) in [
+            ("dist/re*", "dist/résumé.js"),
+            ("out/cafe*/**", "out/café/**"),
+            ("straße/**", "stra?e/**"),
+            ("caf[e]*/**", "café/**"),
+            ("?/a.js", "ß/a.js"),
+        ] {
+            assert!(
+                owned::globs_may_intersect_for_test(a, b),
+                "expected Unicode wildcard/prefix globs {a:?} and {b:?} to intersect"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unchanged_owned_tamper_blocks_kept_existing_and_unchanged_contested_persists_pre_hash() {
+        let cache = TestCache::new();
+        let globs = vec!["dist/**".to_string()];
+        let fixed_mtime =
+            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        let write_in_place_fixed_mtime = |path: &Path, data: &[u8]| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(path)
+                .unwrap();
+            std::io::Write::write_all(&mut f, data).unwrap();
+            f.set_modified(fixed_mtime).unwrap();
+        };
+
+        // Case A: Owned file tampered before capture (same fixed mtime) and untouched during run
+        // must be rejected as `SkippedUnowned` even when the target cache key already exists
+        // (`KeptExisting` path must not claim tampered bytes).
+        {
+            let project = tempfile::tempdir().unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+            let key = unique_key("tamper-blocks-kept-existing");
+
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "tamper-kept",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"aaaa");
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &key,
+                project.path(),
+                Some("tamper-kept"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s1, StoredCacheEntry::Published(_)));
+
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            write_in_place_fixed_mtime(&a_path, b"zzzz");
+
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "tamper-kept",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &key,
+                project.path(),
+                Some("tamper-kept"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(
+                matches!(s2, StoredCacheEntry::SkippedUnowned(_)),
+                "untouched pre-capture tampered file must return SkippedUnowned instead of KeptExisting: {s2:?}"
+            );
+        }
+
+        // Case B: Unchanged contested file missing `contested_hashes` must persist the pre-run
+        // hash into `contested_hashes` so subsequent runs do not re-hash it.
+        {
+            let project = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(project.path()).unwrap();
+            fs::create_dir_all(project.path().join("dist")).unwrap();
+            let a_path = project.path().join("dist/a.js");
+
+            let sib = PreExecutionOutputSnapshot::register_active_writer(
+                &cache.root,
+                project.path(),
+                "sib-persist",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let pre1 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "contested-persist",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            write_in_place_fixed_mtime(&a_path, b"zzzz");
+            let (s1, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("contested-persist-1"),
+                project.path(),
+                Some("contested-persist"),
+                "build",
+                &globs,
+                Some(&pre1),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            drop(sib);
+            assert!(matches!(s1, StoredCacheEntry::SkippedUnowned(_)));
+
+            let mut stripped =
+                owned::load_owned_manifest(&cache.root, &canonical, "contested-persist");
+            stripped.contested_hashes.clear();
+            owned::save_owned_manifest(&cache.root, &canonical, "contested-persist", &stripped);
+
+            let pre2 = PreExecutionOutputSnapshot::capture_for_task(
+                &cache.root,
+                project.path(),
+                "contested-persist",
+                &globs,
+                None,
+                &[],
+            )
+            .unwrap();
+            let (s2, _, _, _) = store_cache_with_root_and_patterns_counted(
+                &cache.root,
+                &unique_key("contested-persist-2"),
+                project.path(),
+                Some("contested-persist"),
+                "build",
+                &globs,
+                Some(&pre2),
+                "",
+                "",
+                5,
+                &[],
+                None,
+                &|| true,
+            )
+            .unwrap();
+            assert!(matches!(s2, StoredCacheEntry::SkippedUnowned(_)));
+
+            let after = owned::load_owned_manifest(&cache.root, &canonical, "contested-persist");
+            assert_eq!(
+                after.contested_hashes.get(Path::new("dist/a.js")),
+                Some(blake3::hash(b"zzzz").as_bytes()),
+                "unchanged contested file must persist pre-run hash so later runs avoid re-hashing"
+            );
+        }
     }
 }

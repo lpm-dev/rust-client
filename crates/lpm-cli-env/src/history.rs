@@ -604,8 +604,14 @@ impl LazyHistoryClassifier {
         }
         let config = match preloaded_config {
             Some(config) => config,
-            None => lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-                .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?,
+            None => {
+                lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+                    .map_err(|err| {
+                    err.into_lpm_error_with_read_fallback(lpm_runner::dotenv::vault_error(
+                        LpmError::Env,
+                    ))
+                })?
+            }
         };
         Ok(Some(Self {
             protection,

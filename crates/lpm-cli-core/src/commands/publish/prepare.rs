@@ -1738,7 +1738,7 @@ mod tests {
         use std::io::Read as _;
         let project = tempfile::tempdir().unwrap();
         write_publish_fixture(project.path(), &["index.js", "lpm.json"]);
-        let original = r#"{"custom":{"number":1e400},"envSchema":{"extends":["base.json"],"overrides":{"VALUE":{"format":"integer","default":"5"}}}}"#;
+        let original = r#"{"x-custom":{"number":1e400},"envSchema":{"extends":["base.json"],"overrides":{"VALUE":{"format":"integer","default":"5"}}}}"#;
         std::fs::write(project.path().join("lpm.json"), original).unwrap();
         let fragment = r#"{"vars":{"VALUE":{"format":"integer","default":"4"}}}"#;
         std::fs::write(project.path().join("base.json"), fragment).unwrap();
@@ -1758,7 +1758,7 @@ mod tests {
         let packaged = packaged.unwrap();
         let fields: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
             serde_json::from_str(&packaged).unwrap();
-        assert_eq!(fields["custom"].get(), r#"{"number":1e400}"#);
+        assert_eq!(fields["x-custom"].get(), r#"{"number":1e400}"#);
         let schema: lpm_env::EnvSchema = serde_json::from_str(fields["envSchema"].get()).unwrap();
         assert_eq!(schema.vars["VALUE"].default.as_deref(), Some("5"));
         assert!(!fields["envSchema"].get().contains("extends"));

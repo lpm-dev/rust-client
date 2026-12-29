@@ -605,9 +605,17 @@ fn build_unattended_environment(
 }
 
 fn append_installed_pinned_runtimes(project_root: &Path, path_entries: &mut Vec<PathBuf>) {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_root)
-        .ok()
-        .flatten();
+    let config = match lpm_runner::lpm_json::read_lpm_json(project_root) {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(
+                project_root = %project_root.display(),
+                error = %error,
+                "failed to parse lpm.json while resolving pinned runtimes for cron job"
+            );
+            None
+        }
+    };
     let node_spec = config
         .as_ref()
         .and_then(|c| c.runtime.get("node"))

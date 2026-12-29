@@ -634,6 +634,9 @@ pub struct ScriptChildEnv {
     /// Unchanged outer project-injected env keys stripped for this child so
     /// task-cache fingerprinting ignores outer `.env` leakage too.
     pub outer_injected_keys_to_strip: Vec<String>,
+    /// Keys loaded from encrypted vault storage (`lpm env set`) that reach
+    /// this child process, regardless of project protection level.
+    pub vault_secret_keys: std::collections::BTreeSet<String>,
 }
 
 /// Load the validated final script environment for task-cache fingerprinting.
@@ -700,6 +703,8 @@ pub fn load_script_child_env_with_config_opts(
     } else {
         HashMap::new()
     };
+    let mut vault_secret_keys: std::collections::BTreeSet<String> =
+        loaded.layers.vault_values_map().into_keys().collect();
     let (public_vault_values, hidden_vault_values) = loaded
         .layers
         .partitioned_vault_values(&loaded.classification.hidden_keys);
@@ -738,6 +743,7 @@ pub fn load_script_child_env_with_config_opts(
         .filter(|key| dotenv::env_map_get(&final_vars, key).is_some())
         .cloned()
         .collect();
+    vault_secret_keys.retain(|key| dotenv::env_map_get(&final_vars, key).is_some());
     Ok(ScriptChildEnv {
         vars: final_vars,
         personal_overrides,
@@ -757,6 +763,7 @@ pub fn load_script_child_env_with_config_opts(
         pattern_set: loaded.classification.pattern_set,
         stripped_vault_keys,
         outer_injected_keys_to_strip,
+        vault_secret_keys,
     })
 }
 

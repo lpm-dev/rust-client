@@ -1,9 +1,11 @@
 use super::cache::{
     CompletedTaskCacheIdentity, TaskDependencyIdentity, WorkspaceCacheContract,
-    WorkspaceDependencyIdentities, is_task_cached_with_config,
+    WorkspaceDependencyIdentities, capture_pre_execution_outputs_for_task,
+    is_task_cached_with_config, record_uncached_outputs_for_task,
 };
 use super::format::{
-    TaskResult, TaskRunReport, format_run_failure_detail, format_workspace_member_scripts_header,
+    TaskCacheNotice, TaskResult, TaskRunReport, format_run_failure_detail,
+    format_workspace_member_scripts_header,
 };
 use super::parallel::{TaskStart, run_tasks_parallel};
 use super::runtime::{
@@ -441,12 +443,19 @@ fn load_workspace_member_task_config(
     member_dir: &Path,
     package_scripts: HashMap<String, String>,
 ) -> Result<WorkspaceMemberTaskConfig, LpmError> {
-    let member_lpm_config = lpm_runner::lpm_json::read_lpm_json(member_dir).map_err(|error| {
-        LpmError::Task(format!(
-            "failed to read {}: {error}",
-            member_dir.join("lpm.json").display()
-        ))
-    })?;
+    let member_lpm_config = match lpm_runner::lpm_json::read_lpm_json_detailed(member_dir) {
+        Ok(cfg) => cfg,
+        Err(
+            err @ (lpm_runner::lpm_json::ConfigReadError::UnknownKey { .. }
+            | lpm_runner::lpm_json::ConfigReadError::InvalidCacheEnv { .. }),
+        ) => return Err(err.into_lpm_error()),
+        Err(error) => {
+            return Err(LpmError::Task(format!(
+                "failed to read {}: {error}",
+                member_dir.join("lpm.json").display()
+            )));
+        }
+    };
     let lpm_config = if let Some(root_cfg) = root_lpm_config
         && !lpm_workspace::is_same_directory(&workspace.root, member_dir)
     {
@@ -825,10 +834,20 @@ fn resolve_workspace_dependency_identities(
                 let source_identity = source_identities
                     .entry(upstream_idx)
                     .or_insert_with(|| {
-                        CompletedTaskCacheIdentity::from_package_source(
+                        match CompletedTaskCacheIdentity::from_package_source(
                             &workspace_graph.members[upstream_idx].path,
-                        )
-                        .ok()
+                        ) {
+                            Ok(identity) => Some(identity),
+                            Err(error) => {
+                                tracing::warn!(
+                                    "could not capture source identity for workspace dependency '{}': {error}; disabling cache for dependent tasks",
+                                    lpm_common::sanitize_terminal_inline(
+                                        &workspace_graph.members[upstream_idx].name
+                                    )
+                                );
+                                None
+                            }
+                        }
                     })
                     .as_ref()
                     .map(Arc::clone);
@@ -939,11 +958,16 @@ pub async fn run_workspace(
     let levels = ws_graph
         .topological_levels()
         .map_err(|e| LpmError::Workspace(e.to_string()))?;
-    let workspace_concurrency = crate::workspace_concurrency_config::resolve_workspace_concurrency(
-        &workspace.root,
-        workspace_concurrency,
-    )?
-    .get();
+    let cli_workspace_concurrency = workspace_concurrency;
+    let (resolved_concurrency, concurrency_explicit) =
+        crate::workspace_concurrency_config::resolve_workspace_concurrency_with_explicit(
+            &workspace.root,
+            cli_workspace_concurrency,
+        )?;
+    let mut workspace_concurrency = resolved_concurrency.get();
+    if parallel && !concurrency_explicit {
+        workspace_concurrency = workspace_concurrency.max(2);
+    }
 
     let target_set = crate::workspace_select::select_workspace_target_set(
         &ws_graph,
@@ -1209,10 +1233,14 @@ pub async fn run_workspace(
     let stale_consumers: Arc<Mutex<HashSet<PathBuf>>> = Arc::default();
     let injected_copies: Arc<Mutex<super::sync_injected::RefreshReport>> = Arc::default();
     let mut failed_task_summaries: Vec<serde_json::Value> = Vec::new();
+    let mut untracked_outputs: Vec<String> = Vec::new();
+    let mut output_conflicts: Vec<serde_json::Value> = Vec::new();
+    let mut warnings: Vec<serde_json::Value> = Vec::new();
 
     if total > 0 {
-        let runnable_dag = (workspace_concurrency > 1)
-            .then(|| RunnableWorkspaceDag::from_graph(&ws_graph, &runnable_members));
+        let runnable_dag = (workspace_concurrency > 1).then(|| {
+            workspace_member_dag(&ws_graph, &member_task_plans, &runnable_members, parallel)
+        });
         if runnable_dag
             .as_ref()
             .is_none_or(RunnableWorkspaceDag::is_linear_chain)
@@ -1301,6 +1329,13 @@ pub async fn run_workspace(
                     refreshed || refresh_skipped,
                     env_mode,
                     extra_args,
+                );
+                collect_workspace_cache_notices(
+                    &ws_graph.members[idx].name,
+                    &report,
+                    &mut untracked_outputs,
+                    &mut output_conflicts,
+                    &mut warnings,
                 );
                 if report.is_successful() && refreshed {
                     succeeded.fetch_add(1, Ordering::Relaxed);
@@ -1421,6 +1456,13 @@ pub async fn run_workspace(
                         env_mode,
                         extra_args,
                     );
+                    collect_workspace_cache_notices(
+                        &ws_graph.members[idx].name,
+                        &report,
+                        &mut untracked_outputs,
+                        &mut output_conflicts,
+                        &mut warnings,
+                    );
                     if report.is_successful() && refreshed {
                         succeeded.fetch_add(1, Ordering::Relaxed);
                         true
@@ -1445,6 +1487,9 @@ pub async fn run_workspace(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         ),
+        untracked_outputs,
+        output_conflicts,
+        warnings,
     };
     finalize_workspace_run(summary, json_output, signals.check(), |json| {
         let rendered = serde_json::to_string_pretty(json).map_err(|error| {
@@ -1466,6 +1511,45 @@ struct WorkspaceRunSummary {
     elapsed: std::time::Duration,
     failed_tasks: Vec<serde_json::Value>,
     injected_copies: super::sync_injected::RefreshReport,
+    untracked_outputs: Vec<String>,
+    output_conflicts: Vec<serde_json::Value>,
+    warnings: Vec<serde_json::Value>,
+}
+
+fn collect_workspace_cache_notices(
+    member_name: &str,
+    report: &TaskRunReport,
+    untracked_outputs: &mut Vec<String>,
+    output_conflicts: &mut Vec<serde_json::Value>,
+    warnings: &mut Vec<serde_json::Value>,
+) {
+    for result in report.results() {
+        if !result.cache_notice.untracked_outputs.is_empty() {
+            untracked_outputs.extend(result.cache_notice.untracked_outputs.iter().cloned());
+            warnings.push(serde_json::json!({
+                "code": "untracked_outputs",
+                "package": member_name,
+                "task": result.name,
+                "paths": result.cache_notice.untracked_outputs,
+            }));
+        }
+        if let Some(reason) = &result.cache_notice.cache_miss_reason {
+            output_conflicts.push(serde_json::json!({
+                "package": member_name,
+                "task": result.name,
+                "cache_hit": false,
+                "cache_miss_reason": reason,
+                "conflict_outputs": result.cache_notice.conflict_outputs,
+            }));
+        }
+        for warning in &result.cache_notice.warnings {
+            let mut item = warning.clone();
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("package".to_string(), serde_json::json!(member_name));
+            }
+            warnings.push(item);
+        }
+    }
 }
 
 fn finalize_workspace_run(
@@ -1498,6 +1582,19 @@ fn finalize_workspace_run(
         }
         if !summary.injected_copies.is_empty() {
             json["injected_copies"] = summary.injected_copies.to_json();
+        }
+        if !summary.untracked_outputs.is_empty() {
+            summary.untracked_outputs.sort_unstable();
+            summary.untracked_outputs.dedup();
+            json["untracked_outputs"] = serde_json::json!(summary.untracked_outputs);
+        }
+        if !summary.output_conflicts.is_empty() {
+            json["cache_hit"] = serde_json::json!(false);
+            json["cache_miss_reason"] = serde_json::json!("output_conflict");
+            json["output_conflicts"] = serde_json::Value::Array(summary.output_conflicts);
+        }
+        if !summary.warnings.is_empty() {
+            json["warnings"] = serde_json::Value::Array(summary.warnings);
         }
         let stripped_env = lpm_common::child_env::stripped_inherited_env_names_for_policy(
             lpm_runner::shell::active_child_env_policy(),
@@ -1687,6 +1784,8 @@ fn run_workspace_package(
             Some(&member_task_config.package_scripts),
         )
     {
+        let pre_outputs =
+            capture_pre_execution_outputs_for_task(member_dir, &scripts[0], lpm_config);
         let start = std::time::Instant::now();
         let (success, exit_code, phase, failure_tail) = match run_task(
             member_dir,
@@ -1697,9 +1796,25 @@ fn run_workspace_package(
             bin_hint,
             lpm_config,
         ) {
-            Ok(()) => (true, None, None, None),
+            Ok(()) => {
+                record_uncached_outputs_for_task(
+                    member_dir,
+                    &scripts[0],
+                    lpm_config,
+                    &pre_outputs,
+                    None,
+                );
+                (true, None, None, None)
+            }
             Err(e @ LpmError::EnvNotFound(_)) => return Err(e),
             Err(e) => {
+                record_uncached_outputs_for_task(
+                    member_dir,
+                    &scripts[0],
+                    lpm_config,
+                    &pre_outputs,
+                    None,
+                );
                 let (code, phase) = super::format::task_failure(&e);
                 let tail = super::format::failure_tail_from_error(&e);
                 install_ui::detail_line(format_run_failure_detail(member_name, e));
@@ -1729,6 +1844,7 @@ fn run_workspace_package(
             failure_tail,
             rerun_command,
             rerun_argv,
+            cache_notice: TaskCacheNotice::default(),
         }]));
     }
 
@@ -1800,6 +1916,35 @@ fn run_workspace_package(
 /// through non-runnable intermediate members so a runnable member starts as
 /// soon as its own runnable ancestors finish without expanding transitive
 /// bridges into quadratic edge lists.
+fn workspace_member_dag(
+    ws_graph: &lpm_task::graph::WorkspaceGraph,
+    member_task_plans: &[Option<Arc<WorkspaceMemberTaskPlan>>],
+    runnable: &[bool],
+    parallel: bool,
+) -> RunnableWorkspaceDag {
+    if !parallel {
+        return RunnableWorkspaceDag::from_graph(ws_graph, runnable);
+    }
+    let edges: Vec<Vec<usize>> = member_task_plans
+        .iter()
+        .map(|plan| {
+            let Some(plan) = plan.as_ref() else {
+                return Vec::new();
+            };
+            let mut deps: Vec<usize> = plan
+                .direct_workspace_task_dependencies
+                .values()
+                .flatten()
+                .map(|dep| dep.member_idx)
+                .collect();
+            deps.sort_unstable();
+            deps.dedup();
+            deps
+        })
+        .collect();
+    RunnableWorkspaceDag::from_edges(&edges, runnable)
+}
+
 struct RunnableWorkspaceDag {
     runnable: Vec<bool>,
     remaining_deps: Vec<usize>,
@@ -2277,6 +2422,9 @@ mod tests {
                 elapsed: std::time::Duration::from_millis(42),
                 failed_tasks: Vec::new(),
                 injected_copies: super::super::sync_injected::RefreshReport::default(),
+                untracked_outputs: Vec::new(),
+                output_conflicts: Vec::new(),
+                warnings: Vec::new(),
             },
             true,
             Err(LpmError::ExitCode(130)),
@@ -2295,5 +2443,80 @@ mod tests {
         assert_eq!(json["packages"], 3);
         assert_eq!(json["succeeded"], 1);
         assert_eq!(json["duration_ms"], 42);
+    }
+
+    #[test]
+    fn parallel_workspace_dag_runs_dependent_members_concurrently_without_caret_task_dep() {
+        let ws_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("packages/lib")).unwrap();
+        std::fs::create_dir_all(ws_dir.path().join("packages/app")).unwrap();
+        std::fs::write(
+            ws_dir.path().join("package.json"),
+            r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.path().join("packages/lib/package.json"),
+            r#"{"name":"lib","version":"1.0.0","scripts":{"dev":"echo lib","build":"echo lib"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.path().join("packages/app/package.json"),
+            r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*"},"scripts":{"dev":"echo app","build":"echo app"}}"#,
+        )
+        .unwrap();
+
+        let workspace = lpm_workspace::discover_workspace(ws_dir.path())
+            .unwrap()
+            .unwrap();
+        let ws_graph = lpm_task::graph::WorkspaceGraph::from_workspace(&workspace);
+        let target_set: HashSet<usize> = (0..ws_graph.members.len()).collect();
+        let scripts_per_member: Vec<HashMap<String, String>> = workspace
+            .members
+            .iter()
+            .map(|m| m.package.scripts.clone())
+            .collect();
+
+        let dev_plans = build_workspace_task_schedule(
+            &workspace,
+            None,
+            &ws_graph,
+            scripts_per_member.clone(),
+            &target_set,
+            &["dev".to_string()],
+        )
+        .unwrap();
+        let runnable: Vec<bool> = dev_plans.iter().map(Option::is_some).collect();
+
+        let serial_dag = workspace_member_dag(&ws_graph, &dev_plans, &runnable, false);
+        assert!(
+            serial_dag.is_linear_chain(),
+            "without --parallel, app must still wait for lib"
+        );
+
+        let parallel_dag = workspace_member_dag(&ws_graph, &dev_plans, &runnable, true);
+        assert!(
+            !parallel_dag.is_linear_chain(),
+            "with --parallel and no ^dev dependency, lib and app must start concurrently"
+        );
+
+        let root_build_cfg: lpm_runner::lpm_json::LpmJsonConfig =
+            serde_json::from_str(r#"{"tasks":{"build":{"dependsOn":["^build"]}}}"#).unwrap();
+        let build_plans = build_workspace_task_schedule(
+            &workspace,
+            Some(&root_build_cfg),
+            &ws_graph,
+            scripts_per_member,
+            &target_set,
+            &["build".to_string()],
+        )
+        .unwrap();
+        let build_runnable: Vec<bool> = build_plans.iter().map(Option::is_some).collect();
+        let parallel_build_dag =
+            workspace_member_dag(&ws_graph, &build_plans, &build_runnable, true);
+        assert!(
+            parallel_build_dag.is_linear_chain(),
+            "with --parallel and explicit ^build dependency, app must still wait for lib"
+        );
     }
 }

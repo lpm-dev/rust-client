@@ -835,7 +835,9 @@ pub(super) fn resolve_start_options(
         });
     }
 
-    let Some(config) = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Proxy)? else {
+    let Some(config) =
+        lpm_json::read_lpm_json_preserving_typed_errors(project_dir, LpmError::Proxy)?
+    else {
         return Ok(lpm_proxy::ProxyDaemonOptions::default());
     };
     Ok(start_options_from_config(&config))

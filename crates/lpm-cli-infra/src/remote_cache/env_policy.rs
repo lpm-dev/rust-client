@@ -2,10 +2,29 @@
 
 use super::*;
 
+#[cfg(test)]
 pub(super) fn upload_block_reason(
     policy: &lpm_runner::lpm_json::RemoteCacheEnvConfig,
     env_vars: &HashMap<String, String>,
     inherited_env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    stdout: &str,
+    stderr: &str,
+) -> Option<String> {
+    upload_block_reason_with_secrets(
+        policy,
+        env_vars,
+        inherited_env,
+        &std::collections::HashSet::new(),
+        stdout,
+        stderr,
+    )
+}
+
+pub(super) fn upload_block_reason_with_secrets(
+    policy: &lpm_runner::lpm_json::RemoteCacheEnvConfig,
+    env_vars: &HashMap<String, String>,
+    inherited_env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    declared_secrets: &std::collections::HashSet<String>,
     stdout: &str,
     stderr: &str,
 ) -> Option<String> {
@@ -20,7 +39,23 @@ pub(super) fn upload_block_reason(
                 .map(|(name, value)| (name.as_encoded_bytes(), value.as_encoded_bytes())),
         );
     for (name, value) in entries {
-        if !env_name_blocks_upload(policy, name) {
+        let is_declared_secret = !declared_secrets.is_empty()
+            && std::str::from_utf8(name).is_ok_and(|utf8| {
+                #[cfg(windows)]
+                {
+                    declared_secrets
+                        .iter()
+                        .any(|secret| secret.eq_ignore_ascii_case(utf8))
+                }
+                #[cfg(not(windows))]
+                {
+                    declared_secrets.contains(utf8)
+                }
+            });
+        let blocked_by_name = env_name_blocks_upload(policy, name);
+        let blocked_by_declaration =
+            is_declared_secret && declared_secret_blocks_upload(policy, name);
+        if !blocked_by_name && !blocked_by_declaration {
             continue;
         }
         let name = String::from_utf8_lossy(name);
@@ -28,6 +63,12 @@ pub(super) fn upload_block_reason(
         if value.len() >= 8 && (output_contains(stdout, value) || output_contains(stderr, value)) {
             return Some(format!(
                 "remote cache upload skipped because task output contains the value of {name}"
+            ));
+        }
+
+        if blocked_by_declaration && !blocked_by_name {
+            return Some(format!(
+                "remote cache upload skipped because loaded env var {name} is a declared or stored secret"
             ));
         }
 
@@ -43,10 +84,31 @@ pub(super) fn output_contains(output: &str, value: &[u8]) -> bool {
     std::str::from_utf8(value).is_ok_and(|value| output.contains(value))
 }
 
+fn declared_secret_blocks_upload(
+    policy: &lpm_runner::lpm_json::RemoteCacheEnvConfig,
+    name: &[u8],
+) -> bool {
+    if let Some(root) = policy.root_policy.as_deref()
+        && declared_secret_blocks_upload(root, name)
+    {
+        return true;
+    }
+    !policy.allow_secrets
+        && !policy
+            .include
+            .iter()
+            .any(|pattern| pattern_matches(name, pattern))
+}
+
 pub(super) fn env_name_blocks_upload(
     policy: &lpm_runner::lpm_json::RemoteCacheEnvConfig,
     name: &[u8],
 ) -> bool {
+    if let Some(root) = policy.root_policy.as_deref()
+        && env_name_blocks_upload(root, name)
+    {
+        return true;
+    }
     if policy
         .exclude
         .iter()
@@ -61,15 +123,23 @@ pub(super) fn env_name_blocks_upload(
     {
         return false;
     }
-    !policy.allow_secrets && default_secret_pattern(name) && !names_a_location(name)
+    !policy.allow_secrets
+        && default_secret_pattern(name)
+        && !names_a_location(name)
+        && !is_non_secret_lpm_toggle(name)
 }
 
-/// A name such as `POSTGRES_PASSWORD_FILE` or `TOKEN_CACHE_DIR` holds where a
-/// secret is kept, not the secret. A task that reads the file could embed it
-/// as any task can read any file, so the variable itself leaks nothing.
+fn is_non_secret_lpm_toggle(name: &[u8]) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.starts_with(b"LPM_DISABLE_") || upper.starts_with(b"LPM_FORCE_")
+}
+
+/// A name such as `POSTGRES_PASSWORD_FILE`, `TOKEN_CACHE_DIR`, or
+/// `SSH_AUTH_SOCK` holds where a secret or agent socket is kept, not the
+/// secret itself.
 pub(super) fn names_a_location(name: &[u8]) -> bool {
     let upper = name.to_ascii_uppercase();
-    [b"_FILE".as_slice(), b"_PATH", b"_DIR"]
+    [b"_FILE".as_slice(), b"_PATH", b"_DIR", b"_SOCK"]
         .iter()
         .any(|suffix| upper.ends_with(suffix))
 }
@@ -78,13 +148,19 @@ pub(super) fn default_secret_pattern(name: &[u8]) -> bool {
     let upper = name.to_ascii_uppercase();
     let contains = |part: &[u8]| upper.windows(part.len()).any(|window| window == part);
     upper == b"DATABASE_URL"
+        || upper == b"PASS"
+        || upper == b"AUTH"
         || contains(b"TOKEN")
         || contains(b"SECRET")
         || contains(b"PASSWORD")
         || contains(b"PASSWD")
         || contains(b"PRIVATE_KEY")
         || contains(b"API_KEY")
+        || contains(b"_PASS_")
+        || contains(b"_AUTH_")
         || upper.ends_with(b"_KEY")
+        || upper.ends_with(b"_PASS")
+        || upper.ends_with(b"_AUTH")
 }
 
 /// Case-insensitive `*` glob over the bytes of an environment name.
@@ -271,5 +347,125 @@ mod tests {
         };
 
         assert!(env_name_blocks_upload(&policy, b"PUBLIC_API_KEY"));
+    }
+
+    #[test]
+    fn upload_is_blocked_for_pass_and_auth_secret_names_without_false_positives() {
+        let policy = lpm_runner::lpm_json::RemoteCacheEnvConfig::default();
+        for secret in [
+            "DB_PASS",
+            "SENTRY_AUTH",
+            "BASIC_AUTH_HEADER",
+            "SMTP_PASS_V2",
+        ] {
+            let env = HashMap::from([(secret.to_string(), "super-secret-value".to_string())]);
+            assert!(
+                upload_block_reason(&policy, &env, &HashMap::new(), "", "").is_some(),
+                "{secret} must block remote cache upload"
+            );
+        }
+        for benign in [
+            "BYPASS",
+            "COMPASS",
+            "AUTHOR",
+            "DB_PASS_FILE",
+            "SSH_AUTH_SOCK",
+            "LPM_DISABLE_HOST_CLI_AUTH",
+            "LPM_FORCE_FILE_AUTH",
+        ] {
+            let env = HashMap::from([(benign.to_string(), "harmless-value".to_string())]);
+            assert_eq!(
+                upload_block_reason(&policy, &env, &HashMap::new(), "", ""),
+                None,
+                "{benign} must not be falsely treated as a secret"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_is_blocked_for_declared_or_stored_secret_with_ordinary_name() {
+        let policy = lpm_runner::lpm_json::RemoteCacheEnvConfig::default();
+        let env = HashMap::from([(
+            "STRIPE_LIVE".to_string(),
+            "MARKERsecret-0123456789".to_string(),
+        )]);
+        let declared = std::collections::HashSet::from(["STRIPE_LIVE".to_string()]);
+
+        let reason = upload_block_reason_with_secrets(
+            &policy,
+            &env,
+            &HashMap::new(),
+            &declared,
+            "connecting with MARKERsecret-0123456789",
+            "",
+        )
+        .expect("declared secret in stdout must block remote upload");
+        assert!(reason.contains("upload skipped"), "{reason}");
+        assert!(reason.contains("STRIPE_LIVE"), "{reason}");
+
+        let quiet_reason =
+            upload_block_reason_with_secrets(&policy, &env, &HashMap::new(), &declared, "", "")
+                .expect("declared or stored secret must block remote upload even if not printed");
+        assert!(quiet_reason.contains("upload skipped"), "{quiet_reason}");
+        assert!(quiet_reason.contains("STRIPE_LIVE"), "{quiet_reason}");
+    }
+
+    #[test]
+    fn member_env_include_cannot_unblock_secret_blocked_by_workspace_root_policy() {
+        let root_policy = lpm_runner::lpm_json::RemoteCacheEnvConfig {
+            include: vec!["PUBLIC_*".into()],
+            exclude: vec![],
+            allow_secrets: false,
+            root_policy: None,
+        };
+        let member_policy = lpm_runner::lpm_json::RemoteCacheEnvConfig {
+            include: vec!["*".into()],
+            exclude: vec![],
+            allow_secrets: false,
+            root_policy: Some(Box::new(root_policy)),
+        };
+
+        let secret_like = HashMap::from([("STRIPE_SECRET_KEY".to_string(), "sk_live_123".into())]);
+        assert!(
+            upload_block_reason_with_secrets(
+                &member_policy,
+                &secret_like,
+                &HashMap::new(),
+                &std::collections::HashSet::new(),
+                "",
+                "",
+            )
+            .is_some(),
+            "member env.include must not unblock a secret-like var blocked by workspace root policy"
+        );
+
+        let declared_env = HashMap::from([("CUSTOM_BILLING".to_string(), "super-secret".into())]);
+        let declared = std::collections::HashSet::from(["CUSTOM_BILLING".to_string()]);
+        assert!(
+            upload_block_reason_with_secrets(
+                &member_policy,
+                &declared_env,
+                &HashMap::new(),
+                &declared,
+                "",
+                "",
+            )
+            .is_some(),
+            "member env.include must not unblock a declared secret blocked by workspace root policy"
+        );
+
+        let public_env = HashMap::from([("PUBLIC_API_KEY".to_string(), "pk_123".into())]);
+        assert_eq!(
+            upload_block_reason_with_secrets(
+                &member_policy,
+                &public_env,
+                &HashMap::new(),
+                &std::collections::HashSet::new(),
+                "",
+                "",
+            ),
+            None,
+            "var allowed by both workspace root and member policy must still upload"
+        );
     }
 }

@@ -253,6 +253,8 @@ struct VerifiedOutput {
     size: u64,
     mode: u32,
     original_mtime: SystemTime,
+    owned_stamp: Option<owned::OwnedFileStamp>,
+    owned_identity: Option<owned::OwnedFileIdentity>,
     #[cfg(unix)]
     original_ctime: (i64, i64),
     archived_retime: Option<SystemTime>,
@@ -315,13 +317,46 @@ pub(super) fn validate_entry_manifest_if_present(
     Ok(())
 }
 
+pub(super) enum FastNoopAttempt {
+    Resolved(restore::ApplyOutcome),
+    Fallback {
+        sidecar_hashes: Option<std::collections::BTreeMap<PathBuf, [u8; 32]>>,
+        expected_archive: Option<(u64, [u8; 32])>,
+    },
+}
+
+fn manifest_sidecar_fallback(
+    manifest: OutputManifest,
+    include_hashes: bool,
+    archive_already_verified: bool,
+) -> FastNoopAttempt {
+    if !include_hashes {
+        return FastNoopAttempt::Fallback {
+            sidecar_hashes: None,
+            expected_archive: None,
+        };
+    }
+    let expected_archive =
+        (!archive_already_verified).then_some((manifest.archive_size, manifest.archive_blake3));
+    let hashes = manifest
+        .entries
+        .into_iter()
+        .map(|entry| (entry.relative, entry.blake3))
+        .collect();
+    FastNoopAttempt::Fallback {
+        sidecar_hashes: Some(hashes),
+        expected_archive,
+    }
+}
+
 /// Attempts to satisfy a local restore without decompressing `outputs.tar.zst`
 /// or creating a staging directory when every declared output on disk already
 /// matches the cached archive's manifest.
 ///
-/// Returns `Ok(None)` whenever anything does not match (or cannot be verified
-/// via the manifest), leaving `archive` rewound so the caller falls back to the
-/// full transactional staging restore.
+/// Returns `FastNoopAttempt::Fallback` whenever anything does not match (or
+/// cannot be verified via the manifest), leaving `archive` rewound so the
+/// caller falls back to the full transactional staging restore while reusing
+/// validated sidecar digests without re-hashing staged files.
 #[expect(
     clippy::too_many_arguments,
     reason = "internal fast-path helper matching restore_cache_locked_if context"
@@ -334,12 +369,20 @@ pub(super) fn try_fast_noop_restore(
     expected_count: usize,
     project: &OpenProject,
     output_globs: &[String],
+    empty_dirs: &[PathBuf],
+    owned_manifest: Option<&owned::OwnedOutputsManifest>,
+    sibling_owned: &owned::LazySiblingOwned<'_>,
+    track_owned: bool,
     validate: impl FnOnce() -> Result<bool, LpmError>,
-) -> Result<Option<bool>, LpmError> {
+) -> Result<FastNoopAttempt, LpmError> {
+    let fallback_none = || FastNoopAttempt::Fallback {
+        sidecar_hashes: None,
+        expected_archive: None,
+    };
     #[cfg(test)]
     if restore::has_active_restore_test_hooks(&entry.path.join(OUTPUTS_ARCHIVE_NAME), &project.path)
     {
-        return Ok(None);
+        return Ok(fallback_none());
     }
 
     // Any missing, non-regular, or unreadable sidecar falls back cleanly to the
@@ -347,7 +390,7 @@ pub(super) fn try_fast_noop_restore(
     let Ok(Some(manifest_file)) =
         open_cache_entry_file(entry, OUTPUTS_MANIFEST_NAME, "task cache output manifest")
     else {
-        return Ok(None);
+        return Ok(fallback_none());
     };
     let manifest_path = entry.path.join(OUTPUTS_MANIFEST_NAME);
     let Ok((manifest_bytes, _)) = lpm_common::read_file_capped_from_open_file(
@@ -355,26 +398,26 @@ pub(super) fn try_fast_noop_restore(
         &manifest_path,
         MAX_MANIFEST_BYTES,
     ) else {
-        return Ok(None);
+        return Ok(fallback_none());
     };
     let Some(manifest) = OutputManifest::decode(&manifest_bytes) else {
-        return Ok(None);
+        return Ok(fallback_none());
     };
     if manifest.cache_key != entry_key || manifest.entries.len() != expected_count {
-        return Ok(None);
+        return Ok(fallback_none());
     }
 
     let Ok(archive_meta) = archive.metadata() else {
-        return Ok(None);
+        return Ok(fallback_none());
     };
     if archive_meta.len() != manifest.archive_size {
-        return Ok(None);
+        return Ok(fallback_none());
     }
 
     // If an interrupted restore left a recovery record, defer to the full path
     // so `recover_interrupted_restore` completes before verifying outputs.
     if restore::has_pending_restore_registration(root, &project.path)? {
-        return Ok(None);
+        return Ok(fallback_none());
     }
 
     let mut short_named = ShortNamedDirectories::default();
@@ -383,16 +426,16 @@ pub(super) fn try_fast_noop_restore(
     let mut total_manifest_bytes: u64 = 0;
     for item in &manifest.entries {
         if item.relative.components().count() > MAX_MANIFEST_PATH_DEPTH {
-            return Ok(None);
+            return Ok(fallback_none());
         }
         if validate_archive_path(&item.relative, "task cache archive").is_err() {
-            return Ok(None);
+            return Ok(fallback_none());
         }
         let Ok(normalized) = normalize_archive_path(&item.relative, "task cache archive") else {
-            return Ok(None);
+            return Ok(fallback_none());
         };
         if normalized != item.relative {
-            return Ok(None);
+            return Ok(fallback_none());
         }
         if check_archive_size_limits(
             item.size,
@@ -402,18 +445,18 @@ pub(super) fn try_fast_noop_restore(
         )
         .is_err()
         {
-            return Ok(None);
+            return Ok(fallback_none());
         }
         if let Some(prev) = previous_path
             && prev >= item.relative.as_path()
         {
-            return Ok(None);
+            return Ok(fallback_none());
         }
         previous_path = Some(&item.relative);
         if short_named.reaches_withheld(&project.path, &item.relative)
             || git_directories.contain(&project.path, &item.relative)
         {
-            return Ok(None);
+            return Ok(fallback_none());
         }
     }
 
@@ -421,12 +464,67 @@ pub(super) fn try_fast_noop_restore(
     let stored_outputs = collect_output_files(&project.path, output_globs)?;
     verify_open_directory_path(&project.dir, &project.path, "task cache project directory")?;
 
-    if stored_outputs.len() != manifest.entries.len() {
-        return Ok(None);
-    }
-    for (stored, expected) in stored_outputs.iter().zip(&manifest.entries) {
-        if stored != &expected.relative {
-            return Ok(None);
+    let untracked_outputs: Vec<String> = if let Some(owned) = owned_manifest {
+        let stored_set: HashSet<&Path> = stored_outputs.iter().map(PathBuf::as_path).collect();
+        if !manifest
+            .entries
+            .iter()
+            .all(|e| stored_set.contains(e.relative.as_path()))
+        {
+            return Ok(manifest_sidecar_fallback(manifest, track_owned, false));
+        }
+        let manifest_set: HashSet<&Path> = manifest
+            .entries
+            .iter()
+            .map(|e| e.relative.as_path())
+            .collect();
+        let mut untracked = Vec::new();
+        for extra in &stored_outputs {
+            if manifest_set.contains(extra.as_path()) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(project.path.join(extra))
+                && !lpm_common::is_symlink_or_junction(&meta)
+                && let Some(disk_stamp) = owned::OwnedFileStamp::from_metadata(&meta)
+            {
+                if owned.entries.get(extra) == Some(&disk_stamp) {
+                    return Ok(manifest_sidecar_fallback(manifest, track_owned, false));
+                }
+                if !sibling_owned.contains_live_stamp(extra, disk_stamp) {
+                    untracked.push(owned::path_display_slash(extra));
+                }
+            } else {
+                untracked.push(owned::path_display_slash(extra));
+            }
+        }
+        untracked.sort_unstable();
+        untracked
+    } else {
+        if stored_outputs.len() != manifest.entries.len() {
+            return Ok(manifest_sidecar_fallback(manifest, track_owned, false));
+        }
+        for (stored, expected) in stored_outputs.iter().zip(&manifest.entries) {
+            if stored != &expected.relative {
+                return Ok(manifest_sidecar_fallback(manifest, track_owned, false));
+            }
+        }
+        Vec::new()
+    };
+
+    for dir in empty_dirs {
+        match std::fs::symlink_metadata(project.path.join(dir)) {
+            Ok(meta) if !lpm_common::is_symlink_or_junction(&meta) && meta.is_dir() => {}
+            Ok(_) => {
+                if owned_manifest.is_some() {
+                    return Ok(FastNoopAttempt::Resolved(restore::ApplyOutcome::Conflict(
+                        vec![dir.clone()],
+                    )));
+                }
+                return Ok(manifest_sidecar_fallback(manifest, track_owned, false));
+            }
+            Err(_) => {
+                return Ok(manifest_sidecar_fallback(manifest, track_owned, false));
+            }
         }
     }
 
@@ -466,14 +564,16 @@ pub(super) fn try_fast_noop_restore(
     };
 
     if aborted.load(Ordering::Relaxed) {
-        return Ok(None);
+        return Ok(manifest_sidecar_fallback(manifest, track_owned, false));
     }
 
     let mut verified_outputs: Vec<VerifiedOutput> = Vec::with_capacity(outcomes.len());
     for outcome in outcomes {
         match outcome {
             OutputVerification::Matched(verified) => verified_outputs.push(verified),
-            OutputVerification::Mismatch => return Ok(None),
+            OutputVerification::Mismatch => {
+                return Ok(manifest_sidecar_fallback(manifest, track_owned, false));
+            }
         }
     }
 
@@ -481,8 +581,20 @@ pub(super) fn try_fast_noop_restore(
     // cold/stale restores never waste I/O hashing the archive twice.
     if !verify_archive_matches_manifest(archive, &manifest)? {
         archive.rewind()?;
-        return Ok(None);
+        return Ok(fallback_none());
     }
+
+    let mut precomputed_stamps = if owned_manifest.is_some() {
+        let mut stamps = HashMap::with_capacity(verified_outputs.len());
+        for verified in &verified_outputs {
+            if let Some(stamp) = verified.owned_stamp {
+                stamps.insert(verified.relative.clone(), (stamp, verified.owned_identity));
+            }
+        }
+        Some(stamps)
+    } else {
+        None
+    };
 
     // Re-verify every matched output's live path, identity, and metadata
     // before committing or retiming so concurrent replacement during hashing
@@ -509,14 +621,14 @@ pub(super) fn try_fast_noop_restore(
             .all(|verified| reverify_exact_output(&project.dir, verified))
     };
     if !exact_ok {
-        return Ok(None);
+        return Ok(manifest_sidecar_fallback(manifest, track_owned, true));
     }
 
     let mut applied_retimes: Vec<AppliedRetime> = Vec::with_capacity(retime_outputs.len());
     for verified in retime_outputs {
         let Some(retimed) = reverify_and_apply_retime(&project.dir, verified) else {
             rollback_retimes(&project.dir, &applied_retimes)?;
-            return Ok(None);
+            return Ok(manifest_sidecar_fallback(manifest, track_owned, true));
         };
         applied_retimes.push(retimed);
     }
@@ -525,14 +637,29 @@ pub(super) fn try_fast_noop_restore(
         .is_err()
     {
         rollback_retimes(&project.dir, &applied_retimes)?;
-        return Ok(None);
+        return Ok(manifest_sidecar_fallback(manifest, track_owned, true));
     }
 
+    if !applied_retimes.is_empty() {
+        precomputed_stamps = None;
+    }
+
+    let mut restored_files = Vec::with_capacity(manifest.entries.len());
+    let mut restored_hashes = std::collections::BTreeMap::new();
+    for entry in manifest.entries {
+        restored_hashes.insert(entry.relative.clone(), entry.blake3);
+        restored_files.push(entry.relative);
+    }
     match validate() {
         Ok(true) => {
             #[cfg(test)]
             FAST_NOOP_RESTORES.with(|count| count.set(count.get() + 1));
-            Ok(Some(true))
+            Ok(FastNoopAttempt::Resolved(restore::ApplyOutcome::Applied {
+                restored_files,
+                restored_hashes,
+                untracked_outputs,
+                precomputed_stamps,
+            }))
         }
         Ok(false) => {
             if let Err(rollback_error) = rollback_retimes(&project.dir, &applied_retimes) {
@@ -540,7 +667,7 @@ pub(super) fn try_fast_noop_restore(
                     "failed to roll back task output timestamps after declined validation: {rollback_error}"
                 );
             }
-            Ok(Some(false))
+            Ok(FastNoopAttempt::Resolved(restore::ApplyOutcome::Declined))
         }
         Err(error) => {
             if let Err(rollback_error) = rollback_retimes(&project.dir, &applied_retimes) {
@@ -834,6 +961,8 @@ fn verify_existing_project_output(
         size: expected.size,
         mode: expected.mode,
         original_mtime,
+        owned_stamp: owned::OwnedFileStamp::from_metadata(&metadata),
+        owned_identity: owned::OwnedFileIdentity::from_open_file_and_metadata(&file, &metadata),
         #[cfg(unix)]
         original_ctime,
         archived_retime,

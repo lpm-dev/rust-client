@@ -701,8 +701,10 @@ pub(super) fn resolve_env_name_only(
     env_input: Option<&str>,
     project_dir: &std::path::Path,
 ) -> Result<Option<String>, LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json(project_dir)
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let config = lpm_runner::lpm_json::read_lpm_json_preserving_typed_errors(
+        project_dir,
+        lpm_runner::dotenv::vault_error(LpmError::Env),
+    )?;
     let empty = std::collections::HashMap::new();
     match env_input {
         Some(input) => {
@@ -724,8 +726,10 @@ pub(super) fn resolve_env_from_flag(
     env_input: Option<&str>,
     project_dir: &std::path::Path,
 ) -> Result<(Option<String>, Option<lpm_runner::lpm_json::LpmJsonConfig>), LpmError> {
-    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract(project_dir)
-        .map_err(lpm_runner::dotenv::vault_error(LpmError::Env))?;
+    let config = lpm_runner::lpm_json::read_lpm_json_with_workspace_env_contract_typed(project_dir)
+        .map_err(|err| {
+            err.into_lpm_error_with_read_fallback(lpm_runner::dotenv::vault_error(LpmError::Env))
+        })?;
     let empty = std::collections::HashMap::new();
     match env_input {
         Some(input) => {

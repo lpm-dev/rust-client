@@ -46,6 +46,126 @@ pub fn sanitize_terminal_multiline(input: &str) -> Cow<'_, str> {
     sanitize_terminal(input, WhitespacePolicy::Multiline)
 }
 
+#[derive(Clone, Copy)]
+enum TaskOutputMode {
+    LiveLine,
+    PrefixedLine,
+    MultilineBlock,
+}
+
+const MAX_SGR_PARAM_BYTES: usize = 64;
+
+fn try_parse_safe_sgr(rest: &str) -> Option<&str> {
+    let bytes = rest.as_bytes();
+    if bytes.len() < 3 || bytes[0] != 0x1b || bytes[1] != b'[' {
+        return None;
+    }
+    let mut i = 2;
+    let limit = bytes.len().min(2 + MAX_SGR_PARAM_BYTES);
+    while i < limit && matches!(bytes[i], b'0'..=b'9' | b';' | b':') {
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'm' {
+        Some(&rest[..=i])
+    } else {
+        None
+    }
+}
+
+fn is_sgr_reset(seq: &str) -> bool {
+    seq == "\x1b[0m" || seq == "\x1b[m"
+}
+
+fn sanitize_task_output(input: &str, mode: TaskOutputMode, preserve_sgr: bool) -> Cow<'_, str> {
+    let trimmed = match mode {
+        TaskOutputMode::LiveLine | TaskOutputMode::PrefixedLine => {
+            input.strip_suffix('\r').unwrap_or(input)
+        }
+        TaskOutputMode::MultilineBlock => input,
+    };
+    let mut output: Option<String> = None;
+    let mut escapes = EscapeMachine::default();
+    let mut emitted_sgr = false;
+    let mut last_sgr_was_reset = true;
+    let mut chars = trimmed.char_indices().peekable();
+
+    while let Some((index, ch)) = chars.next() {
+        if preserve_sgr
+            && matches!(escapes.state, State::Ground)
+            && ch == '\u{001b}'
+            && let Some(sgr) = try_parse_safe_sgr(&trimmed[index..])
+        {
+            emitted_sgr = true;
+            last_sgr_was_reset = is_sgr_reset(sgr);
+            if let Some(out) = output.as_mut() {
+                out.push_str(sgr);
+            }
+            let end = index + sgr.len();
+            while chars.peek().is_some_and(|&(next_idx, _)| next_idx < end) {
+                chars.next();
+            }
+            continue;
+        }
+
+        match escapes.step(ch) {
+            Step::Text(ch) => {
+                let next = chars.peek().map(|(_, c)| *c);
+                match (mode, ch) {
+                    (_, '\t') => push_if_owned(&mut output, ch),
+                    (TaskOutputMode::MultilineBlock, '\n') => push_if_owned(&mut output, ch),
+                    (TaskOutputMode::MultilineBlock, '\r') if next == Some('\n') => {
+                        mark_changed(&mut output, trimmed, index);
+                    }
+                    _ if is_terminal_control(ch) => {
+                        let out = mark_changed(&mut output, trimmed, index);
+                        out.push('?');
+                    }
+                    _ => push_if_owned(&mut output, ch),
+                }
+            }
+            Step::Recovered(ch) => {
+                let out = output
+                    .as_mut()
+                    .expect("an escape sequence initializes output");
+                let next = chars.peek().map(|(_, c)| *c);
+                match (mode, ch) {
+                    (_, '\t') => out.push(ch),
+                    (TaskOutputMode::MultilineBlock, '\n') => out.push(ch),
+                    (TaskOutputMode::MultilineBlock, '\r') if next == Some('\n') => {}
+                    _ if is_terminal_control(ch) => out.push('?'),
+                    _ => out.push(ch),
+                }
+            }
+            Step::Sequence => {
+                mark_changed(&mut output, trimmed, index);
+            }
+        }
+    }
+
+    let needs_reset = preserve_sgr && emitted_sgr && !last_sgr_was_reset;
+    if needs_reset {
+        let out = output.get_or_insert_with(|| trimmed.to_owned());
+        out.push_str("\x1b[0m");
+    }
+
+    match output {
+        Some(output) => Cow::Owned(output),
+        None => Cow::Borrowed(trimmed),
+    }
+}
+
+pub fn sanitize_task_output_line(input: &str, preserve_sgr: bool) -> Cow<'_, str> {
+    sanitize_task_output(input, TaskOutputMode::LiveLine, preserve_sgr)
+}
+
+pub fn sanitize_prefixed_task_output_line(input: &str, preserve_sgr: bool) -> Cow<'_, str> {
+    sanitize_task_output(input, TaskOutputMode::PrefixedLine, preserve_sgr)
+}
+
+pub fn sanitize_task_output_block(input: &str, preserve_sgr: bool) -> Cow<'_, str> {
+    sanitize_task_output(input, TaskOutputMode::MultilineBlock, preserve_sgr)
+}
+
 /// Sanitizes an untrusted inline terminal field.
 ///
 /// Prefer [`sanitize_terminal_inline`] in new code; this name remains as a
@@ -684,5 +804,37 @@ mod server_text_tests {
     fn server_text_trims_and_collapses_whitespace() {
         assert_eq!(sanitize_server_text("  a \t\t b  ", 50), "a b");
         assert_eq!(sanitize_server_text("", 50), "");
+    }
+
+    #[test]
+    fn task_output_sanitizers_preserve_tabs_and_safe_sgr_while_blocking_unsafe_escapes() {
+        let sgr_and_tabs = "\x1b[1;38;5;208mwarn\x1b[0m\tcol2";
+        assert_eq!(sanitize_task_output_line(sgr_and_tabs, true), sgr_and_tabs);
+        assert_eq!(sanitize_task_output_line(sgr_and_tabs, false), "warn\tcol2");
+
+        let block = "\x1b[31merr\x1b[0m\r\n\tline2\rprogress\x1b]0;pwn\x07\x1b[2J\x1b[?25l\u{202e}";
+        assert_eq!(
+            sanitize_task_output_block(block, true),
+            "\x1b[31merr\x1b[0m\n\tline2?progress?"
+        );
+        assert_eq!(
+            sanitize_task_output_block(block, false),
+            "err\n\tline2?progress?"
+        );
+
+        assert_eq!(
+            sanitize_task_output_line("\x1b[31munclosed", true),
+            "\x1b[31munclosed\x1b[0m"
+        );
+        assert_eq!(sanitize_task_output_line("a\rb", true), "a?b");
+
+        let oversized_sgr = format!("\x1b[{}mhi", "1;".repeat(40));
+        assert_eq!(sanitize_task_output_line(&oversized_sgr, true), "hi");
+
+        assert_eq!(
+            sanitize_prefixed_task_output_line("\x1b[33myellow\ttext\r", true),
+            "\x1b[33myellow\ttext\x1b[0m"
+        );
+        assert_eq!(sanitize_prefixed_task_output_line("a\rb", true), "a?b");
     }
 }

@@ -1244,7 +1244,7 @@ pub fn spawn_shell_tee_with_reserved_stdout(
             },
             |stdout| {
                 drain_captured_stream_with_masker_until(stdout, stdout_masker, |line| {
-                    let sanitized = sanitize_terminal_inline(line);
+                    let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
                     if reserve_stdout {
                         let _ = std::io::Write::write_fmt(
                             &mut std::io::stderr().lock(),
@@ -1272,7 +1272,7 @@ pub fn spawn_shell_tee_with_reserved_stdout(
     let stderr_handle = std::thread::spawn(move || -> String {
         child_stderr.map_or_else(String::new, |stderr| {
             drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
-                let sanitized = sanitize_terminal_inline(line);
+                let sanitized = sanitize_live_task_line(line, lpm_common::color::enabled());
                 let _ = std::io::Write::write_fmt(
                     &mut std::io::stderr().lock(),
                     format_args!("{sanitized}\n"),
@@ -1409,6 +1409,14 @@ fn wait_with_passive_session(
     status
 }
 
+fn sanitize_live_task_line(line: &str, preserve_sgr: bool) -> std::borrow::Cow<'_, str> {
+    lpm_common::sanitize_task_output_line(line, preserve_sgr)
+}
+
+fn sanitize_prefixed_task_line(line: &str, preserve_sgr: bool) -> std::borrow::Cow<'_, str> {
+    lpm_common::sanitize_prefixed_task_output_line(line, preserve_sgr)
+}
+
 fn styled_output_prefix(prefix: &str, color: &str) -> String {
     if lpm_common::color::enabled() {
         format!("\x1b[{color}m[{}]\x1b[0m", sanitize_terminal_inline(prefix))
@@ -1423,8 +1431,15 @@ pub fn print_prefixed_output(output: &str, prefix: &str, color: &str) {
     let prefix = styled_output_prefix(prefix, color);
     let masked = lpm_common::secret_mask::mask_active_str(output);
     let mut stderr = std::io::stderr().lock();
+    let preserve_sgr = lpm_common::color::enabled();
     for line in masked.lines() {
-        if writeln!(stderr, "{prefix} {}", sanitize_terminal_inline(line)).is_err() {
+        if writeln!(
+            stderr,
+            "{prefix} {}",
+            sanitize_prefixed_task_line(line, preserve_sgr)
+        )
+        .is_err()
+        {
             break;
         }
     }
@@ -1462,7 +1477,7 @@ pub fn spawn_shell_prefixed(
         child_stdout.map_or_else(String::new, |stdout| {
             drain_captured_stream_with_masker(stdout, stdout_masker, |line| {
                 use std::io::Write as _;
-                let safe_line = sanitize_terminal_inline(line);
+                let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
                 let _ = writeln!(std::io::stderr().lock(), "{prefix_out} {safe_line}");
             })
         })
@@ -1474,7 +1489,7 @@ pub fn spawn_shell_prefixed(
         child_stderr.map_or_else(String::new, |stderr| {
             drain_captured_stream_with_masker(stderr, stderr_masker, |line| {
                 use std::io::Write as _;
-                let safe_line = sanitize_terminal_inline(line);
+                let safe_line = sanitize_prefixed_task_line(line, lpm_common::color::enabled());
                 let _ = writeln!(std::io::stderr().lock(), "{prefix_err} {safe_line}");
             })
         })
@@ -3951,5 +3966,30 @@ mod tests {
                 .any(|(k, _)| k == std::ffi::OsStr::new(KEY)),
             "case-sensitive env stripping should not trigger on uppercased NPM_LIFECYCLE_EVENT"
         );
+    }
+
+    #[test]
+    fn live_and_prefixed_task_output_preserve_tabs_and_safe_sgr_while_stripping_unsafe_controls() {
+        let input = "\x1b[31mred\x1b[0m a\tb\x1b]0;title\x07\x1b[2J";
+        let live_colored = sanitize_live_task_line(input, true);
+        assert_eq!(live_colored, "\x1b[31mred\x1b[0m a\tb");
+
+        let live_plain = sanitize_live_task_line(input, false);
+        assert_eq!(live_plain, "red a\tb");
+
+        let cr_line = sanitize_live_task_line("progress 1\rprogress 2", true);
+        assert_eq!(cr_line, "progress 1?progress 2");
+
+        let unclosed_live = sanitize_live_task_line("\x1b[31munclosed", true);
+        assert_eq!(unclosed_live, "\x1b[31munclosed\x1b[0m");
+
+        let prefixed_colored = sanitize_prefixed_task_line("\x1b[32mgreen a\tb", true);
+        assert_eq!(prefixed_colored, "\x1b[32mgreen a\tb\x1b[0m");
+
+        let prefixed_hostile = sanitize_prefixed_task_line(
+            "safe\x1b]52;c;AAAA\x07end\u{0090}hidden\u{009c}\x08\rrewritten",
+            true,
+        );
+        assert_eq!(prefixed_hostile, "safeend??rewritten");
     }
 }

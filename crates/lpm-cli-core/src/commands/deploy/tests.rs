@@ -3622,7 +3622,7 @@ fn the_deploy_secret_scan_reads_what_the_deploy_copies_and_nothing_it_withholds(
     }
     std::fs::write(
         src.join("lpm.json"),
-        format!(r#"{{"note":"sk_live_{}"}}"#, "FAKEFAKEFAKEFAKEFAKE"),
+        format!(r#"{{"x-note":"sk_live_{}"}}"#, "FAKEFAKEFAKEFAKEFAKE"),
     )
     .unwrap();
 
@@ -3720,7 +3720,7 @@ fn a_file_that_changes_after_the_secret_scan_is_not_deployed() {
         std::fs::write(src.join("z.pem"), "not yet a key\n").unwrap();
         // Read only for a key at its start, which a longer file could hold.
         std::fs::write(src.join("assets.bin"), b"\x89PNG").unwrap();
-        std::fs::write(src.join("lpm.json"), r#"{"note":"plain"}"#).unwrap();
+        std::fs::write(src.join("lpm.json"), r#"{"x-note":"plain"}"#).unwrap();
         let mut scan = super::secret_scan::DeploySecretScan::new();
         let selection = super::copy::select_member_source(&src, None, Some(&mut scan)).unwrap();
         assert!(scan.found().is_empty());
@@ -3754,7 +3754,7 @@ fn a_file_that_changes_after_the_secret_scan_is_not_deployed() {
             }
             Some(_) => std::fs::write(
                 src.join("lpm.json"),
-                format!(r#"{{"note":"sk_live_{}"}}"#, "FAKEFAKEFAKEFAKEFAKE"),
+                format!(r#"{{"x-note":"sk_live_{}"}}"#, "FAKEFAKEFAKEFAKEFAKE"),
             )
             .unwrap(),
             None => {}

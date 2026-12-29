@@ -212,8 +212,9 @@ pub(crate) fn is_task_cached_with_config(
 /// Pre-computed cache context to avoid re-reading lpm.json and package.json
 /// multiple times per task.
 pub(crate) struct CacheContext {
+    pub(super) script_name: String,
     pub(super) task_config: lpm_runner::lpm_json::TaskConfig,
-    pub(super) cache_key: String,
+    pub(crate) cache_key: String,
     /// The entries of the reads a nested lpm can make that the key holds:
     /// its project's environment and its overrides (see
     /// [`lpm_vault::override_marker::Access::keyed`]); none without a project.
@@ -245,6 +246,9 @@ pub(crate) struct CacheContext {
     may_change_unseen: bool,
     is_protected: bool,
     dotenv_hmac_check: Option<[u8; 32]>,
+    unmatched_input_globs: Vec<String>,
+    missing_cache_env_warning: bool,
+    declared_secret_keys: HashSet<String>,
 }
 
 impl CacheContext {
@@ -256,6 +260,180 @@ impl CacheContext {
             None => lpm_common::secret_mask::ActiveMaskGuard::inactive(),
         }
     }
+
+    pub(crate) fn unmatched_input_warnings(&self) -> Vec<serde_json::Value> {
+        let mut warnings: Vec<serde_json::Value> = self
+            .unmatched_input_globs
+            .iter()
+            .map(|pattern| {
+                serde_json::json!({
+                    "code": "unmatched_input_pattern",
+                    "task": self.script_name,
+                    "pattern": pattern,
+                })
+            })
+            .collect();
+        if self.missing_cache_env_warning {
+            warnings.push(serde_json::json!({
+                "code": "missing_cache_env",
+                "task": self.script_name,
+                "hint": format!(
+                    "list the variables it reads in tasks.{}.cacheEnv",
+                    self.script_name
+                ),
+            }));
+        }
+        warnings
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Hit is the hot-path variant returned directly by value on cache hits"
+)]
+pub(crate) enum CacheLookupOutcome {
+    Hit(lpm_task::cache::CacheHit),
+    Conflict(Vec<String>),
+    Miss,
+}
+
+pub(crate) enum PreExecutionSnapshotState {
+    /// Task declares no `outputs`.
+    NotApplicable,
+    /// Task has `cache: false` with declared `outputs`: registered in `.active/`
+    /// so concurrent cached tasks do not archive its outputs, without scanning
+    /// the output tree.
+    UncachedWriter {
+        _snapshot: lpm_task::cache::PreExecutionOutputSnapshot,
+        _run_id_guard: lpm_runner::override_marker::ActiveTaskRunIdGuard,
+    },
+    Captured {
+        snapshot: lpm_task::cache::PreExecutionOutputSnapshot,
+        _run_id_guard: lpm_runner::override_marker::ActiveTaskRunIdGuard,
+    },
+    Failed {
+        error: String,
+        _active_writer: Option<lpm_task::cache::PreExecutionOutputSnapshot>,
+        _run_id_guard: lpm_runner::override_marker::ActiveTaskRunIdGuard,
+    },
+}
+
+pub(crate) struct CacheStoreOutcome {
+    pub(crate) identity: Option<Arc<CompletedTaskCacheIdentity>>,
+    pub(crate) warnings: Vec<serde_json::Value>,
+}
+
+pub(crate) fn capture_pre_execution_outputs_for_task(
+    project_dir: &Path,
+    script_name: &str,
+    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+) -> PreExecutionSnapshotState {
+    let Some(outputs) = lpm_config
+        .and_then(|c| c.tasks.get(script_name))
+        .map(|tc| &tc.outputs)
+        .filter(|outputs| !outputs.is_empty())
+    else {
+        return PreExecutionSnapshotState::NotApplicable;
+    };
+    let current_run_id = lpm_runner::override_marker::current_watched_run_id()
+        .unwrap_or_else(lpm_runner::override_marker::generate_active_run_id);
+    let ancestor_run_ids = lpm_runner::override_marker::inherited_run_ids();
+    let run_id_guard = lpm_runner::override_marker::enter_active_task_run_id(&current_run_id);
+
+    if !is_task_cached_with_config(script_name, lpm_config) {
+        let writer = lpm_common::LpmRoot::from_env().ok().and_then(|root| {
+            lpm_task::cache::PreExecutionOutputSnapshot::register_active_writer(
+                &root,
+                project_dir,
+                script_name,
+                outputs,
+                Some(&current_run_id),
+                &ancestor_run_ids,
+            )
+            .ok()
+        });
+        return match writer {
+            Some(snapshot) => PreExecutionSnapshotState::UncachedWriter {
+                _snapshot: snapshot,
+                _run_id_guard: run_id_guard,
+            },
+            None => PreExecutionSnapshotState::NotApplicable,
+        };
+    }
+
+    match lpm_common::LpmRoot::from_env() {
+        Ok(root) => {
+            match lpm_task::cache::PreExecutionOutputSnapshot::capture_for_task_retaining_writer(
+                &root,
+                project_dir,
+                script_name,
+                outputs,
+                Some(&current_run_id),
+                &ancestor_run_ids,
+            ) {
+                Ok(snapshot) => PreExecutionSnapshotState::Captured {
+                    snapshot,
+                    _run_id_guard: run_id_guard,
+                },
+                Err(boxed) => {
+                    let (error, retained_writer) = *boxed;
+                    PreExecutionSnapshotState::Failed {
+                        error: error.to_string(),
+                        _active_writer: Some(retained_writer),
+                        _run_id_guard: run_id_guard,
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            match lpm_task::cache::PreExecutionOutputSnapshot::capture(project_dir, outputs) {
+                Ok(snapshot) => PreExecutionSnapshotState::Captured {
+                    snapshot,
+                    _run_id_guard: run_id_guard,
+                },
+                Err(error) => PreExecutionSnapshotState::Failed {
+                    error: error.to_string(),
+                    _active_writer: None,
+                    _run_id_guard: run_id_guard,
+                },
+            }
+        }
+    }
+}
+
+pub(crate) fn record_uncached_outputs_for_task(
+    project_dir: &Path,
+    script_name: &str,
+    lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
+    pre_outputs: &PreExecutionSnapshotState,
+    task_marker: Option<&lpm_runner::override_marker::TaskMarker>,
+) {
+    let has_task_config = lpm_config.is_some_and(|c| c.tasks.contains_key(script_name));
+    let outputs = lpm_config
+        .and_then(|c| c.tasks.get(script_name))
+        .map_or(&[][..], |tc| tc.outputs.as_slice());
+    if outputs.is_empty() {
+        if has_task_config {
+            lpm_task::cache::remove_owned_manifest_if_exists_for_project(project_dir, script_name);
+        }
+        return;
+    }
+    let PreExecutionSnapshotState::Captured { snapshot, .. } = pre_outputs else {
+        return;
+    };
+    let child_claimed = task_marker
+        .and_then(lpm_runner::override_marker::TaskMarker::child_outputs_dir)
+        .map(|dir| lpm_task::cache::read_child_claimed_outputs(&dir, project_dir))
+        .unwrap_or_default();
+    let parent_claim_dirs = lpm_runner::override_marker::inherited_child_outputs_dirs();
+    let _ = lpm_task::cache::record_uncached_task_outputs(
+        project_dir,
+        script_name,
+        outputs,
+        snapshot,
+        &child_claimed,
+        &parent_claim_dirs,
+    );
 }
 
 pub(crate) struct CacheStoreRequest<'a> {
@@ -270,6 +448,8 @@ pub(crate) struct CacheStoreRequest<'a> {
     pub(crate) duration_ms: u64,
     pub(crate) stdout: &'a str,
     pub(crate) stderr: &'a str,
+    pub(crate) pre_outputs: &'a PreExecutionSnapshotState,
+    pub(crate) json_output: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -358,6 +538,7 @@ fn effective_cache_inputs(
     TaskInputs {
         globs: inputs,
         package_files_except,
+        include_gitignored_package_files: false,
         dotenv_files: true,
         env_files: Vec::new(),
     }
@@ -437,6 +618,7 @@ pub(super) fn build_cache_context(
         None,
         CommandPreference::Task,
         true,
+        false,
     )
 }
 
@@ -444,7 +626,7 @@ fn read_effective_lpm_json_with_workspace_root(
     project_dir: &Path,
     workspace_root: Option<&Path>,
 ) -> Result<Option<lpm_runner::lpm_json::LpmJsonConfig>, LpmError> {
-    let member_cfg = lpm_runner::lpm_json::read_lpm_json(project_dir).map_err(LpmError::Task)?;
+    let member_cfg = lpm_runner::lpm_json::read_lpm_json_for_task(project_dir)?;
     let Some(ws_root) = workspace_root else {
         return lpm_runner::lpm_json::apply_workspace_env_contract(project_dir, member_cfg, None)
             .map_err(LpmError::EnvValidation);
@@ -509,6 +691,7 @@ struct NonFsCacheContract {
     key_root: PathBuf,
     non_fs_contract_digest: [u8; 32],
     owned_config: Option<lpm_runner::lpm_json::LpmJsonConfig>,
+    declared_secret_keys: HashSet<String>,
 }
 
 #[expect(
@@ -763,6 +946,21 @@ fn evaluate_non_fs_cache_contract(
     .cloned()
     .unwrap_or_default();
 
+    if crate::commands::verify::script_delegates_to_workspace_fanout(&command) {
+        let is_workspace_root = workspace_contract.map_or_else(
+            || {
+                lpm_workspace::find_workspace_root(project_dir)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|root| lpm_workspace::is_same_directory(&root, project_dir))
+            },
+            |c| lpm_workspace::is_same_directory(&c.root, project_dir),
+        );
+        if is_workspace_root {
+            return Ok(None);
+        }
+    }
+
     let script_context = lpm_runner::npm_context::NpmScriptContext::from_package(
         package.as_ref(),
         project_dir,
@@ -784,6 +982,7 @@ fn evaluate_non_fs_cache_contract(
         pattern_set,
         stripped_vault_keys,
         outer_injected_keys_to_strip,
+        vault_secret_keys,
     } = lpm_runner::script::load_script_child_env_with_config_opts(
         project_dir,
         script_name,
@@ -1089,6 +1288,15 @@ fn evaluate_non_fs_cache_contract(
         cache_hmac_key.as_ref(),
     );
 
+    let mut declared_secret_keys: HashSet<String> = vault_secret_keys.into_iter().collect();
+    if let Some(schema) = config_ref.and_then(|cfg| cfg.env_schema.as_ref()) {
+        for (name, rule) in &schema.vars {
+            if rule.secret {
+                declared_secret_keys.insert(name.clone());
+            }
+        }
+    }
+
     Ok(Some(NonFsCacheContract {
         task_config,
         keyed_entries,
@@ -1112,6 +1320,7 @@ fn evaluate_non_fs_cache_contract(
         key_root: root,
         non_fs_contract_digest,
         owned_config,
+        declared_secret_keys,
     }))
 }
 
@@ -1131,6 +1340,7 @@ fn build_task_context(
     session: Option<Arc<lpm_auth::SessionManager>>,
     command_preference: CommandPreference,
     with_patterns: bool,
+    json_output: bool,
 ) -> Result<Option<CacheContext>, LpmError> {
     let Some(contract) = evaluate_non_fs_cache_contract(
         project_dir,
@@ -1196,6 +1406,13 @@ fn build_task_context(
         Ok(snapshot) => snapshot,
         // The user never named these files, so one LPM can't read isn't a
         // reason to refuse the run.
+        Err(error) if matches!(&error, LpmError::Task(msg) if msg.contains("local dependency")) => {
+            tracing::warn!(
+                "not using the cache for task '{}': {error}; remove build artifacts from the local dependency or set `cache: false` for this task in lpm.json",
+                lpm_common::sanitize_terminal_inline(script_name)
+            );
+            return Ok(None);
+        }
         Err(error)
             if contract.cache_inputs.package_files_except.is_some() || dotenv_failed.get() =>
         {
@@ -1252,10 +1469,22 @@ fn build_task_context(
     } else {
         crate::commands::remote_cache::client_from_config(config_ref, session)
     };
-    if remote_cache.is_some() && contract.task_config.cache_env.is_none() {
+    let missing_cache_env_warning =
+        remote_cache.is_some() && contract.task_config.cache_env.is_none();
+    if missing_cache_env_warning && !json_output {
         crate::commands::remote_cache::warn_task_without_cache_env(script_name);
     }
+    if !json_output && !cache_snapshot.unmatched_input_globs.is_empty() {
+        let task = lpm_common::sanitize_terminal_inline(script_name);
+        for pattern in &cache_snapshot.unmatched_input_globs {
+            let safe_pattern = lpm_common::sanitize_terminal_inline(pattern);
+            eprintln!(
+                "lpm: warning: task '{task}' input pattern `{safe_pattern}` matched no files"
+            );
+        }
+    }
     Ok(Some(CacheContext {
+        script_name: script_name.to_owned(),
         command_preference,
         task_config: contract.task_config,
         cache_key: cache_snapshot.key,
@@ -1282,6 +1511,9 @@ fn build_task_context(
         may_change_unseen: cache_snapshot.may_change_unseen,
         is_protected: contract.is_protected,
         dotenv_hmac_check: dotenv_hmac_check.get(),
+        unmatched_input_globs: cache_snapshot.unmatched_input_globs,
+        missing_cache_env_warning,
+        declared_secret_keys: contract.declared_secret_keys,
     }))
 }
 
@@ -1335,6 +1567,7 @@ fn is_internal_lpm_marker_env(key: &std::ffi::OsStr) -> bool {
         lpm_runner::script::LPM_PM_POLICY_WARNED_ENV,
         lpm_runner::script::LPM_INTERNAL_NESTED_PM_TRANSLATED_ENV,
         lpm_runner::dotenv::LPM_INJECTED_ENV_MANIFEST,
+        lpm_runner::override_marker::ACTIVE_TASK_RUN_IDS_ENV,
     ]
     .iter()
     .any(|name| {
@@ -1407,6 +1640,7 @@ pub(crate) fn prepare_cache_context_with_config(
     bin_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    json_output: bool,
 ) -> Result<Option<CacheContext>, LpmError> {
     build_task_context(
         project_dir,
@@ -1420,6 +1654,7 @@ pub(crate) fn prepare_cache_context_with_config(
         session,
         CommandPreference::Task,
         true,
+        json_output,
     )
 }
 
@@ -1436,6 +1671,7 @@ pub(super) fn prepare_package_script_cache_context(
     bin_hint: &lpm_runner::bin_path::ManagedRuntimeHint,
     lpm_config: Option<&lpm_runner::lpm_json::LpmJsonConfig>,
     session: Option<Arc<lpm_auth::SessionManager>>,
+    json_output: bool,
 ) -> Result<Option<CacheContext>, LpmError> {
     build_task_context(
         project_dir,
@@ -1449,17 +1685,19 @@ pub(super) fn prepare_package_script_cache_context(
         session,
         CommandPreference::PackageScript,
         true,
+        json_output,
     )
 }
 
 pub(crate) fn try_cache_hit_with_context(
     project_dir: &Path,
     ctx: &CacheContext,
-) -> Result<Option<lpm_task::cache::CacheHit>, LpmError> {
+) -> Result<CacheLookupOutcome, LpmError> {
     let check = HitCheck::new(project_dir, ctx);
-    let restored = lpm_task::cache::restore_cache_if(
+    let restored = lpm_task::cache::restore_cache_for_task_if(
         &ctx.cache_key,
         project_dir,
+        &ctx.script_name,
         &ctx.task_config.outputs,
         |meta| check.verdict(meta, Source::Local, Check::Early) == Verdict::Use,
         |meta| check.still_applies(meta, Source::Local),
@@ -1467,9 +1705,24 @@ pub(crate) fn try_cache_hit_with_context(
     check.reported()?;
     match restored {
         Ok(LocalRestore::Hit(hit)) => {
-            return Ok(Some(mask_cache_hit(hit, ctx.pattern_set.as_ref())));
+            let parent_claim_dirs = lpm_runner::override_marker::inherited_child_outputs_dirs();
+            lpm_task::cache::write_child_claimed_outputs(
+                &parent_claim_dirs,
+                project_dir,
+                &hit.restored_files,
+                &hit.restored_empty_dirs,
+            );
+            return Ok(CacheLookupOutcome::Hit(mask_cache_hit(
+                hit,
+                ctx.pattern_set.as_ref(),
+            )));
         }
-        Ok(LocalRestore::Declined) => return Ok(None),
+        Ok(LocalRestore::Conflict(paths)) => {
+            return Ok(CacheLookupOutcome::Conflict(
+                paths.iter().map(|p| pattern_spelling(p)).collect(),
+            ));
+        }
+        Ok(LocalRestore::Declined) => return Ok(CacheLookupOutcome::Miss),
         Ok(LocalRestore::Missing) => {}
         Err(error) => {
             tracing::warn!(
@@ -1480,19 +1733,20 @@ pub(crate) fn try_cache_hit_with_context(
     }
 
     let Some(remote_cache) = &ctx.remote_cache else {
-        return Ok(None);
+        return Ok(CacheLookupOutcome::Miss);
     };
     if !cache_context_is_unchanged(ctx)? {
-        return Ok(None);
+        return Ok(CacheLookupOutcome::Miss);
     }
     // A remote hit also fills the local cache, from the downloaded artifact,
     // as an entry turned down for a folder that has an env project now does:
     // the next lookup turns it down there, without a download, until the
     // folder has none again or a run replaces it.
-    let hit = crate::commands::remote_cache::try_restore(
+    let remote = crate::commands::remote_cache::try_restore_for_task(
         remote_cache,
         &ctx.cache_key,
         project_dir,
+        &ctx.script_name,
         &ctx.task_config.outputs,
         |meta| match check.verdict(meta, Source::Remote, Check::Early) {
             Verdict::Use => crate::commands::remote_cache::Applies::Yes,
@@ -1502,7 +1756,25 @@ pub(crate) fn try_cache_hit_with_context(
         |meta| check.still_applies(meta, Source::Remote),
     );
     check.reported()?;
-    Ok(hit.map(|hit| mask_cache_hit(hit, ctx.pattern_set.as_ref())))
+    match remote {
+        LocalRestore::Hit(hit) => {
+            let parent_claim_dirs = lpm_runner::override_marker::inherited_child_outputs_dirs();
+            lpm_task::cache::write_child_claimed_outputs(
+                &parent_claim_dirs,
+                project_dir,
+                &hit.restored_files,
+                &hit.restored_empty_dirs,
+            );
+            Ok(CacheLookupOutcome::Hit(mask_cache_hit(
+                hit,
+                ctx.pattern_set.as_ref(),
+            )))
+        }
+        LocalRestore::Conflict(paths) => Ok(CacheLookupOutcome::Conflict(
+            paths.iter().map(|p| pattern_spelling(p)).collect(),
+        )),
+        LocalRestore::Declined | LocalRestore::Missing => Ok(CacheLookupOutcome::Miss),
+    }
 }
 
 /// Where a cache entry a hit checks comes from.
@@ -1719,6 +1991,27 @@ pub(crate) fn complete_task_cache_identity(
     }
 }
 
+fn record_unpublished_owned_outputs(request: &CacheStoreRequest<'_>, expected: &CacheContext) {
+    if let PreExecutionSnapshotState::Captured { snapshot, .. } = request.pre_outputs
+        && !expected.task_config.outputs.is_empty()
+    {
+        let child_claimed = request
+            .task
+            .child_outputs_dir()
+            .map(|dir| lpm_task::cache::read_child_claimed_outputs(&dir, request.project_dir))
+            .unwrap_or_default();
+        let parent_claim_dirs = lpm_runner::override_marker::inherited_child_outputs_dirs();
+        let _ = lpm_task::cache::record_uncached_task_outputs(
+            request.project_dir,
+            request.script_name,
+            &expected.task_config.outputs,
+            snapshot,
+            &child_claimed,
+            &parent_claim_dirs,
+        );
+    }
+}
+
 /// Store a successful task's outputs, unless an `lpm` it started read
 /// what its key doesn't hold: another env project, whose values and
 /// personal overrides can change without changing the key, or a change to
@@ -1728,25 +2021,33 @@ pub(crate) fn complete_task_cache_identity(
 pub(crate) fn try_cache_store_with_context(
     request: CacheStoreRequest<'_>,
     expected: &CacheContext,
-) -> Option<Arc<CompletedTaskCacheIdentity>> {
+) -> CacheStoreOutcome {
     let script_name = request.script_name;
     let folders = match judge(&request, expected)
         .and_then(|folders| still_standing(request.project_dir, folders))
     {
         Ok(folders) => folders,
         Err(unkeyed) => {
+            record_unpublished_owned_outputs(&request, expected);
             say_not_cached(script_name, unkeyed, request.task.unwatched());
-            return None;
+            return CacheStoreOutcome {
+                identity: None,
+                warnings: Vec::new(),
+            };
         }
     };
-    match store_cache_with_context(request, expected, &folders) {
-        Ok(identity) => identity,
+    match store_cache_with_context(&request, expected, &folders) {
+        Ok(outcome) => outcome,
         Err(error) => {
+            record_unpublished_owned_outputs(&request, expected);
             tracing::warn!(
                 "failed to publish cache for successful task '{}': {error}",
                 lpm_common::sanitize_terminal_inline(script_name)
             );
-            None
+            CacheStoreOutcome {
+                identity: None,
+                warnings: Vec::new(),
+            }
         }
     }
 }
@@ -1922,10 +2223,14 @@ fn still_standing(project_dir: &Path, folders: TaskFolders) -> Result<TaskFolder
 /// Store the task's outputs, its entry keeping `folders`, which an `lpm` it
 /// started found no env project for (see [`judge`]).
 fn store_cache_with_context(
-    request: CacheStoreRequest<'_>,
+    request: &CacheStoreRequest<'_>,
     expected: &CacheContext,
     folders: &TaskFolders,
-) -> Result<Option<Arc<CompletedTaskCacheIdentity>>, LpmError> {
+) -> Result<CacheStoreOutcome, LpmError> {
+    let empty_outcome = || CacheStoreOutcome {
+        identity: None,
+        warnings: Vec::new(),
+    };
     // This rereads what the input snapshot doesn't cover, such as vault values
     // and lpm.json, from disk and the vault rather than from the run's earlier
     // reads. The execution context is checked after it, so that one check also
@@ -1944,19 +2249,24 @@ fn store_cache_with_context(
         false,
     )? {
         Some(current) => current,
-        None => return Ok(None),
+        None => {
+            record_unpublished_owned_outputs(request, expected);
+            return Ok(empty_outcome());
+        }
     };
     drop(fresh_vault_reads);
     if current.keyed_entries != expected.keyed_entries {
+        record_unpublished_owned_outputs(request, expected);
         tracing::warn!(
             "the env project, environment, stored values or personal overrides of task '{}' changed while it ran; skipping cache publication",
             lpm_common::sanitize_terminal_inline(request.script_name)
         );
-        return Ok(None);
+        return Ok(empty_outcome());
     }
     if !execution_context_is_unchanged(expected)? {
+        record_unpublished_owned_outputs(request, expected);
         warn_execution_context_changed(request.script_name, expected);
-        return Ok(None);
+        return Ok(empty_outcome());
     }
     let changed_unseen = expected.may_change_unseen
         && build_task_context(
@@ -1971,6 +2281,7 @@ fn store_cache_with_context(
             None,
             expected.command_preference,
             false,
+            true,
         )?
         .is_none_or(|current| current.cache_key != expected.cache_key);
     let dotenv_privacy_changed =
@@ -2007,19 +2318,57 @@ fn store_cache_with_context(
         || dotenv_privacy_changed
         || changed_unseen
     {
+        record_unpublished_owned_outputs(request, expected);
         tracing::warn!(
             "task cache inputs changed while task '{}' ran; skipping cache publication",
             request.script_name
         );
-        return Ok(None);
+        return Ok(empty_outcome());
     }
     if current.task_config != expected.task_config {
+        record_unpublished_owned_outputs(request, expected);
         tracing::warn!(
             "task output contract changed while task '{}' ran; skipping cache publication",
             request.script_name
         );
-        return Ok(None);
+        return Ok(empty_outcome());
     }
+
+    let empty_snapshot;
+    let pre_snapshot = match request.pre_outputs {
+        PreExecutionSnapshotState::Captured { snapshot, .. } => snapshot,
+        PreExecutionSnapshotState::NotApplicable
+        | PreExecutionSnapshotState::UncachedWriter { .. } => {
+            if !expected.task_config.outputs.is_empty() {
+                tracing::warn!(
+                    "skipping cache publication for task '{}' because pre-execution output snapshot was unavailable",
+                    lpm_common::sanitize_terminal_inline(request.script_name)
+                );
+                return Ok(empty_outcome());
+            }
+            empty_snapshot = lpm_task::cache::PreExecutionOutputSnapshot::default();
+            &empty_snapshot
+        }
+        PreExecutionSnapshotState::Failed { error: err, .. } => {
+            let mut warnings = Vec::new();
+            warnings.push(serde_json::json!({
+                "code": "outputs_snapshot_failed",
+                "task": request.script_name,
+                "message": err,
+            }));
+            if !request.json_output {
+                let task = lpm_common::sanitize_terminal_inline(request.script_name);
+                eprintln!(
+                    "lpm: warning: task '{task}' outputs were not cached because pre-execution snapshot failed: {}",
+                    lpm_common::sanitize_terminal_inline(err)
+                );
+            }
+            return Ok(CacheStoreOutcome {
+                identity: None,
+                warnings,
+            });
+        }
+    };
 
     lpm_task::cache::hold_for_test("storing");
     // An lpm the task left running can report a use until the outputs are
@@ -2033,7 +2382,7 @@ fn store_cache_with_context(
     // The entry is written with `folders`, so one reported since isn't in
     // it.
     let still_judged = || {
-        judge(&request, expected)
+        judge(request, expected)
             .and_then(|now| {
                 if now == *folders {
                     Ok(())
@@ -2044,12 +2393,22 @@ fn store_cache_with_context(
             .err()
     };
     let unkeyed = std::cell::Cell::new(None);
-    let (stored, masked_stdout, masked_stderr) =
-        lpm_task::cache::store_cache_checked_with_patterns(
+    let child_claimed = request
+        .task
+        .child_outputs_dir()
+        .map(|dir| lpm_task::cache::read_child_claimed_outputs(&dir, request.project_dir))
+        .unwrap_or_default();
+    let parent_claim_dirs = lpm_runner::override_marker::inherited_child_outputs_dirs();
+    let (stored, masked_stdout, masked_stderr, archived_total) =
+        lpm_task::cache::store_cache_for_task_with_patterns(
             &expected.cache_key,
             request.project_dir,
+            request.script_name,
             &expected.command,
             &expected.task_config.outputs,
+            pre_snapshot,
+            &child_claimed,
+            &parent_claim_dirs,
             request.stdout,
             request.stderr,
             request.duration_ms,
@@ -2062,6 +2421,59 @@ fn store_cache_with_context(
                 publishable
             },
         )?;
+    let mut warnings = Vec::new();
+    if let lpm_task::cache::StoredCacheEntry::SkippedUnowned(unowned_paths) = stored {
+        let hint = "narrow outputs to generated files or clean the output directory once so LPM can track them";
+        warnings.push(serde_json::json!({
+            "code": "outputs_not_cached_unowned",
+            "task": request.script_name,
+            "paths": unowned_paths,
+            "hint": hint,
+        }));
+        if !request.json_output {
+            let task = lpm_common::sanitize_terminal_inline(request.script_name);
+            let shown: Vec<String> = unowned_paths
+                .iter()
+                .take(5)
+                .map(|p| lpm_common::sanitize_terminal_inline(p).into_owned())
+                .collect();
+            let suffix = if unowned_paths.len() > 5 {
+                format!(" (+{} more)", unowned_paths.len() - 5)
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "lpm: warning: task '{task}' outputs were not cached because pre-existing unowned file(s) match outputs: {}{suffix} ({hint})",
+                shown.join(", ")
+            );
+        }
+        return Ok(CacheStoreOutcome {
+            identity: None,
+            warnings,
+        });
+    }
+    if archived_total == 0
+        && !expected.task_config.outputs.is_empty()
+        && matches!(
+            stored,
+            lpm_task::cache::StoredCacheEntry::Published(_)
+                | lpm_task::cache::StoredCacheEntry::KeptExisting
+        )
+    {
+        warnings.push(serde_json::json!({
+            "code": "output_pattern_unmatched",
+            "task": request.script_name,
+            "patterns": expected.task_config.outputs,
+        }));
+        if !request.json_output {
+            let task = lpm_common::sanitize_terminal_inline(request.script_name);
+            let patterns = expected.task_config.outputs.join(", ");
+            eprintln!(
+                "lpm: warning: task '{task}' output pattern(s) ({}) matched no files",
+                lpm_common::sanitize_terminal_inline(&patterns)
+            );
+        }
+    }
     // A kept entry is another run's, which names the same folders, so no
     // check covered this run's outputs, which the dependents use: check
     // them now.
@@ -2070,7 +2482,10 @@ fn store_cache_with_context(
     }
     if let Some(unkeyed) = unkeyed.take() {
         say_not_cached(request.script_name, unkeyed, request.task.unwatched());
-        return Ok(None);
+        return Ok(CacheStoreOutcome {
+            identity: None,
+            warnings,
+        });
     }
     lpm_task::cache::hold_for_test("stored");
 
@@ -2082,7 +2497,7 @@ fn store_cache_with_context(
         if folders.outside_key_root {
             say_kept_on_this_computer(request.script_name);
         } else {
-            crate::commands::remote_cache::try_store(
+            crate::commands::remote_cache::try_store_with_declared_secrets(
                 remote_cache,
                 published,
                 &masked_stdout,
@@ -2090,6 +2505,7 @@ fn store_cache_with_context(
                 request.duration_ms,
                 &expected.env_vars,
                 &expected.inherited_env,
+                &expected.declared_secret_keys,
             );
         }
     }
@@ -2100,12 +2516,15 @@ fn store_cache_with_context(
         expected.cache_key,
         request.stdout.len()
     );
-    Ok(Some(Arc::new(CompletedTaskCacheIdentity {
-        value: identity_value(&expected.cache_key, &folders.named),
-        output_validation: Some(output_validation),
-        dependencies: Vec::new(),
-        local_only: expected.local_only,
-    })))
+    Ok(CacheStoreOutcome {
+        identity: Some(Arc::new(CompletedTaskCacheIdentity {
+            value: identity_value(&expected.cache_key, &folders.named),
+            output_validation: Some(output_validation),
+            dependencies: Vec::new(),
+            local_only: expected.local_only,
+        })),
+        warnings,
+    })
 }
 
 #[cfg(test)]
@@ -2348,10 +2767,14 @@ mod tests {
                 cache_key: "deadbeef".into(),
                 duration_ms: 5,
                 output_file_count: 0,
+                output_empty_dirs: Vec::new(),
                 folders_without_env_project: Vec::new(),
             },
             stdout: format!("out={secret}"),
             stderr: format!("err={secret}"),
+            untracked_outputs: Vec::new(),
+            restored_files: Vec::new(),
+            restored_empty_dirs: Vec::new(),
         };
         let masked = mask_cache_hit(hit, Some(&patterns));
         assert_eq!(masked.stdout, "out=[hidden:REPLAY_SECRET]");
@@ -2427,6 +2850,7 @@ mod tests {
             &hint,
             None,
             None,
+            false,
         )
         .unwrap()
         .expect("cache context a");
@@ -2443,6 +2867,7 @@ mod tests {
             &hint,
             None,
             None,
+            false,
         )
         .unwrap()
         .expect("cache context b");
@@ -2565,6 +2990,7 @@ mod tests {
                 &hint,
                 None,
                 None,
+                false,
             )
             .unwrap()
             .expect("cache context without outer npm keys")
@@ -2586,6 +3012,7 @@ mod tests {
                 &hint,
                 None,
                 None,
+                false,
             )
             .unwrap()
             .expect("cache context with outer npm keys")
@@ -2595,6 +3022,45 @@ mod tests {
         assert_eq!(
             key_without_outer, key_with_outer,
             "inherited npm_package_config_* / npm_package_bin_* keys stripped at spawn must not cause cache misses"
+        );
+    }
+
+    #[test]
+    fn root_workspace_fanout_script_is_not_cached_by_root_task_template() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("packages/lib")).unwrap();
+        std::fs::write(
+            ws.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"],"scripts":{"build":"lpm run build --all"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.path().join("packages/lib/package.json"),
+            r#"{"name":"lib","version":"1.0.0","scripts":{"build":"echo lib"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.path().join("lpm.json"),
+            r#"{"tasks":{"build":{"cache":true,"cacheEnv":[],"outputs":["dist/**"]}}}"#,
+        )
+        .unwrap();
+        let hint = lpm_runner::bin_path::ManagedRuntimeHint::default();
+
+        let ctx = prepare_package_script_cache_context(
+            ws.path(),
+            None,
+            "build",
+            None,
+            &[],
+            &hint,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(
+            ctx.is_none(),
+            "root script delegating to workspace fanout must not be cached at workspace root"
         );
     }
 }

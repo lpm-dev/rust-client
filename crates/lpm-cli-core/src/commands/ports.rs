@@ -192,7 +192,7 @@ fn run_list(project_dir: &Path, json_output: bool, all: bool) -> Result<(), LpmE
         return Ok(());
     }
 
-    let config = lpm_json::read_lpm_json(project_dir).map_err(LpmError::Ports)?;
+    let config = lpm_json::read_lpm_json_preserving_typed_errors(project_dir, LpmError::Ports)?;
     let services = config
         .as_ref()
         .map(|c| &c.services)

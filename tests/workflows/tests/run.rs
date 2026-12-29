@@ -8556,6 +8556,40 @@ fn configured_remote_cache_url(project: &TempProject) -> Option<String> {
     config["remoteCache"]["url"].as_str().map(str::to_owned)
 }
 
+fn run_with_remote_cache_in_sibling_checkout(
+    project: &TempProject,
+    files: &[&str],
+    args: &[&str],
+) -> std::process::Output {
+    let sibling = tempfile::tempdir().expect("create sibling checkout");
+    for rel in files {
+        let dst = sibling.path().join(rel);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).expect("create sibling parent");
+        }
+        std::fs::copy(project.path().join(rel), &dst).expect("copy file to sibling checkout");
+    }
+    let mut command = lpm(project);
+    command.current_dir(sibling.path());
+    if let Some(url) = configured_remote_cache_url(project) {
+        command.env("LPM_REMOTE_CACHE_URL", url);
+    }
+    let output = command
+        .env("LPM_TEST_BIN", support::lpm_binary())
+        .env("LPM_REMOTE_CACHE_TOKEN", "remote-token")
+        .env("LPM_REMOTE_CACHE_SIGNATURE_KEY", "signing-key")
+        .args(args)
+        .output()
+        .expect("run lpm in sibling checkout");
+    assert!(
+        output.status.success(),
+        "{args:?}\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+    output
+}
+
 fn run_with_remote_cache(project: &TempProject, args: &[&str]) -> std::process::Output {
     let mut command = lpm(project);
     // LPM sends the token only to the host LPM_REMOTE_CACHE_URL names.
@@ -9826,7 +9860,11 @@ fs.writeFileSync({done}, '');
         .expect("start the held run");
     wait_for_path(&project.path().join("storing-pause.storing"));
 
-    run_with_remote_cache(&project, &["run", "gen"]);
+    run_with_remote_cache_in_sibling_checkout(
+        &project,
+        &["package.json", "lpm.json", "gen.js", "late.js", "build.js"],
+        &["run", "gen"],
+    );
     std::fs::write(&go, "").expect("let the late lpm run");
     wait_for_path(&done);
     std::fs::write(project.path().join("storing-pause.go"), "").expect("release the held run");
@@ -10604,7 +10642,11 @@ fs.writeFileSync({done}, '');
         .expect("start the held run");
     wait_for_path(&project.path().join("storing-pause.storing"));
 
-    run_with_remote_cache(&project, &["run", "gen"]);
+    run_with_remote_cache_in_sibling_checkout(
+        &project,
+        &["package.json", "lpm.json", "gen.js", "late.js", "build.js"],
+        &["run", "gen"],
+    );
     std::fs::write(&go, "").expect("let the late lpm run");
     wait_for_path(&done);
     std::fs::write(project.path().join("storing-pause.go"), "").expect("release the held run");

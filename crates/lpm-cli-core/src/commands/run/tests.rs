@@ -268,6 +268,7 @@ fn sequential_excludes_skipped() {
             failure_tail: None,
             rerun_command: None,
             rerun_argv: None,
+            cache_notice: super::format::TaskCacheNotice::default(),
         },
         TaskResult {
             name: "test".into(),
@@ -280,6 +281,7 @@ fn sequential_excludes_skipped() {
             failure_tail: None,
             rerun_command: None,
             rerun_argv: None,
+            cache_notice: super::format::TaskCacheNotice::default(),
         },
         TaskResult {
             name: "deploy".into(),
@@ -292,6 +294,7 @@ fn sequential_excludes_skipped() {
             failure_tail: None,
             rerun_command: None,
             rerun_argv: None,
+            cache_notice: super::format::TaskCacheNotice::default(),
         },
     ];
 
@@ -961,6 +964,7 @@ fn json_summary_format() {
             failure_tail: None,
             rerun_command: None,
             rerun_argv: None,
+            cache_notice: super::format::TaskCacheNotice::default(),
         },
         TaskResult {
             name: "test".into(),
@@ -973,6 +977,7 @@ fn json_summary_format() {
             failure_tail: Some("assertion failed".into()),
             rerun_command: Some("lpm run test".into()),
             rerun_argv: Some(vec!["lpm".into(), "run".into(), "test".into()]),
+            cache_notice: super::format::TaskCacheNotice::default(),
         },
         TaskResult {
             name: "deploy".into(),
@@ -985,6 +990,7 @@ fn json_summary_format() {
             failure_tail: None,
             rerun_command: None,
             rerun_argv: None,
+            cache_notice: super::format::TaskCacheNotice::default(),
         },
     ];
 
@@ -1106,6 +1112,7 @@ fn sequential_failure_exit_code_is_failure_count() {
             failure_tail: None,
             rerun_command: None,
             rerun_argv: None,
+            cache_notice: super::format::TaskCacheNotice::default(),
         },
         TaskResult {
             name: "test".into(),
@@ -1118,6 +1125,7 @@ fn sequential_failure_exit_code_is_failure_count() {
             failure_tail: None,
             rerun_command: None,
             rerun_argv: None,
+            cache_notice: super::format::TaskCacheNotice::default(),
         },
     ];
 
@@ -1255,4 +1263,78 @@ fn parallel_scheduler_preserves_plan_order_and_propagates_transitive_skips() {
     assert!(!results[2].success && results[2].skipped);
     assert!(results[3].success && !results[3].skipped);
     assert!(!results[4].success && results[4].skipped);
+}
+
+#[test]
+fn direct_member_run_refuses_inherited_upstream_prerequisite_when_upstream_defines_task() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("packages/lib")).unwrap();
+    std::fs::create_dir_all(ws.path().join("packages/app")).unwrap();
+    std::fs::write(
+        ws.path().join("package.json"),
+        r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("lpm.json"),
+        r#"{"tasks":{"build":{"dependsOn":["^build"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("packages/lib/package.json"),
+        r#"{"name":"lib","version":"1.0.0","scripts":{"build":"echo lib"}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("packages/app/package.json"),
+        r#"{"name":"app","version":"1.0.0","dependencies":{"lib":"workspace:*"},"scripts":{"build":"echo app"}}"#,
+    )
+    .unwrap();
+
+    let err = match super::prepare_single_package_task_plan(
+        &ws.path().join("packages/app"),
+        &["build".into()],
+    ) {
+        Ok(_) => {
+            panic!("direct member run must refuse when reachable upstream defines inherited ^build")
+        }
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("^build") && msg.contains("--filter") && msg.contains("lib"),
+        "error should name ^build, upstream 'lib', and --filter/--all: {msg}"
+    );
+}
+
+#[test]
+fn direct_member_run_allows_inherited_upstream_prerequisite_when_upstreams_lack_task() {
+    let ws = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(ws.path().join("packages/tsconfig")).unwrap();
+    std::fs::create_dir_all(ws.path().join("packages/app")).unwrap();
+    std::fs::write(
+        ws.path().join("package.json"),
+        r#"{"name":"ws-root","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("lpm.json"),
+        r#"{"tasks":{"build":{"dependsOn":["^build"]}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("packages/tsconfig/package.json"),
+        r#"{"name":"tsconfig","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.path().join("packages/app/package.json"),
+        r#"{"name":"app","version":"1.0.0","devDependencies":{"tsconfig":"workspace:*"},"scripts":{"build":"echo app"}}"#,
+    )
+    .unwrap();
+
+    super::prepare_single_package_task_plan(&ws.path().join("packages/app"), &["build".into()])
+        .expect(
+            "direct member run must succeed when no reachable upstream defines inherited ^build",
+        );
 }

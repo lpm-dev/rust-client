@@ -4499,3 +4499,719 @@ fn deploy_and_release_dry_run_json_contracts_include_warnings_and_warning_detail
     }
     "###);
 }
+
+fn redact_run_durations(envelope: &mut serde_json::Value) {
+    if envelope.get("duration_ms").is_some() {
+        envelope["duration_ms"] = serde_json::json!("[DURATION]");
+    }
+    if let Some(tasks) = envelope.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+        for task in tasks {
+            if task.get("duration_ms").is_some() {
+                task["duration_ms"] = serde_json::json!("[DURATION]");
+            }
+        }
+    }
+    if let Some(packages) = envelope.get_mut("packages").and_then(|v| v.as_array_mut()) {
+        for pkg in packages {
+            if pkg.get("duration_ms").is_some() {
+                pkg["duration_ms"] = serde_json::json!("[DURATION]");
+            }
+            if let Some(tasks) = pkg.get_mut("tasks").and_then(|v| v.as_array_mut()) {
+                for task in tasks {
+                    if task.get("duration_ms").is_some() {
+                        task["duration_ms"] = serde_json::json!("[DURATION]");
+                    }
+                }
+            }
+        }
+    }
+    if let Some(obj) = envelope.as_object_mut() {
+        obj.remove("stripped_env");
+    }
+}
+
+#[test]
+fn lpm_run_json_unknown_config_key_matches_snapshot() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "json-unknown-key",
+            "version": "1.0.0",
+            "scripts": { "build": "echo ok" }
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"dependsOnn":["^build"]}}}"#,
+    );
+    let out = lpm(&project)
+        .args(["run", "build", "--no-verify-deps", "--json"])
+        .output()
+        .expect("run lpm run build --json");
+    assert!(!out.status.success());
+    let envelope = parse_json_output(&out.stdout);
+    insta::assert_json_snapshot!(envelope, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "unknown key `dependsOnn` at `tasks.build.dependsOnn` in lpm.json (did you mean `dependsOn`?)",
+      "error_code": "unknown_config_key",
+      "path": "tasks.build.dependsOnn",
+      "key": "dependsOnn",
+      "did_you_mean": "dependsOn"
+    }
+    "###);
+}
+
+#[test]
+fn lpm_run_json_invalid_cache_env_matches_snapshot() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "json-invalid-cache-env",
+            "version": "1.0.0",
+            "scripts": { "build": "echo ok" }
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"outputs":["dist/**"],"cacheEnv":["NEXT_PUBLIC_*"]}}}"#,
+    );
+    let out = lpm(&project)
+        .args(["run", "build", "--no-verify-deps", "--json"])
+        .output()
+        .expect("run lpm run build --json");
+    assert!(!out.status.success());
+    let envelope = parse_json_output(&out.stdout);
+    insta::assert_json_snapshot!(envelope, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "invalid lpm.json data: tasks.build.cacheEnv contains unsupported wildcard or empty name \"NEXT_PUBLIC_*\"; wildcards are not supported in `cacheEnv` — list exact environment variable names or omit `cacheEnv` to hash all inherited variables",
+      "error_code": "invalid_cache_env",
+      "path": "tasks.build.cacheEnv",
+      "pattern": "NEXT_PUBLIC_*"
+    }
+    "###);
+}
+
+#[test]
+fn lpm_run_json_untracked_outputs_and_output_conflict_match_snapshots() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "json-cache-safety",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/app.js','v1');\""
+            }
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"inputs":["package.json"],"outputs":["dist/**"],"cacheEnv":[]}}}"#,
+    );
+
+    let first = lpm(&project)
+        .args(["run", "build", "--no-verify-deps", "--json"])
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+
+    project.write_file("dist/notes.txt", "hand-written\n");
+    let hit = lpm(&project)
+        .args(["run", "build", "--no-verify-deps", "--json"])
+        .output()
+        .unwrap();
+    assert!(hit.status.success());
+    assert!(
+        !String::from_utf8_lossy(&hit.stderr).contains("lpm: warning:"),
+        "json mode must suppress human stderr warnings"
+    );
+    let mut hit_env = parse_json_output(&hit.stdout);
+    redact_run_durations(&mut hit_env);
+    insta::assert_json_snapshot!(hit_env, @r###"
+    {
+      "success": true,
+      "tasks": [
+        {
+          "name": "build",
+          "success": true,
+          "cached": true,
+          "skipped": false,
+          "duration_ms": "[DURATION]",
+          "cache_hit": true,
+          "untracked_outputs": [
+            "dist/notes.txt"
+          ]
+        }
+      ],
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "cached": 1,
+      "duration_ms": "[DURATION]",
+      "warnings": [
+        {
+          "code": "untracked_outputs",
+          "task": "build",
+          "paths": [
+            "dist/notes.txt"
+          ]
+        }
+      ]
+    }
+    "###);
+
+    std::fs::remove_file(project.path().join("dist/notes.txt")).unwrap();
+    project.write_file("dist/app.js", "user-edited\n");
+    let conflict = lpm(&project)
+        .args(["run", "build", "--no-verify-deps", "--json"])
+        .output()
+        .unwrap();
+    assert!(conflict.status.success());
+    assert!(
+        !String::from_utf8_lossy(&conflict.stderr).contains("lpm: warning:"),
+        "json mode must suppress human stderr warnings"
+    );
+    let mut conflict_env = parse_json_output(&conflict.stdout);
+    redact_run_durations(&mut conflict_env);
+    insta::assert_json_snapshot!(conflict_env, @r###"
+    {
+      "success": true,
+      "tasks": [
+        {
+          "name": "build",
+          "success": true,
+          "cached": false,
+          "skipped": false,
+          "duration_ms": "[DURATION]",
+          "cache_hit": false,
+          "cache_miss_reason": "output_conflict",
+          "conflict_outputs": [
+            "dist/app.js"
+          ]
+        }
+      ],
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "cached": 0,
+      "duration_ms": "[DURATION]"
+    }
+    "###);
+}
+
+#[test]
+fn lpm_run_workspace_json_output_conflict_matches_snapshot() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "ws-json-conflict",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{"tasks":{"build":{"cache":true,"inputs":["package.json"],"outputs":["dist/**"],"cacheEnv":[]}}}"#,
+    );
+    project.write_file(
+        "packages/app/package.json",
+        r#"{
+            "name": "@ws/app",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/app.js','v1');\""
+            }
+        }"#,
+    );
+
+    let first = lpm(&project)
+        .args(["run", "build", "--all", "--no-verify-deps", "--json"])
+        .output()
+        .unwrap();
+    assert!(first.status.success());
+
+    project.write_file("packages/app/dist/app.js", "user-edited\n");
+    let conflict = lpm(&project)
+        .args(["run", "build", "--all", "--no-verify-deps", "--json"])
+        .output()
+        .unwrap();
+    assert!(conflict.status.success());
+    assert!(
+        !String::from_utf8_lossy(&conflict.stderr).contains("lpm: warning:"),
+        "json mode must suppress human stderr warnings"
+    );
+    let mut env = parse_json_output(&conflict.stdout);
+    redact_run_durations(&mut env);
+    insta::assert_json_snapshot!(env, @r###"
+    {
+      "success": true,
+      "packages": 1,
+      "succeeded": 1,
+      "duration_ms": "[DURATION]",
+      "cache_hit": false,
+      "cache_miss_reason": "output_conflict",
+      "output_conflicts": [
+        {
+          "package": "@ws/app",
+          "task": "build",
+          "cache_hit": false,
+          "cache_miss_reason": "output_conflict",
+          "conflict_outputs": [
+            "dist/app.js"
+          ]
+        }
+      ]
+    }
+    "###);
+}
+
+#[test]
+fn lpm_run_json_unmatched_pattern_and_unowned_output_warnings_suppress_stderr_and_match_snapshots()
+{
+    let project = TempProject::empty(
+        r#"{
+            "name": "json-pattern-warnings",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node -e \"console.log('ran')\""
+            }
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "build": {
+                    "cache": true,
+                    "inputs": ["package.json", "does-not-exist/**"],
+                    "outputs": ["missing-out/**"],
+                    "cacheEnv": []
+                }
+            }
+        }"#,
+    );
+
+    let out = lpm(&project)
+        .args(["run", "build", "--no-verify-deps", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("lpm: warning:"),
+        "json mode must suppress human stderr warnings: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut env = parse_json_output(&out.stdout);
+    redact_run_durations(&mut env);
+    insta::assert_json_snapshot!(env, @r###"
+    {
+      "success": true,
+      "tasks": [
+        {
+          "name": "build",
+          "success": true,
+          "cached": false,
+          "skipped": false,
+          "duration_ms": "[DURATION]"
+        }
+      ],
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "cached": 0,
+      "duration_ms": "[DURATION]",
+      "warnings": [
+        {
+          "code": "unmatched_input_pattern",
+          "task": "build",
+          "pattern": "does-not-exist/**"
+        },
+        {
+          "code": "output_pattern_unmatched",
+          "task": "build",
+          "patterns": [
+            "missing-out/**"
+          ]
+        }
+      ]
+    }
+    "###);
+
+    let unowned_project = TempProject::empty(
+        r#"{
+            "name": "json-unowned-warning",
+            "version": "1.0.0",
+            "scripts": {
+                "build": "node -e \"console.log('ran')\""
+            }
+        }"#,
+    );
+    unowned_project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "build": {
+                    "cache": true,
+                    "inputs": ["package.json", "does-not-exist/**"],
+                    "outputs": ["missing-out/**"],
+                    "cacheEnv": []
+                }
+            }
+        }"#,
+    );
+    unowned_project.write_file("missing-out/manual.txt", "keep\n");
+    let unowned = lpm(&unowned_project)
+        .args(["run", "build", "--no-verify-deps", "--json"])
+        .output()
+        .unwrap();
+    assert!(unowned.status.success());
+    assert!(
+        !String::from_utf8_lossy(&unowned.stderr).contains("lpm: warning:"),
+        "json mode must suppress human stderr warnings: {}",
+        String::from_utf8_lossy(&unowned.stderr)
+    );
+    let mut unowned_env = parse_json_output(&unowned.stdout);
+    redact_run_durations(&mut unowned_env);
+    insta::assert_json_snapshot!(unowned_env, @r###"
+    {
+      "success": true,
+      "tasks": [
+        {
+          "name": "build",
+          "success": true,
+          "cached": false,
+          "skipped": false,
+          "duration_ms": "[DURATION]"
+        }
+      ],
+      "total": 1,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "cached": 0,
+      "duration_ms": "[DURATION]",
+      "warnings": [
+        {
+          "code": "unmatched_input_pattern",
+          "task": "build",
+          "pattern": "does-not-exist/**"
+        },
+        {
+          "code": "outputs_not_cached_unowned",
+          "task": "build",
+          "paths": [
+            "missing-out/manual.txt"
+          ],
+          "hint": "narrow outputs to generated files or clean the output directory once so LPM can track them"
+        }
+      ]
+    }
+    "###);
+}
+
+#[test]
+fn lpm_verify_json_surfaces_cache_warnings_untracked_outputs_and_output_conflict_with_empty_stderr()
+{
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-cache-warnings",
+            "version": "1.0.0",
+            "scripts": {
+                "test": "node -e \"const fs=require('fs');fs.mkdirSync('dist',{recursive:true});fs.writeFileSync('dist/report.txt','ok');\""
+            }
+        }"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "test": {
+                    "cache": true,
+                    "inputs": ["package.json"],
+                    "outputs": ["dist/**"],
+                    "cacheEnv": []
+                }
+            }
+        }"#,
+    );
+
+    let first = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("initial lpm verify --json");
+    assert!(first.status.success());
+    assert!(
+        String::from_utf8_lossy(&first.stderr).trim().is_empty(),
+        "verify --json stderr must be empty"
+    );
+
+    project.write_file("dist/notes.txt", "hand-written\n");
+    let hit = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("cached lpm verify --json with untracked output");
+    assert!(hit.status.success());
+    assert!(
+        String::from_utf8_lossy(&hit.stderr).trim().is_empty(),
+        "verify --json stderr must be empty on untracked_outputs: {}",
+        String::from_utf8_lossy(&hit.stderr)
+    );
+    let mut hit_env = parse_json_output(&hit.stdout);
+    hit_env["duration_ms"] = serde_json::json!("[DURATION]");
+    for step in hit_env["steps"].as_array_mut().unwrap() {
+        step["duration_ms"] = serde_json::json!("[DURATION]");
+    }
+    insta::assert_json_snapshot!(hit_env, @r###"
+    {
+      "success": true,
+      "scope": {
+        "mode": "project",
+        "targets": [
+          "verify-cache-warnings"
+        ]
+      },
+      "steps": [
+        {
+          "name": "install_freshness",
+          "status": "passed",
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "typecheck",
+          "status": "skipped",
+          "reason": "no typecheck script declared",
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "lint",
+          "status": "skipped",
+          "reason": "no lint script declared",
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "test",
+          "status": "passed",
+          "targets_run": 1,
+          "cached": 1,
+          "duration_ms": "[DURATION]"
+        }
+      ],
+      "failures": [],
+      "warnings": [
+        {
+          "code": "untracked_outputs",
+          "task": "test",
+          "paths": [
+            "dist/notes.txt"
+          ]
+        }
+      ],
+      "duration_ms": "[DURATION]"
+    }
+    "###);
+
+    std::fs::remove_file(project.path().join("dist/notes.txt")).unwrap();
+    project.write_file("dist/report.txt", "edited-by-user\n");
+    let conflict = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("lpm verify --json with output_conflict");
+    assert!(conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).trim().is_empty(),
+        "verify --json stderr must be empty on output_conflict: {}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+    let mut conflict_env = parse_json_output(&conflict.stdout);
+    conflict_env["duration_ms"] = serde_json::json!("[DURATION]");
+    for step in conflict_env["steps"].as_array_mut().unwrap() {
+        step["duration_ms"] = serde_json::json!("[DURATION]");
+    }
+    insta::assert_json_snapshot!(conflict_env, @r###"
+    {
+      "success": true,
+      "scope": {
+        "mode": "project",
+        "targets": [
+          "verify-cache-warnings"
+        ]
+      },
+      "steps": [
+        {
+          "name": "install_freshness",
+          "status": "passed",
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "typecheck",
+          "status": "skipped",
+          "reason": "no typecheck script declared",
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "lint",
+          "status": "skipped",
+          "reason": "no lint script declared",
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "test",
+          "status": "passed",
+          "targets_run": 1,
+          "duration_ms": "[DURATION]"
+        }
+      ],
+      "failures": [],
+      "warnings": [
+        {
+          "code": "output_conflict",
+          "task": "test",
+          "cache_miss_reason": "output_conflict",
+          "paths": [
+            "dist/report.txt"
+          ]
+        }
+      ],
+      "duration_ms": "[DURATION]"
+    }
+    "###);
+}
+
+#[test]
+fn lpm_verify_json_preserves_output_conflict_warning_when_task_fails() {
+    let project = TempProject::empty(
+        r#"{
+            "name": "verify-failing-conflict",
+            "version": "1.0.0",
+            "scripts": {
+                "test": "node test.js"
+            }
+        }"#,
+    );
+    project.write_file(
+        "test.js",
+        r#"
+const fs = require('fs');
+fs.mkdirSync('dist', { recursive: true });
+if (fs.existsSync('dist/report.txt') && fs.readFileSync('dist/report.txt', 'utf8').includes('fail')) {
+  console.error('conflict caused failure');
+  process.exit(1);
+}
+fs.writeFileSync('dist/report.txt', 'ok');
+"#,
+    );
+    project.write_file(
+        "lpm.json",
+        r#"{
+            "tasks": {
+                "test": {
+                    "cache": true,
+                    "inputs": ["package.json", "test.js"],
+                    "outputs": ["dist/**"],
+                    "cacheEnv": []
+                }
+            }
+        }"#,
+    );
+
+    let first = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("initial lpm verify --json");
+    assert!(first.status.success());
+
+    project.write_file("dist/report.txt", "user-edit-causes-fail\n");
+    let failed = lpm(&project)
+        .args(["verify", "--json"])
+        .output()
+        .expect("failing lpm verify --json after output conflict");
+    assert!(
+        !failed.status.success(),
+        "expected verify to fail after user edit: {}",
+        String::from_utf8_lossy(&failed.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).trim().is_empty(),
+        "verify --json stderr must be empty on failure: {}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    let mut env = parse_json_output(&failed.stdout);
+    env["duration_ms"] = serde_json::json!("[DURATION]");
+    if env.get("log_path").is_some() {
+        env["log_path"] = serde_json::json!("[LOG_PATH]");
+    }
+    for step in env["steps"].as_array_mut().unwrap() {
+        step["duration_ms"] = serde_json::json!("[DURATION]");
+    }
+    insta::assert_json_snapshot!(env, @r###"
+    {
+      "success": false,
+      "error": "verification failed in test",
+      "error_code": "verify_failed",
+      "scope": {
+        "mode": "project",
+        "targets": [
+          "verify-failing-conflict"
+        ]
+      },
+      "steps": [
+        {
+          "name": "install_freshness",
+          "status": "passed",
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "typecheck",
+          "status": "skipped",
+          "reason": "no typecheck script declared",
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "lint",
+          "status": "skipped",
+          "reason": "no lint script declared",
+          "duration_ms": "[DURATION]"
+        },
+        {
+          "name": "test",
+          "status": "failed",
+          "targets_run": 1,
+          "duration_ms": "[DURATION]"
+        }
+      ],
+      "failures": [
+        {
+          "step": "test",
+          "script": "test",
+          "exit_code": 1,
+          "failure_tail": "conflict caused failure",
+          "rerun_command": "lpm run test",
+          "rerun_argv": [
+            "lpm",
+            "run",
+            "test"
+          ]
+        }
+      ],
+      "warnings": [
+        {
+          "code": "output_conflict",
+          "task": "test",
+          "cache_miss_reason": "output_conflict",
+          "paths": [
+            "dist/report.txt"
+          ]
+        }
+      ],
+      "log_path": "[LOG_PATH]",
+      "remediation": {
+        "actor": "agent",
+        "summary": "Fix the failing `test` verification step and re-run `lpm verify`.",
+        "command": "lpm run test"
+      },
+      "duration_ms": "[DURATION]"
+    }
+    "###);
+}

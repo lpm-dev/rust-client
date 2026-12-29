@@ -193,6 +193,10 @@ fn generate(
                         lpm_runner::lpm_json::ConfigReadError::Schema { error, .. } => {
                             Error::Schema(error)
                         }
+                        other @ (lpm_runner::lpm_json::ConfigReadError::UnknownKey { .. }
+                        | lpm_runner::lpm_json::ConfigReadError::InvalidCacheEnv {
+                            ..
+                        }) => Error::Configuration(other.to_string()),
                     },
                 )?,
             ),

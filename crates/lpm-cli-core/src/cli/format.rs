@@ -832,6 +832,28 @@ pub(crate) fn json_error_value(error: &lpm_common::LpmError) -> serde_json::Valu
                 "Pass --use-oxfmt-defaults to format with Oxfmt defaults",
             ],
         }),
+        lpm_common::LpmError::UnknownConfigKey(info) => {
+            let mut json = serde_json::json!({
+                "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+                "success": false,
+                "error": format!("{error}"),
+                "error_code": error.error_code(),
+                "path": info.path,
+                "key": info.key,
+            });
+            if let Some(suggestion) = &info.did_you_mean {
+                json["did_you_mean"] = serde_json::json!(suggestion);
+            }
+            json
+        }
+        lpm_common::LpmError::InvalidCacheEnv(info) => serde_json::json!({
+            "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
+            "success": false,
+            "error": format!("{error}"),
+            "error_code": error.error_code(),
+            "path": info.path,
+            "pattern": info.pattern,
+        }),
         _ => serde_json::json!({
             "schema_version": crate::json_contract::ERROR_ENVELOPE_SCHEMA_VERSION,
             "success": false,
@@ -1863,6 +1885,30 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
                 "Cron command failed",
             ))];
             push_multiline_detail(&mut lines, "reason", message);
+            push_diagnostic_help(&mut lines, error);
+            lines
+        }
+        lpm_common::LpmError::UnknownConfigKey(info) => {
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Unknown key in lpm.json",
+            ))];
+            push_detail(&mut lines, "path", install_ui::yellow(&info.path));
+            if let Some(suggestion) = &info.did_you_mean {
+                push_detail(
+                    &mut lines,
+                    "hint",
+                    install_ui::cyan(&format!("did you mean '{suggestion}'?")),
+                );
+            }
+            push_diagnostic_help(&mut lines, error);
+            lines
+        }
+        lpm_common::LpmError::InvalidCacheEnv(info) => {
+            let mut lines = vec![SlimErrorLine::Failed(install_ui::TerminalLine::new(
+                "Invalid cacheEnv entry in lpm.json",
+            ))];
+            push_detail(&mut lines, "path", install_ui::yellow(&info.path));
+            push_detail(&mut lines, "pattern", install_ui::cyan(&info.pattern));
             push_diagnostic_help(&mut lines, error);
             lines
         }

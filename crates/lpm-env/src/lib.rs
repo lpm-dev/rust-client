@@ -65,6 +65,7 @@ pub use stored::{
 };
 pub use unknown_fields::{
     UnknownField, first_unknown_definition_field, first_unknown_schema_field,
+    format_unknown_key_serde_error, nearest_known_config_key, parse_unknown_key_serde_error,
 };
 pub use validate::{EnvValidator, ValidationError, ValidationErrorKind, validate, validate_schema};
 

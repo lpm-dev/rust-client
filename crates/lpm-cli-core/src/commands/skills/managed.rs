@@ -3480,7 +3480,9 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::FocusExcludesTarget(_)
         | LpmError::EnvNotFound(_)
         | LpmError::FmtPrettierConfigConflict(_)
-        | LpmError::Cron { .. }) => error.to_string(),
+        | LpmError::Cron { .. }
+        | LpmError::UnknownConfigKey(_)
+        | LpmError::InvalidCacheEnv(_)) => error.to_string(),
     }
 }
 
