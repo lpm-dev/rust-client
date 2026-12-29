@@ -169,7 +169,7 @@ pub fn download_github_archive_to_file<'fut>(
                     .to_string(),
             ));
         }
-        let expected = expected_integrity.map(Integrity::parse).transpose()?;
+        let expected = expected_integrity.map(lpm_common::Sri::parse).transpose()?;
 
         let client = github_http_client()?;
         let mut body_retry = lpm_registry::TarballBodyRetry::default();
@@ -189,14 +189,16 @@ pub fn download_github_archive_to_file<'fut>(
         let sha512_sri = sha512_integrity.to_string();
         let sri = match expected {
             Some(expected) => {
-                let computed = match expected.algorithm {
+                let computed = match expected.strongest_algorithm() {
                     HashAlgorithm::Sha512 => &sha512_integrity,
-                    HashAlgorithm::Sha256 | HashAlgorithm::Sha1 => expected_computed
-                        .as_ref()
-                        .expect("non-SHA-512 expected integrity is hashed while spooling"),
+                    HashAlgorithm::Sha384 | HashAlgorithm::Sha256 | HashAlgorithm::Sha1 => {
+                        expected_computed
+                            .as_ref()
+                            .expect("non-SHA-512 expected integrity is hashed while spooling")
+                    }
                 };
                 expected.verify_integrity(computed)?;
-                expected.to_string()
+                computed.to_string()
             }
             None => sha512_sri.clone(),
         };
@@ -251,7 +253,7 @@ async fn spool_github_archive(
     client: &reqwest::Client,
     url: &Url,
     endpoints: &GitHubEndpoints,
-    expected_integrity: Option<&Integrity>,
+    expected_integrity: Option<&lpm_common::Sri>,
 ) -> Result<SpooledGitHubArchive, lpm_registry::TarballBodyError> {
     use lpm_registry::TarballBodyError;
 
@@ -331,8 +333,8 @@ async fn spool_github_archive(
 
     let mut sha512 = sha2::Sha512::new();
     let mut expected_hasher = expected_integrity
-        .filter(|expected| expected.algorithm != HashAlgorithm::Sha512)
-        .map(Integrity::hasher);
+        .filter(|expected| expected.strongest_algorithm() != HashAlgorithm::Sha512)
+        .map(lpm_common::Sri::hasher);
     let mut compressed_size = 0_u64;
     while let Some(chunk) = super::fetch::next_body_chunk(&mut response)
         .await

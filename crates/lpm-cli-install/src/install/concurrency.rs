@@ -373,14 +373,13 @@ pub(super) async fn prevalidate_v2_reusable_objects_with_fresh(
         })
         .filter_map(|package| {
             let pin = package.integrity.as_deref()?;
-            if checked_pins.is_empty() {
-                return Some(pin);
-            }
-            Some(
-                checked_pins
-                    .get(&install_pkg_key(package))
-                    .map_or(pin, String::as_str),
-            )
+            let sri = checked_pins
+                .get(&install_pkg_key(package))
+                .map_or(pin, String::as_str);
+            // Multi-hash SRIs or tokens with `?options` never directly name an
+            // `objects/<algo>-<hex>` directory — they can only hit via `checked_pins`.
+            let mut scratch = [0u8; 64];
+            lpm_common::integrity::Integrity::decode_into(sri, &mut scratch).map(|_| sri)
         })
         .collect();
 

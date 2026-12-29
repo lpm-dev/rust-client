@@ -1123,6 +1123,11 @@ pub(super) struct OnlineFetchPhaseInput<'a> {
     pub(super) removed_peers_empty: bool,
     pub(super) allow_unify_under_security_gates: bool,
     pub(super) workspace_member_names: &'a HashSet<String>,
+    pub(super) also_verify_integrities: Arc<HashMap<String, Vec<String>>>,
+    pub(super) unverified_empty_deps_remote_tarballs: &'a HashSet<String>,
+    pub(super) override_set: &'a lpm_resolver::OverrideSet,
+    pub(super) auto_install_peers: bool,
+    pub(super) frozen_lockfile_active: bool,
 }
 
 pub(super) struct OnlineFetchPhaseResult {
@@ -1154,6 +1159,10 @@ pub(super) struct OnlineFetchPhaseResult {
     pub(super) proven_pins: HashMap<String, ProvenPin>,
     pub(super) blocked_set_prefetch: Option<Arc<lifecycle::BlockedSetMetadataPrefetch>>,
     pub(super) structured_warnings: Vec<serde_json::Value>,
+    /// True when a cold mutable replay discovered that an empty-deps remote
+    /// tarball row actually declares required unbundled dependencies and needs
+    /// fresh online resolution to capture them.
+    pub(super) needs_fresh_resolution_for_tarball_deps: bool,
 }
 
 fn check_registry_tarball_name_mismatch(
@@ -1455,6 +1464,11 @@ pub(super) async fn run_online_fetch_phase(
         removed_peers_empty,
         allow_unify_under_security_gates,
         workspace_member_names,
+        also_verify_integrities,
+        unverified_empty_deps_remote_tarballs,
+        override_set,
+        auto_install_peers,
+        frozen_lockfile_active,
     } = input;
     let mut spec_stats = SpeculativeStats::default();
     let mut walker_summary_final: Option<lpm_resolver::WalkerSummary> = None;
@@ -2187,9 +2201,10 @@ pub(super) async fn run_online_fetch_phase(
         _ => HashMap::new(),
     };
     // What the store holds for the packages found through `checked_pins`,
-    // by package key. No bytes were checked against their pins by this
-    // install, so they stay apart from `integrity_map` and out of the
-    // lockfile.
+    // by package key. Normally no bytes were checked against their pins by this
+    // install so they stay apart from `integrity_map`, except when
+    // `also_verify_integrities` upgrades a proven warm checked-pin hit and
+    // records its stored `sha512` into `integrity_map` for lockfile writeback.
     let mut stored_integrities: HashMap<String, String> = HashMap::new();
     let v2_reusable_prevalidation = if !force && v2_mode && !prevalidate_slice.is_empty() {
         match store_v2_handle.as_ref() {
@@ -2340,7 +2355,22 @@ pub(super) async fn run_online_fetch_phase(
             .is_some_and(|id| unified_optional_peer_ids.contains(&id));
         let pin = p.integrity.as_deref();
         let stored_sri = pin.map(|pin| checked_pins.get(&package_key).map_or(pin, String::as_str));
-        if !warm_link_hits.is_empty()
+        let extra_verify_pins = also_verify_integrities.get(&package_key);
+        let extra_verify_satisfied_in_store = extra_verify_pins.is_none_or(|pins| {
+            v2_mode
+                && stored_sri.is_some_and(|sri| {
+                    store_v2_handle.as_deref().is_some_and(|store_v2| {
+                        pins.iter().all(|extra_pin| {
+                            store_v2
+                                .checked_pin(&p.name, &p.version, extra_pin)
+                                .as_deref()
+                                == Some(sri)
+                        })
+                    })
+                })
+        });
+        if extra_verify_satisfied_in_store
+            && !warm_link_hits.is_empty()
             && let Some(instance_id) = p.instance_id
             && let Some(ready) = warm_link_hits.remove(&instance_id)
         {
@@ -2380,6 +2410,13 @@ pub(super) async fn run_online_fetch_phase(
             {
                 coordinator.record_shared_fallback_entry(graph_key.dir_name(), target);
             }
+            if extra_verify_pins.is_some()
+                && let Some(sri) = stored_sri
+            {
+                integrity_map
+                    .entry(package_key.clone())
+                    .or_insert_with(|| sri.to_owned());
+            }
             spec_tracker.mark_consumed_if_completed(&package_key);
             fetch_stage_timings.link_dispatch_count += 1;
             v2_event_link_handles.push(V2LinkHandle::Ready(Box::new(ready)));
@@ -2390,7 +2427,8 @@ pub(super) async fn run_online_fetch_phase(
             continue;
         }
         let freshly_pre_resolved = fresh_non_registry_materialized.contains(&package_key);
-        if !force
+        if extra_verify_satisfied_in_store
+            && !force
             && v2_mode
             && !is_local_source
             && let Some(reusable_object) =
@@ -2431,6 +2469,13 @@ pub(super) async fn run_online_fetch_phase(
                         prefetch_dir,
                     ));
                 }
+            }
+            if extra_verify_pins.is_some()
+                && let Some(sri) = stored_sri
+            {
+                integrity_map
+                    .entry(package_key.clone())
+                    .or_insert_with(|| sri.to_owned());
             }
             spec_tracker.mark_consumed_if_completed(&package_key);
             if let Some(stored_sri) = stored_sri
@@ -2528,7 +2573,8 @@ pub(super) async fn run_online_fetch_phase(
         //
         // Falls through to the regular fetch path on any error — the
         // re-download is the correct fallback and matches pre- // behavior under v2 mode.
-        if !force
+        if extra_verify_pins.is_none()
+            && !force
             && v2_mode
             && !is_local_source
             && let Some(v2_store) = store_v2_handle.as_deref()
@@ -2619,7 +2665,8 @@ pub(super) async fn run_online_fetch_phase(
             }
         }
 
-        if (!force || is_local_archive || freshly_pre_resolved)
+        if extra_verify_satisfied_in_store
+            && (!force || is_local_archive || freshly_pre_resolved)
             && !v2_mode
             && p.store_has_source_aware(&store, project_dir)
         {
@@ -3811,6 +3858,10 @@ pub(super) async fn run_online_fetch_phase(
             let blocked_set_prefetch_c = (!is_unified_provider)
                 .then(|| blocked_set_prefetch.clone())
                 .flatten();
+            let extra_verify_for_pkg: Vec<String> = also_verify_integrities
+                .get(&install_pkg_key(&p))
+                .cloned()
+                .unwrap_or_default();
 
             let fetch_span =
                 tracing::debug_span!(target: "lpm_install_timeline", "authoritative_fetch_task");
@@ -3896,6 +3947,7 @@ pub(super) async fn run_online_fetch_phase(
                 };
 
                 if !force_flag
+                    && extra_verify_for_pkg.is_empty()
                     && let (Some(store_v2), Some(expected_sri)) =
                         (store_v2_ref.as_ref(), p.integrity.clone())
                 {
@@ -4010,6 +4062,7 @@ pub(super) async fn run_online_fetch_phase(
                     .then(|| p.store_path_source_aware(&store_ref, &project_dir_buf, None))
                     .flatten();
                 if check_v1_store
+                    && extra_verify_for_pkg.is_empty()
                     && p.store_has_source_aware(&store_ref, &project_dir_buf)
                     && let Some(existing_path) = store_path_pre_fetch
                 {
@@ -4102,7 +4155,7 @@ pub(super) async fn run_online_fetch_phase(
                     None
                 };
                 let fetched = if is_tarball_source {
-                    Box::pin(fetch_and_store_tarball_url(
+                    Box::pin(fetch_and_store_tarball_url_with_extra_pins(
                         &client,
                         &store_ref,
                         store_v2_arg,
@@ -4110,12 +4163,13 @@ pub(super) async fn run_online_fetch_phase(
                         queue_wait_ms,
                         permit,
                         &fetch_extract_limiter_c,
+                        &extra_verify_for_pkg,
                     ))
                     .await
                     .map(|(sri, timings, url, obj)| (sri, timings, url, obj, None, None))
                 } else {
                     fetch_and_store_registry_with_fused_spec(
-                        streaming_fetch,
+                        streaming_fetch && extra_verify_for_pkg.is_empty(),
                         &client,
                         &route_table_c,
                         &store_ref,
@@ -4135,6 +4189,7 @@ pub(super) async fn run_online_fetch_phase(
                         key_guard.take(),
                         fused_spec.clone(),
                         inline_project_link,
+                        &extra_verify_for_pkg,
                     )
                     .await
                 };
@@ -4375,7 +4430,13 @@ pub(super) async fn run_online_fetch_phase(
     let apply_fetch_writebacks = |packages: &mut [InstallPackage], lockfile_rows: bool| {
         for p in packages {
             let key = install_pkg_key(p);
+            let is_also_verify_pin = also_verify_integrities.get(&key).is_some_and(|pins| {
+                p.integrity
+                    .as_deref()
+                    .is_some_and(|cur| pins.iter().any(|ep| ep == cur))
+            });
             let keeps_signed_pin = lockfile_rows
+                && !is_also_verify_pin
                 && !p.registry_signatures.is_empty()
                 && p.integrity
                     .as_deref()
@@ -4433,6 +4494,59 @@ pub(super) async fn run_online_fetch_phase(
         }
         if let Some(stored) = stored_integrities.get(&install_pkg_key(p)) {
             p.integrity = Some(stored.clone());
+        }
+    }
+
+    // Replayed remote tarball rows whose unfiltered lockfile entry had empty
+    // dependencies may come from an older lockfile that skipped archive
+    // dependency extraction. Verify their extracted manifest before linking so
+    // required unbundled dependencies are never silently omitted.
+    let mut needs_fresh_resolution_for_tarball_deps = false;
+    if used_lockfile && !unverified_empty_deps_remote_tarballs.is_empty() {
+        for p in &packages {
+            if !unverified_empty_deps_remote_tarballs.contains(&install_pkg_key(p)) {
+                continue;
+            }
+            let package_dir = p.integrity.as_deref().and_then(|sri| {
+                store_v2_handle
+                    .as_deref()
+                    .and_then(|v2| {
+                        v2.reusable_object_dir_for_pin(&p.name, &p.version, sri)
+                            .ok()
+                    })
+                    .flatten()
+                    .filter(|dir| dir.join("package.json").is_file())
+                    .or_else(|| {
+                        store
+                            .tarball_store_path(sri)
+                            .ok()
+                            .or_else(|| {
+                                lpm_common::Sri::parse(sri)
+                                    .ok()
+                                    .and_then(|parsed| {
+                                        parsed.single_canonical().map(|c| c.to_string())
+                                    })
+                                    .and_then(|single| store.tarball_store_path(&single).ok())
+                            })
+                            .filter(|dir| dir.join("package.json").is_file())
+                    })
+            });
+            if let Some(dir) = package_dir
+                && super::source_resolution::archive_has_unbundled_dependencies(
+                    &dir,
+                    Some(override_set),
+                    auto_install_peers,
+                )
+            {
+                if frozen_lockfile_active {
+                    return Err(LpmError::Lockfile(format!(
+                        "Frozen lockfile mismatch\n  package     {}@{}\n  reason      locked remote tarball declares unbundled dependencies missing from lpm.lock\n  hint        run `lpm install` locally and commit the updated lpm.lock",
+                        p.name, p.version,
+                    )));
+                }
+                needs_fresh_resolution_for_tarball_deps = true;
+                break;
+            }
         }
     }
 
@@ -4552,6 +4666,7 @@ pub(super) async fn run_online_fetch_phase(
         proven_pins,
         blocked_set_prefetch,
         structured_warnings,
+        needs_fresh_resolution_for_tarball_deps,
     })
 }
 
@@ -7673,6 +7788,7 @@ async fn store_downloaded_registry_tarball(
     final_url: String,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
     inline_project_link: Option<InlineProjectLink>,
+    also_verify_pins: &[String],
 ) -> Result<RegistryFetchOutcome, LpmError> {
     // For ordinary in-memory tarballs, bound how many downloaded archives queue
     // ahead of extractors BEFORE dropping `download_permit` so 48 concurrent
@@ -7724,6 +7840,7 @@ async fn store_downloaded_registry_tarball(
     let version = p.version.clone();
     let store = store.clone();
     let store_v2 = store_v2.cloned();
+    let extra_pins = also_verify_pins.to_vec();
     // Pass `extract_permit` into the closure rather than holding it across
     // `run_inline_project_link`: releasing the extract slot right after object
     // publish eliminates head-of-line blocking behind APFS/Btrfs
@@ -7734,6 +7851,21 @@ async fn store_downloaded_registry_tarball(
     let ((stage, fresh_object, fused_link, inline_link_result, result_sri), integrity_ms) =
         run_blocking_extract(None, move || {
             let mut extract_permit = extract_permit;
+            if !extra_pins.is_empty() {
+                let subject = format!("{name}@{version}");
+                for pin in &extra_pins {
+                    let parsed = lpm_common::Sri::parse(pin)?;
+                    let check = match &downloaded {
+                        lpm_registry::AdaptiveDownloadedTarball::InMemory(buffered) => {
+                            parsed.verify(&buffered.bytes)
+                        }
+                        lpm_registry::AdaptiveDownloadedTarball::File(downloaded) => {
+                            parsed.verify_file(downloaded.file.path())
+                        }
+                    };
+                    check.map_err(|err| err.with_integrity_subject(subject.as_str()))?;
+                }
+            }
             if let Some(store_v2) = store_v2 {
                 if let Some(spec) = fused_spec {
                     let res = match downloaded {
@@ -7754,6 +7886,9 @@ async fn store_downloaded_registry_tarball(
                                 &spec,
                             )?,
                     };
+                    for pin in &extra_pins {
+                        let _ = store_v2.record_checked_pin(&name, &version, pin, &res.source_sri);
+                    }
                     drop(extract_permit.take());
                     return Ok((
                         (
@@ -7785,6 +7920,9 @@ async fn store_downloaded_registry_tarball(
                             integrity.as_deref(),
                         )?,
                 };
+                for pin in &extra_pins {
+                    let _ = store_v2.record_checked_pin(&name, &version, pin, &sri);
+                }
                 // Release extract permit before inline link materialization so
                 // waiting extractions start immediately instead of blocking
                 // behind `VolumePopulatePermit`.
@@ -7974,6 +8112,7 @@ async fn spool_open_registry_response_and_store(
         request.url.to_string(),
         fused_spec,
         inline_project_link,
+        &[],
     )
     .await
 }
@@ -8026,6 +8165,7 @@ pub(super) async fn fetch_and_store_legacy(
         install_accounting,
         None,
         None,
+        &[],
     )
     .await
     .map(|(sri, timings, url, obj, _, _)| (sri, timings, url, obj))
@@ -8048,6 +8188,7 @@ async fn fetch_and_store_legacy_inner(
     install_accounting: ManagedInstallAccounting,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
     inline_project_link: Option<InlineProjectLink>,
+    also_verify_pins: &[String],
 ) -> Result<RegistryFetchOutcome, LpmError> {
     use std::sync::atomic::Ordering;
 
@@ -8213,6 +8354,7 @@ async fn fetch_and_store_legacy_inner(
         final_url,
         fused_spec,
         inline_project_link,
+        also_verify_pins,
     )
     .await
 }
@@ -8239,13 +8381,45 @@ async fn fetch_and_store_legacy_inner(
 /// Returns `(computed_sri, task_timings, final_url)` matching the
 /// other fetch paths' shape so the install loop can aggregate the
 /// three uniformly.
+#[cfg(test)]
+pub(super) async fn fetch_and_store_tarball_url(
+    client: &Arc<RegistryClient>,
+    store: &PackageStore,
+    store_v2: Option<&lpm_store::v2::Store>,
+    p: &InstallPackage,
+    queue_wait_ms: u128,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    fetch_extract_limiter: &FetchExtractLimiter,
+) -> Result<
+    (
+        String,
+        TaskTimings,
+        String,
+        Option<lpm_store::v2::ExtractedObject>,
+    ),
+    LpmError,
+> {
+    fetch_and_store_tarball_url_with_extra_pins(
+        client,
+        store,
+        store_v2,
+        p,
+        queue_wait_ms,
+        permit,
+        fetch_extract_limiter,
+        &[],
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
     target = "lpm_install_timeline",
     level = "debug",
     name = "url_tarball",
     skip_all
 )]
-pub(super) async fn fetch_and_store_tarball_url(
+pub(super) async fn fetch_and_store_tarball_url_with_extra_pins(
     client: &Arc<RegistryClient>,
     store: &PackageStore,
     // — see [`fetch_and_store_streaming`] for the
@@ -8255,6 +8429,7 @@ pub(super) async fn fetch_and_store_tarball_url(
     queue_wait_ms: u128,
     permit: tokio::sync::OwnedSemaphorePermit,
     fetch_extract_limiter: &FetchExtractLimiter,
+    also_verify_pins: &[String],
 ) -> Result<
     (
         String,
@@ -8304,6 +8479,9 @@ pub(super) async fn fetch_and_store_tarball_url(
     let store = store.clone();
     let store_v2 = store_v2.cloned();
     let expected_integrity = p.integrity.clone();
+    let extra_pins = also_verify_pins.to_vec();
+    let pkg_name = p.name.clone();
+    let pkg_version = p.version.clone();
     let span = tracing::debug_span!(target: "lpm_install_timeline", "url_extract");
     #[cfg(test)]
     let worker_gate = fetch_extract_limiter
@@ -8316,12 +8494,23 @@ pub(super) async fn fetch_and_store_tarball_url(
         move || -> Result<_, LpmError> {
             #[cfg(test)]
             let _worker_gate = worker_gate.map(|gate| gate.enter());
+            if !extra_pins.is_empty() {
+                let subject = format!("{pkg_name}@{pkg_version}");
+                for pin in &extra_pins {
+                    lpm_common::Sri::parse(pin)?
+                        .verify_file(downloaded.file.path())
+                        .map_err(|err| err.with_integrity_subject(subject.as_str()))?;
+                }
+            }
             if let Some(store_v2) = store_v2 {
                 let (object, sri, stage) = store_v2.extract_object_from_file_with_fresh_integrity(
                     downloaded.file.path(),
                     &downloaded.sha512_sri,
                     expected_integrity.as_deref(),
                 )?;
+                for pin in &extra_pins {
+                    let _ = store_v2.record_checked_pin(&pkg_name, &pkg_version, pin, &sri);
+                }
                 Ok((stage, Some(object), sri))
             } else {
                 let extract_start = std::time::Instant::now();
@@ -8759,6 +8948,7 @@ pub(super) async fn fetch_and_store_registry(
         key_guard,
         None,
         None,
+        &[],
     )
     .await
     .map(|(sri, timings, url, obj, _, _)| (sri, timings, url, obj))
@@ -8788,8 +8978,12 @@ pub(super) async fn fetch_and_store_registry_with_fused_spec(
     key_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     fused_spec: Option<lpm_store::v2::FusedLinkSpec>,
     inline_project_link: Option<InlineProjectLink>,
+    also_verify_pins: &[String],
 ) -> Result<RegistryFetchOutcome, LpmError> {
-    if streaming_fetch && let Some(target) = stream_target(store_v2, v2_streaming_eligibility) {
+    if streaming_fetch
+        && also_verify_pins.is_empty()
+        && let Some(target) = stream_target(store_v2, v2_streaming_eligibility)
+    {
         return Box::pin(fetch_and_store_streaming_inner(
             client,
             route_table,
@@ -8822,6 +9016,7 @@ pub(super) async fn fetch_and_store_registry_with_fused_spec(
         install_accounting,
         fused_spec,
         inline_project_link,
+        also_verify_pins,
     ))
     .await;
     drop(key_guard);

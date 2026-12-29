@@ -376,6 +376,317 @@ impl CompactRange {
             }
         }
     }
+
+    /// Returns `true` when every version satisfying `self` is guaranteed to
+    /// satisfy `other`. Fails closed (`false`) when either range uses the
+    /// `node-semver` fallback path or containment cannot be proven.
+    pub fn is_subset_of(&self, other: &Self) -> bool {
+        let (Some(self_comps), Some(other_comps)) =
+            (self.fast_comparators(), other.fast_comparators())
+        else {
+            return false;
+        };
+        let self_stable = merged_stable_intervals(self_comps);
+        let other_stable = merged_stable_intervals(other_comps);
+        if !self_stable.iter().all(|s| {
+            other_stable
+                .iter()
+                .any(|o| o.start <= s.start && s.end <= o.end)
+        }) {
+            return false;
+        }
+        self_comps.iter().all(|comp| {
+            let pre = comp.prerelease_set();
+            pre.is_subset_of(other_comps)
+        })
+    }
+
+    /// Returns `true` when no version can satisfy both `self` and `other`.
+    /// Fails closed (`false`, assuming potential overlap) when either range
+    /// uses the `node-semver` fallback path or disjointness cannot be proven.
+    pub fn is_disjoint_from(&self, other: &Self) -> bool {
+        let (Some(self_comps), Some(other_comps)) =
+            (self.fast_comparators(), other.fast_comparators())
+        else {
+            return false;
+        };
+        let self_stable = merged_stable_intervals(self_comps);
+        let other_stable = merged_stable_intervals(other_comps);
+        for s in &self_stable {
+            for o in &other_stable {
+                if s.start <= o.end && o.start <= s.end {
+                    return false;
+                }
+            }
+        }
+        for s_comp in self_comps {
+            let s_pre = s_comp.prerelease_set();
+            for o_comp in other_comps {
+                if !s_pre.is_disjoint_from(&o_comp.prerelease_set()) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn fast_comparators(&self) -> Option<&[SimpleComparator]> {
+        match &self.matcher {
+            RangeMatcher::Single(comp) => Some(std::slice::from_ref(comp)),
+            RangeMatcher::Disjunction(comps) => Some(comps),
+            RangeMatcher::Fallback(_) => None,
+        }
+    }
+}
+
+type CoreTuple = (u64, u64, u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StableInterval {
+    start: CoreTuple,
+    end: CoreTuple,
+}
+
+fn next_core_tuple((major, minor, patch): CoreTuple) -> Option<CoreTuple> {
+    if let Some(p) = patch.checked_add(1) {
+        Some((major, minor, p))
+    } else if let Some(m) = minor.checked_add(1) {
+        Some((major, m, 0))
+    } else {
+        major.checked_add(1).map(|maj| (maj, 0, 0))
+    }
+}
+
+fn prev_core_tuple((major, minor, patch): CoreTuple) -> Option<CoreTuple> {
+    if let Some(p) = patch.checked_sub(1) {
+        Some((major, minor, p))
+    } else if let Some(m) = minor.checked_sub(1) {
+        Some((major, m, u64::MAX))
+    } else {
+        major.checked_sub(1).map(|maj| (maj, u64::MAX, u64::MAX))
+    }
+}
+
+fn merged_stable_intervals(comps: &[SimpleComparator]) -> Vec<StableInterval> {
+    let mut intervals: Vec<StableInterval> = comps
+        .iter()
+        .filter_map(SimpleComparator::stable_interval)
+        .collect();
+    if intervals.len() <= 1 {
+        return intervals;
+    }
+    intervals.sort_by_key(|interval| (interval.start, interval.end));
+    let mut merged: Vec<StableInterval> = Vec::with_capacity(intervals.len());
+    for interval in intervals {
+        if let Some(last) = merged.last_mut()
+            && (interval.start <= last.end
+                || next_core_tuple(last.end).is_some_and(|next| interval.start <= next))
+        {
+            if interval.end > last.end {
+                last.end = interval.end;
+            }
+        } else {
+            merged.push(interval);
+        }
+    }
+    merged
+}
+
+enum PreSet<'a> {
+    None,
+    Exact(&'a Version),
+    AtLeast { bound: &'a Version, inclusive: bool },
+    AtMost { bound: &'a Version, inclusive: bool },
+}
+
+impl PreSet<'_> {
+    fn core(&self) -> Option<CoreTuple> {
+        let v = match self {
+            Self::None => return None,
+            Self::Exact(v) => v,
+            Self::AtLeast { bound, .. } | Self::AtMost { bound, .. } => bound,
+        };
+        Some((v.major(), v.minor(), v.patch()))
+    }
+
+    fn is_subset_of(&self, other_comps: &[SimpleComparator]) -> bool {
+        match self {
+            Self::None => true,
+            Self::Exact(v) => other_comps.iter().any(|comp| comp.matches(v)),
+            Self::AtLeast { bound, inclusive } => other_comps.iter().any(|comp| {
+                matches!(
+                    comp.prerelease_set(),
+                    PreSet::AtLeast {
+                        bound: o_bound,
+                        inclusive: o_inc,
+                    } if o_bound.same_core(bound)
+                        && (o_bound < *bound || (o_bound == *bound && (o_inc || !*inclusive)))
+                )
+            }),
+            Self::AtMost { bound, inclusive } => other_comps.iter().any(|comp| {
+                matches!(
+                    comp.prerelease_set(),
+                    PreSet::AtMost {
+                        bound: o_bound,
+                        inclusive: o_inc,
+                    } if o_bound.same_core(bound)
+                        && (o_bound > *bound || (o_bound == *bound && (o_inc || !*inclusive)))
+                )
+            }),
+        }
+    }
+
+    fn is_disjoint_from(&self, other: &Self) -> bool {
+        let (Some(a_core), Some(b_core)) = (self.core(), other.core()) else {
+            return true;
+        };
+        if a_core != b_core {
+            return true;
+        }
+        match (self, other) {
+            (Self::None, _) | (_, Self::None) => true,
+            (Self::Exact(a), Self::Exact(b)) => a != b,
+            (Self::Exact(v), Self::AtLeast { bound, inclusive })
+            | (Self::AtLeast { bound, inclusive }, Self::Exact(v)) => {
+                if *inclusive {
+                    v < bound
+                } else {
+                    v <= bound
+                }
+            }
+            (Self::Exact(v), Self::AtMost { bound, inclusive })
+            | (Self::AtMost { bound, inclusive }, Self::Exact(v)) => {
+                if *inclusive {
+                    v > bound
+                } else {
+                    v >= bound
+                }
+            }
+            (
+                Self::AtLeast {
+                    bound: lo,
+                    inclusive: lo_inc,
+                },
+                Self::AtMost {
+                    bound: hi,
+                    inclusive: hi_inc,
+                },
+            )
+            | (
+                Self::AtMost {
+                    bound: hi,
+                    inclusive: hi_inc,
+                },
+                Self::AtLeast {
+                    bound: lo,
+                    inclusive: lo_inc,
+                },
+            ) => lo > hi || (lo == hi && !(*lo_inc && *hi_inc)),
+            (Self::AtLeast { .. }, Self::AtLeast { .. })
+            | (Self::AtMost { .. }, Self::AtMost { .. }) => false,
+        }
+    }
+}
+
+impl SimpleComparator {
+    fn stable_interval(&self) -> Option<StableInterval> {
+        const MIN_TUPLE: CoreTuple = (0, 0, 0);
+        const MAX_TUPLE: CoreTuple = (u64::MAX, u64::MAX, u64::MAX);
+        let (start, end) = match self {
+            Self::Any => (MIN_TUPLE, MAX_TUPLE),
+            Self::Exact(target) => {
+                if target.is_prerelease() {
+                    return None;
+                }
+                let t = (target.major(), target.minor(), target.patch());
+                (t, t)
+            }
+            Self::HalfOpen {
+                lower,
+                upper,
+                lower_inclusive,
+                upper_inclusive,
+            } => {
+                let lower_tuple = (lower.major(), lower.minor(), lower.patch());
+                let start = if lower.is_prerelease() || *lower_inclusive {
+                    lower_tuple
+                } else {
+                    next_core_tuple(lower_tuple)?
+                };
+                let end = if *upper_inclusive {
+                    *upper
+                } else {
+                    prev_core_tuple(*upper)?
+                };
+                (start, end)
+            }
+            Self::Gte(lower) => ((lower.major(), lower.minor(), lower.patch()), MAX_TUPLE),
+            Self::Gt(lower) => {
+                let lower_tuple = (lower.major(), lower.minor(), lower.patch());
+                let start = if lower.is_prerelease() {
+                    lower_tuple
+                } else {
+                    next_core_tuple(lower_tuple)?
+                };
+                (start, MAX_TUPLE)
+            }
+            Self::Lte(upper) => {
+                let upper_tuple = (upper.major(), upper.minor(), upper.patch());
+                let end = if upper.is_prerelease() {
+                    prev_core_tuple(upper_tuple)?
+                } else {
+                    upper_tuple
+                };
+                (MIN_TUPLE, end)
+            }
+            Self::Lt(upper) => {
+                let end = prev_core_tuple((upper.major(), upper.minor(), upper.patch()))?;
+                (MIN_TUPLE, end)
+            }
+            Self::BeforeTuple(major, minor, patch) => {
+                let end = prev_core_tuple((*major, *minor, *patch))?;
+                (MIN_TUPLE, end)
+            }
+        };
+        (start <= end).then_some(StableInterval { start, end })
+    }
+
+    fn prerelease_set(&self) -> PreSet<'_> {
+        match self {
+            Self::Any | Self::BeforeTuple(..) => PreSet::None,
+            Self::Exact(target) if target.is_prerelease() => PreSet::Exact(target),
+            Self::Exact(_) => PreSet::None,
+            Self::HalfOpen {
+                lower,
+                lower_inclusive,
+                ..
+            } if lower.is_prerelease() => PreSet::AtLeast {
+                bound: lower,
+                inclusive: *lower_inclusive,
+            },
+            Self::HalfOpen { .. } => PreSet::None,
+            Self::Gte(lower) if lower.is_prerelease() => PreSet::AtLeast {
+                bound: lower,
+                inclusive: true,
+            },
+            Self::Gte(_) => PreSet::None,
+            Self::Gt(lower) if lower.is_prerelease() => PreSet::AtLeast {
+                bound: lower,
+                inclusive: false,
+            },
+            Self::Gt(_) => PreSet::None,
+            Self::Lte(upper) if upper.is_prerelease() => PreSet::AtMost {
+                bound: upper,
+                inclusive: true,
+            },
+            Self::Lte(_) => PreSet::None,
+            Self::Lt(upper) if upper.is_prerelease() => PreSet::AtMost {
+                bound: upper,
+                inclusive: false,
+            },
+            Self::Lt(_) => PreSet::None,
+        }
+    }
 }
 
 fn try_parse_fast_range(trimmed: &str) -> Option<RangeMatcher> {
@@ -2424,5 +2735,41 @@ mod tests {
                 "narrow_descending_by dropped or reordered matches for {spec:?}"
             );
         }
+    }
+
+    #[test]
+    fn subset_and_disjoint_cover_common_semver_ranges_and_fail_closed_on_fallback() {
+        let parse = |s: &str| CompactRange::parse(s).unwrap();
+
+        assert!(parse("^1.0.0").is_subset_of(&parse("^1.0.0")));
+        assert!(parse("^1.2.0").is_subset_of(&parse("^1.0.0")));
+        assert!(parse("~1.2.0").is_subset_of(&parse("^1.0.0")));
+        assert!(parse("1.2.3").is_subset_of(&parse("^1.0.0")));
+        assert!(parse("^1.0.0").is_subset_of(&parse("*")));
+        assert!(parse("^1.0.0 || ^2.0.0").is_subset_of(&parse(">=1.0.0 <3.0.0")));
+        assert!(parse(">=1.0.0 <3.0.0").is_subset_of(&parse("^1.0.0 || ^2.0.0")));
+
+        assert!(!parse("^1.0.0").is_subset_of(&parse("^9.0.0")));
+        assert!(!parse("^1.0.0").is_subset_of(&parse("^1.2.0")));
+        assert!(!parse("^1.0.0").is_subset_of(&parse(">=1.5.0")));
+        assert!(!parse("*").is_subset_of(&parse("^1.0.0")));
+        assert!(!parse("^1.0.0-alpha.1").is_subset_of(&parse("^1.0.0")));
+        assert!(parse("^1.0.0-alpha.2").is_subset_of(&parse("^1.0.0-alpha.1")));
+        assert!(parse("1.0.0-alpha.2").is_subset_of(&parse("^1.0.0-alpha.1")));
+
+        assert!(parse("^1.0.0").is_disjoint_from(&parse("^2.0.0")));
+        assert!(parse("^1.0.0").is_disjoint_from(&parse("^9.0.0")));
+        assert!(parse("<1.0.0").is_disjoint_from(&parse(">=1.0.0")));
+        assert!(parse("1.0.0-alpha.1").is_disjoint_from(&parse("^1.0.0")));
+        assert!(!parse("^1.0.0").is_disjoint_from(&parse("^1.2.0")));
+        assert!(!parse("^1.0.0").is_disjoint_from(&parse(">=1.5.0")));
+        assert!(!parse("^1.0.0").is_disjoint_from(&parse("*")));
+
+        // Hyphen ranges hit the fallback path and must fail closed.
+        let fallback = parse("1.0.0 - 2.0.0");
+        assert!(fallback.is_fallback());
+        assert!(!parse("^1.0.0").is_subset_of(&fallback));
+        assert!(!fallback.is_subset_of(&parse("*")));
+        assert!(!parse("^9.0.0").is_disjoint_from(&fallback));
     }
 }

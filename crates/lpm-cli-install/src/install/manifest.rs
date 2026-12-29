@@ -667,10 +667,268 @@ pub(super) fn enforce_registry_integrity_policy(
     Ok(())
 }
 
+/// Hydrate missing integrity hashes (and any missing registry signatures or
+/// publish timestamps) for replayed registry rows before spawning download
+/// overlap or running signature verification.
+///
+/// Returns the `install_pkg_key` set of every registry row that started with
+/// `integrity: None`, so mutable installs write back only repaired rows while
+/// frozen installs verify in memory without touching `lpm.lock`.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn hydrate_missing_lockfile_integrities(
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    packages: &mut [InstallPackage],
+    packages_for_lockfile: Option<&mut [InstallPackage]>,
+    packages_as_published: Option<&mut [InstallPackage]>,
+    strict_integrity: bool,
+    frozen_lockfile_active: bool,
+    json_output: bool,
+) -> Result<HashSet<String>, LpmError> {
+    let mut missing_keys = HashSet::new();
+    let mut unique_targets: Vec<(String, String, String)> = Vec::new();
+    let mut seen_targets: HashSet<(String, String, String)> = HashSet::new();
+    for package in packages.iter() {
+        if package.integrity.is_some() || !install_package_is_registry_source(package) {
+            continue;
+        }
+        if strict_integrity {
+            return Err(LpmError::InstallPolicy(format!(
+                "--strict-integrity: lpm.lock has no integrity hash for {}@{}. \
+                 Run `lpm install` without --strict-integrity to repair lpm.lock.",
+                package.name, package.version,
+            )));
+        }
+        missing_keys.insert(install_pkg_key(package));
+        let coord = (
+            package.name.clone(),
+            package.version.clone(),
+            package.source.clone(),
+        );
+        if seen_targets.insert(coord.clone()) {
+            unique_targets.push(coord);
+        }
+    }
+    if unique_targets.is_empty() {
+        return Ok(missing_keys);
+    }
+
+    struct HydratedVersion {
+        integrity: Option<String>,
+        signatures: Vec<lpm_registry::RegistrySignature>,
+        published_at: Option<String>,
+    }
+
+    // Group requested versions by package name so each packument is fetched
+    // once and hydrated with bounded concurrency.
+    let mut versions_by_name: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    for (name, version, source) in unique_targets {
+        versions_by_name
+            .entry(name)
+            .or_default()
+            .push((version, source));
+    }
+
+    type HydratedCoord = (String, String, String);
+
+    use futures::stream::{self, StreamExt as _, TryStreamExt as _};
+    const HYDRATION_CONCURRENCY: usize = 16;
+
+    let hydrated_batches: Vec<Vec<(HydratedCoord, HydratedVersion)>> =
+        stream::iter(versions_by_name.into_iter().map(|(name, version_sources)| async move {
+            let is_lpm = lpm_common::package_name::is_lpm_package(&name);
+            let route = (!is_lpm).then(|| route_table.route_for_package(&name));
+            let mut metadata = if is_lpm {
+                let pkg_name = lpm_common::PackageName::parse(&name)?;
+                client.get_package_metadata(&pkg_name).await
+            } else {
+                client
+                    .get_npm_metadata_routed(&name, route.clone().expect("npm route"))
+                    .await
+            }
+            .map_err(|error| {
+                LpmError::Lockfile(format!(
+                    "lpm.lock has no integrity hash for {name}, and registry metadata \
+                     could not be fetched to verify it: {error}"
+                ))
+            })?;
+
+            // If a cached packument is missing any locked version, revalidate once.
+            let missing_from_cached = version_sources
+                .iter()
+                .any(|(version, _)| metadata.version(version).is_none());
+            if missing_from_cached {
+                let refreshed = if is_lpm {
+                    let pkg_name = lpm_common::PackageName::parse(&name)?;
+                    client
+                        .revalidate_package_metadata_with_timings(&pkg_name)
+                        .await
+                        .map(|result| result.metadata)
+                } else {
+                    client
+                        .revalidate_npm_metadata_routed(&name, route.clone().expect("npm route"))
+                        .await
+                };
+                if let Ok(fresh) = refreshed {
+                    metadata = fresh;
+                }
+            }
+
+            let mut results = Vec::with_capacity(version_sources.len());
+            for (version, source) in version_sources {
+                let exact_fallback;
+                let (ver, published_at) = if let Some(ver) = metadata.version(&version) {
+                    (ver, metadata.time.get(&version).cloned())
+                } else if !is_lpm {
+                    exact_fallback = client
+                        .get_npm_version_metadata_routed(
+                            &name,
+                            &version,
+                            route.clone().expect("npm route"),
+                        )
+                        .await
+                        .map_err(|error| {
+                            LpmError::Lockfile(format!(
+                                "lpm.lock has no integrity hash for {name}@{version}, and version \
+                                 {version} was not found in registry metadata: {error}"
+                            ))
+                        })?;
+                    let ver = exact_fallback.version(&version).ok_or_else(|| {
+                        LpmError::Lockfile(format!(
+                            "lpm.lock has no integrity hash for {name}@{version}, and version \
+                             {version} was not found in registry metadata"
+                        ))
+                    })?;
+                    (ver, exact_fallback.time.get(&version).cloned())
+                } else {
+                    return Err(LpmError::Lockfile(format!(
+                        "lpm.lock has no integrity hash for {name}@{version}, and version \
+                         {version} was not found in registry metadata"
+                    )));
+                };
+
+                let integrity = ver.integrity_or_shasum().map(std::borrow::Cow::into_owned);
+                if let Some(ref sri) = integrity {
+                    lpm_common::Sri::parse(sri)?;
+                } else if frozen_lockfile_active {
+                    return Err(LpmError::Lockfile(format!(
+                        "Frozen lockfile error: lpm.lock has no integrity hash for {name}@{version}, \
+                         and registry metadata provides no dist.integrity or dist.shasum"
+                    )));
+                }
+                let signatures = ver
+                    .dist
+                    .as_ref()
+                    .and_then(|dist| dist.signatures.clone())
+                    .unwrap_or_default();
+
+                results.push((
+                    (name.clone(), version, source),
+                    HydratedVersion {
+                        integrity,
+                        signatures,
+                        published_at,
+                    },
+                ));
+            }
+            Ok::<_, LpmError>(results)
+        }))
+        .buffer_unordered(HYDRATION_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    let mut hydrated_by_coord: HashMap<(String, String, String), HydratedVersion> = HashMap::new();
+    let mut frozen_verified_labels: Vec<String> = Vec::new();
+    for batch in hydrated_batches {
+        for (coord, hydrated) in batch {
+            if frozen_lockfile_active && hydrated.integrity.is_some() {
+                frozen_verified_labels.push(format!(
+                    "{}@{}",
+                    lpm_common::sanitize_terminal_inline(&coord.0),
+                    lpm_common::sanitize_terminal_inline(&coord.1),
+                ));
+            }
+            hydrated_by_coord.insert(coord, hydrated);
+        }
+    }
+
+    if frozen_lockfile_active && !frozen_verified_labels.is_empty() && !json_output {
+        frozen_verified_labels.sort();
+        frozen_verified_labels.dedup();
+        if frozen_verified_labels.len() == 1 {
+            output::warn(&format!(
+                "lpm.lock has no integrity hash for {}; verifying against registry metadata \
+                 without modifying lpm.lock (run `lpm install` to repair lpm.lock)",
+                frozen_verified_labels[0],
+            ));
+        } else {
+            let preview: Vec<&str> = frozen_verified_labels
+                .iter()
+                .take(5)
+                .map(String::as_str)
+                .collect();
+            let suffix = if frozen_verified_labels.len() > preview.len() {
+                format!(
+                    ", and {} more",
+                    frozen_verified_labels.len() - preview.len()
+                )
+            } else {
+                String::new()
+            };
+            output::warn(&format!(
+                "lpm.lock has no integrity hash for {} packages ({}{}); verifying against \
+                 registry metadata without modifying lpm.lock (run `lpm install` to repair lpm.lock)",
+                frozen_verified_labels.len(),
+                preview.join(", "),
+                suffix,
+            ));
+        }
+    }
+
+    let apply_hydrated = |slice: &mut [InstallPackage]| {
+        for package in slice {
+            if !install_package_is_registry_source(package) {
+                continue;
+            }
+            let coord = (
+                package.name.clone(),
+                package.version.clone(),
+                package.source.clone(),
+            );
+            let Some(hydrated) = hydrated_by_coord.get(&coord) else {
+                continue;
+            };
+            if package.integrity.is_none()
+                && let Some(sri) = hydrated.integrity.as_ref()
+            {
+                package.integrity = Some(sri.clone());
+            }
+            if package.registry_signatures.is_empty() && !hydrated.signatures.is_empty() {
+                package.registry_signatures = hydrated.signatures.clone();
+            }
+            if package.registry_published_at.is_none()
+                && let Some(published_at) = hydrated.published_at.as_ref()
+            {
+                package.registry_published_at = Some(published_at.clone());
+            }
+        }
+    };
+
+    apply_hydrated(packages);
+    if let Some(lockfile_slice) = packages_for_lockfile {
+        apply_hydrated(lockfile_slice);
+    }
+    if let Some(published_slice) = packages_as_published {
+        apply_hydrated(published_slice);
+    }
+
+    Ok(missing_keys)
+}
+
 pub(super) async fn enforce_registry_signature_policy(
     client: Arc<RegistryClient>,
     route_table: &RouteTable,
-    packages: &[InstallPackage],
+    packages: &mut [InstallPackage],
     json_output: bool,
     allow_metadata_hydration: bool,
     timings: Option<Arc<crate::registry_signatures::RegistrySignatureTimings>>,
@@ -712,6 +970,25 @@ pub(super) async fn enforce_registry_signature_policy(
         return Err(LpmError::InstallPolicy(registry_signature_failure_message(
             &report,
         )));
+    }
+
+    // Propagate any metadata hydrated during signature verification back onto
+    // the install packages so downstream tarball downloads verify the exact
+    // integrity digest covered by the verified signature.
+    for (package, result) in packages.iter_mut().zip(report.packages.iter()) {
+        if package.integrity.is_none()
+            && let Some(sri) = result.hydrated_integrity.as_ref()
+        {
+            package.integrity = Some(sri.clone());
+        }
+        if package.registry_signatures.is_empty() && !result.hydrated_signatures.is_empty() {
+            package.registry_signatures = result.hydrated_signatures.clone();
+        }
+        if package.registry_published_at.is_none()
+            && let Some(published_at) = result.hydrated_published_at.as_ref()
+        {
+            package.registry_published_at = Some(published_at.clone());
+        }
     }
 
     if !json_output {

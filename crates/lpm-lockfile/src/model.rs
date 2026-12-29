@@ -2533,7 +2533,7 @@ impl Lockfile {
             }
             let mut digest_buf = [0u8; 64];
             if lpm_common::Integrity::decode_into(integrity, &mut digest_buf).is_none() {
-                lpm_common::Integrity::parse(integrity).map_err(|error| {
+                lpm_common::Sri::parse(integrity).map_err(|error| {
                     LockfileError::InvalidPackageField {
                         package: pkg.name.clone(),
                         field: "integrity",
@@ -3101,17 +3101,20 @@ impl Lockfile {
                     "provenance entry {lockfile_id:?} cannot be bound because the package has no integrity"
                 )
             })?;
-            let parsed_integrity = lpm_common::Integrity::parse(integrity).map_err(|error| {
+            let parsed_sri = lpm_common::Sri::parse(integrity).map_err(|error| {
                 format!(
                     "provenance entry {lockfile_id:?} cannot be bound to invalid package integrity: {error}"
                 )
             })?;
-            if parsed_integrity.algorithm != lpm_common::integrity::HashAlgorithm::Sha512 {
+            let Some(parsed_integrity) = parsed_sri
+                .single_canonical()
+                .filter(|digest| digest.algorithm == lpm_common::integrity::HashAlgorithm::Sha512)
+            else {
                 return Err(format!(
                     "provenance entry {lockfile_id:?} requires sha512 package integrity"
                 ));
-            }
-            if evidence.subject_sha512 != hex::encode(parsed_integrity.hash) {
+            };
+            if evidence.subject_sha512 != hex::encode(&parsed_integrity.hash) {
                 return Err(format!(
                     "provenance entry {lockfile_id:?} subject-sha512 does not match the locked package integrity"
                 ));

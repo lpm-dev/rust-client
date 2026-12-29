@@ -36,6 +36,8 @@ pub(super) struct WorkspaceLockfileCoordinator {
     /// new lockfile replaces it.
     migrated_lockfile: bool,
     pub(super) locked_integrities: Option<Arc<super::LockedIntegrities>>,
+    recorded_locked_integrities:
+        std::sync::OnceLock<Result<Option<Arc<super::LockedIntegrities>>, String>>,
     valid_importers: BTreeSet<String>,
     conflict_omitted_importers: BTreeSet<String>,
     existing_projection_metadata: Mutex<BTreeMap<String, Arc<lpm_lockfile::Lockfile>>>,
@@ -360,6 +362,11 @@ impl WorkspaceLockfileCoordinator {
                             }
                         }
                         Some(repaired.merged_lockfile)
+                    } else if matches!(
+                        error,
+                        lpm_lockfile::LockfileError::UnsupportedVersion { .. }
+                    ) {
+                        return Err(super::validation::unreadable_lockfile_error(&path, &error));
                     } else {
                         return Err(LpmError::Lockfile(format!(
                             "failed to read workspace lockfile {}: {error}",
@@ -375,11 +382,17 @@ impl WorkspaceLockfileCoordinator {
             lockfile.as_lockfile().metadata.resolved_with.as_deref()
                 == Some(lpm_migrate::MIGRATED_LOCKFILE_RESOLVER)
         });
-        // Keep the original rows before a standalone lockfile is folded into the workspace union.
-        let locked_integrities = root_lockfile
-            .as_ref()
-            .filter(|_| migrated_lockfile)
-            .and_then(|lockfile| super::LockedIntegrities::recorded(lockfile.as_lockfile()));
+        // Keep migrated lockfile rows eagerly (needed up front for workspace
+        // migration checks); build recorded pins lazily only on replay miss.
+        let locked_integrities = if migrated_lockfile {
+            root_lockfile
+                .as_ref()
+                .map(|lockfile| super::LockedIntegrities::recorded(lockfile.as_lockfile()))
+                .transpose()?
+                .flatten()
+        } else {
+            None
+        };
         let exact_graph_migration_pending = root_lockfile.as_ref().is_some_and(|lockfile| {
             lockfile.as_lockfile().metadata.lockfile_version
                 < lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES
@@ -510,6 +523,7 @@ impl WorkspaceLockfileCoordinator {
             exact_graph_migration_pending,
             migrated_lockfile,
             locked_integrities,
+            recorded_locked_integrities: std::sync::OnceLock::new(),
             valid_importers,
             conflict_omitted_importers,
             existing_projection_metadata: Mutex::new(BTreeMap::new()),
@@ -3135,6 +3149,30 @@ pub(super) fn remove_member_lockfiles(
 
 pub(super) fn active() -> bool {
     ACTIVE_TARGET.try_with(|_| ()).is_ok()
+}
+
+pub(super) fn lazy_recorded_locked_integrities()
+-> Result<Option<Arc<super::LockedIntegrities>>, LpmError> {
+    let Ok(result) = ACTIVE_TARGET.try_with(|target| {
+        let coord = &target.coordinator;
+        coord
+            .recorded_locked_integrities
+            .get_or_init(|| {
+                let Some(existing) = coord.existing.as_ref() else {
+                    return Ok(None);
+                };
+                super::LockedIntegrities::from_recorded_lockfile(existing.as_lockfile()).map_err(
+                    |error| match error {
+                        LpmError::Lockfile(message) => message,
+                        other => other.to_string(),
+                    },
+                )
+            })
+            .clone()
+    }) else {
+        return Ok(None);
+    };
+    result.map_err(LpmError::Lockfile)
 }
 
 pub fn read_metadata_shared(

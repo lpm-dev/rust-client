@@ -76,6 +76,7 @@ pub(super) struct LockfileValidationState {
     /// Whether `lpm.lock` was resolved with the current overrides; `None`
     /// when the lockfile holds no authoritative importer record.
     pub(super) overrides_match_lockfile: Option<bool>,
+    pub(super) loaded_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
 }
 
 pub(super) fn peer_rules_fingerprint(pkg: &lpm_workspace::PackageJson) -> Option<String> {
@@ -405,6 +406,16 @@ pub(super) fn unreadable_frozen_lockfile(
     lockfile_path: &Path,
     error: &lpm_lockfile::LockfileError,
 ) -> LpmError {
+    if let lpm_lockfile::LockfileError::UnsupportedVersion {
+        found,
+        max_supported,
+    } = error
+    {
+        return LpmError::Lockfile(format!(
+            "Frozen lockfile error\n  lockfile    {}\n  error       unsupported lockfile version {found} (max supported: {max_supported})\n  hint        upgrade LPM before running a frozen install against this lockfile",
+            lockfile_path.display(),
+        ));
+    }
     if lpm_lockfile::file_has_git_conflict_markers(lockfile_path) {
         return LpmError::Lockfile(format!(
             "Frozen lockfile error\n  lockfile    {}\n  error       lpm.lock contains unresolved git merge conflict markers\n  hint        run `lpm install` locally to repair and re-resolve lpm.lock, then commit the result",
@@ -416,6 +427,45 @@ pub(super) fn unreadable_frozen_lockfile(
         lockfile_path.display(),
         error,
     ))
+}
+
+/// The error when an existing `lpm.lock` cannot be read or parsed on a
+/// mutable install. Refuses to silently discard and overwrite the lockfile.
+pub(super) fn unreadable_lockfile_error(
+    lockfile_path: &Path,
+    error: &lpm_lockfile::LockfileError,
+) -> LpmError {
+    match error {
+        lpm_lockfile::LockfileError::UnsupportedVersion {
+            found,
+            max_supported,
+        } => LpmError::Lockfile(format!(
+            "{} uses lockfile version {found}, which is newer than the maximum version \
+             ({max_supported}) supported by this version of LPM. Upgrade LPM before running \
+             install; {} was left untouched.",
+            lockfile_path.display(),
+            lpm_lockfile::LOCKFILE_NAME,
+        )),
+        _ => LpmError::Lockfile(format!(
+            "failed to read {}: {error}. Restore a valid {} from git, or delete {} and re-run \
+             `lpm install` to regenerate it; {} was left untouched.",
+            lockfile_path.display(),
+            lpm_lockfile::LOCKFILE_NAME,
+            lpm_lockfile::LOCKFILE_NAME,
+            lpm_lockfile::LOCKFILE_NAME,
+        )),
+    }
+}
+
+pub(super) fn is_lockfile_not_found(error: &lpm_lockfile::LockfileError) -> bool {
+    matches!(
+        error,
+        lpm_lockfile::LockfileError::NotFound(_)
+            | lpm_lockfile::LockfileError::Read {
+                kind: std::io::ErrorKind::NotFound,
+                ..
+            }
+    )
 }
 
 pub(super) fn validate_install_lockfile_state(
@@ -441,6 +491,10 @@ pub(super) fn validate_install_lockfile_state(
             Ok(lockfile) => Some(lockfile),
             Err(e) if input.frozen_lockfile_active => {
                 return Err(unreadable_frozen_lockfile(input.lockfile_path, &e));
+            }
+            Err(e) if is_lockfile_not_found(&e) => None,
+            Err(e) if matches!(e, lpm_lockfile::LockfileError::UnsupportedVersion { .. }) => {
+                return Err(unreadable_lockfile_error(input.lockfile_path, &e));
             }
             Err(e) => {
                 if let Ok(raw) = lpm_lockfile::read_conflicted_lockfile_text(input.lockfile_path)
@@ -521,7 +575,7 @@ pub(super) fn validate_install_lockfile_state(
                         e,
                     )));
                 } else {
-                    None
+                    return Err(unreadable_lockfile_error(input.lockfile_path, &e));
                 }
             }
         }
@@ -596,6 +650,7 @@ pub(super) fn validate_install_lockfile_state(
         .filter(|locked| importer_snapshot_is_authoritative(locked))
         .map(|locked| importer_overrides_match(locked, &current_importer_snapshot));
     let prior_verified_provenance = lockfile_for_validation
+        .as_ref()
         .map(|lockfile| lockfile.provenance.clone())
         .unwrap_or_default();
 
@@ -609,6 +664,7 @@ pub(super) fn validate_install_lockfile_state(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         overrides_match_lockfile,
+        loaded_lockfile: lockfile_for_validation,
     })
 }
 
@@ -905,5 +961,84 @@ mod tests {
             peer_rules_fingerprint_for_rules(&first),
             peer_rules_fingerprint_for_rules(&second)
         );
+    }
+
+    fn run_validation(dir: &Path, force: bool) -> Result<LockfileValidationState, LpmError> {
+        let pkg: lpm_workspace::PackageJson =
+            serde_json::from_str(r#"{"name":"app","version":"1.0.0"}"#).unwrap();
+        let empty = HashMap::new();
+        let empty_catalogs = HashMap::new();
+        validate_install_lockfile_state(LockfileValidationInput {
+            project_dir: dir,
+            lockfile_path: &dir.join(lpm_lockfile::LOCKFILE_NAME),
+            package: &pkg,
+            workspace_root_package: None,
+            lpm_overrides: &empty,
+            overrides: &empty,
+            resolutions: &empty,
+            pnpm_overrides: &empty,
+            catalogs: &empty_catalogs,
+            package_extensions_fingerprint: None,
+            resolution_mode: None,
+            auto_install_peers: true,
+            frozen_lockfile_active: false,
+            force,
+            json_output: true,
+        })
+    }
+
+    #[test]
+    fn mutable_install_accepts_absent_lockfile() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = run_validation(dir.path(), false).unwrap();
+        assert!(state.loaded_lockfile.is_none());
+    }
+
+    #[test]
+    fn mutable_install_rejects_unsupported_newer_lockfile_version_even_with_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        let original = "[metadata]\nlockfile-version = 99\n";
+        std::fs::write(&lockfile_path, original).unwrap();
+
+        for force in [false, true] {
+            let err = run_validation(dir.path(), force)
+                .err()
+                .expect("unsupported version must fail closed")
+                .to_string();
+            assert!(err.contains("version 99"), "unexpected error: {err}");
+            assert!(err.contains("Upgrade LPM"), "unexpected error: {err}");
+            assert_eq!(
+                std::fs::read_to_string(&lockfile_path).unwrap(),
+                original,
+                "lpm.lock must remain byte-identical"
+            );
+        }
+    }
+
+    #[test]
+    fn mutable_install_rejects_empty_truncated_and_corrupt_lockfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let lockfile_path = dir.path().join(lpm_lockfile::LOCKFILE_NAME);
+        for (label, content) in [
+            ("empty", ""),
+            ("truncated", "[metadata]\nlockfile-version = "),
+            ("corrupt", "not valid toml = [[["),
+        ] {
+            std::fs::write(&lockfile_path, content).unwrap();
+            let err = run_validation(dir.path(), true)
+                .err()
+                .unwrap_or_else(|| panic!("{label} lockfile must fail closed"))
+                .to_string();
+            assert!(
+                err.contains("Restore a valid lpm.lock"),
+                "{label}: unexpected error: {err}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&lockfile_path).unwrap(),
+                content,
+                "{label}: lpm.lock must remain untouched"
+            );
+        }
     }
 }

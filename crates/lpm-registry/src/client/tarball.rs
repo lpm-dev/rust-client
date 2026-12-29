@@ -1108,7 +1108,7 @@ impl RegistryClient {
         expected_integrity: Option<&'fut str>,
     ) -> lpm_common::BoxFuture<'fut, Result<(Vec<u8>, String), LpmError>> {
         Box::pin(async move {
-            use lpm_common::integrity::{HashAlgorithm, Integrity};
+            use lpm_common::integrity::{HashAlgorithm, Integrity, Sri};
 
             let (data, computed_sha512_sri) = self.download_tarball_with_hash(url).await?;
 
@@ -1117,36 +1117,12 @@ impl RegistryClient {
                 return Ok((data, computed_sha512_sri));
             };
 
-            // Parse the declared SRI to learn its algorithm. Then re-hash (or
-            // reuse the existing sha512) as appropriate and compare raw hash
-            // bytes. String comparison breaks for sha256 declarations against
-            // the streaming sha512 hash.
-            let expected_int = Integrity::parse(expected)?;
-            let actual_int = match expected_int.algorithm {
-                HashAlgorithm::Sha512 => {
-                    // Reuse the streaming sha512 we already have —
-                    // re-hashing 100 MB just to bytes-compare when we
-                    // already have a string SRI would be wasteful.
-                    Integrity::parse(&computed_sha512_sri)?
-                }
-                HashAlgorithm::Sha256 => {
-                    // Re-hash with sha256. O(n) extra cost, but only
-                    // when the caller's algorithm differs from the
-                    // streaming default — rare.
-                    Integrity::from_bytes(HashAlgorithm::Sha256, &data)
-                }
-                HashAlgorithm::Sha1 => Integrity::from_bytes(HashAlgorithm::Sha1, &data),
+            let expected_sri = Sri::parse(expected)?;
+            let actual_int = match expected_sri.strongest_algorithm() {
+                HashAlgorithm::Sha512 => Integrity::parse(&computed_sha512_sri)?,
+                algo => Integrity::from_bytes(algo, &data),
             };
-            if expected_int.hash != actual_int.hash {
-                return Err(LpmError::IntegrityMismatch {
-                    subject: None,
-                    expected: expected.to_string(),
-                    actual: actual_int.to_string(),
-                });
-            }
-            // Match — return the SRI in the same algorithm the caller
-            // declared so downstream record-keeping stays algorithm-
-            // consistent.
+            expected_sri.verify_integrity(&actual_int)?;
             Ok((data, actual_int.to_string()))
         })
     }
@@ -1192,18 +1168,30 @@ async fn verify_downloaded_tarball_integrity(
     mut downloaded: DownloadedTarball,
     expected_integrity: &str,
 ) -> Result<DownloadedTarball, LpmError> {
-    use lpm_common::integrity::{HashAlgorithm, Integrity};
+    use lpm_common::integrity::{HashAlgorithm, Integrity, Sri};
 
-    let expected = Integrity::parse(expected_integrity)?;
-    if expected.algorithm == HashAlgorithm::Sha512 {
+    let expected = Sri::parse(expected_integrity)?;
+    if expected.strongest_algorithm() == HashAlgorithm::Sha512 {
         let actual = Integrity::parse(&downloaded.sha512_sri)?;
         expected.verify_integrity(&actual)?;
-        downloaded.sri = expected.to_string();
+        downloaded.sri = actual.to_string();
         return Ok(downloaded);
     }
     tokio::task::spawn_blocking(move || {
-        expected.verify_file(downloaded.file.path())?;
-        downloaded.sri = expected.to_string();
+        use std::io::Read;
+        let mut file = std::fs::File::open(downloaded.file.path()).map_err(LpmError::Io)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut hasher = expected.hasher();
+        loop {
+            let n = file.read(&mut buf).map_err(LpmError::Io)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        let actual = hasher.finish();
+        expected.verify_integrity(&actual)?;
+        downloaded.sri = actual.to_string();
         Ok(downloaded)
     })
     .await

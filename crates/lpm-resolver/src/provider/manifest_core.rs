@@ -77,6 +77,10 @@ pub struct CachedPackageInfo {
     /// registry versions so scoped local overrides never leak into unrelated
     /// parents or overwrite registry metadata for the same version.
     pub local_override_manifests: Option<Arc<CachedPackageInfo>>,
+    /// Exact locked version manifests recovered via per-version endpoints when
+    /// a lagging mirror packument listing omitted them; preserved across later
+    /// full-packument replacements and policy metadata upgrades.
+    pub(crate) recovered_exact_manifests: Option<Arc<CachedPackageInfo>>,
     pub(crate) has_stable_version: bool,
     pub platform_metadata_complete: bool,
     pub(crate) platform_hydrated_versions: HashSet<String>,
@@ -568,6 +572,7 @@ impl CachedPackageInfo {
             workspace_versions: HashSet::new(),
             preserve_workspace_versions: false,
             local_override_manifests: None,
+            recovered_exact_manifests: None,
             has_stable_version: false,
             platform_metadata_complete: false,
             platform_hydrated_versions: HashSet::new(),
@@ -1537,6 +1542,7 @@ impl CachedPackageInfo {
             workspace_versions: self.workspace_versions.clone(),
             preserve_workspace_versions: self.preserve_workspace_versions,
             local_override_manifests: self.local_override_manifests.clone(),
+            recovered_exact_manifests: self.recovered_exact_manifests.clone(),
             has_stable_version: self.has_stable_version,
             platform_metadata_complete: self.platform_metadata_complete,
             platform_hydrated_versions: self.platform_hydrated_versions.clone(),
@@ -2739,6 +2745,7 @@ impl ManifestCacheBuilder {
             workspace_versions: self.workspace_versions,
             preserve_workspace_versions: false,
             local_override_manifests: None,
+            recovered_exact_manifests: None,
             has_stable_version,
             platform_metadata_complete: self.platform_metadata_complete,
             platform_hydrated_versions: HashSet::new(),

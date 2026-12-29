@@ -73,6 +73,10 @@ pub(super) fn load_lockfile_graph_packages(
             client,
             gate_stats,
             accept_unsafe_sources: false,
+            allow_cold_unverified_empty_tarball: true,
+            overrides: None,
+            auto_install_peers,
+            store_context: None,
             linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
         },
     )

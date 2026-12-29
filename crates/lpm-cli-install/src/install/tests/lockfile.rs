@@ -4452,6 +4452,10 @@ fn replay_keeps_ambient_peer_non_direct_when_optional_declaration_is_unresolved(
         client: &client,
         gate_stats: &GateStats::default(),
         accept_unsafe_sources: false,
+        allow_cold_unverified_empty_tarball: true,
+        overrides: None,
+        auto_install_peers: true,
+        store_context: None,
         linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
     })
     .expect("ambient peer graph remains replayable");
@@ -6458,9 +6462,9 @@ fn locked_versions_partitions_workspace_memo_by_route_table() {
     let custom_routes = RouteTable::new(lpm_registry::RouteMode::Direct, custom_npmrc).unwrap();
 
     let versions_a =
-        super::super::locked_versions(&member_a, &lockfile_path, &default_routes, &client);
+        super::super::locked_versions(&member_a, &lockfile_path, &default_routes, &client).unwrap();
     let versions_b =
-        super::super::locked_versions(&member_b, &lockfile_path, &custom_routes, &client);
+        super::super::locked_versions(&member_b, &lockfile_path, &custom_routes, &client).unwrap();
 
     assert_eq!(
         versions_a

@@ -4946,6 +4946,7 @@ async fn pre_resolve_tarball_url_extracts_directly_into_v2_store_without_populat
         true,
         true,
         None,
+        &HashSet::new(),
         &super::super::source_resolution::TarballFirewalls::OFF,
     )
     .await
@@ -5032,6 +5033,7 @@ async fn pre_resolve_github_coalesces_duplicate_refs_and_commits_into_single_fet
         true,
         true,
         None,
+        &HashSet::new(),
         &super::super::source_resolution::TarballFirewalls::OFF,
     )
     .await
@@ -5078,6 +5080,7 @@ async fn pre_resolve_local_tarball_streams_into_v2_store_and_reuses_cached_objec
             true,
             true,
             None,
+            &HashSet::new(),
             &super::super::source_resolution::TarballFirewalls::OFF,
         )
         .await
@@ -5460,4 +5463,238 @@ fn shared_local_folder_reached_optional_then_required_still_blocks_git_subdep() 
             "shared folder reachable from required path must block git subdep in both orders: {err}"
         );
     }
+}
+
+#[test]
+fn archive_has_unbundled_dependencies_respects_parent_scoped_removal_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("package.json"),
+        serde_json::json!({
+            "name": "alpha",
+            "version": "1.0.0",
+            "dependencies": {
+                "helper": "^1.0.0"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let unrelated = lpm_resolver::OverrideSet::parse(
+        &HashMap::from([("other>helper".to_string(), "-".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert!(
+        super::super::source_resolution::archive_has_unbundled_dependencies(
+            dir.path(),
+            Some(&unrelated),
+            true,
+        ),
+        "removal override scoped to `other>helper` must not exempt `alpha`'s `helper` dep"
+    );
+
+    let scoped = lpm_resolver::OverrideSet::parse(
+        &HashMap::from([("alpha>helper".to_string(), "-".to_string())]),
+        &HashMap::new(),
+        &HashMap::new(),
+    )
+    .unwrap();
+    assert!(
+        !super::super::source_resolution::archive_has_unbundled_dependencies(
+            dir.path(),
+            Some(&scoped),
+            true,
+        ),
+        "removal override scoped to `alpha>helper` must exempt `alpha`'s `helper` dep"
+    );
+
+    // Ranged removal overrides (`helper@^1.0.0`, `alpha>helper@^1.0.0`) and
+    // global removal paired with an unrelated ranged keep (`helper@^2.0.0: 2.0.1`)
+    // must also recognize the removal.
+    for (label, rules) in [
+        ("ranged name removal", vec![("helper@^1.0.0", "-")]),
+        ("ranged path removal", vec![("alpha>helper@^1.0.0", "-")]),
+        (
+            "global removal with unrelated ranged override",
+            vec![("helper", "-"), ("helper@^2.0.0", "2.0.1")],
+        ),
+    ] {
+        let map: HashMap<String, String> = rules
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let ov = lpm_resolver::OverrideSet::parse(&map, &HashMap::new(), &HashMap::new()).unwrap();
+        assert!(
+            !super::super::source_resolution::archive_has_unbundled_dependencies(
+                dir.path(),
+                Some(&ov),
+                true,
+            ),
+            "{label} must exempt `alpha`'s `helper` dep"
+        );
+    }
+
+    // Disjoint removal range (`helper@^9.0.0: "-"`) and global removal
+    // preempted by a matching keep rule (`helper: "-", helper@^1.0.0: "1.0.0"`)
+    // must NOT exempt `alpha -> helper@^1.0.0`.
+    for (label, rules) in [
+        ("disjoint ranged removal", vec![("helper@^9.0.0", "-")]),
+        (
+            "global removal preempted by matching ranged keep",
+            vec![("helper", "-"), ("helper@^1.0.0", "1.0.0")],
+        ),
+    ] {
+        let map: HashMap<String, String> = rules
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let ov = lpm_resolver::OverrideSet::parse(&map, &HashMap::new(), &HashMap::new()).unwrap();
+        assert!(
+            super::super::source_resolution::archive_has_unbundled_dependencies(
+                dir.path(),
+                Some(&ov),
+                true,
+            ),
+            "{label} must NOT exempt `alpha`'s `helper` dep"
+        );
+    }
+
+    // Optional dependency with an unsupported nested dep kind (`workspace:*`)
+    // must fail replay validation just like fresh resolution rejects it.
+    let opt_unsupported_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        opt_unsupported_dir.path().join("package.json"),
+        serde_json::json!({
+            "name": "opt-bad-nested",
+            "version": "1.0.0",
+            "optionalDependencies": { "helper": "workspace:*" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        super::super::source_resolution::archive_has_unbundled_dependencies(
+            opt_unsupported_dir.path(),
+            None,
+            true,
+        ),
+        "optionalDependencies with unsupported workspace:* specifier must fail replay validation"
+    );
+
+    // Malformed manifest fails closed (returns true).
+    let broken = tempfile::tempdir().unwrap();
+    std::fs::write(broken.path().join("package.json"), "{not-valid-json").unwrap();
+    assert!(
+        super::super::source_resolution::archive_has_unbundled_dependencies(
+            broken.path(),
+            None,
+            true,
+        ),
+        "unparseable manifest must fail closed"
+    );
+
+    // Required peerDependency is detected when auto_install_peers is enabled.
+    let peer_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        peer_dir.path().join("package.json"),
+        serde_json::json!({
+            "name": "peer-consumer",
+            "version": "1.0.0",
+            "peerDependencies": { "react": "^18.0.0" }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        super::super::source_resolution::archive_has_unbundled_dependencies(
+            peer_dir.path(),
+            None,
+            true,
+        ),
+        "required peer must be flagged when auto_install_peers is enabled"
+    );
+    assert!(
+        !super::super::source_resolution::archive_has_unbundled_dependencies(
+            peer_dir.path(),
+            None,
+            false,
+        ),
+        "required peer is ignored when auto_install_peers is disabled"
+    );
+}
+
+#[tokio::test]
+async fn optional_remote_tarball_with_registry_and_unsupported_workspace_dep_leaks_no_synthetic_roots()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let mut builder = tar::Builder::new(Vec::new());
+    let manifest = serde_json::json!({
+        "name": "opt-bad",
+        "version": "1.0.0",
+        "dependencies": {
+            "beta": "^1.0.0",
+            "zzz": "workspace:*"
+        }
+    })
+    .to_string();
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "package/package.json", manifest.as_bytes())
+        .unwrap();
+    let raw_tar = builder.into_inner().unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, &raw_tar).unwrap();
+    let tgz = gz.finish().unwrap();
+
+    Mock::given(method("GET"))
+        .and(path("/opt-bad.tgz"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(tgz))
+        .mount(&server)
+        .await;
+
+    let store_root = tempfile::tempdir().unwrap();
+    let store = PackageStore::at(store_root.path());
+    let store_v2 = lpm_store::v2::Store::at(store_root.path().join("v2"));
+    let client = Arc::new(RegistryClient::new());
+
+    let mut deps = HashMap::from([(
+        "opt-bad".to_string(),
+        format!("{}/opt-bad.tgz", server.uri()),
+    )]);
+    let optional_roots = HashSet::from(["opt-bad".to_string()]);
+    let result = pre_resolve_non_registry_deps_with_optional_registry_roots(
+        &client,
+        &store,
+        Some(&store_v2),
+        store_root.path(),
+        &mut deps,
+        true,
+        false,
+        &[],
+        &optional_roots,
+        &HashSet::new(),
+        true,
+        true,
+        None,
+        &HashSet::new(),
+        &super::super::source_resolution::TarballFirewalls::OFF,
+    )
+    .await
+    .expect("optional remote tarball with unsupported nested dep must be skipped cleanly");
+
+    assert!(result.install_pkgs.is_empty());
+    assert!(result.source_deps.is_empty());
+    assert!(
+        deps.is_empty(),
+        "skipped optional tarball must not leak synthetic lpm-archive-* roots into deps: {deps:?}"
+    );
 }

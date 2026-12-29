@@ -427,6 +427,9 @@ fn picked(p: VersionPick) -> NpmVersion {
         VersionPick::BlockedByFirewall(failure) => {
             panic!("expected Picked, got firewall block: {failure}")
         }
+        VersionPick::MissingLockedVersion { version } => {
+            panic!("expected Picked, got missing locked version: {version}")
+        }
     }
 }
 

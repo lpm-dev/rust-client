@@ -619,6 +619,9 @@ pub(super) fn process_edge_with_preferred(
             };
             super::manifest::propagate_fetch_error(edge, &error, state)
         }
+        VersionPick::MissingLockedVersion { version } => Err(
+            super::policy::missing_locked_version_error(edge, info, &version, state),
+        ),
     }
 }
 
@@ -785,6 +788,11 @@ fn process_edge_inner(
                         failure: *failure,
                     };
                     return super::manifest::propagate_fetch_error(edge, &error, state);
+                }
+                VersionPick::MissingLockedVersion { version } => {
+                    return Err(super::policy::missing_locked_version_error(
+                        edge, info, &version, state,
+                    ));
                 }
             };
             (version, false, None, false)

@@ -27,6 +27,11 @@ pub(super) struct LockfileFastPath {
     /// The dependency specs of the local folders the replay read, by
     /// canonical folder.
     pub(super) local_source_specs: HashMap<PathBuf, Vec<SourceDep>>,
+    /// Keys (`name\0version\0source`) of unfiltered remote tarball rows whose
+    /// recorded dependencies/peers were empty AND whose archive was not yet
+    /// present in the local store during replay (so post-fetch validation is
+    /// required before linking).
+    pub(super) unverified_empty_deps_remote_tarballs: HashSet<String>,
 }
 
 /// The workspace members an install copies rather than links (see
@@ -284,7 +289,11 @@ pub(super) struct LockfileSelectionInput<'a> {
     /// [`copies_missing_member_edges`]).
     pub(super) members_copies_reach: Option<&'a [WorkspaceMemberLink]>,
     pub(super) is_add_invocation: bool,
+    pub(super) overrides: Option<&'a lpm_resolver::OverrideSet>,
     pub(super) auto_install_peers: bool,
+    pub(super) allow_cold_empty_tarball_replay: bool,
+    pub(super) lpm_root: &'a lpm_common::LpmRoot,
+    pub(super) store_version: lpm_store::StoreVersion,
     pub(super) block_exotic_subdeps: bool,
     pub(super) before_cutoff_nanos: Option<i128>,
     pub(super) workspace_members: &'a [WorkspaceMemberLink],
@@ -802,6 +811,10 @@ pub(super) fn select_lockfile_install_plan(
                 client: input.client,
                 gate_stats: input.gate_stats,
                 accept_unsafe_sources: false,
+                allow_cold_unverified_empty_tarball: true,
+                overrides: input.overrides,
+                auto_install_peers: input.auto_install_peers,
+                store_context: Some((input.lpm_root, input.store_version)),
                 linked_member_dirs: input.linked_member_dirs,
             },
         )
@@ -884,6 +897,10 @@ pub(super) fn select_lockfile_install_plan(
         client: input.client,
         gate_stats: input.gate_stats,
         accept_unsafe_sources: false,
+        allow_cold_unverified_empty_tarball: input.allow_cold_empty_tarball_replay,
+        overrides: input.overrides,
+        auto_install_peers: input.auto_install_peers,
+        store_context: Some((input.lpm_root, input.store_version)),
         linked_member_dirs: input.linked_member_dirs,
     });
     if let Some(fast) = &candidate
@@ -1036,6 +1053,7 @@ pub(super) struct OnlineLockfileWritePhaseInput<'a> {
     pub(super) fast_path_lockfile: Option<Arc<lpm_lockfile::Lockfile>>,
     pub(super) fresh_urls: &'a HashMap<String, String>,
     pub(super) proven_pins: &'a HashMap<String, ProvenPin>,
+    pub(super) repaired_integrities: &'a HashMap<String, String>,
     /// How many locked tarball URLs the replay set aside for carrying a
     /// query or a fragment.
     pub(super) unrecordable_tarball_hints: u64,
@@ -1135,6 +1153,7 @@ pub(super) fn run_online_lockfile_write_phase(
             FetchWritebacks {
                 tarball_urls: &refreshed_urls,
                 proven_pins: input.proven_pins,
+                repaired_integrities: input.repaired_integrities,
                 unrecordable_tarball_hints: input.unrecordable_tarball_hints,
             },
             input.obsolete_binary_lockfile,
@@ -1580,6 +1599,9 @@ struct FetchWritebacks<'a> {
     /// or `None` to lock none: the URL that served it has a query.
     tarball_urls: &'a HashMap<String, Option<String>>,
     proven_pins: &'a HashMap<String, ProvenPin>,
+    /// Verified integrity hashes for rows that started with `integrity: None`
+    /// in `lpm.lock` and were repaired on a mutable install.
+    repaired_integrities: &'a HashMap<String, String>,
     /// How many locked URLs have a query or a fragment, which the lockfile
     /// no longer keeps.
     unrecordable_tarball_hints: u64,
@@ -1605,6 +1627,7 @@ fn rewrite_fast_path_lockfile_if_needed(
         tarball_url_change_count: fetched.tarball_urls.len(),
         unrecordable_hint_count: fetched.unrecordable_tarball_hints,
         proven_pin_count: fetched.proven_pins.len(),
+        repaired_integrity_count: fetched.repaired_integrities.len(),
         importer_snapshot_changed: lockfile.importers.get(".") != Some(current_importer_snapshot),
         patch_records_changed: lockfile.patches != *current_lockfile_patches,
         schema_version_changed: lockfile_version > lockfile.metadata.lockfile_version,
@@ -1631,6 +1654,7 @@ fn rewrite_fast_path_lockfile_if_needed(
     }
 
     let mut recorded_sha512_count = 0;
+    let mut repaired_integrity_count = 0;
     let mut url_changes = TarballUrlChanges::default();
     if reasons.importer_snapshot_changed
         || reasons.patch_records_changed
@@ -1638,6 +1662,7 @@ fn rewrite_fast_path_lockfile_if_needed(
         || !fetched.tarball_urls.is_empty()
         || fetched.unrecordable_tarball_hints > 0
         || !fetched.proven_pins.is_empty()
+        || !fetched.repaired_integrities.is_empty()
     {
         let lockfile = Arc::make_mut(&mut lockfile);
         if reasons.importer_snapshot_changed
@@ -1654,10 +1679,16 @@ fn rewrite_fast_path_lockfile_if_needed(
         }
         url_changes = patch_fresh_tarball_urls(lockfile, fetched.tarball_urls);
         recorded_sha512_count = record_proven_pins(lockfile, fetched.proven_pins);
+        repaired_integrity_count =
+            record_repaired_integrities(lockfile, fetched.repaired_integrities);
     }
     let write_ms = write_lockfile_and_measure(&lockfile, lockfile_path, "rewrite")?;
     if !json_output {
-        for notice in fast_path_lockfile_rewrite_notices(url_changes, recorded_sha512_count) {
+        for notice in fast_path_lockfile_rewrite_notices(
+            url_changes,
+            recorded_sha512_count,
+            repaired_integrity_count,
+        ) {
             output::info(&notice);
         }
     }
@@ -1672,6 +1703,7 @@ struct FastPathLockfileRewriteReasons {
     tarball_url_change_count: usize,
     unrecordable_hint_count: u64,
     proven_pin_count: usize,
+    repaired_integrity_count: usize,
     importer_snapshot_changed: bool,
     patch_records_changed: bool,
     schema_version_changed: bool,
@@ -1683,6 +1715,7 @@ impl FastPathLockfileRewriteReasons {
         self.tarball_url_change_count > 0
             || self.unrecordable_hint_count > 0
             || self.proven_pin_count > 0
+            || self.repaired_integrity_count > 0
             || self.importer_snapshot_changed
             || self.patch_records_changed
             || self.schema_version_changed
@@ -1817,6 +1850,30 @@ pub(super) fn record_proven_pins(
     recorded.len()
 }
 
+/// Fills in missing `integrity` fields on lockfile rows whose integrity was
+/// hydrated or verified during a mutable fast-path install. Only rows that
+/// started with `integrity: None` are updated.
+fn record_repaired_integrities(
+    lockfile: &mut lpm_lockfile::Lockfile,
+    repaired_integrities: &HashMap<String, String>,
+) -> usize {
+    if repaired_integrities.is_empty() {
+        return 0;
+    }
+    let mut repaired = HashSet::new();
+    for package in &mut lockfile.packages {
+        if package.integrity.is_some() {
+            continue;
+        }
+        let key = locked_package_key(package);
+        if let Some(sri) = repaired_integrities.get(&key) {
+            package.integrity = Some(sri.clone());
+            repaired.insert(key);
+        }
+    }
+    repaired.len()
+}
+
 /// The source a replay gives a locked package that records none.
 pub(super) const DEFAULT_REGISTRY_SOURCE: &str = "registry+https://registry.npmjs.org";
 
@@ -1855,6 +1912,7 @@ fn write_lockfile_and_measure(
 fn fast_path_lockfile_rewrite_notices(
     url_changes: TarballUrlChanges,
     recorded_sha512_count: usize,
+    repaired_integrity_count: usize,
 ) -> Vec<String> {
     let mut notices = Vec::new();
     if url_changes.refreshed > 0 {
@@ -1872,6 +1930,12 @@ fn fast_path_lockfile_rewrite_notices(
     if recorded_sha512_count > 0 {
         notices.push(format!(
             "Recorded the sha512 integrity of {recorded_sha512_count} package(s) in lockfile"
+        ));
+    }
+    if repaired_integrity_count > 0 {
+        notices.push(format!(
+            "Repaired missing integrity hash for {repaired_integrity_count} package(s) in {}",
+            lpm_lockfile::LOCKFILE_NAME,
         ));
     }
     notices
@@ -2398,6 +2462,10 @@ pub(super) async fn run_offline_install_phase(
         client,
         gate_stats,
         accept_unsafe_sources: true,
+        allow_cold_unverified_empty_tarball: true,
+        overrides: Some(override_set),
+        auto_install_peers,
+        store_context: Some((lpm_root, store_version)),
         linked_member_dirs: &|| super::workspace::project_linked_member_dirs(project_dir),
     })
     .ok_or_else(|| {
@@ -2587,6 +2655,18 @@ pub(super) async fn run_offline_install_phase(
     if !store_version.uses_virtual_store() {
         leave_out_missing_optional_link_folders(&mut locked, project_dir)?;
     }
+    for package in &locked {
+        if package.integrity.is_none() && install_package_is_registry_source(package) {
+            return Err(LpmError::Lockfile(format!(
+                "--offline: {} has no integrity hash for {}@{}. Run `lpm install` online to \
+                 repair {} before running an offline install.",
+                lpm_lockfile::LOCKFILE_NAME,
+                package.name,
+                package.version,
+                lpm_lockfile::LOCKFILE_NAME,
+            )));
+        }
+    }
     if strict_integrity {
         enforce_registry_integrity_policy(&locked, true, json_output)?;
     }
@@ -2644,6 +2724,63 @@ pub(super) async fn run_offline_install_phase(
         .as_ref()
         .map(|store_v2| checked_pins_in_store(&locked, store_v2))
         .unwrap_or_default();
+    let manifest_tarball_fragments =
+        super::locked_integrity::collect_manifest_tarball_fragments(lockfile_deps);
+    if !manifest_tarball_fragments.is_empty() {
+        for p in &locked {
+            let Ok(lpm_lockfile::Source::Tarball { url }) = p.source_kind() else {
+                continue;
+            };
+            let Some(fragments) = manifest_tarball_fragments.get(&url) else {
+                continue;
+            };
+            let key = install_pkg_key(p);
+            let stored_sri = checked_pins
+                .get(&key)
+                .map(String::as_str)
+                .or(p.integrity.as_deref());
+            let Some(locked_str) = p.integrity.as_deref() else {
+                return Err(LpmError::Lockfile(format!(
+                    "--offline: tarball dependency {}@{} has no recorded integrity in {}. Run `lpm install` online to reconcile.",
+                    p.name,
+                    p.version,
+                    lpm_lockfile::LOCKFILE_NAME,
+                )));
+            };
+            let locked_sri = lpm_common::Sri::parse(locked_str)?;
+            for declared in fragments {
+                let declared_sri = lpm_common::Sri::parse(declared)?;
+                match lpm_common::compare_sri(declared, locked_str) {
+                    lpm_common::SriComparison::Disagree => {
+                        return Err(LpmError::Lockfile(format!(
+                            "--offline: tarball dependency {}@{} integrity `{declared}` in package.json disagrees with {} (`{locked_str}`). Run `lpm install` online to reconcile.",
+                            p.name,
+                            p.version,
+                            lpm_lockfile::LOCKFILE_NAME,
+                        )));
+                    }
+                    lpm_common::SriComparison::Agree
+                        if locked_sri.strongest_digests_contained_in(&declared_sri) => {}
+                    _ => {
+                        let verified_in_store = stored_sri.is_some_and(|sri| {
+                            lpm_common::Sri::parse(sri).is_ok_and(|stored_parsed| {
+                                stored_parsed.strongest_digests_contained_in(&declared_sri)
+                            }) || store_v2.as_ref().is_some_and(|v2| {
+                                v2.checked_pin(&p.name, &p.version, declared).as_deref()
+                                    == Some(sri)
+                            })
+                        });
+                        if !verified_in_store {
+                            return Err(LpmError::Lockfile(format!(
+                                "--offline: tarball dependency {}@{} declares integrity `{declared}` which is not verified for the cached archive in the local store. Run `lpm install` online to verify it before retrying --offline.",
+                                p.name, p.version,
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
     let mut stored_pins = Vec::with_capacity(checked_pins.len());
     let keyed = !member_keys.is_empty() || !checked_pins.is_empty();
     let mut to_check: Vec<(usize, Option<&String>)> = Vec::with_capacity(locked.len());
@@ -2812,7 +2949,7 @@ pub(super) async fn run_offline_install_phase(
         enforce_registry_signature_policy(
             Arc::clone(arc_client),
             route_table,
-            &locked,
+            &mut locked,
             json_output,
             false,
             registry_signature_timings,
@@ -5495,9 +5632,30 @@ fn locked_source_kind_matches_requested_spec(
                 )
             }
         }
-        lpm_resolver::Specifier::Tarball { url, .. } => matches!(
+        lpm_resolver::Specifier::Tarball { url, integrity } => matches!(
             package.source_kind(),
-            Some(Ok(lpm_lockfile::Source::Tarball { url: locked_url })) if locked_url == url
+            Some(Ok(lpm_lockfile::Source::Tarball { url: locked_url }))
+                if locked_url == url
+                    && integrity.as_deref().is_none_or(|declared| {
+                        package.integrity.as_deref().is_some_and(|locked_sri| {
+                            let Ok(declared_sri) = lpm_common::Sri::parse(declared) else {
+                                return false;
+                            };
+                            let Ok(parsed_locked) = lpm_common::Sri::parse(locked_sri) else {
+                                return false;
+                            };
+                            match lpm_common::compare_sri(declared, locked_sri) {
+                                lpm_common::SriComparison::Disagree => false,
+                                lpm_common::SriComparison::Agree => {
+                                    parsed_locked.strongest_algorithm()
+                                        != declared_sri.strongest_algorithm()
+                                        || parsed_locked
+                                            .strongest_digests_contained_in(&declared_sri)
+                                }
+                                lpm_common::SriComparison::NoCommonAlgorithm => true,
+                            }
+                        })
+                    })
         ),
         lpm_resolver::Specifier::File { .. } => matches!(
             package.source_kind(),
@@ -7032,20 +7190,40 @@ fn lockfile_satisfies_fast_path_with_index(
         if let Some(source) = package.source.as_deref()
             && !lpm_lockfile::is_safe_source(source)
         {
-            let local_source_valid = local_index.allows_package(package);
-            if local_source_valid
-                || policy.accept_unsafe_sources && !is_mutable_local_source(package)
-            {
-                if policy.emit_warnings {
-                    let safe_source = lpm_lockfile::safe_source_identity(source);
-                    tracing::debug!(
-                        "package {}@{} validated non-registry source {} for lockfile replay",
-                        package.name,
-                        package.version,
-                        safe_source
-                    );
+            match local_index.allows_package(package) {
+                PackageReplayDecision::Allowed => {
+                    if policy.emit_warnings {
+                        let safe_source = lpm_lockfile::safe_source_identity(source);
+                        tracing::debug!(
+                            "package {}@{} validated non-registry source {} for lockfile replay",
+                            package.name,
+                            package.version,
+                            safe_source
+                        );
+                    }
+                    continue;
                 }
-                continue;
+                PackageReplayDecision::RejectedUnsafe
+                    if policy.accept_unsafe_sources && !is_mutable_local_source(package) =>
+                {
+                    if policy.emit_warnings {
+                        let safe_source = lpm_lockfile::safe_source_identity(source);
+                        tracing::debug!(
+                            "package {}@{} validated non-registry source {} for lockfile replay",
+                            package.name,
+                            package.version,
+                            safe_source
+                        );
+                    }
+                    continue;
+                }
+                PackageReplayDecision::RejectedUnbundledArchive => {
+                    if policy.emit_warnings {
+                        warn_unsafe_replay_source(&package.name, &package.version, source);
+                    }
+                    return None;
+                }
+                PackageReplayDecision::RejectedUnsafe => {}
             }
             if let Some(instance) = package.instance_id
                 && link_reached.contains(&instance)
@@ -7089,7 +7267,7 @@ fn lockfile_satisfies_fast_path_with_index(
 
 fn warn_unsafe_replay_source(name: &str, version: &str, source: &str) {
     tracing::warn!(
-        "package {name}@{version} has unsafe source URL: {} — skipping lockfile fast path",
+        "package {name}@{version} cannot use lockfile fast path for source {}",
         lpm_lockfile::safe_source_identity(source)
     );
 }
@@ -7315,6 +7493,15 @@ struct LocalSourceReplayIndex<'a> {
     source_specs: HashMap<PathBuf, Vec<SourceDep>>,
     /// The lockfile's own directory and link rows, relative to it.
     local_row_sources: Vec<String>,
+    /// Whether cold remote tarball rows with empty dependencies may proceed to
+    /// post-fetch validation (true on initial online/frozen/offline replay;
+    /// false on the bounded retry after a mutable cold replay discovered
+    /// unbundled dependencies so fresh resolution always runs).
+    allow_cold_unverified_empty_tarball: bool,
+    overrides: Option<&'a lpm_resolver::OverrideSet>,
+    auto_install_peers: bool,
+    store_context: Option<(&'a lpm_common::LpmRoot, lpm_store::StoreVersion)>,
+    unverified_empty_deps_remote_tarballs: HashSet<String>,
 }
 
 struct AuthorizedLocalOverrides {
@@ -7495,6 +7682,7 @@ struct ReplayIndexParts {
     verified_local_archives: HashMap<PathBuf, (u64, std::time::SystemTime)>,
     linked_manifests: LinkedManifestCache,
     source_specs: HashMap<PathBuf, Vec<SourceDep>>,
+    unverified_empty_deps_remote_tarballs: HashSet<String>,
 }
 
 impl<'a> LocalSourceReplayIndex<'a> {
@@ -7517,7 +7705,35 @@ impl<'a> LocalSourceReplayIndex<'a> {
             verified_local_archives: HashMap::new(),
             source_specs: HashMap::new(),
             local_row_sources: Vec::new(),
+            allow_cold_unverified_empty_tarball: true,
+            overrides: None,
+            auto_install_peers: true,
+            store_context: None,
+            unverified_empty_deps_remote_tarballs: HashSet::new(),
         }
+    }
+
+    fn with_cold_empty_tarball_replay(mut self, allow: bool) -> Self {
+        self.allow_cold_unverified_empty_tarball = allow;
+        self
+    }
+
+    fn with_overrides(mut self, overrides: Option<&'a lpm_resolver::OverrideSet>) -> Self {
+        self.overrides = overrides;
+        self
+    }
+
+    fn with_auto_install_peers(mut self, auto_install_peers: bool) -> Self {
+        self.auto_install_peers = auto_install_peers;
+        self
+    }
+
+    fn with_store_context(
+        mut self,
+        store_context: Option<(&'a lpm_common::LpmRoot, lpm_store::StoreVersion)>,
+    ) -> Self {
+        self.store_context = store_context;
+        self
     }
 
     fn into_parts(self) -> ReplayIndexParts {
@@ -7525,6 +7741,7 @@ impl<'a> LocalSourceReplayIndex<'a> {
             verified_local_archives: self.verified_local_archives,
             linked_manifests: self.linked_manifests,
             source_specs: self.source_specs,
+            unverified_empty_deps_remote_tarballs: self.unverified_empty_deps_remote_tarballs,
         }
     }
 
@@ -7863,39 +8080,95 @@ impl<'a> LocalSourceReplayIndex<'a> {
         }
     }
 
-    fn allows_package(&mut self, package: &lpm_lockfile::LockedPackage) -> bool {
-        if let Some(Ok(lpm_lockfile::Source::Tarball { url })) = package.source_kind()
-            && let Some(path) = url.strip_prefix("file:")
-        {
-            if validate_local_tarball_raw_path(path).is_err() {
-                return false;
+    fn allows_package(&mut self, package: &lpm_lockfile::LockedPackage) -> PackageReplayDecision {
+        if let Some(Ok(lpm_lockfile::Source::Tarball { url })) = package.source_kind() {
+            if let Some(path) = url.strip_prefix("file:") {
+                if validate_local_tarball_raw_path(path).is_err() {
+                    return PackageReplayDecision::RejectedUnsafe;
+                }
+                let declared = self
+                    .deps
+                    .values()
+                    .any(|spec| self.source_identity_matches(package, spec));
+                if !declared {
+                    return PackageReplayDecision::RejectedUnsafe;
+                }
+                let archive = self.lockfile_dir.join(path);
+                let Ok(metadata) = std::fs::metadata(&archive) else {
+                    return PackageReplayDecision::RejectedUnsafe;
+                };
+                if !metadata.is_file() || metadata.len() > MAX_LOCAL_TARBALL_BYTES {
+                    return PackageReplayDecision::RejectedUnsafe;
+                }
+                let verified = package.integrity.as_deref().is_some_and(|sri| {
+                    lpm_common::Sri::parse(sri)
+                        .is_ok_and(|integrity| integrity.verify_file(&archive).is_ok())
+                });
+                if verified
+                    && let Some(canonical_archive) = self.canonicalize_relative(path)
+                    && let Ok(modified) = metadata.modified()
+                {
+                    self.verified_local_archives
+                        .insert(canonical_archive, (metadata.len(), modified));
+                }
+                return if verified {
+                    PackageReplayDecision::Allowed
+                } else {
+                    PackageReplayDecision::RejectedUnsafe
+                };
+            }
+            if !is_safe_remote_tarball_url(&url) {
+                return PackageReplayDecision::RejectedUnsafe;
             }
             let declared = self
                 .deps
                 .values()
                 .any(|spec| self.source_identity_matches(package, spec));
             if !declared {
-                return false;
+                return PackageReplayDecision::RejectedUnsafe;
             }
-            let archive = self.lockfile_dir.join(path);
-            let Ok(metadata) = std::fs::metadata(&archive) else {
-                return false;
+            let Some(integrity) = package.integrity.as_deref().filter(|sri| {
+                lpm_common::Sri::parse(sri)
+                    .ok()
+                    .and_then(|parsed| parsed.single_canonical().map(|_| ()))
+                    .is_some()
+            }) else {
+                return PackageReplayDecision::RejectedUnsafe;
             };
-            if !metadata.is_file() || metadata.len() > MAX_LOCAL_TARBALL_BYTES {
-                return false;
-            }
-            let verified = package.integrity.as_deref().is_some_and(|sri| {
-                lpm_common::integrity::Integrity::parse(sri)
-                    .is_ok_and(|integrity| integrity.verify_file(&archive).is_ok())
-            });
-            if verified
-                && let Some(canonical_archive) = self.canonicalize_relative(path)
-                && let Ok(modified) = metadata.modified()
+            let is_optional_foreign_platform = package.optional
+                && platform_meta_from_lockfile(package)
+                    .is_some_and(|meta| !lpm_resolver::is_platform_compatible(&meta));
+            if package.dependencies.is_empty()
+                && package.peers.is_empty()
+                && package.peer_edges.is_empty()
+                && !is_optional_foreign_platform
             {
-                self.verified_local_archives
-                    .insert(canonical_archive, (metadata.len(), modified));
+                match existing_extracted_tarball_dir(
+                    &package.name,
+                    &package.version,
+                    integrity,
+                    self.store_context,
+                ) {
+                    Some(existing_dir) => {
+                        if super::source_resolution::archive_has_unbundled_dependencies(
+                            &existing_dir,
+                            self.overrides,
+                            self.auto_install_peers,
+                        ) {
+                            return PackageReplayDecision::RejectedUnbundledArchive;
+                        }
+                    }
+                    None if !self.allow_cold_unverified_empty_tarball => {
+                        return PackageReplayDecision::RejectedUnbundledArchive;
+                    }
+                    None => {
+                        let source = package.source.as_deref().unwrap_or(DEFAULT_REGISTRY_SOURCE);
+                        self.unverified_empty_deps_remote_tarballs
+                            .insert(format!("{}\0{}\0{source}", package.name, package.version));
+                    }
+                }
             }
-            return verified;
+            return PackageReplayDecision::Allowed;
         }
         let (source_path, link) = match package
             .source
@@ -7904,24 +8177,29 @@ impl<'a> LocalSourceReplayIndex<'a> {
         {
             Some(lpm_lockfile::Source::Directory { path }) => (path, false),
             Some(lpm_lockfile::Source::Link { path }) => (path, true),
-            _ => return false,
+            _ => return PackageReplayDecision::RejectedUnsafe,
         };
         if link {
             let Ok(target) = link_target(&self.lockfile_dir.join(&source_path)) else {
-                return false;
+                return PackageReplayDecision::RejectedUnsafe;
             };
             let folder = target.path();
             let allowed_source = (matches!(target, LinkFolder::Folder(_))
                 && self.is_declared_workspace_source(folder, &package.name, &package.version))
                 || self.ensure_direct_local_sources().links.contains(folder)
                 || self.ensure_reachable_local_sources().links.contains(folder);
-            return allowed_source && self.link_manifest_matches_locked_package(&target, package);
+            return if allowed_source && self.link_manifest_matches_locked_package(&target, package)
+            {
+                PackageReplayDecision::Allowed
+            } else {
+                PackageReplayDecision::RejectedUnsafe
+            };
         }
         let Some(canonical_source) = self.canonicalize_relative(&source_path) else {
-            return false;
+            return PackageReplayDecision::RejectedUnsafe;
         };
         if !canonical_source.is_dir() {
-            return false;
+            return PackageReplayDecision::RejectedUnsafe;
         }
 
         let member =
@@ -7936,11 +8214,22 @@ impl<'a> LocalSourceReplayIndex<'a> {
                 .copies
                 .contains(&canonical_source);
         if !allowed_source {
-            return false;
+            return PackageReplayDecision::RejectedUnsafe;
         }
 
-        self.local_manifest_matches_locked_package(&canonical_source, package, member)
+        if self.local_manifest_matches_locked_package(&canonical_source, package, member) {
+            PackageReplayDecision::Allowed
+        } else {
+            PackageReplayDecision::RejectedUnsafe
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageReplayDecision {
+    Allowed,
+    RejectedUnsafe,
+    RejectedUnbundledArchive,
 }
 
 /// Local folders a project declares or reaches, by canonical path (a
@@ -7960,7 +8249,10 @@ pub(super) fn online_local_source_is_allowed(
     deps: &HashMap<String, String>,
     workspace: Option<&lpm_workspace::Workspace>,
 ) -> bool {
-    LocalSourceReplayIndex::new(lockfile_dir, deps, workspace).allows_package(package)
+    matches!(
+        LocalSourceReplayIndex::new(lockfile_dir, deps, workspace).allows_package(package),
+        PackageReplayDecision::Allowed
+    )
 }
 
 #[cfg(test)]
@@ -7970,9 +8262,66 @@ pub(super) fn local_source_is_allowed_beside_rows(
     lockfile_dir: &Path,
     workspace: Option<&lpm_workspace::Workspace>,
 ) -> bool {
-    LocalSourceReplayIndex::new(lockfile_dir, &HashMap::new(), workspace)
-        .with_local_rows(rows)
-        .allows_package(package)
+    matches!(
+        LocalSourceReplayIndex::new(lockfile_dir, &HashMap::new(), workspace)
+            .with_local_rows(rows)
+            .allows_package(package),
+        PackageReplayDecision::Allowed
+    )
+}
+
+fn is_safe_remote_tarball_url(raw_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw_url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    url.scheme() == "https" || (url.scheme() == "http" && lpm_common::is_loopback_host(host))
+}
+
+fn existing_extracted_tarball_dir(
+    name: &str,
+    version: &str,
+    integrity: &str,
+    store_context: Option<(&lpm_common::LpmRoot, lpm_store::StoreVersion)>,
+) -> Option<PathBuf> {
+    let env_root;
+    let (lpm_root, store_version) = match store_context {
+        Some((root, ver)) => (root, ver),
+        None => {
+            env_root = lpm_common::LpmRoot::from_env().ok()?;
+            (&env_root, lpm_store::StoreVersion::from_env())
+        }
+    };
+    if store_version.uses_virtual_store() {
+        let store_v2 = if matches!(store_version, lpm_store::StoreVersion::V3) {
+            lpm_store::v2::Store::from_lpm_root_v3(lpm_root)
+        } else {
+            lpm_store::v2::Store::from_lpm_root(lpm_root)
+        };
+        if let Ok(Some(dir)) = store_v2.reusable_object_dir_for_pin(name, version, integrity)
+            && dir.join("package.json").is_file()
+        {
+            return Some(dir);
+        }
+    }
+    let v1 = lpm_store::PackageStore::from_root(lpm_root);
+    let v1_dir = v1.tarball_store_path(integrity).ok().or_else(|| {
+        lpm_common::Sri::parse(integrity)
+            .ok()
+            .and_then(|parsed| parsed.single_canonical().map(|c| c.to_string()))
+            .and_then(|single| v1.tarball_store_path(&single).ok())
+    });
+    if let Some(dir) = v1_dir
+        && dir.join("package.json").is_file()
+    {
+        return Some(dir);
+    }
+    None
 }
 
 fn is_mutable_local_source(package: &lpm_lockfile::LockedPackage) -> bool {
@@ -8024,6 +8373,10 @@ pub(super) fn try_lockfile_fast_path(
         client,
         gate_stats,
         accept_unsafe_sources,
+        allow_cold_unverified_empty_tarball: true,
+        overrides: None,
+        auto_install_peers: true,
+        store_context: None,
         linked_member_dirs: &|| Arc::new(HashSet::new()),
     })
 }
@@ -8039,6 +8392,10 @@ pub(super) struct TryLockfileFastPathInput<'a> {
     pub(super) client: &'a RegistryClient,
     pub(super) gate_stats: &'a GateStats,
     pub(super) accept_unsafe_sources: bool,
+    pub(super) allow_cold_unverified_empty_tarball: bool,
+    pub(super) overrides: Option<&'a lpm_resolver::OverrideSet>,
+    pub(super) auto_install_peers: bool,
+    pub(super) store_context: Option<(&'a lpm_common::LpmRoot, lpm_store::StoreVersion)>,
     /// Canonical directories of the workspace members the install links.
     pub(super) linked_member_dirs: LinkedMemberDirs<'a>,
 }
@@ -8071,7 +8428,11 @@ fn try_lockfile_fast_path_from_rows(
     let rows = LockedRows::indexed(package_rows);
     let lockfile_dir = input.lockfile_path.parent()?;
     let mut local_index = LocalSourceReplayIndex::new(lockfile_dir, input.deps, input.workspace)
-        .with_local_rows(package_rows);
+        .with_local_rows(package_rows)
+        .with_cold_empty_tarball_replay(input.allow_cold_unverified_empty_tarball)
+        .with_overrides(input.overrides)
+        .with_auto_install_peers(input.auto_install_peers)
+        .with_store_context(input.store_context);
     let refused_unless_left_out = lockfile_satisfies_fast_path_with_index(
         lockfile,
         &rows,
@@ -8093,6 +8454,7 @@ fn try_lockfile_fast_path_from_rows(
         verified_local_archives,
         mut linked_manifests,
         source_specs: local_source_specs,
+        unverified_empty_deps_remote_tarballs,
     } = local_index.into_parts();
 
     // Rebuild per-package root_link_names from root_aliases + deps,
@@ -8219,6 +8581,7 @@ fn try_lockfile_fast_path_from_rows(
         verified_local_archives,
         linked_member_copies,
         local_source_specs,
+        unverified_empty_deps_remote_tarballs,
     })
 }
 
@@ -8345,6 +8708,9 @@ pub(super) fn locked_package_to_install_package(
         optional: lp.optional,
         tarball_url: match lp.source_kind() {
             Some(Ok(lpm_lockfile::Source::Git { url })) => github_archive_url(&url).ok(),
+            Some(Ok(lpm_lockfile::Source::Tarball { url })) if !url.starts_with("file:") => {
+                Some(url)
+            }
             _ => lp.tarball.as_deref().and_then(|url| {
                 if !lpm_lockfile::is_recordable_tarball_hint(url) {
                     gate_stats
@@ -8915,7 +9281,7 @@ mod rewrite_notice_tests {
 
     #[test]
     fn fast_path_lockfile_notice_is_absent_for_importer_only_rewrite() {
-        let notices = fast_path_lockfile_rewrite_notices(TarballUrlChanges::default(), 0);
+        let notices = fast_path_lockfile_rewrite_notices(TarballUrlChanges::default(), 0, 0);
 
         assert!(
             notices.is_empty(),
@@ -8925,11 +9291,21 @@ mod rewrite_notice_tests {
 
     #[test]
     fn a_rewrite_says_how_many_packages_got_their_sha512() {
-        let notices = fast_path_lockfile_rewrite_notices(TarballUrlChanges::default(), 2);
+        let notices = fast_path_lockfile_rewrite_notices(TarballUrlChanges::default(), 2, 0);
 
         assert_eq!(
             notices,
             ["Recorded the sha512 integrity of 2 package(s) in lockfile"]
+        );
+    }
+
+    #[test]
+    fn a_rewrite_says_how_many_missing_integrities_it_repaired() {
+        let notices = fast_path_lockfile_rewrite_notices(TarballUrlChanges::default(), 0, 3);
+
+        assert_eq!(
+            notices,
+            ["Repaired missing integrity hash for 3 package(s) in lpm.lock"]
         );
     }
 
@@ -8940,6 +9316,7 @@ mod rewrite_notice_tests {
                 refreshed: 1,
                 removed: 3,
             },
+            0,
             0,
         );
 

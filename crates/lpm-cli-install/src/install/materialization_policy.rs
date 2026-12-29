@@ -103,7 +103,7 @@ pub async fn enforce_materialization_policies(
         crate::security_approval::emit_managed_policy_warnings_once(policy, options.json_output);
     }
 
-    let synthetic_packages: Vec<InstallPackage> =
+    let mut synthetic_packages: Vec<InstallPackage> =
         packages.iter().map(synthetic_install_package).collect();
 
     let policy_extension_configs = load_policy_extension_configs(&global_config)?;
@@ -132,7 +132,7 @@ pub async fn enforce_materialization_policies(
         enforce_registry_signature_policy(
             Arc::clone(&client),
             route_table,
-            &synthetic_packages,
+            &mut synthetic_packages,
             options.json_output,
             true,
             None,

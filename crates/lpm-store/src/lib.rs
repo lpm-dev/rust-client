@@ -54,7 +54,7 @@ pub use baseline::{
 pub use copy_owners::CopyOwners;
 pub use gc::{GcPreview, GcResult};
 pub use integrity::{
-    compute_sri_hash, compute_sri_hash_sha1, compute_sri_hash_sha256,
+    compute_sri_hash, compute_sri_hash_sha1, compute_sri_hash_sha256, compute_sri_hash_sha384,
     read_recorded_source_integrity, read_stored_integrity,
 };
 pub use security_analysis::SecurityAnalysisPolicy;

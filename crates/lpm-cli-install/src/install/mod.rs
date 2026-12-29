@@ -273,7 +273,7 @@ fn locked_versions(
     lockfile_path: &Path,
     routes: &RouteTable,
     client: &lpm_registry::RegistryClient,
-) -> Arc<lpm_resolver::PreferredVersionSet> {
+) -> Result<Arc<lpm_resolver::PreferredVersionSet>, LpmError> {
     struct LockedVersionsCache(
         std::sync::Mutex<HashMap<String, Arc<lpm_resolver::PreferredVersionSet>>>,
     );
@@ -301,17 +301,25 @@ fn locked_versions(
         }
         Arc::new(lpm_resolver::PreferredVersionSet::new(versions))
     };
-    let read_workspace_full = || {
-        workspace_lockfile::with_existing_workspace_packages(effective_path, collect_from_packages)
-            .unwrap_or_else(|| {
-                Arc::new(lpm_resolver::PreferredVersionSet::new(
-                    lpm_resolver::PreferredVersionMap::default(),
-                ))
-            })
+    let read_workspace_full = || -> Result<Arc<lpm_resolver::PreferredVersionSet>, LpmError> {
+        Ok(workspace_lockfile::with_existing_workspace_packages(
+            effective_path,
+            collect_from_packages,
+        )
+        .unwrap_or_else(|| {
+            Arc::new(lpm_resolver::PreferredVersionSet::new(
+                lpm_resolver::PreferredVersionMap::default(),
+            ))
+        }))
     };
-    let read_standalone = || {
-        let lockfile = lpm_lockfile::Lockfile::read_from_file(effective_path)
-            .or_else(|_| workspace_lockfile::read_project(project_dir));
+    let read_standalone = || -> Result<Arc<lpm_resolver::PreferredVersionSet>, LpmError> {
+        let lockfile = match workspace_lockfile::read_full_shared(effective_path) {
+            Ok(lockfile) => Ok(lockfile),
+            Err(err) if validation::is_lockfile_not_found(&err) => {
+                workspace_lockfile::read_project(project_dir).map(Arc::new)
+            }
+            Err(err) => Err(err),
+        };
         match lockfile {
             Ok(lockfile) => {
                 let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
@@ -319,11 +327,12 @@ fn locked_versions(
                     .iter()
                     .chain(lockfile.workspace_packages.values())
                     .collect();
-                collect_from_packages(&packages)
+                Ok(collect_from_packages(&packages))
             }
-            Err(_) => Arc::new(lpm_resolver::PreferredVersionSet::new(
-                lpm_resolver::PreferredVersionMap::default(),
+            Err(err) if validation::is_lockfile_not_found(&err) => Ok(Arc::new(
+                lpm_resolver::PreferredVersionSet::new(lpm_resolver::PreferredVersionMap::default()),
             )),
+            Err(err) => Err(validation::unreadable_lockfile_error(effective_path, &err)),
         }
     };
     match crate::workspace_discovery_cache::active_workspace(project_dir) {
@@ -349,18 +358,18 @@ fn locked_versions(
                 .get(&cache_key)
                 .cloned()
             {
-                return cached;
+                return Ok(cached);
             }
-            let computed = read_workspace_full();
+            let computed = read_workspace_full()?;
             let mut guard = cache
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Arc::clone(
+            Ok(Arc::clone(
                 guard
                     .entry(cache_key)
                     .or_insert_with(|| Arc::clone(&computed)),
-            )
+            ))
         }
         _ => read_standalone(),
     }
@@ -731,7 +740,10 @@ impl InstallExpectations {
         policy_extension_configs: &[policy_extensions::PolicyExtensionConfig],
     ) -> bool {
         policy_extensions_disable_tarball_prefetch(policy_extension_configs)
-            || self.locked_integrities.is_some()
+            || self
+                .locked_integrities
+                .as_deref()
+                .is_some_and(LockedIntegrities::is_migrated)
             || self
                 .dedupe_options
                 .as_ref()
@@ -2439,6 +2451,94 @@ async fn run_with_options_under_store_lock(
     manifest_finalizer: Option<manifest::AddManifestFinalizer<'_>>,
     lpm_root: &lpm_common::LpmRoot,
 ) -> Result<InstallCompletion, LpmError> {
+    run_with_options_under_store_lock_inner(
+        client,
+        project_dir,
+        policy_project_dir,
+        expectations,
+        released_firewall_bypasses,
+        json_output,
+        offline,
+        frozen_lockfile,
+        force,
+        allow_new,
+        strict_integrity,
+        dependency_engine_policy,
+        strict_peer_dependencies_override,
+        linker_override,
+        lpm_skills_preference,
+        no_security_summary,
+        auto_build,
+        target_set,
+        direct_versions_out,
+        requested_add_count,
+        script_policy_override,
+        advisor_override,
+        min_release_age_override,
+        min_release_age_exclude,
+        resolution_mode_override,
+        drift_ignore_policy,
+        verify_policy,
+        omit_policy,
+        strict_sandbox,
+        no_sandbox,
+        verbose,
+        audit_after_install,
+        timing,
+        compatibility_bin_names,
+        emit_install_report,
+        reserve_stdout,
+        preloaded_route_table,
+        manifest_finalizer,
+        lpm_root,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_with_options_under_store_lock_inner(
+    client: &RegistryClient,
+    project_dir: &Path,
+    policy_project_dir: &Path,
+    expectations: &InstallExpectations,
+    released_firewall_bypasses: &Arc<ReleasedFirewallBypasses>,
+    json_output: bool,
+    offline: bool,
+    frozen_lockfile: FrozenLockfileMode,
+    force: bool,
+    allow_new: bool,
+    strict_integrity: bool,
+    dependency_engine_policy: Arc<crate::engine_check::DependencyEnginePolicy>,
+    strict_peer_dependencies_override: Option<bool>,
+    linker_override: Option<lpm_linker::LinkerMode>,
+    lpm_skills_preference: crate::lpm_skills_config::LpmSkillsPreference,
+    no_security_summary: bool,
+    auto_build: bool,
+    target_set: Option<&[String]>,
+    direct_versions_out: Option<&mut HashMap<String, lpm_semver::Version>>,
+    requested_add_count: Option<usize>,
+    script_policy_override: Option<crate::script_policy_config::ScriptPolicy>,
+    advisor_override: Option<String>,
+    min_release_age_override: Option<u64>,
+    min_release_age_exclude: &[String],
+    resolution_mode_override: Option<lpm_resolver::ResolutionMode>,
+    drift_ignore_policy: crate::provenance_fetch::DriftIgnorePolicy,
+    verify_policy: crate::provenance_fetch::VerifyPolicy,
+    omit_policy: InstallOmitPolicy,
+    strict_sandbox: bool,
+    no_sandbox: bool,
+    verbose: bool,
+    audit_after_install: bool,
+    timing: bool,
+    compatibility_bin_names: &[String],
+    emit_install_report: bool,
+    reserve_stdout: bool,
+    preloaded_route_table: Option<RouteTable>,
+    manifest_finalizer: Option<manifest::AddManifestFinalizer<'_>>,
+    lpm_root: &lpm_common::LpmRoot,
+    allow_cold_empty_tarball_replay: bool,
+) -> Result<InstallCompletion, LpmError> {
     let start = Instant::now();
     let install_accounting = ManagedInstallAccounting;
     let InstallSetupContext {
@@ -2874,6 +2974,7 @@ async fn run_with_options_under_store_lock(
         workspace_root_provider_state_changed,
         importer_snapshot_changed,
         overrides_match_lockfile,
+        loaded_lockfile: validated_lockfile,
     } = validate_install_lockfile_state(LockfileValidationInput {
         project_dir,
         lockfile_path: &lockfile_path,
@@ -3261,7 +3362,11 @@ async fn run_with_options_under_store_lock(
         member_copies: &member_copies,
         members_copies_reach: requested_v2_mode.then_some(all_workspace_members),
         is_add_invocation,
+        overrides: Some(&override_set),
         auto_install_peers,
+        allow_cold_empty_tarball_replay,
+        lpm_root,
+        store_version,
         block_exotic_subdeps,
         before_cutoff_nanos,
         workspace_members: all_workspace_members,
@@ -3392,7 +3497,10 @@ async fn run_with_options_under_store_lock(
 
     let experimental_resolver_requested = experimental_resolver::enabled()
         && policy_project_dir == project_dir
-        && expectations.locked_integrities.is_none()
+        && !expectations
+            .locked_integrities
+            .as_deref()
+            .is_some_and(LockedIntegrities::is_migrated)
         && !bypass_lockfile_reuse
         && !skip_node_modules_mutation
         && !resolver_policy.has_preferred_versions()
@@ -3497,6 +3605,7 @@ async fn run_with_options_under_store_lock(
             auto_install_peers,
             block_exotic_subdeps,
             None,
+            &HashSet::new(),
             &TarballFirewalls {
                 npm: None,
                 socket: &socket_firewall,
@@ -3609,7 +3718,7 @@ async fn run_with_options_under_store_lock(
         }
 
         if needs_release_age_kept || needs_implicit_locked_preferred {
-            let locked = locked_versions(project_dir, &lockfile_path, &route_table, &arc_client);
+            let locked = locked_versions(project_dir, &lockfile_path, &route_table, &arc_client)?;
             if needs_release_age_kept {
                 resolver_policy =
                     resolver_policy.with_release_age_kept_versions(Arc::clone(&locked));
@@ -3639,7 +3748,8 @@ async fn run_with_options_under_store_lock(
                     resolver_policy,
                     &preferred,
                     &current_patches,
-                );
+                )
+                .with_enforced_locked_versions(true);
             }
         }
     }
@@ -3681,6 +3791,7 @@ async fn run_with_options_under_store_lock(
         npm_firewall_released_bypasses: Arc::clone(released_firewall_bypasses),
         socket_firewall: socket_firewall.clone(),
         locked_integrities: expectations.locked_integrities.as_deref(),
+        validated_lockfile: validated_lockfile.as_deref(),
         tarball_prefetch_held: expectations.hold_tarball_prefetch(&policy_extension_configs),
         force,
         bypass_lockfile_reuse,
@@ -3703,6 +3814,7 @@ async fn run_with_options_under_store_lock(
         auto_isolated_peer_conflicts,
         linker_mode,
         strict_integrity,
+        verify_registry_signatures,
         streaming_fetch,
         needs_packages_for_lockfile: expectations.locked_integrities.is_some()
             || !current_patches.is_empty()
@@ -3749,7 +3861,13 @@ async fn run_with_options_under_store_lock(
         linker_mode,
         deferred_engine_check,
         link_preclone_guard,
+        lazy_locked_integrities,
+        unverified_empty_deps_remote_tarballs,
     } = online_resolution?;
+    let active_locked_integrities = expectations
+        .locked_integrities
+        .as_deref()
+        .or(lazy_locked_integrities.as_deref());
     if !used_lockfile && requested_add_count.is_none() {
         warn_lowest_direct_unbounded_ranges(
             &direct_dependency_snapshot,
@@ -3761,19 +3879,65 @@ async fn run_with_options_under_store_lock(
         current_importer_snapshot.workspace_root_peer_providers_fingerprint = Some(fingerprint);
     }
 
+    let manifest_tarball_fragments =
+        locked_integrity::collect_manifest_tarball_fragments(&direct_dependency_snapshot);
+    let changed_manifest_tarballs = locked_integrity::changed_manifest_tarball_urls(
+        &direct_dependency_snapshot,
+        validated_lockfile.as_deref(),
+        active_locked_integrities,
+    );
+
     // Registry signatures cover the integrity the registry published, which
     // a recorded integrity may replace below for the fetch to verify.
-    let packages_as_published = (verify_registry_signatures
-        && expectations.locked_integrities.is_some())
-    .then(|| packages.clone());
-    let published_integrities = expectations
-        .locked_integrities
-        .as_ref()
-        .map(|locked| {
+    // On warm/cold replay of a non-migrated recorded lockfile, the packages
+    // already came straight from `lpm.lock`, so skip `locked.apply` and its
+    // `packages.clone()` overhead.
+    let should_apply_locked_integrities =
+        active_locked_integrities.is_some_and(|locked| !used_lockfile || locked.is_migrated());
+    let mut packages_as_published =
+        (verify_registry_signatures && should_apply_locked_integrities).then(|| packages.clone());
+    let (published_integrities, mut also_verify_integrities) =
+        if should_apply_locked_integrities && let Some(locked) = active_locked_integrities {
             let lockfile_snapshot = packages_for_lockfile.get_or_insert_with(|| packages.clone());
-            locked.apply(&mut packages, lockfile_snapshot)
-        })
-        .transpose()?;
+            let (published, also_verify) = locked.apply(
+                &mut packages,
+                lockfile_snapshot,
+                &changed_manifest_tarballs,
+                verify_registry_signatures,
+                !skip_node_modules_mutation,
+            )?;
+            (Some(published), also_verify)
+        } else {
+            (None, locked_integrity::AlsoVerifyIntegrities::default())
+        };
+    // For replayed remote tarball URLs whose manifest declares `#sha1-` /
+    // `#sha256-` / `#sha384-` (including multiple aliases with distinct
+    // fragments) while `lpm.lock` stores `sha512-...`, verify downloaded bytes
+    // against EVERY declared fragment in addition to the locked hash.
+    if used_lockfile && !manifest_tarball_fragments.is_empty() {
+        for package in &packages {
+            let Ok(lpm_lockfile::Source::Tarball { url }) = package.source_kind() else {
+                continue;
+            };
+            let Some(fragments) = manifest_tarball_fragments.get(&url) else {
+                continue;
+            };
+            for declared in fragments {
+                let already_contained = package.integrity.as_deref().is_some_and(|locked| {
+                    let Ok(declared_sri) = lpm_common::Sri::parse(declared) else {
+                        return false;
+                    };
+                    let Ok(locked_sri) = lpm_common::Sri::parse(locked) else {
+                        return false;
+                    };
+                    locked_sri.strongest_digests_contained_in(&declared_sri)
+                });
+                if !already_contained {
+                    also_verify_integrities.insert(install_pkg_key(package), declared.clone());
+                }
+            }
+        }
+    }
     if let Some(expected) = &expectations.root {
         let matches = packages.iter().any(|package| {
             package.is_direct
@@ -3872,11 +4036,40 @@ async fn run_with_options_under_store_lock(
         report.record(stats);
     }
     let socket_verdicts = socket_check.settle().await.report(json_output)?;
+    // Hydrate any locked registry rows that are missing `integrity` BEFORE
+    // spawning `fetch_overlap_join` or running signature verification, so both
+    // signature checks and tarball downloads verify the exact same digest.
+    let repaired_integrity_keys = if used_lockfile {
+        let missing = manifest::hydrate_missing_lockfile_integrities(
+            &arc_client,
+            &route_table,
+            &mut packages,
+            packages_for_lockfile.as_deref_mut(),
+            packages_as_published.as_deref_mut(),
+            strict_integrity,
+            frozen_lockfile_active,
+            json_output,
+        )
+        .await?;
+        enforce_registry_integrity_policy(&packages, strict_integrity, json_output)?;
+        // Preserve hydrated signed metadata (e.g. sha384 or multi-hash
+        // `dist.integrity` paired with registry signatures) on mutable repair
+        // so fetch writebacks do not overwrite a signed pin with sha512.
+        if !missing.is_empty() && !frozen_lockfile_active && packages_for_lockfile.is_none() {
+            packages_for_lockfile = Some(packages.clone());
+        }
+        missing
+    } else {
+        HashSet::new()
+    };
+
     // When a single-project lockfile replay can fuse cold tarball extraction
     // straight into `links/<graph-key>/` inside `run_online_fetch_phase` (which
     // starts immediately below with `v2_plan` built), skip the pre-plan
     // `fetch_overlap` task when registry signature verification isn't running,
     // so every package takes the zero-double-staging fused path.
+    let defer_for_unverified_tarball_check =
+        used_lockfile && !unverified_empty_deps_remote_tarballs.is_empty();
     let defer_to_fused_v2_fetch = !verify_registry_signatures
         && !(used_lockfile && resolver_trust_policy.is_no_downgrade())
         && !skip_node_modules_mutation
@@ -3884,6 +4077,7 @@ async fn run_with_options_under_store_lock(
         && used_lockfile
         && lockfile_peer_context_authoritative
         && !(used_lockfile && strict_peer_dependencies)
+        && !defer_for_unverified_tarball_check
         && current_patches.is_empty()
         && std::env::var("LPM_SERIAL_LINK").as_deref() != Ok("1")
         && packages.iter().all(|p| {
@@ -3913,6 +4107,7 @@ async fn run_with_options_under_store_lock(
                 )
         });
     if post_firewall_fetch_overlap_allowed
+        && also_verify_integrities.is_empty()
         && !release_age_may_reject_unverifiable
         && !(used_lockfile && resolver_trust_policy.is_no_downgrade())
         && !defer_to_fused_v2_fetch
@@ -3949,15 +4144,34 @@ async fn run_with_options_under_store_lock(
     );
 
     if verify_registry_signatures {
-        enforce_registry_signature_policy(
-            Arc::clone(&arc_client),
-            &route_table,
-            packages_as_published.as_deref().unwrap_or(&packages),
-            json_output,
-            true,
-            registry_signature_timings.clone(),
-        )
-        .await?;
+        if let Some(published) = packages_as_published.as_deref_mut() {
+            enforce_registry_signature_policy(
+                Arc::clone(&arc_client),
+                &route_table,
+                published,
+                json_output,
+                true,
+                registry_signature_timings.clone(),
+            )
+            .await?;
+            for (pkg, pub_pkg) in packages.iter_mut().zip(published.iter()) {
+                if pkg.integrity.is_none()
+                    && let Some(sri) = pub_pkg.integrity.as_ref()
+                {
+                    pkg.integrity = Some(sri.clone());
+                }
+            }
+        } else {
+            enforce_registry_signature_policy(
+                Arc::clone(&arc_client),
+                &route_table,
+                &mut packages,
+                json_output,
+                true,
+                registry_signature_timings.clone(),
+            )
+            .await?;
+        }
     }
     if used_lockfile && resolver_trust_policy.is_no_downgrade() {
         let trust_candidates: Vec<crate::trust_policy_config::TrustPolicyCandidate> = packages
@@ -4059,9 +4273,14 @@ async fn run_with_options_under_store_lock(
                 }
             }
         });
-        if let Some(locked_integrities) = expectations.locked_integrities.as_deref() {
+        if let Some(locked_integrities) = active_locked_integrities {
             for pkg in &mut lockfile_pkgs {
-                if let Some(held) = locked_integrities.held_integrity(pkg)? {
+                if let Some(held) = locked_integrities
+                    .held_integrity_for_lockfile_only(pkg, &changed_manifest_tarballs)?
+                {
+                    if pkg.integrity.as_deref() != Some(held.as_str()) {
+                        pkg.registry_signatures.clear();
+                    }
                     pkg.integrity = Some(held);
                 }
             }
@@ -4088,6 +4307,7 @@ async fn run_with_options_under_store_lock(
             .collect();
         let empty_urls = HashMap::new();
         let empty_pins = HashMap::new();
+        let empty_repaired = HashMap::new();
         let lockfile = lockfile::build_fresh_resolved_lockfile(&OnlineLockfileWritePhaseInput {
             project_dir,
             lockfile_path: &lockfile_path,
@@ -4110,6 +4330,7 @@ async fn run_with_options_under_store_lock(
             fast_path_lockfile: None,
             fresh_urls: &empty_urls,
             proven_pins: &empty_pins,
+            repaired_integrities: &empty_repaired,
             unrecordable_tarball_hints: gate_stats
                 .query_string
                 .load(std::sync::atomic::Ordering::Relaxed),
@@ -4276,6 +4497,10 @@ async fn run_with_options_under_store_lock(
         .iter()
         .map(|member| member.name.clone())
         .collect();
+    let retry_drift_ignore_policy = (defer_for_unverified_tarball_check && !frozen_lockfile_active)
+        .then(|| drift_ignore_policy.clone());
+    let retry_verify_policy = (defer_for_unverified_tarball_check && !frozen_lockfile_active)
+        .then(|| verify_policy.clone());
     let fetch_phase = Box::pin(run_online_fetch_phase(OnlineFetchPhaseInput {
         start,
         arc_client: arc_client.clone(),
@@ -4307,7 +4532,8 @@ async fn run_with_options_under_store_lock(
         verified_local_archives,
         fresh_non_registry_materialized,
         lockfile_peer_context_authoritative,
-        defer_link_for_peer_validation: used_lockfile && strict_peer_dependencies,
+        defer_link_for_peer_validation: (used_lockfile && strict_peer_dependencies)
+            || defer_for_unverified_tarball_check,
         force,
         force_security_floor,
         allow_new,
@@ -4340,6 +4566,11 @@ async fn run_with_options_under_store_lock(
             && !policy_extensions_disable_tarball_prefetch(&policy_extension_configs)
             && !verify_registry_signatures,
         workspace_member_names: &workspace_member_names,
+        also_verify_integrities: Arc::new(also_verify_integrities.into_map()),
+        unverified_empty_deps_remote_tarballs: &unverified_empty_deps_remote_tarballs,
+        override_set: &override_set,
+        auto_install_peers,
+        frozen_lockfile_active,
     }));
     let OnlineFetchPhaseResult {
         packages,
@@ -4368,6 +4599,7 @@ async fn run_with_options_under_store_lock(
         proven_pins,
         blocked_set_prefetch,
         structured_warnings,
+        needs_fresh_resolution_for_tarball_deps,
     } = match deferred_engine_check {
         // A mismatch fails the install without waiting for the downloads.
         Some(check) => {
@@ -4379,6 +4611,68 @@ async fn run_with_options_under_store_lock(
         }
         None => fetch_phase.await?,
     };
+    if needs_fresh_resolution_for_tarball_deps {
+        if !allow_cold_empty_tarball_replay {
+            return Err(LpmError::Lockfile(
+                "locked remote tarball still requires fresh resolution after bounded retry".into(),
+            ));
+        }
+        // A legacy empty-deps remote tarball row in `lpm.lock` was fetched into
+        // the store and found to declare required unbundled dependencies. Re-run
+        // once with cold empty-tarball replay disabled so fresh resolution
+        // discovers its dependencies and updates `lpm.lock`.
+        drop(link_preclone_guard);
+        drop(_withheld_record);
+        let retry_released = OPEN_RELEASES.open();
+        let _retry_bypass_notice = UnsettledFirewallBypassNotice {
+            released: &retry_released,
+            command_report: expectations.firewall_bypass_report.as_deref(),
+            json_output,
+        };
+        return Box::pin(run_with_options_under_store_lock_inner(
+            client,
+            project_dir,
+            policy_project_dir,
+            expectations,
+            &retry_released,
+            json_output,
+            offline,
+            frozen_lockfile,
+            force,
+            allow_new,
+            strict_integrity,
+            dependency_engine_policy,
+            strict_peer_dependencies_override,
+            linker_override,
+            lpm_skills_preference,
+            no_security_summary,
+            auto_build,
+            target_set,
+            direct_versions_out,
+            requested_add_count,
+            script_policy_override,
+            advisor_override,
+            min_release_age_override,
+            min_release_age_exclude,
+            resolution_mode_override,
+            retry_drift_ignore_policy.expect("captured when defer_for_unverified_tarball_check"),
+            retry_verify_policy.expect("captured when defer_for_unverified_tarball_check"),
+            omit_policy,
+            strict_sandbox,
+            no_sandbox,
+            verbose,
+            audit_after_install,
+            timing,
+            compatibility_bin_names,
+            emit_install_report,
+            reserve_stdout,
+            Some(route_table),
+            manifest_finalizer,
+            lpm_root,
+            false,
+        ))
+        .await;
+    }
     if let Some(published) = &published_integrities {
         let lockfile_packages = packages_for_lockfile.get_or_insert_with(|| packages.clone());
         published.restore(lockfile_packages);
@@ -4916,6 +5210,23 @@ async fn run_with_options_under_store_lock(
         .iter()
         .map(|member| (member.link_name.clone(), member.version.clone()))
         .collect();
+    let repaired_integrities: HashMap<String, String> = if repaired_integrity_keys.is_empty() {
+        HashMap::new()
+    } else {
+        packages_for_lockfile
+            .as_deref()
+            .unwrap_or(&packages)
+            .iter()
+            .filter_map(|p| {
+                let key = install_pkg_key(p);
+                if !repaired_integrity_keys.contains(&key) {
+                    return None;
+                }
+                let sri = p.integrity.as_ref()?;
+                Some((key, sri.clone()))
+            })
+            .collect()
+    };
     let lockfile_write_result = run_online_lockfile_write_phase(OnlineLockfileWritePhaseInput {
         project_dir,
         lockfile_path: &lockfile_path,
@@ -4938,6 +5249,7 @@ async fn run_with_options_under_store_lock(
         fast_path_lockfile,
         fresh_urls: &fresh_urls,
         proven_pins: &proven_pins,
+        repaired_integrities: &repaired_integrities,
         unrecordable_tarball_hints: gate_stats
             .query_string
             .load(std::sync::atomic::Ordering::Relaxed),

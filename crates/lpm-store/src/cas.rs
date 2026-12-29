@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use lpm_common::LpmError;
-use lpm_common::integrity::{HashAlgorithm, Integrity};
+use lpm_common::integrity::Integrity;
 
 use crate::extraction::EntryKey;
 use crate::integrity::validate_sha256_hex;
@@ -24,11 +24,7 @@ impl PackageStore {
     /// can't be parsed as a canonical SRI string.
     pub fn tarball_store_path(&self, integrity_sri: &str) -> Result<PathBuf, LpmError> {
         let int = Integrity::parse(integrity_sri)?;
-        let algo = match int.algorithm {
-            HashAlgorithm::Sha1 => "sha1",
-            HashAlgorithm::Sha256 => "sha256",
-            HashAlgorithm::Sha512 => "sha512",
-        };
+        let algo = int.algorithm.as_str();
         let hex: String = int.hash.iter().map(|b| format!("{b:02x}")).collect();
         Ok(self
             .root()
@@ -214,6 +210,7 @@ impl PackageStore {
 mod tests {
     use super::*;
     use crate::test_support::create_test_tarball;
+    use lpm_common::integrity::HashAlgorithm;
 
     fn sha512_sri(body: &[u8]) -> String {
         Integrity::from_bytes(HashAlgorithm::Sha512, body).to_string()

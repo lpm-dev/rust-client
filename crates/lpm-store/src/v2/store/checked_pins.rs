@@ -13,7 +13,8 @@
 use std::path::PathBuf;
 
 use lpm_common::LpmError;
-use lpm_common::integrity::{HashAlgorithm, Integrity};
+use lpm_common::integrity::{HashAlgorithm, Integrity, Sri};
+use sha2::{Digest, Sha256};
 
 use super::{Store, ensure_store_tier_dir_locked, harden_tier_of, sri_to_segment};
 
@@ -23,21 +24,32 @@ const CHECKED_PINS_DIR: &str = "checked-pins";
 /// each on a line.
 const RECORD_SIZE_CAP_BYTES: u64 = 1024;
 
-const SHA512_PREFIX: &str = "sha512-";
+fn is_canonical_sha512(sri: &str) -> bool {
+    let mut scratch = [0u8; 64];
+    matches!(
+        Integrity::decode_into(sri, &mut scratch),
+        Some((HashAlgorithm::Sha512, _))
+    )
+}
 
-fn algorithm_of(sri: &str) -> Option<HashAlgorithm> {
-    Integrity::parse(sri)
-        .ok()
-        .map(|integrity| integrity.algorithm)
+fn is_valid_non_canonical_pin(pin: &str) -> bool {
+    let mut scratch = [0u8; 64];
+    if let Some((algorithm, _)) = Integrity::decode_into(pin, &mut scratch) {
+        return algorithm != HashAlgorithm::Sha512;
+    }
+    Sri::parse(pin).is_ok()
 }
 
 impl Store {
     fn checked_pin_path(&self, pin: &str) -> Result<PathBuf, LpmError> {
-        Ok(self
-            .paths
-            .root()
-            .join(CHECKED_PINS_DIR)
-            .join(sri_to_segment(pin)?))
+        let segment = match sri_to_segment(pin) {
+            Ok(seg) => seg,
+            Err(_) => {
+                Sri::parse(pin)?;
+                format!("sri-{}", hex::encode(Sha256::digest(pin.as_bytes())))
+            }
+        };
+        Ok(self.paths.root().join(CHECKED_PINS_DIR).join(segment))
     }
 
     /// Records that the object stored under `stored` holds the archive
@@ -50,11 +62,9 @@ impl Store {
         pin: &str,
         stored: &str,
     ) -> Result<(), LpmError> {
-        if algorithm_of(pin).is_none_or(|algorithm| algorithm == HashAlgorithm::Sha512)
-            || algorithm_of(stored) != Some(HashAlgorithm::Sha512)
-        {
+        if !is_valid_non_canonical_pin(pin) || !is_canonical_sha512(stored) {
             return Err(LpmError::InvalidIntegrity(format!(
-                "a checked pin pairs a weaker integrity with a sha512 one, not {pin} with {stored}"
+                "a checked pin pairs a non-canonical integrity with a sha512 one, not {pin} with {stored}"
             )));
         }
         let path = self.checked_pin_path(pin)?;
@@ -79,9 +89,11 @@ impl Store {
     /// again. A records directory that isn't this user's alone, and can't
     /// be made so, answers for no pin.
     pub fn checked_pin(&self, name: &str, version: &str, pin: &str) -> Option<String> {
-        if pin.starts_with(SHA512_PREFIX)
-            || algorithm_of(pin).is_none_or(|algorithm| algorithm == HashAlgorithm::Sha512)
+        if pin.starts_with("sha512-") && !pin.bytes().any(|b| b.is_ascii_whitespace() || b == b'?')
         {
+            return None;
+        }
+        if !is_valid_non_canonical_pin(pin) {
             return None;
         }
         let path = self.checked_pin_path(pin).ok()?;
@@ -89,7 +101,7 @@ impl Store {
         let record =
             lpm_common::read_text_file_capped_nofollow(&path, RECORD_SIZE_CAP_BYTES).ok()?;
         let (stored, package) = record.strip_suffix('\n')?.split_once('\n')?;
-        if algorithm_of(stored) != Some(HashAlgorithm::Sha512)
+        if !is_canonical_sha512(stored)
             || package
                 .strip_suffix(version)
                 .and_then(|name_at| name_at.strip_suffix('@'))
@@ -125,7 +137,14 @@ impl Store {
     ) -> Result<Option<PathBuf>, LpmError> {
         match self.checked_pin(name, version, pin) {
             Some(stored) => self.reusable_object_dir(&stored),
-            None => self.reusable_object_dir(pin),
+            None => {
+                if Integrity::parse(pin).is_ok() {
+                    self.reusable_object_dir(pin)
+                } else {
+                    Sri::parse(pin)?;
+                    Ok(None)
+                }
+            }
         }
     }
 
@@ -300,5 +319,22 @@ mod tests {
         assert!(record(&store, &stored, &stored).is_err());
         assert!(record(&store, &sha1, &sha1).is_err());
         assert!(record(&store, "sha1-not base64", &stored).is_err());
+    }
+
+    #[test]
+    fn sha384_and_multi_hash_sri_pins_roundtrip_in_checked_pins() {
+        let (_home, store, stored) = store_with_object(b"archive");
+        let sha384 = crate::compute_sri_hash_sha384(b"archive");
+        let multi = format!("{} {stored}", compute_sri_hash_sha1(b"archive"));
+        let multi_sha512_first = format!("{stored} {}", compute_sri_hash_sha1(b"archive"));
+
+        record(&store, &sha384, &stored).unwrap();
+        assert_eq!(checked(&store, &sha384), Some(stored.clone()));
+
+        record(&store, &multi, &stored).unwrap();
+        assert_eq!(checked(&store, &multi), Some(stored.clone()));
+
+        record(&store, &multi_sha512_first, &stored).unwrap();
+        assert_eq!(checked(&store, &multi_sha512_first), Some(stored));
     }
 }

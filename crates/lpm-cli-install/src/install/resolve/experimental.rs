@@ -1141,6 +1141,10 @@ async fn compute_parity_if_requested(
                     client: client.as_ref(),
                     gate_stats: &gate_stats,
                     accept_unsafe_sources: true,
+                    allow_cold_unverified_empty_tarball: true,
+                    overrides: None,
+                    auto_install_peers: true,
+                    store_context: None,
                     linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
                 },
             )

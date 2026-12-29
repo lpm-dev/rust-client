@@ -2174,7 +2174,11 @@ async fn run_workspace_target_install(
         && let Some(root_table) = shared_root_route_table
     {
         Some(root_table)
-    } else if locked_integrities.is_some() || options.firewall_bypass_report.is_some() {
+    } else if locked_integrities
+        .as_deref()
+        .is_some_and(super::LockedIntegrities::is_migrated)
+        || options.firewall_bypass_report.is_some()
+    {
         Some(super::source_resolution::load_install_route_table(
             &plan.path, &client,
         )?)
@@ -2315,7 +2319,7 @@ fn maybe_spawn_workspace_replay_prefetch(
         || options.offline
         || !options.omit_policy.is_default()
         || !super::fetch_overlap::lockfile_fetch_overlap_enabled(options.force)
-        || locked_integrities.is_some()
+        || locked_integrities.is_some_and(super::LockedIntegrities::is_migrated)
         || targets
             .iter()
             .any(|target| target.path != workspace_root && target.path.join(".npmrc").exists())
@@ -2418,7 +2422,11 @@ fn maybe_spawn_workspace_replay_prefetch(
         &dependency_engine_policy,
         is_focused.then_some(scoped_importer_names.as_slice()),
     );
+    let has_unhydrated_registry_integrity = prefetch_packages.iter().any(|package| {
+        package.integrity.is_none() && super::manifest::install_package_is_registry_source(package)
+    });
     if prefetch_packages.is_empty()
+        || has_unhydrated_registry_integrity
         || super::lockfile::locked_packages_violate_before_cutoff(
             &prefetch_packages,
             effective_before,

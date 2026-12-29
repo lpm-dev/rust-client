@@ -2,7 +2,7 @@ use crate::error::LpmError;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 use std::fmt;
 use subtle::ConstantTimeEq;
 
@@ -25,20 +25,32 @@ pub struct Integrity {
 pub enum HashAlgorithm {
     Sha1,
     Sha256,
+    Sha384,
     Sha512,
 }
 
 impl HashAlgorithm {
-    /// Required digest length in bytes — exactly 32 for SHA-256 and
-    /// 64 for SHA-512. Used by [`Integrity::parse`] to reject
-    /// structurally-malformed SRI before any caller treats parse
+    /// Required digest length in bytes — 20 for SHA-1, 32 for SHA-256,
+    /// 48 for SHA-384, and 64 for SHA-512. Used by [`Integrity::parse`] to
+    /// reject structurally-malformed SRI before any caller treats parse
     /// success as a complete invariant.
     #[inline]
     pub const fn digest_len(self) -> usize {
         match self {
             HashAlgorithm::Sha1 => 20,
             HashAlgorithm::Sha256 => 32,
+            HashAlgorithm::Sha384 => 48,
             HashAlgorithm::Sha512 => 64,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            HashAlgorithm::Sha1 => "sha1",
+            HashAlgorithm::Sha256 => "sha256",
+            HashAlgorithm::Sha384 => "sha384",
+            HashAlgorithm::Sha512 => "sha512",
         }
     }
 
@@ -47,6 +59,7 @@ impl HashAlgorithm {
         match prefix {
             "sha1" => Some(Self::Sha1),
             "sha256" => Some(Self::Sha256),
+            "sha384" => Some(Self::Sha384),
             "sha512" => Some(Self::Sha512),
             _ => None,
         }
@@ -62,7 +75,7 @@ impl Integrity {
 
         let algorithm = HashAlgorithm::from_sri_prefix(algo_str).ok_or_else(|| {
             LpmError::InvalidIntegrity(format!(
-                "unsupported algorithm: {algo_str} (expected sha1, sha256, or sha512)"
+                "unsupported integrity algorithm: {algo_str} (expected sha1, sha256, sha384, or sha512)"
             ))
         })?;
 
@@ -188,6 +201,7 @@ pub struct IntegrityHasher(StreamHasher);
 enum StreamHasher {
     Sha1(Sha1),
     Sha256(Sha256),
+    Sha384(Sha384),
     Sha512(Sha512),
 }
 
@@ -196,6 +210,7 @@ impl IntegrityHasher {
         Self(match algorithm {
             HashAlgorithm::Sha1 => StreamHasher::Sha1(Sha1::new()),
             HashAlgorithm::Sha256 => StreamHasher::Sha256(Sha256::new()),
+            HashAlgorithm::Sha384 => StreamHasher::Sha384(Sha384::new()),
             HashAlgorithm::Sha512 => StreamHasher::Sha512(Sha512::new()),
         })
     }
@@ -205,6 +220,7 @@ impl IntegrityHasher {
         match self.0 {
             StreamHasher::Sha1(_) => HashAlgorithm::Sha1,
             StreamHasher::Sha256(_) => HashAlgorithm::Sha256,
+            StreamHasher::Sha384(_) => HashAlgorithm::Sha384,
             StreamHasher::Sha512(_) => HashAlgorithm::Sha512,
         }
     }
@@ -214,6 +230,7 @@ impl IntegrityHasher {
         match &mut self.0 {
             StreamHasher::Sha1(hasher) => hasher.update(bytes),
             StreamHasher::Sha256(hasher) => hasher.update(bytes),
+            StreamHasher::Sha384(hasher) => hasher.update(bytes),
             StreamHasher::Sha512(hasher) => hasher.update(bytes),
         }
     }
@@ -224,6 +241,7 @@ impl IntegrityHasher {
         let hash = match self.0 {
             StreamHasher::Sha1(hasher) => hasher.finalize().to_vec(),
             StreamHasher::Sha256(hasher) => hasher.finalize().to_vec(),
+            StreamHasher::Sha384(hasher) => hasher.finalize().to_vec(),
             StreamHasher::Sha512(hasher) => hasher.finalize().to_vec(),
         };
         Integrity { algorithm, hash }
@@ -253,12 +271,186 @@ impl std::io::Write for IntegrityHasher {
 
 impl fmt::Display for Integrity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let algo = match self.algorithm {
-            HashAlgorithm::Sha1 => "sha1",
-            HashAlgorithm::Sha256 => "sha256",
-            HashAlgorithm::Sha512 => "sha512",
+        write!(f, "{}-{}", self.algorithm.as_str(), self.hash_base64())
+    }
+}
+
+/// W3C Subresource Integrity metadata containing one or more whitespace-separated
+/// `algorithm-base64[?options]` digests.
+///
+/// Verification follows W3C SRI / npm `ssri` semantics:
+/// - Unknown hash algorithms are ignored as long as at least one valid supported
+///   digest is present.
+/// - Any supported algorithm token (`sha1`, `sha256`, `sha384`, `sha512`) with
+///   malformed base64 or wrong digest length fails closed so a corrupted strong
+///   hash can never silently downgrade verification to a weaker hash.
+/// - Only the strongest supported algorithm present is used for verification;
+///   any matching digest at that strongest algorithm satisfies verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sri {
+    digests: Vec<Integrity>,
+    strongest: HashAlgorithm,
+}
+
+impl Sri {
+    /// Parse a single-digest or multi-hash W3C SRI string.
+    pub fn parse(input: &str) -> Result<Self, LpmError> {
+        if !input.bytes().any(|b| b.is_ascii_whitespace() || b == b'?') {
+            let single = Integrity::parse(input)?;
+            let strongest = single.algorithm;
+            return Ok(Self {
+                digests: vec![single],
+                strongest,
+            });
+        }
+
+        let mut digests = Vec::new();
+        let mut strongest: Option<HashAlgorithm> = None;
+
+        for token in input.split_ascii_whitespace() {
+            let hash_expr = token.split_once('?').map_or(token, |(h, _)| h);
+            let Some((algo_str, _)) = hash_expr.split_once('-') else {
+                continue;
+            };
+            if HashAlgorithm::from_sri_prefix(algo_str).is_some() {
+                // Fail closed on any malformed supported-algorithm token.
+                let parsed = Integrity::parse(hash_expr)?;
+                strongest = Some(match strongest {
+                    Some(cur) => cur.max(parsed.algorithm),
+                    None => parsed.algorithm,
+                });
+                digests.push(parsed);
+            }
+        }
+
+        let Some(strongest) = strongest else {
+            return Err(LpmError::InvalidIntegrity(format!(
+                "no supported integrity hash in '{input}' (expected sha1, sha256, sha384, or sha512)"
+            )));
         };
-        write!(f, "{}-{}", algo, self.hash_base64())
+
+        Ok(Self { digests, strongest })
+    }
+
+    #[inline]
+    pub fn strongest_algorithm(&self) -> HashAlgorithm {
+        self.strongest
+    }
+
+    #[inline]
+    pub fn digests(&self) -> &[Integrity] {
+        &self.digests
+    }
+
+    pub fn strongest_digests(&self) -> impl Iterator<Item = &Integrity> {
+        let strongest = self.strongest;
+        self.digests
+            .iter()
+            .filter(move |digest| digest.algorithm == strongest)
+    }
+
+    /// Whether every strongest digest in `self` is present among `allowed`'s
+    /// strongest digests at the exact same strongest algorithm.
+    ///
+    /// Prevents a multi-hash SRI from smuggling an alternative strongest
+    /// digest that is not authorized by `allowed`.
+    pub fn strongest_digests_contained_in(&self, allowed: &Sri) -> bool {
+        if self.strongest != allowed.strongest {
+            return false;
+        }
+        self.strongest_digests().all(|candidate| {
+            allowed
+                .strongest_digests()
+                .any(|permitted| bool::from(candidate.hash.ct_eq(&permitted.hash)))
+        })
+    }
+
+    /// Returns the unique strongest digest if all digests of the strongest
+    /// algorithm are identical.
+    pub fn single_canonical(&self) -> Option<&Integrity> {
+        let mut iter = self.strongest_digests();
+        let first = iter.next()?;
+        iter.all(|other| other == first).then_some(first)
+    }
+
+    /// Formats the strongest digest(s) cleanly (single string when unique).
+    pub fn canonical_strongest(&self) -> String {
+        if let Some(single) = self.single_canonical() {
+            return single.to_string();
+        }
+        let mut seen: Vec<&Integrity> = Vec::new();
+        for digest in self.strongest_digests() {
+            if !seen.contains(&digest) {
+                seen.push(digest);
+            }
+        }
+        seen.into_iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[inline]
+    pub fn hasher(&self) -> IntegrityHasher {
+        IntegrityHasher::new(self.strongest)
+    }
+
+    /// Verify raw bytes against the strongest algorithm present.
+    pub fn verify(&self, data: &[u8]) -> Result<(), LpmError> {
+        let computed = Integrity::from_bytes(self.strongest, data);
+        self.verify_integrity(&computed)
+    }
+
+    /// Verify a file on disk in bounded memory against the strongest algorithm.
+    pub fn verify_file(&self, path: &std::path::Path) -> Result<(), LpmError> {
+        use std::io::Read;
+
+        let mut file = std::fs::File::open(path).map_err(LpmError::Io)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut hasher = self.hasher();
+        loop {
+            let n = file.read(&mut buf).map_err(LpmError::Io)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        self.verify_hasher(hasher)
+    }
+
+    /// Verify a streaming hasher against the strongest algorithm.
+    pub fn verify_hasher(&self, hasher: IntegrityHasher) -> Result<(), LpmError> {
+        self.verify_integrity(&hasher.finish())
+    }
+
+    /// Verify a pre-computed digest against the strongest algorithm in constant time.
+    pub fn verify_integrity(&self, computed: &Integrity) -> Result<(), LpmError> {
+        if computed.algorithm == self.strongest
+            && self.strongest_digests().any(|expected| {
+                expected.hash.len() == computed.hash.len()
+                    && bool::from(expected.hash.ct_eq(&computed.hash))
+            })
+        {
+            Ok(())
+        } else {
+            Err(LpmError::IntegrityMismatch {
+                subject: None,
+                expected: self.canonical_strongest(),
+                actual: computed.to_string(),
+            })
+        }
+    }
+}
+
+impl fmt::Display for Sri {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (idx, digest) in self.digests.iter().enumerate() {
+            if idx > 0 {
+                f.write_str(" ")?;
+            }
+            write!(f, "{digest}")?;
+        }
+        Ok(())
     }
 }
 
@@ -287,11 +479,18 @@ pub fn sri_hashes(sri: &str) -> impl Iterator<Item = Integrity> + '_ {
 /// Compares two SRI metadata strings. Several digests of one algorithm are
 /// alternatives, as SRI treats them, so one match among them is enough.
 pub fn compare_sri(left: &str, right: &str) -> SriComparison {
+    if left == right {
+        let mut scratch = [0u8; 64];
+        if Integrity::decode_into(left, &mut scratch).is_some() {
+            return SriComparison::Agree;
+        }
+    }
     let right: Vec<Integrity> = sri_hashes(right).collect();
     let left: Vec<Integrity> = sri_hashes(left).collect();
     let mut shared = false;
     for algorithm in [
         HashAlgorithm::Sha512,
+        HashAlgorithm::Sha384,
         HashAlgorithm::Sha256,
         HashAlgorithm::Sha1,
     ] {
@@ -606,6 +805,7 @@ mod tests {
         for algo in [
             HashAlgorithm::Sha1,
             HashAlgorithm::Sha256,
+            HashAlgorithm::Sha384,
             HashAlgorithm::Sha512,
         ] {
             let sri = Integrity::from_bytes(algo, b"decode-into-payload");
@@ -624,6 +824,7 @@ mod tests {
             "md5-AAAA",
             "sha256-not!base64",
             "sha256-AAAA",
+            "sha384-AAAA",
             &format!("sha512-{}", "A".repeat(120)),
         ] {
             assert!(
@@ -635,5 +836,102 @@ mod tests {
                 "expected decode_into None for {invalid}"
             );
         }
+    }
+
+    #[test]
+    fn parse_and_verify_sha384_integrity() {
+        let data = b"sha384 tarball payload";
+        let integrity = Integrity::from_bytes(HashAlgorithm::Sha384, data);
+        assert_eq!(integrity.algorithm, HashAlgorithm::Sha384);
+        assert_eq!(integrity.hash.len(), 48);
+        assert!(integrity.to_string().starts_with("sha384-"));
+        let parsed = Integrity::parse(&integrity.to_string()).unwrap();
+        assert_eq!(parsed, integrity);
+        parsed.verify(data).unwrap();
+        assert!(matches!(
+            parsed.verify(b"other payload"),
+            Err(LpmError::IntegrityMismatch { .. })
+        ));
+        assert!(HashAlgorithm::Sha256 < HashAlgorithm::Sha384);
+        assert!(HashAlgorithm::Sha384 < HashAlgorithm::Sha512);
+    }
+
+    #[test]
+    fn multi_hash_sri_verifies_strongest_algorithm_only() {
+        let data = b"multi-hash package";
+        let sha1 = Integrity::from_bytes(HashAlgorithm::Sha1, data);
+        let sha384 = Integrity::from_bytes(HashAlgorithm::Sha384, data);
+        let sha512 = Integrity::from_bytes(HashAlgorithm::Sha512, data);
+        let wrong_sha512 = Integrity::from_bytes(HashAlgorithm::Sha512, b"different");
+
+        let parsed = Sri::parse(&format!("{sha1} {sha512}?opt=1")).unwrap();
+        assert_eq!(parsed.strongest_algorithm(), HashAlgorithm::Sha512);
+        assert_eq!(parsed.single_canonical(), Some(&sha512));
+        parsed.verify(data).unwrap();
+
+        // A weaker matching hash must never override a strongest-algorithm mismatch.
+        let mismatched = Sri::parse(&format!("{sha1} {wrong_sha512}")).unwrap();
+        assert!(matches!(
+            mismatched.verify(data),
+            Err(LpmError::IntegrityMismatch { .. })
+        ));
+
+        // Multiple digests at the strongest algorithm succeed when any one matches.
+        let alternatives = Sri::parse(&format!("{wrong_sha512} {sha512}")).unwrap();
+        assert_eq!(alternatives.single_canonical(), None);
+        alternatives.verify(data).unwrap();
+        assert!(matches!(
+            alternatives.verify(b"neither"),
+            Err(LpmError::IntegrityMismatch { .. })
+        ));
+
+        // Unknown algorithms are ignored when a valid supported digest exists.
+        let with_unknown = Sri::parse(&format!("md5-1B2M2Y8AsgTpgAmY7PhCfg== {sha384}")).unwrap();
+        assert_eq!(with_unknown.strongest_algorithm(), HashAlgorithm::Sha384);
+        with_unknown.verify(data).unwrap();
+    }
+
+    #[test]
+    fn multi_hash_sri_fails_closed_on_malformed_supported_algorithm() {
+        let sha1 = Integrity::from_bytes(HashAlgorithm::Sha1, b"payload");
+        for malformed in [
+            format!("sha512-!!!notbase64!!! {sha1}"),
+            format!("sha512-YWJjMTIz {sha1}"),
+            format!("sha384-YWJjMTIz {sha1}"),
+            format!("sha256-YWJjMTIz {sha1}"),
+            "   ".to_string(),
+            "md5-1B2M2Y8AsgTpgAmY7PhCfg==".to_string(),
+        ] {
+            assert!(
+                matches!(Sri::parse(&malformed), Err(LpmError::InvalidIntegrity(_))),
+                "expected InvalidIntegrity for {malformed:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strongest_digests_contained_in_rejects_smuggled_alternatives_and_algorithm_drift() {
+        let legit512 = Integrity::from_bytes(HashAlgorithm::Sha512, b"legit").to_string();
+        let evil512 = Integrity::from_bytes(HashAlgorithm::Sha512, b"evil").to_string();
+        let legit1 = Integrity::from_bytes(HashAlgorithm::Sha1, b"legit").to_string();
+
+        let locked_512 = Sri::parse(&legit512).unwrap();
+        let smuggled_512 = Sri::parse(&format!("{evil512} {legit512}")).unwrap();
+        assert!(locked_512.strongest_digests_contained_in(&locked_512));
+        assert!(!smuggled_512.strongest_digests_contained_in(&locked_512));
+
+        let locked_1 = Sri::parse(&legit1).unwrap();
+        let smuggled_upgrade = Sri::parse(&format!("{legit1} {evil512}")).unwrap();
+        assert!(!smuggled_upgrade.strongest_digests_contained_in(&locked_1));
+    }
+
+    #[test]
+    fn compare_sri_handles_sha384_correctly() {
+        let a = Integrity::from_bytes(HashAlgorithm::Sha384, b"alpha").to_string();
+        let b = Integrity::from_bytes(HashAlgorithm::Sha384, b"beta").to_string();
+        let sha512 = Integrity::from_bytes(HashAlgorithm::Sha512, b"alpha").to_string();
+        assert_eq!(compare_sri(&a, &a), SriComparison::Agree);
+        assert_eq!(compare_sri(&a, &b), SriComparison::Disagree);
+        assert_eq!(compare_sri(&a, &sha512), SriComparison::NoCommonAlgorithm);
     }
 }

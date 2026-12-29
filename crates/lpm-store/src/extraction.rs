@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use lpm_common::LpmError;
-use lpm_common::integrity::{HashAlgorithm, Integrity};
+use lpm_common::integrity::{HashAlgorithm, Integrity, Sri};
 use sha1::Sha1;
 use sha2::{Digest, Sha512};
 
@@ -288,20 +288,22 @@ impl PackageStore {
         }
         file.rewind().map_err(LpmError::Io)?;
 
-        let expected = Integrity::parse(expected_sri)?;
+        let expected = Sri::parse(expected_sri)?;
         let verify_reader = |reader: &dyn StreamingIntegrityReader| -> Result<(), LpmError> {
-            let matches = reader.integrity_matches(&expected).ok_or_else(|| {
+            let matches = reader.sri_matches(&expected).ok_or_else(|| {
                 LpmError::Store("streamed integrity verifier was not initialized".into())
             })?;
             if matches {
                 Ok(())
             } else {
-                let actual = reader.integrity_sri(expected.algorithm).ok_or_else(|| {
-                    LpmError::Store("streamed integrity verifier was not initialized".into())
-                })?;
+                let actual = reader
+                    .integrity_sri(expected.strongest_algorithm())
+                    .ok_or_else(|| {
+                        LpmError::Store("streamed integrity verifier was not initialized".into())
+                    })?;
                 Err(LpmError::IntegrityMismatch {
                     subject: None,
-                    expected: expected.to_string(),
+                    expected: expected.canonical_strongest(),
                     actual,
                 })
             }
@@ -478,7 +480,7 @@ impl PackageStore {
                         let mut hashing_reader =
                             HashingReader::new(SizeLimitedReader::new(reader, max_compressed_size));
                         std::io::copy(&mut hashing_reader, &mut std::io::sink())?;
-                        let digests = ArchiveDigests::from(hashing_reader.finalize());
+                        let digests = hashing_reader.finalize_digests();
                         digests.verify_declared(&label, expected_integrity)?;
                         bind_entry_to_archive(
                             self.root(),
@@ -606,7 +608,7 @@ impl PackageStore {
             return Err(LpmError::Io(e));
         }
 
-        let digests = ArchiveDigests::from(hashing_reader.finalize());
+        let digests = hashing_reader.finalize_digests();
         timings.extract_ms = extract_start.elapsed().as_millis();
 
         if let Err(error) = digests.verify_declared(&label, expected_integrity) {
@@ -649,7 +651,7 @@ impl PackageStore {
             &dir,
             outgrown
                 .as_deref()
-                .filter(|marker| digests.contains(marker)),
+                .filter(|marker| digests.matches_sri(marker)),
         );
         timings.finalize_rename_ms = rename_start.elapsed().as_millis();
         timings.finalize_ms = finalize_start.elapsed().as_millis();
@@ -856,69 +858,55 @@ impl ArchiveProof<'_> {
     fn is_named_by(&self, recorded: &str) -> bool {
         match self {
             Self::Bytes(bytes) => {
-                Integrity::parse(recorded).is_ok_and(|integrity| integrity.verify(bytes).is_ok())
+                Sri::parse(recorded).is_ok_and(|integrity| integrity.verify(bytes).is_ok())
             }
-            Self::File(path) => Integrity::parse(recorded)
-                .is_ok_and(|integrity| integrity.verify_file(path).is_ok()),
-            Self::Digests(digests) => digests.contains(recorded),
+            Self::File(path) => {
+                Sri::parse(recorded).is_ok_and(|integrity| integrity.verify_file(path).is_ok())
+            }
+            Self::Digests(digests) => digests.matches_sri(recorded),
         }
     }
 }
 
 /// Every digest of one archive stream, as SRI strings.
-struct ArchiveDigests {
+pub(crate) struct ArchiveDigests {
     sha512: String,
+    sha384: String,
     sha256: String,
     sha1: String,
 }
 
-impl From<(String, String, String, u64)> for ArchiveDigests {
-    fn from((sha512, sha256, sha1, _bytes): (String, String, String, u64)) -> Self {
-        Self {
-            sha512,
-            sha256,
-            sha1,
+impl ArchiveDigests {
+    fn for_algorithm(&self, algorithm: HashAlgorithm) -> &str {
+        match algorithm {
+            HashAlgorithm::Sha512 => &self.sha512,
+            HashAlgorithm::Sha384 => &self.sha384,
+            HashAlgorithm::Sha256 => &self.sha256,
+            HashAlgorithm::Sha1 => &self.sha1,
         }
     }
-}
 
-impl ArchiveDigests {
-    fn contains(&self, sri: &str) -> bool {
-        use subtle::ConstantTimeEq;
-        [&self.sha512, &self.sha256, &self.sha1]
-            .into_iter()
-            .any(|digest| {
-                digest.len() == sri.len() && digest.as_bytes().ct_eq(sri.as_bytes()).into()
-            })
+    fn matches_sri(&self, sri: &str) -> bool {
+        let Ok(parsed) = Sri::parse(sri) else {
+            return false;
+        };
+        let Ok(computed) = Integrity::parse(self.for_algorithm(parsed.strongest_algorithm()))
+        else {
+            return false;
+        };
+        parsed.verify_integrity(&computed).is_ok()
     }
 
-    /// Check the stream against the algorithm `declared` names. A non-sha512
-    /// declaration is compared with the matching digest, never with sha512.
+    /// Check the stream against the strongest algorithm `declared` names.
     fn verify_declared(&self, label: &str, declared: Option<&str>) -> Result<(), LpmError> {
         let Some(declared) = declared else {
             return Ok(());
         };
-        let computed = if declared.starts_with("sha512-") {
-            &self.sha512
-        } else if declared.starts_with("sha256-") {
-            &self.sha256
-        } else if declared.starts_with("sha1-") {
-            &self.sha1
-        } else {
-            return Err(LpmError::InvalidIntegrity(format!(
-                "unsupported integrity algorithm for {label}: {declared} — \
-                 expected sha512-… (preferred), sha256-…, or sha1-…"
-            )));
-        };
-        if self.contains(declared) {
-            Ok(())
-        } else {
-            Err(LpmError::IntegrityMismatch {
-                subject: Some(label.to_owned()),
-                expected: declared.to_owned(),
-                actual: computed.clone(),
-            })
-        }
+        let parsed = Sri::parse(declared)?;
+        let computed = Integrity::parse(self.for_algorithm(parsed.strongest_algorithm()))?;
+        parsed
+            .verify_integrity(&computed)
+            .map_err(|error| error.with_integrity_subject(label))
     }
 }
 
@@ -998,10 +986,11 @@ impl CanonicalSha512 {
 
 /// Transparent `Read` wrapper that computes the canonical SHA-512 tarball
 /// identity inline with extraction. The declared-integrity constructor adds
-/// SHA-256 or SHA-1 only when the declaration requires it.
+/// SHA-384, SHA-256, or SHA-1 only when the declaration requires it.
 pub(crate) struct HashingReader<R> {
     inner: R,
     sha512: CanonicalSha512,
+    sha384: Option<sha2::Sha384>,
     sha256: Option<sha2::Sha256>,
     sha1: Option<Sha1>,
     bytes: u64,
@@ -1010,6 +999,17 @@ pub(crate) struct HashingReader<R> {
 pub(crate) trait StreamingIntegrityReader: std::io::Read {
     fn canonical_sha512_sri(&self) -> String;
     fn integrity_matches(&self, expected: &Integrity) -> Option<bool>;
+    fn sri_matches(&self, expected: &Sri) -> Option<bool> {
+        let mut any_checked = false;
+        for digest in expected.strongest_digests() {
+            let matched = self.integrity_matches(digest)?;
+            any_checked = true;
+            if matched {
+                return Some(true);
+            }
+        }
+        any_checked.then_some(false)
+    }
     fn integrity_sri(&self, algorithm: HashAlgorithm) -> Option<String>;
 }
 
@@ -1019,6 +1019,7 @@ impl<R: std::io::Read> HashingReader<R> {
         Self {
             inner,
             sha512: CanonicalSha512::Computing(Sha512::new()),
+            sha384: Some(sha2::Sha384::new()),
             sha256: Some(sha2::Sha256::new()),
             sha1: Some(Sha1::new()),
             bytes: 0,
@@ -1030,12 +1031,14 @@ impl<R: std::io::Read> HashingReader<R> {
         expected_integrity: Option<&str>,
     ) -> Result<Self, LpmError> {
         let expected_algorithm = expected_integrity
-            .map(Integrity::parse)
+            .map(Sri::parse)
             .transpose()?
-            .map(|integrity| integrity.algorithm);
+            .map(|integrity| integrity.strongest_algorithm());
         Ok(Self {
             inner,
             sha512: CanonicalSha512::Computing(Sha512::new()),
+            sha384: matches!(expected_algorithm, Some(HashAlgorithm::Sha384))
+                .then(sha2::Sha384::new),
             sha256: matches!(expected_algorithm, Some(HashAlgorithm::Sha256))
                 .then(sha2::Sha256::new),
             sha1: matches!(expected_algorithm, Some(HashAlgorithm::Sha1)).then(Sha1::new),
@@ -1062,11 +1065,14 @@ impl<R: std::io::Read> HashingReader<R> {
         Ok(reader)
     }
 
-    /// Finalize all hashers and return `(sha512_sri, sha256_sri, sha1_sri, total_bytes)`.
-    /// Consumes `self` because the hashers are one-shot.
-    pub(crate) fn finalize(self) -> (String, String, String, u64) {
+    /// Finalize all hashers into [`ArchiveDigests`].
+    pub(crate) fn finalize_digests(self) -> ArchiveDigests {
         use base64::Engine;
         let sha512_digest = self.sha512.finalize();
+        let sha384_digest = self
+            .sha384
+            .expect("default hashing reader includes sha384")
+            .finalize();
         let sha256_digest = self
             .sha256
             .expect("default hashing reader includes sha256")
@@ -1075,19 +1081,32 @@ impl<R: std::io::Read> HashingReader<R> {
             .sha1
             .expect("default hashing reader includes sha1")
             .finalize();
-        let sha512_sri = format!(
-            "sha512-{}",
-            base64::engine::general_purpose::STANDARD.encode(sha512_digest)
-        );
-        let sha256_sri = format!(
-            "sha256-{}",
-            base64::engine::general_purpose::STANDARD.encode(sha256_digest)
-        );
-        let sha1_sri = format!(
-            "sha1-{}",
-            base64::engine::general_purpose::STANDARD.encode(sha1_digest)
-        );
-        (sha512_sri, sha256_sri, sha1_sri, self.bytes)
+        ArchiveDigests {
+            sha512: format!(
+                "sha512-{}",
+                base64::engine::general_purpose::STANDARD.encode(sha512_digest)
+            ),
+            sha384: format!(
+                "sha384-{}",
+                base64::engine::general_purpose::STANDARD.encode(sha384_digest)
+            ),
+            sha256: format!(
+                "sha256-{}",
+                base64::engine::general_purpose::STANDARD.encode(sha256_digest)
+            ),
+            sha1: format!(
+                "sha1-{}",
+                base64::engine::general_purpose::STANDARD.encode(sha1_digest)
+            ),
+        }
+    }
+
+    /// Finalize hashers and return `(sha512_sri, sha256_sri, sha1_sri, total_bytes)`.
+    /// Consumes `self` because the hashers are one-shot.
+    pub(crate) fn finalize(self) -> (String, String, String, u64) {
+        let bytes = self.bytes;
+        let digests = self.finalize_digests();
+        (digests.sha512, digests.sha256, digests.sha1, bytes)
     }
 }
 
@@ -1108,6 +1127,10 @@ impl<R: std::io::Read> StreamingIntegrityReader for HashingReader<R> {
         };
         match expected.algorithm {
             HashAlgorithm::Sha512 => Some(matches(self.sha512.clone().finalize().as_slice())),
+            HashAlgorithm::Sha384 => self
+                .sha384
+                .as_ref()
+                .map(|hasher| matches(hasher.clone().finalize().as_slice())),
             HashAlgorithm::Sha256 => self
                 .sha256
                 .as_ref()
@@ -1125,17 +1148,14 @@ impl<R: std::io::Read> StreamingIntegrityReader for HashingReader<R> {
             HashAlgorithm::Sha512 => {
                 base64::engine::general_purpose::STANDARD.encode(self.sha512.clone().finalize())
             }
+            HashAlgorithm::Sha384 => base64::engine::general_purpose::STANDARD
+                .encode(self.sha384.as_ref()?.clone().finalize()),
             HashAlgorithm::Sha256 => base64::engine::general_purpose::STANDARD
                 .encode(self.sha256.as_ref()?.clone().finalize()),
             HashAlgorithm::Sha1 => base64::engine::general_purpose::STANDARD
                 .encode(self.sha1.as_ref()?.clone().finalize()),
         };
-        let algorithm = match algorithm {
-            HashAlgorithm::Sha512 => "sha512",
-            HashAlgorithm::Sha256 => "sha256",
-            HashAlgorithm::Sha1 => "sha1",
-        };
-        Some(format!("{algorithm}-{encoded}"))
+        Some(format!("{}-{encoded}", algorithm.as_str()))
     }
 }
 
@@ -1145,6 +1165,9 @@ impl<R: std::io::Read> std::io::Read for HashingReader<R> {
         let n = self.inner.read(buf)?;
         if n > 0 {
             if let CanonicalSha512::Computing(hasher) = &mut self.sha512 {
+                hasher.update(&buf[..n]);
+            }
+            if let Some(hasher) = &mut self.sha384 {
                 hasher.update(&buf[..n]);
             }
             if let Some(hasher) = &mut self.sha256 {

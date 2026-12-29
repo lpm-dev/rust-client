@@ -239,7 +239,7 @@ pub(super) fn checked_pins_in_store(
         let Some(pin) = package.integrity.as_deref() else {
             continue;
         };
-        if pin.starts_with("sha512-") {
+        if names_stored_object(pin) {
             continue;
         }
         let key = install_pkg_key(package);

@@ -93,6 +93,16 @@ impl LpmDependencyProvider {
         }
 
         let preferred_locked = self.policy.preferred_versions_for(&key);
+        if self.policy.enforces_locked_versions()
+            && info.workspace_versions.is_empty()
+            && let Some(preferred) = preferred_locked
+            && let Some(locked) = preferred
+                .iter()
+                .find(|v| range.contains(v) && !info.is_version_refused(v))
+            && !info.contains_version(locked)
+        {
+            return None;
+        }
         let is_exact_singleton = range.as_singleton().is_some();
         let prefer_non_deprecated = info.has_deprecated_versions() && !is_exact_singleton;
         let allowed_for = |v: &NpmVersion, relax_age: bool| {

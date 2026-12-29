@@ -24,9 +24,60 @@ pub(super) enum VersionPick {
     BlockedByTrustPolicy { version: NpmVersion, reason: String },
     /// Every matching candidate was refused by the registry firewall.
     BlockedByFirewall(Box<crate::RegistryFetchFailure>),
+    /// An enforced compatible locked version is absent from registry metadata
+    /// even after revalidation, so resolution must fail rather than downgrade.
+    MissingLockedVersion { version: NpmVersion },
 }
 
 const _: () = assert!(std::mem::size_of::<VersionPick>() <= 64);
+
+/// Returns the highest compatible, non-firewall-refused locked version that is
+/// missing from `info` when `policy.enforces_locked_versions()` is enabled.
+pub(crate) fn missing_enforced_locked_version<'a>(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &'a ResolverPolicy,
+) -> Option<&'a NpmVersion> {
+    missing_enforced_locked_version_for_direct(canonical, info, range, policy, false)
+}
+
+/// Returns the preferred (highest, or lowest under `LowestDirect` for direct
+/// edges) compatible, non-firewall-refused locked version that is missing from
+/// `info` when `policy.enforces_locked_versions()` is enabled.
+pub(super) fn missing_enforced_locked_version_for_direct<'a>(
+    canonical: &CanonicalKey,
+    info: &CachedPackageInfo,
+    range: &NpmRange,
+    policy: &'a ResolverPolicy,
+    is_direct: bool,
+) -> Option<&'a NpmVersion> {
+    if !policy.enforces_locked_versions()
+        || range.dist_tag().is_some()
+        || !info.workspace_versions.is_empty()
+    {
+        return None;
+    }
+    let preferred = policy.preferred_versions_for(canonical)?;
+    let prefer_lowest =
+        is_direct && policy.resolution_mode() == crate::policy::ResolutionMode::LowestDirect;
+    if prefer_lowest {
+        for version in preferred.iter().rev() {
+            if !range.satisfies(version) || info.is_version_refused(version) {
+                continue;
+            }
+            return (!info.contains_version(version)).then_some(version);
+        }
+    } else {
+        for version in preferred {
+            if !range.satisfies(version) || info.is_version_refused(version) {
+                continue;
+            }
+            return (!info.contains_version(version)).then_some(version);
+        }
+    }
+    None
+}
 
 /// Detect a leaked `workspace:` specifier before [`NpmRange::parse`] gets
 /// to it. The implementation lives in [`crate::ranges::is_workspace_specifier`]
@@ -120,6 +171,13 @@ fn find_best_version_with_policy_impl(
                 record_policy_profile,
                 versions_by_npm_preference(info, range),
             )
+        };
+    }
+    if let Some(missing) =
+        missing_enforced_locked_version_for_direct(canonical, info, range, policy, is_direct)
+    {
+        return VersionPick::MissingLockedVersion {
+            version: missing.clone(),
         };
     }
     if prefer_lowest {

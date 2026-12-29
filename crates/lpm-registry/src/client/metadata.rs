@@ -4154,6 +4154,76 @@ impl RegistryClient {
         })
     }
 
+    /// Fetch a single exact-version document (`/{name}/{version}`) on any
+    /// supported route (including custom mirrors), bypassing stale packument
+    /// listings when a locked version is missing from the package listing.
+    pub fn get_npm_version_metadata_routed<'fut>(
+        &'fut self,
+        name: &'fut str,
+        version: &'fut str,
+        route: crate::UpstreamRoute,
+    ) -> lpm_common::BoxFuture<'fut, Result<PackageMetadata, LpmError>> {
+        Box::pin(async move {
+            match route {
+                crate::UpstreamRoute::NpmDirect | crate::UpstreamRoute::LpmWorker => self
+                    .get_npm_version_metadata_direct_with_timings(name, version)
+                    .await
+                    .map(|result| result.metadata),
+                crate::UpstreamRoute::Custom { target, auth } => {
+                    if self.is_npm_registry(&target.base_url) {
+                        return self
+                            .get_npm_version_metadata_direct_attempt(
+                                name,
+                                version,
+                                PublicNpmAccess::with_auth(auth.as_deref()),
+                            )
+                            .await
+                            .map(|result| result.metadata)
+                            .map_err(|failure| failure.error);
+                    }
+                    let encoded_version = urlencoding::encode(version);
+                    let base = target.base_url.trim_end_matches('/');
+                    let destination =
+                        RequestDestination::parse(&format!("{base}/{name}/{encoded_version}"))?;
+                    let request = Self::build_direct_get_request(
+                        &destination,
+                        "application/json",
+                        auth.as_deref(),
+                        None,
+                    )?;
+                    let response = self
+                        .send_metadata_request_with_npmrc_auth(request, auth.as_deref())
+                        .await?;
+                    let status = response.status();
+                    if !status.is_success() {
+                        let safe_base_url = lpm_common::safe_url_origin(&target.base_url);
+                        return Err(match status.as_u16() {
+                            404 | 410 => LpmError::NotFound(format!(
+                                "{name}@{version} not found at {safe_base_url}"
+                            )),
+                            401 => LpmError::AuthRequired,
+                            403 => LpmError::Forbidden(format!(
+                                "forbidden ({status}) fetching {name}@{version} from {safe_base_url}"
+                            )),
+                            _ => LpmError::Registry(format!(
+                                "registry {safe_base_url} returned HTTP {status} for {name}@{version}"
+                            )),
+                        });
+                    }
+                    let safe_base_url = lpm_common::safe_url_origin(&target.base_url);
+                    let (manifest, _) = parse_capped_metadata_with_timing::<VersionMetadata>(
+                        response,
+                        &format!(
+                            "get_npm_version_metadata_routed {name}@{version} @ {safe_base_url}"
+                        ),
+                    )
+                    .await?;
+                    package_metadata_from_version_doc(name, version, manifest)
+                }
+            }
+        })
+    }
+
     /// Fetch full npm metadata for resolver policy evaluation, skipping bulk
     /// non-resolver fields (`devDependencies`, `readme`, `description`,
     /// `scripts`) and writing the resolver cache asynchronously off the Tokio

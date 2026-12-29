@@ -166,3 +166,51 @@ fn no_version_error(
         newest_version,
     )))
 }
+
+pub(super) fn missing_locked_version_error(
+    edge: &Edge,
+    info: &CachedPackageInfo,
+    version: &NpmVersion,
+    state: &ResolveState,
+) -> ResolveError {
+    let available_versions = Some(info.versions.len());
+    let newest_version = info.versions.first().map(ToString::to_string);
+    let detail = format!(
+        "locked version {version} of {} (matching {}) is not available from the registry; \
+         refusing to silently downgrade. Run `lpm upgrade` or `lpm install {} --force` to \
+         re-resolve without the lockfile pin.",
+        edge.canonical, edge.range, edge.canonical,
+    );
+    ResolveError::Resolution(Box::new(state.edge_resolution_context(
+        edge,
+        ResolutionFailureKind::NoMatchingVersion,
+        detail,
+        available_versions,
+        newest_version,
+    )))
+}
+
+pub(super) fn missing_locked_peer_version_error(
+    canonical: &CanonicalKey,
+    range: &NpmRange,
+    info: &CachedPackageInfo,
+    version: &NpmVersion,
+    required_by: String,
+) -> ResolveError {
+    let detail = format!(
+        "locked version {version} of {canonical} (matching {range}) is not available from the \
+         registry; refusing to silently downgrade. Run `lpm upgrade` or `lpm install {canonical} \
+         --force` to re-resolve without the lockfile pin."
+    );
+    ResolveError::Resolution(Box::new(lpm_common::ResolutionErrorContext {
+        package: canonical.to_string(),
+        requested: range.to_string(),
+        dependency: canonical.to_string(),
+        required_by: Some(required_by),
+        kind: ResolutionFailureKind::NoMatchingVersion,
+        reason: detail,
+        available_versions: Some(info.versions.len()),
+        newest_version: info.versions.first().map(ToString::to_string),
+        derivation: None,
+    }))
+}

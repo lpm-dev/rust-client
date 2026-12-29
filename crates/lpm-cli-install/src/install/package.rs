@@ -611,12 +611,16 @@ impl InstallPackage {
                 let hex = sri_to_sha256_hex(sri)?;
                 store.tarball_local_store_path(&hex).ok()
             }
-            Ok(lpm_lockfile::Source::Tarball { .. }) => sri_override
-                .or(self.integrity.as_deref())
-                .and_then(|sri| store.tarball_store_path(sri).ok()),
-            Ok(lpm_lockfile::Source::Git { .. }) => sri_override
-                .or(self.integrity.as_deref())
-                .and_then(|sri| store.tarball_store_path(sri).ok()),
+            Ok(lpm_lockfile::Source::Tarball { .. }) | Ok(lpm_lockfile::Source::Git { .. }) => {
+                sri_override.or(self.integrity.as_deref()).and_then(|sri| {
+                    store.tarball_store_path(sri).ok().or_else(|| {
+                        lpm_common::Sri::parse(sri)
+                            .ok()
+                            .and_then(|parsed| parsed.single_canonical().map(|c| c.to_string()))
+                            .and_then(|single| store.tarball_store_path(&single).ok())
+                    })
+                })
+            }
             Ok(lpm_lockfile::Source::Directory { path })
             | Ok(lpm_lockfile::Source::Link { path }) => {
                 // The "store path" of a local folder is the canonical folder

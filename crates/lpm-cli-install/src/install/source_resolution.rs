@@ -1757,6 +1757,7 @@ pub(super) async fn pre_resolve_non_registry_deps(
         true,
         true,
         None,
+        &HashSet::new(),
         &TarballFirewalls::OFF,
     )
     .await
@@ -1777,6 +1778,7 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
     auto_install_peers: bool,
     block_exotic_subdeps: bool,
     locked_integrities: Option<&super::LockedIntegrities>,
+    changed_manifest_tarballs: &HashSet<String>,
     firewalls: &TarballFirewalls<'_>,
 ) -> Result<NonRegistryPreResolveResult, LpmError> {
     // Gate the manifest boundary for non-registry specifiers.
@@ -2134,6 +2136,9 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                 Err(error) => return Err(error),
                             }
                         };
+                        if let Some(locked) = locked_integrities {
+                            locked.check_git_file(&locked_source, downloaded.file.path())?;
+                        }
                         let extracted =
                             tokio::task::spawn_blocking(move || -> Result<_, LpmError> {
                                 if let Some(store_v2) = store_v2 {
@@ -2307,14 +2312,16 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         for (local_name, url, declared_integrity) in tarball_url_specs {
             let display_url = install_ui::safe_url_origin(&url);
             let is_optional = inherited_optional_registry_roots.contains(&local_name);
-            if strict_integrity && declared_integrity.is_none() {
+            let has_locked_record =
+                locked_integrities.is_some_and(|locked| locked.has_tarball_record(&url));
+            if strict_integrity && declared_integrity.is_none() && !has_locked_record {
                 return Err(LpmError::InstallPolicy(format!(
                     "--strict-integrity: dep '{local_name}' uses tarball URL {display_url} without a \
                      declared SRI. Add `#sha512-...` (or `#sha256-...`) to the URL in your \
                      manifest, or remove --strict-integrity to allow trust-on-first-use."
                 )));
             }
-            if declared_integrity.is_none() {
+            if declared_integrity.is_none() && !has_locked_record {
                 tracing::warn!(
                     target: "lpm_cli::install",
                     local_name = %local_name,
@@ -2356,7 +2363,10 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                     .map(|spec| TarballDependency {
                         name: &spec.local_name,
                         url: &spec.url,
-                        integrity: spec.declared_integrity.as_deref(),
+                        integrity: spec.declared_integrity.as_deref().or_else(|| {
+                            locked_integrities
+                                .and_then(|locked| locked.tarball_integrity_for_url(&spec.url))
+                        }),
                     })
                     .collect::<Vec<_>>(),
                 json_output,
@@ -2423,7 +2433,13 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                                 }
                             })
                         };
-                        if let Some(locked) = locked_integrities {
+                        // Enforce recorded tarball pins unless the manifest's
+                        // explicit `#sha…` fragment changed relative to the
+                        // prior lockfile (an unchanged weak `#sha1-` fragment
+                        // must continue to enforce the locked SHA-512 pin too).
+                        if !changed_manifest_tarballs.contains(url)
+                            && let Some(locked) = locked_integrities
+                        {
                             locked.check_tarball_file(url, downloaded.file.path())?;
                         }
                         let extract_result =
@@ -2482,8 +2498,13 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
             .try_collect()
             .await?;
 
+        let mut tarball_manifest_cache: HashMap<
+            PathBuf,
+            (ArchiveManifestMetadata, serde_json::Value),
+        > = HashMap::with_capacity(materialized_tarballs.len());
+
         for spec in prepared_tarballs {
-            let key = (spec.url.clone(), spec.declared_integrity);
+            let key = (spec.url.clone(), spec.declared_integrity.clone());
             let (cas_path, computed_sri) = match &materialized_tarballs[&key] {
                 TarballMaterializeOutcome::Ready {
                     cas_path,
@@ -2508,35 +2529,43 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 }
             };
 
+            let (metadata, pkg_json) = if let Some(cached) = tarball_manifest_cache.get(cas_path) {
+                cached.clone()
+            } else {
+                match read_archive_manifest_with_json(
+                    cas_path,
+                    &format!("tarball at {}", spec.display_url),
+                ) {
+                    Ok(loaded) => {
+                        tarball_manifest_cache.insert(cas_path.clone(), loaded.clone());
+                        loaded
+                    }
+                    Err(error) if spec.is_optional => {
+                        tracing::warn!(
+                            dependency = %spec.local_name,
+                            tarball_url = %spec.display_url,
+                            error = %error,
+                            "skipping optional remote tarball dependency with unreadable manifest"
+                        );
+                        if !json_output {
+                            output::warn(&format!(
+                                "skipping optional tarball dependency '{}' ({}) with unreadable package.json: {}",
+                                lpm_common::sanitize_terminal_inline(&spec.local_name),
+                                lpm_common::sanitize_terminal_inline(&spec.display_url),
+                                lpm_common::sanitize_terminal_inline(&error.to_string()),
+                            ));
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
+            };
             let ArchiveManifestMetadata {
                 name: real_name,
                 version: real_version,
                 node_engine,
                 platform,
-            } = match read_archive_manifest_metadata(
-                cas_path,
-                &format!("tarball at {}", spec.display_url),
-            ) {
-                Ok(metadata) => metadata,
-                Err(error) if spec.is_optional => {
-                    tracing::warn!(
-                        dependency = %spec.local_name,
-                        tarball_url = %spec.display_url,
-                        error = %error,
-                        "skipping optional remote tarball dependency with unreadable manifest"
-                    );
-                    if !json_output {
-                        output::warn(&format!(
-                            "skipping optional tarball dependency '{}' ({}) with unreadable package.json: {}",
-                            lpm_common::sanitize_terminal_inline(&spec.local_name),
-                            lpm_common::sanitize_terminal_inline(&spec.display_url),
-                            lpm_common::sanitize_terminal_inline(&error.to_string()),
-                        ));
-                    }
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
+            } = metadata;
 
             if spec.local_name != real_name && !json_output {
                 let local_name = lpm_common::sanitize_terminal_inline(&spec.local_name);
@@ -2548,13 +2577,54 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
                 ));
             }
 
+            let source = format!("tarball+{}", spec.url);
+            let platform_compatible = platform
+                .as_ref()
+                .is_none_or(lpm_resolver::is_platform_compatible);
+            if let Err(error) = collect_archive_source_dependencies_from_value(
+                cas_path,
+                &pkg_json,
+                &source,
+                deps,
+                &mut archive_source_deps,
+                auto_install_peers && (!spec.is_optional || platform_compatible),
+                spec.is_optional && !platform_compatible,
+                &dependency_names_before_expansion,
+            ) {
+                if spec.is_optional {
+                    tracing::warn!(
+                        dependency = %spec.local_name,
+                        tarball_url = %spec.display_url,
+                        error = %error,
+                        "skipping optional remote tarball dependency with unsupported transitive dependencies"
+                    );
+                    if !json_output {
+                        output::warn(&format!(
+                            "skipping optional tarball dependency '{}' ({}): {}",
+                            lpm_common::sanitize_terminal_inline(&spec.local_name),
+                            lpm_common::sanitize_terminal_inline(&spec.display_url),
+                            lpm_common::sanitize_terminal_inline(&error.to_string()),
+                        ));
+                    }
+                    continue;
+                }
+                return Err(error);
+            }
+
+            if let (Some(store_v2), Some(declared)) = (store_v2, spec.declared_integrity.as_deref())
+                && !super::linking::names_stored_object(declared)
+            {
+                let _ =
+                    store_v2.record_checked_pin(&real_name, &real_version, declared, &computed_sri);
+            }
+
             let pkg = InstallPackage {
                 instance_id: None,
                 dependency_targets: HashMap::new(),
                 peer_targets: HashMap::new(),
                 name: real_name,
                 version: real_version,
-                source: format!("tarball+{}", spec.url),
+                source,
                 dependencies: Vec::new(),
                 aliases: HashMap::new(),
                 root_link_names: Some(vec![spec.local_name]),
@@ -3241,7 +3311,7 @@ pub(super) fn materialize_local_tarball_streaming(
 /// inline this logic with identical error shapes. `source_label` is
 /// embedded in error messages so the user knows which arm produced
 /// them (`"tarball at https://..."` vs `"local tarball at ..."`).
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct ArchiveManifestMetadata {
     pub(super) name: String,
     pub(super) version: String,
@@ -3249,6 +3319,7 @@ pub(super) struct ArchiveManifestMetadata {
     pub(super) platform: Option<lpm_resolver::PlatformMeta>,
 }
 
+#[cfg(test)]
 pub(super) fn read_archive_manifest_metadata(
     cas_path: &Path,
     source_label: &str,
@@ -3700,56 +3771,134 @@ fn collect_archive_source_dependencies_from_value(
             }
         }
     }
+    // Validate all specs before mutating `resolver_dependencies` so skipping
+    // an optional archive with an unsupported nested dependency never leaks
+    // partial synthetic roots.
+    for spec in &specs {
+        if matches!(
+            spec.kind,
+            DepKind::Workspace | DepKind::FileDir | DepKind::Link | DepKind::Git
+        ) {
+            return Err(LpmError::DependencySource(format!(
+                "Archive dependency {:?} declares unsupported nested non-registry dependency {:?} ({:?}); publish or vendor that nested source",
+                lpm_resolver::source_without_url_secrets(parent_source),
+                spec.local_name,
+                lpm_resolver::spec_without_url_secrets(&spec.raw_spec)
+            )));
+        }
+    }
     for spec in &mut specs {
-        match spec.kind {
-            DepKind::Registry if spec.auto_install => {
-                let needs_synthetic_root = matches!(spec.role, SourceDepRole::Dependency)
-                    && (parent_source.starts_with("tarball+file:")
-                        || parent_source.starts_with("git+"))
-                    && (!dependency_names_before_expansion.contains(&spec.local_name)
-                        || resolver_dependencies
-                            .get(&spec.local_name)
-                            .is_some_and(|existing| existing != &spec.raw_spec));
-                if needs_synthetic_root {
-                    use sha2::{Digest, Sha256};
-                    let digest = Sha256::digest(
-                        format!("{parent_source}\0{}\0{}", spec.local_name, spec.raw_spec)
-                            .as_bytes(),
-                    );
-                    let base = format!("lpm-archive-{}", hex::encode(digest));
-                    let mut key = base.clone();
-                    let mut suffix = 0usize;
-                    while resolver_dependencies.contains_key(&key) {
-                        suffix += 1;
-                        key = format!("{base}-{suffix}");
-                    }
-                    let request = if lpm_resolver::ranges::parse_npm_alias(&spec.raw_spec).is_some()
-                    {
-                        spec.raw_spec.clone()
-                    } else {
-                        format!("npm:{}@{}", spec.local_name, spec.raw_spec)
-                    };
-                    resolver_dependencies.insert(key.clone(), request);
-                    spec.registry_root = Some(key);
-                    continue;
+        if matches!(spec.kind, DepKind::Registry) && spec.auto_install {
+            let needs_synthetic_root = matches!(spec.role, SourceDepRole::Dependency)
+                && (parent_source.starts_with("tarball+") || parent_source.starts_with("git+"))
+                && (!dependency_names_before_expansion.contains(&spec.local_name)
+                    || resolver_dependencies
+                        .get(&spec.local_name)
+                        .is_some_and(|existing| existing != &spec.raw_spec));
+            if needs_synthetic_root {
+                use sha2::{Digest, Sha256};
+                let digest = Sha256::digest(
+                    format!("{parent_source}\0{}\0{}", spec.local_name, spec.raw_spec).as_bytes(),
+                );
+                let base = format!("lpm-archive-{}", hex::encode(digest));
+                let mut key = base.clone();
+                let mut suffix = 0usize;
+                while resolver_dependencies.contains_key(&key) {
+                    suffix += 1;
+                    key = format!("{base}-{suffix}");
                 }
-                resolver_dependencies
-                    .entry(spec.local_name.clone())
-                    .or_insert_with(|| spec.raw_spec.clone());
+                let request = if lpm_resolver::ranges::parse_npm_alias(&spec.raw_spec).is_some() {
+                    spec.raw_spec.clone()
+                } else {
+                    format!("npm:{}@{}", spec.local_name, spec.raw_spec)
+                };
+                resolver_dependencies.insert(key.clone(), request);
+                spec.registry_root = Some(key);
+                continue;
             }
-            DepKind::Registry => {}
-            DepKind::Workspace | DepKind::FileDir | DepKind::Link | DepKind::Git => {
-                return Err(LpmError::DependencySource(format!(
-                    "Archive dependency {:?} declares unsupported nested non-registry dependency {:?} ({:?}); publish or vendor that nested source",
-                    lpm_resolver::source_without_url_secrets(parent_source),
-                    spec.local_name,
-                    lpm_resolver::spec_without_url_secrets(&spec.raw_spec)
-                )));
-            }
+            resolver_dependencies
+                .entry(spec.local_name.clone())
+                .or_insert_with(|| spec.raw_spec.clone());
         }
     }
     source_dependencies.insert(parent_source.to_string(), specs);
     Ok(())
+}
+
+/// Returns `true` when an extracted tarball archive declares at least one
+/// unbundled required dependency (or required peer dependency when
+/// `auto_install_peers` is enabled) not removed by `overrides`, or when its
+/// manifest cannot be read/parsed or declares an unsupported nested
+/// non-registry dependency (failing closed so replay never silently skips
+/// required transitive dependencies or malformed archives).
+pub(super) fn archive_has_unbundled_dependencies(
+    package_dir: &Path,
+    overrides: Option<&lpm_resolver::OverrideSet>,
+    auto_install_peers: bool,
+) -> bool {
+    let Ok(pkg_json) = read_pkg_json(package_dir, "locked tarball archive") else {
+        return true;
+    };
+    let bundled_list = pkg_json
+        .get("bundleDependencies")
+        .or_else(|| pkg_json.get("bundledDependencies"))
+        .map(|raw| {
+            let regular_deps = pkg_json
+                .get("dependencies")
+                .and_then(serde_json::Value::as_object)
+                .into_iter()
+                .flat_map(|map| map.keys().map(String::as_str));
+            lpm_registry::parse_bundle_dependencies_value(raw, regular_deps)
+        })
+        .unwrap_or_default();
+    let bundled_set: HashSet<&str> = bundled_list.iter().map(String::as_str).collect();
+    let Ok(specs) = source_dep_specs_from_value_with_bundled(
+        package_dir,
+        &pkg_json,
+        (!bundled_set.is_empty()).then_some(&bundled_set),
+    ) else {
+        return true;
+    };
+    let parent_name = pkg_json.get("name").and_then(serde_json::Value::as_str);
+    let parent_version = pkg_json
+        .get("version")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|v| lpm_resolver::NpmVersion::parse(v).ok());
+    specs.iter().any(|spec| {
+        if matches!(
+            spec.kind,
+            DepKind::Workspace | DepKind::FileDir | DepKind::Link | DepKind::Git
+        ) {
+            return true;
+        }
+        let is_required_dep = matches!(spec.role, SourceDepRole::Dependency) && !spec.optional;
+        let is_required_auto_peer =
+            auto_install_peers && matches!(spec.role, SourceDepRole::Peer) && !spec.optional;
+        if !is_required_dep && !is_required_auto_peer {
+            return false;
+        }
+        if let Some(ov) = overrides
+            && ov.has_removals()
+        {
+            let (canonical_dep, range_str) = match lpm_resolver::Specifier::parse(&spec.raw_spec) {
+                Ok(lpm_resolver::Specifier::NpmAlias { target, range }) => (target, range),
+                Ok(lpm_resolver::Specifier::SemverRange(range)) => (spec.local_name.clone(), range),
+                _ => return true,
+            };
+            let Ok(declared_range) = lpm_resolver::NpmRange::parse_registry_spec(&range_str) else {
+                return true;
+            };
+            if ov.removal_covers_declared_dep(
+                &canonical_dep,
+                parent_name,
+                parent_version.as_ref(),
+                &declared_range,
+            ) {
+                return false;
+            }
+        }
+        true
+    })
 }
 
 /// Classify a single transitive dep spec from inside a local-source
@@ -5401,7 +5550,7 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                     }
                                 });
                             if let Some(version) = version {
-                                if p.source.starts_with("tarball+file:") {
+                                if p.source.starts_with("tarball+") {
                                     let requested_range =
                                         alias.as_ref().map_or(spec.raw_spec.as_str(), |alias| {
                                             alias.range.as_str()

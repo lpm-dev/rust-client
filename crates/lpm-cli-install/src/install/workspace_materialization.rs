@@ -994,7 +994,13 @@ impl WorkspaceMaterializationCoordinator {
         &self,
         source_sris: impl IntoIterator<Item = String>,
     ) {
-        let source_sris: HashSet<String> = source_sris.into_iter().collect();
+        let mut scratch = [0u8; 64];
+        let source_sris: HashSet<String> = source_sris
+            .into_iter()
+            .filter(|sri| {
+                lpm_common::integrity::Integrity::decode_into(sri, &mut scratch).is_some()
+            })
+            .collect();
         if !source_sris.is_empty() {
             let _ = self.union_object_candidates.set(Arc::new(source_sris));
         }

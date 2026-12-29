@@ -1382,6 +1382,28 @@ where
             .map(|ranges| ranked_workspace_picks(canonical, info, ranges, effective_policy))
             .unwrap_or_default()
     };
+    if let Some((missing_req, missing_ver)) = reqs.iter().find_map(|requirement| {
+        (!requirement.optional).then_some(())?;
+        super::version::missing_enforced_locked_version(
+            canonical,
+            info,
+            &requirement.range,
+            effective_policy,
+        )
+        .map(|ver| (*requirement, ver))
+    }) {
+        let consumer_canonical = state
+            .nodes
+            .get(missing_req.consumer as usize)
+            .map_or_else(|| "project root".to_string(), |n| n.canonical.to_string());
+        return Err(super::policy::missing_locked_peer_version_error(
+            canonical,
+            &missing_req.range,
+            info,
+            missing_ver,
+            consumer_canonical,
+        ));
+    }
     let chosen = tiers.into_iter().find_map(|(accept, reqs)| {
         workspace_picks
             .iter()

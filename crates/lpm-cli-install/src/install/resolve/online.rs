@@ -40,9 +40,12 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     /// once it releases it to download.
     pub(in crate::install) npm_firewall_released_bypasses: Arc<ReleasedFirewallBypasses>,
     pub(in crate::install) socket_firewall: super::super::socket_firewall::SocketFirewall,
-    /// The integrities a migrated lockfile recorded, which a tarball-URL
-    /// dependency is held to before it's extracted.
+    /// The integrities a lockfile recorded, which resolved packages and
+    /// tarball/Git dependencies are held to before extraction.
     pub(in crate::install) locked_integrities: Option<&'a LockedIntegrities>,
+    /// Already-parsed lockfile from pre-install validation, used lazily to
+    /// build `Recorded` integrity pins only when lockfile replay misses.
+    pub(in crate::install) validated_lockfile: Option<&'a lpm_lockfile::Lockfile>,
     /// Whether tarballs wait for the checks that run after resolution, as
     /// policy extensions and a migrated lockfile's recorded integrities
     /// require, rather than downloading while it runs.
@@ -68,6 +71,7 @@ pub(in crate::install) struct OnlineResolutionPhaseInput<'a> {
     pub(in crate::install) auto_isolated_peer_conflicts: bool,
     pub(in crate::install) linker_mode: lpm_linker::LinkerMode,
     pub(in crate::install) strict_integrity: bool,
+    pub(in crate::install) verify_registry_signatures: bool,
     pub(in crate::install) streaming_fetch: bool,
     pub(in crate::install) needs_packages_for_lockfile: bool,
     pub(in crate::install) has_patches: bool,
@@ -114,6 +118,10 @@ pub(in crate::install) struct OnlineResolutionPhaseResult {
     pub(in crate::install) deferred_engine_check: Option<DeferredEngineCheck>,
     /// Scoped RAII handle when this install started a link-preclone session.
     pub(in crate::install) link_preclone_guard: Option<lpm_store::v2::LinkPrecloneSessionGuard>,
+    /// Lazily constructed recorded integrity pins when replay missed.
+    pub(in crate::install) lazy_locked_integrities: Option<Arc<LockedIntegrities>>,
+    /// Store-miss empty-deps remote tarball keys from lockfile replay.
+    pub(in crate::install) unverified_empty_deps_remote_tarballs: HashSet<String>,
 }
 
 /// A resolution and the workspace union release it keeps alive. Fields drop
@@ -166,6 +174,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         npm_firewall_released_bypasses,
         socket_firewall,
         locked_integrities,
+        validated_lockfile,
         tarball_prefetch_held,
         force,
         bypass_lockfile_reuse,
@@ -187,6 +196,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         auto_isolated_peer_conflicts,
         linker_mode,
         strict_integrity,
+        verify_registry_signatures,
         streaming_fetch,
         needs_packages_for_lockfile,
         has_patches,
@@ -219,6 +229,27 @@ pub(in crate::install) async fn run_online_resolution_phase(
         .map(|(name, _)| name.clone())
         .collect();
 
+    // Build `Recorded` locked integrities lazily only on replay miss (and not
+    // under `--force`, which explicitly refreshes recorded pins; migrated
+    // lockfiles stay enforced via `locked_integrities`).
+    let lazy_locked_integrities =
+        if !force && lockfile_result.is_none() && locked_integrities.is_none() {
+            if let Some(ws_pins) =
+                super::super::workspace_lockfile::lazy_recorded_locked_integrities()?
+            {
+                Some(ws_pins)
+            } else if let Some(lockfile) = validated_lockfile {
+                LockedIntegrities::from_recorded_lockfile(lockfile)?
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+    let effective_locked_integrities = locked_integrities.or(lazy_locked_integrities.as_deref());
+    let needs_packages_for_lockfile =
+        needs_packages_for_lockfile || effective_locked_integrities.is_some();
+
     let NonRegistryPreResolveResult {
         install_pkgs: tarball_url_install_pkgs,
         source_deps: mut non_registry_source_deps,
@@ -246,6 +277,12 @@ pub(in crate::install) async fn run_online_resolution_phase(
         {
             *deps = pinned;
         }
+        let changed_manifest_tarballs =
+            super::super::locked_integrity::changed_manifest_tarball_urls(
+                deps,
+                validated_lockfile,
+                effective_locked_integrities,
+            );
         pre_resolve_non_registry_deps_with_optional_registry_roots(
             &arc_client,
             &store,
@@ -259,7 +296,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
             &v2_workspace_root_pre_resolve.promoted_git_root_names,
             auto_install_peers,
             resolver_policy.block_exotic_subdeps(),
-            locked_integrities,
+            effective_locked_integrities,
+            &changed_manifest_tarballs,
             &TarballFirewalls {
                 npm: Some(NpmFirewallPrecheck {
                     mode: npm_firewall_mode,
@@ -314,6 +352,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
     let mut initial_batch_ms: u128 = 0;
     let mut resolver_stage_timing = lpm_resolver::StageTiming::default();
     let mut fast_path_lockfile: Option<Arc<lpm_lockfile::Lockfile>> = None;
+    let mut unverified_empty_deps_remote_tarballs: HashSet<String> = HashSet::new();
     let mut lockfile_peer_context_authoritative = false;
     let mut obsolete_binary_lockfile = false;
     let mut verified_local_archives = HashMap::new();
@@ -347,6 +386,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
                     fast_path.lockfile.ambient_peer_installs.clone();
                 removed_peers_for_lockfile = fast_path.lockfile.removed_peers.clone();
                 fast_path_lockfile = Some(fast_path.lockfile);
+                unverified_empty_deps_remote_tarballs =
+                    fast_path.unverified_empty_deps_remote_tarballs;
                 obsolete_binary_lockfile = fast_path.obsolete_binary_lockfile;
                 verified_local_archives = fast_path.verified_local_archives;
                 (fast_path.packages, 0u128, true, 0usize, HashMap::new())
@@ -428,12 +469,13 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 overrides_changed,
                                 workspace_root_provider_state_changed,
                                 force,
+                                verify_registry_signatures,
                                 auto_install_peers,
                                 strict_peer_dependencies,
                                 resolver_min_age_secs,
                                 resolver_policy: &resolver_policy,
                                 npm_fanout: incremental_npm_fanout,
-                                locked_integrities,
+                                locked_integrities: effective_locked_integrities,
                                 tarball_url_install_pkgs: &tarball_url_install_pkgs,
                                 v2_workspace_root_pre_resolve,
                                 non_registry_source_deps: &non_registry_source_deps,
@@ -1717,7 +1759,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         )?;
         merge_workspace_member_links(workspace_member_deps, replayed);
     }
-    if strict_integrity {
+    if strict_integrity && !used_lockfile {
         enforce_registry_integrity_policy(&packages, true, json_output)?;
     }
     if retain_unfiltered_for_lockfile
@@ -1742,6 +1784,9 @@ pub(in crate::install) async fn run_online_resolution_phase(
         && !npm_firewall_mode.disables_tarball_prefetch()
         && !tarball_prefetch_held
         && !socket_active
+        && !packages
+            .iter()
+            .any(|p| p.integrity.is_none() && install_package_is_registry_source(p))
         && !store_v2_handle
             .as_deref()
             .is_some_and(|store_v2| top_registry_packages_present_in_store_v2(&packages, store_v2))
@@ -1801,7 +1846,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         };
     }
 
-    if !strict_integrity {
+    if !strict_integrity && !used_lockfile {
         enforce_registry_integrity_policy(&packages, false, json_output)?;
     }
     if !json_output {
@@ -1906,6 +1951,8 @@ pub(in crate::install) async fn run_online_resolution_phase(
         linker_mode,
         deferred_engine_check,
         link_preclone_guard,
+        lazy_locked_integrities,
+        unverified_empty_deps_remote_tarballs,
     })
 }
 

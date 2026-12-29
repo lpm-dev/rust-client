@@ -628,11 +628,7 @@ fn sri_to_segment(sri: &str) -> Result<String, LpmError> {
             raw[..len].copy_from_slice(&parsed.hash);
             (parsed.algorithm, &raw[..len])
         };
-    let algo = match algorithm {
-        HashAlgorithm::Sha1 => "sha1",
-        HashAlgorithm::Sha256 => "sha256",
-        HashAlgorithm::Sha512 => "sha512",
-    };
+    let algo = algorithm.as_str();
     let mut result = String::with_capacity(algo.len() + 1 + hash_bytes.len() * 2);
     result.push_str(algo);
     result.push('-');
@@ -5106,7 +5102,16 @@ impl Store {
         sri: &str,
         policy: ObjectIntegrityPolicy,
     ) -> Result<Option<ReusableObject>, LpmError> {
-        let object_dir = self.paths.object_dir(sri)?;
+        let object_dir = match self.paths.object_dir(sri) {
+            Ok(dir) => dir,
+            Err(_) => {
+                // Multi-hash W3C SRI strings (or tokens with `?options`) are valid
+                // pins resolved through `checked_pins`, never direct `objects/<sri>`
+                // directory keys; malformed SRIs still fail closed here.
+                lpm_common::Sri::parse(sri)?;
+                return Ok(None);
+            }
+        };
         let move_read_guard = self
             .object_move_lock(sri)
             .read()
@@ -5252,7 +5257,14 @@ impl Store {
     ) -> Result<(Option<ReusableObject>, ReusableObjectCheckTimings), LpmError> {
         let total_start = std::time::Instant::now();
         let mut timings = ReusableObjectCheckTimings::default();
-        let object_dir = self.paths.object_dir(sri)?;
+        let object_dir = match self.paths.object_dir(sri) {
+            Ok(dir) => dir,
+            Err(_) => {
+                lpm_common::Sri::parse(sri)?;
+                timings.total_ms = total_start.elapsed().as_millis();
+                return Ok((None, timings));
+            }
+        };
         let move_read_guard = self
             .object_move_lock(sri)
             .read()
@@ -5611,11 +5623,16 @@ impl Store {
         }
         let expected = expected_integrity
             .filter(|expected| *expected != canonical_sri)
-            .map(Integrity::parse)
+            .map(lpm_common::Sri::parse)
             .transpose()?;
         let verification_start = std::time::Instant::now();
         if let Some(expected) = &expected {
-            expected.verify_file(tarball_path)?;
+            if expected.strongest_algorithm() == HashAlgorithm::Sha512 {
+                let computed = Integrity::parse(canonical_sri)?;
+                expected.verify_integrity(&computed)?;
+            } else {
+                expected.verify_file(tarball_path)?;
+            }
         }
         let verification_ms = verification_start.elapsed().as_millis();
         let file = std::fs::File::open(tarball_path).map_err(LpmError::Io)?;
@@ -5644,11 +5661,16 @@ impl Store {
         }
         let expected = expected_integrity
             .filter(|expected| *expected != canonical_sri)
-            .map(Integrity::parse)
+            .map(lpm_common::Sri::parse)
             .transpose()?;
         let verification_start = std::time::Instant::now();
         if let Some(expected) = &expected {
-            expected.verify(tarball_bytes)?;
+            if expected.strongest_algorithm() == HashAlgorithm::Sha512 {
+                let computed = Integrity::parse(canonical_sri)?;
+                expected.verify_integrity(&computed)?;
+            } else {
+                expected.verify(tarball_bytes)?;
+            }
         }
         let verification_ms = verification_start.elapsed().as_millis();
         let (object, timings) = self.extract_object_from_input_with_policy(
@@ -5675,11 +5697,16 @@ impl Store {
         }
         let expected = expected_integrity
             .filter(|expected| *expected != canonical_sri)
-            .map(Integrity::parse)
+            .map(lpm_common::Sri::parse)
             .transpose()?;
         let verification_start = std::time::Instant::now();
         if let Some(expected) = &expected {
-            expected.verify(&tarball_bytes)?;
+            if expected.strongest_algorithm() == HashAlgorithm::Sha512 {
+                let computed = Integrity::parse(canonical_sri)?;
+                expected.verify_integrity(&computed)?;
+            } else {
+                expected.verify(&tarball_bytes)?;
+            }
         }
         let verification_ms = verification_start.elapsed().as_millis();
         let (object, timings) = self.extract_object_from_input_with_policy(
@@ -5734,11 +5761,16 @@ impl Store {
         }
         let expected = expected_integrity
             .filter(|expected| *expected != canonical_sri)
-            .map(Integrity::parse)
+            .map(lpm_common::Sri::parse)
             .transpose()?;
         let verification_start = std::time::Instant::now();
         if let Some(expected) = &expected {
-            expected.verify(&tarball_bytes)?;
+            if expected.strongest_algorithm() == HashAlgorithm::Sha512 {
+                let computed = Integrity::parse(canonical_sri)?;
+                expected.verify_integrity(&computed)?;
+            } else {
+                expected.verify(&tarball_bytes)?;
+            }
         }
         let integrity_ms = verification_start.elapsed().as_millis();
         self.extract_and_populate_fused_input(
@@ -5766,11 +5798,16 @@ impl Store {
         }
         let expected = expected_integrity
             .filter(|expected| *expected != canonical_sri)
-            .map(Integrity::parse)
+            .map(lpm_common::Sri::parse)
             .transpose()?;
         let verification_start = std::time::Instant::now();
         if let Some(expected) = &expected {
-            expected.verify_file(tarball_path)?;
+            if expected.strongest_algorithm() == HashAlgorithm::Sha512 {
+                let computed = Integrity::parse(canonical_sri)?;
+                expected.verify_integrity(&computed)?;
+            } else {
+                expected.verify_file(tarball_path)?;
+            }
         }
         let integrity_ms = verification_start.elapsed().as_millis();
         let file = std::fs::File::open(tarball_path).map_err(LpmError::Io)?;
@@ -7190,26 +7227,24 @@ impl Store {
         let Some(expected) = expected_integrity else {
             return Ok(());
         };
-        let parsed = Integrity::parse(expected)?;
-        let matches = reader.integrity_matches(&parsed).ok_or_else(|| {
+        let parsed = lpm_common::Sri::parse(expected)?;
+        let matches = reader.sri_matches(&parsed).ok_or_else(|| {
             LpmError::Store(format!(
                 "streamed {} verifier was not initialized",
-                match parsed.algorithm {
-                    HashAlgorithm::Sha512 => "sha512",
-                    HashAlgorithm::Sha256 => "sha256",
-                    HashAlgorithm::Sha1 => "sha1",
-                }
+                parsed.strongest_algorithm().as_str()
             ))
         })?;
         if matches {
             Ok(())
         } else {
-            let actual = reader.integrity_sri(parsed.algorithm).ok_or_else(|| {
-                LpmError::Store("streamed integrity verifier was not initialized".into())
-            })?;
+            let actual = reader
+                .integrity_sri(parsed.strongest_algorithm())
+                .ok_or_else(|| {
+                    LpmError::Store("streamed integrity verifier was not initialized".into())
+                })?;
             Err(LpmError::IntegrityMismatch {
                 subject: None,
-                expected: parsed.to_string(),
+                expected: parsed.canonical_strongest(),
                 actual,
             })
         }
@@ -7879,30 +7914,12 @@ impl Store {
         // Pre-fix the non-sha512 path silently trusted the computed
         // sha512 — letting a coerced lockfile pass without any check.
         if let Some(expected) = expected_integrity {
-            use subtle::ConstantTimeEq;
-            let candidate_owned;
-            let candidate = if expected.starts_with("sha512-") {
-                &computed_sri
-            } else if expected.starts_with("sha256-") {
-                candidate_owned = crate::compute_sri_hash_sha256(tarball_data);
-                &candidate_owned
-            } else if expected.starts_with("sha1-") {
-                candidate_owned = crate::compute_sri_hash_sha1(tarball_data);
-                &candidate_owned
+            let parsed = lpm_common::Sri::parse(expected)?;
+            if parsed.strongest_algorithm() == HashAlgorithm::Sha512 {
+                let computed = Integrity::parse(&computed_sri)?;
+                parsed.verify_integrity(&computed)?;
             } else {
-                return Err(LpmError::InvalidIntegrity(format!(
-                    "unsupported integrity algorithm in virtual-store extract: {expected} — \
-                     expected sha512-… (preferred), sha256-…, or sha1-…"
-                )));
-            };
-            let matches_expected = expected.len() == candidate.len()
-                && expected.as_bytes().ct_eq(candidate.as_bytes()).into();
-            if !matches_expected {
-                return Err(LpmError::IntegrityMismatch {
-                    subject: None,
-                    expected: expected.to_string(),
-                    actual: candidate.to_string(),
-                });
+                parsed.verify(tarball_data)?;
             }
         }
 

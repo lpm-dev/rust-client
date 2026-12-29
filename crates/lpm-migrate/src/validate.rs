@@ -133,7 +133,22 @@ fn check_root_deps(lockfile: &Lockfile, project_dir: &Path, warnings: &mut Vec<S
 fn check_integrity_format(lockfile: &Lockfile, warnings: &mut Vec<String>) {
     for pkg in &lockfile.packages {
         if let Some(ref integrity) = pkg.integrity {
-            if integrity.starts_with("sha1-") {
+            let mut has_strong = false;
+            let mut has_sha1 = false;
+            for token in integrity.split_ascii_whitespace() {
+                if VALID_INTEGRITY_PREFIXES
+                    .iter()
+                    .any(|prefix| token.starts_with(prefix))
+                {
+                    has_strong = true;
+                } else if token.starts_with("sha1-") {
+                    has_sha1 = true;
+                }
+            }
+            if has_strong {
+                continue;
+            }
+            if has_sha1 {
                 warnings.push(format!(
                     "legacy SHA-1 integrity hash for {}@{}: '{}'; \
                      lpm install will replace it with the registry's SHA-512 integrity when re-fetched",
@@ -141,15 +156,10 @@ fn check_integrity_format(lockfile: &Lockfile, warnings: &mut Vec<String>) {
                 ));
                 continue;
             }
-            let valid = VALID_INTEGRITY_PREFIXES
-                .iter()
-                .any(|prefix| integrity.starts_with(prefix));
-            if !valid {
-                warnings.push(format!(
-                    "invalid integrity format for {}@{}: '{}' (expected sha256-/sha384-/sha512- prefix)",
-                    pkg.name, pkg.version, integrity,
-                ));
-            }
+            warnings.push(format!(
+                "invalid integrity format for {}@{}: '{}' (expected sha256-/sha384-/sha512- prefix)",
+                pkg.name, pkg.version, integrity,
+            ));
         }
     }
 }

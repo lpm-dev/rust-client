@@ -904,6 +904,7 @@ pub(super) fn spawn_fetch_overlap_for_packages_with_fused_specs(
             }
             if !admit(
                 &package,
+                artifact_selection,
                 &mut seen,
                 &route_table,
                 &client,
@@ -1019,6 +1020,7 @@ fn dispatch_selected_event(
     }
     if !admit(
         &package,
+        ArtifactSelection::FreshResolution,
         seen,
         route_table,
         client,
@@ -1069,12 +1071,19 @@ fn dispatch_selected_event(
 /// first.
 fn admit(
     package: &InstallPackage,
+    artifact_selection: ArtifactSelection,
     seen: &mut HashSet<String>,
     route_table: &RouteTable,
     client: &RegistryClient,
     store_v2: Option<&lpm_store::v2::Store>,
     stats: &mut FetchOverlapStats,
 ) -> bool {
+    if !super::manifest::install_package_is_registry_source(package)
+        || (matches!(artifact_selection, ArtifactSelection::LockfileReplay)
+            && package.integrity.is_none())
+    {
+        return false;
+    }
     if !seen.insert(install_pkg_key(package)) {
         return false;
     }
@@ -1261,6 +1270,7 @@ async fn fetch_selected_package(
             None,
             fused_spec.clone(),
             None,
+            &[],
         )
         .await;
         let (computed_sri, timings, final_url, extracted_object, fused_link_entry, _) =

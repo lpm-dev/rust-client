@@ -99,7 +99,7 @@ pub async fn run(
 
     let integrity_str = ver.integrity_or_shasum();
     if let Some(sri) = integrity_str.as_ref() {
-        lpm_common::integrity::Integrity::parse(sri.as_ref())?;
+        lpm_common::Sri::parse(sri.as_ref())?;
     } else if !allow_unverified {
         return Err(LpmError::Registry(format!(
             "{package_name}@{version_key}: registry returned no integrity hash; refusing to download an unverified tarball. Use --allow-unverified to extract without verification"

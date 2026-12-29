@@ -5215,3 +5215,326 @@ fs.writeFileSync('dist/report.txt', 'ok');
     }
     "###);
 }
+
+#[test]
+fn unsupported_lockfile_version_json_error_contract() {
+    let project = TempProject::empty(
+        r#"{"name":"lockfile-v99-json","version":"1.0.0","dependencies":{"ms":"2.1.3"}}"#,
+    );
+    project.write_file(
+        "lpm.lock",
+        "[metadata]\nlockfile-version = 99\n\n[[package]]\nname = \"ms\"\nversion = \"2.1.3\"\n",
+    );
+
+    let output = lpm(&project)
+        .args(["install", "--no-skills", "--no-security-summary", "--json"])
+        .output()
+        .expect("run lpm install --json on v99 lockfile");
+
+    assert!(!output.status.success());
+    let mut env = parse_json_output(&output.stdout);
+    assert_eq!(env["success"], false);
+    assert_eq!(env["error_code"], "lockfile");
+    if let Some(msg) = env["error"].as_str() {
+        let canonical = std::fs::canonicalize(project.path())
+            .unwrap_or_else(|_| project.path().to_path_buf())
+            .display()
+            .to_string();
+        let raw = project.path().display().to_string();
+        let redacted = msg
+            .replace(&canonical, "[PROJECT]")
+            .replace(&raw, "[PROJECT]")
+            .replace(
+                &format!("version ({})", lpm_lockfile::LOCKFILE_VERSION),
+                "version ([CURRENT_VERSION])",
+            );
+        env["error"] = serde_json::json!(redacted);
+    }
+    insta::assert_json_snapshot!(env, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "lockfile error: [PROJECT]/lpm.lock uses lockfile version 99, which is newer than the maximum version ([CURRENT_VERSION]) supported by this version of LPM. Upgrade LPM before running install; lpm.lock was left untouched.",
+      "error_code": "lockfile"
+    }
+    "###);
+}
+
+#[tokio::test]
+async fn locked_integrity_mismatch_on_add_json_error_contract() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    #[derive(Clone)]
+    struct SwapBytes(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl Respond for SwapBytes {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            ResponseTemplate::new(200)
+                .set_body_bytes(self.0.lock().unwrap().clone())
+                .insert_header("content-type", "application/octet-stream")
+        }
+    }
+    #[derive(Clone)]
+    struct SwapJson(std::sync::Arc<std::sync::Mutex<serde_json::Value>>);
+    impl Respond for SwapJson {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            ResponseTemplate::new(200).set_body_json(self.0.lock().unwrap().clone())
+        }
+    }
+
+    let registry = MockServer::start().await;
+    let alpha_good = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"good")],
+    );
+    let alpha_evil = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"evil")],
+    );
+    let beta = support::mock_registry::make_tarball("beta", "1.0.0");
+    let alpha_good_sri = support::mock_registry::compute_integrity(&alpha_good);
+    let alpha_evil_sri = support::mock_registry::compute_integrity(&alpha_evil);
+    let beta_sri = support::mock_registry::compute_integrity(&beta);
+
+    let meta = |name: &str, sri: &str| {
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": name,
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": format!("{}/{name}/-/{name}-1.0.0.tgz", registry.uri()),
+                        "integrity": sri
+                    }
+                }
+            }
+        })
+    };
+    let alpha_meta = std::sync::Arc::new(std::sync::Mutex::new(meta("alpha", &alpha_good_sri)));
+    let alpha_bytes = std::sync::Arc::new(std::sync::Mutex::new(alpha_good));
+    Mock::given(method("GET"))
+        .and(path("/alpha"))
+        .respond_with(SwapJson(std::sync::Arc::clone(&alpha_meta)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/alpha/-/alpha-1.0.0.tgz"))
+        .respond_with(SwapBytes(std::sync::Arc::clone(&alpha_bytes)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(meta("beta", &beta_sri)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta/-/beta-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(beta)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&registry)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"integrity-json","version":"1.0.0","dependencies":{"alpha":"1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry.uri()));
+    lpm(&project)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    *alpha_meta.lock().unwrap() = meta("alpha", &alpha_evil_sri);
+    *alpha_bytes.lock().unwrap() = alpha_evil;
+    for dir in [
+        project.path().join("node_modules"),
+        project.path().join(".lpm"),
+        project.store_dir(),
+        project.home().join(".lpm/cache"),
+    ] {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    let output = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--json",
+            "beta@1.0.0",
+        ])
+        .output()
+        .expect("run lpm install --json on tampered locked package");
+    assert!(!output.status.success());
+    let mut env = parse_json_output(&output.stdout);
+    assert_eq!(env["success"], false);
+    assert_eq!(env["error_code"], "lockfile");
+    if let Some(msg) = env["error"].as_str() {
+        let redacted = msg
+            .replace(&registry.uri(), "[REGISTRY]")
+            .replace(&alpha_good_sri, "[LOCKED_SRI]")
+            .replace(&alpha_evil_sri, "[TAMPERED_SRI]");
+        env["error"] = serde_json::json!(redacted);
+    }
+    insta::assert_json_snapshot!(env, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "lockfile error: alpha@1.0.0 from [REGISTRY] has integrity [TAMPERED_SRI], which disagrees with the integrity [LOCKED_SRI] recorded in lpm.lock. Nothing was installed. If this change was intentional, run `lpm install --force` to refresh lpm.lock.",
+      "error_code": "lockfile"
+    }
+    "###);
+}
+
+#[tokio::test]
+async fn missing_locked_version_json_error_contract() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    #[derive(Clone)]
+    struct SwapOptJson(std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>);
+    impl Respond for SwapOptJson {
+        fn respond(&self, _: &Request) -> ResponseTemplate {
+            match self.0.lock().unwrap().clone() {
+                Some(body) => ResponseTemplate::new(200).set_body_json(body),
+                None => ResponseTemplate::new(404),
+            }
+        }
+    }
+
+    let registry = MockServer::start().await;
+    let v100 = support::mock_registry::make_tarball("pinned", "1.0.0");
+    let v110 = support::mock_registry::make_tarball("pinned", "1.1.0");
+    let extra = support::mock_registry::make_tarball("extra", "1.0.0");
+
+    let v100_doc = serde_json::json!({
+        "name": "pinned",
+        "version": "1.0.0",
+        "dist": {
+            "tarball": format!("{}/pinned/-/pinned-1.0.0.tgz", registry.uri()),
+            "integrity": support::mock_registry::compute_integrity(&v100)
+        }
+    });
+    let v110_doc = serde_json::json!({
+        "name": "pinned",
+        "version": "1.1.0",
+        "dist": {
+            "tarball": format!("{}/pinned/-/pinned-1.1.0.tgz", registry.uri()),
+            "integrity": support::mock_registry::compute_integrity(&v110)
+        }
+    });
+    let packument = std::sync::Arc::new(std::sync::Mutex::new(Some(serde_json::json!({
+        "name": "pinned",
+        "dist-tags": { "latest": "1.1.0" },
+        "versions": { "1.0.0": v100_doc, "1.1.0": v110_doc }
+    }))));
+
+    Mock::given(method("GET"))
+        .and(path("/pinned"))
+        .respond_with(SwapOptJson(std::sync::Arc::clone(&packument)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pinned/1.1.0"))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&registry)
+        .await;
+    for (p, bytes) in [
+        ("/pinned/-/pinned-1.0.0.tgz", v100),
+        ("/pinned/-/pinned-1.1.0.tgz", v110),
+        ("/extra/-/extra-1.0.0.tgz", extra.clone()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(bytes)
+                    .insert_header("content-type", "application/octet-stream"),
+            )
+            .mount(&registry)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/extra"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "extra",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "extra",
+                    "version": "1.0.0",
+                    "dependencies": { "pinned": "^1.0.0" },
+                    "dist": {
+                        "tarball": format!("{}/extra/-/extra-1.0.0.tgz", registry.uri()),
+                        "integrity": support::mock_registry::compute_integrity(&extra)
+                    }
+                }
+            }
+        })))
+        .mount(&registry)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"missing-locked-json","version":"1.0.0","dependencies":{"pinned":"^1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry.uri()));
+    lpm(&project)
+        .args(["install", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    *packument.lock().unwrap() = Some(serde_json::json!({
+        "name": "pinned",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": v100_doc }
+    }));
+    let cache = project.home().join(".lpm/cache");
+    if cache.exists() {
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    let output = lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "--json",
+            "extra@1.0.0",
+        ])
+        .output()
+        .expect("run lpm install --json when locked version is unavailable");
+    assert!(!output.status.success());
+    let env = parse_json_output(&output.stdout);
+    assert_eq!(env["success"], false);
+    assert_eq!(env["error_code"], "resolution_failed");
+    assert_eq!(env["error"]["code"], "RESOLUTION_FAILED");
+    assert_eq!(env["error"]["package"], "pinned");
+    assert_eq!(env["error"]["kind"], "no_matching_version");
+    insta::assert_json_snapshot!(env, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error_code": "resolution_failed",
+      "error": {
+        "code": "RESOLUTION_FAILED",
+        "message": "failed to resolve pinned@^1.0.0 required by project root: locked version 1.1.0 of pinned (matching ^1.0.0) is not available from the registry; refusing to silently downgrade. Run `lpm upgrade` or `lpm install pinned --force` to re-resolve without the lockfile pin.",
+        "package": "pinned",
+        "requested": "^1.0.0",
+        "dependency": "pinned",
+        "kind": "no_matching_version",
+        "reason": "locked version 1.1.0 of pinned (matching ^1.0.0) is not available from the registry; refusing to silently downgrade. Run `lpm upgrade` or `lpm install pinned --force` to re-resolve without the lockfile pin.",
+        "required_by": "project root",
+        "available_versions": 1,
+        "newest_version": "1.0.0"
+      }
+    }
+    "###);
+}

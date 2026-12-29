@@ -3945,6 +3945,8 @@ pub(super) async fn resolve_fused_pass(
     let mut worker_stream_waiting: AHashSet<CanonicalKey> = AHashSet::with_capacity(npm_fanout);
     let revalidated_peers: Arc<parking_lot::Mutex<AHashSet<CanonicalKey>>> =
         Arc::new(parking_lot::Mutex::new(AHashSet::new()));
+    let peer_exact_fallback_tried: Arc<parking_lot::Mutex<AHashSet<(CanonicalKey, NpmVersion)>>> =
+        Arc::new(parking_lot::Mutex::new(AHashSet::new()));
 
     let mut seeded_root_names = AHashSet::with_capacity(state.root_deps.len());
     for (local_name, range) in &state.root_deps {
@@ -5117,20 +5119,20 @@ pub(super) async fn resolve_fused_pass(
                     .map(|requirement| requirement.canonical.clone())
                     .collect(),
             );
-            let peer_required_ranges: Arc<AHashMap<CanonicalKey, Vec<NpmRange>>> = if prefer_offline
-            {
-                let mut map: AHashMap<CanonicalKey, Vec<NpmRange>> = AHashMap::new();
-                for req in &state.peer_requirements {
-                    if !req.optional {
-                        map.entry(req.canonical.clone())
-                            .or_default()
-                            .push(req.range.clone());
+            let peer_required_ranges: Arc<AHashMap<CanonicalKey, Vec<NpmRange>>> =
+                if prefer_offline || policy.enforces_locked_versions() {
+                    let mut map: AHashMap<CanonicalKey, Vec<NpmRange>> = AHashMap::new();
+                    for req in &state.peer_requirements {
+                        if !req.optional {
+                            map.entry(req.canonical.clone())
+                                .or_default()
+                                .push(req.range.clone());
+                        }
                     }
-                }
-                Arc::new(map)
-            } else {
-                Arc::new(AHashMap::new())
-            };
+                    Arc::new(map)
+                } else {
+                    Arc::new(AHashMap::new())
+                };
             if !state.peer_requirements.is_empty() {
                 let declared = declared_roots(&state);
                 let mut missing_peer_canonicals: Vec<CanonicalKey> = Vec::new();
@@ -5173,11 +5175,31 @@ pub(super) async fn resolve_fused_pass(
                                             .is_none()
                                     })
                                 });
+                        let missing_enforced_locked =
+                            info.workspace_versions.is_empty()
+                                && peer_required_ranges
+                                    .get(&req.canonical)
+                                    .is_some_and(|ranges| {
+                                        ranges.iter().any(|range| {
+                                            super::version::missing_enforced_locked_version(
+                                                &req.canonical,
+                                                &info,
+                                                range,
+                                                &policy,
+                                            )
+                                            .is_some_and(|ver| {
+                                                !peer_exact_fallback_tried
+                                                    .lock()
+                                                    .contains(&(req.canonical.clone(), ver.clone()))
+                                            })
+                                        })
+                                    });
                         info.versions_complete
                             && !info.needs_policy_metadata(&req.canonical, &policy)
                             && !info.needs_platform_metadata()
                             && !(needs_dist_tag && info.expired_within_release_age_window)
                             && !missing_required
+                            && !missing_enforced_locked
                     });
                     if !already_ready {
                         missing_peer_canonicals.push(req.canonical.clone());
@@ -5198,6 +5220,7 @@ pub(super) async fn resolve_fused_pass(
                             let requirements_name_a_tag = peers_named_by_tag.contains(&canonical);
                             let peer_required_ranges = Arc::clone(&peer_required_ranges);
                             let revalidated_peers = Arc::clone(&revalidated_peers);
+                            let peer_exact_fallback_tried = Arc::clone(&peer_exact_fallback_tried);
                             async move {
                                 let res = if let Some(info_arc) =
                                     cached_manifest_from_importer_or_facts(
@@ -5264,6 +5287,7 @@ pub(super) async fn resolve_fused_pass(
                                         .get(&canonical)
                                         .map_or(&[][..], Vec::as_slice),
                                     &revalidated_peers,
+                                    &peer_exact_fallback_tried,
                                     &client,
                                     &route_table,
                                     &shared_cache,
@@ -5291,6 +5315,7 @@ pub(super) async fn resolve_fused_pass(
             let extension_overlay_drain = Arc::clone(&extension_overlay);
             let prefetched_drain = Arc::clone(&prefetched_peer_results);
             let revalidated_peers_drain = Arc::clone(&revalidated_peers);
+            let peer_exact_fallback_tried_drain = Arc::clone(&peer_exact_fallback_tried);
             peer_prefetch_cursor = 0;
             let synthesized = drain_peer_requirements_one_pass(
                 &mut state,
@@ -5306,6 +5331,7 @@ pub(super) async fn resolve_fused_pass(
                     let requirements_name_a_tag = peers_named_by_tag.contains(&canonical);
                     let peer_required_ranges = Arc::clone(&peer_required_ranges);
                     let revalidated_peers = Arc::clone(&revalidated_peers_drain);
+                    let peer_exact_fallback_tried = Arc::clone(&peer_exact_fallback_tried_drain);
                     async move {
                         if let Some(result) = prefetched.lock().remove(&canonical) {
                             return result;
@@ -5374,6 +5400,7 @@ pub(super) async fn resolve_fused_pass(
                                 .get(&canonical)
                                 .map_or(&[][..], Vec::as_slice),
                             &revalidated_peers,
+                            &peer_exact_fallback_tried,
                             &client,
                             &route_table,
                             &shared_cache,
@@ -6576,6 +6603,374 @@ mod metadata_timeline_bound_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
+    async fn enforced_locked_version_missing_from_stale_cache_revalidates_instead_of_downgrading() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/dep-b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "dep-b",
+                "dist-tags": { "latest": "1.2.0" },
+                "versions": {
+                    "1.0.0": { "name": "dep-b", "version": "1.0.0", "dependencies": {} },
+                    "1.2.0": { "name": "dep-b", "version": "1.2.0", "dependencies": {} }
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("dep-b"),
+            vec![NpmVersion::parse("1.2.0").unwrap()],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+            .with_enforced_locked_versions(true);
+
+        // Seed shared cache with stale mirror metadata that only knows 1.0.0.
+        let stale: lpm_registry::PackageMetadata = serde_json::from_value(serde_json::json!({
+            "name": "dep-b",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": { "name": "dep-b", "version": "1.0.0", "dependencies": {} }
+            }
+        }))
+        .unwrap();
+        let shared_cache: SharedCache = Arc::new(dashmap::DashMap::new());
+        shared_cache.insert(
+            CanonicalKey::npm("dep-b"),
+            Arc::new(parse_owned_metadata_to_cache_info(stale)),
+        );
+
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            &format!("registry={}/\n", server.uri()),
+            "test",
+            &|_| None,
+        );
+        let route_table = RouteTable::new(RouteMode::Direct, npmrc).unwrap();
+        let client = Arc::new(
+            RegistryClient::new()
+                .with_prefer_offline(true)
+                .with_cache_dir(None),
+        );
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([("dep-b".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            shared_cache,
+            false,
+            true,
+            policy,
+        )
+        .await
+        .expect("enforced locked version must revalidate stale cache");
+        assert_eq!(resolved.packages.len(), 1);
+        assert_eq!(resolved.packages[0].version.to_string(), "1.2.0");
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn enforced_locked_version_missing_from_mirror_packument_uses_exact_fallback_or_fails_without_downgrade()
+     {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        // Packument listing lags and only lists 1.0.0, while exact endpoint serves 1.2.0.
+        Mock::given(method("GET"))
+            .and(path("/lagging"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "lagging",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": { "name": "lagging", "version": "1.0.0", "dependencies": {} }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/lagging/1.2.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "lagging",
+                "version": "1.2.0",
+                "dependencies": {}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // Truly missing locked version: neither packument nor exact endpoint has 1.2.0.
+        Mock::given(method("GET"))
+            .and(path("/gone"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "gone",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": { "name": "gone", "version": "1.0.0", "dependencies": {} }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/gone/1.2.0"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("lagging"),
+            vec![NpmVersion::parse("1.2.0").unwrap()],
+        );
+        preferred.insert(
+            CanonicalKey::npm("gone"),
+            vec![NpmVersion::parse("1.2.0").unwrap()],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+            .with_enforced_locked_versions(true);
+
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            &format!("registry={}/\n", server.uri()),
+            "test",
+            &|_| None,
+        );
+        let route_table = RouteTable::new(RouteMode::Direct, npmrc).unwrap();
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            Arc::clone(&client),
+            HashMap::from([("lagging".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table.clone(),
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            policy.clone(),
+        )
+        .await
+        .expect("exact-version fallback must recover lagging mirror listing");
+        assert_eq!(resolved.packages[0].version.to_string(), "1.2.0");
+
+        let err = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([("gone".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            policy,
+        )
+        .await
+        .err()
+        .expect("unavailable locked version must fail rather than downgrade to 1.0.0")
+        .to_string();
+        assert!(
+            err.contains("locked version 1.2.0") && err.contains("gone"),
+            "unexpected error: {err}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn enforced_locked_two_majors_on_lagging_mirror_both_use_exact_fallback() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/multi"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "multi",
+                "dist-tags": { "latest": "2.0.0" },
+                "versions": {
+                    "1.0.0": { "name": "multi", "version": "1.0.0", "dependencies": {} },
+                    "2.0.0": { "name": "multi", "version": "2.0.0", "dependencies": {} }
+                }
+            })))
+            .mount(&server)
+            .await;
+        for ver in ["1.2.0", "2.1.0"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/multi/{ver}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": "multi",
+                    "version": ver,
+                    "dependencies": {}
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/consumer-a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "consumer-a",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "consumer-a",
+                        "version": "1.0.0",
+                        "dependencies": { "multi": "^1.0.0" }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/consumer-b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "consumer-b",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "consumer-b",
+                        "version": "1.0.0",
+                        "dependencies": { "multi": "^2.0.0" }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("multi"),
+            vec![
+                NpmVersion::parse("2.1.0").unwrap(),
+                NpmVersion::parse("1.2.0").unwrap(),
+            ],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+            .with_enforced_locked_versions(true);
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            &format!("registry={}/\n", server.uri()),
+            "test",
+            &|_| None,
+        );
+        let route_table = RouteTable::new(RouteMode::Direct, npmrc).unwrap();
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([
+                ("consumer-a".to_string(), "1.0.0".to_string()),
+                ("consumer-b".to_string(), "1.0.0".to_string()),
+            ]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            policy,
+        )
+        .await
+        .expect("both locked majors must be recovered via per-version exact fallback");
+
+        let mut multi_versions: Vec<String> = resolved
+            .packages
+            .iter()
+            .filter(|p| p.package.canonical_name() == "multi")
+            .map(|p| p.version.to_string())
+            .collect();
+        multi_versions.sort();
+        assert_eq!(multi_versions, vec!["1.2.0", "2.1.0"]);
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn enforced_locked_peer_missing_from_registry_fails_without_downgrade() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/plugin"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "plugin",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "plugin",
+                        "version": "1.0.0",
+                        "peerDependencies": { "host-peer": "^1.0.0" }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/host-peer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "host-peer",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": { "name": "host-peer", "version": "1.0.0", "dependencies": {} }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/host-peer/1.2.0"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("host-peer"),
+            vec![NpmVersion::parse("1.2.0").unwrap()],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+            .with_enforced_locked_versions(true);
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            &format!("registry={}/\n", server.uri()),
+            "test",
+            &|_| None,
+        );
+        let route_table = RouteTable::new(RouteMode::Direct, npmrc).unwrap();
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+
+        let err = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([("plugin".to_string(), "1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            true,
+            true,
+            policy,
+        )
+        .await
+        .err()
+        .expect("unavailable locked peer version must fail instead of downgrading to 1.0.0")
+        .to_string();
+        assert!(
+            err.contains("locked version 1.2.0") && err.contains("host-peer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
     async fn preferred_locked_exact_picks_lowest_preferred_version_under_lowest_direct() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -6649,6 +7044,443 @@ mod metadata_timeline_bound_tests {
             .map(|pkg| pkg.version.to_string())
             .collect();
         assert_eq!(versions, vec!["1.0.0".to_string()]);
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn default_mode_lagging_peer_listing_recovers_locked_peer_via_exact_endpoint() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/plugin"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "plugin",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "plugin",
+                        "version": "1.0.0",
+                        "peerDependencies": { "host-peer": "^1.0.0" }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/host-peer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "host-peer",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": { "name": "host-peer", "version": "1.0.0", "dependencies": {} }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/host-peer/1.2.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "host-peer",
+                "version": "1.2.0",
+                "dependencies": {},
+                "dist": {
+                    "tarball": format!("{}/host-peer/-/host-peer-1.2.0.tgz", server.uri()),
+                    "integrity": "sha512-peer120"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("host-peer"),
+            vec![NpmVersion::parse("1.2.0").unwrap()],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+            .with_enforced_locked_versions(true);
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            &format!("registry={}/\n", server.uri()),
+            "test",
+            &|_| None,
+        );
+        let route_table = RouteTable::new(RouteMode::Direct, npmrc).unwrap();
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([("plugin".to_string(), "1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            true,
+            true,
+            policy,
+        )
+        .await
+        .expect("default-mode lagging peer listing must recover locked 1.2.0 via exact endpoint");
+
+        let peer_versions: Vec<String> = resolved
+            .packages
+            .iter()
+            .filter(|p| p.package.canonical_name() == "host-peer")
+            .map(|p| p.version.to_string())
+            .collect();
+        assert_eq!(peer_versions, vec!["1.2.0"]);
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn lowest_direct_lagging_listing_recovers_lowest_locked_version() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "pkg",
+                "dist-tags": { "latest": "1.2.0" },
+                "versions": {
+                    "1.2.0": { "name": "pkg", "version": "1.2.0", "dependencies": {} }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/pkg/1.0.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "pkg",
+                "version": "1.0.0",
+                "dependencies": {},
+                "dist": {
+                    "tarball": format!("{}/pkg/-/pkg-1.0.0.tgz", server.uri()),
+                    "integrity": "sha512-lowest100"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("pkg"),
+            vec![
+                NpmVersion::parse("1.2.0").unwrap(),
+                NpmVersion::parse("1.0.0").unwrap(),
+            ],
+        );
+        let policy = ResolverPolicy::default()
+            .with_resolution_mode(crate::ResolutionMode::LowestDirect)
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+            .with_enforced_locked_versions(true);
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            &format!("registry={}/\n", server.uri()),
+            "test",
+            &|_| None,
+        );
+        let route_table = RouteTable::new(RouteMode::Direct, npmrc).unwrap();
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([("pkg".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            policy,
+        )
+        .await
+        .expect("lowest-direct lagging listing must recover locked 1.0.0 via exact endpoint");
+
+        let versions: Vec<String> = resolved
+            .packages
+            .iter()
+            .filter(|p| p.package.canonical_name() == "pkg")
+            .map(|p| p.version.to_string())
+            .collect();
+        assert_eq!(versions, vec!["1.0.0"]);
+        server.verify().await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn exact_locked_version_http_403_propagates_auth_error_instead_of_missing_locked() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/private-pkg"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "private-pkg",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": { "name": "private-pkg", "version": "1.0.0", "dependencies": {} }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/private-pkg/1.1.0"))
+            .respond_with(ResponseTemplate::new(403).set_body_string("forbidden"))
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("private-pkg"),
+            vec![NpmVersion::parse("1.1.0").unwrap()],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+            .with_enforced_locked_versions(true);
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            &format!("registry={}/\n", server.uri()),
+            "test",
+            &|_| None,
+        );
+        let route_table = RouteTable::new(RouteMode::Direct, npmrc).unwrap();
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+
+        let err = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            HashMap::from([("private-pkg".to_string(), "^1.0.0".to_string())]),
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            policy,
+        )
+        .await
+        .err()
+        .expect("HTTP 403 on exact endpoint must fail")
+        .to_string();
+        assert!(
+            !err.contains("refusing to silently downgrade"),
+            "HTTP 403 must not be misclassified as MissingLockedVersion: {err}"
+        );
+        assert!(
+            err.contains("403") || err.to_ascii_lowercase().contains("forbidden"),
+            "error should surface HTTP 403 status: {err}"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn exact_locked_version_persistent_403_is_bounded_across_multiple_optional_edges() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct Counting403 {
+            hits: Arc<AtomicUsize>,
+            order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        }
+        impl Respond for Counting403 {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+                self.order.lock().unwrap().push("2.1.0");
+                ResponseTemplate::new(403).set_body_string("forbidden")
+            }
+        }
+
+        struct RecordingV3 {
+            body: serde_json::Value,
+            order: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        }
+        impl Respond for RecordingV3 {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                self.order.lock().unwrap().push("3.0.0");
+                ResponseTemplate::new(200).set_body_json(self.body.clone())
+            }
+        }
+
+        let server = MockServer::start().await;
+        let request_order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+        // Multiple optional consumers at depth 1 depend on `multi@^2.0.0` while
+        // `multi@^1.0.0` is at depth 0 (so `multi` is already in
+        // `refreshes.refreshed` when the `^2.0.0` optional edges are evaluated),
+        // and a deeper required chain `deep-a -> deep-b -> multi@^3.0.0` reaches
+        // `multi@^3.0.0` AFTER the persistent 403s on `multi@2.1.0`.
+        for idx in 1..=5 {
+            let name = format!("opt-consumer-{idx}");
+            Mock::given(method("GET"))
+                .and(path(format!("/{name}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "name": name,
+                    "dist-tags": { "latest": "1.0.0" },
+                    "versions": {
+                        "1.0.0": {
+                            "name": name,
+                            "version": "1.0.0",
+                            "optionalDependencies": { "multi": "^2.0.0" }
+                        }
+                    }
+                })))
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/deep-a"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "deep-a",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "deep-a",
+                        "version": "1.0.0",
+                        "dependencies": { "deep-b": "1.0.0" }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/deep-b"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "deep-b",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "deep-b",
+                        "version": "1.0.0",
+                        "dependencies": { "multi": "^3.0.0" }
+                    }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/multi"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "multi",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": { "name": "multi", "version": "1.0.0", "dependencies": {} }
+                }
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/multi/1.2.0"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "multi",
+                "version": "1.2.0",
+                "dependencies": {},
+                "dist": {
+                    "tarball": format!("{}/multi/-/multi-1.2.0.tgz", server.uri()),
+                    "integrity": "sha512-multi120"
+                }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let exact_210_hits = Arc::new(AtomicUsize::new(0));
+        Mock::given(method("GET"))
+            .and(path("/multi/2.1.0"))
+            .respond_with(Counting403 {
+                hits: Arc::clone(&exact_210_hits),
+                order: Arc::clone(&request_order),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/multi/3.0.0"))
+            .respond_with(RecordingV3 {
+                body: serde_json::json!({
+                    "name": "multi",
+                    "version": "3.0.0",
+                    "dependencies": {},
+                    "dist": {
+                        "tarball": format!("{}/multi/-/multi-3.0.0.tgz", server.uri()),
+                        "integrity": "sha512-multi300"
+                    }
+                }),
+                order: Arc::clone(&request_order),
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut preferred = crate::PreferredVersionMap::new();
+        preferred.insert(
+            CanonicalKey::npm("multi"),
+            vec![
+                NpmVersion::parse("3.0.0").unwrap(),
+                NpmVersion::parse("2.1.0").unwrap(),
+                NpmVersion::parse("1.2.0").unwrap(),
+            ],
+        );
+        let policy = ResolverPolicy::default()
+            .with_preferred_versions(Arc::new(crate::PreferredVersionSet::new(preferred)))
+            .with_enforced_locked_versions(true);
+        let npmrc = lpm_registry::NpmrcConfig::parse(
+            &format!("registry={}/\n", server.uri()),
+            "test",
+            &|_| None,
+        );
+        let route_table = RouteTable::new(RouteMode::Direct, npmrc).unwrap();
+        let client = Arc::new(RegistryClient::new().with_cache_dir(None));
+
+        let mut deps = HashMap::from([
+            ("multi".to_string(), "^1.0.0".to_string()),
+            ("deep-a".to_string(), "1.0.0".to_string()),
+        ]);
+        for idx in 1..=5 {
+            deps.insert(format!("opt-consumer-{idx}"), "1.0.0".to_string());
+        }
+        let resolved = resolve_greedy_fused_with_cache_options_and_policy(
+            client,
+            deps,
+            OverrideSet::empty(),
+            route_table,
+            4,
+            None,
+            Arc::new(dashmap::DashMap::new()),
+            false,
+            true,
+            policy,
+        )
+        .await
+        .expect("optional edges failing with 403 should skip cleanly without poisoning other locked majors");
+
+        let mut multi_versions: Vec<String> = resolved
+            .packages
+            .iter()
+            .filter(|p| p.package.canonical_name() == "multi")
+            .map(|p| p.version.to_string())
+            .collect();
+        multi_versions.sort();
+        assert_eq!(multi_versions, vec!["1.2.0", "3.0.0"]);
+        let hits = exact_210_hits.load(Ordering::SeqCst);
+        assert!(
+            hits <= 2,
+            "persistent 403 on exact locked version fallback must be bounded to MAX_REFRESH_ATTEMPTS_PER_PASS (<= 2), got {hits}"
+        );
+        let observed_order = request_order.lock().unwrap().clone();
+        let last_210 = observed_order
+            .iter()
+            .rposition(|v| *v == "2.1.0")
+            .expect("expected 2.1.0 exact fallback requests");
+        let first_300 = observed_order
+            .iter()
+            .position(|v| *v == "3.0.0")
+            .expect("expected 3.0.0 exact fallback request");
+        assert!(
+            last_210 < first_300,
+            "expected /multi/3.0.0 to run after /multi/2.1.0 403s, got order: {observed_order:?}"
+        );
         server.verify().await;
     }
 }

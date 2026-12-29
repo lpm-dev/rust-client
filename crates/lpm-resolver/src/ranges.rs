@@ -130,6 +130,24 @@ impl NpmRange {
         self.dist_tags.is_none() && self.parsed.is_any()
     }
 
+    /// Returns `true` when every version satisfying `self` is guaranteed to
+    /// satisfy `other`. Fails closed (`false`) for dist-tags or fallback ranges.
+    #[inline]
+    pub fn is_subset_of(&self, other: &Self) -> bool {
+        self.dist_tags.is_none()
+            && other.dist_tags.is_none()
+            && self.parsed.is_subset_of(&other.parsed)
+    }
+
+    /// Returns `true` when no version can satisfy both `self` and `other`.
+    /// Fails closed (`false`) for dist-tags or fallback ranges.
+    #[inline]
+    pub fn is_disjoint_from(&self, other: &Self) -> bool {
+        self.dist_tags.is_none()
+            && other.dist_tags.is_none()
+            && self.parsed.is_disjoint_from(&other.parsed)
+    }
+
     /// Check if a version satisfies this range.
     #[inline]
     pub fn satisfies(&self, version: &NpmVersion) -> bool {

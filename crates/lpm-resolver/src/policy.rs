@@ -330,6 +330,7 @@ pub struct ResolverPolicy {
     cached_metadata_reuse: bool,
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
     preferred_versions: Option<Arc<PreferredVersionSet>>,
+    enforce_locked_versions: bool,
     resolution_mode: ResolutionMode,
 }
 
@@ -355,6 +356,7 @@ impl Default for ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            enforce_locked_versions: false,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -391,7 +393,7 @@ impl ResolverPolicy {
             .as_deref()
             .map_or("", PreferredVersionSet::fingerprint);
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{kept_versions_key}",
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{kept_versions_key}",
             self.minimum_release_age_secs,
             self.release_age_strict,
             self.cutoff_unix,
@@ -405,6 +407,7 @@ impl ResolverPolicy {
             self.block_exotic_subdeps,
             package_extensions_key,
             preferred_versions_key,
+            self.enforce_locked_versions,
             self.resolution_mode.as_str(),
         )
     }
@@ -537,6 +540,7 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            enforce_locked_versions: false,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -653,6 +657,17 @@ impl ResolverPolicy {
         self
     }
 
+    #[must_use]
+    pub fn with_enforced_locked_versions(mut self, enforce: bool) -> Self {
+        self.enforce_locked_versions = enforce;
+        self
+    }
+
+    #[inline]
+    pub const fn enforces_locked_versions(&self) -> bool {
+        self.enforce_locked_versions
+    }
+
     #[inline]
     pub fn has_preferred_versions(&self) -> bool {
         self.preferred_versions.is_some()
@@ -698,6 +713,7 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            enforce_locked_versions: false,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -729,6 +745,7 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            enforce_locked_versions: false,
             resolution_mode: ResolutionMode::Highest,
         }
     }
@@ -760,6 +777,7 @@ impl ResolverPolicy {
             cached_metadata_reuse: true,
             package_extensions: None,
             preferred_versions: None,
+            enforce_locked_versions: false,
             resolution_mode: ResolutionMode::Highest,
         }
     }

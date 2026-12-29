@@ -1683,11 +1683,21 @@ fn latest_version_from_metadata(metadata: &lpm_registry::PackageMetadata) -> Opt
 #[derive(Default)]
 pub(crate) struct MissingRangeRefreshes {
     refreshed: AHashSet<CanonicalKey>,
+    /// Exact-version metadata merges already attempted for `(canonical, version)`,
+    /// tracked independently of packument refreshes so multiple locked majors
+    /// of one package each receive a bounded exact-version fallback.
+    exact_fallback_tried: AHashSet<(CanonicalKey, NpmVersion)>,
     documents_before: AHashMap<CanonicalKey, Arc<CachedPackageInfo>>,
-    /// Failed refreshes in the current pass, with how many were tried.
+    /// Failed full-packument refreshes in the current pass, with how many were tried.
     failed: AHashMap<CanonicalKey, (u8, ResolveError)>,
-    /// Failures from earlier passes, answered again instead of retried.
+    /// Failed full-packument refreshes from earlier passes, answered again instead of retried.
     replayed: AHashMap<CanonicalKey, ResolveError>,
+    /// Failed exact-version metadata fetches in the current pass, keyed by
+    /// `(canonical, version)` so a failure on one locked version never poisons
+    /// a different locked major of the same package.
+    exact_failed: AHashMap<(CanonicalKey, NpmVersion), (u8, ResolveError)>,
+    /// Failed exact-version metadata fetches from earlier passes, replayed instead of retried.
+    exact_replayed: AHashMap<(CanonicalKey, NpmVersion), ResolveError>,
     /// Refresh failures the current pass met that no earlier pass had.
     pub(crate) new_failures: usize,
 }
@@ -1703,6 +1713,11 @@ impl MissingRangeRefreshes {
             self.failed
                 .drain()
                 .map(|(canonical, (_, error))| (canonical, error)),
+        );
+        self.exact_replayed.extend(
+            self.exact_failed
+                .drain()
+                .map(|(key, (_, error))| (key, error)),
         );
         self.new_failures = 0;
     }
@@ -1728,59 +1743,127 @@ pub(super) async fn refresh_missing_range(
     // it, so another edge's refresh never changes this edge's version, in
     // whichever order the edges arrive.
     if let Some(before) = refreshes.documents_before.get(&edge.canonical)
-        && range_resolves_against(before, edge)
+        && range_resolves_against(before, edge, policy)
     {
         return Ok(Arc::clone(before));
     }
-    if !info.workspace_versions.is_empty()
-        || range_resolves_against(&info, edge)
-        || refreshes.refreshed.contains(&edge.canonical)
-    {
+    if !info.workspace_versions.is_empty() || range_resolves_against(&info, edge, policy) {
         return Ok(info);
     }
-    if let Some(error) = refreshes.replayed.get(&edge.canonical) {
-        return Err(error.clone());
-    }
-    if let Some((attempts, error)) = refreshes.failed.get(&edge.canonical)
-        && *attempts >= MAX_REFRESH_ATTEMPTS_PER_PASS
-    {
-        return Err(error.clone());
-    }
-    match revalidate_manifest(&edge.canonical, client, route_table, shared_cache, policy).await {
-        Ok(fresh) => {
-            refreshes.failed.remove(&edge.canonical);
-            refreshes.refreshed.insert(edge.canonical.clone());
-            refreshes
-                .documents_before
-                .insert(edge.canonical.clone(), info);
-            Ok(fresh)
+    let info = if refreshes.refreshed.contains(&edge.canonical) {
+        info
+    } else {
+        if let Some(error) = refreshes.replayed.get(&edge.canonical) {
+            return Err(error.clone());
         }
-        Err(error) => {
-            let entry = refreshes
-                .failed
-                .entry(edge.canonical.clone())
-                .or_insert_with(|| (0, error.clone()));
-            if entry.0 == 0 {
-                refreshes.new_failures += 1;
+        if let Some((attempts, error)) = refreshes.failed.get(&edge.canonical)
+            && *attempts >= MAX_REFRESH_ATTEMPTS_PER_PASS
+        {
+            return Err(error.clone());
+        }
+        match revalidate_manifest(&edge.canonical, client, route_table, shared_cache, policy).await
+        {
+            Ok(fresh) => {
+                refreshes.failed.remove(&edge.canonical);
+                refreshes.refreshed.insert(edge.canonical.clone());
+                refreshes
+                    .documents_before
+                    .insert(edge.canonical.clone(), info);
+                fresh
             }
-            entry.0 += 1;
-            entry.1 = error.clone();
-            Err(error)
+            Err(error) => {
+                let entry = refreshes
+                    .failed
+                    .entry(edge.canonical.clone())
+                    .or_insert_with(|| (0, error.clone()));
+                if entry.0 == 0 {
+                    refreshes.new_failures += 1;
+                }
+                entry.0 += 1;
+                entry.1 = error.clone();
+                return Err(error);
+            }
+        }
+    };
+    // If the refreshed packument listing still omits an enforced locked
+    // version (e.g. a lagging mirror listing), attempt a bounded exact-version
+    // document fetch keyed by `(canonical, version)` so persistent failures on
+    // one locked major never poison a different locked major of the same package.
+    if let Some(missing_ver) = super::version::missing_enforced_locked_version_for_direct(
+        &edge.canonical,
+        &info,
+        &edge.range,
+        policy,
+        edge.parent == 0,
+    ) {
+        let exact_key = (edge.canonical.clone(), missing_ver.clone());
+        if let Some(error) = refreshes.exact_replayed.get(&exact_key) {
+            return Err(error.clone());
+        }
+        if let Some((attempts, error)) = refreshes.exact_failed.get(&exact_key)
+            && *attempts >= MAX_REFRESH_ATTEMPTS_PER_PASS
+        {
+            return Err(error.clone());
+        }
+        if refreshes.exact_fallback_tried.insert(exact_key.clone()) {
+            match try_merge_exact_locked_version(
+                &edge.canonical,
+                missing_ver,
+                info,
+                client,
+                route_table,
+                shared_cache,
+                policy,
+            )
+            .await
+            {
+                Ok(merged) => {
+                    refreshes.exact_failed.remove(&exact_key);
+                    return Ok(merged);
+                }
+                Err(error) => {
+                    refreshes.exact_fallback_tried.remove(&exact_key);
+                    let entry = refreshes
+                        .exact_failed
+                        .entry(exact_key)
+                        .or_insert_with(|| (0, error.clone()));
+                    if entry.0 == 0 {
+                        refreshes.new_failures += 1;
+                    }
+                    entry.0 += 1;
+                    entry.1 = error.clone();
+                    return Err(error);
+                }
+            }
         }
     }
+    Ok(info)
 }
 
 /// Whether `edge`'s range finds a version in `info` without fetching it
 /// again. Dist-tags move without any version's age changing, so a tag never
 /// resolves against a document the release-age window kept past its registry
-/// lifetime.
-fn range_resolves_against(info: &CachedPackageInfo, edge: &Edge) -> bool {
+/// lifetime. Likewise, an enforced locked version absent from `info` requires
+/// revalidation so stale cache or mirror listings cannot trigger a silent
+/// downgrade.
+fn range_resolves_against(info: &CachedPackageInfo, edge: &Edge, policy: &ResolverPolicy) -> bool {
     if edge
         .range
         .exact_version_ref()
         .is_some_and(|version| info.is_version_refused(version))
     {
         return true;
+    }
+    if super::version::missing_enforced_locked_version_for_direct(
+        &edge.canonical,
+        info,
+        &edge.range,
+        policy,
+        edge.parent == 0,
+    )
+    .is_some()
+    {
+        return false;
     }
     let tag_on_expired_document =
         info.expired_within_release_age_window && edge.range.dist_tag().is_some();
@@ -1821,6 +1904,53 @@ async fn revalidate_manifest(
     .await
 }
 
+async fn try_merge_exact_locked_version(
+    canonical: &CanonicalKey,
+    missing_ver: &NpmVersion,
+    fresh: Arc<CachedPackageInfo>,
+    client: &RegistryClient,
+    route_table: &RouteTable,
+    shared_cache: &SharedCache,
+    policy: &ResolverPolicy,
+) -> Result<Arc<CachedPackageInfo>, ResolveError> {
+    let CanonicalKey::Npm { name } = canonical else {
+        return Ok(fresh);
+    };
+    let exact_meta = match client
+        .get_npm_version_metadata_routed(
+            name,
+            &missing_ver.to_string(),
+            route_table.route_for_package(name),
+        )
+        .await
+    {
+        Ok(meta) => meta,
+        Err(error) if error.is_not_found() => return Ok(fresh),
+        Err(error) => return Err(metadata_fetch_error(canonical, error)),
+    };
+    let mut exact_info = parse_owned_metadata_to_cache_info(exact_meta);
+    exact_info.versions_complete = false;
+    let recovered_snapshot = Arc::new(exact_info.clone());
+    exact_info.recovered_exact_manifests = Some(recovered_snapshot);
+    let merged = crate::provider::insert_or_merge_cached_package_info(
+        shared_cache,
+        canonical.clone(),
+        Arc::new(exact_info),
+    );
+    ensure_policy_metadata_for_cached_manifest_inner(
+        canonical,
+        merged,
+        client,
+        route_table,
+        shared_cache,
+        policy,
+        lpm_registry::timing::metadata_fetch_detail_enabled(),
+        None,
+        true,
+    )
+    .await
+}
+
 /// `fetched` as peer requirements on `canonical` can use it: a document the
 /// release-age window kept is fetched again when one of them names a
 /// dist-tag, since tags move without any version aging.
@@ -1831,6 +1961,7 @@ pub(super) async fn peer_manifest_with_current_tags(
     requirements_name_a_tag: bool,
     required_ranges: &[NpmRange],
     revalidated_peers: &parking_lot::Mutex<AHashSet<CanonicalKey>>,
+    peer_exact_fallback_tried: &parking_lot::Mutex<AHashSet<(CanonicalKey, NpmVersion)>>,
     client: &RegistryClient,
     route_table: &RouteTable,
     shared_cache: &SharedCache,
@@ -1842,6 +1973,45 @@ pub(super) async fn peer_manifest_with_current_tags(
     };
     if requirements_name_a_tag && info.expired_within_release_age_window {
         return revalidate_manifest(canonical, client, route_table, shared_cache, policy).await;
+    }
+    let has_missing_enforced_locked_peer = info.workspace_versions.is_empty()
+        && required_ranges.iter().any(|range| {
+            super::version::missing_enforced_locked_version(canonical, &info, range, policy)
+                .is_some()
+        });
+    if has_missing_enforced_locked_peer {
+        let mut base = if revalidated_peers.lock().insert(canonical.clone()) {
+            revalidate_manifest(canonical, client, route_table, shared_cache, policy).await?
+        } else {
+            info
+        };
+        let mut missing_versions: Vec<NpmVersion> = Vec::new();
+        for range in required_ranges {
+            if let Some(ver) =
+                super::version::missing_enforced_locked_version(canonical, &base, range, policy)
+                && !missing_versions.contains(ver)
+            {
+                missing_versions.push(ver.clone());
+            }
+        }
+        for still_missing in missing_versions {
+            if peer_exact_fallback_tried
+                .lock()
+                .insert((canonical.clone(), still_missing.clone()))
+            {
+                base = try_merge_exact_locked_version(
+                    canonical,
+                    &still_missing,
+                    base,
+                    client,
+                    route_table,
+                    shared_cache,
+                    policy,
+                )
+                .await?;
+            }
+        }
+        return Ok(base);
     }
     let missing_required_under_prefer_offline = client.prefer_offline()
         && info.workspace_versions.is_empty()

@@ -865,6 +865,34 @@ pub(super) async fn run_install_freshness_phase(
                             Some(input.project_dir),
                             &mut lockfile_deps,
                         )?;
+                        let has_any_overrides = [Some(input.package), workspace_root]
+                            .into_iter()
+                            .flatten()
+                            .any(|pkg| {
+                                !pkg.overrides.is_empty()
+                                    || !pkg.resolutions.is_empty()
+                                    || !pkg.pnpm_overrides_map().is_empty()
+                                    || pkg
+                                        .lpm
+                                        .as_ref()
+                                        .is_some_and(|lpm| !lpm.overrides.is_empty())
+                            });
+                        let freshness_overrides = if has_any_overrides {
+                            let mut catalog_buf = Vec::new();
+                            super::lockfile::prepare_override_resolution_state(
+                                super::lockfile::OverrideResolutionInput {
+                                    package: input.package,
+                                    workspace_root,
+                                    workspace: effective_workspace,
+                                    project_dir: Some(input.project_dir),
+                                    catalog_resolutions: &mut catalog_buf,
+                                },
+                            )
+                            .ok()
+                            .map(|state| state.override_set)
+                        } else {
+                            None
+                        };
                         try_lockfile_fast_path_with_optional_roots(TryLockfileFastPathInput {
                             lockfile_path: input.lockfile_path,
                             deps: &lockfile_deps,
@@ -875,6 +903,10 @@ pub(super) async fn run_install_freshness_phase(
                             client: input.client,
                             gate_stats: &gate_stats,
                             accept_unsafe_sources: false,
+                            allow_cold_unverified_empty_tarball: true,
+                            overrides: freshness_overrides.as_ref(),
+                            auto_install_peers: input.auto_install_peers,
+                            store_context: Some((input.lpm_root, input.store_version)),
                             linked_member_dirs: &|| std::sync::Arc::new(HashSet::new()),
                         })
                         .and_then(|fast| {
@@ -931,7 +963,28 @@ pub(super) async fn run_install_freshness_phase(
                     ambient_peer_installs,
                 );
                 if input.strict_integrity {
-                    enforce_registry_integrity_policy(&packages, true, input.json_output)?;
+                    for package in &packages {
+                        if package.integrity.is_none()
+                            && install_package_is_registry_source(package)
+                        {
+                            return Err(LpmError::InstallPolicy(format!(
+                                "--strict-integrity: {} has no integrity hash for {}@{}. \
+                                 Run `lpm install` without --strict-integrity to repair {}.",
+                                lpm_lockfile::LOCKFILE_NAME,
+                                package.name,
+                                package.version,
+                                lpm_lockfile::LOCKFILE_NAME,
+                            )));
+                        }
+                    }
+                } else if !input.frozen_lockfile
+                    && packages.iter().any(|package| {
+                        package.integrity.is_none() && install_package_is_registry_source(package)
+                    })
+                {
+                    // A mutable install must hydrate and repair missing lockfile
+                    // integrity hashes rather than short-circuiting as up to date.
+                    return Ok(None);
                 }
                 if input.block_exotic_subdeps
                     && super::lockfile::packages_have_non_direct_exotic_candidate(&packages)?

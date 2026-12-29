@@ -91,7 +91,7 @@ pub(super) fn valid_latest(name: &str, manifest: &VersionMetadata) -> bool {
             .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
     });
     let valid_integrity = match dist.integrity.as_deref() {
-        Some(value) => lpm_common::Integrity::parse(value).is_ok(),
+        Some(value) => lpm_common::Sri::parse(value).is_ok(),
         None => dist.shasum.as_deref().is_some_and(|value| {
             value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
         }),

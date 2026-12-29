@@ -51,6 +51,15 @@ pub fn compute_sri_hash_sha256(data: &[u8]) -> String {
     format!("sha256-{b64}")
 }
 
+/// Compute a sha384 SRI for tarball data.
+pub fn compute_sri_hash_sha384(data: &[u8]) -> String {
+    use base64::Engine;
+    use sha2::{Digest, Sha384};
+    let hash = Sha384::digest(data);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(hash);
+    format!("sha384-{b64}")
+}
+
 /// Compute a sha1 SRI for tarball data. npm's legacy `dist.shasum`
 /// field is a hex SHA-1 digest; converting it to SRI lets the same
 /// verifier cover old registry metadata without falling back to
@@ -82,17 +91,14 @@ pub fn read_recorded_source_integrity(store_dir: &Path) -> Option<String> {
     )
     .ok()?;
     let sri = text.trim();
-    lpm_common::integrity::Integrity::parse(sri).ok()?;
+    lpm_common::Sri::parse(sri).ok()?;
     Some(sri.to_owned())
 }
 
 fn integrity_alias_path(store_root: &Path, stored: &str, sri: &str) -> Option<std::path::PathBuf> {
-    use lpm_common::integrity::{HashAlgorithm, Integrity};
-    let suffix = match Integrity::parse(sri).ok()?.algorithm {
-        HashAlgorithm::Sha1 => "sha1",
-        HashAlgorithm::Sha256 => "sha256",
-        HashAlgorithm::Sha512 => "sha512",
-    };
+    use lpm_common::Sri;
+    let parsed = Sri::parse(sri).ok()?;
+    let suffix = parsed.strongest_algorithm().as_str();
     let mut path = store_root.join("integrity-aliases-v1");
     path.push(format!(
         "{}.{suffix}",
@@ -102,14 +108,17 @@ fn integrity_alias_path(store_root: &Path, stored: &str, sri: &str) -> Option<st
 }
 
 /// How much a recorded integrity proves: a SHA-1 match is weaker evidence
-/// of the same bytes than a SHA-256 or SHA-512 one.
+/// of the same bytes than a SHA-256, SHA-384, or SHA-512 one.
 pub(crate) fn integrity_strength(sri: &str) -> Option<u8> {
-    use lpm_common::integrity::{HashAlgorithm, Integrity};
-    Some(match Integrity::parse(sri).ok()?.algorithm {
-        HashAlgorithm::Sha1 => 1,
-        HashAlgorithm::Sha256 => 2,
-        HashAlgorithm::Sha512 => 3,
-    })
+    use lpm_common::integrity::HashAlgorithm;
+    Some(
+        match lpm_common::Sri::parse(sri).ok()?.strongest_algorithm() {
+            HashAlgorithm::Sha1 => 1,
+            HashAlgorithm::Sha256 => 2,
+            HashAlgorithm::Sha384 => 3,
+            HashAlgorithm::Sha512 => 4,
+        },
+    )
 }
 
 /// Whether the entry at `store_dir` is recorded as the archive `sri` names:

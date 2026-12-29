@@ -830,3 +830,3622 @@ async fn frozen_replay_from_npmrc_registry_reuses_cached_tarball_urls_without_re
         "frozen replay via .npmrc registry must reuse canonical locked tarball URLs without refetching packuments"
     );
 }
+
+#[derive(Clone)]
+struct SwappableBytes(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl wiremock::Respond for SwappableBytes {
+    fn respond(&self, _request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let bytes = self.0.lock().unwrap().clone();
+        wiremock::ResponseTemplate::new(200)
+            .set_body_bytes(bytes)
+            .insert_header("content-type", "application/octet-stream")
+    }
+}
+
+#[derive(Clone)]
+struct SwappableJson(std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>);
+
+impl wiremock::Respond for SwappableJson {
+    fn respond(&self, _request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        match self.0.lock().unwrap().clone() {
+            Some(body) => wiremock::ResponseTemplate::new(200).set_body_json(body),
+            None => wiremock::ResponseTemplate::new(404),
+        }
+    }
+}
+
+fn sha384_of(bytes: &[u8]) -> String {
+    Integrity::from_bytes(HashAlgorithm::Sha384, bytes).to_string()
+}
+
+fn evict_all_install_state(project: &TempProject) {
+    forget_install(project);
+    let store = project.store_dir();
+    if store.exists() {
+        std::fs::remove_dir_all(&store).unwrap();
+    }
+    let cache = project.home().join(".lpm/cache");
+    if cache.exists() {
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn locked_tarball_url_rejects_tampered_bytes_without_overwriting_lockfile() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let tarball_server = MockServer::start().await;
+    let good_tarball = support::mock_registry::make_tarball_with_files(
+        "remote-lib",
+        "1.0.0",
+        &[("payload.txt", b"trusted-bytes")],
+    );
+    let evil_tarball = support::mock_registry::make_tarball_with_files(
+        "remote-lib",
+        "1.0.0",
+        &[("payload.txt", b"tampered-bytes")],
+    );
+    let good_sri = compute_integrity(&good_tarball);
+    let served = std::sync::Arc::new(std::sync::Mutex::new(good_tarball));
+
+    Mock::given(method("GET"))
+        .and(path("/remote-lib-1.0.0.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&served)))
+        .mount(&tarball_server)
+        .await;
+
+    let tarball_url = format!("{}/remote-lib-1.0.0.tgz", tarball_server.uri());
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"remote-lib":"{tarball_url}"}}}}"#
+    ));
+
+    support::lpm(&project).args(INSTALL).assert().success();
+    let original_lockfile = project.read_file("lpm.lock");
+    assert!(original_lockfile.contains(&good_sri), "{original_lockfile}");
+    assert_eq!(
+        project.read_file("node_modules/remote-lib/payload.txt"),
+        "trusted-bytes"
+    );
+
+    // Swap served bytes at the same URL and clear local state.
+    *served.lock().unwrap() = evil_tarball;
+    evict_all_install_state(&project);
+
+    let mutable_out = support::lpm(&project)
+        .args(INSTALL)
+        .output()
+        .expect("run mutable install after tarball tamper");
+    assert!(
+        !mutable_out.status.success(),
+        "mutable install must reject tampered bytes for locked tarball URL:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&mutable_out.stdout),
+        String::from_utf8_lossy(&mutable_out.stderr)
+    );
+    assert_eq!(
+        project.read_file("lpm.lock"),
+        original_lockfile,
+        "failed install must not overwrite locked tarball hash"
+    );
+    assert!(!project.file_exists("node_modules/remote-lib/payload.txt"));
+
+    let ci_out = support::lpm(&project)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run lpm ci after tarball tamper");
+    assert!(
+        !ci_out.status.success(),
+        "lpm ci must reject tampered bytes for locked tarball URL"
+    );
+    assert_eq!(project.read_file("lpm.lock"), original_lockfile);
+}
+
+#[tokio::test]
+async fn tarball_url_dependency_installs_transitive_deps_and_replays_in_ci() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let registry = MockRegistry::start().await;
+    let helper_tarball = support::mock_registry::make_tarball_with_files(
+        "helper-dep",
+        "1.0.0",
+        &[("marker.txt", b"helper-ok")],
+    );
+    registry
+        .with_package("helper-dep", "1.0.0", &helper_tarball)
+        .await;
+
+    let tarball_server = MockServer::start().await;
+    let tar_pkg = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "tar-with-deps",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": {
+                "helper-dep": "^1.0.0"
+            }
+        }),
+        &[("marker.txt", b"tar-ok")],
+    );
+    Mock::given(method("GET"))
+        .and(path("/tar-with-deps-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tar_pkg)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&tarball_server)
+        .await;
+
+    let tarball_url = format!("{}/tar-with-deps-1.0.0.tgz", tarball_server.uri());
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"tar-with-deps":"{tarball_url}"}}}}"#
+    ));
+
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+
+    assert!(project.file_exists("node_modules/tar-with-deps/package.json"));
+    let helper_installed = |proj: &TempProject| {
+        if proj.file_exists("node_modules/helper-dep/package.json")
+            || proj.file_exists("node_modules/tar-with-deps/node_modules/helper-dep/package.json")
+        {
+            return true;
+        }
+        std::fs::canonicalize(proj.path().join("node_modules/tar-with-deps"))
+            .ok()
+            .and_then(|real| real.parent().map(|p| p.join("helper-dep/package.json")))
+            .is_some_and(|p| p.is_file())
+    };
+    assert!(
+        helper_installed(&project),
+        "transitive registry dependency declared inside tarball must be installed"
+    );
+    let lockfile = project.read_file("lpm.lock");
+    assert!(lockfile.contains("helper-dep"), "{lockfile}");
+
+    // Warm `lpm ci`
+    forget_install(&project);
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert!(project.file_exists("node_modules/tar-with-deps/package.json"));
+    assert!(helper_installed(&project));
+
+    // Cold `lpm ci` (empty store)
+    evict_all_install_state(&project);
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert!(project.file_exists("node_modules/tar-with-deps/package.json"));
+    assert!(helper_installed(&project));
+}
+
+#[tokio::test]
+async fn zero_dep_tarball_url_replays_in_ci_warm_and_cold() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let tarball_server = MockServer::start().await;
+    let solo_tarball = make_tarball("solo-tar", "1.0.0");
+    Mock::given(method("GET"))
+        .and(path("/solo-tar-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(solo_tarball)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&tarball_server)
+        .await;
+
+    let tarball_url = format!("{}/solo-tar-1.0.0.tgz", tarball_server.uri());
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"solo-tar":"{tarball_url}"}}}}"#
+    ));
+
+    support::lpm(&project).args(INSTALL).assert().success();
+    assert!(project.file_exists("node_modules/solo-tar/package.json"));
+
+    forget_install(&project);
+    support::lpm(&project)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert!(project.file_exists("node_modules/solo-tar/package.json"));
+
+    evict_all_install_state(&project);
+    support::lpm(&project)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert!(project.file_exists("node_modules/solo-tar/package.json"));
+}
+
+#[tokio::test]
+async fn stale_tarball_lockfile_row_missing_unbundled_deps_fails_frozen_replay() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let registry = MockRegistry::start().await;
+    registry
+        .with_package("helper-dep", "1.0.0", &make_tarball("helper-dep", "1.0.0"))
+        .await;
+
+    let tarball_server = MockServer::start().await;
+    let tar_pkg = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "tar-with-deps",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": {
+                "helper-dep": "^1.0.0"
+            }
+        }),
+        &[],
+    );
+    Mock::given(method("GET"))
+        .and(path("/tar-with-deps-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tar_pkg)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&tarball_server)
+        .await;
+
+    let tarball_url = format!("{}/tar-with-deps-1.0.0.tgz", tarball_server.uri());
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"tar-with-deps":"{tarball_url}"}}}}"#
+    ));
+
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+
+    // Simulate an older lockfile row where the tarball's unbundled dependencies were omitted.
+    let lockfile_path = project.path().join("lpm.lock");
+    let mut lockfile = lpm_lockfile::Lockfile::read_fast(&lockfile_path).unwrap();
+    lockfile.packages.retain(|p| p.name == "tar-with-deps");
+    for pkg in &mut lockfile.packages {
+        pkg.dependencies.clear();
+        pkg.dependency_targets.clear();
+    }
+    lockfile.write_all(&lockfile_path).unwrap();
+
+    // Warm frozen replay refuses broken row.
+    forget_install(&project);
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .failure();
+
+    // Cold frozen replay also refuses broken row after fetching the archive.
+    evict_all_install_state(&project);
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .failure();
+}
+
+#[tokio::test]
+async fn unreadable_or_newer_version_lockfile_fails_closed_without_overwriting() {
+    let registry = MockRegistry::start().await;
+    registry
+        .with_package("pinned", "1.0.0", &make_tarball("pinned", "1.0.0"))
+        .await;
+    registry
+        .with_package("extra", "1.0.0", &make_tarball("extra", "1.0.0"))
+        .await;
+
+    let cases = [
+        (
+            "newer-schema",
+            "[metadata]\nlockfile-version = 99\n\n[[package]]\nname = \"pinned\"\nversion = \"1.0.0\"\n",
+        ),
+        ("empty-file", ""),
+        ("corrupt-toml", "[[package\nname = \"broken\"\n"),
+        (
+            "truncated-toml",
+            "[metadata]\nlockfile-version = 17\n\n[[package]]\nname = \"pinned\"\nintegrity = \"sha512-",
+        ),
+    ];
+
+    for (label, contents) in cases {
+        let original_pkg_json =
+            r#"{"name":"consumer","version":"1.0.0","dependencies":{"pinned":"1.0.0"}}"#;
+        let project = TempProject::empty(original_pkg_json);
+        project.write_file("lpm.lock", contents);
+
+        for args in [
+            vec!["install", "--no-skills", "--no-security-summary"],
+            vec!["install", "--force", "--no-skills", "--no-security-summary"],
+            vec![
+                "install",
+                "--no-skills",
+                "--no-security-summary",
+                "extra@1.0.0",
+            ],
+        ] {
+            let output = lpm_with_registry(&project, &registry.url())
+                .args(&args)
+                .output()
+                .expect("run lpm install on broken lockfile");
+            assert!(
+                !output.status.success(),
+                "case {label} with {args:?} must fail closed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(
+                project.read_file("lpm.lock"),
+                contents,
+                "case {label} with {args:?} must leave lpm.lock untouched"
+            );
+            assert_eq!(
+                project.read_file("package.json"),
+                original_pkg_json,
+                "case {label} with {args:?} must leave package.json untouched"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn adding_a_package_rejects_tampered_bytes_for_unrelated_locked_package() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let registry = MockServer::start().await;
+    let alpha_good = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"original-alpha")],
+    );
+    let alpha_evil = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"tampered-alpha")],
+    );
+    let beta_tgz = make_tarball("beta", "1.0.0");
+
+    let alpha_good_sri = compute_integrity(&alpha_good);
+    let alpha_evil_sri = compute_integrity(&alpha_evil);
+    let beta_sri = compute_integrity(&beta_tgz);
+
+    let alpha_tarball_url = format!("{}/alpha/-/alpha-1.0.0.tgz", registry.uri());
+    let beta_tarball_url = format!("{}/beta/-/beta-1.0.0.tgz", registry.uri());
+
+    let make_meta = |name: &str, url: &str, sri: &str| {
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": name,
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": url,
+                        "integrity": sri
+                    }
+                }
+            }
+        })
+    };
+
+    let alpha_meta = std::sync::Arc::new(std::sync::Mutex::new(Some(make_meta(
+        "alpha",
+        &alpha_tarball_url,
+        &alpha_good_sri,
+    ))));
+    let alpha_bytes = std::sync::Arc::new(std::sync::Mutex::new(alpha_good));
+
+    Mock::given(method("GET"))
+        .and(path("/alpha"))
+        .respond_with(SwappableJson(std::sync::Arc::clone(&alpha_meta)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/alpha/-/alpha-1.0.0.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&alpha_bytes)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(make_meta(
+                "beta",
+                &beta_tarball_url,
+                &beta_sri,
+            )),
+        )
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta/-/beta-1.0.0.tgz"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_bytes(beta_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&registry)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"alpha":"1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry.uri()));
+
+    support::lpm(&project).args(INSTALL).assert().success();
+    let original_lockfile = project.read_file("lpm.lock");
+    assert!(original_lockfile.contains(&alpha_good_sri));
+
+    // Tamper alpha on the registry (both metadata hash and tarball bytes) and clear local state.
+    *alpha_meta.lock().unwrap() = Some(make_meta("alpha", &alpha_tarball_url, &alpha_evil_sri));
+    *alpha_bytes.lock().unwrap() = alpha_evil;
+    evict_all_install_state(&project);
+
+    let add_out = support::lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "beta@1.0.0",
+        ])
+        .output()
+        .expect("run lpm install beta@1.0.0");
+    assert!(
+        !add_out.status.success(),
+        "adding beta must refuse tampered bytes for locked alpha:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&add_out.stdout),
+        String::from_utf8_lossy(&add_out.stderr)
+    );
+    assert_eq!(
+        project.read_file("lpm.lock"),
+        original_lockfile,
+        "locked alpha hash must not be overwritten when adding an unrelated package"
+    );
+    assert!(!project.file_exists("node_modules/alpha/payload.txt"));
+}
+
+#[tokio::test]
+async fn adding_a_package_verifies_both_locked_sha1_and_registry_sha512() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let registry = MockServer::start().await;
+    let alpha_good = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"original-alpha")],
+    );
+    let alpha_evil = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"tampered-alpha")],
+    );
+    let beta_tgz = make_tarball("beta", "1.0.0");
+    let gamma_tgz = make_tarball("gamma", "1.0.0");
+
+    let alpha_good_sha1 = sha1_of(&alpha_good);
+    let alpha_good_sha512 = compute_integrity(&alpha_good);
+    let alpha_evil_sha512 = compute_integrity(&alpha_evil);
+
+    let make_meta = |name: &str, url: &str, sri: &str| {
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": name,
+                    "version": "1.0.0",
+                    "dist": { "tarball": url, "integrity": sri }
+                }
+            }
+        })
+    };
+
+    let alpha_url = format!("{}/alpha/-/alpha-1.0.0.tgz", registry.uri());
+    let alpha_meta = std::sync::Arc::new(std::sync::Mutex::new(Some(make_meta(
+        "alpha",
+        &alpha_url,
+        &alpha_good_sha512,
+    ))));
+    let alpha_bytes = std::sync::Arc::new(std::sync::Mutex::new(alpha_good));
+
+    Mock::given(method("GET"))
+        .and(path("/alpha"))
+        .respond_with(SwappableJson(std::sync::Arc::clone(&alpha_meta)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/alpha/-/alpha-1.0.0.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&alpha_bytes)))
+        .mount(&registry)
+        .await;
+    for (name, bytes) in [("beta", beta_tgz), ("gamma", gamma_tgz)] {
+        let url = format!("{}/{name}/-/{name}-1.0.0.tgz", registry.uri());
+        let sri = compute_integrity(&bytes);
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(make_meta(name, &url, &sri)),
+            )
+            .mount(&registry)
+            .await;
+        Mock::given(method("GET"))
+            .and(path(format!("/{name}/-/{name}-1.0.0.tgz")))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_bytes(bytes)
+                    .insert_header("content-type", "application/octet-stream"),
+            )
+            .mount(&registry)
+            .await;
+    }
+
+    let project = TempProject::empty(
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"alpha":"1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry.uri()));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Rewrite alpha's lockfile entry to SHA-1 only and clear local store.
+    let sha1_lock = project
+        .read_file("lpm.lock")
+        .replace(&alpha_good_sha512, &alpha_good_sha1);
+    assert!(sha1_lock.contains(&alpha_good_sha1));
+    project.write_file("lpm.lock", &sha1_lock);
+    evict_all_install_state(&project);
+
+    // Honest bytes: locked sha1 + registry sha512 both match, so adding beta succeeds.
+    support::lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "beta@1.0.0",
+        ])
+        .assert()
+        .success();
+
+    // Now lock alpha back to the original sha1, serve tampered bytes with matching evil sha512,
+    // and clear store: adding gamma MUST fail because the locked sha1 does not match evil bytes.
+    let downgraded = project
+        .read_file("lpm.lock")
+        .replace(&alpha_good_sha512, &alpha_good_sha1);
+    project.write_file("lpm.lock", &downgraded);
+    *alpha_meta.lock().unwrap() = Some(make_meta("alpha", &alpha_url, &alpha_evil_sha512));
+    *alpha_bytes.lock().unwrap() = alpha_evil;
+    evict_all_install_state(&project);
+
+    let out = support::lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "gamma@1.0.0",
+        ])
+        .output()
+        .expect("run lpm install gamma@1.0.0");
+    assert!(
+        !out.status.success(),
+        "locked sha1 must reject tampered bytes even when registry sha512 matches tampered archive:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn missing_lockfile_integrity_hydrates_before_download_and_repairs_mutable_lockfile() {
+    let registry = MockRegistry::start().await;
+    let tarball = make_tarball("pinned", "1.0.0");
+    let expected_sri = compute_integrity(&tarball);
+    registry.with_package("pinned", "1.0.0", &tarball).await;
+
+    let project = single_project();
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+
+    // Strip the integrity line from lpm.lock.
+    let without_integrity: String = project
+        .read_file("lpm.lock")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("integrity = "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    assert!(!without_integrity.contains("integrity = "));
+    project.write_file("lpm.lock", &without_integrity);
+    evict_all_install_state(&project);
+
+    // 1. --strict-integrity fails closed without modifying lpm.lock.
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .arg("--strict-integrity")
+        .assert()
+        .failure();
+    assert_eq!(project.read_file("lpm.lock"), without_integrity);
+
+    // 2. Frozen `lpm ci` hydrates & verifies in memory without mutating lpm.lock,
+    //    and emits an accurate warning.
+    let ci_out = lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .expect("run frozen ci with missing integrity");
+    assert!(
+        ci_out.status.success(),
+        "frozen ci should verify against hydrated registry metadata:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ci_out.stdout),
+        String::from_utf8_lossy(&ci_out.stderr)
+    );
+    assert_eq!(
+        project.read_file("lpm.lock"),
+        without_integrity,
+        "frozen install must never modify lpm.lock"
+    );
+    let combined_ci = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&ci_out.stdout),
+        String::from_utf8_lossy(&ci_out.stderr)
+    );
+    assert!(
+        combined_ci.contains("without modifying lpm.lock"),
+        "expected accurate frozen warning, got:\n{combined_ci}"
+    );
+
+    // 3. Mutable `lpm install` repairs lpm.lock and writes back the verified integrity.
+    evict_all_install_state(&project);
+    let repair_out = lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .output()
+        .expect("run mutable install to repair missing integrity");
+    assert!(
+        repair_out.status.success(),
+        "mutable install should repair missing integrity:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&repair_out.stdout),
+        String::from_utf8_lossy(&repair_out.stderr)
+    );
+    let repaired_lockfile = project.read_file("lpm.lock");
+    assert!(
+        repaired_lockfile.contains(&expected_sri),
+        "mutable install must write repaired integrity back to lpm.lock:\n{repaired_lockfile}"
+    );
+    let combined_repair = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&repair_out.stdout),
+        String::from_utf8_lossy(&repair_out.stderr)
+    );
+    assert!(
+        combined_repair.contains("Repaired missing integrity hash"),
+        "expected repair notice, got:\n{combined_repair}"
+    );
+}
+
+#[tokio::test]
+async fn missing_lockfile_integrity_rejects_tampered_tarball_even_with_valid_registry_signature() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let registry = MockRegistry::start().await;
+    let signer = RegistrySigningFixture::new();
+    registry.with_registry_signing_keys(&signer).await;
+    let good_tarball = support::mock_registry::make_tarball_with_files(
+        "pinned",
+        "1.0.0",
+        &[("payload.txt", b"signed-good")],
+    );
+    let evil_tarball = support::mock_registry::make_tarball_with_files(
+        "pinned",
+        "1.0.0",
+        &[("payload.txt", b"unsigned-evil")],
+    );
+    let good_sri = compute_integrity(&good_tarball);
+    let tarball_url = format!("{}/pinned/-/pinned-1.0.0.tgz", registry.url());
+    let served = std::sync::Arc::new(std::sync::Mutex::new(good_tarball));
+
+    Mock::given(method("GET"))
+        .and(path("/pinned"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "pinned",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "pinned",
+                    "version": "1.0.0",
+                    "dist": {
+                        "tarball": tarball_url,
+                        "integrity": good_sri,
+                        "signatures": [signer.signature_json("pinned", "1.0.0", &good_sri)]
+                    }
+                }
+            }
+        })))
+        .mount(registry.server())
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pinned/-/pinned-1.0.0.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&served)))
+        .mount(registry.server())
+        .await;
+
+    let project = single_project();
+    project.write_file(".npmrc", &format!("registry={}/\n", registry.url()));
+    let lpm_dir = project.home().join(".lpm");
+    std::fs::create_dir_all(&lpm_dir).unwrap();
+    std::fs::write(lpm_dir.join("config.toml"), "signatures = true\n").unwrap();
+
+    // Initial install produces a valid lockfile with honest bytes.
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Strip the integrity line from lpm.lock, swap the tarball endpoint to tampered bytes,
+    // and clear local state. Metadata and signature still certify `good_sri`.
+    let without_integrity: String = project
+        .read_file("lpm.lock")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("integrity = "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    project.write_file("lpm.lock", &without_integrity);
+    *served.lock().unwrap() = evil_tarball;
+    evict_all_install_state(&project);
+
+    for args in [
+        vec!["install", "--no-skills", "--no-security-summary"],
+        vec!["ci", "--no-skills", "--no-security-summary"],
+    ] {
+        let out = support::lpm(&project)
+            .args(&args)
+            .output()
+            .expect("run install with missing lockfile integrity and tampered tarball");
+        assert!(
+            !out.status.success(),
+            "{args:?} must hydrate registry integrity before download and reject tampered tarball:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!project.file_exists("node_modules/pinned/payload.txt"));
+    }
+}
+
+#[tokio::test]
+async fn sha384_and_multi_hash_sri_lockfile_pins_install_and_enforce_strongest_algorithm() {
+    let registry = MockRegistry::start().await;
+    let tarball = make_tarball("pinned", "1.0.0");
+    let sha512 = compute_integrity(&tarball);
+    let sha384 = sha384_of(&tarball);
+    let sha1 = sha1_of(&tarball);
+    let wrong_sha1 = sha1_of(b"different-archive");
+    registry.with_package("pinned", "1.0.0", &tarball).await;
+
+    let project = single_project();
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+    let base_lock = project.read_file("lpm.lock");
+
+    // 1. sha384 pin works cold and hits store warm.
+    project.write_file("lpm.lock", &base_lock.replace(&sha512, &sha384));
+    evict_all_install_state(&project);
+    let fetches_before = registry.tarball_request_count("pinned", "1.0.0").await;
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert_eq!(
+        registry.tarball_request_count("pinned", "1.0.0").await,
+        fetches_before + 1
+    );
+    forget_install(&project);
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert_eq!(
+        registry.tarball_request_count("pinned", "1.0.0").await,
+        fetches_before + 1,
+        "warm sha384 replay must hit checked-pins store"
+    );
+
+    // 2. Multi-hash W3C SRI with ?options verifies strongest algorithm only and hits store warm.
+    let multi_sri = format!("{wrong_sha1} {sha512}?ct=application/gzip");
+    project.write_file("lpm.lock", &base_lock.replace(&sha512, &multi_sri));
+    evict_all_install_state(&project);
+    let fetches_before = registry.tarball_request_count("pinned", "1.0.0").await;
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert_eq!(
+        registry.tarball_request_count("pinned", "1.0.0").await,
+        fetches_before + 1
+    );
+    forget_install(&project);
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    assert_eq!(
+        registry.tarball_request_count("pinned", "1.0.0").await,
+        fetches_before + 1,
+        "warm multi-hash SRI replay must hit checked-pins store"
+    );
+
+    // 3. Malformed supported algorithm token fails closed (never downgrades to sha1).
+    let malformed = format!("sha512-!!!not-base64!!! {sha1}");
+    project.write_file("lpm.lock", &base_lock.replace(&sha512, &malformed));
+    evict_all_install_state(&project);
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .failure();
+}
+
+#[tokio::test]
+async fn adding_a_package_revalidates_missing_locked_version_and_refuses_silent_downgrade() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let registry = MockServer::start().await;
+    let v100 = make_tarball("pinned", "1.0.0");
+    let v110 = make_tarball("pinned", "1.1.0");
+    let extra = make_tarball("extra", "1.0.0");
+
+    let v100_url = format!("{}/pinned/-/pinned-1.0.0.tgz", registry.uri());
+    let v110_url = format!("{}/pinned/-/pinned-1.1.0.tgz", registry.uri());
+    let extra_url = format!("{}/extra/-/extra-1.0.0.tgz", registry.uri());
+
+    let v100_doc = serde_json::json!({
+        "name": "pinned",
+        "version": "1.0.0",
+        "dist": { "tarball": v100_url, "integrity": compute_integrity(&v100) }
+    });
+    let v110_doc = serde_json::json!({
+        "name": "pinned",
+        "version": "1.1.0",
+        "dist": { "tarball": v110_url, "integrity": compute_integrity(&v110) }
+    });
+    let full_packument = serde_json::json!({
+        "name": "pinned",
+        "dist-tags": { "latest": "1.1.0" },
+        "versions": { "1.0.0": v100_doc, "1.1.0": v110_doc }
+    });
+    let lagging_packument = serde_json::json!({
+        "name": "pinned",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": v100_doc }
+    });
+
+    let packument_state = std::sync::Arc::new(std::sync::Mutex::new(Some(full_packument.clone())));
+    let exact_state = std::sync::Arc::new(std::sync::Mutex::new(Some(v110_doc.clone())));
+
+    Mock::given(method("GET"))
+        .and(path("/pinned"))
+        .respond_with(SwappableJson(std::sync::Arc::clone(&packument_state)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pinned/1.1.0"))
+        .respond_with(SwappableJson(std::sync::Arc::clone(&exact_state)))
+        .mount(&registry)
+        .await;
+    for (p, bytes) in [
+        ("/pinned/-/pinned-1.0.0.tgz", v100),
+        ("/pinned/-/pinned-1.1.0.tgz", v110),
+        ("/extra/-/extra-1.0.0.tgz", extra.clone()),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_bytes(bytes)
+                    .insert_header("content-type", "application/octet-stream"),
+            )
+            .mount(&registry)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/extra"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "extra",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "extra",
+                        "version": "1.0.0",
+                        "dependencies": { "pinned": "^1.0.0" },
+                        "dist": { "tarball": extra_url, "integrity": compute_integrity(&extra) }
+                    }
+                }
+            })),
+        )
+        .mount(&registry)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"pinned":"^1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry.uri()));
+
+    // Initial install locks pinned@1.1.0.
+    support::lpm(&project).args(INSTALL).assert().success();
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("version = \"1.1.0\"")
+    );
+
+    // Scenario A: mirror packument lags (only lists 1.0.0), but exact endpoint `/pinned/1.1.0` works.
+    *packument_state.lock().unwrap() = Some(lagging_packument);
+    let cache = project.home().join(".lpm/cache");
+    if cache.exists() {
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+    support::lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "extra@1.0.0",
+        ])
+        .assert()
+        .success();
+    let lock_after_exact = project.read_file("lpm.lock");
+    assert!(
+        lock_after_exact.contains("version = \"1.1.0\""),
+        "exact-version fallback must keep locked pinned@1.1.0 instead of downgrading:\n{lock_after_exact}"
+    );
+    assert!(
+        !lock_after_exact.contains("name = \"pinned\"\nversion = \"1.0.0\""),
+        "must not downgrade pinned to 1.0.0:\n{lock_after_exact}"
+    );
+
+    // Scenario B: exact endpoint also returns 404 (1.1.0 truly unavailable on mirror).
+    // Adding another package must fail closed instead of silently downgrading to 1.0.0.
+    *exact_state.lock().unwrap() = None;
+    let extra2 = make_tarball("extra-two", "1.0.0");
+    let extra2_url = format!("{}/extra-two/-/extra-two-1.0.0.tgz", registry.uri());
+    Mock::given(method("GET"))
+        .and(path("/extra-two"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "extra-two",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "extra-two",
+                        "version": "1.0.0",
+                        "dependencies": { "pinned": "^1.0.0" },
+                        "dist": { "tarball": extra2_url, "integrity": compute_integrity(&extra2) }
+                    }
+                }
+            })),
+        )
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/extra-two/-/extra-two-1.0.0.tgz"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_bytes(extra2)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&registry)
+        .await;
+    if cache.exists() {
+        std::fs::remove_dir_all(&cache).unwrap();
+    }
+
+    let fail_out = support::lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "extra-two@1.0.0",
+        ])
+        .output()
+        .expect("run install when locked version is unavailable");
+    assert!(
+        !fail_out.status.success(),
+        "must fail closed instead of silently downgrading locked pinned@1.1.0:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&fail_out.stdout),
+        String::from_utf8_lossy(&fail_out.stderr)
+    );
+    assert_eq!(
+        project.read_file("lpm.lock"),
+        lock_after_exact,
+        "failed install must preserve existing lpm.lock"
+    );
+}
+
+#[tokio::test]
+async fn updated_manifest_tarball_fragment_overrides_stale_lockfile_pin() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    let old_tgz = support::mock_registry::make_tarball_with_files(
+        "mut-lib",
+        "1.0.0",
+        &[("payload.txt", b"version-old")],
+    );
+    let new_tgz = support::mock_registry::make_tarball_with_files(
+        "mut-lib",
+        "1.0.0",
+        &[("payload.txt", b"version-new")],
+    );
+    let old_sri = compute_integrity(&old_tgz);
+    let new_sri = compute_integrity(&new_tgz);
+    let served = std::sync::Arc::new(std::sync::Mutex::new(old_tgz));
+
+    Mock::given(method("GET"))
+        .and(path("/mut.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&served)))
+        .mount(&server)
+        .await;
+
+    let base_url = format!("{}/mut.tgz", server.uri());
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"mut-lib":"{base_url}#{old_sri}"}}}}"#
+    ));
+    support::lpm(&project).args(INSTALL).assert().success();
+    assert_eq!(
+        project.read_file("node_modules/mut-lib/payload.txt"),
+        "version-old"
+    );
+
+    // Update the tarball bytes AND explicitly update the manifest `#sha512-...` fragment.
+    *served.lock().unwrap() = new_tgz;
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"mut-lib":"{base_url}#{new_sri}"}}}}"#
+        ),
+    );
+    support::lpm(&project).args(INSTALL).assert().success();
+    assert_eq!(
+        project.read_file("node_modules/mut-lib/payload.txt"),
+        "version-new"
+    );
+    assert!(project.read_file("lpm.lock").contains(&new_sri));
+}
+
+#[tokio::test]
+async fn non_sha512_tarball_url_fragments_replay_in_ci_warm_and_cold() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tgz = make_tarball("frag-lib", "1.0.0");
+    let sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, &tgz).to_string();
+    let sha384 = sha384_of(&tgz);
+
+    Mock::given(method("GET"))
+        .and(path("/frag-lib.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let base_url = format!("{}/frag-lib.tgz", server.uri());
+    for frag in [sha256, sha384] {
+        let project = TempProject::empty(&format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"frag-lib":"{base_url}#{frag}"}}}}"#
+        ));
+        support::lpm(&project).args(INSTALL).assert().success();
+        let reqs_after_install = server.received_requests().await.unwrap().len();
+
+        // Warm `lpm ci` should reuse the checked pin without re-downloading.
+        forget_install(&project);
+        support::lpm(&project)
+            .args(["ci", "--no-skills", "--no-security-summary"])
+            .assert()
+            .success();
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            reqs_after_install,
+            "warm ci with #{frag} must hit checked-pins store without re-downloading"
+        );
+
+        // Cold `lpm ci` downloads and verifies both declared fragment and locked sha512.
+        evict_all_install_state(&project);
+        support::lpm(&project)
+            .args(["ci", "--no-skills", "--no-security-summary"])
+            .assert()
+            .success();
+        assert!(project.file_exists("node_modules/frag-lib/package.json"));
+    }
+}
+
+#[tokio::test]
+async fn mutable_install_repairs_legacy_empty_deps_remote_tarball_without_frozen_error() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let registry = MockRegistry::start().await;
+    registry
+        .with_package("helper-dep", "1.0.0", &make_tarball("helper-dep", "1.0.0"))
+        .await;
+
+    let server = MockServer::start().await;
+    let tar_pkg = support::mock_registry::make_tarball_from_pkg_json(
+        serde_json::json!({
+            "name": "tar-with-deps",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dependencies": { "helper-dep": "^1.0.0" }
+        }),
+        &[],
+    );
+    Mock::given(method("GET"))
+        .and(path("/tar-with-deps-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tar_pkg)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let tarball_url = format!("{}/tar-with-deps-1.0.0.tgz", server.uri());
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"tar-with-deps":"{tarball_url}"}}}}"#
+    ));
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+
+    // Strip dependencies from the lockfile row and clear local store (cold mutable install).
+    let lockfile_path = project.path().join("lpm.lock");
+    let mut lockfile = lpm_lockfile::Lockfile::read_fast(&lockfile_path).unwrap();
+    lockfile.packages.retain(|p| p.name == "tar-with-deps");
+    for pkg in &mut lockfile.packages {
+        pkg.dependencies.clear();
+        pkg.dependency_targets.clear();
+    }
+    lockfile.write_all(&lockfile_path).unwrap();
+    evict_all_install_state(&project);
+
+    // Cold mutable `lpm install` must transparently re-resolve and repair lpm.lock.
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+    assert!(project.read_file("lpm.lock").contains("helper-dep"));
+}
+
+#[tokio::test]
+async fn mutable_repair_preserves_signed_non_sha512_integrity_for_ci_signatures() {
+    let registry = MockRegistry::start().await;
+    let signer = RegistrySigningFixture::new();
+    registry.with_registry_signing_keys(&signer).await;
+
+    let tarball = make_tarball("pinned", "1.0.0");
+    let published_sha384 = sha384_of(&tarball);
+    let mut metadata = registry.package_metadata("pinned", "1.0.0", &tarball);
+    metadata["versions"]["1.0.0"]["dist"]["integrity"] = serde_json::json!(published_sha384);
+    metadata["versions"]["1.0.0"]["dist"]["signatures"] =
+        serde_json::json!([signer.signature_json("pinned", "1.0.0", &published_sha384)]);
+    registry
+        .with_package_metadata("pinned", "1.0.0", &tarball, metadata.clone())
+        .await;
+    registry.with_batch_metadata(vec![metadata]).await;
+
+    let project = single_project();
+    let lpm_dir = project.home().join(".lpm");
+    std::fs::create_dir_all(&lpm_dir).unwrap();
+    std::fs::write(lpm_dir.join("config.toml"), "signatures = true\n").unwrap();
+
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+
+    // Strip integrity while keeping `node_modules` intact (tests up-to-date freshness bypass too!).
+    let without_integrity: String = project
+        .read_file("lpm.lock")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("integrity = "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    project.write_file("lpm.lock", &without_integrity);
+
+    // Mutable install must NOT short-circuit as "Up to date"; it must repair lpm.lock
+    // and preserve the exact signed sha384 string rather than overwriting with sha512.
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+    let repaired = project.read_file("lpm.lock");
+    assert!(
+        repaired.contains(&published_sha384),
+        "mutable repair must preserve exact signed integrity string:\n{repaired}"
+    );
+
+    // Signature-enforced `lpm ci` must succeed against the repaired lockfile.
+    forget_install(&project);
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+}
+
+#[tokio::test]
+async fn multi_hash_sri_smuggling_on_add_is_rejected_against_locked_pin() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let registry = MockServer::start().await;
+    let alpha_good = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"legit-alpha")],
+    );
+    let alpha_evil = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"smuggled-evil")],
+    );
+    let beta_tgz = make_tarball("beta", "1.0.0");
+
+    let alpha_good_sha1 = sha1_of(&alpha_good);
+    let alpha_good_sha512 = compute_integrity(&alpha_good);
+    let alpha_evil_sha512 = compute_integrity(&alpha_evil);
+    let smuggled_sri = format!("{alpha_good_sha1} {alpha_evil_sha512}");
+
+    let make_meta = |name: &str, url: &str, sri: &str| {
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": name,
+                    "version": "1.0.0",
+                    "dist": { "tarball": url, "integrity": sri }
+                }
+            }
+        })
+    };
+
+    let alpha_url = format!("{}/alpha/-/alpha-1.0.0.tgz", registry.uri());
+    let alpha_meta = std::sync::Arc::new(std::sync::Mutex::new(Some(make_meta(
+        "alpha",
+        &alpha_url,
+        &alpha_good_sha512,
+    ))));
+    let alpha_bytes = std::sync::Arc::new(std::sync::Mutex::new(alpha_good));
+
+    Mock::given(method("GET"))
+        .and(path("/alpha"))
+        .respond_with(SwappableJson(std::sync::Arc::clone(&alpha_meta)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/alpha/-/alpha-1.0.0.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&alpha_bytes)))
+        .mount(&registry)
+        .await;
+    let beta_url = format!("{}/beta/-/beta-1.0.0.tgz", registry.uri());
+    Mock::given(method("GET"))
+        .and(path("/beta"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(make_meta(
+                "beta",
+                &beta_url,
+                &compute_integrity(&beta_tgz),
+            )),
+        )
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta/-/beta-1.0.0.tgz"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_bytes(beta_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&registry)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"alpha":"1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry.uri()));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Lock alpha by sha1-LEGIT, then have registry serve evil bytes with
+    // `integrity: "sha1-LEGIT sha512-EVIL"` (multi-hash SRI smuggling).
+    let sha1_lock = project
+        .read_file("lpm.lock")
+        .replace(&alpha_good_sha512, &alpha_good_sha1);
+    project.write_file("lpm.lock", &sha1_lock);
+    *alpha_meta.lock().unwrap() = Some(make_meta("alpha", &alpha_url, &smuggled_sri));
+    *alpha_bytes.lock().unwrap() = alpha_evil;
+    evict_all_install_state(&project);
+
+    let out = support::lpm(&project)
+        .args([
+            "install",
+            "--no-skills",
+            "--no-security-summary",
+            "beta@1.0.0",
+        ])
+        .output()
+        .expect("run install with smuggled multi-hash SRI");
+    assert!(
+        !out.status.success(),
+        "smuggled `sha1-LEGIT sha512-EVIL` must be rejected against locked sha1:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!project.file_exists("node_modules/alpha/payload.txt"));
+}
+
+fn make_tarball_with_manifest(pkg_json: serde_json::Value) -> Vec<u8> {
+    let manifest = serde_json::to_vec(&pkg_json).unwrap();
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(manifest.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "package/package.json", manifest.as_slice())
+        .unwrap();
+    let raw_tar = builder.into_inner().unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    std::io::Write::write_all(&mut gz, &raw_tar).unwrap();
+    gz.finish().unwrap()
+}
+
+#[tokio::test]
+async fn warm_cache_prod_omit_and_junk_signatures_cannot_widen_or_downgrade_lockfile_pins() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let registry = MockServer::start().await;
+    let alpha_legit = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"legit-alpha")],
+    );
+    let alpha_evil = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"evil-alpha")],
+    );
+    let dev_legit = support::mock_registry::make_tarball_with_files(
+        "dev-tool",
+        "1.0.0",
+        &[("payload.txt", b"legit-dev")],
+    );
+    let beta_tgz = make_tarball("beta", "1.0.0");
+
+    let alpha_legit_512 = compute_integrity(&alpha_legit);
+    let alpha_evil_512 = compute_integrity(&alpha_evil);
+    let dev_legit_512 = compute_integrity(&dev_legit);
+    let dev_legit_sha1 = sha1_of(&dev_legit);
+    let alpha_legit_sha1 = sha1_of(&alpha_legit);
+
+    let alpha_url = format!("{}/alpha/-/alpha-1.0.0.tgz", registry.uri());
+    let dev_url = format!("{}/dev-tool/-/dev-tool-1.0.0.tgz", registry.uri());
+    let beta_url = format!("{}/beta/-/beta-1.0.0.tgz", registry.uri());
+
+    let make_meta = |name: &str, url: &str, sri: &str, with_junk_sig: bool| {
+        let mut dist = serde_json::json!({ "tarball": url, "integrity": sri });
+        if with_junk_sig {
+            dist["signatures"] = serde_json::json!([
+                { "keyid": "SHA256:junk-unverified", "sig": "AAAA" }
+            ]);
+        }
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": { "name": name, "version": "1.0.0", "dist": dist }
+            }
+        })
+    };
+
+    let alpha_meta = std::sync::Arc::new(std::sync::Mutex::new(Some(make_meta(
+        "alpha",
+        &alpha_url,
+        &alpha_legit_512,
+        false,
+    ))));
+    let alpha_bytes = std::sync::Arc::new(std::sync::Mutex::new(alpha_legit));
+    let dev_meta = std::sync::Arc::new(std::sync::Mutex::new(Some(make_meta(
+        "dev-tool",
+        &dev_url,
+        &dev_legit_512,
+        false,
+    ))));
+
+    Mock::given(method("GET"))
+        .and(path("/alpha"))
+        .respond_with(SwappableJson(std::sync::Arc::clone(&alpha_meta)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/alpha/-/alpha-1.0.0.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&alpha_bytes)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dev-tool"))
+        .respond_with(SwappableJson(std::sync::Arc::clone(&dev_meta)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/dev-tool/-/dev-tool-1.0.0.tgz"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_bytes(dev_legit)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(make_meta(
+                "beta",
+                &beta_url,
+                &compute_integrity(&beta_tgz),
+                false,
+            )),
+        )
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta/-/beta-1.0.0.tgz"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_bytes(beta_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&registry)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"alpha":"1.0.0"},"devDependencies":{"dev-tool":"1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", registry.uri()));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Mutate metadata:
+    // - alpha serves widened `sha512-EVIL sha512-LEGIT` + junk signature (signature verification off)
+    // - dev-tool (omitted under --prod) serves weaker `sha1-LEGIT` + junk signature
+    *alpha_meta.lock().unwrap() = Some(make_meta(
+        "alpha",
+        &alpha_url,
+        &format!("{alpha_evil_512} {alpha_legit_512}"),
+        true,
+    ));
+    *dev_meta.lock().unwrap() = Some(make_meta("dev-tool", &dev_url, &dev_legit_sha1, true));
+    // Trigger re-resolve on warm store under --prod by adding `beta`.
+    project.write_file(
+        "package.json",
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"alpha":"1.0.0","beta":"1.0.0"},"devDependencies":{"dev-tool":"1.0.0"}}"#,
+    );
+    support::lpm(&project)
+        .args(["install", "--prod", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+
+    let lockfile = project.read_file("lpm.lock");
+    assert!(
+        lockfile.contains(&alpha_legit_512) && !lockfile.contains(&alpha_evil_512),
+        "widened multi-hash with junk signature must NOT widen alpha in lpm.lock:\n{lockfile}"
+    );
+    assert!(
+        lockfile.contains(&dev_legit_512) && !lockfile.contains(&dev_legit_sha1),
+        "omitted devDep must keep recorded sha512 in lpm.lock:\n{lockfile}"
+    );
+
+    // Cold install serving EVIL bytes for alpha must fail because lpm.lock stayed strictly at LEGIT.
+    *alpha_bytes.lock().unwrap() = alpha_evil;
+    evict_all_install_state(&project);
+    let cold = support::lpm(&project)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        !cold.status.success(),
+        "cold install serving EVIL bytes must fail:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cold.stdout),
+        String::from_utf8_lossy(&cold.stderr)
+    );
+
+    // Weaker sha1 + junk signature with verification disabled must NOT downgrade locked sha512.
+    *alpha_meta.lock().unwrap() = Some(make_meta("alpha", &alpha_url, &alpha_legit_sha1, true));
+    *alpha_bytes.lock().unwrap() = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"legit-alpha")],
+    );
+    project.write_file(
+        "package.json",
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"alpha":"1.0.0"},"devDependencies":{"dev-tool":"1.0.0"}}"#,
+    );
+    support::lpm(&project).args(INSTALL).assert().success();
+    let lockfile_after = project.read_file("lpm.lock");
+    assert!(
+        lockfile_after.contains(&alpha_legit_512) && !lockfile_after.contains(&alpha_legit_sha1),
+        "junk signature with verification off must not downgrade sha512 to sha1:\n{lockfile_after}"
+    );
+}
+
+#[tokio::test]
+async fn install_force_refreshes_changed_recorded_registry_and_tarball_pins() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let registry = MockServer::start().await;
+    let alpha_v1 = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"alpha-v1")],
+    );
+    let alpha_v2 = support::mock_registry::make_tarball_with_files(
+        "alpha",
+        "1.0.0",
+        &[("payload.txt", b"alpha-v2")],
+    );
+    let tar_v1 = support::mock_registry::make_tarball_with_files(
+        "tar-dep",
+        "1.0.0",
+        &[("payload.txt", b"tar-v1")],
+    );
+    let tar_v2 = support::mock_registry::make_tarball_with_files(
+        "tar-dep",
+        "1.0.0",
+        &[("payload.txt", b"tar-v2")],
+    );
+    let beta_tgz = make_tarball("beta", "1.0.0");
+
+    let alpha_url = format!("{}/alpha/-/alpha-1.0.0.tgz", registry.uri());
+    let tar_url = format!("{}/tar-dep.tgz", registry.uri());
+    let beta_url = format!("{}/beta/-/beta-1.0.0.tgz", registry.uri());
+
+    let alpha_v2_sri = compute_integrity(&alpha_v2);
+    let tar_v2_sri = compute_integrity(&tar_v2);
+
+    let make_meta = |name: &str, url: &str, sri: &str| {
+        serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": { "name": name, "version": "1.0.0", "dist": { "tarball": url, "integrity": sri } }
+            }
+        })
+    };
+    let alpha_meta = std::sync::Arc::new(std::sync::Mutex::new(Some(make_meta(
+        "alpha",
+        &alpha_url,
+        &compute_integrity(&alpha_v1),
+    ))));
+    let alpha_bytes = std::sync::Arc::new(std::sync::Mutex::new(alpha_v1));
+    let tar_bytes = std::sync::Arc::new(std::sync::Mutex::new(tar_v1));
+
+    Mock::given(method("GET"))
+        .and(path("/alpha"))
+        .respond_with(SwappableJson(std::sync::Arc::clone(&alpha_meta)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/alpha/-/alpha-1.0.0.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&alpha_bytes)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tar-dep.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&tar_bytes)))
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(make_meta(
+                "beta",
+                &beta_url,
+                &compute_integrity(&beta_tgz),
+            )),
+        )
+        .mount(&registry)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta/-/beta-1.0.0.tgz"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_bytes(beta_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&registry)
+        .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"alpha":"1.0.0","tar-dep":"{tar_url}"}}}}"#
+    ));
+    project.write_file(".npmrc", &format!("registry={}/\n", registry.uri()));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Mutate BOTH the registry package and the remote tarball bytes.
+    *alpha_meta.lock().unwrap() = Some(make_meta("alpha", &alpha_url, &alpha_v2_sri));
+    *alpha_bytes.lock().unwrap() = alpha_v2;
+    *tar_bytes.lock().unwrap() = tar_v2;
+    evict_all_install_state(&project);
+
+    // Normal install triggered by adding beta must refuse the changed recorded pins.
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"alpha":"1.0.0","tar-dep":"{tar_url}","beta":"1.0.0"}}}}"#
+        ),
+    );
+    let refused = support::lpm(&project).args(INSTALL).output().unwrap();
+    assert!(!refused.status.success());
+
+    // `lpm install --force` must refresh both recorded pins and succeed.
+    support::lpm(&project)
+        .args(["install", "--force", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+    let refreshed_lock = project.read_file("lpm.lock");
+    assert!(refreshed_lock.contains(&alpha_v2_sri), "{refreshed_lock}");
+    assert!(refreshed_lock.contains(&tar_v2_sri), "{refreshed_lock}");
+    assert_eq!(
+        project.read_file("node_modules/alpha/payload.txt"),
+        "alpha-v2"
+    );
+    assert_eq!(
+        project.read_file("node_modules/tar-dep/payload.txt"),
+        "tar-v2"
+    );
+}
+
+#[tokio::test]
+async fn multi_alias_tarball_url_with_one_mismatching_fragment_fails_ci() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tgz = make_tarball("shared-tar", "1.0.0");
+    let good_sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, &tgz).to_string();
+    let bad_sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, b"wrong-bytes").to_string();
+    let url = format!("{}/shared-tar.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/shared-tar.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"a":"{url}#{good_sha256}","b":"{url}#{good_sha256}"}}}}"#
+    ));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Tamper alias `b` to declare a mismatching `#sha256-` fragment in both
+    // package.json and the lockfile importer snapshot so replay is attempted.
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"a":"{url}#{good_sha256}","b":"{url}#{bad_sha256}"}}}}"#
+        ),
+    );
+    let updated_lock = project.read_file("lpm.lock").replace(
+        &format!("b = \"{url}#{good_sha256}\""),
+        &format!("b = \"{url}#{bad_sha256}\""),
+    );
+    project.write_file("lpm.lock", &updated_lock);
+
+    // Must deterministically fail both warm and cold.
+    for cold in [false, true] {
+        forget_install(&project);
+        if cold {
+            let _ = std::fs::remove_dir_all(project.store_dir());
+        }
+        let out = support::lpm(&project)
+            .args(["ci", "--no-skills", "--no-security-summary"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "alias `b` with mismatching sha256 fragment must fail lpm ci (cold={cold}):\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn offline_replay_rejects_mismatching_disjoint_tarball_fragment() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tgz = make_tarball("offline-tar", "1.0.0");
+    let good_sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, &tgz).to_string();
+    let bad_sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, b"different-archive").to_string();
+    let url = format!("{}/offline-tar.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/offline-tar.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"offline-tar":"{url}#{good_sha256}"}}}}"#
+    ));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Keep the valid SHA-512 store object, but tamper the manifest + importer
+    // snapshot to a mismatching disjoint `#sha256-` fragment.
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"offline-tar":"{url}#{bad_sha256}"}}}}"#
+        ),
+    );
+    let updated_lock = project
+        .read_file("lpm.lock")
+        .replace(&good_sha256, &bad_sha256);
+    project.write_file("lpm.lock", &updated_lock);
+    forget_install(&project);
+
+    let out = support::lpm(&project)
+        .args([
+            "install",
+            "--offline",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "offline replay must reject unverified/mismatching disjoint #sha256 fragment:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn unchanged_weak_tarball_fragment_enforces_locked_sha512_while_updated_fragment_succeeds() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer};
+
+    let server = MockServer::start().await;
+    let v1 =
+        support::mock_registry::make_tarball_with_files("frag-pkg", "1.0.0", &[("v.txt", b"v1")]);
+    let v2 =
+        support::mock_registry::make_tarball_with_files("frag-pkg", "1.0.0", &[("v.txt", b"v2")]);
+    let beta_tgz = make_tarball("beta", "1.0.0");
+
+    let v1_sha1 = sha1_of(&v1);
+    let v2_sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, &v2).to_string();
+    let v2_sha512 = compute_integrity(&v2);
+    let bogus_sha512 = compute_integrity(b"different-recorded-bytes");
+
+    let tar_url = format!("{}/frag-pkg.tgz", server.uri());
+    let tar_bytes = std::sync::Arc::new(std::sync::Mutex::new(v1));
+
+    Mock::given(method("GET"))
+        .and(path("/frag-pkg.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&tar_bytes)))
+        .mount(&server)
+        .await;
+    let beta_url = format!("{}/beta/-/beta-1.0.0.tgz", server.uri());
+    Mock::given(method("GET"))
+        .and(path("/beta"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "name": "beta",
+                "dist-tags": { "latest": "1.0.0" },
+                "versions": {
+                    "1.0.0": {
+                        "name": "beta",
+                        "version": "1.0.0",
+                        "dist": { "tarball": beta_url, "integrity": compute_integrity(&beta_tgz) }
+                    }
+                }
+            })),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta/-/beta-1.0.0.tgz"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_bytes(beta_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"frag-pkg":"{tar_url}#{v1_sha1}"}}}}"#
+    ));
+    project.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Updating the manifest fragment (`#sha1-V1` -> `#sha256-V2`) must succeed
+    // and replace the recorded lockfile hash with V2's SHA-512.
+    *tar_bytes.lock().unwrap() = v2;
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"frag-pkg":"{tar_url}#{v2_sha256}"}}}}"#
+        ),
+    );
+    support::lpm(&project).args(INSTALL).assert().success();
+    assert_eq!(project.read_file("node_modules/frag-pkg/v.txt"), "v2");
+    let lock_v2 = project.read_file("lpm.lock");
+    assert!(lock_v2.contains(&v2_sha512), "{lock_v2}");
+
+    // Now keep the manifest fragment UNCHANGED (`#sha256-V2`) while the
+    // lockfile records a different SHA-512 (modeling a server returning bytes
+    // that satisfy the unchanged weaker fragment but NOT the locked SHA-512).
+    // Adding an unrelated package triggers re-resolution and MUST fail.
+    project.write_file("lpm.lock", &lock_v2.replace(&v2_sha512, &bogus_sha512));
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"frag-pkg":"{tar_url}#{v2_sha256}","beta":"1.0.0"}}}}"#
+        ),
+    );
+    evict_all_install_state(&project);
+    let refused = support::lpm(&project).args(INSTALL).output().unwrap();
+    assert!(
+        !refused.status.success(),
+        "unchanged manifest fragment must still enforce recorded sha512 in lpm.lock:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+}
+
+#[tokio::test]
+async fn cold_workspace_ci_catches_legacy_empty_deps_remote_tarball() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let helper_tgz = make_tarball("helper", "1.0.0");
+    let helper_url = format!("{}/helper/-/helper-1.0.0.tgz", server.uri());
+    let alpha_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "alpha",
+        "version": "1.0.0",
+        "dependencies": { "helper": "^1.0.0" }
+    }));
+    let alpha_url = format!("{}/alpha.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/alpha.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(alpha_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "helper",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "helper",
+                    "version": "1.0.0",
+                    "dist": { "tarball": helper_url, "integrity": compute_integrity(&helper_tgz) }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper/-/helper-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(helper_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"ws-root","version":"1.0.0","private":true,"workspaces":["packages/*"]}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    project.write_file(
+        "packages/app/package.json",
+        &format!(
+            r#"{{"name":"app","version":"1.0.0","private":true,"dependencies":{{"alpha":"{alpha_url}"}}}}"#
+        ),
+    );
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Rewrite workspace lockfile so alpha's row has empty dependencies and
+    // helper is removed (simulating a legacy empty-deps tarball lockfile row).
+    let lock_path = project.path().join("lpm.lock");
+    let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+    let mut app = lf.project_importer("packages/app").unwrap();
+    app.packages.retain(|p| p.name == "alpha");
+    for p in &mut app.packages {
+        p.dependencies.clear();
+        p.dependency_targets.clear();
+    }
+    lf.replace_importer("packages/app", app).unwrap();
+    lf.write_all(&lock_path).unwrap();
+
+    // Cold workspace `lpm ci` must catch the missing unbundled dependency.
+    evict_all_install_state(&project);
+    let out = support::lpm(&project)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "cold workspace lpm ci must reject legacy empty-deps remote tarball missing required dep:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        combined.contains("unbundled dependencies missing from lpm.lock"),
+        "{combined}"
+    );
+}
+
+#[tokio::test]
+async fn cold_mutable_install_replays_zero_dep_tarball_without_packument_fetch_and_recovers_legacy_deps()
+ {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // Part A: zero-dep remote tarball + registry dep replays cleanly without packument fetches.
+    let server_a = MockServer::start().await;
+    let zero_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "zero-tar",
+        "version": "1.0.0"
+    }));
+    let beta_tgz = make_tarball("beta", "1.0.0");
+    let zero_url = format!("{}/zero-tar.tgz", server_a.uri());
+    let beta_url = format!("{}/beta/-/beta-1.0.0.tgz", server_a.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/zero-tar.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(zero_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server_a)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "beta",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "beta",
+                    "version": "1.0.0",
+                    "dist": { "tarball": beta_url, "integrity": compute_integrity(&beta_tgz) }
+                }
+            }
+        })))
+        .expect(1) // ONLY the initial install may fetch `/beta` packument!
+        .mount(&server_a)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta/-/beta-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(beta_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server_a)
+        .await;
+
+    let project_a = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"zero-tar":"{zero_url}","beta":"1.0.0"}}}}"#
+    ));
+    project_a.write_file(".npmrc", &format!("registry={}/\n", server_a.uri()));
+    support::lpm(&project_a).args(INSTALL).assert().success();
+
+    evict_all_install_state(&project_a);
+    let cold_mutable = support::lpm(&project_a).args(INSTALL).output().unwrap();
+    assert!(
+        cold_mutable.status.success(),
+        "cold mutable install with zero-dep remote tarball must succeed via lockfile replay:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cold_mutable.stdout),
+        String::from_utf8_lossy(&cold_mutable.stderr)
+    );
+    let stderr_a = String::from_utf8_lossy(&cold_mutable.stderr);
+    assert!(
+        !stderr_a.contains("cannot use lockfile fast path"),
+        "zero-dep remote tarball must not warn or fall off lockfile fast path:\n{stderr_a}"
+    );
+    server_a.verify().await;
+
+    // Part B: legacy empty-deps row with unbundled required dep recovers cleanly on cold mutable install.
+    let server_b = MockServer::start().await;
+    let helper_tgz = make_tarball("helper", "1.0.0");
+    let helper_url = format!("{}/helper/-/helper-1.0.0.tgz", server_b.uri());
+    let alpha_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "alpha",
+        "version": "1.0.0",
+        "dependencies": { "helper": "^1.0.0" }
+    }));
+    let alpha_url = format!("{}/alpha.tgz", server_b.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/alpha.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(alpha_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server_b)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "helper",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "helper",
+                    "version": "1.0.0",
+                    "dist": { "tarball": helper_url, "integrity": compute_integrity(&helper_tgz) }
+                }
+            }
+        })))
+        .mount(&server_b)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper/-/helper-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(helper_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server_b)
+        .await;
+
+    let project_b = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"alpha":"{alpha_url}"}}}}"#
+    ));
+    project_b.write_file(".npmrc", &format!("registry={}/\n", server_b.uri()));
+    support::lpm(&project_b).args(INSTALL).assert().success();
+
+    // Strip helper from lpm.lock to simulate a legacy empty-deps tarball row.
+    let lock_path = project_b.path().join("lpm.lock");
+    let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+    lf.packages.retain(|p| p.name == "alpha");
+    for p in &mut lf.packages {
+        p.dependencies.clear();
+        p.dependency_targets.clear();
+    }
+    lf.write_all(&lock_path).unwrap();
+
+    evict_all_install_state(&project_b);
+    support::lpm(&project_b).args(INSTALL).assert().success();
+    let repaired_lock = project_b.read_file("lpm.lock");
+    assert!(
+        repaired_lock.contains("name = \"helper\""),
+        "cold mutable install must recover missing transitive dep into lpm.lock:\n{repaired_lock}"
+    );
+}
+
+#[tokio::test]
+async fn scoped_removal_override_only_exempts_matching_parent_tarball_and_hits_up_to_date() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let helper_tgz = make_tarball("helper", "1.0.0");
+    let helper_url = format!("{}/helper/-/helper-1.0.0.tgz", server.uri());
+    let alpha_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "alpha",
+        "version": "1.0.0",
+        "dependencies": { "helper": "^1.0.0" }
+    }));
+    let alpha_url = format!("{}/alpha.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/alpha.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(alpha_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "helper",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "helper",
+                    "version": "1.0.0",
+                    "dist": { "tarball": helper_url, "integrity": compute_integrity(&helper_tgz) }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper/-/helper-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(helper_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    // 1. `"other>helper": "-"` must NOT suppress missing `helper` for `alpha`.
+    let project_unrelated = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"alpha":"{alpha_url}"}},"overrides":{{"other>helper":"-"}}}}"#
+    ));
+    project_unrelated.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project_unrelated)
+        .args(INSTALL)
+        .assert()
+        .success();
+    let lock_path = project_unrelated.path().join("lpm.lock");
+    let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+    lf.packages.retain(|p| p.name == "alpha");
+    for p in &mut lf.packages {
+        p.dependencies.clear();
+        p.dependency_targets.clear();
+    }
+    lf.write_all(&lock_path).unwrap();
+    evict_all_install_state(&project_unrelated);
+    let ci_fail = support::lpm(&project_unrelated)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        !ci_fail.status.success(),
+        "unrelated `other>helper: -` must not suppress missing helper for alpha:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ci_fail.stdout),
+        String::from_utf8_lossy(&ci_fail.stderr)
+    );
+
+    // 2. `"alpha>helper": "-"` removes helper for alpha and subsequent install hits up-to-date.
+    let project_scoped = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"alpha":"{alpha_url}"}},"overrides":{{"alpha>helper":"-"}}}}"#
+    ));
+    project_scoped.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project_scoped)
+        .args(INSTALL)
+        .assert()
+        .success();
+    let repeat = support::lpm(&project_scoped)
+        .args(["install", "--json", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        repeat.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repeat.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&repeat.stdout).unwrap();
+    assert_eq!(
+        parsed
+            .get("up_to_date")
+            .and_then(serde_json::Value::as_bool),
+        Some(true),
+        "project with matching removal override should hit up-to-date: {parsed}"
+    );
+}
+
+#[tokio::test]
+async fn optional_remote_tarball_with_unsupported_nested_workspace_dep_skips_cleanly_in_install() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let good_tgz = make_tarball("good", "1.0.0");
+    let good_url = format!("{}/good/-/good-1.0.0.tgz", server.uri());
+    let opt_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "opt-bad",
+        "version": "1.0.0",
+        "dependencies": {
+            "beta": "^1.0.0",
+            "zzz": "workspace:*"
+        }
+    }));
+    let opt_url = format!("{}/opt-bad.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/good"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "good",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "good",
+                    "version": "1.0.0",
+                    "dist": { "tarball": good_url, "integrity": compute_integrity(&good_tgz) }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/good/-/good-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(good_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/opt-bad.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(opt_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"good":"1.0.0"}},"optionalDependencies":{{"opt-bad":"{opt_url}"}}}}"#
+    ));
+    project.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    assert!(project.file_exists("node_modules/good/package.json"));
+    assert!(!project.file_exists("node_modules/opt-bad/package.json"));
+    let lockfile = project.read_file("lpm.lock");
+    assert!(
+        !lockfile.contains("lpm-archive-") && !lockfile.contains("name = \"beta\""),
+        "skipped optional tarball must not leak synthetic roots into lpm.lock:\n{lockfile}"
+    );
+}
+
+#[tokio::test]
+async fn pubgrub_lagging_listing_recovers_locked_version_end_to_end() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let pkg_100 = make_tarball("pkg", "1.0.0");
+    let pkg_110 = make_tarball("pkg", "1.1.0");
+    let beta_tgz = make_tarball("beta", "1.0.0");
+    let pkg_100_url = format!("{}/pkg/-/pkg-1.0.0.tgz", server.uri());
+    let pkg_110_url = format!("{}/pkg/-/pkg-1.1.0.tgz", server.uri());
+    let beta_url = format!("{}/beta/-/beta-1.0.0.tgz", server.uri());
+
+    let pkg_110_doc = serde_json::json!({
+        "name": "pkg",
+        "version": "1.1.0",
+        "dependencies": {},
+        "dist": {
+            "tarball": pkg_110_url,
+            "integrity": compute_integrity(&pkg_110)
+        }
+    });
+    let full_listing = serde_json::json!({
+        "name": "pkg",
+        "dist-tags": { "latest": "1.1.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "pkg",
+                "version": "1.0.0",
+                "dependencies": {},
+                "dist": { "tarball": pkg_100_url, "integrity": compute_integrity(&pkg_100) }
+            },
+            "1.1.0": pkg_110_doc
+        }
+    });
+    let lagging_listing = serde_json::json!({
+        "name": "pkg",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": {
+            "1.0.0": {
+                "name": "pkg",
+                "version": "1.0.0",
+                "dependencies": {},
+                "dist": { "tarball": pkg_100_url, "integrity": compute_integrity(&pkg_100) }
+            }
+        }
+    });
+    let pkg_meta = std::sync::Arc::new(std::sync::Mutex::new(Some(full_listing)));
+
+    Mock::given(method("GET"))
+        .and(path("/pkg"))
+        .respond_with(SwappableJson(std::sync::Arc::clone(&pkg_meta)))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pkg/1.1.0"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(pkg_110_doc))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pkg/-/pkg-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(pkg_100)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pkg/-/pkg-1.1.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(pkg_110)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "beta",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "beta",
+                    "version": "1.0.0",
+                    "dependencies": {},
+                    "dist": { "tarball": beta_url, "integrity": compute_integrity(&beta_tgz) }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta/-/beta-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(beta_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let project = TempProject::empty(
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"pkg":"^1.0.0"}}"#,
+    );
+    project.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project).args(INSTALL).assert().success();
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("version = \"1.1.0\"")
+    );
+
+    // Lagging listing omits 1.1.0; adding beta under LPM_RESOLVER=pubgrub must
+    // recover 1.1.0 via `/pkg/1.1.0` and keep it instead of downgrading to 1.0.0.
+    *pkg_meta.lock().unwrap() = Some(lagging_listing);
+    project.write_file(
+        "package.json",
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"pkg":"^1.0.0","beta":"1.0.0"}}"#,
+    );
+    evict_all_install_state(&project);
+    support::lpm(&project)
+        .env("LPM_RESOLVER", "pubgrub")
+        .args(INSTALL)
+        .assert()
+        .success();
+
+    let lockfile = project.read_file("lpm.lock");
+    assert!(
+        lockfile.contains("version = \"1.1.0\"")
+            && !lockfile.contains("name = \"pkg\"\nversion = \"1.0.0\""),
+        "pubgrub must recover locked 1.1.0 instead of silently downgrading:\n{lockfile}"
+    );
+    let installed_pkg: serde_json::Value =
+        serde_json::from_str(&project.read_file("node_modules/pkg/package.json")).unwrap();
+    assert_eq!(installed_pkg["version"], "1.1.0");
+}
+
+#[tokio::test]
+async fn signed_sha1_to_sha512_upgrade_updates_lockfile_and_passes_ci_signatures() {
+    let registry = MockRegistry::start().await;
+    let signer = RegistrySigningFixture::new();
+    registry.with_registry_signing_keys(&signer).await;
+
+    let pinned_tgz = make_tarball("pinned", "1.0.0");
+    let beta_tgz = make_tarball("beta", "1.0.0");
+    let pinned_sha1 = sha1_of(&pinned_tgz);
+    let pinned_sha512 = compute_integrity(&pinned_tgz);
+
+    let mut pinned_meta = registry.package_metadata("pinned", "1.0.0", &pinned_tgz);
+    pinned_meta["versions"]["1.0.0"]["dist"]["integrity"] = serde_json::json!(pinned_sha512);
+    pinned_meta["versions"]["1.0.0"]["dist"]["signatures"] =
+        serde_json::json!([signer.signature_json("pinned", "1.0.0", &pinned_sha512)]);
+    registry
+        .with_package_metadata("pinned", "1.0.0", &pinned_tgz, pinned_meta.clone())
+        .await;
+
+    let beta_sha512 = compute_integrity(&beta_tgz);
+    let mut beta_meta = registry.package_metadata("beta", "1.0.0", &beta_tgz);
+    beta_meta["versions"]["1.0.0"]["dist"]["integrity"] = serde_json::json!(beta_sha512);
+    beta_meta["versions"]["1.0.0"]["dist"]["signatures"] =
+        serde_json::json!([signer.signature_json("beta", "1.0.0", &beta_sha512)]);
+    registry
+        .with_package_metadata("beta", "1.0.0", &beta_tgz, beta_meta.clone())
+        .await;
+    registry
+        .with_batch_metadata(vec![pinned_meta, beta_meta])
+        .await;
+
+    let project = single_project();
+    let lpm_dir = project.home().join(".lpm");
+    std::fs::create_dir_all(&lpm_dir).unwrap();
+    std::fs::write(lpm_dir.join("config.toml"), "signatures = true\n").unwrap();
+
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+
+    // Rewrite pinned's lockfile integrity back to sha1 (and strip signature) to
+    // simulate an existing lockfile row pinned at sha1 while the registry
+    // publishes + signs sha512.
+    let lock_path = project.path().join("lpm.lock");
+    let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+    for p in &mut lf.packages {
+        if p.name == "pinned" {
+            p.integrity = Some(pinned_sha1.clone());
+            p.registry_signatures.clear();
+        }
+    }
+    lf.write_all(&lock_path).unwrap();
+    evict_all_install_state(&project);
+
+    // Installing `beta` triggers re-resolution; pinned must verify both sha1
+    // and sha512, upgrade lpm.lock to sha512, and keep the valid sha512 signature.
+    project.write_file(
+        "package.json",
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"pinned":"1.0.0","beta":"1.0.0"}}"#,
+    );
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+
+    let upgraded_lock = project.read_file("lpm.lock");
+    assert!(
+        upgraded_lock.contains(&pinned_sha512) && !upgraded_lock.contains(&pinned_sha1),
+        "signed sha1 -> sha512 upgrade must write sha512 into lpm.lock:\n{upgraded_lock}"
+    );
+
+    // Subsequent `lpm ci` with `signatures = true` must succeed.
+    forget_install(&project);
+    lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .assert()
+        .success();
+}
+
+#[tokio::test]
+async fn ranged_and_competing_removal_overrides_exempt_tarball_replay() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let helper_tgz = make_tarball("helper", "1.0.0");
+    let helper_url = format!("{}/helper/-/helper-1.0.0.tgz", server.uri());
+    let alpha_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "alpha",
+        "version": "1.0.0",
+        "dependencies": { "helper": "^1.0.0" }
+    }));
+    let alpha_url = format!("{}/alpha.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/alpha.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(alpha_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "helper",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "helper",
+                    "version": "1.0.0",
+                    "dist": { "tarball": helper_url, "integrity": compute_integrity(&helper_tgz) }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper/-/helper-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(helper_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    for (label, overrides_json) in [
+        ("ranged name removal", r#"{"helper@^1.0.0":"-"}"#),
+        ("ranged path removal", r#"{"alpha>helper@^1.0.0":"-"}"#),
+        (
+            "global removal with unrelated ranged keep",
+            r#"{"helper":"-","helper@^2.0.0":"2.0.1"}"#,
+        ),
+    ] {
+        let project = TempProject::empty(&format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"alpha":"{alpha_url}"}},"overrides":{overrides_json}}}"#
+        ));
+        project.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+        support::lpm(&project).args(INSTALL).assert().success();
+        evict_all_install_state(&project);
+        let ci = support::lpm(&project)
+            .args(["ci", "--no-skills", "--no-security-summary"])
+            .output()
+            .unwrap();
+        assert!(
+            ci.status.success(),
+            "{label} must pass cold lpm ci:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&ci.stdout),
+            String::from_utf8_lossy(&ci.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn cold_replay_detects_missing_auto_installed_required_peer_and_unsupported_nested_dep() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // Part A: Required peerDependency with autoInstallPeers=true.
+    let server_a = MockServer::start().await;
+    let peer_tgz = make_tarball("peer-dep", "1.0.0");
+    let peer_url = format!("{}/peer-dep/-/peer-dep-1.0.0.tgz", server_a.uri());
+    let alpha_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "alpha",
+        "version": "1.0.0",
+        "peerDependencies": { "peer-dep": "^1.0.0" }
+    }));
+    let alpha_url = format!("{}/alpha.tgz", server_a.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/alpha.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(alpha_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server_a)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/peer-dep"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "peer-dep",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "peer-dep",
+                    "version": "1.0.0",
+                    "dist": { "tarball": peer_url, "integrity": compute_integrity(&peer_tgz) }
+                }
+            }
+        })))
+        .mount(&server_a)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/peer-dep/-/peer-dep-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(peer_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server_a)
+        .await;
+
+    let project_a = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"alpha":"{alpha_url}"}}}}"#
+    ));
+    project_a.write_file(".npmrc", &format!("registry={}/\n", server_a.uri()));
+    support::lpm(&project_a).args(INSTALL).assert().success();
+
+    // Strip peer-dep from lpm.lock to simulate a legacy empty-deps tarball row.
+    let lock_path_a = project_a.path().join("lpm.lock");
+    let mut lf_a = lpm_lockfile::Lockfile::read_fast(&lock_path_a).unwrap();
+    lf_a.packages.retain(|p| p.name == "alpha");
+    lf_a.ambient_peer_installs.clear();
+    lf_a.root_resolutions.remove("peer-dep");
+    for p in &mut lf_a.packages {
+        p.peers.clear();
+        p.peer_edges.clear();
+        p.peer_targets.clear();
+    }
+    lf_a.write_all(&lock_path_a).unwrap();
+
+    // Cold `lpm ci` must reject the missing auto-installed required peer and
+    // leave node_modules untouched (no partial link before validation).
+    evict_all_install_state(&project_a);
+    let ci_a = support::lpm(&project_a)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(!ci_a.status.success());
+    assert!(
+        !project_a.file_exists("node_modules/alpha/package.json"),
+        "frozen replay failure must not partially mutate node_modules"
+    );
+
+    // Cold mutable `lpm install` must recover and install `peer-dep`.
+    evict_all_install_state(&project_a);
+    support::lpm(&project_a).args(INSTALL).assert().success();
+    assert!(
+        project_a
+            .read_file("lpm.lock")
+            .contains("name = \"peer-dep\"")
+    );
+
+    // Part B: Unsupported nested dep (`workspace:*`) inside a required tarball
+    // with an empty legacy lockfile row must fail closed on cold mutable install.
+    let server_b = MockServer::start().await;
+    let good_zero = make_tarball_with_manifest(serde_json::json!({
+        "name": "bad-tar",
+        "version": "1.0.0"
+    }));
+    let bad_nested = make_tarball_with_manifest(serde_json::json!({
+        "name": "bad-tar",
+        "version": "1.0.0",
+        "dependencies": { "zzz": "workspace:*" }
+    }));
+    let bad_sri = compute_integrity(&bad_nested);
+    let tar_url_b = format!("{}/bad-tar.tgz", server_b.uri());
+    let tar_bytes_b = std::sync::Arc::new(std::sync::Mutex::new(good_zero));
+    Mock::given(method("GET"))
+        .and(path("/bad-tar.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&tar_bytes_b)))
+        .mount(&server_b)
+        .await;
+
+    let project_b = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"bad-tar":"{tar_url_b}"}}}}"#
+    ));
+    support::lpm(&project_b).args(INSTALL).assert().success();
+
+    // Update lockfile integrity to match the archive that has `zzz: workspace:*`
+    // (simulating a legacy lockfile that pinned the archive without extracting deps).
+    let lock_path_b = project_b.path().join("lpm.lock");
+    let mut lf_b = lpm_lockfile::Lockfile::read_fast(&lock_path_b).unwrap();
+    for p in &mut lf_b.packages {
+        if p.name == "bad-tar" {
+            p.integrity = Some(bad_sri.clone());
+        }
+    }
+    lf_b.write_all(&lock_path_b).unwrap();
+    *tar_bytes_b.lock().unwrap() = bad_nested;
+    evict_all_install_state(&project_b);
+
+    let out_b = support::lpm(&project_b).args(INSTALL).output().unwrap();
+    assert!(
+        !out_b.status.success(),
+        "cold mutable install must fail closed on unsupported nested workspace:* dep:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_b.stdout),
+        String::from_utf8_lossy(&out_b.stderr)
+    );
+}
+
+#[tokio::test]
+async fn multi_hash_zero_dep_remote_tarball_replays_cleanly() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "multi-tar",
+        "version": "1.0.0"
+    }));
+    let sha1 = sha1_of(&tgz);
+    let sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, &tgz).to_string();
+    let sha512 = compute_integrity(&tgz);
+    let url = format!("{}/multi-tar.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/multi-tar.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    for multi_pin in [format!("{sha1} {sha512}"), format!("{sha1} {sha256}")] {
+        let project = TempProject::empty(&format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"multi-tar":"{url}"}}}}"#
+        ));
+        support::lpm(&project).args(INSTALL).assert().success();
+
+        let lock_path = project.path().join("lpm.lock");
+        let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+        for p in &mut lf.packages {
+            if p.name == "multi-tar" {
+                p.integrity = Some(multi_pin.clone());
+            }
+        }
+        lf.write_all(&lock_path).unwrap();
+        evict_all_install_state(&project);
+
+        let out = support::lpm(&project).args(INSTALL).output().unwrap();
+        assert!(
+            out.status.success(),
+            "multi-hash zero-dep remote tarball ({multi_pin}) must replay cleanly:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(project.file_exists("node_modules/multi-tar/package.json"));
+    }
+}
+
+#[tokio::test]
+async fn alias_rename_and_catalog_unchanged_tarball_fragment_still_enforce_locked_sha512() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "frag-pkg",
+        "version": "1.0.0"
+    }));
+    let beta_tgz = make_tarball("beta", "1.0.0");
+    let sha1 = sha1_of(&tgz);
+    let real_sha512 = compute_integrity(&tgz);
+    let other_sha512 = compute_integrity(b"different-recorded-archive");
+    let url = format!("{}/frag-pkg.tgz", server.uri());
+    let beta_url = format!("{}/beta/-/beta-1.0.0.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/frag-pkg.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "beta",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "beta",
+                    "version": "1.0.0",
+                    "dist": { "tarball": beta_url, "integrity": compute_integrity(&beta_tgz) }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/beta/-/beta-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(beta_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    // 1. Renaming alias `"frag-pkg"` -> `"renamed"` with the exact same `#sha1-`
+    // fragment must STILL enforce the recorded sha512 in lpm.lock.
+    let project_alias = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"frag-pkg":"{url}#{sha1}"}}}}"#
+    ));
+    project_alias.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project_alias)
+        .args(INSTALL)
+        .assert()
+        .success();
+    let tampered_lock = project_alias
+        .read_file("lpm.lock")
+        .replace(&real_sha512, &other_sha512);
+    project_alias.write_file("lpm.lock", &tampered_lock);
+    project_alias.write_file(
+        "package.json",
+        &format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"renamed":"{url}#{sha1}"}}}}"#
+        ),
+    );
+    evict_all_install_state(&project_alias);
+    let alias_out = support::lpm(&project_alias).args(INSTALL).output().unwrap();
+    assert!(
+        !alias_out.status.success(),
+        "alias rename with unchanged #sha1- fragment must still enforce locked sha512:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&alias_out.stdout),
+        String::from_utf8_lossy(&alias_out.stderr)
+    );
+
+    // 2. Unchanged `catalog:` pointing to `url#sha1` must STILL enforce locked sha512.
+    let project_cat = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","catalogs":{{"default":{{"frag-pkg":"{url}#{sha1}"}}}},"dependencies":{{"frag-pkg":"catalog:"}}}}"#
+    ));
+    project_cat.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project_cat).args(INSTALL).assert().success();
+    let tampered_cat_lock = project_cat
+        .read_file("lpm.lock")
+        .replace(&real_sha512, &other_sha512);
+    project_cat.write_file("lpm.lock", &tampered_cat_lock);
+    project_cat.write_file(
+        "package.json",
+        &format!(
+            r#"{{"name":"consumer","version":"1.0.0","catalogs":{{"default":{{"frag-pkg":"{url}#{sha1}"}}}},"dependencies":{{"frag-pkg":"catalog:","beta":"1.0.0"}}}}"#
+        ),
+    );
+    evict_all_install_state(&project_cat);
+    let cat_out = support::lpm(&project_cat).args(INSTALL).output().unwrap();
+    assert!(
+        !cat_out.status.success(),
+        "unchanged catalog: tarball fragment must still enforce locked sha512:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cat_out.stdout),
+        String::from_utf8_lossy(&cat_out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn offline_replay_accepts_matching_sha512_fragment_over_cached_sha256_lock_pin() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let tgz = make_tarball("offline-sha512", "1.0.0");
+    let good_sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, &tgz).to_string();
+    let good_sha512 = compute_integrity(&tgz);
+    let url = format!("{}/offline-sha512.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/offline-sha512.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    // Install once with `#sha256-GOOD` so the store holds the canonical sha512
+    // object AND a checked_pin mapping `sha256-GOOD -> sha512-GOOD`.
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"offline-sha512":"{url}#{good_sha256}"}}}}"#
+    ));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    // Rewrite lockfile row integrity to `sha256-GOOD` while manifest + importer
+    // snapshot declare `#sha512-GOOD` (canonical sha512 matching stored object).
+    project.write_file(
+        "package.json",
+        &format!(
+            r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"offline-sha512":"{url}#{good_sha512}"}}}}"#
+        ),
+    );
+    let lock_path = project.path().join("lpm.lock");
+    let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+    if let Some(imp) = lf.importers.get_mut(".") {
+        imp.dependencies
+            .insert("offline-sha512".to_owned(), format!("{url}#{good_sha512}"));
+    }
+    for p in &mut lf.packages {
+        if p.name == "offline-sha512" {
+            p.integrity = Some(good_sha256.clone());
+        }
+    }
+    lf.write_all(&lock_path).unwrap();
+    forget_install(&project);
+
+    let out = support::lpm(&project)
+        .args([
+            "install",
+            "--offline",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "offline replay must accept canonical #sha512- fragment matching cached object over sha256 lockfile pin:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(project.file_exists("node_modules/offline-sha512/package.json"));
+}
+
+#[tokio::test]
+async fn non_matching_ranged_and_overridden_keep_rules_do_not_exempt_tarball_replay() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let helper_tgz = make_tarball("helper", "1.0.0");
+    let helper_url = format!("{}/helper/-/helper-1.0.0.tgz", server.uri());
+    let alpha_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "alpha",
+        "version": "1.0.0",
+        "dependencies": { "helper": "^1.0.0" }
+    }));
+    let alpha_url = format!("{}/alpha.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/alpha.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(alpha_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "helper",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "helper",
+                    "version": "1.0.0",
+                    "dist": { "tarball": helper_url, "integrity": compute_integrity(&helper_tgz) }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper/-/helper-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(helper_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    for (label, overrides) in [
+        (
+            "disjoint removal range",
+            serde_json::json!({ "helper@^9.0.0": "-" }),
+        ),
+        (
+            "global removal preempted by matching ranged keep",
+            serde_json::json!({ "helper": "-", "helper@^1.0.0": "1.0.0" }),
+        ),
+    ] {
+        let project = TempProject::empty(
+            &serde_json::json!({
+                "name": "consumer",
+                "version": "1.0.0",
+                "dependencies": { "alpha": alpha_url },
+                "overrides": overrides
+            })
+            .to_string(),
+        );
+        project.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+        support::lpm(&project).args(INSTALL).assert().success();
+        assert!(
+            project.read_file("lpm.lock").contains("name = \"helper\""),
+            "{label}: fresh install should install helper"
+        );
+
+        // Strip `helper` from the lockfile to simulate a stale empty-deps row.
+        let lock_path = project.path().join("lpm.lock");
+        let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+        lf.packages.retain(|p| p.name != "helper");
+        for p in &mut lf.packages {
+            p.dependencies.clear();
+            p.dependency_targets.clear();
+        }
+        lf.write_all(&lock_path).unwrap();
+        forget_install(&project);
+
+        let ci_out = support::lpm(&project)
+            .args(["ci", "--no-skills", "--no-security-summary"])
+            .output()
+            .unwrap();
+        assert!(
+            !ci_out.status.success(),
+            "{label}: lpm ci must NOT exempt missing helper@^1.0.0:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&ci_out.stdout),
+            String::from_utf8_lossy(&ci_out.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn optional_foreign_platform_tarball_replays_cleanly_warm_and_cold() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let foreign_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "foreign-opt",
+        "version": "1.0.0",
+        "os": ["nonexistent-os-platform"],
+        "dependencies": { "never-needed": "^1.0.0" },
+        "peerDependencies": { "react": "^18.0.0" }
+    }));
+    let foreign_url = format!("{}/foreign-opt.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/foreign-opt.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(foreign_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","optionalDependencies":{{"foreign-opt":"{foreign_url}"}}}}"#
+    ));
+    support::lpm(&project).args(INSTALL).assert().success();
+    assert!(
+        project
+            .read_file("lpm.lock")
+            .contains("name = \"foreign-opt\""),
+        "optional foreign-platform tarball should be recorded in lpm.lock"
+    );
+
+    // Warm `lpm ci` must succeed.
+    forget_install(&project);
+    let warm_ci = support::lpm(&project)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        warm_ci.status.success(),
+        "warm lpm ci must accept optional foreign-platform tarball:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&warm_ci.stdout),
+        String::from_utf8_lossy(&warm_ci.stderr)
+    );
+
+    // Cold `lpm ci` (empty store) must also succeed.
+    evict_all_install_state(&project);
+    let cold_ci = support::lpm(&project)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        cold_ci.status.success(),
+        "cold lpm ci must accept optional foreign-platform tarball:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&cold_ci.stdout),
+        String::from_utf8_lossy(&cold_ci.stderr)
+    );
+}
+
+#[tokio::test]
+async fn optional_unsupported_nested_dep_inside_tarball_fails_replay_validation() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    struct SwappableBytes(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl wiremock::Respond for SwappableBytes {
+        fn respond(&self, _req: &wiremock::Request) -> ResponseTemplate {
+            let bytes = self.0.lock().unwrap().clone();
+            ResponseTemplate::new(200)
+                .set_body_bytes(bytes)
+                .insert_header("content-type", "application/octet-stream")
+        }
+    }
+
+    let server = MockServer::start().await;
+    let clean_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "bad-opt-nested",
+        "version": "1.0.0"
+    }));
+    let bad_nested_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "bad-opt-nested",
+        "version": "1.0.0",
+        "optionalDependencies": { "helper": "workspace:*" }
+    }));
+    let bad_sri = compute_integrity(&bad_nested_tgz);
+    let url = format!("{}/bad-opt-nested.tgz", server.uri());
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(clean_tgz));
+
+    Mock::given(method("GET"))
+        .and(path("/bad-opt-nested.tgz"))
+        .respond_with(SwappableBytes(std::sync::Arc::clone(&shared)))
+        .mount(&server)
+        .await;
+
+    let project = TempProject::empty(&format!(
+        r#"{{"name":"consumer","version":"1.0.0","dependencies":{{"bad-opt-nested":"{url}"}}}}"#
+    ));
+    support::lpm(&project).args(INSTALL).assert().success();
+
+    let lock_path = project.path().join("lpm.lock");
+    let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+    for p in &mut lf.packages {
+        if p.name == "bad-opt-nested" {
+            p.integrity = Some(bad_sri.clone());
+        }
+    }
+    lf.write_all(&lock_path).unwrap();
+    *shared.lock().unwrap() = bad_nested_tgz;
+    evict_all_install_state(&project);
+
+    let ci_out = support::lpm(&project)
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        !ci_out.status.success(),
+        "lpm ci must fail replay validation for archive declaring optionalDependencies workspace:*:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ci_out.stdout),
+        String::from_utf8_lossy(&ci_out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn offline_replay_respects_removal_overrides_and_rejects_unbundled_archives() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let helper_tgz = make_tarball("helper", "1.0.0");
+    let helper_url = format!("{}/helper/-/helper-1.0.0.tgz", server.uri());
+    let peer_tgz = make_tarball("peer-dep", "1.0.0");
+    let peer_url = format!("{}/peer-dep/-/peer-dep-1.0.0.tgz", server.uri());
+
+    let alpha_dep_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "alpha-dep",
+        "version": "1.0.0",
+        "dependencies": { "helper": "^1.0.0" }
+    }));
+    let alpha_peer_tgz = make_tarball_with_manifest(serde_json::json!({
+        "name": "alpha-peer",
+        "version": "1.0.0",
+        "peerDependencies": { "peer-dep": "^1.0.0" }
+    }));
+    let alpha_dep_url = format!("{}/alpha-dep.tgz", server.uri());
+    let alpha_peer_url = format!("{}/alpha-peer.tgz", server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/alpha-dep.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(alpha_dep_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/alpha-peer.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(alpha_peer_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "helper",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "helper",
+                    "version": "1.0.0",
+                    "dist": { "tarball": helper_url, "integrity": compute_integrity(&helper_tgz) }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/helper/-/helper-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(helper_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/peer-dep"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "name": "peer-dep",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "peer-dep",
+                    "version": "1.0.0",
+                    "dist": { "tarball": peer_url, "integrity": compute_integrity(&peer_tgz) }
+                }
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/peer-dep/-/peer-dep-1.0.0.tgz"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(peer_tgz)
+                .insert_header("content-type", "application/octet-stream"),
+        )
+        .mount(&server)
+        .await;
+
+    // 1. `--offline` accepts a cached remote tarball whose dependency was removed by `"-"` override.
+    let project_ov = TempProject::empty(
+        &serde_json::json!({
+            "name": "consumer",
+            "version": "1.0.0",
+            "dependencies": { "alpha-dep": alpha_dep_url },
+            "overrides": { "alpha-dep>helper@^1.0.0": "-" }
+        })
+        .to_string(),
+    );
+    project_ov.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project_ov).args(INSTALL).assert().success();
+    forget_install(&project_ov);
+    let offline_ov = support::lpm(&project_ov)
+        .args([
+            "install",
+            "--offline",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        offline_ov.status.success(),
+        "--offline must accept remote tarball whose dep is removed by override:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&offline_ov.stdout),
+        String::from_utf8_lossy(&offline_ov.stderr)
+    );
+    assert!(project_ov.file_exists("node_modules/alpha-dep/package.json"));
+
+    // 2. `--offline` and `--offline --frozen-lockfile` reject cached archive missing required dep.
+    let project_missing_dep = TempProject::empty(
+        &serde_json::json!({
+            "name": "consumer",
+            "version": "1.0.0",
+            "dependencies": { "alpha-dep": alpha_dep_url }
+        })
+        .to_string(),
+    );
+    project_missing_dep.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project_missing_dep)
+        .args(INSTALL)
+        .assert()
+        .success();
+    let lock_dep = project_missing_dep.path().join("lpm.lock");
+    let mut lf_dep = lpm_lockfile::Lockfile::read_fast(&lock_dep).unwrap();
+    lf_dep.packages.retain(|p| p.name != "helper");
+    for p in &mut lf_dep.packages {
+        p.dependencies.clear();
+        p.dependency_targets.clear();
+    }
+    lf_dep.write_all(&lock_dep).unwrap();
+    forget_install(&project_missing_dep);
+
+    for args in [
+        vec![
+            "install",
+            "--offline",
+            "--no-skills",
+            "--no-security-summary",
+        ],
+        vec![
+            "install",
+            "--offline",
+            "--frozen-lockfile",
+            "--no-skills",
+            "--no-security-summary",
+        ],
+    ] {
+        let out = support::lpm(&project_missing_dep)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "offline replay ({args:?}) must reject cached archive missing required dep:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. `--offline` rejects cached archive missing required auto-installed peer.
+    let project_missing_peer = TempProject::empty(
+        &serde_json::json!({
+            "name": "consumer",
+            "version": "1.0.0",
+            "dependencies": { "alpha-peer": alpha_peer_url }
+        })
+        .to_string(),
+    );
+    project_missing_peer.write_file(".npmrc", &format!("registry={}/\n", server.uri()));
+    support::lpm(&project_missing_peer)
+        .args(INSTALL)
+        .assert()
+        .success();
+    let lock_peer = project_missing_peer.path().join("lpm.lock");
+    let mut lf_peer = lpm_lockfile::Lockfile::read_fast(&lock_peer).unwrap();
+    lf_peer.packages.retain(|p| p.name != "peer-dep");
+    lf_peer.root_resolutions.remove("peer-dep");
+    for p in &mut lf_peer.packages {
+        p.peers.clear();
+        p.peer_edges.clear();
+        p.peer_targets.clear();
+    }
+    lf_peer.write_all(&lock_peer).unwrap();
+    forget_install(&project_missing_peer);
+
+    let out_peer = support::lpm(&project_missing_peer)
+        .args([
+            "install",
+            "--offline",
+            "--no-skills",
+            "--no-security-summary",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_peer.status.success(),
+        "--offline must reject cached archive missing required auto-installed peer:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out_peer.stdout),
+        String::from_utf8_lossy(&out_peer.stderr)
+    );
+}
+
+#[tokio::test]
+async fn signed_sha1_upgrades_to_signed_sha256_and_multi_hash_and_passes_ci_signatures() {
+    let pinned_tgz = make_tarball("pinned", "1.0.0");
+    let beta_tgz = make_tarball("beta", "1.0.0");
+    let pinned_sha1 = sha1_of(&pinned_tgz);
+    let pinned_sha256 = Integrity::from_bytes(HashAlgorithm::Sha256, &pinned_tgz).to_string();
+    let pinned_sha512 = compute_integrity(&pinned_tgz);
+    let pinned_multi = format!("{pinned_sha256} {pinned_sha512}");
+    let beta_sha512 = compute_integrity(&beta_tgz);
+
+    for (label, target_sri) in [
+        ("signed sha256", pinned_sha256.as_str()),
+        ("signed multi-hash sha256+sha512", pinned_multi.as_str()),
+    ] {
+        let registry = MockRegistry::start().await;
+        let signer = RegistrySigningFixture::new();
+        registry.with_registry_signing_keys(&signer).await;
+
+        let mut pinned_meta = registry.package_metadata("pinned", "1.0.0", &pinned_tgz);
+        pinned_meta["versions"]["1.0.0"]["dist"]["integrity"] = serde_json::json!(target_sri);
+        pinned_meta["versions"]["1.0.0"]["dist"]["signatures"] =
+            serde_json::json!([signer.signature_json("pinned", "1.0.0", target_sri)]);
+        registry
+            .with_package_metadata("pinned", "1.0.0", &pinned_tgz, pinned_meta.clone())
+            .await;
+
+        let mut beta_meta = registry.package_metadata("beta", "1.0.0", &beta_tgz);
+        beta_meta["versions"]["1.0.0"]["dist"]["integrity"] = serde_json::json!(beta_sha512);
+        beta_meta["versions"]["1.0.0"]["dist"]["signatures"] =
+            serde_json::json!([signer.signature_json("beta", "1.0.0", &beta_sha512)]);
+        registry
+            .with_package_metadata("beta", "1.0.0", &beta_tgz, beta_meta.clone())
+            .await;
+        registry
+            .with_batch_metadata(vec![pinned_meta, beta_meta])
+            .await;
+
+        let project = single_project();
+        let lpm_dir = project.home().join(".lpm");
+        std::fs::create_dir_all(&lpm_dir).unwrap();
+        std::fs::write(lpm_dir.join("config.toml"), "signatures = true\n").unwrap();
+
+        lpm_with_registry(&project, &registry.url())
+            .args(INSTALL)
+            .assert()
+            .success();
+
+        // Rewrite pinned's lockfile integrity back to sha1 (and strip signature).
+        let lock_path = project.path().join("lpm.lock");
+        let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+        for p in &mut lf.packages {
+            if p.name == "pinned" {
+                p.integrity = Some(pinned_sha1.clone());
+                p.registry_signatures.clear();
+            }
+        }
+        lf.write_all(&lock_path).unwrap();
+        evict_all_install_state(&project);
+
+        // Add beta so re-resolution runs `AlsoVerify` on `pinned`.
+        project.write_file(
+            "package.json",
+            r#"{"name":"consumer","version":"1.0.0","dependencies":{"pinned":"1.0.0","beta":"1.0.0"}}"#,
+        );
+        let install_out = lpm_with_registry(&project, &registry.url())
+            .args(INSTALL)
+            .output()
+            .unwrap();
+        assert!(
+            install_out.status.success(),
+            "{label}: upgrade install must succeed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&install_out.stdout),
+            String::from_utf8_lossy(&install_out.stderr)
+        );
+
+        let upgraded_lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+        let pinned_row = upgraded_lf
+            .packages
+            .iter()
+            .find(|p| p.name == "pinned")
+            .unwrap();
+        assert_eq!(
+            pinned_row.integrity.as_deref(),
+            Some(target_sri),
+            "{label}: lockfile must preserve exact signed integrity string"
+        );
+        assert!(
+            !pinned_row.registry_signatures.is_empty(),
+            "{label}: lockfile must retain registry signatures"
+        );
+
+        // Warm `lpm ci` with `signatures = true` must succeed.
+        forget_install(&project);
+        let warm_ci = lpm_with_registry(&project, &registry.url())
+            .args(["ci", "--no-skills", "--no-security-summary"])
+            .output()
+            .unwrap();
+        assert!(
+            warm_ci.status.success(),
+            "{label}: warm lpm ci with signatures = true must succeed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&warm_ci.stdout),
+            String::from_utf8_lossy(&warm_ci.stderr)
+        );
+
+        // Cold `lpm ci` (empty store) with `signatures = true` must also succeed.
+        evict_all_install_state(&project);
+        let cold_ci = lpm_with_registry(&project, &registry.url())
+            .args(["ci", "--no-skills", "--no-security-summary"])
+            .output()
+            .unwrap();
+        assert!(
+            cold_ci.status.success(),
+            "{label}: cold lpm ci with signatures = true must succeed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&cold_ci.stdout),
+            String::from_utf8_lossy(&cold_ci.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+async fn warm_cache_signed_sha1_to_sha512_upgrade_passes_without_cache_eviction() {
+    let registry = MockRegistry::start().await;
+    let signer = RegistrySigningFixture::new();
+    registry.with_registry_signing_keys(&signer).await;
+
+    let pinned_tgz = make_tarball("pinned", "1.0.0");
+    let beta_tgz = make_tarball("beta", "1.0.0");
+    let pinned_sha1 = sha1_of(&pinned_tgz);
+    let pinned_sha512 = compute_integrity(&pinned_tgz);
+    let beta_sha512 = compute_integrity(&beta_tgz);
+
+    let mut pinned_meta = registry.package_metadata("pinned", "1.0.0", &pinned_tgz);
+    pinned_meta["versions"]["1.0.0"]["dist"]["integrity"] = serde_json::json!(pinned_sha512);
+    pinned_meta["versions"]["1.0.0"]["dist"]["signatures"] =
+        serde_json::json!([signer.signature_json("pinned", "1.0.0", &pinned_sha512)]);
+    registry
+        .with_package_metadata("pinned", "1.0.0", &pinned_tgz, pinned_meta.clone())
+        .await;
+
+    let mut beta_meta = registry.package_metadata("beta", "1.0.0", &beta_tgz);
+    beta_meta["versions"]["1.0.0"]["dist"]["integrity"] = serde_json::json!(beta_sha512);
+    beta_meta["versions"]["1.0.0"]["dist"]["signatures"] =
+        serde_json::json!([signer.signature_json("beta", "1.0.0", &beta_sha512)]);
+    registry
+        .with_package_metadata("beta", "1.0.0", &beta_tgz, beta_meta.clone())
+        .await;
+    registry
+        .with_batch_metadata(vec![pinned_meta, beta_meta])
+        .await;
+
+    let project = single_project();
+    let lpm_dir = project.home().join(".lpm");
+    std::fs::create_dir_all(&lpm_dir).unwrap();
+    std::fs::write(lpm_dir.join("config.toml"), "signatures = true\n").unwrap();
+
+    // Populate warm metadata cache + store.
+    lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .assert()
+        .success();
+
+    // Downgrade lockfile row to unsigned sha1 WITHOUT evicting the warm
+    // metadata cache or store.
+    let lock_path = project.path().join("lpm.lock");
+    let mut lf = lpm_lockfile::Lockfile::read_fast(&lock_path).unwrap();
+    for p in &mut lf.packages {
+        if p.name == "pinned" {
+            p.integrity = Some(pinned_sha1.clone());
+            p.registry_signatures.clear();
+        }
+    }
+    lf.write_all(&lock_path).unwrap();
+
+    // Adding `beta` must NOT freeze the unsigned `sha1` row via incremental
+    // resolution; it must upgrade `pinned` to signed `sha512` using the warm
+    // cache and pass subsequent `lpm ci`.
+    project.write_file(
+        "package.json",
+        r#"{"name":"consumer","version":"1.0.0","dependencies":{"pinned":"1.0.0","beta":"1.0.0"}}"#,
+    );
+    let out = lpm_with_registry(&project, &registry.url())
+        .args(INSTALL)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "warm-cache signed sha1 -> sha512 upgrade must succeed without cache eviction:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let upgraded_lock = project.read_file("lpm.lock");
+    assert!(
+        upgraded_lock.contains(&pinned_sha512) && !upgraded_lock.contains(&pinned_sha1),
+        "warm-cache upgrade must write sha512 into lpm.lock:\n{upgraded_lock}"
+    );
+
+    forget_install(&project);
+    let ci_out = lpm_with_registry(&project, &registry.url())
+        .args(["ci", "--no-skills", "--no-security-summary"])
+        .output()
+        .unwrap();
+    assert!(
+        ci_out.status.success(),
+        "subsequent lpm ci with signatures = true must pass:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&ci_out.stdout),
+        String::from_utf8_lossy(&ci_out.stderr)
+    );
+}

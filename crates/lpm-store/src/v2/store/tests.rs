@@ -5238,8 +5238,8 @@ fn extract_object_from_bytes_verifies_expected_integrity() {
     let store = Store::at(dir.path());
     let tarball = build_test_tarball(&[("package.json", b"{}")]);
 
-    // Wrong expected SRI (sha512 form) → IntegrityMismatch.
-    let bogus = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+    // Wrong expected SRI (valid 64-byte sha512 form) → IntegrityMismatch.
+    let bogus = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
     let err = store
         .extract_object_from_bytes(&tarball, Some(bogus))
         .unwrap_err();

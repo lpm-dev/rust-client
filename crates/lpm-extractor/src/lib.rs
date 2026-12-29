@@ -26,7 +26,9 @@ mod writers;
 use flate2::bufread::GzDecoder as BufReadGzDecoder;
 #[cfg(test)]
 use flate2::read::GzDecoder;
-use lpm_common::{Integrity, LpmError};
+#[cfg(test)]
+use lpm_common::Integrity;
+use lpm_common::LpmError;
 pub use npm_tar::NpmTarStream;
 use output::OutputTree;
 use std::collections::{HashMap, hash_map::RandomState};
@@ -682,7 +684,7 @@ fn invalid_tar_metadata(message: &str) -> LpmError {
 ///
 /// Returns `Ok(())` if the hash matches, `Err` with details if not.
 pub fn verify_integrity(data: &[u8], expected_sri: &str) -> Result<(), LpmError> {
-    let expected = Integrity::parse(expected_sri)?;
+    let expected = lpm_common::Sri::parse(expected_sri)?;
     expected.verify(data)
 }
 
@@ -690,7 +692,7 @@ pub fn verify_integrity(data: &[u8], expected_sri: &str) -> Result<(), LpmError>
 ///
 /// Reads the file in 64KB chunks — never buffers the full tarball in memory.
 pub fn verify_integrity_file(path: &Path, expected_sri: &str) -> Result<(), LpmError> {
-    let expected = Integrity::parse(expected_sri)?;
+    let expected = lpm_common::Sri::parse(expected_sri)?;
     expected.verify_file(path)
 }
 

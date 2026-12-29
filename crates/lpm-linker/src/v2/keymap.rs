@@ -37,6 +37,7 @@ impl<'a> EncodedSource<'a> {
                     lpm_common::integrity::HashAlgorithm::Sha1 => 1,
                     lpm_common::integrity::HashAlgorithm::Sha256 => 2,
                     lpm_common::integrity::HashAlgorithm::Sha512 => 3,
+                    lpm_common::integrity::HashAlgorithm::Sha384 => 4,
                 };
                 Self::Parsed {
                     alg,

@@ -408,6 +408,7 @@ pub(super) struct IncrementalResolutionInput<'a> {
     pub(super) overrides_changed: bool,
     pub(super) workspace_root_provider_state_changed: bool,
     pub(super) force: bool,
+    pub(super) verify_registry_signatures: bool,
     pub(super) auto_install_peers: bool,
     pub(super) strict_peer_dependencies: bool,
     pub(super) resolver_min_age_secs: u64,
@@ -628,7 +629,9 @@ fn is_eligible(input: &IncrementalResolutionInput<'_>) -> bool {
         || !input.promoted_workspace_registry_roots.is_empty()
         || !input.workspace_member_deps.is_empty()
         || input.strict_peer_dependencies
-        || input.locked_integrities.is_some()
+        || input
+            .locked_integrities
+            .is_some_and(super::super::LockedIntegrities::is_migrated)
         || input.constrained_deps.is_empty()
     {
         return false;
@@ -907,7 +910,19 @@ fn extract_kept_subgraph_spec_from_rows(
         if !locked_package_platform_compatible(lp) {
             return None;
         }
-        lp.integrity.as_ref()?;
+        let integrity = lp.integrity.as_ref()?;
+        if input.verify_registry_signatures
+            && lp.registry_signatures.is_empty()
+            && !crate::registry_signatures::is_lpm_registry_package(
+                input.arc_client,
+                &lp.name,
+                lp.source.as_deref(),
+                lp.tarball.as_deref(),
+            )
+            && !super::super::linking::names_stored_object(integrity)
+        {
+            return None;
+        }
         if lp.dependencies.len() != lp.dependency_targets.len() {
             return None;
         }
@@ -2035,6 +2050,166 @@ mod tests {
         assert_eq!(
             with_optional_and_bundled.optional_deps,
             vec![("native-bin".to_string(), "^1.0.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn incremental_keeps_lpm_registry_rows_and_bails_on_unsigned_weak_npm_rows_when_signatures_enabled()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let lockfile_path = tmp.path().join(lpm_lockfile::LOCKFILE_NAME);
+        let client = Arc::new(RegistryClient::new());
+        let route_table = RouteTable::new(
+            lpm_registry::RouteMode::Direct,
+            lpm_registry::NpmrcConfig::default(),
+        )
+        .unwrap();
+        let gate_stats = GateStats::default();
+        let overrides = OverrideSet::empty();
+        let resolver_policy = lpm_resolver::ResolverPolicy::default();
+        let empty_set = HashSet::new();
+        let pre_resolve = V2WorkspaceRootPreResolveResult::default();
+        let empty_source_deps = HashMap::new();
+        let pkg = lpm_workspace::PackageJson {
+            name: Some("consumer".to_string()),
+            version: Some("1.0.0".to_string()),
+            ..Default::default()
+        };
+
+        let make_lockfile = |name: &str, source: String, integrity: &str| {
+            let mut lf = lpm_lockfile::Lockfile::new();
+            let id = PackageInstanceId::derive(name, "1.0.0", &source, name);
+            lf.packages.push(lpm_lockfile::LockedPackage {
+                name: name.to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(source.clone()),
+                integrity: Some(integrity.to_string()),
+                instance_id: Some(id),
+                ..Default::default()
+            });
+            lf.root_resolutions.insert(
+                name.to_string(),
+                lpm_lockfile::LockedRootResolution {
+                    instance_id: Some(id),
+                    package: name.to_string(),
+                    version: "1.0.0".to_string(),
+                    source: Some(source),
+                },
+            );
+            lf.importers.insert(
+                ".".to_string(),
+                lpm_lockfile::ImporterSnapshot {
+                    auto_install_peers: Some(true),
+                    dependencies: std::collections::BTreeMap::from([(
+                        name.to_string(),
+                        "1.0.0".to_string(),
+                    )]),
+                    ..Default::default()
+                },
+            );
+            lf
+        };
+
+        let canonical_sha512 = lpm_common::integrity::Integrity::from_bytes(
+            lpm_common::integrity::HashAlgorithm::Sha512,
+            b"pkg",
+        )
+        .to_string();
+        let weak_sha1 = lpm_common::integrity::Integrity::from_bytes(
+            lpm_common::integrity::HashAlgorithm::Sha1,
+            b"pkg",
+        )
+        .to_string();
+
+        // 1. `@lpm.dev/*` from LPM registry never carries npm signatures and
+        // must remain eligible for incremental reuse even when `signatures = true`
+        // (tested with both canonical and non-canonical integrity).
+        let lpm_name = "@lpm.dev/acme.pkg";
+        let lpm_source = format!("registry+{}", client.base_url());
+        let lpm_lf = make_lockfile(lpm_name, lpm_source, &weak_sha1);
+        let lpm_rows: Vec<&lpm_lockfile::LockedPackage> = lpm_lf.packages.iter().collect();
+        let current_lpm_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([
+                (lpm_name.to_string(), "1.0.0".to_string()),
+                ("added".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let constrained_lpm = HashMap::from([
+            (lpm_name.to_string(), "1.0.0".to_string()),
+            ("added".to_string(), "1.0.0".to_string()),
+        ]);
+        let input_lpm = IncrementalResolutionInput {
+            lockfile_path: &lockfile_path,
+            current_importer_snapshot: &current_lpm_snapshot,
+            catalog_resolutions: &[],
+            dependency_catalog_resolution_count: 0,
+            constrained_deps: &constrained_lpm,
+            optional_registry_roots: &empty_set,
+            pkg: &pkg,
+            arc_client: &client,
+            route_table: &route_table,
+            gate_stats: &gate_stats,
+            store_v2_handle: None,
+            override_set: &overrides,
+            overrides_changed: false,
+            workspace_root_provider_state_changed: false,
+            force: false,
+            verify_registry_signatures: true,
+            auto_install_peers: true,
+            strict_peer_dependencies: false,
+            resolver_min_age_secs: 0,
+            resolver_policy: &resolver_policy,
+            npm_fanout: 4,
+            locked_integrities: None,
+            tarball_url_install_pkgs: &[],
+            v2_workspace_root_pre_resolve: &pre_resolve,
+            non_registry_source_deps: &empty_source_deps,
+            promoted_workspace_registry_roots: &empty_set,
+            workspace_member_deps: &[],
+        };
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&lpm_lf, &lpm_rows, &input_lpm).is_some(),
+            "@lpm.dev/* row without npm signatures must stay eligible for incremental resolution"
+        );
+
+        // 2. Unsigned weak npm row (`sha1-...`) must bail out of incremental
+        // resolution when `signatures = true` so full resolution upgrades it.
+        let npm_source = format!("registry+{}", client.npm_registry_url());
+        let weak_lf = make_lockfile("pinned", npm_source.clone(), &weak_sha1);
+        let weak_rows: Vec<&lpm_lockfile::LockedPackage> = weak_lf.packages.iter().collect();
+        let current_npm_snapshot = lpm_lockfile::ImporterSnapshot {
+            auto_install_peers: Some(true),
+            dependencies: std::collections::BTreeMap::from([
+                ("pinned".to_string(), "1.0.0".to_string()),
+                ("added".to_string(), "1.0.0".to_string()),
+            ]),
+            ..Default::default()
+        };
+        let constrained_npm = HashMap::from([
+            ("pinned".to_string(), "1.0.0".to_string()),
+            ("added".to_string(), "1.0.0".to_string()),
+        ]);
+        let input_weak = IncrementalResolutionInput {
+            current_importer_snapshot: &current_npm_snapshot,
+            constrained_deps: &constrained_npm,
+            ..input_lpm
+        };
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&weak_lf, &weak_rows, &input_weak).is_none(),
+            "unsigned weak npm row must bail out of incremental resolution when signatures = true"
+        );
+
+        // 3. Unsigned canonical-SHA-512 npm row remains eligible (signature
+        // verification hydrates signatures directly for canonical hashes).
+        let canonical_lf = make_lockfile("pinned", npm_source, &canonical_sha512);
+        let canonical_rows: Vec<&lpm_lockfile::LockedPackage> =
+            canonical_lf.packages.iter().collect();
+        assert!(
+            extract_kept_subgraph_spec_from_rows(&canonical_lf, &canonical_rows, &input_weak)
+                .is_some(),
+            "canonical sha512 npm row remains eligible for incremental resolution"
         );
     }
 }

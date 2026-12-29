@@ -89,6 +89,7 @@ pub use fused::{
     resolve_greedy_fused_with_cache_options_policy_and_selected_events_roots,
 };
 pub use types::PeerConflictReport;
+pub(crate) use version::missing_enforced_locked_version;
 pub use workspace::{
     WorkspaceResolveOutcome, resolve_greedy_fused_workspace_with_cache_options_and_policy,
     resolve_greedy_fused_workspace_with_cache_options_policy_and_selected_events,
@@ -177,6 +178,7 @@ impl From<version::VersionPick> for ExperimentalVersionSelection {
                 Self::BlockedByTrustPolicy { version, reason }
             }
             version::VersionPick::BlockedByFirewall(failure) => Self::BlockedByFirewall(failure),
+            version::VersionPick::MissingLockedVersion { .. } => Self::NoSatisfying,
         }
     }
 }
