@@ -469,6 +469,114 @@ fn path_ends_with(name: &OsStr, suffix: &str) -> bool {
     name.as_encoded_bytes().ends_with(suffix.as_bytes())
 }
 
+#[allow(dead_code)]
+pub(crate) fn format_secret_overlay_stage_error(
+    stage_code: u8,
+    sample_paths: &[String],
+    error: &std::io::Error,
+) -> String {
+    let listed: Vec<&str> = sample_paths.iter().take(3).map(String::as_str).collect();
+    let paths_clause = if listed.is_empty() {
+        String::new()
+    } else {
+        format!(" (triggered by {})", listed.join(", "))
+    };
+    let is_perm_denied = error.kind() == std::io::ErrorKind::PermissionDenied;
+    match stage_code {
+        1 => format!(
+            "lpm-sandbox spawn failed: {error}. Linux user namespaces (`unshare`) are blocked in this environment \
+             (common under Docker's default seccomp profile or AppArmor userns restrictions), so LPM cannot mount the secret-file overlay{paths_clause}. \
+             Enable user namespaces (for Docker: `--security-opt seccomp=unconfined`), or bypass lifecycle scripts / sandboxing where supported."
+        ),
+        2..=6 => {
+            let stage_name = match stage_code {
+                2 => "setgroups denial",
+                3 => "uid_map write",
+                4 => "gid_map write",
+                5 => "mount propagation",
+                6 => "bind mount",
+                _ => unreachable!(),
+            };
+            if is_perm_denied {
+                format!(
+                    "lpm-sandbox spawn failed during secret-file overlay setup ({stage_name}): {error}{paths_clause}. \
+                     Unprivileged user namespaces may be restricted in this environment (for example by AppArmor `apparmor_restrict_unprivileged_userns` or container security policy). \
+                     Enable user namespaces or bypass lifecycle scripts / sandboxing where supported."
+                )
+            } else {
+                format!(
+                    "lpm-sandbox spawn failed during secret-file overlay setup ({stage_name}): {error}{paths_clause}"
+                )
+            }
+        }
+        _ => format!("lpm-sandbox spawn failed: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod overlay_eperm_message_tests {
+    use super::format_secret_overlay_stage_error;
+
+    #[test]
+    fn secret_overlay_eperm_message_names_user_namespaces_paths_and_remediations() {
+        let err = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let paths = vec![
+            ".git/config".to_string(),
+            ".env".to_string(),
+            ".npmrc".to_string(),
+            "extra.pem".to_string(),
+        ];
+        let msg = format_secret_overlay_stage_error(1, &paths, &err);
+        assert!(msg.contains("unshare"), "{msg}");
+        assert!(msg.contains(".git/config, .env, .npmrc"), "{msg}");
+        assert!(
+            !msg.contains("extra.pem"),
+            "should cap listed paths at 3: {msg}"
+        );
+        assert!(
+            !msg.contains("lpm publish"),
+            "sandbox message must remain command-agnostic: {msg}"
+        );
+        assert!(msg.contains("--security-opt seccomp=unconfined"), "{msg}");
+
+        let bind_msg = format_secret_overlay_stage_error(6, &paths, &err);
+        assert!(
+            bind_msg.contains("bind mount") && !bind_msg.contains("unshare"),
+            "non-unshare overlay stages must keep specific stage name without blaming unshare: {bind_msg}"
+        );
+        assert!(
+            bind_msg.contains("AppArmor") && bind_msg.contains("user namespaces"),
+            "permission-denied stage 2-6 overlay errors must mention restricted user namespaces/AppArmor: {bind_msg}"
+        );
+        assert!(
+            !bind_msg.contains("lpm publish"),
+            "stage 2-6 sandbox message must remain command-agnostic: {bind_msg}"
+        );
+
+        let not_found_err = std::io::Error::from(std::io::ErrorKind::NotFound);
+        let bind_enoent = format_secret_overlay_stage_error(6, &paths, &not_found_err);
+        assert!(
+            bind_enoent.contains("bind mount") && !bind_enoent.contains("user namespaces"),
+            "non-permission overlay errors must not mention restricted user namespaces: {bind_enoent}"
+        );
+    }
+
+    #[test]
+    fn enumerate_source_secrets_covers_build_named_and_deep_workspace_members() {
+        let ws = tempfile::tempdir().unwrap();
+        let pkg_build = ws.path().join("packages/build");
+        let deep_w1 = ws.path().join("services/api/workers/w1");
+        std::fs::create_dir_all(&pkg_build).unwrap();
+        std::fs::create_dir_all(&deep_w1).unwrap();
+        std::fs::write(pkg_build.join(".env"), "BUILD_SECRET=1").unwrap();
+        std::fs::write(deep_w1.join(".env"), "WORKER_SECRET=1").unwrap();
+
+        let found = super::enumerate_source_secrets(&[pkg_build.clone(), deep_w1.clone()]).unwrap();
+        assert!(found.contains(&pkg_build.join(".env")), "{found:?}");
+        assert!(found.contains(&deep_w1.join(".env")), "{found:?}");
+    }
+}
+
 /// Parent-side spec describing the bind-mount overlay to apply in
 /// the child. All allocating work (CString construction, uid_map
 /// formatting) happens here so the child's pre_exec body stays
@@ -511,7 +619,23 @@ impl SecretOverlaySpec {
         spec: &crate::SandboxSpec,
         readable: &[(PathBuf, crate::landlock_rules::RuleAccess)],
     ) -> Result<Option<Self>, SecretOverlayBuildError> {
-        let mut paths = enumerate_source_secrets(&spec.source_read_dirs)?;
+        let sibling_dirs: Vec<PathBuf> = spec
+            .source_read_dirs
+            .iter()
+            .filter(|dir| dir.as_path() != spec.project_dir.as_path())
+            .cloned()
+            .collect();
+        let mut paths = enumerate_source_secrets(&sibling_dirs)?;
+        if spec.read_project_full {
+            paths.retain(|p| !p.starts_with(&spec.project_dir));
+        } else if !spec.secret_read_allow.is_empty() {
+            let allow_set: HashSet<&Path> = spec
+                .secret_read_allow
+                .iter()
+                .map(PathBuf::as_path)
+                .collect();
+            paths.retain(|p| !allow_set.contains(p.as_path()));
+        }
         if !spec.read_project_full {
             // A listing rule shows names, never contents, so the secrets below
             // one need no mask.
@@ -526,6 +650,8 @@ impl SecretOverlaySpec {
                 &readable_roots,
             )?);
         }
+        paths.sort();
+        paths.dedup();
         Self::from_paths(paths)
     }
 
@@ -568,6 +694,17 @@ pub(crate) enum SecretOverlayStage {
 
 #[cfg(target_os = "linux")]
 impl SecretOverlayStage {
+    pub(crate) const fn code(self) -> u8 {
+        match self {
+            Self::Unshare => 1,
+            Self::Setgroups => 2,
+            Self::UidMap => 3,
+            Self::GidMap => 4,
+            Self::MountPropagation => 5,
+            Self::BindMount => 6,
+        }
+    }
+
     pub(crate) const fn diagnostic(self) -> &'static [u8] {
         match self {
             Self::Unshare => b"lpm-sandbox: secret overlay namespace creation failed\n",

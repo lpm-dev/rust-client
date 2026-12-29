@@ -208,9 +208,12 @@ pub(super) fn create_bin_links_v2(
                 continue;
             }
 
-            let bin_config = match lpm_workspace::parse_bin_field(&content) {
-                Ok(Some(b)) => b,
-                Ok(None) => continue,
+            let entries = match lpm_workspace::parse_bin_entries_for_dir(
+                &pkg_dir,
+                &content,
+                &v2t.target.name,
+            ) {
+                Ok((_, entries)) => entries,
                 Err(e) => {
                     tracing::debug!(
                         "virtual-store linker: skipping bin links for {}: failed to parse package.json: {e}",
@@ -219,7 +222,6 @@ pub(super) fn create_bin_links_v2(
                     continue;
                 }
             };
-            let entries = bin_config.entries(&v2t.target.name);
             if entries.is_empty() {
                 continue;
             }
@@ -1089,12 +1091,17 @@ fn member_shims(
     if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
         return left_out;
     }
-    let Ok((name, Some(bin_config))) = lpm_workspace::parse_name_and_bin_field(&content) else {
+    let Ok((name, entries)) =
+        lpm_workspace::parse_bin_entries_for_dir(member.folder, &content, member.link_name)
+    else {
         return left_out;
     };
+    if entries.is_empty() {
+        return left_out;
+    }
     let package_name = name.unwrap_or_else(|| member.link_name.to_string());
     let linked_under_own_name = package_name == member.link_name;
-    for (cmd_name, bin_rel_path) in bin_config.entries(&package_name) {
+    for (cmd_name, bin_rel_path) in entries {
         if let Err(reason) = validate_bin_name(&cmd_name, &package_name) {
             if quiet {
                 left_out = true;
@@ -1313,16 +1320,17 @@ pub fn create_lifecycle_bin_links(
         if !lpm_workspace::manifest_bytes_may_contain_bin(&content) {
             continue;
         }
-        let Some(config) = lpm_workspace::parse_bin_field(&content).map_err(|error| {
-            LpmError::Store(format!(
-                "invalid lifecycle tools in {}: {error}",
-                provider.name
-            ))
-        })?
-        else {
+        let (_, mut entries) =
+            lpm_workspace::parse_bin_entries_for_dir(provider.directory, &content, provider.name)
+                .map_err(|error| {
+                LpmError::Store(format!(
+                    "invalid lifecycle tools in {}: {error}",
+                    provider.name
+                ))
+            })?;
+        if entries.is_empty() {
             continue;
-        };
-        let mut entries = config.entries(provider.name);
+        }
         entries.sort_unstable();
         for (name, relative) in entries {
             if names.contains(&name) || provider.except.contains(&name.as_str()) {

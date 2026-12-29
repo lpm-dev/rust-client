@@ -402,6 +402,13 @@ impl WorkspaceClosure {
             .map(|(_, selection)| selection.src_dir().to_path_buf())
             .collect()
     }
+
+    pub(in crate::commands::deploy) fn warnings(&self) -> Vec<String> {
+        self.providers
+            .iter()
+            .flat_map(|(_, selection)| selection.warnings().iter().cloned())
+            .collect()
+    }
 }
 
 /// The [`WorkspaceClosure`] `root_member_name` needs in a deploy to

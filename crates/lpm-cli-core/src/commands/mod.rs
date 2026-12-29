@@ -61,6 +61,7 @@ pub mod profile_snapshot;
 pub use lpm_cli_infra::proxy;
 pub mod publish;
 pub mod publish_common;
+mod publish_files;
 pub mod publish_npm;
 pub mod quality;
 pub mod query;

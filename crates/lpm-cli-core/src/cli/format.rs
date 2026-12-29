@@ -2399,6 +2399,7 @@ fn is_suppressed_security_suggestion(flag: &str) -> bool {
             | "--unverified-provenance"
             | "--unverified-provenance-all"
             | "--allow-secrets"
+            | "--allow-ts-exports"
             | "--trust-committed-approvals"
             | "--trust-manifest-hash"
             | "--no-verify-deps"

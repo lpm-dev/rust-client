@@ -81,6 +81,7 @@ pub(in crate::commands::deploy) struct MemberSelection {
     resolved: PathBuf,
     identity: publish_common::DirectoryIdentity,
     files: Vec<publish_common::TarballFile>,
+    warnings: Vec<String>,
     ships_lpm_json: bool,
     /// For each of `files`, what the scan read of it; empty when no scan ran.
     scanned: Vec<Option<ScannedBytes>>,
@@ -91,19 +92,10 @@ impl MemberSelection {
     pub(in crate::commands::deploy) fn src_dir(&self) -> &Path {
         &self.src_dir
     }
-}
 
-fn has_valid_lpm_config_in_source(
-    source: &cap_std::fs::Dir,
-    src_dir: &Path,
-) -> Result<bool, LpmError> {
-    Ok(
-        crate::commands::publish::read_optional_lpm_config_from_source_root(
-            source,
-            &src_dir.join("lpm.config.json"),
-        )?
-        .is_some(),
-    )
+    pub(in crate::commands::deploy) fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
 }
 
 /// [`MemberSelection`] for the package in `src_dir`, writing nothing, with
@@ -149,22 +141,27 @@ pub(in crate::commands::deploy) fn select_member_source(
         let source = Arc::new(publish_common::open_tarball_source_root(&canonical)?);
         let identity =
             publish_common::DirectoryIdentity::from_directory(&source).map_err(LpmError::Io)?;
-        // Enforce the raw-TypeScript entrypoint gate: workspace library
-        // providers are installed inside `node_modules` (where Node refuses
-        // TS), while root targets only fail closed on library `exports`.
-        let valid_source_delivery = has_valid_lpm_config_in_source(&source, src_dir)?;
-        if !valid_source_delivery {
-            if provider.is_some() {
-                crate::commands::manifest_projection::validate_no_executable_ts_entrypoints(
-                    &manifest, &package, "deploy",
-                )?;
-            } else {
-                crate::commands::manifest_projection::validate_no_executable_ts_exports(
-                    &manifest, &package, "deploy",
-                )?;
-            }
-        }
-        let files = publish_common::collect_package_files_with_root(&manifest, &source, None)?;
+        let mut warnings = if provider.is_some() {
+            crate::commands::manifest_projection::validate_executable_ts_entrypoints_in_dir(
+                &manifest,
+                Some(&canonical),
+                &package,
+                "deploy",
+                false,
+            )?
+        } else {
+            crate::commands::manifest_projection::validate_no_executable_ts_exports(
+                &manifest, &package, "deploy",
+            )?
+        };
+        let (files, file_warnings) =
+            publish_common::collect_package_files_with_source_root_and_warnings(
+                &manifest,
+                &source,
+                Some(&canonical),
+                None,
+            )?;
+        warnings.extend(file_warnings);
         let lpm_json = crate::commands::publish::shipped_lpm_json(&source, src_dir)?;
         let mut scanned = Vec::new();
         let mut scanned_lpm_json = None;
@@ -191,18 +188,20 @@ pub(in crate::commands::deploy) fn select_member_source(
         Ok((
             identity,
             files,
+            warnings,
             lpm_json.is_some(),
             scanned,
             scanned_lpm_json,
         ))
     };
-    let (identity, files, ships_lpm_json, scanned, scanned_lpm_json) =
+    let (identity, files, warnings, ships_lpm_json, scanned, scanned_lpm_json) =
         select().map_err(|error| refused_by_publish_rules(error, provider, src_dir))?;
     Ok(MemberSelection {
         src_dir: src_dir.to_path_buf(),
         resolved: canonical,
         identity,
         files,
+        warnings,
         ships_lpm_json,
         scanned,
         scanned_lpm_json,
@@ -356,6 +355,7 @@ pub(in crate::commands::deploy) fn write_member_source(
         ships_lpm_json,
         scanned,
         scanned_lpm_json,
+        warnings: _,
     } = selection;
     let source = Arc::new(publish_common::open_tarball_source_root(resolved)?);
     if publish_common::DirectoryIdentity::from_directory(&source).map_err(LpmError::Io)?

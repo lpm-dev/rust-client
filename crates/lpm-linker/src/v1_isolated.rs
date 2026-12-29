@@ -993,13 +993,14 @@ pub fn create_bin_links(
             }
         };
 
-        let bin_config = match &pkg_json.bin {
-            Some(b) => b,
-            None => continue,
-        };
-
         let pkg_name = pkg_json.name.as_deref().unwrap_or(&pkg.name);
-        let entries = bin_config.entries(pkg_name);
+        let entries = if let Some(bin_config) = &pkg_json.bin {
+            bin_config.entries(pkg_name)
+        } else if let Some(dir_rel) = pkg_json.directories_bin.as_deref() {
+            lpm_workspace::directories_bin_entries(&pkg_dir, dir_rel)
+        } else {
+            continue;
+        };
 
         if entries.is_empty() {
             continue;

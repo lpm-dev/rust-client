@@ -342,6 +342,7 @@ impl NpmPublishRefusal {
             headers,
             &crate::outbound_http::refusal_reason(Some(&body), &[]),
             &[],
+            NPM_REGISTRY_URL,
             "plain-pkg",
             "1.0.0",
             looked,
@@ -732,16 +733,74 @@ pub(crate) async fn require_public_package_for_provenance(
     )))
 }
 
+pub(crate) fn read_npm_config_registry_env_with(
+    get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<Option<String>, LpmError> {
+    let read = |key: &str| -> Result<Option<String>, LpmError> {
+        let Some(raw) = get_env(key) else {
+            return Ok(None);
+        };
+        let Some(text) = raw.to_str() else {
+            return Err(LpmError::Config(format!(
+                "{key} contains non-UTF-8 bytes; set it to a valid registry URL or unset it"
+            )));
+        };
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(LpmError::Config(format!(
+                "{key} is set to whitespace; set it to a valid registry URL or unset it"
+            )));
+        }
+        Ok(Some(trimmed.to_string()))
+    };
+    let upper = read("NPM_CONFIG_REGISTRY")?;
+    let lower = read("npm_config_registry")?;
+    let chosen = match (upper, lower) {
+        (Some(u), Some(l)) => {
+            if u.trim_end_matches('/') != l.trim_end_matches('/') {
+                return Err(LpmError::Config(
+                    "conflicting registry environment variables: NPM_CONFIG_REGISTRY and npm_config_registry are set to different values; unset one or set both to the same URL".into(),
+                ));
+            }
+            Some(u)
+        }
+        (Some(u), None) => Some(u),
+        (None, Some(l)) => Some(l),
+        (None, None) => None,
+    };
+    if let Some(ref url) = chosen {
+        validate_npm_registry_setting(url, "NPM_CONFIG_REGISTRY")?;
+    }
+    Ok(chosen)
+}
+
+pub(crate) fn read_npm_config_registry_env() -> Result<Option<String>, LpmError> {
+    read_npm_config_registry_env_with(|key| std::env::var_os(key))
+}
+
 /// Resolve the npm registry URL.
 ///
 /// Project config may route npm-compatible publishing to another
 /// HTTPS registry, but authentication for non-default registries is
 /// resolved separately as registry-scoped auth.
-pub fn resolve_npm_registry(npm_config: Option<&NpmPublishConfig>) -> String {
-    let resolved = npm_config
-        .and_then(|c| c.registry.as_deref())
-        .unwrap_or(NPM_REGISTRY_URL)
-        .to_string();
+pub fn resolve_npm_registry(npm_config: Option<&NpmPublishConfig>) -> Result<String, LpmError> {
+    let (resolved, source) =
+        if let Some(configured) = npm_config.and_then(|c| c.registry.as_deref()) {
+            (
+                configured.to_string(),
+                npm_config.map_or_else(|| "publish.npm.registry".to_string(), npm_registry_source),
+            )
+        } else if let Some(env_registry) = read_npm_config_registry_env()? {
+            (env_registry, "NPM_CONFIG_REGISTRY".to_string())
+        } else {
+            (
+                NPM_REGISTRY_URL.to_string(),
+                "publish.npm.registry".to_string(),
+            )
+        };
     if resolved.trim_end_matches('/') != NPM_REGISTRY_URL.trim_end_matches('/') {
         static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
         let mut warned = WARNED
@@ -751,13 +810,12 @@ pub fn resolve_npm_registry(npm_config: Option<&NpmPublishConfig>) -> String {
             tracing::warn!(
                 target_url = %crate::install_ui::safe_url_origin(&resolved),
                 default_url = NPM_REGISTRY_URL,
-                "{} overridden; registry-scoped auth is required for non-default npm registries",
-                npm_config.map_or_else(|| "publish.npm.registry".to_string(), npm_registry_source),
+                "{source} overridden; registry-scoped auth is required for non-default npm registries",
             );
             warned.push(resolved.clone());
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 /// Resolve the npm dist-tag.
@@ -789,6 +847,7 @@ pub(crate) async fn preflight_npm_publish_version_with_client(
     tag_explicit: bool,
     registry_url: &str,
 ) -> Result<NpmPublishVersionPreflight, LpmError> {
+    let version = crate::commands::publish_common::strip_semver_build_metadata(version);
     let current = lpm_semver::Version::parse(version)?;
     if current.is_prerelease() && !tag_explicit {
         return Err(prerelease_needs_a_tag());
@@ -944,6 +1003,7 @@ pub(crate) fn enforce_npm_version_policy(
     version: &str,
     tag_explicit: bool,
 ) -> Result<(), LpmError> {
+    let version = crate::commands::publish_common::strip_semver_build_metadata(version);
     let actual_name = metadata
         .name
         .as_deref()
@@ -970,6 +1030,7 @@ pub(crate) fn enforce_npm_version_policy(
         )));
     }
 
+    let version = crate::commands::publish_common::strip_semver_build_metadata(version);
     let current = lpm_semver::Version::parse(version)?;
     if current.is_prerelease() && !tag_explicit {
         return Err(prerelease_needs_a_tag());
@@ -997,6 +1058,7 @@ fn reject_implicit_latest_downgrade(
     published_versions: impl Iterator<Item = lpm_semver::Version>,
     version: &str,
 ) -> Result<(), LpmError> {
+    let version = crate::commands::publish_common::strip_semver_build_metadata(version);
     let current = lpm_semver::Version::parse(version)?;
     if let Some(highest) = published_versions
         .filter(|published_version| !published_version.is_prerelease())
@@ -1239,6 +1301,7 @@ async fn publish_to_npm_impl(
     clients: NpmPublishClientSource<'_>,
 ) -> Result<NpmPublishResult, LpmError> {
     let start = std::time::Instant::now();
+    let version = crate::commands::publish_common::strip_semver_build_metadata(version);
 
     validate_npm_publish_credential(token)?;
 
@@ -1546,6 +1609,7 @@ async fn handle_npm_answer(
             headers,
             &reason,
             secrets,
+            version_check.registry_url,
             version_check.npm_name,
             version_check.version,
             looked.as_ref(),
@@ -1557,25 +1621,46 @@ async fn handle_npm_answer(
 /// The refusal a registry's `status` and its `reason` for it make, with
 /// `looked` what a look for the version found, when the refusal read as a
 /// duplicate and LPM looked.
+#[allow(clippy::too_many_arguments)]
 fn npm_refusal(
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     reason: &str,
     secrets: &[&str],
+    registry_url: &str,
     npm_name: &str,
     version: &str,
     looked: Option<&Result<NpmPublishVersionPreflight, LpmError>>,
 ) -> NpmPublishRefusal {
     let said = crate::outbound_http::server_text(reason, secrets);
+    let is_default_npm = crate::commands::npm_auth::registry_is_default_npm(registry_url);
+    let registry_label = if is_default_npm {
+        "npm".to_string()
+    } else {
+        crate::commands::npm_auth::sanitized_registry_url(registry_url)
+    };
+    let login_hint = if is_default_npm {
+        "Run `lpm login --npm`".to_string()
+    } else {
+        format!("Run `lpm login --login-registry {registry_label} --token <token>`")
+    };
     let refused = |kind, message| NpmPublishRefusal {
         kind,
         message,
         version_used_up: false,
     };
     let status_refusal = |kind: NpmRefusalKind| match kind {
-        NpmRefusalKind::Forbidden => format!(
-            "token may lack publish permission. Create a granular token at npmjs.com/settings/tokens.\n  npm says: {said}"
-        ),
+        NpmRefusalKind::Forbidden => {
+            if is_default_npm {
+                format!(
+                    "token may lack publish permission. Create a granular token at npmjs.com/settings/tokens — npm says: {said}"
+                )
+            } else {
+                format!(
+                    "token may lack publish permission on {registry_label} — {registry_label} says: {said}"
+                )
+            }
+        }
         _ => format!("publish failed (HTTP {status}): {said}"),
     };
     let conflict_kind = || match status.as_u16() {
@@ -1585,21 +1670,24 @@ fn npm_refusal(
     match status.as_u16() {
         401 => refused(
             NpmRefusalKind::AuthRequired,
-            "check token permissions. Run `lpm login --npm`".to_string(),
+            format!("check token permissions. {login_hint}"),
         ),
         404 => refused(
             NpmRefusalKind::NotFound,
-            "this usually means the auth token is missing or invalid. Run `lpm login --npm`"
-                .to_string(),
+            format!("this usually means the auth token is missing or invalid. {login_hint}"),
         ),
         402 => refused(
             NpmRefusalKind::Refused,
-            "npm requires a paid plan for private packages. Publish with `access: \"public\"` or upgrade your npm plan.".to_string(),
+            format!(
+                "{registry_label} requires a paid plan for private packages. Publish with `access: \"public\"` or upgrade your plan."
+            ),
         ),
         403 | 409 => match looked {
             Some(Ok(NpmPublishVersionPreflight::AlreadyPublished)) => refused(
                 NpmRefusalKind::VersionExists,
-                format!("version {version} already exists on npm for {npm_name}. npm says: {said}"),
+                format!(
+                    "version {version} already exists on {registry_label} for {npm_name}. {registry_label} says: {said}"
+                ),
             ),
             Some(Ok(NpmPublishVersionPreflight::Available))
                 if says_published_before(reason, version) =>
@@ -1607,7 +1695,7 @@ fn npm_refusal(
                 NpmPublishRefusal {
                     kind: conflict_kind(),
                     message: format!(
-                        "{npm_name}@{version} was published before, and a version number can't be reused, even after it's unpublished. Publish a new version. npm says: {said}"
+                        "{npm_name}@{version} was published before on {registry_label}, and a version number can't be reused, even after it's unpublished. Publish a new version. {registry_label} says: {said}"
                     ),
                     version_used_up: true,
                 }
@@ -1631,7 +1719,11 @@ fn npm_refusal(
             NpmRefusalKind::RateLimited {
                 retry_after_secs: crate::outbound_http::retry_after_secs(headers),
             },
-            "npm rate limit exceeded. Wait and try again.".to_string(),
+            if is_default_npm {
+                "npm rate limit exceeded. Wait and try again.".into()
+            } else {
+                format!("npm rate limit exceeded on {registry_label}. Wait and try again.")
+            },
         ),
         400 => refused(NpmRefusalKind::Refused, format!("bad request: {said}")),
         500..=599 => refused(
@@ -2699,6 +2791,7 @@ mod tests {
             &reqwest::header::HeaderMap::new(),
             "invalid otp 123456 for npm-publish-secret-token",
             &[token_secret, "123456"],
+            NPM_REGISTRY_URL,
             "plain-pkg",
             "1.0.0",
             None,
@@ -2722,6 +2815,7 @@ mod tests {
                 &headers,
                 error,
                 &[],
+                NPM_REGISTRY_URL,
                 "plain-pkg",
                 "1.0.0",
                 looked,
@@ -2850,6 +2944,7 @@ mod tests {
                 &reqwest::header::HeaderMap::new(),
                 reason,
                 &[],
+                NPM_REGISTRY_URL,
                 "plain-pkg",
                 "1.0.0",
                 None,
@@ -2948,7 +3043,8 @@ mod tests {
         assert_eq!(error.error_code(), "version_exists", "{error}");
         let message = error.to_string();
         assert!(
-            message.contains("version 1.0.0 already exists on npm for plain-pkg"),
+            message.contains("version 1.0.0 already exists on http://127.0.0.1:")
+                && message.contains("for plain-pkg"),
             "{message}"
         );
         assert!(message.contains(NPM_BURNED_OR_DUPLICATE), "{message}");
@@ -3077,6 +3173,7 @@ mod tests {
             &reqwest::header::HeaderMap::new(),
             "",
             &[],
+            NPM_REGISTRY_URL,
             "plain-pkg",
             "1.0.0",
             None,
@@ -3125,6 +3222,129 @@ mod tests {
                 .map(ToString::to_string)
                 .as_deref(),
             Some("1.0.0")
+        );
+    }
+
+    #[test]
+    fn npm_registry_resolution_honors_npm_config_registry_env_var() {
+        let _env = crate::test_env::ScopedEnv::update([
+            (
+                "NPM_CONFIG_REGISTRY",
+                Some("https://private.example.test/".into()),
+            ),
+            ("npm_config_registry", None),
+        ]);
+        let resolved = resolve_npm_registry(None).unwrap();
+        assert_eq!(
+            resolved.trim_end_matches('/'),
+            "https://private.example.test"
+        );
+    }
+
+    #[test]
+    fn conflicting_npm_config_registry_env_vars_fail_closed() {
+        let err = read_npm_config_registry_env_with(|key| match key {
+            "NPM_CONFIG_REGISTRY" => Some("https://one.example.test/".into()),
+            "npm_config_registry" => Some("https://two.example.test".into()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(matches!(err, LpmError::Config(_)), "{err}");
+        assert!(err.to_string().contains("conflicting"), "{err}");
+
+        let matching = read_npm_config_registry_env_with(|key| match key {
+            "NPM_CONFIG_REGISTRY" => Some("https://same.example.test/".into()),
+            "npm_config_registry" => Some("https://same.example.test".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(matching.as_deref(), Some("https://same.example.test/"));
+
+        let invalid = read_npm_config_registry_env_with(|key| match key {
+            "npm_config_registry" => Some("http://insecure.example.test".into()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(invalid, LpmError::Publish(_) | LpmError::Config(_)),
+            "{invalid}"
+        );
+
+        let empty = read_npm_config_registry_env_with(|key| match key {
+            "NPM_CONFIG_REGISTRY" => Some("".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(empty, None, "exact empty string should be treated as unset");
+
+        let whitespace = read_npm_config_registry_env_with(|key| match key {
+            "NPM_CONFIG_REGISTRY" => Some("   \t  ".into()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(whitespace, LpmError::Config(_)),
+            "whitespace-only NPM_CONFIG_REGISTRY must fail closed: {whitespace}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt as _;
+            let non_utf8 = read_npm_config_registry_env_with(|key| match key {
+                "npm_config_registry" => Some(std::ffi::OsString::from_vec(vec![
+                    0xff, b'h', b't', b't', b'p',
+                ])),
+                _ => None,
+            })
+            .unwrap_err();
+            assert!(
+                matches!(non_utf8, LpmError::Config(_)),
+                "non-UTF-8 npm_config_registry must fail closed: {non_utf8}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_registry_refusals_name_actual_registry_without_embedded_newlines() {
+        let headers = reqwest::header::HeaderMap::new();
+        let forbidden = npm_refusal(
+            reqwest::StatusCode::FORBIDDEN,
+            &headers,
+            "permission denied",
+            &[],
+            "https://verdaccio.example.test/npm",
+            "my-pkg",
+            "1.0.0",
+            None,
+        );
+        assert!(
+            !forbidden.message.contains('\n'),
+            "refusal message must not contain raw newlines: {:?}",
+            forbidden.message
+        );
+        assert!(
+            forbidden.message.contains("https://verdaccio.example.test")
+                && !forbidden.message.contains("npmjs.com"),
+            "custom registry 403 must name actual registry instead of npmjs.com: {:?}",
+            forbidden.message
+        );
+
+        let dup_looked = Ok(NpmPublishVersionPreflight::AlreadyPublished);
+        let duplicate = npm_refusal(
+            reqwest::StatusCode::CONFLICT,
+            &headers,
+            "cannot overwrite version",
+            &[],
+            "https://verdaccio.example.test/npm",
+            "my-pkg",
+            "1.0.0",
+            Some(&dup_looked),
+        );
+        assert!(
+            duplicate.message.contains("https://verdaccio.example.test")
+                && !duplicate.message.contains("on npm"),
+            "custom registry duplicate must name actual registry instead of npm: {:?}",
+            duplicate.message
         );
     }
 }

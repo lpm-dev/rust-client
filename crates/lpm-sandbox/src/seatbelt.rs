@@ -263,12 +263,23 @@ pub(crate) fn render_profile_widening(
     for path in &gyp_target_dirs {
         push_subpath_rule(&mut out, path);
     }
-    let canon_source_dirs = spec
+    let mut all_canon_source_dirs: Vec<PathBuf> = spec
         .source_read_dirs
         .iter()
         .map(|path| canonicalize_or_passthrough(path, "source read directory"))
         .collect::<Result<Vec<_>, _>>()?;
-    for path in &canon_source_dirs {
+    all_canon_source_dirs.sort();
+    all_canon_source_dirs.dedup();
+    let mut minimal_source_dirs: Vec<PathBuf> = Vec::with_capacity(all_canon_source_dirs.len());
+    for path in &all_canon_source_dirs {
+        if !minimal_source_dirs
+            .iter()
+            .any(|ancestor| path.starts_with(ancestor))
+        {
+            minimal_source_dirs.push(path.clone());
+        }
+    }
+    for path in &minimal_source_dirs {
         push_subpath_rule(&mut out, &quoted_path(path, "source read directory")?);
     }
     if build_cache_isolation {
@@ -351,8 +362,36 @@ pub(crate) fn render_profile_widening(
     if !spec.read_project_full {
         render_secret_denies(&mut out, &canon_project_dir)?;
     }
-    for path in &canon_source_dirs {
-        render_secret_denies(&mut out, path)?;
+    let (single_deny_dirs, sibling_parent_dirs) =
+        partition_source_dirs_for_secret_denies(&all_canon_source_dirs);
+    let (inner_sibling_parents, outer_sibling_parents): (Vec<&PathBuf>, Vec<&PathBuf>) =
+        sibling_parent_dirs
+            .iter()
+            .partition(|parent| parent.starts_with(&canon_project_dir));
+    for parent in &outer_sibling_parents {
+        render_sibling_parent_secret_denies(&mut out, parent)?;
+    }
+    if !build_cache_isolation
+        && !outer_sibling_parents.is_empty()
+        && spec.read_project_full
+        && outer_sibling_parents
+            .iter()
+            .any(|parent| canon_project_dir.starts_with(parent))
+    {
+        out.push_str("(allow file-read*\n");
+        push_subpath_rule(
+            &mut out,
+            &quoted_path(&canon_project_dir, "full-read project dir")?,
+        );
+        out.push_str(")\n");
+    }
+    for parent in &inner_sibling_parents {
+        render_sibling_parent_secret_denies(&mut out, parent)?;
+    }
+    for path in &single_deny_dirs {
+        if !spec.read_project_full || path != &canon_project_dir {
+            render_secret_denies(&mut out, path)?;
+        }
     }
     // Keychain files stay unreadable wherever a script has read access,
     // except the system's own, which certificate trust needs.
@@ -1724,6 +1763,104 @@ fn render_secret_denies(out: &mut String, canon_project_dir: &Path) -> Result<()
             }
         }
         out.push_str("$\")\n");
+    }
+    out.push_str(")\n");
+    Ok(())
+}
+
+fn partition_source_dirs_for_secret_denies(
+    canon_source_dirs: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut by_parent: std::collections::BTreeMap<PathBuf, Vec<PathBuf>> =
+        std::collections::BTreeMap::new();
+    let mut singles = Vec::new();
+    for path in canon_source_dirs {
+        if let Some(parent) = path.parent()
+            && parent.parent().is_some()
+        {
+            by_parent
+                .entry(parent.to_path_buf())
+                .or_default()
+                .push(path.clone());
+        } else {
+            singles.push(path.clone());
+        }
+    }
+    let mut sibling_parents = Vec::new();
+    for (parent, mut members) in by_parent {
+        if members.len() >= 2 {
+            sibling_parents.push(parent);
+        } else {
+            singles.append(&mut members);
+        }
+    }
+    singles.sort();
+    singles.dedup();
+    sibling_parents.sort();
+    sibling_parents.dedup();
+    (singles, sibling_parents)
+}
+
+fn render_sibling_parent_secret_denies(
+    out: &mut String,
+    parent_root: &Path,
+) -> Result<(), SandboxError> {
+    let root_str = parent_root
+        .to_str()
+        .ok_or_else(|| SandboxError::ProfileRenderFailed {
+            reason: format!("parent_root is not valid UTF-8: {}", parent_root.display()),
+        })?;
+    check_sbpl_spellable(root_str, "sibling_parent_secret_deny")?;
+    let trimmed_root = root_str.trim_end_matches('/');
+    let root_re = regex_escape_literal_path(trimmed_root);
+    let mut not_nm = String::with_capacity(280);
+    push_not_node_modules(&mut not_nm);
+
+    out.push_str("(deny file-read*\n");
+    if !SECRET_LITERAL_PATHS.is_empty() {
+        let mut pattern = format!("^{root_re}/{not_nm}/(");
+        for (idx, rel) in SECRET_LITERAL_PATHS.iter().enumerate() {
+            if idx > 0 {
+                pattern.push('|');
+            }
+            pattern.push_str(&regex_escape_literal_path(rel));
+        }
+        pattern.push_str(")$");
+        out.push_str("  ");
+        push_regex_filter(out, &pattern);
+        out.push('\n');
+    }
+    if !SECRET_SUBPATH_DIRS.is_empty() {
+        let mut pattern = format!("^{root_re}/{not_nm}/(");
+        for (idx, rel) in SECRET_SUBPATH_DIRS.iter().enumerate() {
+            if idx > 0 {
+                pattern.push('|');
+            }
+            pattern.push_str(&regex_escape_literal_path(rel));
+        }
+        pattern.push_str(")(/|$)");
+        out.push_str("  ");
+        push_regex_filter(out, &pattern);
+        out.push('\n');
+    }
+    if !SECRET_FILE_EXTENSIONS.is_empty() {
+        let mut pattern = format!("^{root_re}/{not_nm}/({not_nm}/)*[^/]*(");
+        for (idx, ext) in SECRET_FILE_EXTENSIONS.iter().enumerate() {
+            if idx > 0 {
+                pattern.push('|');
+            }
+            for ch in ext.chars() {
+                if ch == '.' {
+                    pattern.push_str(r"\.");
+                } else {
+                    pattern.push(ch);
+                }
+            }
+        }
+        pattern.push_str(")$");
+        out.push_str("  ");
+        push_regex_filter(out, &pattern);
+        out.push('\n');
     }
     out.push_str(")\n");
     Ok(())
@@ -5357,5 +5494,309 @@ mod tests {
         let opens = block.matches('(').count();
         let closes = block.matches(')').count();
         assert_eq!(opens, closes, "unbalanced parens in deny block:\n{block}");
+    }
+
+    #[test]
+    fn seatbelt_secret_deny_blocks_stay_constant_for_four_hundred_workspace_siblings() {
+        let ws = tempfile::tempdir().unwrap();
+        let packages = ws.path().join("packages");
+        std::fs::create_dir_all(&packages).unwrap();
+        let mut sibling_dirs = Vec::with_capacity(400);
+        for idx in 0..400 {
+            let dir = packages.join(format!("pkg-{idx:03}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            sibling_dirs.push(dir);
+        }
+
+        let mut two_spec = spec();
+        two_spec.project_dir = sibling_dirs[0].clone();
+        two_spec.source_read_dirs = sibling_dirs[1..3].to_vec();
+        let profile_two = render_profile(&two_spec, false).unwrap();
+
+        let mut many_spec = spec();
+        many_spec.project_dir = sibling_dirs[0].clone();
+        many_spec.source_read_dirs = sibling_dirs[1..].to_vec();
+        let profile_many = render_profile(&many_spec, false).unwrap();
+
+        let deny_blocks_two = profile_two.matches("(deny file-read*").count();
+        let deny_blocks_many = profile_many.matches("(deny file-read*").count();
+        assert_eq!(
+            deny_blocks_two, deny_blocks_many,
+            "secret deny block count must stay O(1) across 400 sibling source dirs"
+        );
+        assert!(
+            profile_many.len() < 64 * 1024,
+            "400-member seatbelt profile must stay well below ARG_MAX, got {} bytes",
+            profile_many.len()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_sibling_denies_preserve_project_src_secrets_and_workspace_node_modules_pem() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(ws.path()).unwrap();
+        let pkg_a = root.join("packages/pkg-a");
+        let pkg_b = root.join("packages/pkg-b");
+        let pkg_build = root.join("packages/build");
+        let deep_w1 = root.join("services/api/workers/w1");
+        let ws_nm = root.join("node_modules/ca-pkg");
+        let tmp_dir = root.join("tmp");
+        let store_dir = root.join("store");
+        let home_dir = root.join("home");
+        for d in [
+            pkg_a.join("src/secrets"),
+            pkg_b.clone(),
+            pkg_build.clone(),
+            deep_w1.clone(),
+            ws_nm.clone(),
+            tmp_dir.clone(),
+            store_dir.clone(),
+            home_dir.clone(),
+        ] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        std::fs::write(pkg_a.join("src/secrets/index.ts"), "export const ok = 1;").unwrap();
+        std::fs::write(pkg_build.join(".env"), "BUILD_SECRET=1").unwrap();
+        std::fs::write(deep_w1.join(".env"), "WORKER_SECRET=1").unwrap();
+        std::fs::write(ws_nm.join("ca.pem"), "CERT").unwrap();
+
+        let mut s = spec();
+        s.package_dir = pkg_a.clone();
+        s.project_dir = pkg_a.clone();
+        s.tmpdir = tmp_dir;
+        s.store_root = store_dir;
+        s.home_dir = home_dir;
+        s.dependency_read_dirs = vec![root.join("node_modules")];
+        s.source_read_dirs = vec![pkg_b, pkg_build.clone(), deep_w1.clone()];
+
+        let sandbox = crate::macos::SeatbeltSandbox::new(
+            s,
+            crate::SandboxMode::Enforce,
+            crate::SandboxOptions::default(),
+        )
+        .unwrap();
+
+        let probe_script = format!(
+            "cat '{}' >/dev/null && echo READ_SRC_SECRETS; \
+             cat '{}' >/dev/null && echo READ_NM_PEM; \
+             cat '{}' >/dev/null 2>&1 && echo LEAK_BUILD_ENV || echo DENIED_BUILD_ENV; \
+             cat '{}' >/dev/null 2>&1 && echo LEAK_DEEP_ENV || echo DENIED_DEEP_ENV",
+            pkg_a.join("src/secrets/index.ts").display(),
+            ws_nm.join("ca.pem").display(),
+            pkg_build.join(".env").display(),
+            deep_w1.join(".env").display(),
+        );
+        let mut cmd = crate::SandboxedCommand::new("/bin/sh")
+            .arg("-c")
+            .arg(probe_script);
+        cmd.stdout = crate::SandboxStdio::Piped;
+        cmd.stderr = crate::SandboxStdio::Piped;
+        let out = crate::Sandbox::spawn(&sandbox, cmd)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("READ_SRC_SECRETS"), "stdout={stdout}");
+        assert!(stdout.contains("READ_NM_PEM"), "stdout={stdout}");
+        assert!(stdout.contains("DENIED_BUILD_ENV"), "stdout={stdout}");
+        assert!(stdout.contains("DENIED_DEEP_ENV"), "stdout={stdout}");
+    }
+
+    #[test]
+    fn seatbelt_nested_workspace_member_keeps_secret_denies_when_parent_member_is_also_source() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(ws.path()).unwrap();
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        let pkg_c = root.join("packages/c");
+        let nested_p = root.join("packages/b/plugins/p");
+        for d in [&pkg_a, &pkg_b, &pkg_c, &nested_p] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let mut s = spec();
+        s.package_dir = pkg_a.clone();
+        s.project_dir = pkg_a;
+        s.source_read_dirs = vec![pkg_b, pkg_c, nested_p.clone()];
+
+        let profile = render_profile(&s, false).unwrap();
+        let nested_env = format!("(literal \"{}/.env\")", nested_p.display());
+        let nested_secrets = format!("(subpath \"{}/secrets\")", nested_p.display());
+        assert!(
+            profile.contains(&nested_env),
+            "nested workspace member must keep .env deny: {profile}"
+        );
+        assert!(
+            profile.contains(&nested_secrets),
+            "nested workspace member must keep secrets/ deny: {profile}"
+        );
+    }
+
+    #[test]
+    fn seatbelt_flat_workspace_root_project_full_read_keeps_sibling_member_env_denied() {
+        let ws = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(ws.path()).unwrap();
+        let lib1 = root.join("lib1");
+        let lib2 = root.join("lib2");
+        for d in [&lib1, &lib2] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let mut s = spec();
+        s.package_dir = root.clone();
+        s.project_dir = root.clone();
+        s.read_project_full = true;
+        s.source_read_dirs = vec![lib1, lib2];
+
+        let profile = render_profile(&s, false).unwrap();
+        let deny_pos = profile
+            .find("(deny file-read*")
+            .expect("sibling secret denies must be emitted");
+        let write_pos = profile
+            .find("(allow file-write*")
+            .expect("file-write section must follow file-read denies");
+        let read_after_deny = &profile[deny_pos..write_pos];
+        let reallow_root = format!("(subpath \"{}\")", root.display());
+        assert!(
+            !read_after_deny.contains(&reallow_root),
+            "flat workspace root with read_project_full must not re-allow workspace root in file-read* after sibling secret denies: {read_after_deny}"
+        );
+    }
+
+    #[test]
+    fn seatbelt_read_project_full_reallow_preserves_nested_sibling_and_single_member_denies_and_respects_isolation()
+     {
+        let ws = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(ws.path()).unwrap();
+        let pkg_a = root.join("packages/a");
+        let pkg_b = root.join("packages/b");
+        let pkg_c = root.join("packages/c");
+        let nested_p1 = pkg_a.join("plugins/p1");
+        let nested_p2 = pkg_a.join("plugins/p2");
+        let nested_single = pkg_a.join("extra/solo");
+        for d in [
+            &pkg_a,
+            &pkg_b,
+            &pkg_c,
+            &nested_p1,
+            &nested_p2,
+            &nested_single,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+
+        let mut s = spec();
+        s.package_dir = pkg_a.clone();
+        s.project_dir = pkg_a.clone();
+        s.read_project_full = true;
+        s.source_read_dirs = vec![pkg_b, pkg_c, nested_p1, nested_p2, nested_single.clone()];
+
+        let profile = render_profile(&s, false).unwrap();
+        let write_pos = profile
+            .find("(allow file-write*")
+            .expect("file-write section");
+        let read_section = &profile[..write_pos];
+        let reallow_a = format!("(allow file-read*\n  (subpath \"{}\")\n)", pkg_a.display());
+        let reallow_pos = read_section.find(&reallow_a).expect(
+            "read_project_full must re-allow project_dir after outer sibling parent denies",
+        );
+        let after_reallow = &read_section[reallow_pos + reallow_a.len()..];
+        assert!(
+            after_reallow.contains("/packages/a/plugins/"),
+            "nested sibling parent denies under project_dir must appear after read_project_full re-allow: {after_reallow}"
+        );
+        let nested_single_env = format!("(literal \"{}/.env\")", nested_single.display());
+        assert!(
+            after_reallow.contains(&nested_single_env),
+            "single nested member deny under project_dir must appear after read_project_full re-allow: {after_reallow}"
+        );
+
+        let isolated = render_profile_with_toolchain(&s, false, true, None).unwrap();
+        let iso_write_pos = isolated
+            .find("(allow file-write*")
+            .expect("file-write section");
+        assert!(
+            !isolated[..iso_write_pos].contains(&reallow_a),
+            "build_cache_isolation must suppress read_project_full re-allow block"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_flat_workspace_with_build_cache_isolation_reads_node_modules_and_denies_sibling_env()
+     {
+        let ws = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(ws.path()).unwrap();
+        let app = root.join("app");
+        let lib1 = root.join("lib1");
+        let lib2 = root.join("lib2");
+        let nm_ca = root.join("node_modules/ca-pkg");
+        let nm_secrets = root.join("node_modules/secrets");
+        let nm_virtual_ca = root.join("node_modules/.lpm/ca-pkg@1/node_modules/ca-pkg");
+        let tmp_dir = root.join("tmp");
+        let store_dir = root.join("store");
+        let home_dir = root.join("home");
+        for d in [
+            &app,
+            &lib1,
+            &lib2,
+            &nm_ca,
+            &nm_secrets,
+            &nm_virtual_ca,
+            &tmp_dir,
+            &store_dir,
+            &home_dir,
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(nm_ca.join("ca.pem"), "CERT").unwrap();
+        std::fs::write(nm_secrets.join("index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(nm_virtual_ca.join("ca.pem"), "VIRTUAL_CERT").unwrap();
+        std::fs::write(lib1.join(".env"), "SIBLING_SECRET=1").unwrap();
+
+        let mut s = spec();
+        s.package_dir = app.clone();
+        s.project_dir = app;
+        s.tmpdir = tmp_dir;
+        s.store_root = store_dir;
+        s.home_dir = home_dir;
+        s.dependency_read_dirs = vec![
+            root.join("node_modules"),
+            root.join("node_modules/.lpm/ca-pkg@1/node_modules"),
+        ];
+        s.source_read_dirs = vec![lib1.clone(), lib2];
+
+        let options = crate::SandboxOptions {
+            build_cache_isolation: true,
+            ..crate::SandboxOptions::default()
+        };
+        let sandbox =
+            crate::macos::SeatbeltSandbox::new(s, crate::SandboxMode::Enforce, options).unwrap();
+
+        let probe_script = format!(
+            "cat '{}' >/dev/null && echo READ_NM_PEM; \
+             cat '{}' >/dev/null && echo READ_NM_SECRETS; \
+             cat '{}' >/dev/null && echo READ_VIRTUAL_PEM; \
+             cat '{}' >/dev/null 2>&1 && echo LEAK_LIB1_ENV || echo DENIED_LIB1_ENV",
+            nm_ca.join("ca.pem").display(),
+            nm_secrets.join("index.js").display(),
+            nm_virtual_ca.join("ca.pem").display(),
+            lib1.join(".env").display(),
+        );
+        let mut cmd = crate::SandboxedCommand::new("/bin/sh")
+            .arg("-c")
+            .arg(probe_script);
+        cmd.stdout = crate::SandboxStdio::Piped;
+        cmd.stderr = crate::SandboxStdio::Piped;
+        let out = crate::Sandbox::spawn(&sandbox, cmd)
+            .unwrap()
+            .wait_with_output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("READ_NM_PEM"), "stdout={stdout}");
+        assert!(stdout.contains("READ_NM_SECRETS"), "stdout={stdout}");
+        assert!(stdout.contains("READ_VIRTUAL_PEM"), "stdout={stdout}");
+        assert!(stdout.contains("DENIED_LIB1_ENV"), "stdout={stdout}");
     }
 }

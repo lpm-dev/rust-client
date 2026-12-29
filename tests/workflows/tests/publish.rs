@@ -2131,7 +2131,7 @@ async fn publish_lifecycle_scripts_in_a_workspace_member_read_only_what_the_memb
              read linked member\n\
              read published member\n\
              refused root notes\n\
-             refused unlinked member\n\
+             read unlinked member\n\
              refused stray link\n",
             "{layout}\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&output.stdout),
@@ -8300,8 +8300,8 @@ fn publish_dry_run_to_a_custom_registry_without_its_token_is_auth_required() {
     assert_eq!(envelope["error_code"], "auth_required", "{envelope:#}");
     let error = envelope["error"].as_str().unwrap();
     assert!(
-        error.contains("no token found for https://registry.example.test")
-            && !error.contains("/npm"),
+        error.contains("no token found for https://registry.example.test/npm")
+            && error.contains("--login-registry https://registry.example.test/npm"),
         "{envelope:#}"
     );
 }

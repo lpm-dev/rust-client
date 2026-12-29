@@ -189,6 +189,7 @@ pub(crate) struct PreparedTarball {
     pub(crate) readme: Option<String>,
     pub(crate) quality_collector: Option<lpm_security::quality::QualityCollector>,
     pub(crate) package_json_bytes: Option<Vec<u8>>,
+    pub(crate) warnings: Vec<String>,
 }
 
 pub(crate) struct RewrittenTarball {
@@ -586,8 +587,12 @@ fn prepare_tarball_with_source_root_and_open_hook(
 
     before_file_collection();
     let ancestor_root = (!options.skip_ancestor_ignores).then_some(canonical_root);
-    let project_files =
-        collect_package_files_with_root(pkg_json, project_source_dir, ancestor_root)?;
+    let (project_files, file_warnings) = collect_package_files_with_roots(
+        pkg_json,
+        project_source_dir,
+        Some(canonical_root),
+        ancestor_root,
+    )?;
     let mut candidates = Vec::with_capacity(project_files.len());
     for file in project_files {
         push_tarball_candidate(
@@ -679,7 +684,7 @@ fn prepare_tarball_with_source_root_and_open_hook(
     let mut readme: Option<(usize, String)> = None;
     let mut quality_collector = options.collect_quality.then(|| {
         let is_swift = options.explicit_ecosystem == Some("swift")
-            || (options.explicit_ecosystem.is_none_or(|eco| eco == "js")
+            || (options.explicit_ecosystem.is_none()
                 && candidates.iter().any(|c| c.archive_path == "Package.swift"));
         let ecosystem = if is_swift {
             lpm_security::quality::QualityEcosystem::Swift
@@ -767,11 +772,30 @@ fn prepare_tarball_with_source_root_and_open_hook(
             candidate.secret_scan = CandidateScan::Done;
         }
     }
-    let bin_archive_paths: std::collections::HashSet<String> = manifest_entrypoints(pkg_json)
+    let mut bin_archive_paths: std::collections::HashSet<String> = manifest_entrypoints(pkg_json)
         .filter(|(field, _)| *field == "bin")
-        .filter_map(|(_, raw)| normalize_manifest_entrypoint_path(raw).ok().flatten())
-        .map(|rel| portable_relative(&rel))
+        .filter_map(|(_, raw)| lpm_workspace::normalize_bin_path(raw))
         .collect();
+    if pkg_json.get("bin").is_none()
+        && let Some(dir_bin) = pkg_json
+            .get("directories")
+            .and_then(|d| d.get("bin"))
+            .and_then(serde_json::Value::as_str)
+        && let Some(prefix) = lpm_workspace::normalize_bin_path(dir_bin)
+    {
+        let expected_prefix = format!("{prefix}/");
+        for candidate in &candidates {
+            if let Some(rest) = candidate.archive_path.strip_prefix(&expected_prefix)
+                && !rest.contains('/')
+                && !rest.starts_with('.')
+            {
+                bin_archive_paths.insert(candidate.archive_path.clone());
+            }
+        }
+    }
+    for exec_path in publish_config_executable_files(pkg_json)? {
+        bin_archive_paths.insert(exec_path);
+    }
 
     let (gzipped, (), hashes) = write_gzipped_tar(max_archive_bytes, |builder| {
         let mut source_cursor = TarballSourceCursor::new();
@@ -1068,6 +1092,7 @@ fn prepare_tarball_with_source_root_and_open_hook(
         readme: readme.map(|(_, content)| content),
         quality_collector,
         package_json_bytes,
+        warnings: file_warnings,
     })
 }
 
@@ -1627,11 +1652,59 @@ fn is_safe_entry(path: &Path, canonical_root: &Path) -> bool {
 /// dependencies, skills and manifest overrides: package-relative, `/`
 /// separated, sorted. With a `files` field, the files it selects, and else
 /// every file but the common ignores. Symbolic links are left out.
+#[cfg(test)]
 pub(crate) fn collect_package_files_with_root(
     pkg_json: &serde_json::Value,
     source_dir: &Dir,
     canonical_root: Option<&Path>,
 ) -> Result<Vec<TarballFile>, LpmError> {
+    let (files, _) =
+        collect_package_files_with_roots(pkg_json, source_dir, canonical_root, canonical_root)?;
+    Ok(files)
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub(crate) struct PublishWarningDetail {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+}
+
+pub(crate) fn structured_warning_details(warnings: &[String]) -> Vec<PublishWarningDetail> {
+    warnings
+        .iter()
+        .map(|message| {
+            let code = if message.contains("now match only at the package root") {
+                "files_root_anchored_migration"
+            } else if message.contains("TypeScript target(s) in package-internal") {
+                "ts_entrypoint_non_node_condition"
+            } else if message.contains("allowing executable TypeScript entrypoint(s)") {
+                "ts_exports_allowed"
+            } else {
+                "publish_warning"
+            };
+            PublishWarningDetail {
+                code,
+                message: message.clone(),
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn collect_package_files_with_source_root_and_warnings(
+    pkg_json: &serde_json::Value,
+    source_dir: &Dir,
+    source_root_path: Option<&Path>,
+    ancestor_root: Option<&Path>,
+) -> Result<(Vec<TarballFile>, Vec<String>), LpmError> {
+    collect_package_files_with_roots(pkg_json, source_dir, source_root_path, ancestor_root)
+}
+
+fn collect_package_files_with_roots(
+    pkg_json: &serde_json::Value,
+    source_dir: &Dir,
+    source_root_path: Option<&Path>,
+    ancestor_root: Option<&Path>,
+) -> Result<(Vec<TarballFile>, Vec<String>), LpmError> {
     let home = LpmHome::active()?;
     if home.is(&source_dir.dir_metadata()?, source_dir)? {
         return Err(LpmError::LpmHome(
@@ -1641,6 +1714,7 @@ pub(crate) fn collect_package_files_with_root(
         ));
     }
     let mut result = Vec::new();
+    let mut migration_tracker = super::publish_files::FilesMigrationTracker::default();
 
     if let Some(metadata) = safe_cap_metadata(source_dir, Path::new("package.json"))?
         && metadata.is_file()
@@ -1654,20 +1728,38 @@ pub(crate) fn collect_package_files_with_root(
         )?;
     }
 
-    if let Some(files_arr) = pkg_json.get("files").and_then(|f| f.as_array()) {
-        let matcher = PublishFilesMatcher::parse(files_arr)?;
-        let mut subdir_matchers = Vec::new();
-        collect_explicit_matches(
-            source_dir,
-            Path::new(""),
-            canonical_root,
-            &mut subdir_matchers,
-            &matcher,
-            home,
-            &mut result,
-        )?;
-    } else {
-        collect_all_files(source_dir, canonical_root, home, &mut result)?;
+    match pkg_json.get("files") {
+        Some(serde_json::Value::Array(files_arr)) => {
+            let matcher = super::publish_files::PublishFilesMatcher::parse(files_arr)?;
+            let mut subdir_matchers = Vec::new();
+            collect_explicit_matches(
+                source_dir,
+                Path::new(""),
+                source_root_path,
+                ancestor_root,
+                &mut subdir_matchers,
+                None,
+                &matcher,
+                &mut migration_tracker,
+                home,
+                &mut result,
+            )?;
+        }
+        None | Some(serde_json::Value::Null) => {
+            collect_all_files(
+                source_dir,
+                pkg_json,
+                source_root_path,
+                ancestor_root,
+                home,
+                &mut result,
+            )?;
+        }
+        Some(_) => {
+            return Err(LpmError::PackageJson(
+                "package.json `files` must be an array of strings".to_string(),
+            ));
+        }
     }
     collect_required_manifest_files(
         source_dir,
@@ -1755,7 +1847,7 @@ pub(crate) fn collect_package_files_with_root(
     result.sort_unstable_by(|left, right| left.path.cmp(&right.path));
     result.dedup_by(|left, right| left.path == right.path);
 
-    Ok(result)
+    Ok((result, migration_tracker.into_warnings()))
 }
 
 /// Root files publish reads and ships under their own names, rewritten.
@@ -2222,180 +2314,6 @@ fn publish_archive_directory_can_contain_file(path: &Path) -> bool {
         && minimum_file_bytes <= lpm_extractor::DEFAULT_MAX_ARCHIVE_PATH_BYTES
 }
 
-struct PublishFilesMatcher {
-    rules: Vec<PublishFilesRule>,
-    traversal_roots: Vec<String>,
-}
-
-struct PublishFilesRule {
-    include: bool,
-    patterns: [ferralk_glob::Pattern; 2],
-}
-
-impl PublishFilesMatcher {
-    fn parse(files: &[serde_json::Value]) -> Result<Self, LpmError> {
-        let mut rules = Vec::with_capacity(files.len());
-        let mut traversal_roots = Vec::with_capacity(files.len());
-        for raw in files.iter().filter_map(serde_json::Value::as_str) {
-            let (include, pattern) = parse_publish_files_rule(raw);
-            let trimmed = pattern.trim();
-            if !trimmed.is_empty() && trimmed.bytes().all(|b| b == b'/' || b == b'\\') {
-                continue;
-            }
-            let (normalized, anchored) = normalize_publish_files_pattern(pattern)?;
-            let normalized = if normalized.is_empty() {
-                "**".to_string()
-            } else {
-                normalized
-            };
-            let is_glob = normalized
-                .bytes()
-                .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b'{' | b'('));
-            let match_base = !anchored && !normalized.contains('/') && is_glob;
-            let matching_pattern = if match_base {
-                format!("**/{normalized}")
-            } else {
-                normalized.clone()
-            };
-            if include {
-                let traversal_root = if match_base {
-                    String::new()
-                } else {
-                    publish_pattern_traversal_root(&normalized)
-                };
-                traversal_roots.push(traversal_root.to_ascii_lowercase());
-            }
-            let descendants = format!("{matching_pattern}/**");
-            rules.push(PublishFilesRule {
-                include,
-                patterns: [
-                    compile_publish_files_pattern(&matching_pattern, raw)?,
-                    compile_publish_files_pattern(&descendants, raw)?,
-                ],
-            });
-        }
-        traversal_roots.sort();
-        traversal_roots.dedup();
-        if traversal_roots.iter().any(String::is_empty) {
-            traversal_roots.clear();
-            traversal_roots.push(String::new());
-        }
-        Ok(Self {
-            rules,
-            traversal_roots,
-        })
-    }
-
-    #[inline]
-    fn is_match_portable(&self, path: &str) -> bool {
-        self.rules
-            .iter()
-            .rev()
-            .find(|rule| {
-                rule.patterns
-                    .iter()
-                    .any(|pattern| pattern.is_match_glob_path(path.as_bytes()))
-            })
-            .is_some_and(|rule| rule.include)
-    }
-
-    #[inline]
-    fn can_match_descendant(&self, directory: &Path) -> bool {
-        if self.traversal_roots.first().is_some_and(String::is_empty) {
-            return true;
-        }
-        let directory = portable_relative(directory).to_ascii_lowercase();
-        self.traversal_roots.iter().any(|root| {
-            root.is_empty()
-                || portable_path_starts_with(&directory, root)
-                || portable_path_starts_with(root, &directory)
-        })
-    }
-}
-
-fn parse_publish_files_rule(raw: &str) -> (bool, &str) {
-    let mut include = true;
-    let mut pattern = raw;
-    while let Some(remainder) = pattern.strip_prefix('!') {
-        if remainder.starts_with('(') {
-            break;
-        }
-        include = !include;
-        pattern = remainder;
-    }
-    (include, pattern)
-}
-
-fn publish_pattern_traversal_root(pattern: &str) -> String {
-    let mut root = String::new();
-    for segment in pattern.split('/') {
-        if segment
-            .as_bytes()
-            .iter()
-            .any(|byte| matches!(byte, b'*' | b'?' | b'[' | b'{' | b'('))
-        {
-            break;
-        }
-        if !root.is_empty() {
-            root.push('/');
-        }
-        root.push_str(segment);
-    }
-    root
-}
-
-fn portable_path_starts_with(path: &str, prefix: &str) -> bool {
-    path == prefix
-        || path
-            .strip_prefix(prefix)
-            .is_some_and(|remainder| remainder.starts_with('/'))
-}
-
-fn normalize_publish_files_pattern(raw: &str) -> Result<(String, bool), LpmError> {
-    let normalized = raw.replace('\\', "/");
-    let anchored = normalized.starts_with('/');
-    let mut result = String::with_capacity(normalized.len());
-    for segment in normalized.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if segment == ".." {
-            return Err(unsafe_publish_files_pattern(raw));
-        }
-        if !result.is_empty() {
-            result.push('/');
-        }
-        result.push_str(segment);
-    }
-    Ok((result, anchored))
-}
-
-fn compile_publish_files_pattern(
-    pattern: &str,
-    original: &str,
-) -> Result<ferralk_glob::Pattern, LpmError> {
-    let options = ferralk_glob::PatternOptions::default()
-        .braces(true)
-        .recursive_double_star(true)
-        .extglob(true)
-        .match_hidden(true)
-        .case_insensitive(true)
-        .escape(false);
-    ferralk_glob::Pattern::compile(pattern.as_bytes(), options).map_err(|error| {
-        LpmError::PackageJson(format!(
-            "invalid package.json `files` pattern {}: {error}",
-            lpm_common::sanitize_terminal_inline(original)
-        ))
-    })
-}
-
-fn unsafe_publish_files_pattern(pattern: &str) -> LpmError {
-    LpmError::PackageJson(format!(
-        "package.json `files` entry must stay within the project: {}",
-        lpm_common::sanitize_terminal_inline(pattern)
-    ))
-}
-
 fn is_npm_default_excluded_entry(name: &str, is_dir: bool) -> bool {
     if is_dir
         && (name.eq_ignore_ascii_case(".svn")
@@ -2417,29 +2335,43 @@ fn is_npm_default_excluded_entry(name: &str, is_dir: bool) -> bool {
 
 fn load_subdir_ignore_tolerant(
     directory: &Dir,
+    source_root_path: Option<&Path>,
     relative_dir: &Path,
-) -> Result<Option<ignore::gitignore::Gitignore>, LpmError> {
-    let Some(name) = preferred_ignore_file(directory)? else {
+) -> Result<Option<super::publish_files::NpmIgnoreMatcher>, LpmError> {
+    let Some((name, source, is_symlink)) =
+        super::publish_files::preferred_ignore_file_entry(directory)?
+    else {
         return Ok(None);
     };
-    load_cap_ignore_inner(directory, relative_dir, name, true)
+    let host_dir = source_root_path.map(|root| root.join(relative_dir));
+    super::publish_files::load_npm_ignore_matcher(
+        directory,
+        host_dir.as_deref(),
+        source_root_path,
+        relative_dir,
+        name,
+        source,
+        is_symlink,
+        true,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_explicit_matches(
     directory: &Dir,
     relative_dir: &Path,
+    source_root_path: Option<&Path>,
     canonical_root: Option<&Path>,
-    matchers: &mut Vec<ignore::gitignore::Gitignore>,
-    matcher: &PublishFilesMatcher,
+    matchers: &mut Vec<super::publish_files::NpmIgnoreMatcher>,
+    inherited_site: Option<super::publish_files::IgnoreSite>,
+    matcher: &super::publish_files::PublishFilesMatcher,
+    migration_tracker: &mut super::publish_files::FilesMigrationTracker,
     home: LpmHome,
     result: &mut Vec<TarballFile>,
 ) -> Result<(), LpmError> {
     validate_publish_archive_path(relative_dir)?;
-    // Matching npm-packlist: root .npmignore/.gitignore are ignored when
-    // `package.json#files` is present, while nested ignore files inside
-    // selected subdirectories still apply.
     let subdir_ignore = if !relative_dir.as_os_str().is_empty() {
-        load_subdir_ignore_tolerant(directory, relative_dir)?
+        load_subdir_ignore_tolerant(directory, source_root_path, relative_dir)?
     } else {
         None
     };
@@ -2467,20 +2399,39 @@ fn collect_explicit_matches(
         if is_npm_default_excluded_entry(&display_name, is_directory) {
             continue;
         }
-        if !matchers.is_empty()
-            && publish_path_is_ignored(canonical_root, &[], matchers, &relative, is_directory)
-        {
-            continue;
+        let mut child_inherited_site = inherited_site;
+        if !matchers.is_empty() {
+            let decision = super::publish_files::evaluate_ignore_matchers(
+                canonical_root,
+                &[],
+                matchers,
+                &relative,
+                is_directory,
+                &[],
+                inherited_site,
+            );
+            if is_directory {
+                if decision.prune_directory {
+                    continue;
+                }
+                child_inherited_site = decision.inherited_site;
+            } else if decision.ignored {
+                continue;
+            }
         }
         if metadata.is_file() {
-            if archive_path != "package.json" && matcher.is_match_portable(&archive_path) {
-                push_tarball_file(
-                    result,
-                    TarballFile {
-                        path: archive_path,
-                        size: metadata.len(),
-                    },
-                )?;
+            if archive_path != "package.json" {
+                if matcher.is_match_portable(&archive_path) {
+                    push_tarball_file(
+                        result,
+                        TarballFile {
+                            path: archive_path,
+                            size: metadata.len(),
+                        },
+                    )?;
+                } else {
+                    matcher.note_excluded_nested_file(&archive_path, migration_tracker);
+                }
             }
         } else if is_directory
             && publish_archive_directory_can_contain_file(&relative)
@@ -2491,9 +2442,12 @@ fn collect_explicit_matches(
                 collect_explicit_matches(
                     &child,
                     &relative,
+                    source_root_path,
                     canonical_root,
                     matchers,
+                    child_inherited_site,
                     matcher,
+                    migration_tracker,
                     home,
                     result,
                 )?;
@@ -2516,7 +2470,93 @@ fn collect_required_manifest_files(
     for (field, path) in manifest_entrypoints(pkg_json) {
         collect_required_manifest_path(source_dir, field, path, home, result, listings)?;
     }
+    if pkg_json.get("bin").is_none()
+        && let Some(dir_bin) = pkg_json
+            .get("directories")
+            .and_then(|d| d.get("bin"))
+            .and_then(serde_json::Value::as_str)
+    {
+        collect_directories_bin_files(source_dir, dir_bin, home, result)?;
+    }
     Ok(())
+}
+
+fn collect_directories_bin_files(
+    source_dir: &Dir,
+    dir_bin: &str,
+    home: LpmHome,
+    result: &mut Vec<TarballFile>,
+) -> Result<(), LpmError> {
+    let Some(rel_dir) = normalize_manifest_entrypoint_path(dir_bin)? else {
+        return Ok(());
+    };
+    validate_publish_archive_path(&rel_dir)?;
+    let Some(dir) = open_cap_directory_path(source_dir, &rel_dir)? else {
+        return Ok(());
+    };
+    if home.is(&dir.dir_metadata()?, &dir)? {
+        return Ok(());
+    }
+    for entry in dir.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let display = name.to_string_lossy();
+        if display.starts_with('.') {
+            continue;
+        }
+        let Some(metadata) = safe_cap_metadata(&dir, Path::new(&name))? else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let relative = rel_dir.join(&name);
+        let archive_path = portable_relative(&relative);
+        if is_npm_strict_exclusion(&archive_path) || is_npm_default_excluded_entry(&display, false)
+        {
+            continue;
+        }
+        push_tarball_file(
+            result,
+            TarballFile {
+                path: archive_path,
+                size: metadata.len(),
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn publish_config_executable_files(pkg_json: &serde_json::Value) -> Result<Vec<String>, LpmError> {
+    let Some(raw_exec) = pkg_json
+        .get("publishConfig")
+        .and_then(serde_json::Value::as_object)
+        .and_then(|pc| pc.get("executableFiles"))
+    else {
+        return Ok(Vec::new());
+    };
+    if raw_exec.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(entries) = raw_exec.as_array() else {
+        return Err(LpmError::PackageJson(
+            "invalid `publishConfig.executableFiles`: expected an array of strings".to_string(),
+        ));
+    };
+    let mut paths = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(raw) = entry.as_str() else {
+            return Err(LpmError::PackageJson(
+                "invalid `publishConfig.executableFiles`: entries must all be strings".to_string(),
+            ));
+        };
+        let Some(normalized) = normalize_manifest_entrypoint_path(raw.trim_start_matches('/'))?
+        else {
+            continue;
+        };
+        paths.push(portable_relative(&normalized));
+    }
+    Ok(paths)
 }
 
 /// The `main`, `browser` and `bin` entrypoints `pkg_json` names, each with
@@ -2573,60 +2613,60 @@ fn collect_required_manifest_path(
     listings: &mut Listings,
 ) -> Result<(), LpmError> {
     let normalized = manifest_path.trim().replace('\\', "/");
-    let Some(relative_path) = normalize_manifest_entrypoint_path(manifest_path)? else {
-        return Ok(());
-    };
-    if field == "main" && !normalized.ends_with('/') {
-        if collect_exact_publish_path(
-            source_dir,
-            field,
-            &relative_path,
-            true,
-            home,
-            result,
-            listings,
-        )? {
+    let relative_path = if field == "bin" {
+        let Some(norm) = lpm_workspace::normalize_bin_path(manifest_path) else {
             return Ok(());
+        };
+        PathBuf::from(norm)
+    } else {
+        let Some(rel) = normalize_manifest_entrypoint_path(manifest_path)? else {
+            return Ok(());
+        };
+        rel
+    };
+    if matches!(field, "main" | "browser") {
+        if !normalized.ends_with('/') {
+            if collect_exact_publish_path(
+                source_dir,
+                field,
+                &relative_path,
+                home,
+                result,
+                listings,
+            )? {
+                return Ok(());
+            }
+            if field == "main"
+                && let Some(file_name) = relative_path.file_name()
+            {
+                for ext in [".js", ".json", ".node"] {
+                    let mut candidate_name = file_name.to_os_string();
+                    candidate_name.push(ext);
+                    let candidate = relative_path.with_file_name(candidate_name);
+                    if collect_exact_publish_path(
+                        source_dir, field, &candidate, home, result, listings,
+                    )? {
+                        return Ok(());
+                    }
+                }
+            }
         }
-        if let Some(file_name) = relative_path.file_name() {
-            for ext in [".js", ".json", ".node"] {
-                let mut candidate_name = file_name.to_os_string();
-                candidate_name.push(ext);
-                let candidate = relative_path.with_file_name(candidate_name);
+        if verify_exact_publish_directory(source_dir, field, &relative_path, home, listings)? {
+            for index_file in ["index.js", "index.json", "index.node"] {
+                let candidate = relative_path.join(index_file);
                 if collect_exact_publish_path(
-                    source_dir, field, &candidate, true, home, result, listings,
+                    source_dir, field, &candidate, home, result, listings,
                 )? {
                     return Ok(());
                 }
             }
         }
-        let _ = collect_exact_publish_path(
-            source_dir,
-            field,
-            &relative_path,
-            false,
-            home,
-            result,
-            listings,
-        )?;
         return Ok(());
     }
-    let _ = collect_exact_publish_path(
-        source_dir,
-        field,
-        &relative_path,
-        false,
-        home,
-        result,
-        listings,
-    )?;
+    let _ = collect_exact_publish_path(source_dir, field, &relative_path, home, result, listings)?;
     Ok(())
 }
 
-/// Paths no tarball holds, whatever `files`, `.npmignore` or `.gitignore`
-/// say: version control and dependency trees, LPM's machine-local `.lpm`
-/// state at any depth, the project's committed LPM records, which describe
-/// the project rather than the package, and registry configuration.
 fn is_npm_strict_exclusion(path: &str) -> bool {
     let mut segment_count = 0;
     let mut file_name: Option<&str> = None;
@@ -2635,11 +2675,13 @@ fn is_npm_strict_exclusion(path: &str) -> bool {
         .filter(|segment| !segment.is_empty())
     {
         if lpm_common::names::is_git_dir_name(segment)
-            || listed_in(segment, &["node_modules", lpm_common::PROJECT_STATE_DIR])
+            || listed_in(segment, &[lpm_common::PROJECT_STATE_DIR])
         {
             return true;
         }
-        if segment_count == 0 && listed_in(segment, PROJECT_RECORD_DIRS) {
+        if segment_count == 0
+            && (listed_in(segment, &["node_modules"]) || listed_in(segment, PROJECT_RECORD_DIRS))
+        {
             return true;
         }
         segment_count += 1;
@@ -2656,80 +2698,6 @@ fn is_npm_strict_exclusion(path: &str) -> bool {
     }
     segment_count == 1
         && (listed_in(file_name, ROOT_LOCK_FILES) || listed_in(file_name, PROJECT_RECORD_FILES))
-}
-
-fn collect_cap_directory(
-    directory: &Dir,
-    relative_dir: &Path,
-    home: LpmHome,
-    result: &mut Vec<TarballFile>,
-) -> Result<(), LpmError> {
-    let mut matchers = Vec::new();
-    collect_cap_directory_with_ignores(directory, relative_dir, &mut matchers, home, result)
-}
-
-fn collect_cap_directory_with_ignores(
-    directory: &Dir,
-    relative_dir: &Path,
-    matchers: &mut Vec<ignore::gitignore::Gitignore>,
-    home: LpmHome,
-    result: &mut Vec<TarballFile>,
-) -> Result<(), LpmError> {
-    validate_publish_archive_path(relative_dir)?;
-    let subdir_ignore = if !relative_dir.as_os_str().is_empty() {
-        load_subdir_ignore_tolerant(directory, relative_dir)?
-    } else {
-        None
-    };
-    let added_matcher = subdir_ignore.is_some();
-    if let Some(ignore) = subdir_ignore {
-        matchers.push(ignore);
-    }
-    for entry in directory.entries()? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let relative = relative_dir.join(&name);
-        if is_authored_skill_namespace_path(&relative) {
-            continue;
-        }
-        let Some(metadata) = safe_cap_metadata(directory, Path::new(&name))? else {
-            continue;
-        };
-        let archive_path = portable_relative(&relative);
-        if is_npm_strict_exclusion(&archive_path) {
-            continue;
-        }
-        let is_directory = metadata.is_dir();
-        let display_name = name.to_string_lossy();
-        if is_npm_default_excluded_entry(&display_name, is_directory) {
-            continue;
-        }
-        if !matchers.is_empty()
-            && publish_path_is_ignored(None, &[], matchers, &relative, is_directory)
-        {
-            continue;
-        }
-        if metadata.is_file() {
-            if archive_path != "package.json" {
-                push_tarball_file(
-                    result,
-                    TarballFile {
-                        path: archive_path,
-                        size: metadata.len(),
-                    },
-                )?;
-            }
-        } else if is_directory {
-            let child = open_cap_directory_entry(directory, &name, &relative)?;
-            if !home.is(&metadata, &child)? {
-                collect_cap_directory_with_ignores(&child, &relative, matchers, home, result)?;
-            }
-        }
-    }
-    if added_matcher {
-        matchers.pop();
-    }
-    Ok(())
 }
 
 /// Security-sensitive defaults applied in addition to project ignore rules.
@@ -2751,15 +2719,74 @@ const ROOT_LOCK_FILES: &[&str] = &[
     "bun.lockb",
 ];
 
+fn entrypoint_ancestor_dirs(
+    source_dir: &Dir,
+    pkg_json: &serde_json::Value,
+) -> Result<Vec<String>, LpmError> {
+    let mut dirs = Vec::new();
+    let mut push_ancestors = |rel: &Path, include_self: bool| {
+        let mut cursor = if include_self {
+            Some(rel)
+        } else {
+            rel.parent()
+        };
+        while let Some(dir) = cursor {
+            if dir.as_os_str().is_empty() {
+                break;
+            }
+            let portable = portable_relative(dir).to_ascii_lowercase();
+            if !portable.is_empty() {
+                dirs.push(portable);
+            }
+            cursor = dir.parent();
+        }
+    };
+
+    for (field, raw) in manifest_entrypoints(pkg_json) {
+        let Ok(Some(rel)) = normalize_manifest_entrypoint_path(raw) else {
+            continue;
+        };
+        if matches!(field, "main" | "browser")
+            && open_cap_directory_path(source_dir, &rel)?.is_some()
+        {
+            push_ancestors(&rel, true);
+        } else {
+            push_ancestors(&rel, false);
+        }
+    }
+
+    if pkg_json.get("bin").is_none()
+        && let Some(dir_bin) = pkg_json
+            .get("directories")
+            .and_then(|d| d.get("bin"))
+            .and_then(serde_json::Value::as_str)
+        && let Ok(Some(rel)) = normalize_manifest_entrypoint_path(dir_bin)
+    {
+        push_ancestors(&rel, true);
+    }
+
+    dirs.sort();
+    dirs.dedup();
+    Ok(dirs)
+}
+
 fn collect_all_files(
     source_dir: &Dir,
+    pkg_json: &serde_json::Value,
+    source_root_path: Option<&Path>,
     canonical_root: Option<&Path>,
     home: LpmHome,
     result: &mut Vec<TarballFile>,
 ) -> Result<(), LpmError> {
-    // Matches npm-packlist: a member's own `.npmignore` replaces only that
-    // member's `.gitignore`, keeping ancestor ignore rules active (members can
-    // still re-include paths with `!pattern`).
+    let has_root_npmignore = matches!(
+        super::publish_files::preferred_ignore_file_entry(source_dir)?,
+        Some((_, super::publish_files::IgnoreSource::NpmIgnore, _))
+    );
+    let suppressed_gitignore_ancestors = if has_root_npmignore {
+        Vec::new()
+    } else {
+        entrypoint_ancestor_dirs(source_dir, pkg_json)?
+    };
     let ancestor_matchers = match canonical_root {
         Some(root) => load_ancestor_gitignores(source_dir, root)?,
         None => Vec::new(),
@@ -2768,9 +2795,12 @@ fn collect_all_files(
     collect_implicit_directory(
         source_dir,
         Path::new(""),
+        source_root_path,
         canonical_root,
         &ancestor_matchers,
         &mut matchers,
+        None,
+        &suppressed_gitignore_ancestors,
         0,
         home,
         result,
@@ -2812,7 +2842,7 @@ fn is_publish_config_directory_of_ancestor(
 fn load_ancestor_gitignores(
     source_dir: &Dir,
     canonical_root: &Path,
-) -> Result<Vec<ignore::gitignore::Gitignore>, LpmError> {
+) -> Result<Vec<super::publish_files::NpmIgnoreMatcher>, LpmError> {
     if canonical_root.join(".git").symlink_metadata().is_ok() {
         return Ok(Vec::new());
     }
@@ -2850,9 +2880,6 @@ fn load_ancestor_gitignores(
     for ancestor in ancestors {
         let dir =
             Dir::open_ambient_dir(&ancestor, cap_std::ambient_authority()).map_err(LpmError::Io)?;
-        // Under recursive workspace globs (e.g. `packages/**`), a built
-        // `publishConfig.directory` can look like a workspace member; never apply
-        // ancestor ignore rules like `dist/` to it.
         if is_publish_config_directory_of_ancestor(&dir, &ancestor, source_dir)? {
             return Ok(Vec::new());
         }
@@ -2861,8 +2888,18 @@ fn load_ancestor_gitignores(
 
     let mut matchers = Vec::new();
     for (ancestor, dir) in opened_ancestors {
-        if let Some(name) = preferred_ignore_file(&dir)?
-            && let Some(matcher) = load_cap_ignore(&dir, &ancestor, name)?
+        if let Some((name, source, is_symlink)) =
+            super::publish_files::preferred_ignore_file_entry(&dir)?
+            && let Some(matcher) = super::publish_files::load_npm_ignore_matcher(
+                &dir,
+                Some(&ancestor),
+                Some(&ancestor),
+                &ancestor,
+                name,
+                source,
+                is_symlink,
+                false,
+            )?
         {
             matchers.push(matcher);
         }
@@ -2874,16 +2911,31 @@ fn load_ancestor_gitignores(
 fn collect_implicit_directory(
     directory: &Dir,
     relative_dir: &Path,
+    source_root_path: Option<&Path>,
     canonical_root: Option<&Path>,
-    ancestor_matchers: &[ignore::gitignore::Gitignore],
-    matchers: &mut Vec<ignore::gitignore::Gitignore>,
+    ancestor_matchers: &[super::publish_files::NpmIgnoreMatcher],
+    matchers: &mut Vec<super::publish_files::NpmIgnoreMatcher>,
+    inherited_site: Option<super::publish_files::IgnoreSite>,
+    suppressed_gitignore_ancestors: &[String],
     depth: usize,
     home: LpmHome,
     result: &mut Vec<TarballFile>,
 ) -> Result<(), LpmError> {
     validate_publish_archive_path(relative_dir)?;
-    let matcher = preferred_ignore_file(directory)?
-        .map(|name| load_cap_ignore(directory, relative_dir, name))
+    let host_dir = source_root_path.map(|root| root.join(relative_dir));
+    let matcher = super::publish_files::preferred_ignore_file_entry(directory)?
+        .map(|(name, source, is_symlink)| {
+            super::publish_files::load_npm_ignore_matcher(
+                directory,
+                host_dir.as_deref(),
+                source_root_path,
+                relative_dir,
+                name,
+                source,
+                is_symlink,
+                false,
+            )
+        })
         .transpose()?
         .flatten();
     let added_matcher = matcher.is_some();
@@ -2899,13 +2951,20 @@ fn collect_implicit_directory(
         };
         let relative = relative_dir.join(&name);
         let is_directory = metadata.is_dir();
-        if publish_path_is_ignored(
+        let decision = super::publish_files::evaluate_ignore_matchers(
             canonical_root,
             ancestor_matchers,
             matchers,
             &relative,
             is_directory,
-        ) {
+            suppressed_gitignore_ancestors,
+            inherited_site,
+        );
+        if is_directory {
+            if decision.prune_directory {
+                continue;
+            }
+        } else if decision.ignored {
             continue;
         }
         let display_name = name.to_string_lossy();
@@ -2922,9 +2981,12 @@ fn collect_implicit_directory(
                 collect_implicit_directory(
                     &child,
                     &relative,
+                    source_root_path,
                     canonical_root,
                     ancestor_matchers,
                     matchers,
+                    decision.inherited_site,
+                    suppressed_gitignore_ancestors,
                     depth + 1,
                     home,
                     result,
@@ -2954,115 +3016,49 @@ fn collect_implicit_directory(
     Ok(())
 }
 
-fn preferred_ignore_file(source_dir: &Dir) -> Result<Option<&'static str>, LpmError> {
-    for name in [".npmignore", ".gitignore"] {
-        if safe_cap_metadata(source_dir, Path::new(name))?
-            .is_some_and(|metadata| metadata.is_file())
-        {
-            return Ok(Some(name));
-        }
-    }
-    Ok(None)
-}
-
-fn load_cap_ignore(
-    directory: &Dir,
-    relative_dir: &Path,
-    name: &str,
-) -> Result<Option<ignore::gitignore::Gitignore>, LpmError> {
-    load_cap_ignore_inner(directory, relative_dir, name, false)
-}
-
-fn load_cap_ignore_inner(
-    directory: &Dir,
-    relative_dir: &Path,
-    name: &str,
-    skip_invalid_globs: bool,
-) -> Result<Option<ignore::gitignore::Gitignore>, LpmError> {
-    let Some(metadata) = safe_cap_metadata(directory, Path::new(name))? else {
-        return Ok(None);
-    };
-    if !metadata.is_file() {
-        return Ok(None);
-    }
-    let display_path = relative_dir.join(name);
-    let (file, size) = open_tarball_source_file(directory, Path::new(name), name)?;
-    let content = lpm_common::read_text_file_capped_from_open_file_with_known_size(
-        file,
-        &display_path,
-        lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
-        size,
-    )?;
-    let mut builder = ignore::gitignore::GitignoreBuilder::new(relative_dir);
-    for (index, line) in content.lines().enumerate() {
-        let line = if index == 0 {
-            line.trim_start_matches('\u{feff}')
-        } else {
-            line
-        };
-        if let Err(error) = builder.add_line(Some(display_path.clone()), line) {
-            if skip_invalid_globs {
-                tracing::warn!(
-                    "skipping invalid publish ignore rule in {} line {}: {error}",
-                    display_path.display(),
-                    index + 1
-                );
-                continue;
-            }
-            return Err(LpmError::Publish(format!(
-                "invalid publish ignore rule in {}: {error}",
-                display_path.display()
-            )));
-        }
-    }
-    builder.build().map(Some).map_err(|error| {
-        LpmError::Publish(format!(
-            "invalid publish ignore rules in {}: {error}",
-            display_path.display()
-        ))
-    })
-}
-
-fn publish_path_is_ignored(
-    canonical_root: Option<&Path>,
-    ancestor_matchers: &[ignore::gitignore::Gitignore],
-    matchers: &[ignore::gitignore::Gitignore],
+fn verify_exact_publish_directory(
+    source_dir: &Dir,
+    field: &str,
     relative: &Path,
-    is_directory: bool,
-) -> bool {
-    // Evaluate only the current in-package path (the caller walks top-down and
-    // prunes ignored directories), so ancestor rules neither match the member's
-    // own directory path nor let an intermediate directory whitelist clear a
-    // root file exclusion, while a member `!dir/` whitelist re-includes `dir/`.
-    let mut ignored = false;
-    if !ancestor_matchers.is_empty()
-        && let Some(root) = canonical_root
-    {
-        let full = root.join(relative);
-        for matcher in ancestor_matchers {
-            match matcher.matched(&full, is_directory) {
-                ignore::Match::Ignore(_) => ignored = true,
-                ignore::Match::Whitelist(_) => ignored = false,
-                ignore::Match::None => {}
-            }
+    home: LpmHome,
+    listings: &mut Listings,
+) -> Result<bool, LpmError> {
+    validate_publish_archive_path(relative)?;
+    let mut directory = source_dir.try_clone().map_err(LpmError::Io)?;
+    let mut current = PathBuf::new();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Ok(false);
+        };
+        current.push(name);
+        if is_authored_skill_namespace_path(&current)
+            || is_npm_strict_exclusion(&portable_relative(&current))
+        {
+            return Ok(false);
+        }
+        let Some(metadata) = safe_cap_metadata(&directory, Path::new(name))? else {
+            return Ok(false);
+        };
+        let parent = current.parent().unwrap_or(Path::new(""));
+        if !listings.lists(&directory, parent, name)? {
+            let listed = listings.names_of(&directory, parent, name)?;
+            return Err(respelled_entrypoint(field, relative, &current, &listed));
+        }
+        if !metadata.is_dir() {
+            return Ok(false);
+        }
+        directory = open_cap_directory_entry(&directory, name, &current)?;
+        if home.is(&metadata, &directory)? {
+            return Ok(false);
         }
     }
-    for matcher in matchers {
-        match matcher.matched(relative, is_directory) {
-            ignore::Match::Ignore(_) => ignored = true,
-            ignore::Match::Whitelist(_) => ignored = false,
-            ignore::Match::None => {}
-        }
-    }
-    ignored
+    Ok(!current.as_os_str().is_empty())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn collect_exact_publish_path(
     source_dir: &Dir,
     field: &str,
     relative: &Path,
-    file_only: bool,
     home: LpmHome,
     result: &mut Vec<TarballFile>,
     listings: &mut Listings,
@@ -3084,15 +3080,9 @@ fn collect_exact_publish_path(
         let Some(metadata) = safe_cap_metadata(&directory, Path::new(name))? else {
             return Ok(false);
         };
-        // A disk that folds case or Unicode form, or knows NTFS short names,
-        // finds an entry under names its directory doesn't list. A disk that
-        // compares names exactly finds none of them, and the name rules don't
-        // read them as the listed name.
         let parent = current.parent().unwrap_or(Path::new(""));
         if !listings.lists(&directory, parent, name)? {
             let listed = listings.names_of(&directory, parent, name)?;
-            // A root file publish renames is named as it ships, whatever it
-            // is stored as.
             let ships_as = (parent.as_os_str().is_empty() && components.peek().is_none())
                 .then(|| {
                     listed
@@ -3122,12 +3112,6 @@ fn collect_exact_publish_path(
                             size: metadata.len(),
                         },
                     )?;
-                }
-                return Ok(true);
-            } else if metadata.is_dir() && !file_only {
-                let child = open_cap_directory_entry(&directory, name, &current)?;
-                if !home.is(&metadata, &child)? {
-                    collect_cap_directory(&child, &current, home, result)?;
                 }
                 return Ok(true);
             }
@@ -3418,15 +3402,58 @@ fn collect_bundled_dependencies(
     };
     let top_level_ancestors = vec!["node_modules".to_string()];
     for (name, source) in direct_bundled {
+        let expected_manifest_name =
+            expected_bundled_manifest_name(pkg_json, &name).unwrap_or_else(|| name.clone());
         collector.pack(
             &source,
             &name,
+            &expected_manifest_name,
             &format!("node_modules/{name}"),
             &top_level_ancestors,
             None,
         )?;
     }
     Ok(())
+}
+
+fn npm_alias_target_name(spec: &str) -> Option<&str> {
+    let rest = spec.trim().strip_prefix("npm:")?;
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(after_at) = rest.strip_prefix('@') {
+        let slash = after_at.find('/')?;
+        let pkg_start = 1 + slash + 1;
+        let end = rest[pkg_start..]
+            .find('@')
+            .map_or(rest.len(), |offset| pkg_start + offset);
+        let name = &rest[..end];
+        (!name.ends_with('/')).then_some(name)
+    } else {
+        let end = rest.find('@').unwrap_or(rest.len());
+        let name = &rest[..end];
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+fn expected_bundled_manifest_name(pkg_json: &serde_json::Value, dep_key: &str) -> Option<String> {
+    for field in [
+        "dependencies",
+        "optionalDependencies",
+        "devDependencies",
+        "peerDependencies",
+    ] {
+        if let Some(spec) = pkg_json
+            .get(field)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|deps| deps.get(dep_key))
+            .and_then(serde_json::Value::as_str)
+            && let Some(target) = npm_alias_target_name(spec)
+        {
+            return Some(target.to_string());
+        }
+    }
+    None
 }
 
 fn bundled_dependency_names(pkg_json: &serde_json::Value) -> Result<Vec<String>, LpmError> {
@@ -3571,6 +3598,33 @@ fn resolve_installed_dependency(
                 false,
             )? {
                 return Ok(Some(source));
+            }
+        }
+
+        if let Ok(rel_parent) = parent_path.strip_prefix(canonical_project_root) {
+            let mut cursor = rel_parent.parent();
+            while let Some(rel_ancestor) = cursor {
+                if rel_ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                if rel_ancestor.file_name() != Some(std::ffi::OsStr::new("node_modules"))
+                    && let Some(ancestor_dir) =
+                        open_cap_directory_path(project_source_dir, rel_ancestor)?
+                {
+                    let ancestor_path = canonical_project_root.join(rel_ancestor);
+                    if let Some(source) = resolve_dependency_candidate(
+                        &ancestor_dir,
+                        &ancestor_path,
+                        project_source_dir,
+                        name,
+                        canonical_project_root,
+                        links_roots,
+                        false,
+                    )? {
+                        return Ok(Some(source));
+                    }
+                }
+                cursor = rel_ancestor.parent();
             }
         }
     }
@@ -3824,9 +3878,11 @@ pub(crate) fn with_package_publish_config(
                 other => other.to_string(),
             })
     };
+    let config_name = setting("name");
     let npm_name = npm_config
         .as_ref()
         .and_then(|config| config.name.as_deref())
+        .or(config_name.as_deref())
         .or(published_name);
     use lpm_runner::lpm_json::PublishConfigRegistry;
     let scope = npm_name
@@ -3845,11 +3901,14 @@ pub(crate) fn with_package_publish_config(
         _ => access,
     });
     let tag = setting("tag");
-    if registry.is_none() && access.is_none() && tag.is_none() {
+    if config_name.is_none() && registry.is_none() && access.is_none() && tag.is_none() {
         return npm_config;
     }
 
     let mut config = npm_config.unwrap_or_default();
+    if config.name.is_none() && config_name.is_some() {
+        config.name = config_name;
+    }
     if config.registry.is_none()
         && let Some((registry, field)) = registry
     {
@@ -4035,7 +4094,8 @@ impl BundledDependencyCollector<'_> {
     fn pack(
         &mut self,
         source: &ResolvedDependency,
-        expected_name: &str,
+        dep_key: &str,
+        expected_manifest_name: &str,
         archive_root: &str,
         enclosing_nm_dirs: &[String],
         requester_enclosing_nm_dirs: Option<&[String]>,
@@ -4051,13 +4111,13 @@ impl BundledDependencyCollector<'_> {
         }
         let mut recurse_children = true;
         if let Some(active) = self.active_roots.get(package_root) {
-            if active.expected_name != expected_name {
+            if active.expected_name != expected_manifest_name {
                 return Err(LpmError::Publish(format!(
-                    "bundled dependency `{expected_name}` resolved to a package with a different identity"
+                    "bundled dependency `{dep_key}` resolved to a package with a different identity"
                 )));
             }
             if requester_enclosing_nm_dirs
-                .is_some_and(|dirs| self.is_packed_and_visible(package_root, expected_name, dirs))
+                .is_some_and(|dirs| self.is_packed_and_visible(package_root, dep_key, dirs))
             {
                 return Ok(());
             }
@@ -4077,14 +4137,15 @@ impl BundledDependencyCollector<'_> {
         self.active_roots
             .entry(package_root.to_path_buf())
             .or_insert_with(|| ActiveBundleRoot {
-                expected_name: expected_name.to_string(),
+                expected_name: expected_manifest_name.to_string(),
                 archive_roots: Vec::new(),
             })
             .archive_roots
             .push(archive_root.to_string());
         let result = self.pack_active(
             source,
-            expected_name,
+            dep_key,
+            expected_manifest_name,
             archive_root,
             enclosing_nm_dirs,
             recurse_children,
@@ -4101,17 +4162,18 @@ impl BundledDependencyCollector<'_> {
     fn pack_active(
         &mut self,
         source: &ResolvedDependency,
-        expected_name: &str,
+        dep_key: &str,
+        expected_manifest_name: &str,
         archive_root: &str,
         enclosing_nm_dirs: &[String],
         recurse_children: bool,
     ) -> Result<(), LpmError> {
         let package_root = source.package_root.as_path();
         let planned_children = {
-            let source_dir = source.open_dir(self.project_source_dir, expected_name)?;
+            let source_dir = source.open_dir(self.project_source_dir, dep_key)?;
             if self.home.is(&source_dir.dir_metadata()?, &source_dir)? {
                 return Err(LpmError::LpmHome(format!(
-                    "bundled dependency `{expected_name}` is the LPM home, which holds login and env secrets"
+                    "bundled dependency `{dep_key}` is the LPM home, which holds login and env secrets"
                 )));
             }
             let source_root = Arc::new(TarballSourceRoot {
@@ -4127,7 +4189,7 @@ impl BundledDependencyCollector<'_> {
                 )?;
                 if manifest_size > lpm_common::CONFIG_FILE_SIZE_CAP_BYTES {
                     return Err(LpmError::Publish(format!(
-                        "bundled dependency `{expected_name}` package.json exceeds the {} byte limit",
+                        "bundled dependency `{dep_key}` package.json exceeds the {} byte limit",
                         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES
                     )));
                 }
@@ -4141,34 +4203,45 @@ impl BundledDependencyCollector<'_> {
                 let manifest = serde_json::from_str::<serde_json::Value>(&manifest_content)
                     .map_err(|error| {
                         LpmError::Publish(format!(
-                            "bundled dependency `{expected_name}` has an invalid package.json: {error}"
+                            "bundled dependency `{dep_key}` has an invalid package.json: {error}"
                         ))
                     })?;
-                if manifest.get("name").and_then(|value| value.as_str()) != Some(expected_name) {
+                if manifest.get("name").and_then(|value| value.as_str())
+                    != Some(expected_manifest_name)
+                {
                     return Err(LpmError::Publish(format!(
-                        "bundled dependency `{expected_name}` resolved to a package with a different identity"
+                        "bundled dependency `{dep_key}` resolved to a package with a different identity"
                     )));
                 }
                 use sha2::Digest as _;
                 let manifest_sha256: [u8; 32] =
                     sha2::Sha256::digest(manifest_content.as_bytes()).into();
-                let mut children = std::collections::BTreeMap::<String, bool>::new();
+                let mut children = std::collections::BTreeMap::<String, (bool, String)>::new();
                 if let Some(dependencies) = manifest
                     .get("dependencies")
                     .and_then(serde_json::Value::as_object)
                 {
-                    children.extend(dependencies.keys().cloned().map(|name| (name, true)));
+                    for (name, spec) in dependencies {
+                        let target = spec
+                            .as_str()
+                            .and_then(npm_alias_target_name)
+                            .unwrap_or(name)
+                            .to_string();
+                        children.insert(name.clone(), (true, target));
+                    }
                 }
                 if let Some(optional_dependencies) = manifest
                     .get("optionalDependencies")
                     .and_then(serde_json::Value::as_object)
                 {
-                    children.extend(
-                        optional_dependencies
-                            .keys()
-                            .cloned()
-                            .map(|name| (name, false)),
-                    );
+                    for (name, spec) in optional_dependencies {
+                        let target = spec
+                            .as_str()
+                            .and_then(npm_alias_target_name)
+                            .unwrap_or(name)
+                            .to_string();
+                        children.insert(name.clone(), (false, target));
+                    }
                 }
                 (manifest_sha256, children)
             };
@@ -4191,7 +4264,7 @@ impl BundledDependencyCollector<'_> {
             // Reserve direct child placements before recursing so sibling order
             // cannot hide a nested child that shadows top-level for another sibling.
             let mut planned_children = Vec::with_capacity(children.len());
-            for (child, required) in children {
+            for (child, (required, child_expected_name)) in children {
                 validate_bundle_name(&child)?;
                 let child_source = resolve_installed_dependency(
                     self.project_dir,
@@ -4204,7 +4277,7 @@ impl BundledDependencyCollector<'_> {
                 let Some(child_source) = child_source else {
                     if required {
                         return Err(LpmError::NotFound(format!(
-                            "bundled dependency `{expected_name}` requires `{child}`, but it is not installed; run `lpm install` before publishing"
+                            "bundled dependency `{dep_key}` requires `{child}`, but it is not installed; run `lpm install` before publishing"
                         )));
                     }
                     continue;
@@ -4226,15 +4299,24 @@ impl BundledDependencyCollector<'_> {
                         .entry(target_archive.clone())
                         .or_insert_with(|| child_source.package_root.clone());
                 }
-                planned_children.push((child, child_source, target_archive, child_ancestors));
+                planned_children.push((
+                    child,
+                    child_expected_name,
+                    child_source,
+                    target_archive,
+                    child_ancestors,
+                ));
             }
             planned_children
         };
 
-        for (child, child_source, target_archive, child_ancestors) in planned_children {
+        for (child, child_expected_name, child_source, target_archive, child_ancestors) in
+            planned_children
+        {
             self.pack(
                 &child_source,
                 &child,
+                &child_expected_name,
                 &target_archive,
                 &child_ancestors,
                 Some(enclosing_nm_dirs),
@@ -4886,6 +4968,10 @@ pub(crate) fn build_npm_payload(
     )
 }
 
+pub(crate) fn strip_semver_build_metadata(version: &str) -> &str {
+    version.split_once('+').map_or(version, |(core, _)| core)
+}
+
 fn npm_payload_parts<'a>(
     registry_url: &str,
     npm_name: &str,
@@ -4899,6 +4985,7 @@ fn npm_payload_parts<'a>(
     String,
     Option<JsonPublishAttachment<'a>>,
 ) {
+    let version = strip_semver_build_metadata(version);
     let dist_tag = options.tag.unwrap_or("latest");
     let provenance_attachment = options.provenance_attachment;
 
@@ -4923,6 +5010,7 @@ fn npm_payload_parts<'a>(
 
     // Set npm-specific name (may differ from LPM name)
     npm_version["name"] = serde_json::json!(npm_name);
+    npm_version["version"] = serde_json::json!(version);
     npm_version["_id"] = serde_json::json!(format!("{npm_name}@{version}"));
 
     npm_version["dist"] = serde_json::json!({
@@ -5509,10 +5597,11 @@ mod tests {
     }
 
     #[test]
-    fn publish_files_matches_basename_patterns_at_any_depth() {
+    fn publish_files_root_anchors_basename_globs_and_warns_about_nested_files() {
         let project = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(project.path().join("nested/deeper")).unwrap();
-        std::fs::write(project.path().join("nested/deeper/index.js"), "selected").unwrap();
+        std::fs::write(project.path().join("root.js"), "selected").unwrap();
+        std::fs::write(project.path().join("nested/deeper/index.js"), "nested").unwrap();
         std::fs::write(
             project.path().join("nested/deeper/index.ts"),
             "not selected",
@@ -5532,17 +5621,26 @@ mod tests {
         let prepared =
             prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
 
+        assert!(prepared.files.iter().any(|file| file.path == "root.js"));
         assert!(
             prepared
                 .files
                 .iter()
-                .any(|file| file.path == "nested/deeper/index.js")
+                .all(|file| file.path != "nested/deeper/index.js")
         );
         assert!(
             prepared
                 .files
                 .iter()
                 .all(|file| file.path != "nested/deeper/index.ts")
+        );
+        assert!(
+            prepared
+                .warnings
+                .iter()
+                .any(|w| w.contains("*.js") && w.contains("nested/deeper/index.js")),
+            "expected migration warning about root-anchored glob: {:?}",
+            prepared.warnings
         );
     }
 
@@ -9970,14 +10068,14 @@ mod tests {
     }
 
     #[test]
-    fn extensionless_main_prefers_file_with_extension_over_same_named_directory_and_ignores_slash_file_entry()
+    fn extensionless_main_prefers_file_with_extension_over_same_named_directory_and_dot_entry_matches_nothing()
      {
         let root = tempfile::tempdir().unwrap();
         let pkg = serde_json::json!({
             "name": "ext-main",
             "version": "1.0.0",
             "main": "lib/entry",
-            "files": ["/"]
+            "files": ["."]
         });
         std::fs::create_dir_all(root.path().join("lib/entry")).unwrap();
         std::fs::write(root.path().join("package.json"), pkg.to_string()).unwrap();
@@ -9991,7 +10089,7 @@ mod tests {
             "module.exports = 'dir';\n",
         )
         .unwrap();
-        std::fs::write(root.path().join("unlisted.js"), "should not match slash").unwrap();
+        std::fs::write(root.path().join("unlisted.js"), "should not match dot").unwrap();
 
         let root_canon = root.path().canonicalize().unwrap();
         let source = open_tarball_source_root(&root_canon).unwrap();
@@ -10003,7 +10101,7 @@ mod tests {
         );
         assert!(
             !files.iter().any(|f| f.path == "unlisted.js"),
-            "files: [\"/\"] must not widen to matching every file: {files:?}"
+            "files: [\".\"] must not widen to matching every file: {files:?}"
         );
     }
 
@@ -10818,5 +10916,1084 @@ mod tests {
                 "implicit publish must exclude default junk directory file {excluded}: {paths:?}"
             );
         }
+    }
+
+    #[test]
+    fn files_glob_without_slash_matches_only_package_root() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::create_dir_all(project.path().join("private")).unwrap();
+        std::fs::write(project.path().join("index.js"), "root").unwrap();
+        std::fs::write(project.path().join("config.json"), "{}").unwrap();
+        std::fs::write(project.path().join("src/internal.js"), "nested").unwrap();
+        std::fs::write(project.path().join("private/customers.json"), "{}").unwrap();
+        let manifest = serde_json::json!({
+            "name": "root-only-glob",
+            "version": "1.0.0",
+            "files": ["*.js", "*.json", "*.{c,h}"],
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"index.js"), "{paths:?}");
+        assert!(paths.contains(&"config.json"), "{paths:?}");
+        assert!(!paths.contains(&"src/internal.js"), "{paths:?}");
+        assert!(!paths.contains(&"private/customers.json"), "{paths:?}");
+    }
+
+    #[test]
+    fn files_string_and_non_string_entries_fail_closed() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("dist")).unwrap();
+        std::fs::write(project.path().join("dist/index.js"), "ok").unwrap();
+        std::fs::write(project.path().join("secret.txt"), "private").unwrap();
+
+        let string_files = serde_json::json!({
+            "name": "bad-files-string",
+            "version": "1.0.0",
+            "files": "dist",
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&string_files).unwrap(),
+        )
+        .unwrap();
+        let err = prepare_tarball(project.path(), &string_files, TarballOptions::default())
+            .err()
+            .expect("non-array `files` must fail closed");
+        assert!(matches!(err, LpmError::PackageJson(_)), "{err}");
+
+        let non_string_entry = serde_json::json!({
+            "name": "bad-files-entry",
+            "version": "1.0.0",
+            "files": ["dist", 123],
+        });
+        let err = prepare_tarball(project.path(), &non_string_entry, TarballOptions::default())
+            .err()
+            .expect("non-string `files` entry must fail closed");
+        assert!(matches!(err, LpmError::PackageJson(_)), "{err}");
+    }
+
+    #[test]
+    fn files_dot_selects_only_always_included_and_slash_selects_all() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("src")).unwrap();
+        std::fs::write(project.path().join("src/index.js"), "code").unwrap();
+        std::fs::write(project.path().join("README.md"), "# hi").unwrap();
+
+        for dot_pattern in [".", "./", "./."] {
+            let manifest = serde_json::json!({
+                "name": "dot-files",
+                "version": "1.0.0",
+                "files": [dot_pattern],
+            });
+            std::fs::write(
+                project.path().join("package.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let prepared =
+                prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+            let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+            assert!(
+                !paths.contains(&"src/index.js"),
+                "pattern {dot_pattern:?} must not pack src/index.js: {paths:?}"
+            );
+            assert!(paths.contains(&"package.json"), "{paths:?}");
+            assert!(paths.contains(&"README.md"), "{paths:?}");
+        }
+
+        for slash_pattern in ["/", "///"] {
+            let manifest = serde_json::json!({
+                "name": "slash-files",
+                "version": "1.0.0",
+                "files": [slash_pattern],
+            });
+            std::fs::write(
+                project.path().join("package.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let prepared =
+                prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+            let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+            assert!(
+                paths.contains(&"src/index.js"),
+                "pattern {slash_pattern:?} must pack all package files: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_unanchored_negation_excludes_at_any_depth_while_anchored_stays_at_root() {
+        let project = tempfile::tempdir().unwrap();
+        for path in [
+            "src/index.js",
+            "src/__tests__/a.js",
+            "src/x/__tests__/b.js",
+            "src/secret.json",
+            "__tests__/root.js",
+            "secret.json",
+        ] {
+            let full = project.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "x").unwrap();
+        }
+
+        let unanchored = serde_json::json!({
+            "name": "neg-unanchored",
+            "version": "1.0.0",
+            "files": ["src", "!__tests__", "!secret.json"],
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&unanchored).unwrap(),
+        )
+        .unwrap();
+        let prepared =
+            prepare_tarball(project.path(), &unanchored, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"src/index.js"), "{paths:?}");
+        assert!(!paths.contains(&"src/__tests__/a.js"), "{paths:?}");
+        assert!(!paths.contains(&"src/x/__tests__/b.js"), "{paths:?}");
+        assert!(!paths.contains(&"src/secret.json"), "{paths:?}");
+
+        let anchored = serde_json::json!({
+            "name": "neg-anchored",
+            "version": "1.0.0",
+            "files": ["src", "__tests__", "secret.json", "!/__tests__", "!./secret.json"],
+        });
+        let prepared =
+            prepare_tarball(project.path(), &anchored, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"src/__tests__/a.js"), "{paths:?}");
+        assert!(paths.contains(&"src/secret.json"), "{paths:?}");
+        assert!(!paths.contains(&"__tests__/root.js"), "{paths:?}");
+        assert!(!paths.contains(&"secret.json"), "{paths:?}");
+    }
+
+    #[test]
+    fn npmignore_and_gitignore_match_case_insensitively_and_support_npm_rule_forms() {
+        let project = tempfile::tempdir().unwrap();
+        for path in [
+            "index.js",
+            "Private/customers.json",
+            "Private/sub/deep.json",
+            "Other/direct.txt",
+            "Other/sub/nested.txt",
+            "secret.txt",
+            "x.txt",
+            "tabbed.txt",
+            "spaced.txt",
+            "upper.txt",
+        ] {
+            let full = project.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "x").unwrap();
+        }
+        std::fs::write(
+            project.path().join(".npmignore"),
+            "\u{feff}private/\nOther/**/\n+(secret|x).txt\ntabbed.txt\t\n  spaced.txt\n*.TXT\n",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "ignore-case-and-forms",
+            "version": "1.0.0",
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"index.js"), "{paths:?}");
+        for excluded in [
+            "Private/customers.json",
+            "Private/sub/deep.json",
+            "Other/direct.txt",
+            "Other/sub/nested.txt",
+            "secret.txt",
+            "x.txt",
+            "tabbed.txt",
+            "spaced.txt",
+            "upper.txt",
+        ] {
+            assert!(
+                !paths.contains(&excluded),
+                "{excluded} should be excluded by .npmignore: {paths:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_npmignore_and_gitignore_are_followed_and_dangling_symlinks_fail_closed() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(
+            workspace.path().join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["pkg"]}"#,
+        )
+        .unwrap();
+        let shared = workspace.path().join("shared.npmignore");
+        std::fs::write(&shared, "private/\n").unwrap();
+
+        let pkg_dir = workspace.path().join("pkg");
+        std::fs::create_dir_all(pkg_dir.join("private")).unwrap();
+        std::fs::write(pkg_dir.join("index.js"), "ok").unwrap();
+        std::fs::write(pkg_dir.join("private/customers.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("../shared.npmignore", pkg_dir.join(".npmignore")).unwrap();
+
+        let manifest = serde_json::json!({
+            "name": "symlink-ignore",
+            "version": "1.0.0",
+        });
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared = prepare_tarball(&pkg_dir, &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"index.js"), "{paths:?}");
+        assert!(
+            !paths.contains(&"private/customers.json"),
+            "symlinked .npmignore must exclude private/: {paths:?}"
+        );
+
+        std::fs::remove_file(pkg_dir.join(".npmignore")).unwrap();
+        std::os::unix::fs::symlink("../does-not-exist.npmignore", pkg_dir.join(".npmignore"))
+            .unwrap();
+        let err = prepare_tarball(&pkg_dir, &manifest, TarballOptions::default())
+            .err()
+            .expect("dangling symlinked .npmignore must fail closed");
+        assert!(matches!(err, LpmError::Publish(_)), "{err}");
+    }
+
+    #[test]
+    fn allow_list_npmignore_reincludes_descendants_inside_ignored_directories() {
+        let cases = [
+            (
+                "*\n!dist/**\n",
+                vec!["dist/index.js", "dist/lib/util.js"],
+                vec!["src/raw.js"],
+            ),
+            (
+                "*\n!dist/**/*\n",
+                vec!["dist/index.js", "dist/lib/util.js"],
+                vec!["src/raw.js"],
+            ),
+            (
+                "*\n!/dist/index.js\n",
+                vec!["dist/index.js"],
+                vec!["dist/lib/util.js", "src/raw.js"],
+            ),
+            (
+                "*\n!lib/*.js\n",
+                vec!["lib/helper.js"],
+                vec!["lib/note.txt", "src/raw.js"],
+            ),
+            (
+                "**/*\n!dist/**\n",
+                vec!["dist/index.js", "dist/lib/util.js"],
+                vec!["src/raw.js"],
+            ),
+            (
+                "dist/\n!dist/index.js\n",
+                vec!["dist/index.js", "src/raw.js"],
+                vec!["dist/lib/util.js"],
+            ),
+            (
+                "!dist/index.js\ndist/\n",
+                vec!["src/raw.js"],
+                vec!["dist/index.js", "dist/lib/util.js"],
+            ),
+        ];
+
+        for (npmignore, expected_present, expected_absent) in cases {
+            let project = tempfile::tempdir().unwrap();
+            for path in [
+                "dist/index.js",
+                "dist/lib/util.js",
+                "lib/helper.js",
+                "lib/note.txt",
+                "src/raw.js",
+            ] {
+                let full = project.path().join(path);
+                std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+                std::fs::write(full, "x").unwrap();
+            }
+            std::fs::write(project.path().join(".npmignore"), npmignore).unwrap();
+            let manifest = serde_json::json!({
+                "name": "allow-list-npmignore",
+                "version": "1.0.0",
+            });
+            std::fs::write(
+                project.path().join("package.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+
+            let prepared =
+                prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+            let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+            for present in expected_present {
+                assert!(
+                    paths.contains(&present),
+                    "npmignore {npmignore:?} must include {present}: {paths:?}"
+                );
+            }
+            for absent in expected_absent {
+                assert!(
+                    !paths.contains(&absent),
+                    "npmignore {npmignore:?} must exclude {absent}: {paths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn directory_main_and_browser_entrypoints_pack_only_index_file_respecting_ignores() {
+        let project = tempfile::tempdir().unwrap();
+        for path in [
+            "lib/index.js",
+            "lib/index.test.js",
+            "lib/internal/customers.json",
+        ] {
+            let full = project.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "x").unwrap();
+        }
+        std::fs::write(
+            project.path().join(".npmignore"),
+            "lib/internal\n*.test.js\n",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "dir-main",
+            "version": "1.0.0",
+            "main": "./lib",
+            "browser": "lib",
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"lib/index.js"), "{paths:?}");
+        assert!(!paths.contains(&"lib/index.test.js"), "{paths:?}");
+        assert!(!paths.contains(&"lib/internal/customers.json"), "{paths:?}");
+
+        let manifest_files = serde_json::json!({
+            "name": "dir-main-files",
+            "version": "1.0.0",
+            "main": "./lib",
+            "files": ["lib/index.js"],
+        });
+        let prepared =
+            prepare_tarball(project.path(), &manifest_files, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"lib/index.js"), "{paths:?}");
+        assert!(!paths.contains(&"lib/index.test.js"), "{paths:?}");
+        assert!(!paths.contains(&"lib/internal/customers.json"), "{paths:?}");
+    }
+
+    #[test]
+    fn gitignored_build_directory_containing_main_ships_sibling_files_while_keeping_other_rules() {
+        let project = tempfile::tempdir().unwrap();
+        for path in [
+            "dist/index.js",
+            "dist/impl.js",
+            "dist/index.d.ts",
+            "dist/impl.test.js",
+            "dist/internal/secret.json",
+            "ignored-other/secret.js",
+        ] {
+            let full = project.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "x").unwrap();
+        }
+        std::fs::write(
+            project.path().join(".gitignore"),
+            "dist\ndist/internal/\n*.test.js\nignored-other/\n",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "gitignored-build",
+            "version": "1.0.0",
+            "main": "dist/index.js",
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"dist/index.js"), "{paths:?}");
+        assert!(paths.contains(&"dist/impl.js"), "{paths:?}");
+        assert!(paths.contains(&"dist/index.d.ts"), "{paths:?}");
+        assert!(!paths.contains(&"dist/impl.test.js"), "{paths:?}");
+        assert!(!paths.contains(&"dist/internal/secret.json"), "{paths:?}");
+        assert!(!paths.contains(&"ignored-other/secret.js"), "{paths:?}");
+
+        std::fs::write(project.path().join(".npmignore"), "dist\n").unwrap();
+        let prepared =
+            prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"dist/index.js"), "{paths:?}");
+        assert!(
+            !paths.contains(&"dist/impl.js"),
+            "explicit .npmignore must still exclude dist siblings: {paths:?}"
+        );
+    }
+
+    #[test]
+    fn nested_vendored_node_modules_ships_when_selected_by_files_while_root_stays_excluded() {
+        let project = tempfile::tempdir().unwrap();
+        for path in [
+            "dist/i.js",
+            "dist/node_modules/helper/index.js",
+            "node_modules/root-dep/index.js",
+        ] {
+            let full = project.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, "x").unwrap();
+        }
+        let manifest = serde_json::json!({
+            "name": "vendored-nm",
+            "version": "1.0.0",
+            "main": "dist/i.js",
+            "files": ["dist", "node_modules"],
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            paths.contains(&"dist/node_modules/helper/index.js"),
+            "{paths:?}"
+        );
+        assert!(
+            !paths.contains(&"node_modules/root-dep/index.js"),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn bundled_dependency_resolves_intermediate_ancestor_node_modules_before_root() {
+        let project = tempfile::tempdir().unwrap();
+        let root_pkg = serde_json::json!({
+            "name": "bundle-walk-host",
+            "version": "1.0.0",
+            "dependencies": {
+                "bw-a": "1.0.0",
+                "bw-b": "2.0.0",
+                "bw-c": "2.0.0"
+            },
+            "bundleDependencies": ["bw-a"]
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&root_pkg).unwrap(),
+        )
+        .unwrap();
+
+        let write_pkg = |rel: &str, json: serde_json::Value, body: &str| {
+            let dir = project.path().join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), serde_json::to_vec(&json).unwrap()).unwrap();
+            std::fs::write(dir.join("index.js"), body).unwrap();
+        };
+        write_pkg(
+            "node_modules/bw-a",
+            serde_json::json!({"name": "bw-a", "version": "1.0.0", "dependencies": {"bw-b": "1.0.0"}}),
+            "module.exports = 'a';",
+        );
+        write_pkg(
+            "node_modules/bw-a/node_modules/bw-b",
+            serde_json::json!({"name": "bw-b", "version": "1.0.0", "dependencies": {"bw-c": "1.0.0"}}),
+            "module.exports = 'b1';",
+        );
+        write_pkg(
+            "node_modules/bw-a/node_modules/bw-c",
+            serde_json::json!({"name": "bw-c", "version": "1.0.0"}),
+            "module.exports = 'c1';",
+        );
+        write_pkg(
+            "node_modules/bw-b",
+            serde_json::json!({"name": "bw-b", "version": "2.0.0"}),
+            "module.exports = 'b2';",
+        );
+        write_pkg(
+            "node_modules/bw-c",
+            serde_json::json!({"name": "bw-c", "version": "2.0.0"}),
+            "module.exports = 'c2';",
+        );
+
+        let prepared =
+            prepare_tarball(project.path(), &root_pkg, TarballOptions::default()).unwrap();
+        let archive = tarball_contents(&prepared.data);
+        let c_contents: Vec<(&String, String)> = archive
+            .iter()
+            .filter(|(path, _)| path.ends_with("/bw-c/index.js"))
+            .map(|(path, bytes)| (path, String::from_utf8_lossy(bytes).into_owned()))
+            .collect();
+        assert!(
+            !c_contents.is_empty(),
+            "bundled bw-c must be packed: {:?}",
+            archive.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            c_contents.iter().all(|(_, body)| body.contains("c1")),
+            "bw-b@1 must bundle bw-c@1 from bw-a/node_modules, not root bw-c@2: {c_contents:?}"
+        );
+    }
+
+    #[test]
+    fn bundled_dependency_with_npm_alias_validates_against_alias_target_name() {
+        let project = tempfile::tempdir().unwrap();
+        let root_pkg = serde_json::json!({
+            "name": "bundle-alias-host",
+            "version": "1.0.0",
+            "dependencies": {
+                "lf": "npm:leaf@1.0.0"
+            },
+            "bundleDependencies": ["lf"]
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&root_pkg).unwrap(),
+        )
+        .unwrap();
+        let lf_dir = project.path().join("node_modules/lf");
+        std::fs::create_dir_all(&lf_dir).unwrap();
+        std::fs::write(
+            lf_dir.join("package.json"),
+            serde_json::json!({"name": "leaf", "version": "1.0.0"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(lf_dir.join("index.js"), "module.exports = 'leaf';").unwrap();
+
+        let prepared =
+            prepare_tarball(project.path(), &root_pkg, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"node_modules/lf/index.js"), "{paths:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directories_bin_files_are_archived_executable_and_populated_in_version_data() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(project.path().join("bin")).unwrap();
+        std::fs::write(
+            project.path().join("bin/my-cmd"),
+            "#!/usr/bin/env node\nconsole.log(1);\n",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "dir-bin-pkg",
+            "version": "1.0.0",
+            "files": ["index.js"],
+            "directories": { "bin": "./bin" }
+        });
+        std::fs::write(project.path().join("index.js"), "module.exports = 1;").unwrap();
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+        assert!(
+            prepared.files.iter().any(|f| f.path == "bin/my-cmd"),
+            "directories.bin file must be packed: {:?}",
+            prepared.files
+        );
+        let decoder = flate2::read::GzDecoder::new(prepared.data.as_slice());
+        let mut archive = tar::Archive::new(decoder);
+        let mut found_exec = false;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().unwrap() == Path::new("package/bin/my-cmd") {
+                found_exec = entry.header().mode().unwrap() & 0o111 != 0;
+            }
+        }
+        assert!(found_exec, "directories.bin entry must have exec mode");
+
+        let version_data = crate::commands::publish::build_publish_version_data(
+            &manifest,
+            "dir-bin-pkg",
+            "1.0.0",
+            None,
+            &prepared.hashes,
+            &prepared.files,
+        );
+        assert_eq!(
+            version_data
+                .get("bin")
+                .and_then(|b| b.get("my-cmd"))
+                .and_then(|v| v.as_str()),
+            Some("bin/my-cmd"),
+            "version_data must populate bin from directories.bin: {version_data}"
+        );
+    }
+
+    #[test]
+    fn bin_entries_normalize_scoped_names_and_leading_slash_or_parent_paths() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("i.js"), "#!/usr/bin/env node\n").unwrap();
+        let manifest = serde_json::json!({
+            "name": "@scope/bin-norm",
+            "version": "1.0.0",
+            "bin": {
+                "@scope/tool": "/i.js",
+                "other": "../i.js"
+            }
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+        assert!(prepared.files.iter().any(|f| f.path == "i.js"));
+
+        let version_data = crate::commands::publish::build_publish_version_data(
+            &manifest,
+            "@scope/bin-norm",
+            "1.0.0",
+            None,
+            &prepared.hashes,
+            &prepared.files,
+        );
+        assert_eq!(version_data["bin"]["tool"], "i.js");
+        assert_eq!(version_data["bin"]["other"], "i.js");
+        assert!(version_data["bin"].get("@scope/tool").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_config_executable_files_sets_exec_bit_and_rejects_invalid_shape() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(project.path().join("i.js"), "console.log(1);\n").unwrap();
+        let manifest = serde_json::json!({
+            "name": "exec-files-pkg",
+            "version": "1.0.0",
+            "publishConfig": {
+                "executableFiles": ["i.js"]
+            }
+        });
+        std::fs::write(
+            project.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared =
+            prepare_tarball(project.path(), &manifest, TarballOptions::default()).unwrap();
+        let decoder = flate2::read::GzDecoder::new(prepared.data.as_slice());
+        let mut archive = tar::Archive::new(decoder);
+        let mut mode = 0;
+        for entry in archive.entries().unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().unwrap() == Path::new("package/i.js") {
+                mode = entry.header().mode().unwrap();
+            }
+        }
+        assert_ne!(
+            mode & 0o111,
+            0,
+            "publishConfig.executableFiles must set exec bit, got {mode:o}"
+        );
+
+        let invalid = serde_json::json!({
+            "name": "exec-files-bad",
+            "version": "1.0.0",
+            "publishConfig": {
+                "executableFiles": "i.js"
+            }
+        });
+        assert!(
+            prepare_tarball(project.path(), &invalid, TarballOptions::default()).is_err(),
+            "non-array publishConfig.executableFiles must fail closed"
+        );
+    }
+
+    #[test]
+    fn publish_config_name_overrides_published_npm_name() {
+        let pkg = serde_json::json!({
+            "name": "source-name",
+            "version": "1.0.0",
+            "publishConfig": {
+                "name": "@acme/published-name"
+            }
+        });
+        let cfg = with_package_publish_config(None, &pkg, Some("source-name"))
+            .expect("publishConfig.name must populate npm publish config");
+        assert_eq!(cfg.name.as_deref(), Some("@acme/published-name"));
+    }
+
+    #[test]
+    fn npm_payload_strips_semver_build_metadata_from_version_and_urls() {
+        let version_data = serde_json::json!({
+            "name": "meta-pkg",
+            "version": "1.0.0+build.5"
+        });
+        let payload = build_test_npm_payload(
+            "https://registry.example.test",
+            "meta-pkg",
+            "1.0.0+build.5",
+            &version_data,
+            b"tarball",
+            "public",
+            NpmPayloadOptions::default(),
+        );
+        assert_eq!(payload["dist-tags"]["latest"], "1.0.0");
+        assert!(payload["versions"].get("1.0.0").is_some(), "{payload}");
+        assert!(
+            payload["versions"].get("1.0.0+build.5").is_none(),
+            "{payload}"
+        );
+        assert_eq!(payload["versions"]["1.0.0"]["version"], "1.0.0");
+        assert_eq!(payload["versions"]["1.0.0"]["_id"], "meta-pkg@1.0.0");
+        assert_eq!(
+            payload["versions"]["1.0.0"]["dist"]["tarball"],
+            "https://registry.example.test/meta-pkg/-/meta-pkg-1.0.0.tgz"
+        );
+        assert!(payload["_attachments"].get("meta-pkg-1.0.0.tgz").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_npmignore_escaping_workspace_boundary_fails_closed_without_leaking_contents() {
+        let outer = tempfile::tempdir().unwrap();
+        let outside_secret = outer.path().join("outside-secret.json");
+        std::fs::write(&outside_secret, "{\"token\":\"secret_value\"}\n").unwrap();
+
+        let repo = outer.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        let pkg_dir = repo.join("pkg");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(pkg_dir.join("index.js"), "ok").unwrap();
+        let manifest = serde_json::json!({
+            "name": "escape-ignore",
+            "version": "1.0.0",
+        });
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside_secret, pkg_dir.join(".npmignore")).unwrap();
+
+        let err = prepare_tarball(&pkg_dir, &manifest, TarballOptions::default())
+            .err()
+            .expect("symlinked .npmignore escaping repo boundary must fail closed");
+        let msg = err.to_string();
+        assert!(matches!(err, LpmError::Publish(_)), "{msg}");
+        assert!(
+            !msg.contains("secret_value"),
+            "error must never echo symlink target contents: {msg}"
+        );
+
+        let inside_bad = repo.join("shared-bad.npmignore");
+        std::fs::write(&inside_bad, "[z-a]_inside_secret_line\n").unwrap();
+        std::fs::remove_file(pkg_dir.join(".npmignore")).unwrap();
+        std::os::unix::fs::symlink(&inside_bad, pkg_dir.join(".npmignore")).unwrap();
+        let syntax_err = prepare_tarball(&pkg_dir, &manifest, TarballOptions::default())
+            .err()
+            .expect("invalid rule inside symlinked .npmignore must fail closed");
+        let syntax_msg = syntax_err.to_string();
+        assert!(
+            !syntax_msg.contains("inside_secret_line"),
+            "symlinked ignore syntax error must redact offending line: {syntax_msg}"
+        );
+    }
+
+    #[test]
+    fn basename_negation_does_not_reinclude_files_inside_ignored_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("index.js"), "root").unwrap();
+        std::fs::write(dir.path().join("secrets/index.js"), "secret").unwrap();
+        std::fs::write(dir.path().join("target/.env.example"), "secret").unwrap();
+        std::fs::write(
+            dir.path().join(".npmignore"),
+            "secrets/\n!index.js\ntarget/\n!.env.example\n",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({
+            "name": "basename-negation",
+            "version": "1.0.0",
+        });
+        std::fs::write(
+            dir.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared = prepare_tarball(dir.path(), &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"index.js"), "{paths:?}");
+        assert!(
+            !paths.contains(&"secrets/index.js"),
+            "unanchored !index.js must not enter ignored secrets/: {paths:?}"
+        );
+        assert!(
+            !paths.contains(&"target/.env.example"),
+            "unanchored !.env.example must not enter ignored target/: {paths:?}"
+        );
+
+        std::fs::write(dir.path().join(".npmignore"), "*\n!*.js\n").unwrap();
+        let prepared_star =
+            prepare_tarball(dir.path(), &manifest, TarballOptions::default()).unwrap();
+        let star_paths: Vec<&str> = prepared_star
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(star_paths.contains(&"index.js"), "{star_paths:?}");
+        assert!(
+            !star_paths.contains(&"secrets/index.js"),
+            "unanchored !*.js must not reopen ignored directories under *: {star_paths:?}"
+        );
+    }
+
+    #[test]
+    fn npmignore_trailing_globstar_slash_rules_keep_root_files_and_anchoring() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+        std::fs::create_dir_all(dir.path().join("dist/lib")).unwrap();
+        std::fs::write(dir.path().join("index.js"), "root").unwrap();
+        std::fs::write(dir.path().join("lib/private.js"), "private").unwrap();
+        std::fs::write(dir.path().join("dist/lib/util.js"), "public").unwrap();
+        let manifest = serde_json::json!({
+            "name": "globstar-slash",
+            "version": "1.0.0",
+        });
+        std::fs::write(
+            dir.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        std::fs::write(dir.path().join(".npmignore"), "lib/**/\n").unwrap();
+        let prepared = prepare_tarball(dir.path(), &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"index.js"), "{paths:?}");
+        assert!(
+            !paths.contains(&"lib/private.js"),
+            "lib/**/ must exclude root lib/: {paths:?}"
+        );
+        assert!(
+            paths.contains(&"dist/lib/util.js"),
+            "lib/**/ must stay anchored and not exclude dist/lib/util.js: {paths:?}"
+        );
+
+        std::fs::write(dir.path().join(".npmignore"), "**/\n").unwrap();
+        let prepared_dirs =
+            prepare_tarball(dir.path(), &manifest, TarballOptions::default()).unwrap();
+        let dir_paths: Vec<&str> = prepared_dirs
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(
+            dir_paths.contains(&"index.js"),
+            "**/ is directory-only and must keep root index.js: {dir_paths:?}"
+        );
+        assert!(!dir_paths.contains(&"lib/private.js"), "{dir_paths:?}");
+        assert!(!dir_paths.contains(&"dist/lib/util.js"), "{dir_paths:?}");
+    }
+
+    #[test]
+    fn include_globs_expand_matching_directories_while_root_anchoring_basename_globs() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dist/sub")).unwrap();
+        std::fs::create_dir_all(dir.path().join("dist-esm")).unwrap();
+        std::fs::create_dir_all(dir.path().join("lib")).unwrap();
+        std::fs::create_dir_all(dir.path().join("private")).unwrap();
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("dist/a.js"), "a").unwrap();
+        std::fs::write(dir.path().join("dist/sub/b.js"), "b").unwrap();
+        std::fs::write(dir.path().join("dist-esm/c.js"), "c").unwrap();
+        std::fs::write(dir.path().join("lib/d.js"), "d").unwrap();
+        std::fs::write(dir.path().join("private/customers.json"), "{}").unwrap();
+
+        for (files_field, expected_present, expected_absent) in [
+            (
+                serde_json::json!(["dist/*"]),
+                vec!["dist/a.js", "dist/sub/b.js"],
+                vec!["lib/d.js", "private/customers.json"],
+            ),
+            (
+                serde_json::json!(["dist*"]),
+                vec!["dist/a.js", "dist/sub/b.js", "dist-esm/c.js"],
+                vec!["lib/d.js", "private/customers.json"],
+            ),
+            (
+                serde_json::json!(["{dist,lib}"]),
+                vec!["dist/a.js", "dist/sub/b.js", "lib/d.js"],
+                vec!["dist-esm/c.js", "private/customers.json"],
+            ),
+            (
+                serde_json::json!(["*"]),
+                vec![
+                    "config.json",
+                    "dist/a.js",
+                    "dist/sub/b.js",
+                    "dist-esm/c.js",
+                    "lib/d.js",
+                    "private/customers.json",
+                ],
+                vec![],
+            ),
+            (
+                serde_json::json!(["*.json"]),
+                vec!["config.json"],
+                vec!["private/customers.json", "dist/a.js"],
+            ),
+        ] {
+            let manifest = serde_json::json!({
+                "name": "glob-dir-expand",
+                "version": "1.0.0",
+                "files": files_field,
+            });
+            std::fs::write(
+                dir.path().join("package.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+            let prepared =
+                prepare_tarball(dir.path(), &manifest, TarballOptions::default()).unwrap();
+            let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+            for p in expected_present {
+                assert!(
+                    paths.contains(&p),
+                    "files={files_field} should include {p}, got {paths:?}"
+                );
+            }
+            for p in expected_absent {
+                assert!(
+                    !paths.contains(&p),
+                    "files={files_field} should exclude {p}, got {paths:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_anchored_and_unanchored_negation_does_not_reinclude_basename_inside_ignored_dir() {
+        for ignore_rules in [
+            "secrets/\n!index.js\n!**/README.md\n",
+            "secrets/\n!**/README.md\n*.js\n!index.js\n",
+            "secrets/\n*.js\n!index.js\n!**/README.md\n",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("secrets")).unwrap();
+            std::fs::write(dir.path().join("index.js"), "root").unwrap();
+            std::fs::write(dir.path().join("secrets/index.js"), "secret").unwrap();
+            std::fs::write(dir.path().join("secrets/README.md"), "doc").unwrap();
+            std::fs::write(dir.path().join(".npmignore"), ignore_rules).unwrap();
+            let manifest = serde_json::json!({
+                "name": "mixed-negation",
+                "version": "1.0.0",
+            });
+            std::fs::write(
+                dir.path().join("package.json"),
+                serde_json::to_vec(&manifest).unwrap(),
+            )
+            .unwrap();
+
+            let prepared =
+                prepare_tarball(dir.path(), &manifest, TarballOptions::default()).unwrap();
+            let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+            assert!(
+                paths.contains(&"index.js"),
+                "rules={ignore_rules:?} paths={paths:?}"
+            );
+            assert!(
+                paths.contains(&"secrets/README.md"),
+                "rules={ignore_rules:?} paths={paths:?}"
+            );
+            assert!(
+                !paths.contains(&"secrets/index.js"),
+                "unanchored !index.js must not re-include secrets/index.js for rules={ignore_rules:?}: {paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn files_migration_warning_skips_files_already_excluded_by_negation() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("private")).unwrap();
+        std::fs::write(dir.path().join("config.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("private/foo.json"), "{}").unwrap();
+        let manifest = serde_json::json!({
+            "name": "migration-negation",
+            "version": "1.0.0",
+            "files": ["*.json", "!private/**"],
+        });
+        std::fs::write(
+            dir.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared = prepare_tarball(dir.path(), &manifest, TarballOptions::default()).unwrap();
+        assert!(
+            prepared.warnings.is_empty(),
+            "negated nested file must not trigger migration warning: {:?}",
+            prepared.warnings
+        );
+    }
+
+    #[test]
+    fn gitignored_build_directory_containing_browser_entrypoint_ships_sibling_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "dist/\n").unwrap();
+        std::fs::write(dir.path().join("dist/browser.js"), "export default 1;\n").unwrap();
+        std::fs::write(dir.path().join("dist/chunk.js"), "export const c = 2;\n").unwrap();
+        let manifest = serde_json::json!({
+            "name": "browser-build-dir",
+            "version": "1.0.0",
+            "browser": "./dist/browser.js",
+        });
+        std::fs::write(
+            dir.path().join("package.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let prepared = prepare_tarball(dir.path(), &manifest, TarballOptions::default()).unwrap();
+        let paths: Vec<&str> = prepared.files.iter().map(|f| f.path.as_str()).collect();
+        assert!(paths.contains(&"dist/browser.js"), "{paths:?}");
+        assert!(paths.contains(&"dist/chunk.js"), "{paths:?}");
     }
 }

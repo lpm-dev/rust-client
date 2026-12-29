@@ -167,12 +167,14 @@ pub async fn run(
     if let Some(secrets) = &secrets {
         secrets.refuse_findings(cwd, json_output)?;
     }
+    let mut deploy_warnings: Vec<String> = member.warnings().to_vec();
+    deploy_warnings.extend(closure.warnings());
 
     if dry_run {
         // Dry-run: validation succeeded, but write nothing. Surface the
         // resolved plan so the user knows what would happen.
         if json_output {
-            let payload = serde_json::json!({
+            let mut payload = serde_json::json!({
                 "success": true,
                 "dry_run": true,
                 "member": member_name,
@@ -181,11 +183,20 @@ pub async fn run(
                 "dependency_mode": dependency_mode.label(),
                 "optional_dependencies": !no_optional,
             });
+            if !deploy_warnings.is_empty() {
+                payload["warnings"] = serde_json::json!(deploy_warnings);
+                payload["warning_details"] = serde_json::json!(
+                    crate::commands::publish_common::structured_warning_details(&deploy_warnings)
+                );
+            }
             println!(
                 "{}",
                 serde_json::to_string_pretty(&payload).unwrap_or_default()
             );
         } else {
+            for warning in &deploy_warnings {
+                install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(warning));
+            }
             install_ui::phase_line(materialize_message);
             deploy_detail_colored(
                 "output:",
@@ -478,11 +489,20 @@ pub async fn run(
         if let Some(security) = firewall_bypassed.security_json() {
             payload["security"] = security;
         }
+        if !deploy_warnings.is_empty() {
+            payload["warnings"] = serde_json::json!(deploy_warnings);
+            payload["warning_details"] = serde_json::json!(
+                crate::commands::publish_common::structured_warning_details(&deploy_warnings)
+            );
+        }
         println!(
             "{}",
             serde_json::to_string_pretty(&payload).unwrap_or_default()
         );
     } else {
+        for warning in &deploy_warnings {
+            install_ui::warn_untrusted(&lpm_common::sanitize_terminal_inline(warning));
+        }
         deploy_detail_colored(
             "output:",
             install_ui::yellow(&plan.output_dir.display().to_string()),

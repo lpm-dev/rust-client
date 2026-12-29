@@ -751,35 +751,28 @@ fn create_bin_links_hoisted(
             continue;
         }
 
-        let (manifest_name, bin_config) = match lpm_workspace::parse_name_and_bin_field(&content) {
-            Ok((name, Some(bin))) => (name, bin),
-            Ok((_, None)) => {
-                for _ in 0..n {
-                    pkg_path.pop();
+        let (manifest_name, entries) =
+            match lpm_workspace::parse_bin_entries_for_dir(&pkg_path, &content, &pkg.name) {
+                Ok((name, entries)) if !entries.is_empty() => (name, entries),
+                Ok(_) => {
+                    for _ in 0..n {
+                        pkg_path.pop();
+                    }
+                    continue;
                 }
-                continue;
-            }
-            Err(e) => {
-                tracing::debug!(
-                    "skipping bin links for {}: failed to parse package.json: {e}",
-                    pkg.name
-                );
-                for _ in 0..n {
-                    pkg_path.pop();
+                Err(e) => {
+                    tracing::debug!(
+                        "skipping bin links for {}: failed to parse package.json: {e}",
+                        pkg.name
+                    );
+                    for _ in 0..n {
+                        pkg_path.pop();
+                    }
+                    continue;
                 }
-                continue;
-            }
-        };
+            };
 
         let pkg_name = manifest_name.as_deref().unwrap_or(&pkg.name);
-        let entries = bin_config.entries(pkg_name);
-
-        if entries.is_empty() {
-            for _ in 0..n {
-                pkg_path.pop();
-            }
-            continue;
-        }
 
         std::fs::create_dir_all(&bin_dir)?;
 

@@ -184,10 +184,25 @@ pub(crate) fn missing_npm_token_error() -> LpmError {
     )
 }
 
+pub(crate) fn sanitized_registry_url(registry_url: &str) -> String {
+    if let Ok(mut parsed) = reqwest::Url::parse(registry_url) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let rendered = parsed.to_string();
+        if parsed.path() == "/" {
+            return rendered.trim_end_matches('/').to_string();
+        }
+        return rendered;
+    }
+    crate::install_ui::safe_url_origin(registry_url)
+}
+
 fn missing_custom_registry_token_error(registry_url: &str) -> LpmError {
-    let registry = crate::install_ui::safe_url_origin(registry_url);
+    let registry = sanitized_registry_url(registry_url);
     LpmError::CredentialRequired(format!(
-        "no registry-scoped token found for {registry}. Run `lpm login --login-registry <configured-registry-url> --token <token>`. Generic NPM_TOKEN and `lpm login --npm` credentials are only used for {NPM_REGISTRY_URL}."
+        "no registry-scoped token found for {registry}. Run `lpm login --login-registry {registry} --token <token>`. Generic NPM_TOKEN and `lpm login --npm` credentials are only used for {NPM_REGISTRY_URL}."
     ))
 }
 
@@ -718,13 +733,20 @@ mod tests {
     }
 
     #[test]
-    fn missing_custom_registry_token_error_redacts_path_components() {
-        let error =
-            missing_custom_registry_token_error("https://registry.example.test/npm/path-secret");
+    fn missing_custom_registry_token_error_preserves_registry_path_and_redacts_userinfo_and_query()
+    {
+        let error = missing_custom_registry_token_error(
+            "https://user:secret-pass@registry.example.test/npm/?token=query-secret#frag",
+        );
         let message = error.to_string();
 
-        assert!(message.contains("https://registry.example.test"));
-        assert!(!message.contains("path-secret"));
+        assert!(
+            message.contains("--login-registry https://registry.example.test/npm/"),
+            "{message}"
+        );
+        assert!(!message.contains("secret-pass"), "{message}");
+        assert!(!message.contains("query-secret"), "{message}");
+        assert!(!message.contains("#frag"), "{message}");
     }
 
     #[test]

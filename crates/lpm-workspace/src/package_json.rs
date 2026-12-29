@@ -134,6 +134,9 @@ pub struct PackageJson {
     /// Binary executables exposed by this package.
     pub bin: Option<BinConfig>,
 
+    /// `directories.bin` directory used when `bin` is absent.
+    pub directories_bin: Option<String>,
+
     /// Centralized version catalogs for monorepos.
     /// Root defines versions, members use `"catalog:"` or `"catalog:{name}"`.
     ///
@@ -830,6 +833,10 @@ impl<'de> Deserialize<'de> for PackageJson {
                         }
                         "gypfile" => pkg.gypfile = map.next_value::<LossyBool>()?.0,
                         "bin" => pkg.bin = map.next_value::<LossyBinConfig>()?.0,
+                        "directories" => {
+                            pkg.directories_bin =
+                                map.next_value::<LossyOptionalDirectoriesBin>()?.0;
+                        }
                         "catalog" => {
                             catalog_val = Some(map.next_value::<serde_json::Value>()?);
                         }
@@ -1406,6 +1413,119 @@ impl<'de> Deserialize<'de> for BinConfig {
     }
 }
 
+pub fn normalize_bin_command_name(raw: &str) -> &str {
+    if let Some(after_at) = raw.strip_prefix('@')
+        && let Some((scope, cmd)) = after_at.split_once('/')
+        && !scope.is_empty()
+        && !scope.contains('\\')
+        && !scope.contains("..")
+        && !cmd.is_empty()
+        && !cmd.contains('/')
+        && !cmd.contains('\\')
+        && cmd != "."
+        && cmd != ".."
+    {
+        return cmd;
+    }
+    raw
+}
+
+pub fn normalize_bin_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if matches!(
+        Path::new(trimmed).components().next(),
+        Some(std::path::Component::Prefix(_))
+    ) {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized
+        .split('/')
+        .find(|seg| !seg.is_empty())
+        .is_some_and(|first| first.contains(':'))
+    {
+        return None;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    for segment in normalized.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.first().is_some_and(|first| first.contains(':')) {
+        return None;
+    }
+    if stack.is_empty() {
+        None
+    } else {
+        Some(stack.join("/"))
+    }
+}
+
+pub fn directories_bin_entries(pkg_dir: &Path, dir_rel: &str) -> Vec<(String, String)> {
+    let normalized = dir_rel.trim().replace('\\', "/");
+    let mut rel_path = std::path::PathBuf::new();
+    let mut portable_segments = Vec::new();
+    for component in Path::new(&normalized).components() {
+        match component {
+            std::path::Component::Normal(seg) => {
+                let Some(seg_str) = seg.to_str() else {
+                    return Vec::new();
+                };
+                rel_path.push(seg);
+                portable_segments.push(seg_str);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => return Vec::new(),
+        }
+    }
+    if portable_segments.is_empty() {
+        return Vec::new();
+    }
+    let mut current = pkg_dir.to_path_buf();
+    for segment in &portable_segments {
+        current.push(segment);
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            return Vec::new();
+        };
+        if !meta.is_dir() || lpm_common::is_symlink_or_junction(&meta) {
+            return Vec::new();
+        }
+    }
+    let Ok(read_dir) = std::fs::read_dir(&current) else {
+        return Vec::new();
+    };
+    let dir_prefix = portable_segments.join("/");
+    let mut entries = Vec::new();
+    for entry in read_dir.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || name_str.starts_with('.') {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if !meta.is_file() || lpm_common::is_symlink_or_junction(&meta) {
+            continue;
+        }
+        entries.push((name_str.to_string(), format!("{dir_prefix}/{name_str}")));
+    }
+    entries.sort_unstable();
+    entries
+}
+
 impl BinConfig {
     /// Resolve bin entries into (command_name, script_path) pairs.
     /// For the `Single` variant, `package_name` is used as the command name.
@@ -1415,16 +1535,30 @@ impl BinConfig {
                 if path.is_empty() {
                     return Vec::new();
                 }
-                // Strip scope from package name for bin command name
-                // e.g., "@scope/foo" → "foo"
-                let cmd_name = package_name.rsplit('/').next().unwrap_or(package_name);
+                let cmd_name = normalize_bin_command_name(package_name);
                 vec![(cmd_name.to_string(), path.clone())]
             }
-            BinConfig::Map(map) => map
-                .iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            BinConfig::Map(map) => {
+                let mut raw_entries: Vec<(&String, &String)> =
+                    map.iter().filter(|(_, v)| !v.is_empty()).collect();
+                raw_entries.sort_unstable_by_key(|(a, _)| *a);
+                let mut resolved: std::collections::BTreeMap<String, (bool, String)> =
+                    std::collections::BTreeMap::new();
+                for (k, v) in raw_entries {
+                    let cmd = normalize_bin_command_name(k).to_string();
+                    let is_exact = cmd == *k;
+                    match resolved.get(&cmd) {
+                        Some((existing_exact, _)) if *existing_exact && !is_exact => {}
+                        _ => {
+                            resolved.insert(cmd, (is_exact, v.clone()));
+                        }
+                    }
+                }
+                resolved
+                    .into_iter()
+                    .map(|(cmd, (_, path))| (cmd, path))
+                    .collect()
+            }
         }
     }
 }
@@ -2743,16 +2877,111 @@ pub fn manifest_bytes_may_contain_bin(content: &[u8]) -> bool {
 pub fn parse_name_and_bin_field(
     content: &[u8],
 ) -> Result<(Option<String>, Option<BinConfig>), WorkspaceError> {
+    let parsed = parse_name_and_bin_info(content)?;
+    Ok((parsed.name, parsed.bin))
+}
+
+pub type ParsedBinEntries = (Option<String>, Vec<(String, String)>);
+
+pub fn parse_bin_entries_for_dir(
+    pkg_dir: &Path,
+    content: &[u8],
+    fallback_name: &str,
+) -> Result<ParsedBinEntries, WorkspaceError> {
+    let parsed = parse_name_and_bin_info(content)?;
+    let pkg_name = parsed.name.as_deref().unwrap_or(fallback_name);
+    let entries = if let Some(bin) = parsed.bin {
+        bin.entries(pkg_name)
+    } else if let Some(dir_rel) = parsed.directories_bin {
+        directories_bin_entries(pkg_dir, &dir_rel)
+    } else {
+        Vec::new()
+    };
+    Ok((parsed.name, entries))
+}
+
+fn parse_name_and_bin_info(content: &[u8]) -> Result<NameAndBin, WorkspaceError> {
     let text = std::str::from_utf8(strip_utf8_bom_bytes(content))
         .map_err(|e| WorkspaceError::Parse(format!("parse error: {e}")))?;
-    let parsed: NameAndBin = serde_json::from_str(text)
-        .map_err(|e| WorkspaceError::Parse(format!("parse error: {e}")))?;
-    Ok((parsed.name, parsed.bin))
+    serde_json::from_str(text).map_err(|e| WorkspaceError::Parse(format!("parse error: {e}")))
 }
 
 struct NameAndBin {
     name: Option<String>,
     bin: Option<BinConfig>,
+    directories_bin: Option<String>,
+}
+
+struct LossyOptionalDirectoriesBin(Option<String>);
+
+impl<'de> Deserialize<'de> for LossyOptionalDirectoriesBin {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = LossyOptionalDirectoriesBin;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a directories object or ignored JSON value")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut bin = None;
+                while let Some(key) = map.next_key::<KeyStr<'de>>()? {
+                    if key.0.as_ref() == "bin" {
+                        bin = map.next_value::<LossyOptionalString>()?.0;
+                    } else {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(LossyOptionalDirectoriesBin(bin))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(LossyOptionalDirectoriesBin(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(LossyOptionalDirectoriesBin(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(LossyOptionalDirectoriesBin(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(LossyOptionalDirectoriesBin(None))
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(LossyOptionalDirectoriesBin(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyOptionalDirectoriesBin(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(LossyOptionalDirectoriesBin(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LossyOptionalDirectoriesBin(None))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 struct KeyStr<'de>(std::borrow::Cow<'de, str>);
@@ -2958,22 +3187,31 @@ impl<'de> Deserialize<'de> for NameAndBin {
             {
                 let mut name = None;
                 let mut bin = None;
+                let mut directories_bin = None;
                 while let Some(key) = map.next_key::<KeyStr<'de>>()? {
                     match key.0.as_ref() {
                         "name" => name = map.next_value::<LossyOptionalString>()?.0,
                         "bin" => bin = map.next_value::<LossyOptionalBinConfig>()?.0,
+                        "directories" => {
+                            directories_bin = map.next_value::<LossyOptionalDirectoriesBin>()?.0;
+                        }
                         _ => {
                             let _ = map.next_value::<serde::de::IgnoredAny>()?;
                         }
                     }
                 }
-                Ok(NameAndBin { name, bin })
+                Ok(NameAndBin {
+                    name,
+                    bin,
+                    directories_bin,
+                })
             }
 
             fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E> {
                 Ok(NameAndBin {
                     name: None,
                     bin: None,
+                    directories_bin: None,
                 })
             }
 
@@ -2981,6 +3219,7 @@ impl<'de> Deserialize<'de> for NameAndBin {
                 Ok(NameAndBin {
                     name: None,
                     bin: None,
+                    directories_bin: None,
                 })
             }
 
@@ -2988,6 +3227,7 @@ impl<'de> Deserialize<'de> for NameAndBin {
                 Ok(NameAndBin {
                     name: None,
                     bin: None,
+                    directories_bin: None,
                 })
             }
 
@@ -2995,6 +3235,7 @@ impl<'de> Deserialize<'de> for NameAndBin {
                 Ok(NameAndBin {
                     name: None,
                     bin: None,
+                    directories_bin: None,
                 })
             }
 
@@ -3002,6 +3243,7 @@ impl<'de> Deserialize<'de> for NameAndBin {
                 Ok(NameAndBin {
                     name: None,
                     bin: None,
+                    directories_bin: None,
                 })
             }
 
@@ -3009,6 +3251,7 @@ impl<'de> Deserialize<'de> for NameAndBin {
                 Ok(NameAndBin {
                     name: None,
                     bin: None,
+                    directories_bin: None,
                 })
             }
 
@@ -3016,6 +3259,7 @@ impl<'de> Deserialize<'de> for NameAndBin {
                 Ok(NameAndBin {
                     name: None,
                     bin: None,
+                    directories_bin: None,
                 })
             }
 
@@ -3027,6 +3271,7 @@ impl<'de> Deserialize<'de> for NameAndBin {
                 Ok(NameAndBin {
                     name: None,
                     bin: None,
+                    directories_bin: None,
                 })
             }
         }
@@ -4002,6 +4247,44 @@ mod tests {
     }
 
     #[test]
+    fn bin_config_entries_strips_valid_scope_prefix_and_keeps_malformed_names_for_rejection() {
+        let mut map = HashMap::new();
+        map.insert("@scope/tool".to_string(), "./cli.js".to_string());
+        map.insert("../evil".to_string(), "./evil.js".to_string());
+        map.insert("a/b".to_string(), "./ab.js".to_string());
+        map.insert("@a/b/c".to_string(), "./abc.js".to_string());
+        let entries: HashMap<String, String> = BinConfig::Map(map)
+            .entries("@scope/pkg")
+            .into_iter()
+            .collect();
+        assert_eq!(entries.get("tool").map(String::as_str), Some("./cli.js"));
+        assert!(!entries.contains_key("@scope/tool"));
+        assert!(entries.contains_key("../evil"));
+        assert!(entries.contains_key("a/b"));
+        assert!(entries.contains_key("@a/b/c"));
+    }
+
+    #[test]
+    fn directories_bin_entries_discovers_regular_files_and_skips_symlinks_and_dotfiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::write(bin_dir.join("my-tool"), "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(bin_dir.join(".hidden"), "skip").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(bin_dir.join("my-tool"), bin_dir.join("linked-tool")).unwrap();
+
+        let content = br#"{"name":"dir-bin","directories":{"bin":"./bin"}}"#;
+        assert!(manifest_bytes_may_contain_bin(content));
+        let (name, entries) = parse_bin_entries_for_dir(dir.path(), content, "fallback").unwrap();
+        assert_eq!(name.as_deref(), Some("dir-bin"));
+        assert_eq!(
+            entries,
+            vec![("my-tool".to_string(), "bin/my-tool".to_string())]
+        );
+    }
+
+    #[test]
     fn parse_name_and_bin_field_handles_escapes_duplicates_lossy_values_and_non_objects() {
         let escaped =
             br#"{"na\u006de":"esc","b\u0069n":{"cmd":"./cli.js","skip":123,"drop":null}}"#;
@@ -4415,6 +4698,33 @@ mod tests {
         assert_eq!(
             overwritten.dependencies.get("ms").map(String::as_str),
             Some("^2.0.0")
+        );
+    }
+
+    #[test]
+    fn normalize_bin_path_rejects_windows_drive_prefixes_and_bin_entries_are_deterministic() {
+        assert_eq!(normalize_bin_path(r"C:\bin\cli.js"), None);
+        assert_eq!(normalize_bin_path("c:/bin/cli.js"), None);
+        assert_eq!(normalize_bin_path("D:cli.js"), None);
+        assert_eq!(normalize_bin_path("./C:/bin/cli.js"), None);
+        assert_eq!(normalize_bin_path("x/../D:cli.js"), None);
+        assert_eq!(
+            normalize_bin_path("/bin/cli.js").as_deref(),
+            Some("bin/cli.js")
+        );
+
+        let mut map = std::collections::HashMap::new();
+        map.insert("@acme/tool".to_string(), "scoped.js".to_string());
+        map.insert("tool".to_string(), "exact.js".to_string());
+        map.insert("@acme/alpha".to_string(), "alpha.js".to_string());
+        let cfg = BinConfig::Map(map);
+        let entries = cfg.entries("pkg");
+        assert_eq!(
+            entries,
+            vec![
+                ("alpha".to_string(), "alpha.js".to_string()),
+                ("tool".to_string(), "exact.js".to_string()),
+            ]
         );
     }
 }

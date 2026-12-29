@@ -1015,27 +1015,56 @@ pub fn read_publish_projection_from_open_root(
         &project_package.peer_dependencies,
         &project_package.optional_dependencies,
     ];
-    let referenced_names = dependency_sections
-        .into_iter()
-        .flat_map(|dependencies| dependencies.iter())
-        .filter_map(|(name, _)| {
-            context
-                .member_paths_by_name
-                .contains_key(name)
-                .then_some(name)
-        });
+    let mut referenced_paths: Vec<PathBuf> = Vec::new();
+    for dependencies in dependency_sections {
+        for (name, spec) in dependencies {
+            if let Some(target_path) = context.member_paths_by_name.get(name) {
+                referenced_paths.push(target_path.clone());
+            }
+            if let Some((target_name, _)) = crate::protocols::parse_workspace_protocol(name, spec)
+                && let Some(target_path) = context.member_paths_by_name.get(target_name)
+            {
+                referenced_paths.push(target_path.clone());
+            }
+            if let Some(rel) = crate::protocols::workspace_relative_path(spec) {
+                let mut candidate = project_path.to_path_buf();
+                let mut valid = true;
+                for component in Path::new(rel).components() {
+                    match component {
+                        std::path::Component::CurDir => {}
+                        std::path::Component::ParentDir => {
+                            if !candidate.pop() {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        std::path::Component::Normal(seg) => candidate.push(seg),
+                        std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                            valid = false;
+                            break;
+                        }
+                    }
+                }
+                if valid
+                    && let Some(matched) = context
+                        .member_paths
+                        .iter()
+                        .find(|member_path| **member_path == candidate)
+                {
+                    referenced_paths.push(matched.clone());
+                }
+            }
+        }
+    }
     let mut seen_paths = HashSet::with_capacity(context.member_paths_by_name.len().min(8));
-    seen_paths.insert(project_path);
-    let mut members = Vec::with_capacity(1 + referenced_names.size_hint().0);
-    for name in referenced_names {
-        let Some(member_path) = context.member_paths_by_name.get(name) else {
-            continue;
-        };
-        if !seen_paths.insert(member_path.as_path()) {
+    seen_paths.insert(project_path.to_path_buf());
+    let mut members = Vec::with_capacity(1 + referenced_paths.len());
+    for member_path in referenced_paths {
+        if !seen_paths.insert(member_path.clone()) {
             continue;
         }
         if !compiled_workspace_globs_include_project(
-            member_path,
+            &member_path,
             root_path,
             inclusions,
             exclusions,
@@ -1062,7 +1091,7 @@ pub fn read_publish_projection_from_open_root(
             &member_path.join("package.json"),
         )?;
         members.push(WorkspaceMember {
-            path: member_path.clone(),
+            path: member_path,
             package,
         });
     }
@@ -6940,5 +6969,66 @@ catalogs:
                 "out-of-root symlinked manifest inside 0111 dir must be dropped silently"
             );
         }
+    }
+
+    #[test]
+    fn publish_projection_loads_workspace_alias_target_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/*"]}"#,
+        )
+        .unwrap();
+        let rel_a = root.join("packages/rel-a");
+        let rel_b = root.join("packages/rel-b");
+        std::fs::create_dir_all(&rel_a).unwrap();
+        std::fs::create_dir_all(&rel_b).unwrap();
+        std::fs::write(
+            rel_a.join("package.json"),
+            r#"{"name":"rel-a","version":"1.2.3"}"#,
+        )
+        .unwrap();
+        let rel_b_manifest =
+            r#"{"name":"rel-b","version":"1.0.0","dependencies":{"al":"workspace:rel-a@^"}}"#;
+        std::fs::write(rel_b.join("package.json"), rel_b_manifest).unwrap();
+
+        let root_dir =
+            cap_std::fs::Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let mut by_name = HashMap::new();
+        by_name.insert("rel-a".to_string(), rel_a.clone());
+        by_name.insert("rel-b".to_string(), rel_b.clone());
+        let member_paths = vec![rel_a, rel_b.clone()];
+        let generation = capture_publish_workspace_generation_from_open_root(
+            &root,
+            &root_dir,
+            &by_name,
+            &member_paths,
+        )
+        .unwrap();
+        let context = PublishProjectionContext {
+            member_paths_by_name: &by_name,
+            member_paths: &member_paths,
+            generation: &generation,
+            validate_generation: true,
+        };
+        let ws = read_publish_projection_from_open_root(
+            &root,
+            &root_dir,
+            &rel_b,
+            rel_b_manifest,
+            &context,
+        )
+        .unwrap();
+        assert!(
+            ws.members
+                .iter()
+                .any(|m| m.package.name.as_deref() == Some("rel-a")),
+            "workspace alias target `rel-a` must be loaded in publish projection: {:?}",
+            ws.members
+                .iter()
+                .map(|m| m.package.name.as_deref())
+                .collect::<Vec<_>>()
+        );
     }
 }

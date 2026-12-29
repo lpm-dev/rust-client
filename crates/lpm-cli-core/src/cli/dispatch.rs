@@ -2542,6 +2542,7 @@ async fn async_main(
                 provenance,
                 min_score,
                 allow_secrets,
+                allow_ts_exports,
                 npm,
                 lpm,
                 github,
@@ -2551,6 +2552,14 @@ async fn async_main(
                 no_provenance,
                 provenance_file,
             } = *args;
+            if !cli.json
+                && cli.token.is_some()
+                && (npm || github || gitlab || publish_registry.is_some())
+            {
+                output::warn(
+                    "global --token only authenticates with the LPM registry and is ignored for npm/custom publish targets; use `lpm login --login-registry <url> --token <token>` or NPM_TOKEN instead",
+                );
+            }
             // Token expiry warnings.
             if !cli.json {
                 for warning in auth::check_token_expiry_warnings() {
@@ -2591,6 +2600,7 @@ async fn async_main(
                 cli.json,
                 min_score,
                 allow_secrets,
+                allow_ts_exports,
                 npm,
                 lpm,
                 github,
@@ -2650,6 +2660,7 @@ async fn async_main(
                     otp,
                     min_score,
                     allow_secrets,
+                    allow_ts_exports,
                     npm,
                     lpm,
                     github,
@@ -2660,6 +2671,13 @@ async fn async_main(
                     provenance_file,
                 } => {
                     if !cli.json {
+                        if cli.token.is_some()
+                            && (npm || github || gitlab || publish_registry.is_some())
+                        {
+                            output::warn(
+                                "global --token only authenticates with the LPM registry and is ignored for npm/custom publish targets; use `lpm login --login-registry <url> --token <token>` or NPM_TOKEN instead",
+                            );
+                        }
                         for warning in auth::check_token_expiry_warnings() {
                             output::warn(&lpm_common::sanitize_terminal_inline(&warning));
                         }
@@ -2672,6 +2690,7 @@ async fn async_main(
                         otp,
                         min_score,
                         allow_secrets,
+                        allow_ts_exports,
                         npm,
                         lpm,
                         github,
@@ -2700,6 +2719,11 @@ async fn async_main(
                 });
             }
             if !cli.json {
+                if cli.token.is_some() {
+                    output::warn(
+                        "global --token only authenticates with the LPM registry and is ignored for `lpm stage`; use `lpm login --login-registry <url> --token <token>` or NPM_TOKEN instead",
+                    );
+                }
                 for warning in auth::check_token_expiry_warnings() {
                     output::warn(&lpm_common::sanitize_terminal_inline(&warning));
                 }
@@ -2722,6 +2746,7 @@ async fn async_main(
                     provenance_file,
                     min_score,
                     allow_secrets,
+                    allow_ts_exports,
                     yes,
                     ignore_scripts,
                     npm_registry,
@@ -2741,6 +2766,7 @@ async fn async_main(
                             provenance_file: provenance_file.as_deref(),
                             min_score,
                             allow_secrets,
+                            allow_ts_exports,
                             yes,
                             ignore_scripts,
                             npm_registry: npm_registry.as_deref(),

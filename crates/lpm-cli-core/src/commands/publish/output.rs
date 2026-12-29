@@ -39,6 +39,12 @@ pub(super) fn publish_result_json(result: &PublishResult) -> serde_json::Value {
     }
     if !result.warnings.is_empty() {
         object.insert("warnings".to_string(), serde_json::json!(result.warnings));
+        object.insert(
+            "warning_details".to_string(),
+            serde_json::json!(crate::commands::publish_common::structured_warning_details(
+                &result.warnings
+            )),
+        );
     }
     if let Some(auth) = result.auth {
         object.insert(
@@ -125,6 +131,12 @@ pub(super) fn publish_check_json(
     );
     if !warnings.is_empty() {
         obj.insert("warnings".to_string(), serde_json::json!(warnings));
+        obj.insert(
+            "warning_details".to_string(),
+            serde_json::json!(crate::commands::publish_common::structured_warning_details(
+                warnings
+            )),
+        );
     }
 
     json

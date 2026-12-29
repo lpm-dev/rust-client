@@ -4059,3 +4059,443 @@ fn env_not_found_and_fmt_prettier_conflict_and_env_diff_and_import_json_contract
     }
     "###);
 }
+
+#[test]
+fn publish_check_json_contract_for_files_root_anchor_warning_and_ts_export_policy() {
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "package.json",
+        r##"{
+            "name": "publish-json-contract",
+            "version": "1.0.0",
+            "files": ["*.json", "index.js"],
+            "main": "./index.js",
+            "imports": {
+                "#internal": "./src/internal.ts"
+            }
+        }"##,
+    );
+    project.write_file("index.js", "module.exports = 1;\n");
+    project.write_file("config.json", "{}\n");
+    project.write_file("private/customers.json", "{\"secret\":true}\n");
+    project.write_file("src/internal.ts", "export const internal = 1;\n");
+
+    let out = lpm(&project)
+        .args(["publish", "--npm", "--check", "--json"])
+        .output()
+        .expect("run publish check json");
+    assert!(
+        out.status.success(),
+        "publish --npm --check --json should succeed with warnings:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let json = parse_json_output(&out.stdout);
+    assert_eq!(json["success"], true);
+    let file_paths: Vec<&str> = json["tarball_files"]
+        .as_array()
+        .expect("tarball_files array")
+        .iter()
+        .filter_map(|entry| entry["path"].as_str())
+        .collect();
+    assert!(file_paths.contains(&"config.json"), "{file_paths:?}");
+    assert!(file_paths.contains(&"index.js"), "{file_paths:?}");
+    assert!(
+        !file_paths.contains(&"private/customers.json"),
+        "nested json must not be packed by root-anchored *.json: {file_paths:?}"
+    );
+    let warnings: Vec<&str> = json["warnings"]
+        .as_array()
+        .expect("warnings array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("*.json") && w.contains("private/customers.json")),
+        "expected root-anchoring migration warning: {warnings:?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("imports") && w.contains("./src/internal.ts")),
+        "expected package-internal imports TS warning: {warnings:?}"
+    );
+    let warning_codes: Vec<&str> = json["warning_details"]
+        .as_array()
+        .expect("warning_details array")
+        .iter()
+        .filter_map(|entry| entry["code"].as_str())
+        .collect();
+    assert_eq!(
+        warning_codes,
+        vec![
+            "ts_entrypoint_non_node_condition",
+            "files_root_anchored_migration"
+        ]
+    );
+    insta::assert_json_snapshot!(json, {
+        ".tarball_files[].size" => "[size]",
+    }, @r###"
+    {
+      "quality": null,
+      "success": true,
+      "check": true,
+      "files": 3,
+      "tarball_files": [
+        {
+          "path": "config.json",
+          "size": "[size]"
+        },
+        {
+          "path": "index.js",
+          "size": "[size]"
+        },
+        {
+          "path": "package.json",
+          "size": "[size]"
+        }
+      ],
+      "targets": [
+        {
+          "registry": "npm",
+          "name": "publish-json-contract",
+          "url": "https://registry.npmjs.org",
+          "access": null,
+          "tag": "latest"
+        }
+      ],
+      "warnings": [
+        "package `publish-json-contract` has TypeScript target(s) in package-internal `imports` or non-Node conditions: imports[\"#internal\"] = \"./src/internal.ts\"",
+        "package.json `files` pattern(s) `*.json` (e.g. `private/customers.json`) now match only at the package root (matching npm); nested files are no longer included automatically. Use `**/<pattern>` if nested files are intended, and audit packages previously published with LPM 0.91.0."
+      ],
+      "warning_details": [
+        {
+          "code": "ts_entrypoint_non_node_condition",
+          "message": "package `publish-json-contract` has TypeScript target(s) in package-internal `imports` or non-Node conditions: imports[\"#internal\"] = \"./src/internal.ts\""
+        },
+        {
+          "code": "files_root_anchored_migration",
+          "message": "package.json `files` pattern(s) `*.json` (e.g. `private/customers.json`) now match only at the package root (matching npm); nested files are no longer included automatically. Use `**/<pattern>` if nested files are intended, and audit packages previously published with LPM 0.91.0."
+        }
+      ]
+    }
+    "###);
+
+    let ts_export_project = TempProject::without_package_json();
+    ts_export_project.write_file(
+        "package.json",
+        r#"{
+            "name": "publish-ts-export-contract",
+            "version": "1.0.0",
+            "exports": {
+                "./components": "./components/index.ts"
+            }
+        }"#,
+    );
+    ts_export_project.write_file("components/index.ts", "export const x = 1;\n");
+
+    let refused = lpm(&ts_export_project)
+        .args(["publish", "--npm", "--check", "--json"])
+        .output()
+        .expect("run publish check on raw TS export");
+    assert!(!refused.status.success(), "raw TS export must be refused");
+    let refused_json = parse_json_output(&refused.stdout);
+    assert_eq!(refused_json["success"], false);
+    assert_eq!(refused_json["error_code"], "publish");
+    let refused_err = refused_json["error"].as_str().expect("error string");
+    assert!(refused_err.contains("--allow-ts-exports"), "{refused_err}");
+    assert!(refused_err.contains("allowTsExports"), "{refused_err}");
+    insta::assert_json_snapshot!(refused_json, @r###"
+    {
+      "schema_version": 1,
+      "success": false,
+      "error": "publish error: refusing to publish `publish-ts-export-contract` with raw executable TypeScript entrypoint(s): exports[\"./components\"] = \"./components/index.ts\". Build compiled JavaScript outputs and set `publishConfig` (`exports`/`main`/`bin`) to point at the built `.js`/`.mjs`/`.cjs` files (`.d.ts`/`.d.mts`/`.d.cts` type declarations are allowed), or opt in with `--allow-ts-exports` or `\"lpm\": { \"allowTsExports\": true }` in package.json.",
+      "error_code": "publish"
+    }
+    "###);
+
+    let allowed = lpm(&ts_export_project)
+        .args([
+            "publish",
+            "--npm",
+            "--check",
+            "--allow-ts-exports",
+            "--json",
+        ])
+        .output()
+        .expect("run publish check with --allow-ts-exports");
+    assert!(
+        allowed.status.success(),
+        "--allow-ts-exports must succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&allowed.stdout),
+        String::from_utf8_lossy(&allowed.stderr),
+    );
+    let allowed_json = parse_json_output(&allowed.stdout);
+    assert_eq!(allowed_json["success"], true);
+    let allowed_warnings: Vec<&str> = allowed_json["warnings"]
+        .as_array()
+        .expect("warnings array")
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    assert!(
+        allowed_warnings
+            .iter()
+            .any(|w| w.contains("./components/index.ts")),
+        "expected warning when --allow-ts-exports is used: {allowed_warnings:?}"
+    );
+    let allowed_codes: Vec<&str> = allowed_json["warning_details"]
+        .as_array()
+        .expect("warning_details array")
+        .iter()
+        .filter_map(|entry| entry["code"].as_str())
+        .collect();
+    assert_eq!(allowed_codes, vec!["ts_exports_allowed"]);
+    insta::assert_json_snapshot!(allowed_json, {
+        ".tarball_files[].size" => "[size]",
+    }, @r###"
+    {
+      "quality": null,
+      "success": true,
+      "check": true,
+      "files": 2,
+      "tarball_files": [
+        {
+          "path": "components/index.ts",
+          "size": "[size]"
+        },
+        {
+          "path": "package.json",
+          "size": "[size]"
+        }
+      ],
+      "targets": [
+        {
+          "registry": "npm",
+          "name": "publish-ts-export-contract",
+          "url": "https://registry.npmjs.org",
+          "access": null,
+          "tag": "latest"
+        }
+      ],
+      "warnings": [
+        "allowing executable TypeScript entrypoint(s) for `publish-ts-export-contract`: exports[\"./components\"] = \"./components/index.ts\""
+      ],
+      "warning_details": [
+        {
+          "code": "ts_exports_allowed",
+          "message": "allowing executable TypeScript entrypoint(s) for `publish-ts-export-contract`: exports[\"./components\"] = \"./components/index.ts\""
+        }
+      ]
+    }
+    "###);
+}
+
+#[test]
+fn global_token_warning_targets_only_npm_custom_publish_and_stage() {
+    let project = TempProject::without_package_json();
+    project.write_file(
+        "package.json",
+        r#"{
+            "name": "@lpm.dev/test.token-warn",
+            "version": "1.0.0",
+            "main": "./index.js"
+        }"#,
+    );
+    project.write_file("index.js", "module.exports = 1;\n");
+
+    let lpm_check = lpm(&project)
+        .args(["--token", "tok-123", "publish", "--lpm", "--check"])
+        .output()
+        .expect("run publish --lpm --check with --token");
+    assert!(lpm_check.status.success(), "{lpm_check:?}");
+    let lpm_stderr = String::from_utf8_lossy(&lpm_check.stderr);
+    assert!(
+        !lpm_stderr.contains("ignored for `lpm stage`")
+            && !lpm_stderr.contains("ignored for npm/custom publish targets"),
+        "publish --lpm must not emit ignored-token warnings: {lpm_stderr}"
+    );
+
+    let npm_check = lpm(&project)
+        .args(["--token", "tok-123", "publish", "--npm", "--check"])
+        .output()
+        .expect("run publish --npm --check with --token");
+    let npm_stderr = String::from_utf8_lossy(&npm_check.stderr);
+    assert!(
+        !npm_stderr.contains("ignored for `lpm stage`"),
+        "publish --npm must never mention lpm stage: {npm_stderr}"
+    );
+    assert_eq!(
+        npm_stderr
+            .matches("ignored for npm/custom publish targets")
+            .count(),
+        1,
+        "publish --npm with --token should emit one accurate warning: {npm_stderr}"
+    );
+
+    let install_out = lpm(&project)
+        .args(["--token", "tok-123", "install", "--no-skills"])
+        .output()
+        .expect("run install with --token");
+    let install_stderr = String::from_utf8_lossy(&install_out.stderr);
+    assert!(
+        !install_stderr.contains("ignored for `lpm stage`"),
+        "install must never mention lpm stage: {install_stderr}"
+    );
+}
+
+#[test]
+fn deploy_and_release_dry_run_json_contracts_include_warnings_and_warning_details() {
+    let ws = TempProject::without_package_json();
+    ws.write_file(
+        "package.json",
+        r#"{
+            "name": "ws-root",
+            "private": true,
+            "workspaces": ["packages/*"]
+        }"#,
+    );
+    ws.write_file(
+        "packages/app/package.json",
+        r##"{
+            "name": "ws-app",
+            "version": "1.0.0",
+            "files": ["*.json", "index.js"],
+            "main": "./index.js",
+            "imports": {
+                "#internal": "./src/internal.ts"
+            }
+        }"##,
+    );
+    ws.write_file("packages/app/index.js", "module.exports = 1;\n");
+    ws.write_file("packages/app/config.json", "{}\n");
+    ws.write_file("packages/app/private/secret.json", "{}\n");
+    ws.write_file("packages/app/src/internal.ts", "export const x = 1;\n");
+
+    let deploy_out_dir = tempfile::tempdir().unwrap();
+    let deploy_out = lpm(&ws)
+        .args([
+            "deploy",
+            "--filter",
+            "ws-app",
+            "--dry-run",
+            "--json",
+            deploy_out_dir.path().to_str().unwrap(),
+        ])
+        .output()
+        .expect("run deploy --dry-run --json");
+    assert!(
+        deploy_out.status.success(),
+        "deploy --dry-run --json must succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&deploy_out.stdout),
+        String::from_utf8_lossy(&deploy_out.stderr),
+    );
+    let deploy_json = parse_json_output(&deploy_out.stdout);
+    let deploy_codes: Vec<&str> = deploy_json["warning_details"]
+        .as_array()
+        .expect("deploy warning_details array")
+        .iter()
+        .filter_map(|e| e["code"].as_str())
+        .collect();
+    assert_eq!(
+        deploy_codes,
+        vec![
+            "ts_entrypoint_non_node_condition",
+            "files_root_anchored_migration"
+        ]
+    );
+    insta::assert_json_snapshot!(deploy_json, {
+        ".member_dir" => "[member_dir]",
+        ".output_dir" => "[output_dir]",
+    }, @r###"
+    {
+      "success": true,
+      "dry_run": true,
+      "member": "ws-app",
+      "member_dir": "[member_dir]",
+      "output_dir": "[output_dir]",
+      "dependency_mode": "production",
+      "optional_dependencies": true,
+      "warnings": [
+        "package `ws-app` has TypeScript target(s) in package-internal `imports` or non-Node conditions: imports[\"#internal\"] = \"./src/internal.ts\"",
+        "package.json `files` pattern(s) `*.json` (e.g. `private/secret.json`) now match only at the package root (matching npm); nested files are no longer included automatically. Use `**/<pattern>` if nested files are intended, and audit packages previously published with LPM 0.91.0."
+      ],
+      "warning_details": [
+        {
+          "code": "ts_entrypoint_non_node_condition",
+          "message": "package `ws-app` has TypeScript target(s) in package-internal `imports` or non-Node conditions: imports[\"#internal\"] = \"./src/internal.ts\""
+        },
+        {
+          "code": "files_root_anchored_migration",
+          "message": "package.json `files` pattern(s) `*.json` (e.g. `private/secret.json`) now match only at the package root (matching npm); nested files are no longer included automatically. Use `**/<pattern>` if nested files are intended, and audit packages previously published with LPM 0.91.0."
+        }
+      ]
+    }
+    "###);
+
+    let release_out = lpm(&ws)
+        .args([
+            "release",
+            "publish",
+            "--all",
+            "--npm",
+            "--dry-run",
+            "--json",
+        ])
+        .env("NPM_TOKEN", "npm_dummy_dry_run_token_0000000000000000")
+        .output()
+        .expect("run release publish --dry-run --json");
+    assert!(
+        release_out.status.success(),
+        "release publish --dry-run --json must succeed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&release_out.stdout),
+        String::from_utf8_lossy(&release_out.stderr),
+    );
+    let release_json = parse_json_output(&release_out.stdout);
+    let release_codes: Vec<&str> = release_json["results"][0]["warning_details"]
+        .as_array()
+        .expect("release result warning_details array")
+        .iter()
+        .filter_map(|e| e["code"].as_str())
+        .collect();
+    assert_eq!(
+        release_codes,
+        vec![
+            "ts_entrypoint_non_node_condition",
+            "files_root_anchored_migration"
+        ]
+    );
+    insta::assert_json_snapshot!(release_json, {
+        ".results[].path" => "[member_path]",
+    }, @r###"
+    {
+      "success": true,
+      "dry_run": true,
+      "packages": 1,
+      "results": [
+        {
+          "name": "ws-app",
+          "version": "1.0.0",
+          "path": "[member_path]",
+          "status": "planned",
+          "warnings": [
+            "package `ws-app` has TypeScript target(s) in package-internal `imports` or non-Node conditions: imports[\"#internal\"] = \"./src/internal.ts\"",
+            "package.json `files` pattern(s) `*.json` (e.g. `private/secret.json`) now match only at the package root (matching npm); nested files are no longer included automatically. Use `**/<pattern>` if nested files are intended, and audit packages previously published with LPM 0.91.0."
+          ],
+          "warning_details": [
+            {
+              "code": "ts_entrypoint_non_node_condition",
+              "message": "package `ws-app` has TypeScript target(s) in package-internal `imports` or non-Node conditions: imports[\"#internal\"] = \"./src/internal.ts\""
+            },
+            {
+              "code": "files_root_anchored_migration",
+              "message": "package.json `files` pattern(s) `*.json` (e.g. `private/secret.json`) now match only at the package root (matching npm); nested files are no longer included automatically. Use `**/<pattern>` if nested files are intended, and audit packages previously published with LPM 0.91.0."
+            }
+          ]
+        }
+      ]
+    }
+    "###);
+}

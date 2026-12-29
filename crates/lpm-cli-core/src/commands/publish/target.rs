@@ -88,7 +88,9 @@ pub(super) fn validate_custom_publish_registry_url(
 ) -> Result<(), LpmError> {
     let parsed = check_custom_publish_registry_url(url)
         .map_err(|reason| LpmError::Publish(format!("{source}: {reason}")))?;
-    warn_on_unfamiliar_publish_host(&parsed);
+    if source != "--publish-registry" {
+        warn_on_unfamiliar_publish_host(&parsed);
+    }
     Ok(())
 }
 
@@ -193,11 +195,19 @@ fn check_custom_publish_registry_url(url: &str) -> Result<reqwest::Url, String> 
 fn warn_on_unfamiliar_publish_host(url: &reqwest::Url) {
     let host = url.host_str().unwrap_or_default();
     if !is_known_publish_host(host) {
-        tracing::warn!(
-            target_url = %url.origin().ascii_serialization(),
-            host = %host,
-            "custom publish registry routes to a non-default host; confirm this is intentional",
-        );
+        let origin = url.origin().ascii_serialization();
+        static WARNED: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+        let mut guard = WARNED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seen = guard.get_or_insert_with(HashSet::new);
+        if seen.insert(origin.clone()) {
+            tracing::warn!(
+                target_url = %origin,
+                host = %host,
+                "custom publish registry routes to a non-default host; confirm this is intentional",
+            );
+        }
     }
 }
 

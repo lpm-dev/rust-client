@@ -101,6 +101,12 @@ fn project_reads_with_capacity(
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
+            let lower = name.to_ascii_lowercase();
+            let is_root_doc = lower.starts_with("readme")
+                || lower.starts_with("license")
+                || lower.starts_with("licence")
+                || lower.starts_with("copying")
+                || lower.starts_with("changelog");
             let metadata = matches!(
                 name,
                 "package.json"
@@ -109,7 +115,13 @@ fn project_reads_with_capacity(
                     | "yarn.lock"
                     | "pnpm-lock.yaml"
                     | "lpm.lock"
-            ) || (name.starts_with("tsconfig") && name.ends_with(".json"));
+                    | "lpm.json"
+                    | "pnpm-workspace.yaml"
+                    | "turbo.json"
+                    | "nx.json"
+            ) || (name.starts_with("tsconfig") && name.ends_with(".json"))
+                || (name.starts_with("jsconfig") && name.ends_with(".json"))
+                || is_root_doc;
             if metadata && entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 paths.push(entry.path());
             }
@@ -235,5 +247,58 @@ mod tests {
             !allowed.contains(&root.join("node_modules")),
             "missing .manifest.json must not expose node_modules/.lpm sibling packages"
         );
+    }
+
+    #[test]
+    fn project_reads_includes_root_docs_and_workspace_configs_while_withholding_secrets() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        for file in [
+            "package.json",
+            "README.md",
+            "LICENSE",
+            "LICENCE.txt",
+            "COPYING",
+            "CHANGELOG.md",
+            "lpm.json",
+            "pnpm-workspace.yaml",
+            "turbo.json",
+            "nx.json",
+            "jsconfig.json",
+            "jsconfig.base.json",
+            ".env",
+            ".env.local",
+            ".npmrc",
+            "notes.txt",
+            "src/index.ts",
+        ] {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(root.join(file), "x").unwrap();
+        }
+        let allowed = project_reads(root);
+        for expected in [
+            "README.md",
+            "LICENSE",
+            "LICENCE.txt",
+            "COPYING",
+            "CHANGELOG.md",
+            "lpm.json",
+            "pnpm-workspace.yaml",
+            "turbo.json",
+            "nx.json",
+            "jsconfig.json",
+            "jsconfig.base.json",
+        ] {
+            assert!(
+                allowed.contains(&root.join(expected)),
+                "{expected} should be readable by workspace publish scripts: {allowed:?}"
+            );
+        }
+        for excluded in [".env", ".env.local", ".npmrc", "notes.txt", "src/index.ts"] {
+            assert!(
+                !allowed.contains(&root.join(excluded)),
+                "{excluded} must never be readable in project_reads: {allowed:?}"
+            );
+        }
     }
 }

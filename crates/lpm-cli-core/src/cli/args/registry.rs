@@ -115,6 +115,10 @@ pub(crate) struct PublishArgs {
     #[arg(long)]
     pub(crate) allow_secrets: bool,
 
+    /// Allow publishing packages with raw executable TypeScript entrypoints.
+    #[arg(long = "allow-ts-exports")]
+    pub(crate) allow_ts_exports: bool,
+
     /// Publish to npm registry.
     #[arg(long)]
     pub(crate) npm: bool,
@@ -354,6 +358,10 @@ pub(crate) enum StageCommands {
         /// Skip pre-publish secret scanning.
         #[arg(long)]
         allow_secrets: bool,
+
+        /// Allow publishing packages with raw executable TypeScript entrypoints.
+        #[arg(long = "allow-ts-exports")]
+        allow_ts_exports: bool,
 
         /// Skip confirmation prompt.
         #[arg(long, short = 'y')]

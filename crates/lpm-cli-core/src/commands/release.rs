@@ -36,6 +36,7 @@ pub(crate) struct ReleasePublishOptions {
     pub(crate) otp: Option<String>,
     pub(crate) min_score: Option<u32>,
     pub(crate) allow_secrets: bool,
+    pub(crate) allow_ts_exports: bool,
     pub(crate) npm: bool,
     pub(crate) lpm: bool,
     pub(crate) github: bool,
@@ -582,6 +583,7 @@ async fn plan_release_publish_under_workspace_lock(
             options.github,
             options.gitlab,
             options.publish_registry.as_deref(),
+            options.allow_ts_exports,
         )?;
         members.push(ReleasePublishMember {
             path: member.path.clone(),
@@ -723,6 +725,7 @@ async fn publish_intent_members(
         };
 
         if options.dry_run {
+            let member_warnings = prepared.warnings().to_vec();
             let lifecycle_result = member
                 .publish_lifecycle
                 .as_ref()
@@ -747,20 +750,27 @@ async fn publish_intent_members(
                 )?;
                 return Err(LpmError::ExitCode(1));
             }
-            results.push(serde_json::json!({
+            let mut entry = serde_json::json!({
                 "name": name,
                 "version": version,
                 "path": member.path,
                 "status": "planned",
-            }));
+            });
+            if !member_warnings.is_empty() {
+                entry["warnings"] = serde_json::json!(member_warnings);
+                entry["warning_details"] = serde_json::json!(
+                    crate::commands::publish_common::structured_warning_details(&member_warnings)
+                );
+            }
+            results.push(entry);
             continue;
         }
 
         needs_generation_check = true;
         let publish_result: Result<publish::PublishExecutionReport, LpmError> =
             publish::execute_prepared_for_release(client, prepared, &publish_clients).await;
-        match publish_result {
-            Ok(report) if report.success => {}
+        let member_warnings = match publish_result {
+            Ok(report) if report.success => report.warnings,
             Ok(report) => {
                 append_failed_and_unattempted_results(
                     &mut results,
@@ -823,13 +833,20 @@ async fn publish_intent_members(
                 )?;
                 return Err(LpmError::ExitCode(1));
             }
-        }
-        results.push(serde_json::json!({
+        };
+        let mut entry = serde_json::json!({
             "name": name,
             "version": version,
             "path": member.path,
             "status": "published",
-        }));
+        });
+        if !member_warnings.is_empty() {
+            entry["warnings"] = serde_json::json!(member_warnings);
+            entry["warning_details"] = serde_json::json!(
+                crate::commands::publish_common::structured_warning_details(&member_warnings)
+            );
+        }
+        results.push(entry);
     }
 
     if declined.is_empty() {
@@ -1133,6 +1150,7 @@ fn validate_release_publish_member(
         options.github,
         options.gitlab,
         options.publish_registry.as_deref(),
+        options.allow_ts_exports,
     )
 }
 
@@ -1164,6 +1182,7 @@ async fn prepare_release_publish_member(
         json_output,
         options.min_score,
         options.allow_secrets,
+        options.allow_ts_exports,
         options.npm,
         options.lpm,
         options.github,
@@ -1542,7 +1561,8 @@ fn emit_plan(
         };
         install_ui::detail_untrusted(&format!("{} {action}", change.path));
     }
-    install_ui::done_untrusted(&format!("planned {} packages", plan.packages.len()));
+    let verb = if dry_run { "planned" } else { "applied" };
+    install_ui::done_untrusted(&format!("{verb} {} packages", plan.packages.len()));
     Ok(())
 }
 

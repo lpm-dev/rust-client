@@ -1094,10 +1094,14 @@ fn tools_from_other_packages(
         ) else {
             continue;
         };
-        let Ok(Some(bins)) = lpm_workspace::parse_bin_field(&content) else {
+        let Ok((_, commands)) =
+            lpm_workspace::parse_bin_entries_for_dir(&slot, &content, &edge.target_name)
+        else {
             continue;
         };
-        let commands = bins.entries(&edge.target_name);
+        if commands.is_empty() {
+            continue;
+        }
         let provider = slot
             .canonicalize()
             .ok()

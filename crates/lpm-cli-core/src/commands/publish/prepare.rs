@@ -273,9 +273,19 @@ pub(crate) fn configured_publish_targets(
     super::target::resolve_targets(false, false, false, false, None, publish_config.as_ref())
 }
 
+#[cfg(test)]
 pub(crate) fn prepare_publish_project(
     project_dir: &Path,
     scan_secrets: bool,
+) -> Result<PublishProject, LpmError> {
+    prepare_publish_project_with_options(project_dir, scan_secrets, true, false)
+}
+
+pub(crate) fn prepare_publish_project_with_options(
+    project_dir: &Path,
+    scan_secrets: bool,
+    targets_lpm: bool,
+    allow_ts_exports: bool,
 ) -> Result<PublishProject, LpmError> {
     let manifest = select_publish_projection(read_publish_manifest(project_dir)?)?;
     let workspace = discover_workspace_for_publish(project_dir, &manifest)?;
@@ -298,11 +308,13 @@ pub(crate) fn prepare_publish_project(
             validation.errors.join("; ")
         )));
     }
-    prepare_publish_project_from_manifest(
+    prepare_publish_project_from_manifest_with_options(
         manifest,
         workspace.as_ref(),
         &validation.validated_files,
         scan_secrets,
+        targets_lpm,
+        allow_ts_exports,
     )
 }
 
@@ -395,13 +407,23 @@ pub(crate) fn read_publish_manifest_from_source(
     let name = pkg_json
         .get("name")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| LpmError::PackageJson("package.json missing \"name\"".into()))?
+        .ok_or_else(|| {
+            LpmError::PackageJson(format!(
+                "{} is missing \"name\"",
+                package_json_path.display()
+            ))
+        })?
         .to_string();
 
     let version = pkg_json
         .get("version")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| LpmError::PackageJson("package.json missing \"version\"".into()))?
+        .ok_or_else(|| {
+            LpmError::PackageJson(format!(
+                "{} (package `{name}`) is missing \"version\"",
+                package_json_path.display()
+            ))
+        })?
         .to_string();
     validate_publish_version(&version).map_err(|error| {
         LpmError::PackageJson(format!(
@@ -611,26 +633,68 @@ fn valid_semver_identifiers(identifiers: &str, allow_numeric_leading_zeroes: boo
     })
 }
 
+#[cfg(test)]
 pub(super) fn prepare_publish_project_from_manifest(
     manifest: PublishManifest,
     workspace: Option<&lpm_workspace::Workspace>,
     validated_skills: &[crate::commands::skills::author::ValidatedSkillFile],
     scan_secrets: bool,
 ) -> Result<PublishProject, LpmError> {
-    prepare_publish_project_from_manifest_with_hook(
+    prepare_publish_project_from_manifest_with_options(
         manifest,
         workspace,
         validated_skills,
         scan_secrets,
+        true,
+        false,
+    )
+}
+
+pub(super) fn prepare_publish_project_from_manifest_with_options(
+    manifest: PublishManifest,
+    workspace: Option<&lpm_workspace::Workspace>,
+    validated_skills: &[crate::commands::skills::author::ValidatedSkillFile],
+    scan_secrets: bool,
+    targets_lpm: bool,
+    allow_ts_exports: bool,
+) -> Result<PublishProject, LpmError> {
+    prepare_publish_project_from_manifest_with_hook_and_options(
+        manifest,
+        workspace,
+        validated_skills,
+        scan_secrets,
+        targets_lpm,
+        allow_ts_exports,
         || {},
     )
 }
 
+#[cfg(test)]
 fn prepare_publish_project_from_manifest_with_hook(
     manifest: PublishManifest,
     workspace: Option<&lpm_workspace::Workspace>,
     validated_skills: &[crate::commands::skills::author::ValidatedSkillFile],
     scan_secrets: bool,
+    before_tarball_preparation: impl FnOnce(),
+) -> Result<PublishProject, LpmError> {
+    prepare_publish_project_from_manifest_with_hook_and_options(
+        manifest,
+        workspace,
+        validated_skills,
+        scan_secrets,
+        true,
+        false,
+        before_tarball_preparation,
+    )
+}
+
+fn prepare_publish_project_from_manifest_with_hook_and_options(
+    manifest: PublishManifest,
+    workspace: Option<&lpm_workspace::Workspace>,
+    validated_skills: &[crate::commands::skills::author::ValidatedSkillFile],
+    scan_secrets: bool,
+    targets_lpm: bool,
+    allow_ts_exports: bool,
     before_tarball_preparation: impl FnOnce(),
 ) -> Result<PublishProject, LpmError> {
     manifest.validate_named_project_root()?;
@@ -674,6 +738,9 @@ fn prepare_publish_project_from_manifest_with_hook(
     )? {
         pkg_json_projected = true;
     }
+    if super::version_data::normalize_manifest_bin_field(&mut pkg_json) {
+        pkg_json_projected = true;
+    }
     if pkg_json_projected {
         prepared_package_json = serde_json::to_vec_pretty(&pkg_json).map_err(|error| {
             LpmError::PackageJson(format!(
@@ -686,11 +753,14 @@ fn prepare_publish_project_from_manifest_with_hook(
         &package_json_parent,
         &project_root.join("lpm.config.json"),
     )?;
-    if lpm_config_content.is_none() {
-        crate::commands::manifest_projection::validate_no_executable_ts_entrypoints(
-            &pkg_json, &name, "publish",
+    let mut warnings =
+        crate::commands::manifest_projection::validate_executable_ts_entrypoints_in_dir(
+            &pkg_json,
+            Some(&project_root),
+            &name,
+            "publish",
+            allow_ts_exports,
         )?;
-    }
     let lpm_config_scan =
         lpm_config_content
             .as_ref()
@@ -761,6 +831,13 @@ fn prepare_publish_project_from_manifest_with_hook(
         .as_ref()
         .and_then(|config| config.get("ecosystem"))
         .and_then(serde_json::Value::as_str);
+    let effective_quality_ecosystem = if let Some(eco) = explicit_ecosystem {
+        Some(eco)
+    } else if !targets_lpm || pkg_json_has_js_entrypoints(&pkg_json) {
+        Some("js")
+    } else {
+        None
+    };
     let prepared_tarball = publish_common::prepare_tarball_from_source_root(
         &pkg_json,
         publish_common::TarballOptions {
@@ -771,7 +848,7 @@ fn prepare_publish_project_from_manifest_with_hook(
             excluded_paths: &excluded_paths,
             validated_authored_skills: &validated_skill_overrides,
             collect_quality: true,
-            explicit_ecosystem,
+            explicit_ecosystem: effective_quality_ecosystem,
             skip_ancestor_ignores: publish_control.is_some(),
         },
         &package_json_parent,
@@ -786,10 +863,16 @@ fn prepare_publish_project_from_manifest_with_hook(
     let tarball_hashes = std::sync::Arc::new(prepared_tarball.hashes);
     let tarball_size = tarball_data.len();
     let readme = prepared_tarball.readme;
+    warnings.extend(prepared_tarball.warnings);
     validate_publish_tarball_size(tarball_size)?;
 
-    let (detected_ecosystem, swift_manifest) =
-        detect_publish_ecosystem(&tarball_data, &prepared_tarball.files, lpm_config.as_ref())?;
+    let (detected_ecosystem, swift_manifest) = detect_publish_ecosystem_for_targets(
+        &tarball_data,
+        &prepared_tarball.files,
+        lpm_config.as_ref(),
+        &pkg_json,
+        targets_lpm,
+    )?;
     validate_named_project_root(
         &project_root,
         &package_json_parent_identity,
@@ -814,6 +897,7 @@ fn prepare_publish_project_from_manifest_with_hook(
         swift_manifest,
         quality_collector: prepared_tarball.quality_collector,
         package_json_bytes: prepared_tarball.package_json_bytes,
+        warnings,
     })
 }
 
@@ -1023,26 +1107,61 @@ pub(super) fn read_optional_lpm_config(
         .transpose()
 }
 
+fn pkg_json_has_js_entrypoints(pkg_json: &serde_json::Value) -> bool {
+    const JS_ENTRYPOINT_FIELDS: &[&str] = &[
+        "main",
+        "module",
+        "exports",
+        "bin",
+        "browser",
+        "types",
+        "typings",
+        "react-native",
+        "svelte",
+    ];
+    JS_ENTRYPOINT_FIELDS
+        .iter()
+        .any(|field| pkg_json.get(*field).is_some_and(|value| !value.is_null()))
+}
+
+#[cfg(test)]
 pub(super) fn detect_publish_ecosystem(
     tarball_data: &[u8],
     tarball_files: &[publish_common::TarballFile],
     lpm_config: Option<&serde_json::Value>,
 ) -> Result<(String, Option<serde_json::Value>), LpmError> {
-    let mut detected_ecosystem = "js".to_string();
-    if let Some(config) = lpm_config
-        && let Some(eco) = config.get("ecosystem").and_then(|v| v.as_str())
-    {
-        detected_ecosystem = eco.to_string();
-    }
-    if tarball_files
-        .iter()
-        .any(|file| file.path == "Package.swift")
-        && detected_ecosystem == "js"
-    {
-        detected_ecosystem = "swift".to_string();
-    }
+    detect_publish_ecosystem_for_targets(
+        tarball_data,
+        tarball_files,
+        lpm_config,
+        &serde_json::json!({}),
+        true,
+    )
+}
 
-    let swift_manifest = if detected_ecosystem == "swift" {
+pub(super) fn detect_publish_ecosystem_for_targets(
+    tarball_data: &[u8],
+    tarball_files: &[publish_common::TarballFile],
+    lpm_config: Option<&serde_json::Value>,
+    pkg_json: &serde_json::Value,
+    targets_lpm: bool,
+) -> Result<(String, Option<serde_json::Value>), LpmError> {
+    let explicit_ecosystem = lpm_config
+        .and_then(|config| config.get("ecosystem"))
+        .and_then(|v| v.as_str());
+    let has_package_swift = tarball_files
+        .iter()
+        .any(|file| file.path == "Package.swift");
+
+    let detected_ecosystem = if let Some(eco) = explicit_ecosystem {
+        eco.to_string()
+    } else if targets_lpm && has_package_swift && !pkg_json_has_js_entrypoints(pkg_json) {
+        "swift".to_string()
+    } else {
+        "js".to_string()
+    };
+
+    let swift_manifest = if targets_lpm && detected_ecosystem == "swift" {
         Some(dump_swift_manifest_from_publish_artifact(tarball_data)?)
     } else {
         None
@@ -1272,7 +1391,18 @@ fn dump_swift_manifest_from_publish_artifact_with_command(
     command.stdin = lpm_sandbox::SandboxStdio::Null;
     command.stdout = lpm_sandbox::SandboxStdio::Piped;
     command.stderr = lpm_sandbox::SandboxStdio::Piped;
-    let mut child = sandbox.spawn(command).map_err(swift_inspection_error)?;
+    let mut child = sandbox.spawn(command).map_err(|error| {
+        let message = error.to_string();
+        if message.contains("No such file or directory") || message.contains("os error 2") {
+            LpmError::Swift(format!(
+                "Swift manifest inspection failed: `{}` executable was not found on PATH. \
+                 Install a compatible Swift toolchain, or set `\"ecosystem\": \"js\"` in lpm.config.json if this is a JavaScript package.",
+                program.to_string_lossy()
+            ))
+        } else {
+            swift_inspection_error(error)
+        }
+    })?;
     let Some(stdout) = child.stdout.take() else {
         let cleanup = terminate_swift_manifest_child(&mut child);
         return Err(swift_inspection_error(
@@ -2537,5 +2667,71 @@ mod tests {
         let parse_error = lpm_json::parse_lpm_json(content).unwrap_err();
 
         assert_eq!(lpm_json_refusal(content, parse_error.clone()), parse_error);
+    }
+
+    #[test]
+    fn missing_name_or_version_error_includes_manifest_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let member = dir.path().join("packages/alpha");
+        std::fs::create_dir_all(&member).unwrap();
+        let manifest_path = member.join("package.json");
+
+        std::fs::write(&manifest_path, r#"{"name":"alpha"}"#).unwrap();
+        let missing_version = read_publish_manifest(&member)
+            .err()
+            .expect("missing version must fail")
+            .to_string();
+        let manifest_display = manifest_path.display().to_string();
+        assert!(
+            missing_version.contains(&manifest_display)
+                || missing_version.contains("packages/alpha/package.json"),
+            "missing version error should include manifest path: {missing_version}"
+        );
+
+        std::fs::write(&manifest_path, r#"{"version":"1.0.0"}"#).unwrap();
+        let missing_name = read_publish_manifest(&member)
+            .err()
+            .expect("missing name must fail")
+            .to_string();
+        assert!(
+            missing_name.contains(&manifest_display)
+                || missing_name.contains("packages/alpha/package.json"),
+            "missing name error should include manifest path: {missing_name}"
+        );
+    }
+
+    #[test]
+    fn swift_detection_does_not_override_explicit_js_ecosystem() {
+        let files = vec![publish_common::TarballFile {
+            path: "Package.swift".to_string(),
+            size: 10,
+        }];
+        let lpm_config = serde_json::json!({ "ecosystem": "js" });
+        let (ecosystem, manifest) =
+            detect_publish_ecosystem(&[], &files, Some(&lpm_config)).unwrap();
+        assert_eq!(ecosystem, "js");
+        assert!(manifest.is_none());
+
+        let (ecosystem_npm, manifest_npm) = detect_publish_ecosystem_for_targets(
+            &[],
+            &files,
+            None,
+            &serde_json::json!({"name": "rn-plugin", "version": "1.0.0"}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ecosystem_npm, "js");
+        assert!(manifest_npm.is_none());
+
+        let (ecosystem_js_entry, manifest_js_entry) = detect_publish_ecosystem_for_targets(
+            &[],
+            &files,
+            None,
+            &serde_json::json!({"name": "rn-plugin", "version": "1.0.0", "main": "./dist/index.js"}),
+            true,
+        )
+        .unwrap();
+        assert_eq!(ecosystem_js_entry, "js");
+        assert!(manifest_js_entry.is_none());
     }
 }

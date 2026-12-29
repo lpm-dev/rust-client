@@ -478,6 +478,24 @@ impl Sandbox for LandlockSandbox {
                 s.paths.len()
             );
         }
+        let overlay_sample_paths: Vec<String> = overlay_spec
+            .as_ref()
+            .map(|spec| {
+                spec.paths
+                    .iter()
+                    .take(3)
+                    .map(|path| {
+                        let raw = path.to_string_lossy();
+                        let path_ref = std::path::Path::new(raw.as_ref());
+                        path_ref
+                            .strip_prefix(&self.spec.project_dir)
+                            .unwrap_or(path_ref)
+                            .display()
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Option wrapper lets a FnMut closure consume each layer's
         // input once (via `take`) while satisfying the FnMut bound
@@ -491,6 +509,12 @@ impl Sandbox for LandlockSandbox {
                     reason: format!("process containment filter failed: {error}"),
                 })?;
         let mut overlay_opt = overlay_spec;
+        let mut stage_pipe = [-1i32; 2];
+        // SAFETY: pipe2 writes two CLOEXEC file descriptors into the stack buffer.
+        let has_stage_pipe = overlay_opt.is_some()
+            && unsafe { libc::pipe2(stage_pipe.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
+        let stage_read_fd = if has_stage_pipe { stage_pipe[0] } else { -1 };
+        let stage_write_fd = if has_stage_pipe { stage_pipe[1] } else { -1 };
         // Strict posture promises TCP-egress denial, so the child must
         // refuse `RulesetStatus::PartiallyEnforced` — a kernel build
         // that advertises V4 but only partially wires BindTcp/ConnectTcp
@@ -544,6 +568,14 @@ impl Sandbox for LandlockSandbox {
                     match crate::linux_secret_overlay::apply_secret_overlay_in_child(&spec) {
                         Ok(()) => {}
                         Err(stage) => {
+                            if stage_write_fd >= 0 {
+                                let code = stage.code();
+                                let _ = libc::write(
+                                    stage_write_fd,
+                                    (&code as *const u8).cast::<libc::c_void>(),
+                                    1,
+                                );
+                            }
                             write_stderr_as_safe(stage.diagnostic());
                             return Err(std::io::Error::from_raw_os_error(stage.errno()));
                         }
@@ -606,8 +638,45 @@ impl Sandbox for LandlockSandbox {
             });
         }
 
-        command.spawn().map_err(|e| SandboxError::SpawnFailed {
-            reason: format!("lpm-sandbox spawn failed: {e}"),
+        let spawn_result = command.spawn();
+        if stage_write_fd >= 0 {
+            // SAFETY: parent closes its copy of the CLOEXEC pipe write end.
+            unsafe { libc::close(stage_write_fd) };
+        }
+        let failed_overlay_stage = if stage_read_fd >= 0 {
+            let mut stage_byte = 0u8;
+            // SAFETY: parent reads at most 1 byte from the stage pipe if spawn failed.
+            let bytes_read = if spawn_result.is_err() {
+                unsafe {
+                    libc::read(
+                        stage_read_fd,
+                        (&mut stage_byte as *mut u8).cast::<libc::c_void>(),
+                        1,
+                    )
+                }
+            } else {
+                0
+            };
+            // SAFETY: parent closes the stage pipe read end.
+            unsafe { libc::close(stage_read_fd) };
+            (bytes_read == 1 && stage_byte != 0).then_some(stage_byte)
+        } else {
+            None
+        };
+
+        spawn_result.map_err(|e| {
+            let reason = if let Some(stage_code) = failed_overlay_stage
+                && !overlay_sample_paths.is_empty()
+            {
+                crate::linux_secret_overlay::format_secret_overlay_stage_error(
+                    stage_code,
+                    &overlay_sample_paths,
+                    &e,
+                )
+            } else {
+                format!("lpm-sandbox spawn failed: {e}")
+            };
+            SandboxError::SpawnFailed { reason }
         })
     }
 

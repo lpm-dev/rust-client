@@ -128,10 +128,16 @@ pub(crate) fn resolve_npm_stage_registry_with_source(
                 raw.trim_end_matches('/').to_string(),
                 NpmStageRegistrySource::Config,
             ),
-            None => (
-                NPM_REGISTRY_URL.to_string(),
-                NpmStageRegistrySource::Default,
-            ),
+            None => match crate::commands::publish_npm::read_npm_config_registry_env()? {
+                Some(raw) => (
+                    raw.trim_end_matches('/').to_string(),
+                    NpmStageRegistrySource::Config,
+                ),
+                None => (
+                    NPM_REGISTRY_URL.to_string(),
+                    NpmStageRegistrySource::Default,
+                ),
+            },
         },
     };
 
@@ -336,6 +342,7 @@ pub(crate) async fn fetch_package_metadata(
 
     Err(stage_error(
         "npm package metadata request",
+        registry_url,
         status,
         &headers,
         &body,
@@ -456,6 +463,7 @@ async fn stage_publish_impl(
 
     Err(stage_error(
         "npm stage publish",
+        registry_url,
         status,
         &headers,
         &body,
@@ -505,6 +513,7 @@ pub(crate) async fn list_staged_packages(
         if !status.is_success() {
             return Err(stage_error(
                 "npm stage list",
+                registry_url,
                 status,
                 &headers,
                 &body,
@@ -649,6 +658,7 @@ pub(crate) async fn download_staged_package(
         let body = response_json_or_empty(response, "npm stage download error").await?;
         return Err(stage_error(
             "npm stage download",
+            registry_url,
             status,
             &headers,
             &body,
@@ -729,9 +739,16 @@ pub(crate) async fn download_staged_package(
             "downloaded staged tarball identity did not produce a contained filename".into(),
         ));
     }
-    temporary
-        .persist_noclobber(&path)
-        .map_err(|error| LpmError::Io(error.error))?;
+    temporary.persist_noclobber(&path).map_err(|error| {
+        LpmError::Io(std::io::Error::new(
+            error.error.kind(),
+            format!(
+                "failed to write staged tarball to {}: {}",
+                path.display(),
+                error.error
+            ),
+        ))
+    })?;
 
     Ok(StageDownloadResult {
         path,
@@ -771,7 +788,14 @@ async fn stage_json_get(
         return Ok(stage_entry(&body, &KnownSecrets::new(&[token])));
     }
 
-    Err(stage_error(action, status, &headers, &body, &[token]))
+    Err(stage_error(
+        action,
+        registry_url,
+        status,
+        &headers,
+        &body,
+        &[token],
+    ))
 }
 
 /// A change to a staged package: the command that asks for it, and the
@@ -878,6 +902,14 @@ async fn stage_otp_mutation(
         }
 
         if is_otp_required(&headers) {
+            if otp.is_some() {
+                let secrets = [token, otp.unwrap_or("")];
+                let reason = crate::outbound_http::refusal_reason(Some(&body), &[]);
+                let said = crate::outbound_http::server_text(&reason, &secrets);
+                return Err(LpmError::Publish(format!(
+                    "{action} failed: the provided --otp code was rejected by the registry ({said}); pass a fresh 6-digit code and retry"
+                )));
+            }
             if !can_prompt(json_output, yes, runtime) {
                 return Err(LpmError::OtpRequired {
                     command: mutation.command,
@@ -908,7 +940,14 @@ async fn stage_otp_mutation(
         }
 
         let secrets = [token, otp.unwrap_or("")];
-        return Err(stage_error(action, status, &headers, &body, &secrets));
+        return Err(stage_error(
+            action,
+            registry_url,
+            status,
+            &headers,
+            &body,
+            &secrets,
+        ));
     }
 
     let secrets = [token, otp.unwrap_or("")];
@@ -969,7 +1008,14 @@ async fn stage_mutation_response(
         return Ok(stage_entry(&body, &KnownSecrets::new(secrets)));
     }
 
-    Err(stage_error(action, status, &headers, &body, secrets))
+    Err(stage_error(
+        action,
+        registry_url,
+        status,
+        &headers,
+        &body,
+        secrets,
+    ))
 }
 
 /// The clients a stage request follows redirects with: each hop gets the
@@ -1105,6 +1151,7 @@ fn stage_entry(reply: &serde_json::Value, secrets: &KnownSecrets) -> serde_json:
 /// what npm said shown without the credentials the request carried.
 fn stage_error(
     action: &str,
+    registry_url: &str,
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
     body: &serde_json::Value,
@@ -1112,10 +1159,20 @@ fn stage_error(
 ) -> LpmError {
     let error = crate::outbound_http::refusal_reason(Some(body), &[]);
     let error = crate::outbound_http::server_text(&error, secrets);
+    let registry_display = crate::commands::npm_auth::sanitized_registry_url(registry_url);
+    let is_default_npm = crate::commands::npm_auth::registry_is_default_npm(registry_url);
     let message = match status.as_u16() {
-        401 => format!(
-            "{action} failed: authentication failed. For public npm, run `lpm login --npm` or set NPM_TOKEN. For a custom registry, run `lpm login --login-registry <configured-registry-url> --token <token>`."
-        ),
+        401 => {
+            if is_default_npm {
+                format!(
+                    "{action} failed: authentication failed. Run `lpm login --npm` or set NPM_TOKEN."
+                )
+            } else {
+                format!(
+                    "{action} failed: authentication failed for {registry_display}. Run `lpm login --login-registry {registry_display} --token <token>`."
+                )
+            }
+        }
         403 => format!(
             "{action} forbidden — token may lack npm staged-publish permission. npm says: {error}"
         ),
@@ -2231,6 +2288,53 @@ mod tests {
         assert!(
             err.contains("<redacted>"),
             "expected redaction marker: {err}"
+        );
+    }
+
+    #[test]
+    fn npm_stage_registry_resolution_honors_npm_config_registry_env_var() {
+        let _env = crate::test_env::ScopedEnv::update([
+            (
+                "NPM_CONFIG_REGISTRY",
+                Some("https://stage-private.example.test/".into()),
+            ),
+            ("npm_config_registry", None),
+        ]);
+        let resolved = resolve_npm_stage_registry_with_source(None, None).unwrap();
+        assert_eq!(resolved.url, "https://stage-private.example.test");
+    }
+
+    #[tokio::test]
+    async fn stage_rejected_otp_reports_rejection_instead_of_missing_otp() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/-/stage/stage-id/approve"))
+            .respond_with(
+                ResponseTemplate::new(401)
+                    .insert_header("www-authenticate", "OTP")
+                    .set_body_json(serde_json::json!({ "error": "invalid otp" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let err = stage_otp_mutation(
+            &lpm_registry::RegistryClient::new(),
+            "test-token",
+            &server.uri(),
+            "-/stage/stage-id/approve",
+            Method::POST,
+            StageMutation::APPROVE,
+            Some("123456"),
+            true,
+            true,
+            NpmStageRuntime::test(),
+        )
+        .await
+        .expect_err("rejected OTP must fail");
+        assert!(
+            !matches!(err, LpmError::OtpRequired { .. }),
+            "a provided OTP that was rejected must not be reported as missing OTP: {err:?}"
         );
     }
 }
