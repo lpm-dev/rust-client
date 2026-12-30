@@ -1647,7 +1647,7 @@ fn prod_and_omit_optional_bare_reinstall_keeps_optional_only_package_out_of_depe
 }
 
 #[test]
-fn deferred_manifest_publication_refuses_to_overwrite_concurrent_disk_edits() {
+fn deferred_manifest_publication_merges_concurrent_disk_edits_and_preserves_user_changes() {
     let dir = tempfile::tempdir().unwrap();
     let pkg_path = dir.path().join("package.json");
     let initial = "{\n  \"name\": \"demo\",\n  \"version\": \"1.0.0\"\n}\n";
@@ -1676,22 +1676,293 @@ fn deferred_manifest_publication_refuses_to_overwrite_concurrent_disk_edits() {
         "lodash".to_string(),
         lpm_semver::Version::parse("4.17.21").unwrap(),
     )]);
-    let err = super::super::manifest::finalize_packages_in_manifest_with_catalog_policy_changed(
-        &staged,
-        &resolved,
-        crate::save_spec::SaveFlags::default(),
-        crate::save_spec::SaveConfig::default(),
-        &CatalogSavePolicy::manual(),
-    )
-    .expect_err("deferred publication must refuse to overwrite concurrent edits");
-    assert!(
-        err.to_string().contains("changed on disk"),
-        "unexpected error: {err}"
+    let changed =
+        super::super::manifest::finalize_packages_in_manifest_with_catalog_policy_changed(
+            &staged,
+            &resolved,
+            crate::save_spec::SaveFlags::default(),
+            crate::save_spec::SaveConfig::default(),
+            &CatalogSavePolicy::manual(),
+        )
+        .expect("deferred publication must merge non-overlapping concurrent edits");
+    assert!(changed);
+    let merged: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&pkg_path).unwrap()).unwrap();
+    assert_eq!(
+        merged["version"].as_str(),
+        Some("2.0.0"),
+        "concurrent user edit must stay intact on disk"
     );
     assert_eq!(
-        std::fs::read_to_string(&pkg_path).unwrap(),
-        edited,
-        "concurrent user edit must stay intact on disk"
+        merged["dependencies"]["lodash"].as_str(),
+        Some("^4.17.21"),
+        "newly added package must be merged into package.json"
+    );
+}
+
+#[test]
+fn post_fetch_reconciliation_after_dep_move_and_unrelated_scripts_edit_avoids_false_drift_and_rewrites()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    let initial = "{\n  \"name\": \"move-app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"demo\": \"^1.0.0\"\n  }\n}\n";
+    std::fs::write(&pkg_path, initial).unwrap();
+
+    let prepared = vec![crate::save_spec::PreparedPackageSpec::from_registry_spec("demo").unwrap()];
+    let staged = super::super::manifest::stage_packages_in_memory_with_catalog_policy(
+        &pkg_path,
+        &prepared,
+        true, // move to devDependencies
+        crate::save_spec::SaveFlags::default(),
+        &CatalogSavePolicy::manual(),
+        STAGE_PLACEHOLDER,
+        InstallOmitPolicy::default(),
+    )
+    .unwrap();
+    let resolved = std::collections::HashMap::from([(
+        "demo".to_string(),
+        lpm_semver::Version::parse("1.0.0").unwrap(),
+    )]);
+    let pre_fetch =
+        super::super::manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+            &staged,
+            &resolved,
+            crate::save_spec::SaveFlags::default(),
+            crate::save_spec::SaveConfig::default(),
+            &CatalogSavePolicy::manual(),
+            true,
+            |_| {},
+            || {},
+        )
+        .unwrap();
+    let written_doc = pre_fetch.written_doc.expect("pre-fetch wrote manifest");
+    let written_fp = pre_fetch
+        .written_fingerprint
+        .expect("pre-fetch recorded fingerprint");
+
+    // Simulate user editing unrelated `scripts` on top of the pre-fetch manifest
+    // (where `demo` was already moved out of `dependencies` into `devDependencies`).
+    let edited = "{\n  \"name\": \"move-app\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"build\": \"tsc\"\n  },\n  \"devDependencies\": {\n    \"demo\": \"^1.0.0\"\n  }\n}\n";
+    std::fs::write(&pkg_path, edited).unwrap();
+    #[cfg(unix)]
+    let pre_ino = {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(&pkg_path).unwrap().ino()
+    };
+
+    let pre_fetch_state = super::super::manifest::PreFetchWrittenManifest {
+        baseline_doc: pre_fetch.baseline_doc,
+        written_doc,
+        written_fingerprint: written_fp,
+    };
+    let mut rebased_bytes: Option<Vec<u8>> = None;
+    let reconciled = super::super::manifest::reconcile_post_fetch_concurrent_manifest_edit(
+        &staged,
+        &pre_fetch_state,
+        true,
+        |bytes| rebased_bytes = Some(bytes.to_vec()),
+    )
+    .unwrap();
+
+    assert!(
+        !reconciled.concurrent_dep_drift,
+        "moving demo + unrelated scripts edit must not trigger dependency drift"
+    );
+    assert!(
+        reconciled.warnings.is_empty(),
+        "unexpected warnings: {:?}",
+        reconciled.warnings
+    );
+    assert!(
+        !reconciled.doc_mutated,
+        "already-finalized manifest must not be rewritten on disk"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(
+            std::fs::metadata(&pkg_path).unwrap().ino(),
+            pre_ino,
+            "unchanged merged manifest must not replace package.json inode"
+        );
+    }
+    let baseline: serde_json::Value =
+        serde_json::from_slice(&rebased_bytes.expect("rollback baseline must be rebased")).unwrap();
+    assert_eq!(baseline["scripts"]["build"].as_str(), Some("tsc"));
+    assert_eq!(baseline["dependencies"]["demo"].as_str(), Some("^1.0.0"));
+    assert!(baseline.get("devDependencies").is_none());
+}
+
+#[test]
+fn post_fetch_rollback_baseline_preserves_pre_fetch_user_edit_and_avoids_moved_dep_resurrection() {
+    // 1. Two-stage concurrent edit: pre-fetch merge keeps user's concurrent edit
+    //    to `a` ("1.5.0") while adding `b` ("^1.0.0"), then a second edit lands
+    //    during download. Rollback baseline must preserve `a: "1.5.0"` and only
+    //    revert `b`.
+    let dir = tempfile::tempdir().unwrap();
+    let pkg_path = dir.path().join("package.json");
+    let initial = "{\n  \"name\": \"two-stage-app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"a\": \"^1.0.0\"\n  }\n}\n";
+    std::fs::write(&pkg_path, initial).unwrap();
+
+    let prepared = vec![
+        crate::save_spec::PreparedPackageSpec::from_registry_spec("a").unwrap(),
+        crate::save_spec::PreparedPackageSpec::from_registry_spec("b").unwrap(),
+    ];
+    let staged = super::super::manifest::stage_packages_in_memory_with_catalog_policy(
+        &pkg_path,
+        &prepared,
+        false,
+        crate::save_spec::SaveFlags::default(),
+        &CatalogSavePolicy::manual(),
+        STAGE_PLACEHOLDER,
+        InstallOmitPolicy::default(),
+    )
+    .unwrap();
+
+    // User edits `a` to "1.5.0" before pre-fetch finalization runs.
+    let edit_before_pre_fetch = "{\n  \"name\": \"two-stage-app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"a\": \"1.5.0\"\n  }\n}\n";
+    std::fs::write(&pkg_path, edit_before_pre_fetch).unwrap();
+
+    let resolved = std::collections::HashMap::from([
+        (
+            "a".to_string(),
+            lpm_semver::Version::parse("2.0.0").unwrap(),
+        ),
+        (
+            "b".to_string(),
+            lpm_semver::Version::parse("1.0.0").unwrap(),
+        ),
+    ]);
+    let mut pre_fetch_rebased: Option<Vec<u8>> = None;
+    let pre_fetch =
+        super::super::manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+            &staged,
+            &resolved,
+            crate::save_spec::SaveFlags::default(),
+            crate::save_spec::SaveConfig::default(),
+            &CatalogSavePolicy::manual(),
+            true,
+            |bytes| pre_fetch_rebased = Some(bytes.to_vec()),
+            || {},
+        )
+        .unwrap();
+    assert!(
+        pre_fetch_rebased.is_some(),
+        "pre-fetch merge must rebase before atomic write"
+    );
+    let pre_fetch_state = super::super::manifest::PreFetchWrittenManifest {
+        baseline_doc: pre_fetch.baseline_doc,
+        written_doc: pre_fetch.written_doc.expect("pre-fetch wrote manifest"),
+        written_fingerprint: pre_fetch
+            .written_fingerprint
+            .expect("pre-fetch recorded fingerprint"),
+    };
+
+    // Second edit lands during download adding `description` while keeping `a` and `b`.
+    let edit_during_fetch = "{\n  \"name\": \"two-stage-app\",\n  \"version\": \"1.0.0\",\n  \"description\": \"v2\",\n  \"dependencies\": {\n    \"a\": \"1.5.0\",\n    \"b\": \"^1.0.0\"\n  }\n}\n";
+    std::fs::write(&pkg_path, edit_during_fetch).unwrap();
+
+    let mut post_fetch_rebased: Option<Vec<u8>> = None;
+    super::super::manifest::reconcile_post_fetch_concurrent_manifest_edit_on_failure(
+        &staged,
+        &pre_fetch_state,
+        |bytes| post_fetch_rebased = Some(bytes.to_vec()),
+    );
+    let baseline: serde_json::Value =
+        serde_json::from_slice(&post_fetch_rebased.expect("failure reconciliation rebased"))
+            .unwrap();
+    assert_eq!(baseline["description"].as_str(), Some("v2"));
+    assert_eq!(
+        baseline["dependencies"]["a"].as_str(),
+        Some("1.5.0"),
+        "pre-fetch user edit to `a` must not be reverted on rollback: {baseline}"
+    );
+    assert!(
+        baseline["dependencies"].get("b").is_none(),
+        "install's added `b` must be reverted in rollback baseline: {baseline}"
+    );
+
+    // 2. Moved dep where user edits or deletes the destination section during
+    //    download must NOT restore the old section (no duplication or resurrection).
+    let move_dir = tempfile::tempdir().unwrap();
+    let move_pkg_path = move_dir.path().join("package.json");
+    let move_initial = "{\n  \"name\": \"move-guard-app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"demo\": \"^1.0.0\"\n  }\n}\n";
+    std::fs::write(&move_pkg_path, move_initial).unwrap();
+    let move_prepared =
+        vec![crate::save_spec::PreparedPackageSpec::from_registry_spec("demo").unwrap()];
+    let move_staged = super::super::manifest::stage_packages_in_memory_with_catalog_policy(
+        &move_pkg_path,
+        &move_prepared,
+        true,
+        crate::save_spec::SaveFlags::default(),
+        &CatalogSavePolicy::manual(),
+        STAGE_PLACEHOLDER,
+        InstallOmitPolicy::default(),
+    )
+    .unwrap();
+    let move_resolved = std::collections::HashMap::from([(
+        "demo".to_string(),
+        lpm_semver::Version::parse("1.0.0").unwrap(),
+    )]);
+    let move_pre_fetch =
+        super::super::manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+            &move_staged,
+            &move_resolved,
+            crate::save_spec::SaveFlags::default(),
+            crate::save_spec::SaveConfig::default(),
+            &CatalogSavePolicy::manual(),
+            true,
+            |_| {},
+            || {},
+        )
+        .unwrap();
+    let move_pre_fetch_state = super::super::manifest::PreFetchWrittenManifest {
+        baseline_doc: move_pre_fetch.baseline_doc,
+        written_doc: move_pre_fetch.written_doc.unwrap(),
+        written_fingerprint: move_pre_fetch.written_fingerprint.unwrap(),
+    };
+
+    // 2a. User changes devDependencies.demo to "^2.0.0" -> must not duplicate into dependencies.
+    std::fs::write(
+        &move_pkg_path,
+        "{\n  \"name\": \"move-guard-app\",\n  \"version\": \"1.0.0\",\n  \"devDependencies\": {\n    \"demo\": \"^2.0.0\"\n  }\n}\n",
+    )
+    .unwrap();
+    let mut edited_rebased: Option<Vec<u8>> = None;
+    super::super::manifest::reconcile_post_fetch_concurrent_manifest_edit_on_failure(
+        &move_staged,
+        &move_pre_fetch_state,
+        |bytes| edited_rebased = Some(bytes.to_vec()),
+    );
+    let edited_baseline: serde_json::Value =
+        serde_json::from_slice(&edited_rebased.expect("edited move rebased")).unwrap();
+    assert_eq!(
+        edited_baseline["devDependencies"]["demo"].as_str(),
+        Some("^2.0.0")
+    );
+    assert!(
+        edited_baseline.get("dependencies").is_none(),
+        "must not duplicate demo into dependencies when user edited devDependencies.demo: {edited_baseline}"
+    );
+
+    // 2b. User deletes devDependencies.demo -> must not resurrect into dependencies.
+    std::fs::write(
+        &move_pkg_path,
+        "{\n  \"name\": \"move-guard-app\",\n  \"version\": \"1.0.0\"\n}\n",
+    )
+    .unwrap();
+    let mut deleted_rebased: Option<Vec<u8>> = None;
+    super::super::manifest::reconcile_post_fetch_concurrent_manifest_edit_on_failure(
+        &move_staged,
+        &move_pre_fetch_state,
+        |bytes| deleted_rebased = Some(bytes.to_vec()),
+    );
+    let deleted_baseline: serde_json::Value =
+        serde_json::from_slice(&deleted_rebased.expect("deleted move rebased")).unwrap();
+    assert!(
+        deleted_baseline.get("dependencies").is_none()
+            && deleted_baseline.get("devDependencies").is_none(),
+        "must not resurrect demo into dependencies after user deleted it: {deleted_baseline}"
     );
 }
 
@@ -1837,7 +2108,7 @@ async fn concurrent_manifest_edit_during_add_is_preserved_across_transaction_dro
     let pkg_path = project.path().join("package.json");
     let hash_path = project.path().join(".lpm/install-hash");
     let initial_pkg = "{\n  \"name\": \"concurrent-edit-add\",\n  \"version\": \"1.0.0\"\n}\n";
-    let concurrent_edit = "{\n  \"name\": \"concurrent-edit-add\",\n  \"version\": \"1.0.0\",\n  \"description\": \"user edited while resolving\"\n}\n";
+    let concurrent_edit = "{\n  \"name\": \"concurrent-edit-add\", invalid-json-mid-edit\n";
     let initial_hash = "pre-existing-hash-untouched\n";
     std::fs::write(&pkg_path, initial_pkg).unwrap();
     std::fs::create_dir_all(hash_path.parent().unwrap()).unwrap();
@@ -1917,11 +2188,10 @@ async fn concurrent_manifest_edit_during_add_is_preserved_across_transaction_dro
         AddInstallOptions::default(),
     )
     .await
-    .expect_err("add must refuse to overwrite concurrent package.json edits");
+    .expect_err("add must refuse to overwrite invalid concurrent package.json edits");
     assert!(
-        err.to_string()
-            .contains("refusing to overwrite concurrent edits"),
-        "expected concurrent-edit refusal, got: {err}"
+        err.to_string().contains("no longer valid JSON"),
+        "expected invalid JSON refusal, got: {err}"
     );
     assert_eq!(
         std::fs::read_to_string(&pkg_path).unwrap(),

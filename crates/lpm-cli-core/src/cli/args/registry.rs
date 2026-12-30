@@ -155,8 +155,15 @@ pub(crate) struct PublishArgs {
 #[derive(Args)]
 pub(crate) struct VersionArgs {
     /// Version bump: patch, minor, major, prepatch, preminor, premajor, prerelease, or an exact version.
-    #[arg(value_parser = parse_version_bump)]
-    pub(crate) bump: lpm_semver::VersionBump,
+    #[arg(value_parser = parse_version_bump, required_unless_present = "abort")]
+    pub(crate) bump: Option<lpm_semver::VersionBump>,
+
+    /// Drop a pending interrupted version/release journal while keeping current files.
+    #[arg(
+        long,
+        conflicts_with_all = ["bump", "dry_run", "no_git_tag_version", "tag_prefix", "message"]
+    )]
+    pub(crate) abort: bool,
 
     /// Preview the plan without writing files, committing, or tagging.
     #[arg(long)]

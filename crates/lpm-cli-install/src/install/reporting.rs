@@ -78,6 +78,7 @@ pub(super) struct OnlineInstallReportInput<'a> {
     pub(super) v2_link_task_timings: V2LinkTaskTimings,
     pub(super) slow_package_timings: &'a SlowPackageTimings,
     pub(super) pre_install_direct_versions: &'a HashMap<String, String>,
+    pub(super) staged_add_names: Option<&'a [String]>,
     pub(super) latest_versions: &'a HashMap<String, String>,
     pub(super) is_add_invocation: bool,
     pub(super) verbose: bool,
@@ -154,6 +155,7 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
         v2_link_task_timings,
         slow_package_timings,
         pre_install_direct_versions,
+        staged_add_names,
         latest_versions,
         is_add_invocation,
         verbose,
@@ -831,8 +833,17 @@ pub(super) fn emit_online_install_report(input: OnlineInstallReportInput<'_>) {
             }
         }
         let mut changed_direct: Vec<(String, String)> = Vec::new();
+        let staged_names: HashSet<&str> = staged_add_names
+            .unwrap_or(&[])
+            .iter()
+            .map(String::as_str)
+            .collect();
         for (name, post_v) in &post_direct_versions {
             let post_str = post_v.to_string();
+            if is_add_invocation && staged_names.contains(name.as_str()) {
+                changed_direct.push((name.clone(), post_str));
+                continue;
+            }
             match pre_install_direct_versions.get(name) {
                 Some(pre_v) if pre_v == &post_str => continue,
                 _ => changed_direct.push((name.clone(), post_str)),

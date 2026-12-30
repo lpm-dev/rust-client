@@ -763,7 +763,10 @@ impl RegistryClient {
         let started = std::time::Instant::now();
         let validator = self.read_cache_validator_async(key).await;
         timings.validator_read_ms += started.elapsed().as_millis();
-        let url = format!("{}/{name}/latest", self.npm_registry_url);
+        let url = format!(
+            "{}/latest",
+            super::super::npm_packument_url(&self.npm_registry_url, name)
+        );
         let request = self
             .npm_registry_get(&url, "application/json", access)
             .await?;

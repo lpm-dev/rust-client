@@ -833,11 +833,11 @@ mod tests {
     }
 
     #[test]
-    fn package_extension_conflict_rejects_range_change_and_peer_replacement_both_directions() {
+    fn package_extension_overlap_warns_and_preserves_manifest_entries_both_directions() {
         let base = sample_info();
         let pkg = CanonicalKey::from_dep_name("foo");
 
-        // Conflicting existing dep range on v1, additive on v2.
+        // Overlapping existing dep range on v1 skips additively with a warning; additive on v2.
         let rules = Arc::new(
             PackageExtensionSet::compile(&BTreeMap::from([(
                 "foo".to_owned(),
@@ -850,18 +850,23 @@ mod tests {
         );
         let overlay = ExtendedManifestOverlay::new(Some(rules));
         let extended = overlay.apply(&pkg, Arc::clone(&base));
-        let v1_conflict = extended
-            .package_extension_conflict(&NpmVersion::new(1, 0, 0))
-            .expect("v1 already declares existing@^1.0.0 and must conflict");
-        assert!(v1_conflict.contains("lpm.overrides"));
         assert!(
             extended
-                .package_extension_conflict(&NpmVersion::new(2, 0, 0))
+                .package_extension_conflict(&NpmVersion::new(1, 0, 0))
                 .is_none(),
-            "v2 does not declare `existing` so adding it must succeed"
+            "overlapping manifest dep should warn and keep existing range rather than fail"
+        );
+        let v1_warnings = extended.package_extension_warnings(&NpmVersion::new(1, 0, 0));
+        assert_eq!(v1_warnings.len(), 1);
+        assert!(v1_warnings[0].contains("lpm.overrides"));
+        assert!(
+            extended
+                .package_extension_warnings(&NpmVersion::new(2, 0, 0))
+                .is_empty(),
+            "v2 does not declare `existing` so adding it must succeed without warning"
         );
 
-        // Replacing an existing peer with a dependency (even with identical range) must conflict.
+        // Overlapping an existing peer with a dependency skips additively with a warning.
         let peer_replace = Arc::new(
             PackageExtensionSet::compile(&BTreeMap::from([(
                 "foo".to_owned(),
@@ -874,12 +879,17 @@ mod tests {
         );
         let extended_peer_replace =
             ExtendedManifestOverlay::new(Some(peer_replace)).apply(&pkg, Arc::clone(&base));
-        let peer_conflict = extended_peer_replace
-            .package_extension_conflict(&NpmVersion::new(2, 0, 0))
-            .expect("replacing existing peer with dependency must fail closed");
-        assert!(peer_conflict.contains("lpm.overrides"));
+        assert!(
+            extended_peer_replace
+                .package_extension_conflict(&NpmVersion::new(2, 0, 0))
+                .is_none()
+        );
+        let peer_warnings =
+            extended_peer_replace.package_extension_warnings(&NpmVersion::new(2, 0, 0));
+        assert_eq!(peer_warnings.len(), 1);
+        assert!(peer_warnings[0].contains("lpm.overrides"));
 
-        // Adding a peer that duplicates an existing dependency (even with identical range) must conflict.
+        // Overlapping an existing dependency with a peer skips additively with a warning.
         let dep_to_peer = Arc::new(
             PackageExtensionSet::compile(&BTreeMap::from([(
                 "foo".to_owned(),
@@ -895,10 +905,15 @@ mod tests {
         );
         let extended_dep_to_peer =
             ExtendedManifestOverlay::new(Some(dep_to_peer)).apply(&pkg, base);
-        let dep_conflict = extended_dep_to_peer
-            .package_extension_conflict(&NpmVersion::new(1, 0, 0))
-            .expect("duplicating existing dependency as peer must fail closed");
-        assert!(dep_conflict.contains("lpm.overrides"));
+        assert!(
+            extended_dep_to_peer
+                .package_extension_conflict(&NpmVersion::new(1, 0, 0))
+                .is_none()
+        );
+        let dep_warnings =
+            extended_dep_to_peer.package_extension_warnings(&NpmVersion::new(1, 0, 0));
+        assert_eq!(dep_warnings.len(), 1);
+        assert!(dep_warnings[0].contains("lpm.overrides"));
     }
 
     #[test]
@@ -1163,8 +1178,9 @@ mod tests {
             "lenient `existing` combined with strict unrelated `added` must not conflict"
         );
 
-        // Strict `existing` (not in lenient_dependencies) still conflicts with upstream `existing`.
-        let strict_conflict = Arc::new(
+        // Strict `existing` (not in lenient_dependencies) warns and preserves upstream `existing`
+        // rather than failing with a hard conflict, while still adding `added`.
+        let strict_overlap = Arc::new(
             PackageExtensionSet::compile(&BTreeMap::from([(
                 "foo".to_owned(),
                 PackageExtensionInput {
@@ -1178,13 +1194,18 @@ mod tests {
             )]))
             .unwrap(),
         );
-        let extended_conflict =
-            ExtendedManifestOverlay::new(Some(strict_conflict)).apply(&pkg, Arc::clone(&base));
+        let extended_overlap =
+            ExtendedManifestOverlay::new(Some(strict_overlap)).apply(&pkg, Arc::clone(&base));
         assert!(
-            extended_conflict
+            extended_overlap
                 .package_extension_conflict(&NpmVersion::new(1, 0, 0))
-                .is_some(),
-            "strict key overriding an already-declared upstream dependency must still conflict"
+                .is_none(),
+            "strict key overlapping an already-declared upstream dependency should warn instead of conflicting"
+        );
+        let warnings = extended_overlap.package_extension_warnings(&NpmVersion::new(1, 0, 0));
+        assert!(
+            warnings.iter().any(|w| w.contains("existing")),
+            "expected structured warning for skipped existing dependency, got: {warnings:?}"
         );
     }
 }

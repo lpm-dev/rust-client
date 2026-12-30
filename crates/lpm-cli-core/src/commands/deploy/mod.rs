@@ -227,6 +227,12 @@ pub async fn run(
         None,
         None,
     )?;
+    let source_workspace_auto_install_peers =
+        lpm_workspace::find_workspace_location_with_package(&plan.member_dir)
+            .ok()
+            .flatten()
+            .filter(|(location, _)| location.undeclared_project.is_none())
+            .and_then(|(_, root_pkg)| root_pkg.lpm.and_then(|lpm| lpm.auto_install_peers));
 
     let deploy_progress = (!json_output).then(|| install_ui::spin_line(materialize_message));
 
@@ -257,6 +263,10 @@ pub async fn run(
     manifest_rewrite::preserve_deploy_resolution_mode_in_manifest(
         &plan.output_dir,
         source_resolution_mode,
+    )?;
+    manifest_rewrite::preserve_deploy_auto_install_peers_in_manifest(
+        &plan.output_dir,
+        source_workspace_auto_install_peers,
     )?;
 
     let (

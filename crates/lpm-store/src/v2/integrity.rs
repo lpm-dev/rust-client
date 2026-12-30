@@ -213,48 +213,154 @@ impl ShallowPackageGuard {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "TreeSnapshotWire", into = "TreeSnapshotWire")]
 pub(crate) struct TreeSnapshot {
     pub(crate) schema: u32,
     pub(crate) content_integrity: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) layout_content_integrity: Option<String>,
     pub(crate) metadata_integrity: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) metadata_integrity_no_ctime: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_dir_mtime_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_dir_ctime_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_json_size: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_json_mtime_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_json_ctime_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) package_dir_entry_count: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) snapshot_captured_at_nanos: Option<i128>,
     /// For an object: the digests every clone of its tree keeps.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) clone_preserved: Option<ClonePreservedDigests>,
     /// For a link with [`MetadataBasis::ClonePreserved`]: when its clone
     /// started.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) cloned_after_nanos: Option<i128>,
     /// For an object with [`MetadataBasis::StructuralWindow`]: the lower bound
     /// (Unix nanos) of the extraction time window `[extracted_after_nanos,
     /// snapshot_captured_at_nanos]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) extracted_after_nanos: Option<i128>,
-    #[serde(default, skip_serializing_if = "MetadataBasis::is_strict")]
     pub(crate) metadata_basis: MetadataBasis,
+}
+
+/// Wire representation of [`TreeSnapshot`] that keeps `metadata_basis`
+/// restricted to values older v2 store readers (`strict` / `clone_preserved`)
+/// deserialize cleanly, encoding [`MetadataBasis::StructuralWindow`] via the
+/// additive `structural_window` boolean while still accepting the legacy
+/// `"metadata_basis": "structural_window"` variant on read.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TreeSnapshotWire {
+    schema: u32,
+    content_integrity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    layout_content_integrity: Option<String>,
+    metadata_integrity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    metadata_integrity_no_ctime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_dir_mtime_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_dir_ctime_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_json_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_json_mtime_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_json_ctime_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_dir_entry_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_captured_at_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    clone_preserved: Option<ClonePreservedDigests>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloned_after_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extracted_after_nanos: Option<i128>,
+    #[serde(default, skip_serializing_if = "MetadataBasisWire::is_strict")]
+    metadata_basis: MetadataBasisWire,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    structural_window: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MetadataBasisWire {
+    #[default]
+    Strict,
+    ClonePreserved,
+    StructuralWindow,
+}
+
+impl MetadataBasisWire {
+    fn is_strict(&self) -> bool {
+        *self == Self::Strict
+    }
+}
+
+impl From<TreeSnapshot> for TreeSnapshotWire {
+    fn from(snapshot: TreeSnapshot) -> Self {
+        let (metadata_basis, structural_window) = match snapshot.metadata_basis {
+            MetadataBasis::Strict => (MetadataBasisWire::Strict, false),
+            MetadataBasis::ClonePreserved => (MetadataBasisWire::ClonePreserved, false),
+            MetadataBasis::StructuralWindow => (MetadataBasisWire::Strict, true),
+        };
+        Self {
+            schema: snapshot.schema,
+            content_integrity: snapshot.content_integrity,
+            layout_content_integrity: snapshot.layout_content_integrity,
+            metadata_integrity: snapshot.metadata_integrity,
+            metadata_integrity_no_ctime: snapshot.metadata_integrity_no_ctime,
+            package_dir_mtime_nanos: snapshot.package_dir_mtime_nanos,
+            package_dir_ctime_nanos: snapshot.package_dir_ctime_nanos,
+            package_json_size: snapshot.package_json_size,
+            package_json_mtime_nanos: snapshot.package_json_mtime_nanos,
+            package_json_ctime_nanos: snapshot.package_json_ctime_nanos,
+            package_dir_entry_count: snapshot.package_dir_entry_count,
+            snapshot_captured_at_nanos: snapshot.snapshot_captured_at_nanos,
+            clone_preserved: snapshot.clone_preserved,
+            cloned_after_nanos: snapshot.cloned_after_nanos,
+            extracted_after_nanos: snapshot.extracted_after_nanos,
+            metadata_basis,
+            structural_window,
+        }
+    }
+}
+
+impl TryFrom<TreeSnapshotWire> for TreeSnapshot {
+    type Error = &'static str;
+
+    fn try_from(wire: TreeSnapshotWire) -> Result<Self, Self::Error> {
+        let metadata_basis = match (wire.metadata_basis, wire.structural_window) {
+            (MetadataBasisWire::ClonePreserved, true) => {
+                return Err("conflicting tree snapshot metadata_basis and structural_window");
+            }
+            (MetadataBasisWire::StructuralWindow, _) | (MetadataBasisWire::Strict, true) => {
+                MetadataBasis::StructuralWindow
+            }
+            (MetadataBasisWire::ClonePreserved, false) => MetadataBasis::ClonePreserved,
+            (MetadataBasisWire::Strict, false) => MetadataBasis::Strict,
+        };
+        Ok(Self {
+            schema: wire.schema,
+            content_integrity: wire.content_integrity,
+            layout_content_integrity: wire.layout_content_integrity,
+            metadata_integrity: wire.metadata_integrity,
+            metadata_integrity_no_ctime: wire.metadata_integrity_no_ctime,
+            package_dir_mtime_nanos: wire.package_dir_mtime_nanos,
+            package_dir_ctime_nanos: wire.package_dir_ctime_nanos,
+            package_json_size: wire.package_json_size,
+            package_json_mtime_nanos: wire.package_json_mtime_nanos,
+            package_json_ctime_nanos: wire.package_json_ctime_nanos,
+            package_dir_entry_count: wire.package_dir_entry_count,
+            snapshot_captured_at_nanos: wire.snapshot_captured_at_nanos,
+            clone_preserved: wire.clone_preserved,
+            cloned_after_nanos: wire.cloned_after_nanos,
+            extracted_after_nanos: wire.extracted_after_nanos,
+            metadata_basis,
+        })
+    }
 }
 
 /// What a snapshot's `metadata_integrity` and `metadata_integrity_no_ctime`
 /// digest.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum MetadataBasis {
     /// The tree's own entries, change times included in the first.
     #[default]
@@ -276,12 +382,6 @@ pub(crate) enum MetadataBasis {
     /// snapshot_captured_at_nanos]` (with `readonly_files` / restored-store
     /// semantics applied identically to `Strict` during `--deep` / `--force`).
     StructuralWindow,
-}
-
-impl MetadataBasis {
-    fn is_strict(&self) -> bool {
-        *self == Self::Strict
-    }
 }
 
 impl TreeSnapshot {
@@ -1170,9 +1270,9 @@ pub(crate) struct VerifiedObjectDetails {
     pub(crate) clean_package_root: bool,
     pub(crate) no_optional_peers: bool,
     pub(crate) no_lifecycle_scripts: bool,
-    pub(crate) manifest_name: Option<String>,
-    pub(crate) pending_manifest_name_backfill:
-        Option<super::object_record::PendingManifestNameBackfill>,
+    pub(crate) manifest_identity: super::object_record::WarmManifestIdentity,
+    pub(crate) pending_manifest_identity_backfill:
+        Option<super::object_record::PendingManifestIdentityBackfill>,
     pub(crate) pending_timestamp_refresh: Option<super::object_record::PendingTimestampRefresh>,
     pub(crate) expected_file_count: Option<u64>,
     pub(crate) expected_total_bytes: Option<u64>,
@@ -1335,8 +1435,8 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                 clean_package_root,
                 no_optional_peers,
                 no_lifecycle_scripts,
-                manifest_name,
-                pending_manifest_name_backfill,
+                manifest_identity,
+                pending_manifest_identity_backfill,
                 completeness,
             )) => {
                 let mut pending_timestamp_refresh = None;
@@ -1475,8 +1575,8 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                     clean_package_root,
                     no_optional_peers,
                     no_lifecycle_scripts,
-                    manifest_name,
-                    pending_manifest_name_backfill,
+                    manifest_identity,
+                    pending_manifest_identity_backfill,
                     pending_timestamp_refresh,
                     expected_file_count: completeness.expected_file_count,
                     expected_total_bytes: completeness.expected_total_bytes,
@@ -1501,24 +1601,39 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                             clean_package_root,
                             no_optional_peers,
                             no_lifecycle_scripts,
-                            manifest_name,
-                            pending_manifest_name_backfill,
+                            manifest_identity,
+                            pending_manifest_identity_backfill,
                             expected_file_count,
                             expected_total_bytes,
                         ) = if object_identity_is_in_tree(dir) {
+                            let (manifest_name, manifest_version) =
+                                super::store::read_manifest_identity_from_dir(dir);
                             (
                                 false,
                                 false,
                                 false,
                                 false,
-                                super::store::read_manifest_name_from_dir(dir),
+                                super::object_record::WarmManifestIdentity {
+                                    manifest_name,
+                                    manifest_version,
+                                    verified_for: Vec::new(),
+                                },
                                 None,
                                 None,
                                 None,
                             )
                         } else {
                             read_object_record(dir).map_or(
-                                (false, false, false, false, None, None, None, None),
+                                (
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    super::object_record::WarmManifestIdentity::default(),
+                                    None,
+                                    None,
+                                    None,
+                                ),
                                 |r| {
                                     let readonly_files = r.readonly_files;
                                     let clean_package_root = r.clean_package_root;
@@ -1526,8 +1641,8 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                                     let no_lifecycle_scripts = r.no_lifecycle_scripts;
                                     let expected_file_count = r.expected_file_count;
                                     let expected_total_bytes = r.expected_total_bytes;
-                                    let (manifest_name, pending_backfill) =
-                                        super::object_record::resolve_store_record_manifest_name_read_only(
+                                    let (manifest_identity, pending_backfill) =
+                                        super::object_record::resolve_store_record_manifest_identity_read_only(
                                             dir, r,
                                         );
                                     (
@@ -1535,7 +1650,7 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                                         clean_package_root,
                                         no_optional_peers,
                                         no_lifecycle_scripts,
-                                        manifest_name,
+                                        manifest_identity,
                                         pending_backfill,
                                         expected_file_count,
                                         expected_total_bytes,
@@ -1549,8 +1664,8 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                             clean_package_root,
                             no_optional_peers,
                             no_lifecycle_scripts,
-                            manifest_name,
-                            pending_manifest_name_backfill,
+                            manifest_identity,
+                            pending_manifest_identity_backfill,
                             pending_timestamp_refresh: None,
                             expected_file_count,
                             expected_total_bytes,
@@ -1606,24 +1721,39 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                 clean_package_root,
                 no_optional_peers,
                 no_lifecycle_scripts,
-                manifest_name,
-                pending_manifest_name_backfill,
+                manifest_identity,
+                pending_manifest_identity_backfill,
                 expected_file_count,
                 expected_total_bytes,
             ) = if object_identity_is_in_tree(dir) {
+                let (manifest_name, manifest_version) =
+                    super::store::read_manifest_identity_from_dir(dir);
                 (
                     false,
                     false,
                     false,
                     false,
-                    super::store::read_manifest_name_from_dir(dir),
+                    super::object_record::WarmManifestIdentity {
+                        manifest_name,
+                        manifest_version,
+                        verified_for: Vec::new(),
+                    },
                     None,
                     None,
                     None,
                 )
             } else {
                 read_object_record_with_parent_check(dir, !hints.meta_parent_verified).map_or(
-                    (false, false, false, false, None, None, None, None),
+                    (
+                        false,
+                        false,
+                        false,
+                        false,
+                        super::object_record::WarmManifestIdentity::default(),
+                        None,
+                        None,
+                        None,
+                    ),
                     |r| {
                         let readonly_files = r.readonly_files;
                         let clean_package_root = r.clean_package_root;
@@ -1631,8 +1761,8 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                         let no_lifecycle_scripts = r.no_lifecycle_scripts;
                         let expected_file_count = r.expected_file_count;
                         let expected_total_bytes = r.expected_total_bytes;
-                        let (manifest_name, pending_backfill) =
-                            super::object_record::resolve_store_record_manifest_name_read_only(
+                        let (manifest_identity, pending_backfill) =
+                            super::object_record::resolve_store_record_manifest_identity_read_only(
                                 dir, r,
                             );
                         (
@@ -1640,7 +1770,7 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                             clean_package_root,
                             no_optional_peers,
                             no_lifecycle_scripts,
-                            manifest_name,
+                            manifest_identity,
                             pending_backfill,
                             expected_file_count,
                             expected_total_bytes,
@@ -1654,8 +1784,8 @@ pub(crate) fn object_integrity_with_flags_or_remove_with_timings(
                 clean_package_root,
                 no_optional_peers,
                 no_lifecycle_scripts,
-                manifest_name,
-                pending_manifest_name_backfill,
+                manifest_identity,
+                pending_manifest_identity_backfill,
                 pending_timestamp_refresh: None,
                 expected_file_count,
                 expected_total_bytes,
@@ -1891,8 +2021,8 @@ type VerifiedObjectIntegrityFlags = (
     bool,
     bool,
     bool,
-    Option<String>,
-    Option<super::object_record::PendingManifestNameBackfill>,
+    super::object_record::WarmManifestIdentity,
+    Option<super::object_record::PendingManifestIdentityBackfill>,
     ObjectRecordCompletenessHints,
 );
 
@@ -1910,8 +2040,8 @@ fn verified_source_object_integrity_with_flags(
         clean_package_root,
         no_optional_peers,
         no_lifecycle_scripts,
-        manifest_name,
-        pending_manifest_name_backfill,
+        manifest_identity,
+        pending_manifest_identity_backfill,
         completeness,
     ) = read_object_integrity_with_flags(
         dir,
@@ -1928,8 +2058,8 @@ fn verified_source_object_integrity_with_flags(
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
-            manifest_name,
-            pending_manifest_name_backfill,
+            manifest_identity,
+            pending_manifest_identity_backfill,
             completeness,
         ));
     }
@@ -2724,10 +2854,17 @@ fn read_object_integrity_with_flags(
             package_json_mtime_nanos: record.package_json_mtime_nanos,
             has_bundled_node_modules: record.has_bundled_node_modules,
         };
-        let (manifest_name, pending_backfill) = if resolve_manifest_name {
-            super::object_record::resolve_store_record_manifest_name_read_only(dir, record)
+        let (manifest_identity, pending_backfill) = if resolve_manifest_name {
+            super::object_record::resolve_store_record_manifest_identity_read_only(dir, record)
         } else {
-            (record.manifest_name, None)
+            (
+                super::object_record::WarmManifestIdentity {
+                    manifest_name: record.manifest_name,
+                    manifest_version: record.manifest_version,
+                    verified_for: record.verified_for,
+                },
+                None,
+            )
         };
         return Ok((
             object_integrity,
@@ -2735,7 +2872,7 @@ fn read_object_integrity_with_flags(
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
-            manifest_name,
+            manifest_identity,
             pending_backfill,
             completeness,
         ));
@@ -2768,10 +2905,15 @@ fn read_object_integrity_with_flags(
             path.display()
         )));
     }
-    let manifest_name = if resolve_manifest_name {
-        super::store::read_manifest_name_from_dir(dir)
+    let manifest_identity = if resolve_manifest_name {
+        let (manifest_name, manifest_version) = super::store::read_manifest_identity_from_dir(dir);
+        super::object_record::WarmManifestIdentity {
+            manifest_name,
+            manifest_version,
+            verified_for: Vec::new(),
+        }
     } else {
-        None
+        super::object_record::WarmManifestIdentity::default()
     };
     Ok((
         digest.to_string(),
@@ -2779,7 +2921,7 @@ fn read_object_integrity_with_flags(
         false,
         false,
         false,
-        manifest_name,
+        manifest_identity,
         None,
         ObjectRecordCompletenessHints::default(),
     ))

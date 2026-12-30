@@ -1140,7 +1140,7 @@ impl RegistryClient {
     ) -> Result<RequestDestination, LpmError> {
         let Ok(parsed) = reqwest::Url::parse(url) else {
             return Err(LpmError::Registry(format!(
-                "tarball URL must use HTTPS (got: {}). Pass --insecure to allow HTTP non-localhost.",
+                "tarball URL is not an absolute URL (got: {}). Expected an absolute https:// or http:// URL.",
                 safe_url_for_diagnostic(url)
             )));
         };

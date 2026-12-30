@@ -354,6 +354,213 @@ impl DirectPinSet {
     }
 }
 
+/// Per-edge lockfile version pins keyed by `(parent_canonical, parent_version, dep_local_name)`.
+pub type EdgePinMap = ahash::AHashMap<(CanonicalKey, NpmVersion, String), Vec<NpmVersion>>;
+
+/// Per-edge target canonical name keyed by `(parent_canonical, parent_version, dep_local_name)`.
+pub type EdgePinTargetMap = ahash::AHashMap<(CanonicalKey, NpmVersion, String), CanonicalKey>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct EdgePinKey {
+    parent: CanonicalKey,
+    parent_version: NpmVersion,
+    local_name: String,
+}
+
+trait EdgePinLookup {
+    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str);
+}
+
+impl EdgePinLookup for EdgePinKey {
+    #[inline]
+    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str) {
+        (&self.parent, &self.parent_version, self.local_name.as_str())
+    }
+}
+
+impl EdgePinLookup for (&CanonicalKey, &NpmVersion, &str) {
+    #[inline]
+    fn parts(&self) -> (&CanonicalKey, &NpmVersion, &str) {
+        (self.0, self.1, self.2)
+    }
+}
+
+impl PartialEq for dyn EdgePinLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.parts() == other.parts()
+    }
+}
+
+impl Eq for dyn EdgePinLookup + '_ {}
+
+impl std::hash::Hash for dyn EdgePinLookup + '_ {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let (parent, parent_version, local_name) = self.parts();
+        parent.hash(state);
+        parent_version.hash(state);
+        local_name.hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn EdgePinLookup + 'a> for EdgePinKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn EdgePinLookup + 'a) {
+        self
+    }
+}
+
+/// Pre-fingerprinted set of per-edge lockfile pins for `ResolverPolicy`.
+///
+/// Stored as a single flat hash map with borrowed-key lookup so resolver edge
+/// queries perform one hash lookup with zero string allocations.
+#[derive(Debug, Clone)]
+pub struct EdgePinSet {
+    pins: ahash::AHashMap<EdgePinKey, Vec<NpmVersion>>,
+    /// Optional target canonical name per edge (for filtering excluded staged
+    /// packages without rebuilding from the lockfile).
+    edge_targets: ahash::AHashMap<EdgePinKey, CanonicalKey>,
+    fingerprint: String,
+}
+
+impl EdgePinSet {
+    pub fn new(raw: EdgePinMap) -> Self {
+        Self::with_targets(raw, ahash::AHashMap::new())
+    }
+
+    fn fingerprint_pins(pins: &ahash::AHashMap<EdgePinKey, Vec<NpmVersion>>) -> String {
+        use sha2::{Digest, Sha256};
+
+        let mut entries: Vec<(&EdgePinKey, &[NpmVersion])> =
+            pins.iter().map(|(k, v)| (k, v.as_slice())).collect();
+        entries.sort_unstable_by(|(a, _), (b, _)| {
+            CanonicalKey::cmp_display(&a.parent, &b.parent)
+                .then_with(|| a.parent_version.cmp(&b.parent_version))
+                .then_with(|| a.local_name.cmp(&b.local_name))
+        });
+
+        let mut hasher = Sha256::new();
+        for (key, versions) in entries {
+            hasher.update(key.parent.as_canonical_cow().as_bytes());
+            hasher.update(b"@");
+            hasher.update(key.parent_version.to_string().as_bytes());
+            hasher.update(b"->");
+            hasher.update(key.local_name.as_bytes());
+            hasher.update(b"=");
+            for version in versions {
+                hasher.update(version.to_string().as_bytes());
+                hasher.update(b",");
+            }
+            hasher.update(b"\0");
+        }
+        let digest = hasher.finalize();
+        let mut fingerprint = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut fingerprint, "{byte:02x}");
+        }
+        fingerprint
+    }
+
+    pub fn with_targets(
+        raw: EdgePinMap,
+        targets: ahash::AHashMap<(CanonicalKey, NpmVersion, String), CanonicalKey>,
+    ) -> Self {
+        let mut pins: ahash::AHashMap<EdgePinKey, Vec<NpmVersion>> =
+            ahash::AHashMap::with_capacity(raw.len());
+        let mut edge_targets: ahash::AHashMap<EdgePinKey, CanonicalKey> =
+            ahash::AHashMap::with_capacity(targets.len());
+        for ((parent, parent_version, local_name), mut versions) in raw {
+            if versions.is_empty() {
+                continue;
+            }
+            versions.sort_unstable_by(|a, b| b.cmp(a));
+            versions.dedup();
+            let key = EdgePinKey {
+                parent,
+                parent_version,
+                local_name,
+            };
+            pins.insert(key, versions);
+        }
+        for ((parent, parent_version, local_name), target) in targets {
+            let key = EdgePinKey {
+                parent,
+                parent_version,
+                local_name,
+            };
+            if pins.contains_key(&key) {
+                edge_targets.insert(key, target);
+            }
+        }
+
+        let fingerprint = Self::fingerprint_pins(&pins);
+        Self {
+            pins,
+            edge_targets,
+            fingerprint,
+        }
+    }
+
+    /// Return a filtered copy omitting edges whose target package is in `excluded`.
+    pub fn without_packages(
+        &self,
+        excluded: &std::collections::HashSet<CanonicalKey>,
+    ) -> Option<Self> {
+        if excluded.is_empty() {
+            return (!self.pins.is_empty()).then(|| self.clone());
+        }
+        let mut pins = ahash::AHashMap::with_capacity(self.pins.len());
+        let mut edge_targets = ahash::AHashMap::with_capacity(self.edge_targets.len());
+        for (key, versions) in &self.pins {
+            let target_matches = self.edge_targets.get(key).map_or_else(
+                || excluded.contains(&CanonicalKey::from_dep_name(&key.local_name)),
+                |target| excluded.contains(target),
+            );
+            if target_matches {
+                continue;
+            }
+            pins.insert(key.clone(), versions.clone());
+            if let Some(target) = self.edge_targets.get(key) {
+                edge_targets.insert(key.clone(), target.clone());
+            }
+        }
+        if pins.is_empty() {
+            return None;
+        }
+        let fingerprint = Self::fingerprint_pins(&pins);
+        Some(Self {
+            pins,
+            edge_targets,
+            fingerprint,
+        })
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.pins.is_empty()
+    }
+
+    #[inline]
+    pub fn get(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        local_name: &str,
+    ) -> Option<&[NpmVersion]> {
+        let lookup = (parent, parent_version, local_name);
+        self.pins
+            .get(&lookup as &dyn EdgePinLookup)
+            .map(Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolverPolicy {
     minimum_release_age_secs: u64,
@@ -382,6 +589,7 @@ pub struct ResolverPolicy {
     package_extensions: Option<Arc<crate::package_extensions::PackageExtensionSet>>,
     preferred_versions: Option<Arc<PreferredVersionSet>>,
     direct_preferred_versions: Option<Arc<DirectPinSet>>,
+    edge_preferred_versions: Option<Arc<EdgePinSet>>,
     enforce_locked_versions: bool,
     enforced_locked_versions_set: Option<Arc<PreferredVersionSet>>,
     resolution_mode: ResolutionMode,
@@ -410,6 +618,7 @@ impl Default for ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             direct_preferred_versions: None,
+            edge_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
@@ -445,6 +654,7 @@ impl ResolverPolicy {
         let preferred_versions_key = self.preferred_versions_fingerprint().unwrap_or("");
         let direct_preferred_versions_key =
             self.direct_preferred_versions_fingerprint().unwrap_or("");
+        let edge_preferred_versions_key = self.edge_preferred_versions_fingerprint().unwrap_or("");
         let enforced_locked_key = self
             .enforced_locked_versions_set
             .as_deref()
@@ -454,7 +664,7 @@ impl ResolverPolicy {
             .as_deref()
             .map_or("", PreferredVersionSet::fingerprint);
         format!(
-            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{kept_versions_key}",
+            "{}|{}|{:?}|{:?}|{:?}|{}|{}|{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{kept_versions_key}",
             self.minimum_release_age_secs,
             self.release_age_strict,
             self.cutoff_unix,
@@ -469,6 +679,7 @@ impl ResolverPolicy {
             package_extensions_key,
             preferred_versions_key,
             direct_preferred_versions_key,
+            edge_preferred_versions_key,
             self.enforce_locked_versions,
             enforced_locked_key,
             self.resolution_mode.as_str(),
@@ -604,6 +815,7 @@ impl ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             direct_preferred_versions: None,
+            edge_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
@@ -729,6 +941,12 @@ impl ResolverPolicy {
     }
 
     #[must_use]
+    pub fn with_edge_preferred_versions(mut self, versions: Arc<EdgePinSet>) -> Self {
+        self.edge_preferred_versions = (!versions.is_empty()).then_some(versions);
+        self
+    }
+
+    #[must_use]
     pub fn with_enforced_locked_versions(mut self, enforce: bool) -> Self {
         self.enforce_locked_versions = enforce;
         self
@@ -763,7 +981,9 @@ impl ResolverPolicy {
 
     #[inline]
     pub fn has_preferred_versions(&self) -> bool {
-        self.preferred_versions.is_some() || self.direct_preferred_versions.is_some()
+        self.preferred_versions.is_some()
+            || self.direct_preferred_versions.is_some()
+            || self.edge_preferred_versions.is_some()
     }
 
     #[inline]
@@ -778,6 +998,25 @@ impl ResolverPolicy {
         self.direct_preferred_versions
             .as_deref()
             .map(DirectPinSet::fingerprint)
+    }
+
+    #[inline]
+    pub fn edge_preferred_versions_fingerprint(&self) -> Option<&str> {
+        self.edge_preferred_versions
+            .as_deref()
+            .map(EdgePinSet::fingerprint)
+    }
+
+    #[inline]
+    pub fn edge_pins_for(
+        &self,
+        parent: &CanonicalKey,
+        parent_version: &NpmVersion,
+        local_name: &str,
+    ) -> Option<&[NpmVersion]> {
+        self.edge_preferred_versions
+            .as_deref()
+            .and_then(|set| set.get(parent, parent_version, local_name))
     }
 
     #[inline]
@@ -835,6 +1074,7 @@ impl ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             direct_preferred_versions: None,
+            edge_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
@@ -869,6 +1109,7 @@ impl ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             direct_preferred_versions: None,
+            edge_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,
@@ -903,6 +1144,7 @@ impl ResolverPolicy {
             package_extensions: None,
             preferred_versions: None,
             direct_preferred_versions: None,
+            edge_preferred_versions: None,
             enforce_locked_versions: false,
             enforced_locked_versions_set: None,
             resolution_mode: ResolutionMode::Highest,

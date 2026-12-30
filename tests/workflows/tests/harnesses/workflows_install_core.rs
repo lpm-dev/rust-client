@@ -59,3 +59,5 @@ mod install_speculation;
 mod install_stale_cache;
 #[path = "../install_store_sharing.rs"]
 mod install_store_sharing;
+#[path = "../store_identity_pins_edges.rs"]
+mod store_identity_pins_edges;

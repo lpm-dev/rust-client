@@ -1353,7 +1353,7 @@ impl RegistryClient {
             _ => (complete_validator, true),
         };
         timings.validator_read_ms = validator_start.elapsed().as_millis();
-        let url = format!("{}/{name}", self.npm_registry_url);
+        let url = super::npm_packument_url(&self.npm_registry_url, name);
         let rpc_start = std::time::Instant::now();
         let result = async {
             let request = self
@@ -1785,7 +1785,7 @@ impl RegistryClient {
             .as_ref()
             .and_then(|validator| validator.age_seconds);
 
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = super::npm_packument_url(&self.npm_registry_url, name);
         let req = self
             .npm_registry_get(&npm_url, "application/vnd.npm.install-v1+json", access)
             .await?;

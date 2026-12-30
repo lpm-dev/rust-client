@@ -22,13 +22,24 @@ const COMMITTED: &str = "committed";
 const RECORD_LIMIT: u64 = 32 * 1024 * 1024;
 const TOTAL_LIMIT: usize = 128 * 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedPlaceholder {
+    pub section: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_spec: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     schema_version: u32,
     path: PathBuf,
     original: String,
     written: Vec<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    staged_placeholders: Vec<StagedPlaceholder>,
 }
 
 impl Record {
@@ -385,6 +396,22 @@ impl Recovery {
                 };
                 if !record.accepts(&current) {
                     if allow_manifest_discard {
+                        if let Ok(cleaned) = strip_staged_placeholders_from_current(
+                            &record.original,
+                            &current,
+                            &record.staged_placeholders,
+                        ) && let Some(cleaned_bytes) = cleaned
+                        {
+                            lpm_common::write_file_atomic_in_dir_with(
+                                parent,
+                                OsStr::new("package.json"),
+                                |file| {
+                                    file.write_all(&cleaned_bytes)?;
+                                    file.sync_all()
+                                },
+                            )?;
+                            sync_directory(parent)?;
+                        }
                         invalidate_hash(parent)?;
                         continue;
                     }
@@ -444,6 +471,7 @@ impl Recovery {
         path: &Path,
         expected: &str,
         contents: &[u8],
+        staged_placeholders: &[StagedPlaceholder],
         on_verified_before_write: impl FnOnce(),
     ) -> io::Result<()> {
         self.ensure_not_finished()?;
@@ -484,6 +512,7 @@ impl Recovery {
                     path: relative.clone(),
                     original: expected.to_owned(),
                     written: Vec::with_capacity(3),
+                    staged_placeholders: Vec::new(),
                 },
             );
         }
@@ -491,6 +520,11 @@ impl Recovery {
             .records
             .get_mut(&relative)
             .ok_or_else(|| invalid("missing install recovery record"))?;
+        for placeholder in staged_placeholders {
+            if !record.staged_placeholders.contains(placeholder) {
+                record.staged_placeholders.push(placeholder.clone());
+            }
+        }
         let fingerprint = digest(contents);
         if !record.written.contains(&fingerprint) {
             if record.written.len() >= 256 {
@@ -512,6 +546,97 @@ impl Recovery {
         lpm_common::write_file_atomic_in_dir_with(&parent, OsStr::new("package.json"), |file| {
             file.write_all(contents)
         })
+    }
+
+    fn write_merging_concurrent_edit(
+        &mut self,
+        path: &Path,
+        expected_current: &str,
+        rollback_baseline: &str,
+        merged_contents: Option<&[u8]>,
+        on_record_persisted: impl FnOnce(),
+    ) -> io::Result<()> {
+        self.ensure_not_finished()?;
+        let canonical_parent = path
+            .parent()
+            .ok_or_else(|| invalid("manifest has no parent"))?
+            .canonicalize()?;
+        let canonical_path = canonical_parent.join("package.json");
+        let relative = canonical_path
+            .strip_prefix(&self.root)
+            .map_err(|_| invalid("install manifest is outside the locked project"))?
+            .to_path_buf();
+        let parent = open_parent(&self.directory, &relative)?;
+        let current = read_regular(
+            &parent,
+            OsStr::new("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )?;
+        if current != expected_current.as_bytes() {
+            return Err(self.conflict(&relative, false));
+        }
+        let current_fingerprint = digest(&current);
+        let target_bytes = merged_contents.unwrap_or(current.as_slice());
+        let target_fingerprint = digest(target_bytes);
+        let mut required_digests = Vec::with_capacity(2);
+        required_digests.push(current_fingerprint);
+        if target_fingerprint != required_digests[0] {
+            required_digests.push(target_fingerprint);
+        }
+        let (candidate, next_total_bytes) = if let Some(existing) = self.records.get(&relative) {
+            let mut updated = existing.clone();
+            let old_len = updated.original.len();
+            updated.original = rollback_baseline.to_owned();
+            let next_total = self
+                .total_bytes
+                .saturating_sub(old_len)
+                .saturating_add(updated.original.len());
+            if next_total > TOTAL_LIMIT / 2 {
+                return Err(invalid("install recovery exceeds its size limit"));
+            }
+            for fp in required_digests {
+                if let Some(pos) = updated.written.iter().position(|d| *d == fp) {
+                    updated.written.remove(pos);
+                } else if updated.written.len() >= 256 {
+                    return Err(invalid("too many staged manifest revisions"));
+                }
+                updated.written.push(fp);
+            }
+            (updated, next_total)
+        } else {
+            let next_total = self.total_bytes.saturating_add(rollback_baseline.len());
+            if next_total > TOTAL_LIMIT / 2 {
+                return Err(invalid("install recovery exceeds its size limit"));
+            }
+            let fresh = Record {
+                schema_version: 1,
+                path: relative.clone(),
+                original: rollback_baseline.to_owned(),
+                written: required_digests,
+                staged_placeholders: Vec::new(),
+            };
+            (fresh, next_total)
+        };
+        let name = candidate.name();
+        let bytes = serde_json::to_vec(&candidate).map_err(io::Error::other)?;
+        if bytes.len() as u64 > RECORD_LIMIT {
+            return Err(invalid("install recovery record exceeds its size limit"));
+        }
+        let state = self
+            .state_directory(true)?
+            .ok_or_else(|| invalid("missing install recovery directory"))?;
+        write_record(&state, OsStr::new(&name), &bytes)?;
+        self.total_bytes = next_total_bytes;
+        self.records.insert(relative, candidate);
+        on_record_persisted();
+        if let Some(merged) = merged_contents {
+            lpm_common::write_file_atomic_in_dir_with(
+                &parent,
+                OsStr::new("package.json"),
+                |file| file.write_all(merged),
+            )?;
+        }
+        Ok(())
     }
 
     fn finish(&mut self, success: bool) -> io::Result<()> {
@@ -556,7 +681,22 @@ pub fn is_manifest_within_active_scope(path: &Path) -> bool {
 }
 
 pub fn write_manifest(path: &Path, expected: &str, contents: impl AsRef<[u8]>) -> io::Result<()> {
-    write_manifest_with_verified_hook(path, expected, contents, || {})
+    write_manifest_with_verified_hook_and_placeholders(path, expected, contents, &[], || {})
+}
+
+pub fn write_manifest_with_staged_placeholders(
+    path: &Path,
+    expected: &str,
+    contents: impl AsRef<[u8]>,
+    staged_placeholders: &[StagedPlaceholder],
+) -> io::Result<()> {
+    write_manifest_with_verified_hook_and_placeholders(
+        path,
+        expected,
+        contents,
+        staged_placeholders,
+        || {},
+    )
 }
 
 /// Write `contents` to `path` via install recovery, invoking
@@ -568,16 +708,38 @@ pub fn write_manifest_with_verified_hook(
     contents: impl AsRef<[u8]>,
     on_verified_before_write: impl FnOnce(),
 ) -> io::Result<()> {
+    write_manifest_with_verified_hook_and_placeholders(
+        path,
+        expected,
+        contents,
+        &[],
+        on_verified_before_write,
+    )
+}
+
+fn write_manifest_with_verified_hook_and_placeholders(
+    path: &Path,
+    expected: &str,
+    contents: impl AsRef<[u8]>,
+    staged_placeholders: &[StagedPlaceholder],
+    on_verified_before_write: impl FnOnce(),
+) -> io::Result<()> {
     let mut hook = Some(on_verified_before_write);
     match ACTIVE.try_with(|recovery| {
         recovery
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .write_with_verified_hook(path, expected, contents.as_ref(), || {
-                if let Some(callback) = hook.take() {
-                    callback();
-                }
-            })
+            .write_with_verified_hook(
+                path,
+                expected,
+                contents.as_ref(),
+                staged_placeholders,
+                || {
+                    if let Some(callback) = hook.take() {
+                        callback();
+                    }
+                },
+            )
     }) {
         Ok(result) => result,
         Err(_) => {
@@ -585,6 +747,50 @@ pub fn write_manifest_with_verified_hook(
                 callback();
             }
             lpm_common::write_file_atomic(path, contents)
+        }
+    }
+}
+
+/// Rebase the active recovery record for `path` after reconciling a concurrent
+/// user edit (recording `rollback_baseline` as the rollback target) and, when
+/// `merged_contents` is `Some`, atomically write `merged_contents` to `path`.
+/// When `merged_contents` is `None`, `path` on disk is left untouched.
+/// `on_record_persisted` runs only after the recovery record is durably written
+/// and immediately before any atomic manifest write so rollback snapshots stay
+/// aligned if the write fails.
+pub fn write_manifest_merging_concurrent_edit(
+    path: &Path,
+    expected_current: &str,
+    rollback_baseline: &str,
+    merged_contents: Option<&[u8]>,
+    on_record_persisted: impl FnOnce(),
+) -> io::Result<()> {
+    let mut hook = Some(on_record_persisted);
+    match ACTIVE.try_with(|recovery| {
+        recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .write_merging_concurrent_edit(
+                path,
+                expected_current,
+                rollback_baseline,
+                merged_contents,
+                || {
+                    if let Some(callback) = hook.take() {
+                        callback();
+                    }
+                },
+            )
+    }) {
+        Ok(result) => result,
+        Err(_) => {
+            if let Some(callback) = hook.take() {
+                callback();
+            }
+            match merged_contents {
+                Some(bytes) => lpm_common::write_file_atomic(path, bytes),
+                None => Ok(()),
+            }
         }
     }
 }
@@ -906,6 +1112,91 @@ pub fn remove_source(path: &Path) -> io::Result<()> {
     })
 }
 
+/// Run pending install recovery synchronously (used by commands such as
+/// `lpm version` before reading `package.json`).
+pub fn recover_pending_sync(root: &Path, directory: Dir) -> Result<(), LpmError> {
+    let mut recovery = Recovery {
+        root: root.to_path_buf(),
+        directory,
+        records: HashMap::new(),
+        total_bytes: 0,
+        sources: None,
+        moves: None,
+        finished: false,
+    };
+    recovery.recover(false).map_err(LpmError::Io)
+}
+
+fn strip_staged_placeholders_from_current(
+    original: &str,
+    current_bytes: &[u8],
+    staged_placeholders: &[StagedPlaceholder],
+) -> io::Result<Option<Vec<u8>>> {
+    if staged_placeholders.is_empty() {
+        return Ok(None);
+    }
+    let Ok(current_text) = std::str::from_utf8(current_bytes) else {
+        return Ok(None);
+    };
+    let Ok(orig_doc) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(original))
+    else {
+        return Ok(None);
+    };
+    let Ok(mut cur_doc) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(current_text))
+    else {
+        return Ok(None);
+    };
+    let mut mutated = false;
+    for placeholder in staged_placeholders {
+        let section = placeholder.section.as_str();
+        let name = placeholder.name.as_str();
+        let orig_section = orig_doc.get(section).and_then(serde_json::Value::as_object);
+        let Some(cur_section) = cur_doc
+            .get_mut(section)
+            .and_then(serde_json::Value::as_object_mut)
+        else {
+            continue;
+        };
+        let Some(cur_value) = cur_section.get(name) else {
+            continue;
+        };
+        let is_staged_placeholder = match placeholder.staged_spec.as_deref() {
+            Some(expected_spec) => cur_value.as_str() == Some(expected_spec),
+            None => matches!(cur_value.as_str(), Some("*" | "latest")),
+        };
+        if !is_staged_placeholder {
+            continue;
+        }
+        let orig_value = orig_section.and_then(|map| map.get(name));
+        if orig_value == Some(cur_value) {
+            continue;
+        }
+        match orig_value {
+            Some(original_val) => {
+                cur_section.insert(name.to_string(), original_val.clone());
+            }
+            None => {
+                cur_section.shift_remove(name);
+            }
+        }
+        mutated = true;
+        if cur_section.is_empty()
+            && orig_section.is_none()
+            && let Some(root) = cur_doc.as_object_mut()
+        {
+            root.shift_remove(section);
+        }
+    }
+    if !mutated {
+        return Ok(None);
+    }
+    let formatted = lpm_common::json_edit::format_json_like_original(current_text, &cur_doc)
+        .map_err(|e| invalid(e.to_string()))?;
+    Ok(Some(formatted.into_bytes()))
+}
+
 pub async fn scope<F, T>(root: &Path, directory: Dir, future: F) -> Result<T, LpmError>
 where
     F: Future<Output = Result<T, LpmError>>,
@@ -1073,6 +1364,7 @@ mod tests {
             path: PathBuf::from("package.json"),
             original: original.to_string(),
             written: vec![digest(staged.as_bytes())],
+            staged_placeholders: Vec::new(),
         };
         std::fs::write(
             root.join(".lpm").join(DIRECTORY).join(record.name()),
@@ -1126,6 +1418,7 @@ mod tests {
             path: PathBuf::from("packages/deleted/package.json"),
             original: original.to_string(),
             written: vec![digest(staged.as_bytes())],
+            staged_placeholders: Vec::new(),
         };
         std::fs::write(
             root.join(".lpm").join(DIRECTORY).join(record.name()),
@@ -1174,6 +1467,7 @@ mod tests {
             path: PathBuf::from("packages/kept-dir/package.json"),
             original: original.to_string(),
             written: vec![digest(staged.as_bytes())],
+            staged_placeholders: Vec::new(),
         };
         std::fs::write(
             root.join(".lpm").join(DIRECTORY).join(record.name()),
@@ -1228,5 +1522,64 @@ mod tests {
         })
         .await;
         assert_eq!(std::fs::read(&file).unwrap(), b"orig");
+    }
+
+    #[tokio::test]
+    async fn concurrent_merge_records_both_current_and_merged_digests_for_crash_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".lpm")).unwrap();
+        let pkg_path = root.join("package.json");
+        let original = r#"{"name":"merge-app","version":"1.0.0","dependencies":{}}"#;
+        let user_edited =
+            r#"{"name":"merge-app","version":"1.0.0","description":"user","dependencies":{}}"#;
+        let merged = r#"{"name":"merge-app","version":"1.0.0","description":"user","dependencies":{"a":"^1.0.0"}}"#;
+        std::fs::write(&pkg_path, user_edited).unwrap();
+
+        let root_dir = Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap();
+        let mut hook_called = false;
+        let result = scope(&root, root_dir, async {
+            write_manifest_merging_concurrent_edit(
+                &pkg_path,
+                user_edited,
+                user_edited,
+                Some(merged.as_bytes()),
+                || hook_called = true,
+            )
+            .unwrap();
+            assert!(hook_called);
+            // Simulate a crash/write-failure leaving the pre-write `user_edited`
+            // bytes on disk while the recovery record is already persisted.
+            std::fs::write(&pkg_path, user_edited).unwrap();
+            let rec_dir = root.join(".lpm").join(DIRECTORY);
+            let rec_file = std::fs::read_dir(&rec_dir)
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| p.extension().and_then(OsStr::to_str) == Some("json"))
+                .expect("recovery record written");
+            let record: Record =
+                serde_json::from_slice(&std::fs::read(&rec_file).unwrap()).unwrap();
+            assert!(
+                record.written.contains(&digest(user_edited.as_bytes())),
+                "recovery record must include pre-write current digest"
+            );
+            assert_eq!(
+                record.written.last(),
+                Some(&digest(merged.as_bytes())),
+                "recovery record must leave merged target digest as the latest revision"
+            );
+            assert_eq!(record.original, user_edited);
+            assert_ne!(record.original, original);
+            Err::<(), LpmError>(LpmError::Registry("simulated failure".into()))
+        })
+        .await;
+        assert!(result.is_err());
+        assert!(hook_called, "concurrent merge hook must run inside scope");
+
+        assert!(
+            !pending(&root),
+            "rollback must recover cleanly without reporting a conflict"
+        );
+        assert_eq!(std::fs::read_to_string(&pkg_path).unwrap(), user_edited);
     }
 }

@@ -268,7 +268,12 @@ pub(super) fn prepare_install_setup_context(
         Some(&global_config),
     )?;
 
-    let auto_install_peers = resolve_auto_install_peers(&pkg, &global_config);
+    let auto_install_peers = resolve_auto_install_peers_in_dir(
+        &pkg,
+        input.project_dir,
+        input.policy_project_dir,
+        &global_config,
+    );
     let strict_peer_dependencies = resolve_strict_peer_dependencies(
         input.strict_peer_dependencies_override,
         &pkg,
@@ -476,7 +481,9 @@ fn check_project_policy_with_strict_imports(
 }
 
 /// Whether the install adds missing peers itself: the manifest's
-/// `lpm.autoInstallPeers`, else the global `auto-install-peers`, else yes.
+/// `lpm.autoInstallPeers`, else the workspace root's `lpm.autoInstallPeers`
+/// (when installing a workspace member), else the global `auto-install-peers`,
+/// else yes.
 pub(super) fn resolve_auto_install_peers(
     pkg: &lpm_workspace::PackageJson,
     global_config: &lpm_cli_config::GlobalConfig,
@@ -486,6 +493,88 @@ pub(super) fn resolve_auto_install_peers(
         .and_then(|l| l.auto_install_peers)
         .or_else(|| global_config.get_bool("auto-install-peers"))
         .unwrap_or(true)
+}
+
+pub(super) fn resolve_auto_install_peers_with_workspace_root(
+    pkg: &lpm_workspace::PackageJson,
+    workspace_root: Option<&lpm_workspace::PackageJson>,
+    global_config: &lpm_cli_config::GlobalConfig,
+) -> bool {
+    pkg.lpm
+        .as_ref()
+        .and_then(|l| l.auto_install_peers)
+        .or_else(|| {
+            workspace_root
+                .and_then(|root| root.lpm.as_ref())
+                .and_then(|l| l.auto_install_peers)
+        })
+        .or_else(|| global_config.get_bool("auto-install-peers"))
+        .unwrap_or(true)
+}
+
+pub(super) fn resolve_auto_install_peers_in_dir(
+    pkg: &lpm_workspace::PackageJson,
+    project_dir: &Path,
+    policy_project_dir: &Path,
+    global_config: &lpm_cli_config::GlobalConfig,
+) -> bool {
+    if let Some(val) = pkg.lpm.as_ref().and_then(|l| l.auto_install_peers) {
+        return val;
+    }
+    if let Some((_, Some(ws))) =
+        crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+        && let Some(val) = ws
+            .root_package
+            .lpm
+            .as_ref()
+            .and_then(|l| l.auto_install_peers)
+    {
+        return val;
+    }
+    if let Some(ws) = crate::workspace_discovery_cache::active_workspace(project_dir) {
+        if let Some(val) = ws
+            .root_package
+            .lpm
+            .as_ref()
+            .and_then(|l| l.auto_install_peers)
+        {
+            return val;
+        }
+        return global_config.get_bool("auto-install-peers").unwrap_or(true);
+    }
+    let read_manifest_auto_install_peers = |dir: &Path| -> Option<bool> {
+        let raw = lpm_common::read_text_file_capped(
+            &dir.join("package.json"),
+            lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
+        )
+        .ok()?;
+        let root_pkg = serde_json::from_str::<lpm_workspace::PackageJson>(
+            lpm_common::strip_utf8_bom_str(&raw),
+        )
+        .ok()?;
+        root_pkg.lpm.as_ref().and_then(|l| l.auto_install_peers)
+    };
+    if !lpm_workspace::is_same_directory(project_dir, policy_project_dir)
+        && let Some(val) = read_manifest_auto_install_peers(policy_project_dir)
+    {
+        return val;
+    }
+    if let Ok(Some(ws)) = crate::workspace_discovery_cache::find_project_workspace(project_dir)
+        && ws.declared
+        && !lpm_workspace::is_same_directory(&ws.root, project_dir)
+        && !lpm_workspace::is_same_directory(&ws.root, policy_project_dir)
+        && let Some(val) = read_manifest_auto_install_peers(&ws.root)
+    {
+        return val;
+    }
+    global_config.get_bool("auto-install-peers").unwrap_or(true)
+}
+
+/// Resolve whether `autoInstallPeers` is enabled for `project_dir`, honoring
+/// member manifest, workspace root manifest, and global config precedence.
+pub fn auto_install_peers_enabled(project_dir: &Path, pkg: &lpm_workspace::PackageJson) -> bool {
+    let global_config = lpm_cli_config::GlobalConfig::load();
+    resolve_auto_install_peers_in_dir(pkg, project_dir, project_dir, &global_config)
 }
 
 /// Whether workspace resolution dedupes peer-dependent instances that differ

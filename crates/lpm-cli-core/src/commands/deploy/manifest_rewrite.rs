@@ -349,6 +349,42 @@ pub(in crate::commands::deploy) fn preserve_deploy_resolution_mode_in_manifest(
     write_manifest_value(&manifest_path, &doc)
 }
 
+/// Preserve workspace-root `lpm.autoInstallPeers` into a deployed standalone
+/// `package.json` when the member manifest does not explicitly set it, so
+/// `lpm deploy`'s pruned lockfile and standalone install match workspace
+/// peer-resolution policy.
+pub(in crate::commands::deploy) fn preserve_deploy_auto_install_peers_in_manifest(
+    output_dir: &Path,
+    workspace_auto_install_peers: Option<bool>,
+) -> Result<(), LpmError> {
+    let Some(inherited) = workspace_auto_install_peers else {
+        return Ok(());
+    };
+    let manifest_path = output_dir.join("package.json");
+    let mut doc = read_manifest_value(&manifest_path)?;
+    let Some(root) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    let existing = root
+        .get("lpm")
+        .and_then(|lpm| lpm.get("autoInstallPeers"))
+        .and_then(serde_json::Value::as_bool);
+    if existing.is_some() {
+        return Ok(());
+    }
+    let lpm_entry = root
+        .entry("lpm".to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    let Some(lpm_obj) = lpm_entry.as_object_mut() else {
+        return Ok(());
+    };
+    lpm_obj.insert(
+        "autoInstallPeers".to_string(),
+        serde_json::Value::Bool(inherited),
+    );
+    write_manifest_value(&manifest_path, &doc)
+}
+
 fn workspace_dependencies_for_package(
     pkg: &lpm_workspace::PackageJson,
     mode: DependencyMode,

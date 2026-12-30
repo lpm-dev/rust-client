@@ -290,6 +290,36 @@ impl StagedManifest {
         self.deferred.is_some()
     }
 
+    /// Fail closed before downloading or mutating install state if a concurrent
+    /// on-disk edit made `package.json` invalid JSON.
+    pub(super) fn validate_deferred_disk_manifest(&self) -> Result<(), LpmError> {
+        let Some(deferred) = self.deferred.as_ref() else {
+            return Ok(());
+        };
+        let current_fp = crate::manifest_tx::PathFingerprint::from_path(&self.pkg_json_path)
+            .map_err(LpmError::Io)?;
+        if current_fp == crate::manifest_tx::PathFingerprint::File(deferred.original_fingerprint) {
+            return Ok(());
+        }
+        let current_content = read_manifest_text(&self.pkg_json_path)?;
+        let current_doc: serde_json::Value = serde_json::from_str(lpm_common::strip_utf8_bom_str(
+            &current_content,
+        ))
+        .map_err(|e| {
+            LpmError::PackageJson(format!(
+                "{} changed on disk during install and is no longer valid JSON: {e}",
+                self.pkg_json_path.display()
+            ))
+        })?;
+        if !current_doc.is_object() {
+            return Err(LpmError::PackageJson(format!(
+                "{} root must be a JSON object",
+                self.pkg_json_path.display()
+            )));
+        }
+        Ok(())
+    }
+
     pub(super) fn has_unpublished_changes(&self) -> bool {
         self.deferred.as_ref().is_some_and(|buf| buf.doc_mutated)
     }
@@ -396,6 +426,59 @@ fn ensure_dep_section_object(doc: &mut serde_json::Value, dep_key: &str) -> Resu
             "package.json `{dep_key}` must be a JSON object"
         ))),
     }
+}
+
+/// Insert `(name, value)` into `doc[dep_key]`, keeping the existing key
+/// position when updating an existing entry, inserting in sorted order when
+/// the group is already sorted alphabetically, and appending otherwise.
+fn insert_dependency_preserving_order(
+    doc: &mut serde_json::Value,
+    dep_key: &str,
+    name: &str,
+    value: serde_json::Value,
+) -> Result<(), LpmError> {
+    ensure_dep_section_object(doc, dep_key)?;
+    let map = doc
+        .get_mut(dep_key)
+        .and_then(serde_json::Value::as_object_mut)
+        .ok_or_else(|| {
+            LpmError::PackageJson(format!("package.json `{dep_key}` must be a JSON object"))
+        })?;
+    if map.contains_key(name) {
+        map.insert(name.to_string(), value);
+        return Ok(());
+    }
+    let already_sorted = {
+        let mut prev: Option<&str> = None;
+        let mut sorted = true;
+        for key in map.keys() {
+            if let Some(p) = prev
+                && p > key.as_str()
+            {
+                sorted = false;
+                break;
+            }
+            prev = Some(key.as_str());
+        }
+        sorted
+    };
+    if !already_sorted {
+        map.insert(name.to_string(), value);
+        return Ok(());
+    }
+    let existing = std::mem::take(map);
+    let mut inserted = false;
+    for (k, v) in existing {
+        if !inserted && k.as_str() > name {
+            map.insert(name.to_string(), value.clone());
+            inserted = true;
+        }
+        map.insert(k, v);
+    }
+    if !inserted {
+        map.insert(name.to_string(), value);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -568,8 +651,12 @@ fn stage_packages_with_catalog_policy_mode(
         };
 
         if let Some(literal) = explicit_literal {
-            ensure_dep_section_object(&mut doc, dep_key)?;
-            doc[dep_key][&name] = serde_json::Value::String(literal);
+            insert_dependency_preserving_order(
+                &mut doc,
+                dep_key,
+                &name,
+                serde_json::Value::String(literal),
+            )?;
             doc_mutated = true;
             entries.push(StagedEntry {
                 name,
@@ -581,8 +668,12 @@ fn stage_packages_with_catalog_policy_mode(
         }
 
         if let UserSaveIntent::DistTag(tag) = &intent {
-            ensure_dep_section_object(&mut doc, dep_key)?;
-            doc[dep_key][&name] = serde_json::Value::String(tag.clone());
+            insert_dependency_preserving_order(
+                &mut doc,
+                dep_key,
+                &name,
+                serde_json::Value::String(tag.clone()),
+            )?;
             doc_mutated = true;
             entries.push(StagedEntry {
                 name,
@@ -623,8 +714,12 @@ fn stage_packages_with_catalog_policy_mode(
             && (!force_rewrite || preserve_source)
         {
             if existing_spec_in_target.as_deref() != Some(kept_spec) {
-                ensure_dep_section_object(&mut doc, dep_key)?;
-                doc[dep_key][&name] = serde_json::Value::String(kept_spec.to_string());
+                insert_dependency_preserving_order(
+                    &mut doc,
+                    dep_key,
+                    &name,
+                    serde_json::Value::String(kept_spec.to_string()),
+                )?;
                 doc_mutated = true;
             }
             entries.push(StagedEntry {
@@ -653,8 +748,12 @@ fn stage_packages_with_catalog_policy_mode(
                 None
             };
         let staged_spec = catalog_stage_range.map_or(bare_placeholder, String::as_str);
-        ensure_dep_section_object(&mut doc, dep_key)?;
-        doc[dep_key][&name] = serde_json::Value::String(staged_spec.to_string());
+        insert_dependency_preserving_order(
+            &mut doc,
+            dep_key,
+            &name,
+            serde_json::Value::String(staged_spec.to_string()),
+        )?;
         doc_mutated = true;
         entries.push(StagedEntry {
             name,
@@ -687,7 +786,26 @@ fn stage_packages_with_catalog_policy_mode(
     if doc_mutated {
         let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
             .map_err(|e| LpmError::PackageJson(e.to_string()))?;
-        crate::install_recovery::write_manifest(pkg_json_path, &content, updated)?;
+        let staged_placeholders: Vec<crate::install_recovery::StagedPlaceholder> = entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, StagedKind::Placeholder | StagedKind::DistTag))
+            .map(|entry| crate::install_recovery::StagedPlaceholder {
+                section: entry.dep_key.to_string(),
+                name: entry.name.clone(),
+                staged_spec: doc
+                    .get(entry.dep_key)
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|map| map.get(&entry.name))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string),
+            })
+            .collect();
+        crate::install_recovery::write_manifest_with_staged_placeholders(
+            pkg_json_path,
+            &content,
+            updated,
+            &staged_placeholders,
+        )?;
     }
 
     Ok(StagedManifest {
@@ -1228,6 +1346,12 @@ pub fn finalize_packages_in_manifest(
     )
 }
 
+pub(super) struct PreFetchWrittenManifest {
+    pub(super) baseline_doc: Option<serde_json::Value>,
+    pub(super) written_doc: serde_json::Value,
+    pub(super) written_fingerprint: crate::manifest_tx::FileFingerprint,
+}
+
 pub struct AddManifestFinalizer<'a> {
     pub(super) staged: &'a StagedManifest,
     pub(super) save_flags: crate::save_spec::SaveFlags,
@@ -1237,6 +1361,8 @@ pub struct AddManifestFinalizer<'a> {
     pub(super) finalized: &'a std::sync::atomic::AtomicBool,
     pub(super) disk_mutated: Option<&'a std::sync::atomic::AtomicBool>,
     pub(super) manifest_written: Option<&'a std::sync::atomic::AtomicBool>,
+    pub(super) rebased_original: Option<&'a std::sync::Mutex<Option<Vec<u8>>>>,
+    pub(super) pre_fetch_written: Option<PreFetchWrittenManifest>,
 }
 
 impl AddManifestFinalizer<'_> {
@@ -1252,6 +1378,100 @@ impl AddManifestFinalizer<'_> {
         }
         self.mark_disk_mutated();
     }
+
+    pub(super) fn rebase_rollback_snapshot(&self, user_edited_bytes: &[u8]) {
+        if let Some(slot) = self.rebased_original {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(user_edited_bytes.to_vec());
+        }
+    }
+}
+
+pub(super) struct FinalizeManifestResult {
+    pub(super) doc_mutated: bool,
+    pub(super) concurrent_dep_drift: bool,
+    pub(super) warnings: Vec<serde_json::Value>,
+    pub(super) baseline_doc: Option<serde_json::Value>,
+    pub(super) written_doc: Option<serde_json::Value>,
+    pub(super) written_fingerprint: Option<crate::manifest_tx::FileFingerprint>,
+}
+
+fn concurrent_dependency_sections_changed(
+    orig_doc: &serde_json::Value,
+    current_doc: &serde_json::Value,
+    staged_doc: &serde_json::Value,
+    staged_entries: &[StagedEntry],
+) -> bool {
+    let is_intentionally_touched = |section: &str, key: &str| {
+        staged_entries.iter().any(|entry| {
+            if entry.name != key {
+                return false;
+            }
+            if entry.dep_key == section {
+                return true;
+            }
+            // Sibling duplicate removed when moving between dep sections,
+            // only if the user did not concurrently modify that sibling entry.
+            let orig_sibling = orig_doc
+                .get(section)
+                .and_then(serde_json::Value::as_object)
+                .and_then(|m| m.get(key));
+            let cur_sibling = current_doc
+                .get(section)
+                .and_then(serde_json::Value::as_object)
+                .and_then(|m| m.get(key));
+            matches!(
+                section,
+                "dependencies" | "devDependencies" | "optionalDependencies"
+            ) && orig_sibling.is_some()
+                && (cur_sibling == orig_sibling || cur_sibling.is_none())
+                && staged_doc
+                    .get(section)
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|m| m.get(key))
+                    .is_none()
+        })
+    };
+    for section in [
+        "dependencies",
+        "devDependencies",
+        "optionalDependencies",
+        "peerDependencies",
+        "peerDependenciesMeta",
+    ] {
+        let orig_map = orig_doc.get(section).and_then(serde_json::Value::as_object);
+        let cur_map = current_doc
+            .get(section)
+            .and_then(serde_json::Value::as_object);
+        if let Some(orig) = orig_map {
+            for (k, v) in orig {
+                if is_intentionally_touched(section, k) {
+                    continue;
+                }
+                if cur_map.and_then(|m| m.get(k)) != Some(v) {
+                    return true;
+                }
+            }
+        }
+        if let Some(cur) = cur_map {
+            for (k, v) in cur {
+                if is_intentionally_touched(section, k) {
+                    continue;
+                }
+                if orig_map.and_then(|m| m.get(k)) != Some(v) {
+                    return true;
+                }
+            }
+        }
+    }
+    for section in ["bundledDependencies", "bundleDependencies", "overrides"] {
+        if orig_doc.get(section) != current_doc.get(section) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1280,30 +1500,45 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed(
     config: crate::save_spec::SaveConfig,
     catalog_policy: &CatalogSavePolicy,
 ) -> Result<bool, LpmError> {
-    finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
-        staged,
-        resolved_versions,
-        flags,
-        config,
-        catalog_policy,
-        || {},
+    Ok(
+        finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+            staged,
+            resolved_versions,
+            flags,
+            config,
+            catalog_policy,
+            false,
+            |_| {},
+            || {},
+        )?
+        .doc_mutated,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
     staged: &StagedManifest,
     resolved_versions: &HashMap<String, lpm_semver::Version>,
     flags: crate::save_spec::SaveFlags,
     config: crate::save_spec::SaveConfig,
     catalog_policy: &CatalogSavePolicy,
+    json_output: bool,
+    on_rebase: impl FnOnce(&[u8]),
     on_before_write: impl FnOnce(),
-) -> Result<bool, LpmError> {
+) -> Result<FinalizeManifestResult, LpmError> {
     let has_unpublished_deferred = staged.has_unpublished_changes();
     if !has_unpublished_deferred
         && !staged.needs_finalize()
         && !catalog_policy.can_rewrite_manifest()
     {
-        return Ok(false);
+        return Ok(FinalizeManifestResult {
+            doc_mutated: false,
+            concurrent_dep_drift: false,
+            warnings: Vec::new(),
+            baseline_doc: None,
+            written_doc: None,
+            written_fingerprint: None,
+        });
     }
 
     let (content, mut doc, mut doc_mutated, expected_fingerprint) = if let Some(deferred) =
@@ -1448,22 +1683,599 @@ pub(super) fn finalize_packages_in_manifest_with_catalog_policy_changed_with_hoo
             let current_fp = crate::manifest_tx::PathFingerprint::from_path(&staged.pkg_json_path)
                 .map_err(LpmError::Io)?;
             if current_fp != crate::manifest_tx::PathFingerprint::File(expected_fp) {
-                return Err(LpmError::PackageJson(format!(
-                    "{} changed on disk during install; refusing to overwrite concurrent edits",
-                    staged.pkg_json_path.display()
-                )));
+                let current_content = read_manifest_text(&staged.pkg_json_path)?;
+                let mut current_doc: serde_json::Value = serde_json::from_str(
+                    lpm_common::strip_utf8_bom_str(&current_content),
+                )
+                .map_err(|e| {
+                    LpmError::PackageJson(format!(
+                        "{} changed on disk during install and is no longer valid JSON: {e}",
+                        staged.pkg_json_path.display()
+                    ))
+                })?;
+                if !current_doc.is_object() {
+                    return Err(LpmError::PackageJson(format!(
+                        "{} root must be a JSON object",
+                        staged.pkg_json_path.display()
+                    )));
+                }
+                let pre_merge_baseline_doc = current_doc.clone();
+                let orig_doc: serde_json::Value =
+                    serde_json::from_str(lpm_common::strip_utf8_bom_str(&content))
+                        .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+                let mut warnings = Vec::new();
+                let mut concurrent_dep_drift = concurrent_dependency_sections_changed(
+                    &orig_doc,
+                    &current_doc,
+                    &doc,
+                    &staged.entries,
+                );
+                let mut merged_mutated = false;
+                for entry in &staged.entries {
+                    let dep_key = entry.dep_key;
+                    let Some(desired_val) = doc
+                        .get(dep_key)
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|m| m.get(&entry.name))
+                        .cloned()
+                    else {
+                        continue;
+                    };
+                    // Remove sibling duplicates if our staged doc removed them and the
+                    // sibling entry still matches what was originally on disk.
+                    for other_key in ["optionalDependencies", "dependencies", "devDependencies"] {
+                        if other_key == dep_key {
+                            continue;
+                        }
+                        let orig_sibling = orig_doc
+                            .get(other_key)
+                            .and_then(serde_json::Value::as_object)
+                            .and_then(|m| m.get(&entry.name));
+                        let staged_sibling = doc
+                            .get(other_key)
+                            .and_then(serde_json::Value::as_object)
+                            .and_then(|m| m.get(&entry.name));
+                        if orig_sibling.is_some()
+                            && staged_sibling.is_none()
+                            && let Some(cur_map) = current_doc
+                                .get_mut(other_key)
+                                .and_then(serde_json::Value::as_object_mut)
+                            && cur_map.get(&entry.name) == orig_sibling
+                        {
+                            cur_map.shift_remove(&entry.name);
+                            merged_mutated = true;
+                            if cur_map.is_empty()
+                                && let Some(root) = current_doc.as_object_mut()
+                            {
+                                root.shift_remove(other_key);
+                            }
+                        }
+                    }
+                    let orig_val = orig_doc
+                        .get(dep_key)
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|m| m.get(&entry.name));
+                    let cur_val = current_doc
+                        .get(dep_key)
+                        .and_then(serde_json::Value::as_object)
+                        .and_then(|m| m.get(&entry.name))
+                        .cloned();
+                    match cur_val {
+                        None => {
+                            if orig_val.is_some() {
+                                // The user concurrently removed an existing dependency that
+                                // this command was updating; preserve the deletion instead
+                                // of resurrecting it.
+                                concurrent_dep_drift = true;
+                                let message = format!(
+                                    "{} was edited concurrently for `{}`; keeping your removal",
+                                    staged.pkg_json_path.display(),
+                                    lpm_common::sanitize_terminal_inline(&entry.name),
+                                );
+                                if !json_output {
+                                    output::warn(&message);
+                                }
+                                warnings.push(serde_json::json!({
+                                    "code": "concurrent_manifest_edit",
+                                    "package": entry.name,
+                                    "path": staged.pkg_json_path.display().to_string(),
+                                    "message": message,
+                                }));
+                            } else {
+                                insert_dependency_preserving_order(
+                                    &mut current_doc,
+                                    dep_key,
+                                    &entry.name,
+                                    desired_val,
+                                )?;
+                                merged_mutated = true;
+                            }
+                        }
+                        Some(ref existing)
+                            if Some(existing) == orig_val
+                                || (staged.deferred.is_none()
+                                    && matches!(existing.as_str(), Some("*" | "latest"))) =>
+                        {
+                            if existing != &desired_val {
+                                insert_dependency_preserving_order(
+                                    &mut current_doc,
+                                    dep_key,
+                                    &entry.name,
+                                    desired_val,
+                                )?;
+                                merged_mutated = true;
+                            }
+                        }
+                        Some(ref existing) if existing == &desired_val => {}
+                        Some(_) => {
+                            concurrent_dep_drift = true;
+                            let message = format!(
+                                "{} was edited concurrently for `{}`; keeping your edit",
+                                staged.pkg_json_path.display(),
+                                lpm_common::sanitize_terminal_inline(&entry.name),
+                            );
+                            if !json_output {
+                                output::warn(&message);
+                            }
+                            warnings.push(serde_json::json!({
+                                "code": "concurrent_manifest_edit",
+                                "package": entry.name,
+                                "path": staged.pkg_json_path.display().to_string(),
+                                "message": message,
+                            }));
+                        }
+                    }
+                }
+                if concurrent_dep_drift {
+                    let message = format!(
+                        "{} dependencies changed concurrently during install; your edits were preserved. Run `lpm install` to reconcile `lpm.lock` and `node_modules`.",
+                        staged.pkg_json_path.display(),
+                    );
+                    if !json_output {
+                        output::warn(&message);
+                    }
+                    warnings.push(serde_json::json!({
+                        "code": "concurrent_manifest_edit",
+                        "path": staged.pkg_json_path.display().to_string(),
+                        "message": message,
+                    }));
+                }
+                let mut written_fingerprint = None;
+                let mut written_doc = None;
+                let mut baseline_doc = None;
+                if merged_mutated {
+                    let updated = lpm_common::json_edit::format_json_like_original(
+                        &current_content,
+                        &current_doc,
+                    )
+                    .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+                    written_fingerprint = Some(crate::manifest_tx::FileFingerprint::from_bytes(
+                        updated.as_bytes(),
+                    ));
+                    written_doc = Some(current_doc);
+                    baseline_doc = Some(pre_merge_baseline_doc);
+                    crate::install_recovery::write_manifest_with_verified_hook(
+                        &staged.pkg_json_path,
+                        &current_content,
+                        updated,
+                        || {
+                            on_rebase(current_content.as_bytes());
+                            on_before_write();
+                        },
+                    )?;
+                }
+                return Ok(FinalizeManifestResult {
+                    doc_mutated: merged_mutated,
+                    concurrent_dep_drift,
+                    warnings,
+                    baseline_doc,
+                    written_doc,
+                    written_fingerprint,
+                });
             }
         }
         let updated = lpm_common::json_edit::format_json_like_original(&content, &doc)
             .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+        let written_fingerprint = Some(crate::manifest_tx::FileFingerprint::from_bytes(
+            updated.as_bytes(),
+        ));
         crate::install_recovery::write_manifest_with_verified_hook(
             &staged.pkg_json_path,
             &content,
             updated,
             on_before_write,
         )?;
+        return Ok(FinalizeManifestResult {
+            doc_mutated,
+            concurrent_dep_drift: false,
+            warnings: Vec::new(),
+            baseline_doc: None,
+            written_doc: Some(doc),
+            written_fingerprint,
+        });
     }
-    Ok(doc_mutated)
+    Ok(FinalizeManifestResult {
+        doc_mutated,
+        concurrent_dep_drift: false,
+        warnings: Vec::new(),
+        baseline_doc: None,
+        written_doc: None,
+        written_fingerprint: None,
+    })
+}
+
+/// Compute the rollback baseline for a concurrently edited manifest: start from
+/// the user's on-disk document and revert only the dependency entries that this
+/// install staged/published back to their pre-install values (including moved
+/// sibling entries), while preserving all concurrent user edits.
+fn rollback_baseline_for_concurrent_edit(
+    current_content: &str,
+    current_doc: &serde_json::Value,
+    orig_doc: &serde_json::Value,
+    pre_fetch_written_doc: &serde_json::Value,
+    staged_entries: &[StagedEntry],
+) -> Result<String, LpmError> {
+    let mut baseline_doc = current_doc.clone();
+    for entry in staged_entries {
+        let dep_key = entry.dep_key;
+        let orig_val = orig_doc
+            .get(dep_key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|m| m.get(&entry.name));
+        let written_val = pre_fetch_written_doc
+            .get(dep_key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|m| m.get(&entry.name));
+        let cur_val = baseline_doc
+            .get(dep_key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|m| m.get(&entry.name))
+            .cloned();
+        let primary_matches_written = written_val.is_some() && cur_val.as_ref() == written_val;
+        if primary_matches_written && written_val != orig_val {
+            match orig_val {
+                Some(orig) => {
+                    insert_dependency_preserving_order(
+                        &mut baseline_doc,
+                        dep_key,
+                        &entry.name,
+                        orig.clone(),
+                    )?;
+                }
+                None => {
+                    let orig_had_section = orig_doc.get(dep_key).is_some();
+                    if let Some(map) = baseline_doc
+                        .get_mut(dep_key)
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        map.shift_remove(&entry.name);
+                        if map.is_empty()
+                            && !orig_had_section
+                            && let Some(root) = baseline_doc.as_object_mut()
+                        {
+                            root.shift_remove(dep_key);
+                        }
+                    }
+                }
+            }
+        }
+        if primary_matches_written {
+            for other_key in ["optionalDependencies", "dependencies", "devDependencies"] {
+                if other_key == dep_key {
+                    continue;
+                }
+                let orig_sibling = orig_doc
+                    .get(other_key)
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|m| m.get(&entry.name));
+                let written_sibling = pre_fetch_written_doc
+                    .get(other_key)
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|m| m.get(&entry.name));
+                let cur_sibling = baseline_doc
+                    .get(other_key)
+                    .and_then(serde_json::Value::as_object)
+                    .and_then(|m| m.get(&entry.name));
+                if let Some(orig) = orig_sibling
+                    && written_sibling.is_none()
+                    && cur_sibling.is_none()
+                {
+                    insert_dependency_preserving_order(
+                        &mut baseline_doc,
+                        other_key,
+                        &entry.name,
+                        orig.clone(),
+                    )?;
+                }
+            }
+        }
+    }
+    lpm_common::json_edit::format_json_like_original(current_content, &baseline_doc)
+        .map_err(|e| LpmError::PackageJson(e.to_string()))
+}
+
+/// Best-effort failure/cancellation reconciliation for a manifest written at
+/// pre-fetch finalization: if the user edited `package.json` while fetches were
+/// running and the install then failed or was cancelled, rebase the recovery
+/// record and rollback snapshot to the user's edited document with only this
+/// install's staged entries reverted so rollback preserves user edits and does
+/// not leave a conflicting pending recovery journal behind.
+pub(super) fn reconcile_post_fetch_concurrent_manifest_edit_on_failure(
+    staged: &StagedManifest,
+    pre_fetch: &PreFetchWrittenManifest,
+    on_rebase: impl FnOnce(&[u8]),
+) {
+    let Ok(current_fp) = crate::manifest_tx::PathFingerprint::from_path(&staged.pkg_json_path)
+    else {
+        return;
+    };
+    if current_fp == crate::manifest_tx::PathFingerprint::File(pre_fetch.written_fingerprint) {
+        return;
+    }
+    let Ok(current_content) = read_manifest_text(&staged.pkg_json_path) else {
+        return;
+    };
+    let Ok(current_doc) =
+        serde_json::from_str::<serde_json::Value>(lpm_common::strip_utf8_bom_str(&current_content))
+    else {
+        return;
+    };
+    if !current_doc.is_object() {
+        return;
+    }
+    let orig_doc: serde_json::Value = if let Some(baseline) = pre_fetch.baseline_doc.as_ref() {
+        baseline.clone()
+    } else if let Some(deferred) = staged.deferred.as_ref() {
+        let Ok(doc) =
+            serde_json::from_str(lpm_common::strip_utf8_bom_str(&deferred.original_content))
+        else {
+            return;
+        };
+        doc
+    } else {
+        return;
+    };
+    let Ok(rollback_baseline) = rollback_baseline_for_concurrent_edit(
+        &current_content,
+        &current_doc,
+        &orig_doc,
+        &pre_fetch.written_doc,
+        &staged.entries,
+    ) else {
+        return;
+    };
+    let _ = crate::install_recovery::write_manifest_merging_concurrent_edit(
+        &staged.pkg_json_path,
+        &current_content,
+        &rollback_baseline,
+        None,
+        || on_rebase(rollback_baseline.as_bytes()),
+    );
+}
+
+/// After downloads complete, detect whether the user edited `package.json` on
+/// disk while fetches were running after pre-fetch finalization wrote it.
+/// If unchanged, returns immediately with zero work. If edited, merges the
+/// finalized `staged.entries` into the user's on-disk document while preserving
+/// their edits and rebasing recovery/rollback snapshots to their edited bytes.
+pub(super) fn reconcile_post_fetch_concurrent_manifest_edit(
+    staged: &StagedManifest,
+    pre_fetch: &PreFetchWrittenManifest,
+    json_output: bool,
+    on_rebase: impl FnOnce(&[u8]),
+) -> Result<FinalizeManifestResult, LpmError> {
+    let pre_fetch_written_doc = &pre_fetch.written_doc;
+    let pre_fetch_written_fingerprint = pre_fetch.written_fingerprint;
+    let current_fp = crate::manifest_tx::PathFingerprint::from_path(&staged.pkg_json_path)
+        .map_err(LpmError::Io)?;
+    if current_fp == crate::manifest_tx::PathFingerprint::File(pre_fetch_written_fingerprint) {
+        return Ok(FinalizeManifestResult {
+            doc_mutated: false,
+            concurrent_dep_drift: false,
+            warnings: Vec::new(),
+            baseline_doc: None,
+            written_doc: None,
+            written_fingerprint: Some(pre_fetch_written_fingerprint),
+        });
+    }
+    let current_content = read_manifest_text(&staged.pkg_json_path)?;
+    let mut current_doc: serde_json::Value =
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&current_content)).map_err(|e| {
+            LpmError::PackageJson(format!(
+                "{} changed on disk during install and is no longer valid JSON: {e}",
+                staged.pkg_json_path.display()
+            ))
+        })?;
+    if !current_doc.is_object() {
+        return Err(LpmError::PackageJson(format!(
+            "{} root must be a JSON object",
+            staged.pkg_json_path.display()
+        )));
+    }
+    let orig_doc: serde_json::Value = if let Some(baseline) = pre_fetch.baseline_doc.as_ref() {
+        baseline.clone()
+    } else if let Some(deferred) = staged.deferred.as_ref() {
+        serde_json::from_str(lpm_common::strip_utf8_bom_str(&deferred.original_content))
+            .map_err(|e| LpmError::PackageJson(e.to_string()))?
+    } else {
+        pre_fetch_written_doc.clone()
+    };
+    let mut warnings = Vec::new();
+    let mut concurrent_dep_drift = concurrent_dependency_sections_changed(
+        &orig_doc,
+        &current_doc,
+        pre_fetch_written_doc,
+        &staged.entries,
+    );
+    let pre_merge_current_doc = current_doc.clone();
+    let mut merged_mutated = false;
+    for entry in &staged.entries {
+        let dep_key = entry.dep_key;
+        let Some(desired_val) = pre_fetch_written_doc
+            .get(dep_key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|m| m.get(&entry.name))
+            .cloned()
+        else {
+            continue;
+        };
+        for other_key in ["optionalDependencies", "dependencies", "devDependencies"] {
+            if other_key == dep_key {
+                continue;
+            }
+            let orig_sibling = orig_doc
+                .get(other_key)
+                .and_then(serde_json::Value::as_object)
+                .and_then(|m| m.get(&entry.name));
+            let staged_sibling = pre_fetch_written_doc
+                .get(other_key)
+                .and_then(serde_json::Value::as_object)
+                .and_then(|m| m.get(&entry.name));
+            if orig_sibling.is_some()
+                && staged_sibling.is_none()
+                && let Some(cur_map) = current_doc
+                    .get_mut(other_key)
+                    .and_then(serde_json::Value::as_object_mut)
+                && cur_map.get(&entry.name) == orig_sibling
+            {
+                cur_map.shift_remove(&entry.name);
+                merged_mutated = true;
+                if cur_map.is_empty()
+                    && let Some(root) = current_doc.as_object_mut()
+                {
+                    root.shift_remove(other_key);
+                }
+            }
+        }
+        let orig_val = orig_doc
+            .get(dep_key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|m| m.get(&entry.name));
+        let cur_val = current_doc
+            .get(dep_key)
+            .and_then(serde_json::Value::as_object)
+            .and_then(|m| m.get(&entry.name))
+            .cloned();
+        match cur_val {
+            None => {
+                if orig_val.is_some() {
+                    concurrent_dep_drift = true;
+                    let message = format!(
+                        "{} was edited concurrently for `{}`; keeping your removal",
+                        staged.pkg_json_path.display(),
+                        lpm_common::sanitize_terminal_inline(&entry.name),
+                    );
+                    if !json_output {
+                        output::warn(&message);
+                    }
+                    warnings.push(serde_json::json!({
+                        "code": "concurrent_manifest_edit",
+                        "package": entry.name,
+                        "path": staged.pkg_json_path.display().to_string(),
+                        "message": message,
+                    }));
+                } else {
+                    insert_dependency_preserving_order(
+                        &mut current_doc,
+                        dep_key,
+                        &entry.name,
+                        desired_val,
+                    )?;
+                    merged_mutated = true;
+                }
+            }
+            Some(ref existing) if Some(existing) == orig_val => {
+                if existing != &desired_val {
+                    insert_dependency_preserving_order(
+                        &mut current_doc,
+                        dep_key,
+                        &entry.name,
+                        desired_val,
+                    )?;
+                    merged_mutated = true;
+                }
+            }
+            Some(ref existing) if existing == &desired_val => {}
+            Some(_) => {
+                concurrent_dep_drift = true;
+                let message = format!(
+                    "{} was edited concurrently for `{}`; keeping your edit",
+                    staged.pkg_json_path.display(),
+                    lpm_common::sanitize_terminal_inline(&entry.name),
+                );
+                if !json_output {
+                    output::warn(&message);
+                }
+                warnings.push(serde_json::json!({
+                    "code": "concurrent_manifest_edit",
+                    "package": entry.name,
+                    "path": staged.pkg_json_path.display().to_string(),
+                    "message": message,
+                }));
+            }
+        }
+    }
+    if concurrent_dep_drift {
+        let message = format!(
+            "{} dependencies changed concurrently during install; your edits were preserved. Run `lpm install` to reconcile `lpm.lock` and `node_modules`.",
+            staged.pkg_json_path.display(),
+        );
+        if !json_output {
+            output::warn(&message);
+        }
+        warnings.push(serde_json::json!({
+            "code": "concurrent_manifest_edit",
+            "path": staged.pkg_json_path.display().to_string(),
+            "message": message,
+        }));
+    }
+    let rollback_baseline = rollback_baseline_for_concurrent_edit(
+        &current_content,
+        &pre_merge_current_doc,
+        &orig_doc,
+        pre_fetch_written_doc,
+        &staged.entries,
+    )?;
+    let (written_fingerprint, written_doc) = if merged_mutated {
+        let updated =
+            lpm_common::json_edit::format_json_like_original(&current_content, &current_doc)
+                .map_err(|e| LpmError::PackageJson(e.to_string()))?;
+        let fp = Some(crate::manifest_tx::FileFingerprint::from_bytes(
+            updated.as_bytes(),
+        ));
+        crate::install_recovery::write_manifest_merging_concurrent_edit(
+            &staged.pkg_json_path,
+            &current_content,
+            &rollback_baseline,
+            Some(updated.as_bytes()),
+            || on_rebase(rollback_baseline.as_bytes()),
+        )?;
+        (fp, Some(current_doc))
+    } else {
+        // User kept the exact finalized entries alongside their other edits:
+        // update the recovery baseline in place without rewriting package.json.
+        crate::install_recovery::write_manifest_merging_concurrent_edit(
+            &staged.pkg_json_path,
+            &current_content,
+            &rollback_baseline,
+            None,
+            || on_rebase(rollback_baseline.as_bytes()),
+        )?;
+        (
+            Some(crate::manifest_tx::FileFingerprint::from_bytes(
+                current_content.as_bytes(),
+            )),
+            Some(current_doc),
+        )
+    };
+    Ok(FinalizeManifestResult {
+        doc_mutated: merged_mutated,
+        concurrent_dep_drift,
+        warnings,
+        baseline_doc: None,
+        written_doc,
+        written_fingerprint,
+    })
 }
 
 pub(super) fn catalog_range_matches_resolved(
@@ -2539,8 +3351,14 @@ pub fn run_add_packages<'fut>(
                     )?;
                     let disk_mutated = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let manifest_written = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let rebased_original: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+                        Arc::new(std::sync::Mutex::new(None));
                     tx.arm_invalidation_flag(Arc::clone(&disk_mutated));
-                    tx.defer_restore_until_written(&pkg_json_path, Arc::clone(&manifest_written))?;
+                    tx.defer_restore_until_written_with_rebase(
+                        &pkg_json_path,
+                        Arc::clone(&manifest_written),
+                        Arc::clone(&rebased_original),
+                    )?;
                     maybe_test_panic("after-snapshot");
 
                     // 2. Stage the new entries in memory. Resolution validates
@@ -2601,6 +3419,8 @@ pub fn run_add_packages<'fut>(
                             finalized: &finalized_in_pipeline,
                             disk_mutated: Some(disk_mutated.as_ref()),
                             manifest_written: Some(manifest_written.as_ref()),
+                            rebased_original: Some(rebased_original.as_ref()),
+                            pre_fetch_written: None,
                         });
                     let lpm_root = lpm_common::LpmRoot::from_env()?;
                     let installed = run_with_options_with_discovery_bypasses(
@@ -2644,13 +3464,20 @@ pub fn run_add_packages<'fut>(
                     maybe_test_panic("after-install");
 
                     if !finalized_in_pipeline.load(std::sync::atomic::Ordering::Acquire) {
-                        let doc_mutated =
+                        let finalized =
                             finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
                                 &staged,
                                 &direct_versions,
                                 save_flags,
                                 save_config,
                                 &catalog_policy,
+                                json_output,
+                                |bytes| {
+                                    *rebased_original
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                        Some(bytes.to_vec());
+                                },
                                 || {
                                     manifest_written
                                         .store(true, std::sync::atomic::Ordering::Release);
@@ -2672,10 +3499,17 @@ pub fn run_add_packages<'fut>(
                                 disk_mutated.store(true, std::sync::atomic::Ordering::Release);
                             },
                         )?;
-                        if doc_mutated || cleaned {
+                        for warning in finalized.warnings {
+                            super::report_capture::push_structured_warning(warning);
+                        }
+                        if finalized.doc_mutated || cleaned {
                             disk_mutated.store(true, std::sync::atomic::Ordering::Release);
                         }
-                        reconcile_finalized_add_install_state(project_dir)?;
+                        if finalized.concurrent_dep_drift {
+                            let _ = std::fs::remove_file(&install_hash_path);
+                        } else {
+                            reconcile_finalized_add_install_state(project_dir)?;
+                        }
                     } else {
                         maybe_test_panic("after-finalize");
                     }
@@ -3170,12 +4004,21 @@ pub fn run_install_filtered_add<'fut>(
                 (0..targets.member_manifests.len())
                     .map(|_| Arc::new(std::sync::atomic::AtomicBool::new(false)))
                     .collect();
-            for (manifest_path, written_flag) in targets
+            let member_rebased_originals: Vec<Arc<std::sync::Mutex<Option<Vec<u8>>>>> =
+                (0..targets.member_manifests.len())
+                    .map(|_| Arc::new(std::sync::Mutex::new(None)))
+                    .collect();
+            for ((manifest_path, written_flag), rebased_slot) in targets
                 .member_manifests
                 .iter()
                 .zip(manifest_written_flags.iter())
+                .zip(member_rebased_originals.iter())
             {
-                tx.defer_restore_until_written(manifest_path, Arc::clone(written_flag))?;
+                tx.defer_restore_until_written_with_rebase(
+                    manifest_path,
+                    Arc::clone(written_flag),
+                    Arc::clone(rebased_slot),
+                )?;
             }
             let separate_root_written_flag = if root_target_index.is_none() {
                 let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3379,6 +4222,7 @@ pub fn run_install_filtered_add<'fut>(
                         let finalized = Arc::clone(&finalized_flags[idx]);
                         let disk_mutated_shared = Arc::clone(&disk_mutated);
                         let manifest_written_shared = Arc::clone(&manifest_written_flags[idx]);
+                        let member_rebased_shared = Arc::clone(&member_rebased_originals[idx]);
                         let target_paths_shared = Arc::clone(&target_paths_arc);
                         let route_table_cloned = route_table.clone();
                         let catalog_policy_shared = Arc::clone(&catalog_policy_arc);
@@ -3412,6 +4256,8 @@ pub fn run_install_filtered_add<'fut>(
                                     finalized: finalized.as_ref(),
                                     disk_mutated: Some(disk_mutated_shared.as_ref()),
                                     manifest_written: Some(manifest_written_shared.as_ref()),
+                                    rebased_original: Some(member_rebased_shared.as_ref()),
+                                    pre_fetch_written: None,
                                 });
                             let install = run_with_options_with_lpm_root(
                                 &member_client,
@@ -3638,6 +4484,8 @@ pub fn run_install_filtered_add<'fut>(
                             finalized: finalized_flags[idx].as_ref(),
                             disk_mutated: Some(disk_mutated.as_ref()),
                             manifest_written: Some(manifest_written_flags[idx].as_ref()),
+                            rebased_original: Some(member_rebased_originals[idx].as_ref()),
+                            pre_fetch_written: None,
                         });
                     let single_member_bypasses = (staged_manifests.len() == 1)
                         .then(|| discovery_firewall_bypasses.take())
@@ -3713,22 +4561,34 @@ pub fn run_install_filtered_add<'fut>(
                 }
             }
             let mut finalized_after_pipeline = vec![false; staged_manifests.len()];
+            let mut concurrent_dep_drift_members = vec![false; staged_manifests.len()];
             for (idx, staged) in staged_manifests.iter().enumerate() {
                 if !finalized_flags[idx].load(std::sync::atomic::Ordering::Acquire) {
-                    let doc_mutated =
+                    let finalized =
                         finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
                             staged,
                             &member_direct_versions[idx],
                             save_flags,
                             save_config,
                             &catalog_policy,
+                            json_output,
+                            |bytes| {
+                                *member_rebased_originals[idx]
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                    Some(bytes.to_vec());
+                            },
                             || {
                                 manifest_written_flags[idx]
                                     .store(true, std::sync::atomic::Ordering::Release);
                                 disk_mutated.store(true, std::sync::atomic::Ordering::Release);
                             },
                         )?;
-                    finalized_after_pipeline[idx] = doc_mutated;
+                    for warning in finalized.warnings {
+                        super::report_capture::push_structured_warning(warning);
+                    }
+                    finalized_after_pipeline[idx] = finalized.doc_mutated;
+                    concurrent_dep_drift_members[idx] = finalized.concurrent_dep_drift;
                 }
             }
 
@@ -3801,7 +4661,9 @@ pub fn run_install_filtered_add<'fut>(
                 disk_mutated.store(true, std::sync::atomic::Ordering::Release);
             }
             for (idx, install_root) in member_install_roots.iter().enumerate() {
-                if catalogs_cleaned
+                if concurrent_dep_drift_members[idx] {
+                    let _ = std::fs::remove_file(install_root.join(".lpm").join("install-hash"));
+                } else if catalogs_cleaned
                     || !finalized_flags[idx].load(std::sync::atomic::Ordering::Acquire)
                 {
                     reconcile_finalized_add_install_state(install_root)?;

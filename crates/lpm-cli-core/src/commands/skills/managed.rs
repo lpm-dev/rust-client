@@ -3375,6 +3375,7 @@ pub(crate) fn warning_detail(error: &LpmError) -> String {
         | LpmError::Tunnel(message)
         | LpmError::Proxy(message)
         | LpmError::Store(message)
+        | LpmError::StoreObjectIdentityUnverified(message)
         | LpmError::ProjectFile(message)
         | LpmError::ProjectLayout(message)
         | LpmError::Task(message)

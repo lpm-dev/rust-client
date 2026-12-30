@@ -20,6 +20,44 @@ enum VersionOperation {
     },
 }
 
+pub(crate) fn abort(project_dir: &Path, json_output: bool) -> Result<(), LpmError> {
+    let project = PublishSource::open(project_dir)?;
+    let project_dir = project.project_dir();
+    let (root, _allowed_manifests) = version_transaction_scope(&project)?;
+    let transaction_root = root.project_dir();
+    let lock_directory = lpm_common::ProjectLockDirectory::open_or_create(
+        &root.try_clone_directory()?,
+        transaction_root,
+    )?;
+    let scope = release_plan::VersionTransactionScope::new(
+        transaction_root,
+        root.try_clone_directory()?,
+        &lock_directory,
+        project_dir,
+        project.try_clone_directory()?,
+    )?;
+    let aborted = lpm_common::with_project_exclusive_lock(
+        lock_directory,
+        lpm_common::ProjectLockKind::Install,
+        || {
+            scope.validate()?;
+            scope.abort_pending()
+        },
+    )?;
+    if json_output {
+        let json = serde_json::json!({
+            "success": true,
+            "aborted": aborted,
+        });
+        println!("{}", output::format_json_answer(&json)?);
+    } else if aborted {
+        install_ui::done("Cleared pending version transaction journal (current files kept)");
+    } else {
+        install_ui::done("No pending version transaction to abort");
+    }
+    Ok(())
+}
+
 pub(crate) fn run(
     project_dir: &Path,
     bump: &VersionBump,
@@ -48,6 +86,12 @@ pub(crate) fn run(
     )?;
     let operation = || {
         scope.validate()?;
+        if !dry_run {
+            lpm_cli_install::install_recovery::recover_pending_sync(
+                transaction_root,
+                root.try_clone_directory()?,
+            )?;
+        }
         ensure_version_transaction_scope_unchanged(&project, transaction_root, &allowed_manifests)?;
         if dry_run {
             scope.ensure_no_pending()?;
@@ -75,6 +119,8 @@ pub(crate) fn run(
         }
 
         if !dry_run {
+            let cancel_guard =
+                lpm_common::termination::InterruptCancelGuard::enter().map_err(LpmError::Io)?;
             if git_tag_version {
                 let old_head = git_stdout(project_dir, ["rev-parse", "--verify", "HEAD^{commit}"])?;
                 let manifest = planned.first().ok_or_else(|| {
@@ -95,11 +141,20 @@ pub(crate) fn run(
                             &old_head,
                             &tag,
                             &commit_message,
+                            Some(cancel_guard.flag()),
                         )
                     },
                 )?;
             } else {
-                scope.write(&planned, transaction_operation.clone(), None, || Ok(()))?;
+                scope.write(&planned, transaction_operation.clone(), None, || {
+                    if cancel_guard
+                        .flag()
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        return Err(LpmError::ExitCode(130));
+                    }
+                    Ok(())
+                })?;
             }
         }
 

@@ -1740,6 +1740,20 @@ pub fn with_project_exclusive_lock<R>(
     body()
 }
 
+/// Non-blocking variant of [`with_project_exclusive_lock`]: returns `Ok(None)`
+/// immediately if another process already holds the lock.
+pub fn try_with_project_exclusive_lock<R>(
+    lock_directory: ProjectLockDirectory,
+    kind: ProjectLockKind,
+    body: impl FnOnce() -> Result<R, LpmError>,
+) -> Result<Option<R>, LpmError> {
+    let source = CapabilityLockFileSource::new(lock_directory, kind);
+    let Some(_handle) = try_acquire_exclusive_from_source(&source)? else {
+        return Ok(None);
+    };
+    body().map(Some)
+}
+
 /// Async variant of [`with_shared_lock`]. The lock acquisition runs on
 /// a thread of its own so a contended lock blocks neither the tokio reactor
 /// nor a blocking-pool thread. The acquired handle is held across `body`'s

@@ -229,12 +229,24 @@ async fn package_extensions_conflicting_dependency_range_fails_closed_with_overr
         .expect("failed to run lpm install");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !output.status.success(),
-        "conflicting packageExtensions range must fail closed"
+        output.status.success(),
+        "overlapping packageExtensions range must skip additively with a warning, got:\nstdout: {}\nstderr: {stderr}",
+        String::from_utf8_lossy(&output.stdout),
     );
     assert!(
         stderr.contains("lpm.overrides"),
-        "conflict error must direct user to lpm.overrides, got:\n{stderr}"
+        "conflict warning must direct user to lpm.overrides, got:\n{stderr}"
+    );
+    let lockfile =
+        lpm_lockfile::Lockfile::read_from_file(&project.path().join("lpm.lock")).unwrap();
+    let helper = lockfile
+        .packages
+        .iter()
+        .find(|p| p.name == "helper-pkg")
+        .expect("helper-pkg locked");
+    assert_eq!(
+        helper.version, "1.0.0",
+        "published dependency range must remain intact when overlapping packageExtensions is skipped"
     );
 }
 

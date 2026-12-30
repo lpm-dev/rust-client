@@ -403,6 +403,13 @@ impl<'w> WorkspaceLinkGraph<'w> {
                     .lpm
                     .as_ref()
                     .and_then(|lpm| lpm.auto_install_peers)
+                    .or_else(|| {
+                        self.workspace
+                            .root_package
+                            .lpm
+                            .as_ref()
+                            .and_then(|lpm| lpm.auto_install_peers)
+                    })
                     .or(context.global_auto_install_peers)
                     .unwrap_or(true);
                 peers_hold = recorded.auto_install_peers == Some(auto_install_peers)
@@ -1157,7 +1164,11 @@ fn validate_frozen_project_install(
         &package,
         workspace,
         &lockfile,
-        super::setup::resolve_auto_install_peers(&package, &global_config),
+        super::setup::resolve_auto_install_peers_with_workspace_root(
+            &package,
+            workspace.map(|ws| &ws.root_package),
+            &global_config,
+        ),
         resolution_mode,
         force,
     )

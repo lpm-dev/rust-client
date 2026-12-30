@@ -129,6 +129,15 @@ pub trait InstallHost: Send + Sync {
 
     fn ensure_no_pending_release_transaction(&self, workspace_root: &Path) -> Result<(), LpmError>;
 
+    fn ensure_no_pending_release_transaction_for_install(
+        &self,
+        workspace_root: &Path,
+        holds_install_lock: bool,
+    ) -> Result<(), LpmError> {
+        let _ = holds_install_lock;
+        self.ensure_no_pending_release_transaction(workspace_root)
+    }
+
     fn skills_ready_for_sync_noop(
         &self,
         project_dir: &Path,

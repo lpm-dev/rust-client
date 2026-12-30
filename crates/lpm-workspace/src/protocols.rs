@@ -120,13 +120,11 @@ pub fn resolve_workspace_protocol(
 ) -> Result<Vec<(String, String, String)>, String> {
     let mut resolved = Vec::new();
 
-    // Build member name → version mapping (including workspace root), tracking ambiguous duplicates.
+    // Build member name -> version mapping. Non-root workspace members take
+    // precedence over a same-named workspace root, while duplicate names among
+    // non-root members remain ambiguous.
     let mut member_versions: HashMap<&str, &str> = HashMap::new();
     let mut duplicate_names: HashSet<&str> = HashSet::new();
-    if let Some(root_name) = workspace.root_package.name.as_deref() {
-        let root_version = workspace.root_package.workspace_version();
-        member_versions.insert(root_name, root_version);
-    }
     for member in &workspace.members {
         let Some(name) = member.package.name.as_deref() else {
             continue;
@@ -135,6 +133,12 @@ pub fn resolve_workspace_protocol(
         if member_versions.insert(name, version).is_some() {
             duplicate_names.insert(name);
         }
+    }
+    if let Some(root_name) = workspace.root_package.name.as_deref()
+        && !member_versions.contains_key(root_name)
+    {
+        let root_version = workspace.root_package.workspace_version();
+        member_versions.insert(root_name, root_version);
     }
 
     for (name, range) in deps.iter_mut() {

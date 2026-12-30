@@ -1639,6 +1639,39 @@ pub(in crate::install) async fn run_online_resolution_phase(
                                 output::warn(&message);
                             }
                         }
+                        if resolver_policy.has_package_extensions() {
+                            let mut seen_ext_warnings = HashSet::new();
+                            for resolved_pkg in &resolve_result.packages {
+                                let pkg_name = resolved_pkg.package.canonical_name();
+                                let canonical_key =
+                                    lpm_resolver::CanonicalKey::from_dep_name(&pkg_name);
+                                let Some(info) = resolve_result.cache.get(&canonical_key) else {
+                                    continue;
+                                };
+                                let warnings =
+                                    info.package_extension_warnings(&resolved_pkg.version);
+                                if warnings.is_empty() {
+                                    continue;
+                                }
+                                let pkg_ver = resolved_pkg.version.to_string();
+                                for warning in warnings {
+                                    if !seen_ext_warnings.insert(warning.to_owned()) {
+                                        continue;
+                                    }
+                                    super::super::report_capture::push_structured_warning(
+                                        serde_json::json!({
+                                            "code": "package_extension_conflict",
+                                            "package": pkg_name,
+                                            "version": pkg_ver,
+                                            "message": warning,
+                                        }),
+                                    );
+                                    if !json_output {
+                                        output::warn(warning);
+                                    }
+                                }
+                            }
+                        }
                         peer_conflicts = resolve_result.peer_conflicts.clone();
 
                         let platform_skipped = resolve_result.platform_skipped;
@@ -1696,14 +1729,32 @@ pub(in crate::install) async fn run_online_resolution_phase(
                         }
                         let latest = build_latest_versions(&resolve_result.cache);
                         packages.extend(tarball_url_install_pkgs.iter().cloned());
-                        apply_post_resolve_directory_link_fixup_with_overrides(
+                        let mut local_source_peer_warnings = Vec::new();
+                        apply_post_resolve_directory_link_fixup_with_overrides_and_peer_warnings(
                             &mut packages,
                             &non_registry_source_deps,
                             (!override_set.is_empty()).then_some(&override_set),
                             &applied_overrides,
                             (!synthetic_override_roots.is_empty())
                                 .then_some(&synthetic_override_roots),
+                            Some(&mut local_source_peer_warnings),
                         )?;
+                        for warning in local_source_peer_warnings {
+                            if compiled_peer_rules.ignore_missing_matches(&warning.peer) {
+                                continue;
+                            }
+                            let duplicate = peer_warnings.iter().any(|existing| {
+                                existing.package == warning.package
+                                    && existing.version == warning.version
+                                    && existing.peer == warning.peer
+                                    && existing.target == warning.target
+                                    && existing.required_range == warning.required_range
+                                    && existing.resolved_version == warning.resolved_version
+                            });
+                            if !duplicate {
+                                peer_warnings.push(warning);
+                            }
+                        }
                         apply_local_folder_sibling_peer_scope(
                             &mut packages,
                             &non_registry_source_deps,
@@ -1737,13 +1788,42 @@ pub(in crate::install) async fn run_online_resolution_phase(
         };
         packages.extend(v2_workspace_root_pre_resolve.install_pkgs.iter().cloned());
         dedupe_install_packages_by_identity(&mut packages)?;
-        apply_post_resolve_directory_link_fixup_with_overrides(
+        let mut v2_local_peer_warnings = Vec::new();
+        apply_post_resolve_directory_link_fixup_with_overrides_and_peer_warnings(
             &mut packages,
             filtered_v2_source_deps.as_ref().unwrap_or(v2_source_deps),
             (!override_set.is_empty()).then_some(&override_set),
             &applied_overrides,
             (!synthetic_override_roots.is_empty()).then_some(&synthetic_override_roots),
+            Some(&mut v2_local_peer_warnings),
         )?;
+        if !v2_local_peer_warnings.is_empty() {
+            let compiled_peer_rules = match pkg.lpm.as_ref().map(|l| &l.peer_dependency_rules) {
+                Some(r) => {
+                    CompiledPeerRules::compile(&r.ignore_missing, &r.allowed_versions, &r.allow_any)
+                        .map_err(|e| {
+                            LpmError::PackageJson(format!("invalid lpm.peerDependencyRules: {e}"))
+                        })?
+                }
+                None => CompiledPeerRules::default(),
+            };
+            for warning in v2_local_peer_warnings {
+                if compiled_peer_rules.ignore_missing_matches(&warning.peer) {
+                    continue;
+                }
+                let duplicate = peer_warnings.iter().any(|existing| {
+                    existing.package == warning.package
+                        && existing.version == warning.version
+                        && existing.peer == warning.peer
+                        && existing.target == warning.target
+                        && existing.required_range == warning.required_range
+                        && existing.resolved_version == warning.resolved_version
+                });
+                if !duplicate {
+                    peer_warnings.push(warning);
+                }
+            }
+        }
         let v2_cache = v2_resolve_cache.take();
         if !used_lockfile {
             apply_local_folder_sibling_peer_scope(
@@ -1839,6 +1919,16 @@ pub(in crate::install) async fn run_online_resolution_phase(
             production_dependency_names,
         )
         .await?;
+    let root_required_peers: HashSet<&str> = pkg
+        .peer_dependencies
+        .keys()
+        .filter(|name| {
+            !pkg.peer_dependencies_meta
+                .get(name.as_str())
+                .is_some_and(|meta| meta.optional)
+        })
+        .map(String::as_str)
+        .collect();
     let member_links: HashSet<&str> = own_peer_links
         .iter()
         .map(|peer| peer.link_name.as_str())
@@ -1847,6 +1937,7 @@ pub(in crate::install) async fn run_online_resolution_phase(
         &mut packages,
         &mut ambient_peer_installs_for_lockfile,
         &declared_dependencies,
+        &root_required_peers,
         &member_links,
     )?;
     // Copy-on-filter: only clone `packages` for lockfile persistence right
@@ -2183,7 +2274,11 @@ fn top_registry_packages_present_in_store_v2(
     let is_present = |package: &InstallPackage| {
         package.integrity.as_deref().is_some_and(|integrity| {
             let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
-            store_v2.has_object_or_adopted(checked.as_deref().unwrap_or(integrity))
+            store_v2.has_object_or_adopted_for_package(
+                checked.as_deref().unwrap_or(integrity),
+                &package.name,
+                &package.version,
+            )
         })
     };
     if !top[..top_len].iter().flatten().all(|pkg| is_present(pkg)) {
@@ -2394,20 +2489,30 @@ mod tests {
 
     #[test]
     fn online_warm_probe_deduplicates_peer_instances_and_rejects_missing_integrity() {
+        let build_mini_tgz = |name: &str, version: &str| {
+            let manifest = format!(r#"{{"name":"{name}","version":"{version}"}}"#);
+            let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            let mut archive = tar::Builder::new(encoder);
+            let mut header = tar::Header::new_gnu();
+            header.set_size(manifest.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            archive
+                .append_data(&mut header, "package/package.json", manifest.as_bytes())
+                .unwrap();
+            archive.into_inner().unwrap().finish().unwrap()
+        };
         let lpm_dir = tempfile::tempdir().unwrap();
         let lpm_root = lpm_common::LpmRoot::from_dir(lpm_dir.path());
         let store_v2 = lpm_store::v2::Store::from_lpm_root(&lpm_root);
-        let sri_a = lpm_common::integrity::Integrity::from_bytes(
-            lpm_common::integrity::HashAlgorithm::Sha512,
-            b"pkg-a",
-        )
-        .to_string();
+        let tgz_a = build_mini_tgz("a", "1.0.0");
+        let tgz_b = build_mini_tgz("b", "1.0.0");
+        let (_, sri_a, _) = store_v2.extract_object_from_bytes(&tgz_a, None).unwrap();
         let sri_b = lpm_common::integrity::Integrity::from_bytes(
             lpm_common::integrity::HashAlgorithm::Sha512,
-            b"pkg-b",
+            &tgz_b,
         )
         .to_string();
-        std::fs::create_dir_all(store_v2.paths().object_dir(&sri_a).unwrap()).unwrap();
 
         // Missing integrity on all registry packages must not be treated as warm.
         let missing_integrity = vec![test_registry_package("a", "1.0.0", None)];
@@ -2439,8 +2544,9 @@ mod tests {
             &store_v2
         ));
 
-        // When every probed package exists in store_v2, the probe reports warm.
-        std::fs::create_dir_all(store_v2.paths().object_dir(&sri_b).unwrap()).unwrap();
+        // When every probed package exists with matching identity in store_v2, the probe reports warm.
+        let (_, sri_b_stored, _) = store_v2.extract_object_from_bytes(&tgz_b, None).unwrap();
+        assert_eq!(sri_b_stored, sri_b);
         let present_b = test_registry_package("b", "1.0.0", Some(&sri_b));
         assert!(top_registry_packages_present_in_store_v2(
             &[dup_a1, dup_a2, dup_a3, present_b],

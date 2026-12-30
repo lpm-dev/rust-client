@@ -1012,6 +1012,18 @@ fn reconcile_importer_dependencies(
     prune_catalog_snapshots(&mut lockfile.catalogs, &retained);
 }
 
+fn version_satisfies_peer_spec(name: &str, version: &str, peer_spec: &str) -> bool {
+    let Ok(parsed_version) = lpm_resolver::NpmVersion::parse(version) else {
+        return version == peer_spec;
+    };
+    let range_str = match lpm_resolver::Specifier::parse(peer_spec).ok() {
+        Some(lpm_resolver::Specifier::SemverRange(range)) => range,
+        Some(lpm_resolver::Specifier::NpmAlias { target, range }) if target == name => range,
+        _ => return false,
+    };
+    lpm_resolver::NpmRange::parse(&range_str).is_ok_and(|range| range.satisfies(&parsed_version))
+}
+
 fn requested_range_for_locked_lookup(requested_spec: &str) -> Option<String> {
     match lpm_resolver::Specifier::parse(requested_spec).ok()? {
         lpm_resolver::Specifier::SemverRange(range) => Some(range),
@@ -1166,8 +1178,10 @@ fn prune_lockfile_with_state(
     };
     let mut direct_specs = collect_manifest_dependency_specs(manifest);
     // A workspace peer the install copies is a root of the graph too.
-    if let Ok(package) = <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(manifest) {
-        for name in super::install::copied_workspace_peer_names(project_dir, &package) {
+    let parsed_package =
+        <lpm_workspace::PackageJson as serde::Deserialize>::deserialize(manifest).ok();
+    if let Some(package) = parsed_package.as_ref() {
+        for name in super::install::copied_workspace_peer_names(project_dir, package) {
             if let Some(spec) = package.peer_dependencies.get(&name) {
                 direct_specs.entry(name).or_insert_with(|| spec.clone());
             }
@@ -1216,7 +1230,91 @@ fn prune_lockfile_with_state(
     };
     reconcile_importer_dependencies(&mut lockfile, manifest, Some(project_dir));
 
-    if direct_specs.is_empty() {
+    let exact_schema =
+        lockfile.metadata.lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+    let mut auto_install_peers: Option<bool> = None;
+    let existing_ambient: HashSet<String> =
+        lockfile.ambient_peer_installs.iter().cloned().collect();
+    let mut root_required_peer_specs: HashMap<String, String> = HashMap::new();
+    let mut newly_ambient_root_peers: Vec<String> = Vec::new();
+    if let Some(peers) = manifest.get("peerDependencies").and_then(Value::as_object) {
+        let peer_meta = manifest
+            .get("peerDependenciesMeta")
+            .and_then(Value::as_object);
+        for (name, value) in peers {
+            let Some(spec) = value.as_str() else {
+                continue;
+            };
+            let is_optional = peer_meta
+                .and_then(|meta| meta.get(name))
+                .and_then(|entry| entry.get("optional"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if is_optional || direct_specs.contains_key(name) {
+                continue;
+            }
+            if existing_ambient.contains(name) {
+                root_required_peer_specs.insert(name.clone(), spec.to_string());
+                continue;
+            }
+            let allow_auto_install = *auto_install_peers.get_or_insert_with(|| {
+                parsed_package.as_ref().map_or_else(
+                    || {
+                        lpm_cli_config::GlobalConfig::load()
+                            .get_bool("auto-install-peers")
+                            .unwrap_or(true)
+                    },
+                    |package| super::install::auto_install_peers_enabled(project_dir, package),
+                )
+            });
+            if !allow_auto_install {
+                continue;
+            }
+            let effective_spec = if let Some(catalog_name) = catalog_name_from_spec(spec) {
+                lockfile
+                    .importers
+                    .get(".")
+                    .and_then(|imp| imp.catalog_resolutions.get(catalog_name))
+                    .and_then(|entries| entries.get(name))
+                    .or_else(|| {
+                        lockfile
+                            .catalogs
+                            .get(catalog_name)
+                            .and_then(|entries| entries.get(name))
+                    })
+                    .map_or(spec, |entry| entry.specifier.as_str())
+            } else {
+                spec
+            };
+            let locked_version_satisfies = if exact_schema {
+                lockfile.importers.contains_key(".")
+                    && !lockfile.root_aliases.contains_key(name)
+                    && lockfile.root_resolutions.get(name).is_some_and(|root| {
+                        root.package == *name
+                            && root.instance_id.is_some()
+                            && version_satisfies_peer_spec(name, &root.version, effective_spec)
+                    })
+            } else {
+                lockfile.packages.iter().any(|pkg| {
+                    pkg.name == *name
+                        && version_satisfies_peer_spec(name, &pkg.version, effective_spec)
+                })
+            };
+            if locked_version_satisfies {
+                root_required_peer_specs.insert(name.clone(), spec.to_string());
+                newly_ambient_root_peers.push(name.clone());
+            }
+        }
+    }
+    if !newly_ambient_root_peers.is_empty() {
+        lockfile
+            .ambient_peer_installs
+            .extend(newly_ambient_root_peers);
+        lockfile.ambient_peer_installs.sort();
+        lockfile.ambient_peer_installs.dedup();
+    }
+
+    if direct_specs.is_empty() && root_required_peer_specs.is_empty() {
         let removed_packages: Vec<PackageVersion> = lockfile
             .packages
             .iter()
@@ -1248,8 +1346,6 @@ fn prune_lockfile_with_state(
         });
     }
 
-    let exact_schema =
-        lockfile.metadata.lockfile_version >= lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
     let reachable_instances = if exact_schema {
         let linked_members = std::cell::OnceCell::new();
         let is_linked_member = |local: &str| {
@@ -1267,6 +1363,7 @@ fn prune_lockfile_with_state(
             exact_reachable_instances(
                 &lockfile,
                 &direct_specs,
+                &root_required_peer_specs,
                 &collect_manifest_section(manifest, "optionalDependencies"),
                 is_linked_member,
             )
@@ -1283,7 +1380,11 @@ fn prune_lockfile_with_state(
     let legacy_keep_mask = if exact_schema {
         None
     } else {
-        Some(legacy_reachable_mask(&lockfile, &direct_specs))
+        Some(legacy_reachable_mask(
+            &lockfile,
+            &direct_specs,
+            &root_required_peer_specs,
+        ))
     };
 
     let mut removed_packages = Vec::new();
@@ -1308,6 +1409,29 @@ fn prune_lockfile_with_state(
         }
         keep
     });
+    if let Some(reachable) = reachable_instances.as_ref() {
+        // Drop optional peer links pointing at ambient-only providers that no
+        // longer have any required consumer after pruning.
+        for package in &mut lockfile.packages {
+            let mut removed_locals: HashSet<String> = HashSet::new();
+            package.peer_targets.retain(|local, target_id| {
+                let keep = reachable.contains(target_id);
+                if !keep {
+                    removed_locals.insert(local.clone());
+                }
+                keep
+            });
+            if !removed_locals.is_empty() {
+                package
+                    .peer_edges
+                    .retain(|edge| !removed_locals.contains(&edge.local_name));
+                package.peers.retain(|spec| {
+                    spec.rsplit_once('@')
+                        .is_none_or(|(name, _)| !removed_locals.contains(name))
+                });
+            }
+        }
+    }
     lockfile
         .root_aliases
         .retain(|local, _| direct_specs.contains_key(local));
@@ -1316,8 +1440,28 @@ fn prune_lockfile_with_state(
         .iter()
         .map(|package| package.name.as_str())
         .collect::<HashSet<_>>();
+    let mut required_peer_targets: HashSet<&str> = root_required_peer_specs
+        .keys()
+        .map(String::as_str)
+        .collect();
+    for package in &lockfile.packages {
+        if !package.peer_edges.is_empty() {
+            for edge in &package.peer_edges {
+                if !edge.optional {
+                    required_peer_targets.insert(edge.target_name.as_str());
+                }
+            }
+        } else {
+            for spec in &package.peers {
+                if let Some((name, _)) = spec.rsplit_once('@') {
+                    required_peer_targets.insert(name);
+                }
+            }
+        }
+    }
     lockfile.ambient_peer_installs.retain(|name| {
         kept_names.contains(name.as_str())
+            && required_peer_targets.contains(name.as_str())
             && lockfile.root_resolutions.get(name).is_none_or(|root| {
                 root.instance_id.is_none_or(|id| {
                     reachable_instances
@@ -1372,6 +1516,7 @@ fn prune_lockfile_with_state(
 fn exact_reachable_instances(
     lockfile: &lpm_lockfile::Lockfile,
     direct_specs: &HashMap<String, String>,
+    root_required_peer_specs: &HashMap<String, String>,
     optional_specs: &BTreeMap<String, String>,
     is_linked_member: impl Fn(&str) -> bool,
 ) -> Option<HashSet<lpm_common::PackageInstanceId>> {
@@ -1388,6 +1533,22 @@ fn exact_reachable_instances(
             None => return None,
         }
     }
+    for local in root_required_peer_specs.keys() {
+        if let Some(root) = lockfile.root_resolutions.get(local)
+            && let Some(instance_id) = root.instance_id
+        {
+            queue.push_back(instance_id);
+        }
+    }
+
+    let ambient_only_instances: HashSet<lpm_common::PackageInstanceId> = lockfile
+        .ambient_peer_installs
+        .iter()
+        .filter(|name| {
+            !direct_specs.contains_key(*name) && !root_required_peer_specs.contains_key(*name)
+        })
+        .filter_map(|name| lockfile.root_resolutions.get(name)?.instance_id)
+        .collect();
 
     let mut reachable = HashSet::with_capacity(lockfile.packages.len());
     while let Some(instance_id) = queue.pop_front() {
@@ -1396,7 +1557,20 @@ fn exact_reachable_instances(
         }
         let package = package_index.get(&instance_id)?;
         queue.extend(package.dependency_targets.values().copied());
-        queue.extend(package.peer_targets.values().copied());
+        let optional_peer_locals: HashSet<&str> = package
+            .peer_edges
+            .iter()
+            .filter(|edge| edge.optional)
+            .map(|edge| edge.local_name.as_str())
+            .collect();
+        for (local, &target_id) in &package.peer_targets {
+            if optional_peer_locals.contains(local.as_str())
+                && ambient_only_instances.contains(&target_id)
+            {
+                continue;
+            }
+            queue.push_back(target_id);
+        }
     }
     Some(reachable)
 }
@@ -1404,6 +1578,7 @@ fn exact_reachable_instances(
 fn legacy_reachable_mask(
     lockfile: &lpm_lockfile::Lockfile,
     direct_specs: &HashMap<String, String>,
+    root_required_peer_specs: &HashMap<String, String>,
 ) -> Vec<bool> {
     let package_count = lockfile.packages.len();
     let mut package_index: HashMap<(&str, &str), &lpm_lockfile::LockedPackage> =
@@ -1419,8 +1594,10 @@ fn legacy_reachable_mask(
     }
 
     let mut queue: std::collections::VecDeque<(&str, &str)> =
-        std::collections::VecDeque::with_capacity(direct_specs.len());
-    for (local, requested_spec) in direct_specs {
+        std::collections::VecDeque::with_capacity(
+            direct_specs.len() + root_required_peer_specs.len(),
+        );
+    for (local, requested_spec) in direct_specs.iter().chain(root_required_peer_specs.iter()) {
         let target = lockfile
             .root_aliases
             .get(local)
@@ -3412,8 +3589,350 @@ mod tests {
             ("custom-nonsemver".to_string(), "^1.0.0".to_string()),
         ]);
 
-        let mask = legacy_reachable_mask(&lockfile, &direct_specs);
+        let mask = legacy_reachable_mask(&lockfile, &direct_specs, &HashMap::new());
         assert_eq!(mask, vec![false, true, false, true, true, true, false]);
+    }
+
+    #[test]
+    fn uninstall_last_regular_dependency_retains_root_required_peer_dependency() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let updated_manifest = serde_json::json!({
+            "name": "peer-root-app",
+            "version": "1.0.0",
+            "dependencies": {},
+            "peerDependencies": {
+                "react": "^18.0.0"
+            }
+        });
+        std::fs::write(
+            project_dir.join("package.json"),
+            serde_json::to_string_pretty(&updated_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let registry_source = "registry+https://registry.npmjs.org";
+        let foo_id = lpm_common::PackageInstanceId::derive(
+            "foo",
+            "1.0.0",
+            registry_source,
+            "node_modules/foo",
+        );
+        let react_id = lpm_common::PackageInstanceId::derive(
+            "react",
+            "18.2.0",
+            registry_source,
+            "node_modules/react",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(foo_id),
+                name: "foo".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(registry_source.to_string()),
+                ..Default::default()
+            },
+            lpm_lockfile::LockedPackage {
+                instance_id: Some(react_id),
+                name: "react".to_string(),
+                version: "18.2.0".to_string(),
+                source: Some(registry_source.to_string()),
+                ..Default::default()
+            },
+        ];
+        lockfile.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                dependencies: std::collections::BTreeMap::from([(
+                    "foo".to_string(),
+                    "^1.0.0".to_string(),
+                )]),
+                peer_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    "^18.0.0".to_string(),
+                )]),
+                ..lpm_lockfile::ImporterSnapshot::default()
+            },
+        );
+        lockfile.ambient_peer_installs = vec!["react".to_string()];
+        lockfile.root_resolutions.insert(
+            "foo".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(foo_id),
+                package: "foo".to_string(),
+                version: "1.0.0".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "react".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(react_id),
+                package: "react".to_string(),
+                version: "18.2.0".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+
+        let mut cache = InstalledManifestCache::new(project_dir);
+        let report = prune_lockfile_with_state(
+            project_dir,
+            &["foo".to_string()],
+            Some(&updated_manifest),
+            Some(lockfile),
+            &mut cache,
+        )
+        .expect("prune lockfile keeping root peer");
+
+        assert_eq!(report.removed_packages.len(), 1);
+        assert_eq!(report.removed_packages[0].name, "foo");
+        let written = lpm_lockfile::Lockfile::read_fast(&project_dir.join("lpm.lock")).unwrap();
+        assert_eq!(written.packages.len(), 1);
+        assert_eq!(written.packages[0].name, "react");
+        assert_eq!(written.ambient_peer_installs, vec!["react".to_string()]);
+        assert!(written.root_resolutions.contains_key("react"));
+        assert!(!written.root_resolutions.contains_key("foo"));
+    }
+
+    #[test]
+    fn uninstall_dev_and_peer_dep_promotes_to_ambient_peer_when_auto_install_peers_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let updated_manifest = serde_json::json!({
+            "name": "lib-with-peer",
+            "version": "1.0.0",
+            "devDependencies": {},
+            "peerDependencies": {
+                "react": ">=17"
+            },
+            "lpm": {
+                "autoInstallPeers": true
+            }
+        });
+        std::fs::write(
+            project_dir.join("package.json"),
+            serde_json::to_string_pretty(&updated_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let registry_source = "registry+https://registry.npmjs.org";
+        let react_id = lpm_common::PackageInstanceId::derive(
+            "react",
+            "17.0.2",
+            registry_source,
+            "node_modules/react",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![lpm_lockfile::LockedPackage {
+            instance_id: Some(react_id),
+            name: "react".to_string(),
+            version: "17.0.2".to_string(),
+            source: Some(registry_source.to_string()),
+            ..Default::default()
+        }];
+        lockfile.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                dev_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    "17.0.2".to_string(),
+                )]),
+                peer_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    ">=17".to_string(),
+                )]),
+                ..lpm_lockfile::ImporterSnapshot::default()
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "react".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(react_id),
+                package: "react".to_string(),
+                version: "17.0.2".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+
+        let mut cache = InstalledManifestCache::new(project_dir);
+        let report = prune_lockfile_with_state(
+            project_dir,
+            &["react".to_string()],
+            Some(&updated_manifest),
+            Some(lockfile),
+            &mut cache,
+        )
+        .expect("prune lockfile promoting retained peer to ambient peer");
+
+        assert!(report.removed_packages.is_empty());
+        assert!(report.retained_roots.contains("react"));
+        let written = lpm_lockfile::Lockfile::read_fast(&project_dir.join("lpm.lock")).unwrap();
+        assert_eq!(written.packages.len(), 1);
+        assert_eq!(written.packages[0].name, "react");
+        assert_eq!(written.ambient_peer_installs, vec!["react".to_string()]);
+        assert!(written.root_resolutions.contains_key("react"));
+    }
+
+    #[test]
+    fn uninstall_dev_and_peer_dep_prunes_cleanly_when_auto_install_peers_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let updated_manifest = serde_json::json!({
+            "name": "lib-with-peer-no-auto",
+            "version": "1.0.0",
+            "devDependencies": {},
+            "peerDependencies": {
+                "react": ">=17"
+            },
+            "lpm": {
+                "autoInstallPeers": false
+            }
+        });
+        std::fs::write(
+            project_dir.join("package.json"),
+            serde_json::to_string_pretty(&updated_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let registry_source = "registry+https://registry.npmjs.org";
+        let react_id = lpm_common::PackageInstanceId::derive(
+            "react",
+            "17.0.2",
+            registry_source,
+            "node_modules/react",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![lpm_lockfile::LockedPackage {
+            instance_id: Some(react_id),
+            name: "react".to_string(),
+            version: "17.0.2".to_string(),
+            source: Some(registry_source.to_string()),
+            ..Default::default()
+        }];
+        lockfile.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                dev_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    "17.0.2".to_string(),
+                )]),
+                peer_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    ">=17".to_string(),
+                )]),
+                ..lpm_lockfile::ImporterSnapshot::default()
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "react".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(react_id),
+                package: "react".to_string(),
+                version: "17.0.2".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+
+        let mut cache = InstalledManifestCache::new(project_dir);
+        let report = prune_lockfile_with_state(
+            project_dir,
+            &["react".to_string()],
+            Some(&updated_manifest),
+            Some(lockfile),
+            &mut cache,
+        )
+        .expect("prune lockfile dropping non-ambient peer when autoInstallPeers is false");
+
+        assert_eq!(report.removed_packages.len(), 1);
+        assert_eq!(report.removed_packages[0].name, "react");
+        assert!(!report.retained_roots.contains("react"));
+        let written = lpm_lockfile::Lockfile::read_fast(&project_dir.join("lpm.lock")).unwrap();
+        assert!(written.packages.is_empty());
+        assert!(written.ambient_peer_installs.is_empty());
+        assert!(written.root_resolutions.is_empty());
+    }
+
+    #[test]
+    fn uninstall_dev_and_peer_dep_prunes_when_locked_version_misses_peer_range() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project_dir = tmp.path();
+        let updated_manifest = serde_json::json!({
+            "name": "lib-with-unsatisfied-peer",
+            "version": "1.0.0",
+            "devDependencies": {},
+            "peerDependencies": {
+                "react": ">=18"
+            },
+            "lpm": {
+                "autoInstallPeers": true
+            }
+        });
+        std::fs::write(
+            project_dir.join("package.json"),
+            serde_json::to_string_pretty(&updated_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let registry_source = "registry+https://registry.npmjs.org";
+        let react_id = lpm_common::PackageInstanceId::derive(
+            "react",
+            "17.0.2",
+            registry_source,
+            "node_modules/react",
+        );
+        let mut lockfile = lpm_lockfile::Lockfile::default();
+        lockfile.metadata.lockfile_version = lpm_lockfile::LOCKFILE_VERSION_WITH_PACKAGE_INSTANCES;
+        lockfile.packages = vec![lpm_lockfile::LockedPackage {
+            instance_id: Some(react_id),
+            name: "react".to_string(),
+            version: "17.0.2".to_string(),
+            source: Some(registry_source.to_string()),
+            ..Default::default()
+        }];
+        lockfile.importers.insert(
+            ".".to_string(),
+            lpm_lockfile::ImporterSnapshot {
+                dev_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    "17.0.2".to_string(),
+                )]),
+                peer_dependencies: std::collections::BTreeMap::from([(
+                    "react".to_string(),
+                    ">=18".to_string(),
+                )]),
+                ..lpm_lockfile::ImporterSnapshot::default()
+            },
+        );
+        lockfile.root_resolutions.insert(
+            "react".to_string(),
+            lpm_lockfile::LockedRootResolution {
+                instance_id: Some(react_id),
+                package: "react".to_string(),
+                version: "17.0.2".to_string(),
+                source: Some(registry_source.to_string()),
+            },
+        );
+
+        let mut cache = InstalledManifestCache::new(project_dir);
+        let report = prune_lockfile_with_state(
+            project_dir,
+            &["react".to_string()],
+            Some(&updated_manifest),
+            Some(lockfile),
+            &mut cache,
+        )
+        .expect("prune lockfile dropping unsatisfied peer version");
+
+        assert_eq!(report.removed_packages.len(), 1);
+        assert_eq!(report.removed_packages[0].name, "react");
+        let written = lpm_lockfile::Lockfile::read_fast(&project_dir.join("lpm.lock")).unwrap();
+        assert!(written.packages.is_empty());
+        assert!(written.ambient_peer_installs.is_empty());
+        assert!(written.root_resolutions.is_empty());
     }
 
     #[test]
@@ -4047,5 +4566,20 @@ mod tests {
             !remaining.contains_key("removed-pkg"),
             "unreferenced catalog entry must be pruned"
         );
+    }
+
+    #[test]
+    fn peer_spec_version_check_rejects_cross_name_npm_alias() {
+        assert!(version_satisfies_peer_spec("foo", "1.2.3", "^1.0.0"));
+        assert!(version_satisfies_peer_spec(
+            "foo",
+            "1.2.3",
+            "npm:foo@^1.0.0"
+        ));
+        assert!(!version_satisfies_peer_spec(
+            "foo",
+            "1.2.3",
+            "npm:bar@^1.0.0"
+        ));
     }
 }

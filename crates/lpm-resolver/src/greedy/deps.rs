@@ -16,7 +16,7 @@ pub(super) fn enqueue_child_deps(
     state: &mut ResolveState,
 ) -> Result<(), ResolveError> {
     if let Some(conflict) = info.package_extension_conflict(version) {
-        return Err(ResolveError::DependencyFetch {
+        return Err(ResolveError::PackageExtensionConflict {
             package: parent_canonical.to_string(),
             version: version.to_string(),
             detail: conflict.to_owned(),

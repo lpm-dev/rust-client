@@ -2732,11 +2732,6 @@ pub(super) async fn pre_resolve_non_registry_deps_with_optional_registry_roots(
         let mut prepared_local_tarballs = Vec::with_capacity(file_tarball_specs.len());
         let mut extraction_tasks = Vec::with_capacity(file_tarball_specs.len());
         for (index, (local_name, raw_path)) in file_tarball_specs.into_iter().enumerate() {
-            if let Err(reason) = validate_local_tarball_raw_path(&raw_path) {
-                return Err(LpmError::PackageJson(format!(
-                    "dep '{local_name}' has invalid file: path '{raw_path}': {reason}"
-                )));
-            }
             let abs_path = project_dir.join(&raw_path);
             let is_optional = inherited_optional_registry_roots.contains(&local_name);
             extraction_tasks.push((index, local_name.clone(), abs_path.clone()));
@@ -4392,6 +4387,16 @@ pub(super) fn dependencies_node_cannot_find<'a>(
 }
 
 fn warn_missing_link_folder(local_name: &str, path: &Path, json_output: bool) {
+    let raw_message = format!(
+        "link: dependency '{local_name}' points at {}, which does not exist; it is linked anyway and resolves once the folder is there",
+        path.display(),
+    );
+    super::report_capture::push_structured_warning(serde_json::json!({
+        "code": "link_target_missing",
+        "dependency": local_name,
+        "path": path.display().to_string(),
+        "message": raw_message,
+    }));
     if json_output {
         return;
     }
@@ -5326,34 +5331,34 @@ pub(super) fn filter_v2_source_deps_for_locked_replay(
     let filtered: HashMap<String, Vec<SourceDep>> = v2_source_deps
         .iter()
         .map(|(source, sdeps)| {
-            let kept =
-                if let Some((locked_deps, locked_peers)) = locked_members.get(source.as_str()) {
-                    let kept_vec: Vec<SourceDep> = sdeps
-                        .iter()
-                        .filter(|sdep| {
-                            if !matches!(sdep.kind, DepKind::Registry) {
-                                return true;
+            let kept = if let Some((locked_deps, locked_peers)) =
+                locked_members.get(source.as_str())
+            {
+                let kept_vec: Vec<SourceDep> = sdeps
+                    .iter()
+                    .filter(|sdep| {
+                        if !matches!(sdep.kind, DepKind::Registry) {
+                            return true;
+                        }
+                        match sdep.role {
+                            SourceDepRole::Dependency => {
+                                !filter_removed_deps
+                                    || locked_deps.contains(sdep.local_name.as_str())
                             }
-                            match sdep.role {
-                                SourceDepRole::Dependency => {
-                                    !filter_removed_deps
-                                        || locked_deps.contains(sdep.local_name.as_str())
-                                }
-                                SourceDepRole::Peer => {
-                                    (!sdep.optional && sdep.auto_install)
-                                        || locked_peers.contains(sdep.local_name.as_str())
-                                }
+                            SourceDepRole::Peer => {
+                                !sdep.optional || locked_peers.contains(sdep.local_name.as_str())
                             }
-                        })
-                        .cloned()
-                        .collect();
-                    if kept_vec.len() != sdeps.len() {
-                        dropped_any = true;
-                    }
-                    kept_vec
-                } else {
-                    sdeps.clone()
-                };
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                if kept_vec.len() != sdeps.len() {
+                    dropped_any = true;
+                }
+                kept_vec
+            } else {
+                sdeps.clone()
+            };
             (source.clone(), kept)
         })
         .collect();
@@ -5416,6 +5421,24 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
     overrides: Option<&lpm_resolver::OverrideSet>,
     applied_overrides: &[lpm_resolver::OverrideHit],
     synthetic_override_roots: Option<&HashSet<String>>,
+) -> Result<(), LpmError> {
+    apply_post_resolve_directory_link_fixup_with_overrides_and_peer_warnings(
+        packages,
+        source_deps,
+        overrides,
+        applied_overrides,
+        synthetic_override_roots,
+        None,
+    )
+}
+
+pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides_and_peer_warnings(
+    packages: &mut [InstallPackage],
+    source_deps: &HashMap<String, Vec<SourceDep>>,
+    overrides: Option<&lpm_resolver::OverrideSet>,
+    applied_overrides: &[lpm_resolver::OverrideHit],
+    synthetic_override_roots: Option<&HashSet<String>>,
+    mut missing_peer_warnings: Option<&mut Vec<PeerWarning>>,
 ) -> Result<(), LpmError> {
     ensure_install_package_instance_ids(packages);
 
@@ -5824,6 +5847,26 @@ pub(super) fn apply_post_resolve_directory_link_fixup_with_overrides(
                                     });
                                     peer_targets_out
                                         .insert(spec.local_name.clone(), provider.instance_id);
+                                } else if !spec.optional
+                                    && candidates.is_empty()
+                                    && !spec.auto_install
+                                    && let Some(warnings) = missing_peer_warnings.as_deref_mut()
+                                {
+                                    let required_range =
+                                        lpm_resolver::ranges::parse_npm_alias(&spec.raw_spec)
+                                            .map_or_else(
+                                                || spec.raw_spec.clone(),
+                                                |alias| alias.range,
+                                            );
+                                    warnings.push(PeerWarning {
+                                        package: p.name.clone(),
+                                        version: p.version.clone(),
+                                        peer: spec.local_name.clone(),
+                                        target: lookup_name.to_string(),
+                                        required_range,
+                                        resolved_version: None,
+                                        optional: false,
+                                    });
                                 }
                             }
                         }

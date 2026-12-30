@@ -85,6 +85,7 @@ struct SnapshotEntry {
     original: Option<SnapshotContent>,
     restore_guard: Option<PathFingerprint>,
     deferred_write_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    rebased_original: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
 }
 
 impl SnapshotEntry {
@@ -474,6 +475,7 @@ impl ManifestTransaction {
                 )?),
                 restore_guard: None,
                 deferred_write_flag: None,
+                rebased_original: None,
             });
             snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
             folded_snapshot_indices
@@ -547,6 +549,7 @@ impl ManifestTransaction {
                 )?),
                 restore_guard: None,
                 deferred_write_flag: None,
+                rebased_original: None,
             });
             snapshot_indices.entry(path.to_path_buf()).or_insert(idx);
             folded_snapshot_indices
@@ -619,6 +622,7 @@ impl ManifestTransaction {
                 original,
                 restore_guard: None,
                 deferred_write_flag: None,
+                rebased_original: None,
             });
             snapshot_indices.insert(path.to_path_buf(), idx);
             folded_snapshot_indices
@@ -644,6 +648,7 @@ impl ManifestTransaction {
             original,
             restore_guard: None,
             deferred_write_flag: None,
+            rebased_original: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
         self.folded_snapshot_indices
@@ -669,6 +674,7 @@ impl ManifestTransaction {
                 .transpose()?,
             restore_guard: None,
             deferred_write_flag: None,
+            rebased_original: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
         self.folded_snapshot_indices
@@ -734,6 +740,7 @@ impl ManifestTransaction {
             original: None,
             restore_guard: Some(PathFingerprint::Missing),
             deferred_write_flag: None,
+            rebased_original: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
         self.folded_snapshot_indices
@@ -770,6 +777,7 @@ impl ManifestTransaction {
             original: Some(SnapshotContent::File(original)),
             restore_guard: None,
             deferred_write_flag: None,
+            rebased_original: None,
         });
         self.snapshot_indices.insert(path.to_path_buf(), idx);
         self.folded_snapshot_indices
@@ -940,6 +948,28 @@ impl ManifestTransaction {
         Ok(())
     }
 
+    /// Variant of [`Self::defer_restore_until_written`] that also accepts a
+    /// shared rebase slot: when a concurrent user edit is merged at
+    /// finalization time, storing the user's pre-merge bytes in `rebased`
+    /// ensures any subsequent rollback restores the user's edited content
+    /// rather than overwriting it with the stale pre-install snapshot.
+    pub fn defer_restore_until_written_with_rebase(
+        &mut self,
+        path: &Path,
+        written: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        rebased: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>,
+    ) -> std::io::Result<()> {
+        let idx = *self.snapshot_indices.get(path).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("transaction does not snapshot {}", path.display()),
+            )
+        })?;
+        self.snapshots[idx].deferred_write_flag = Some(written);
+        self.snapshots[idx].rebased_original = Some(rebased);
+        Ok(())
+    }
+
     /// Mark the transaction as successful. The `Drop` impl will not
     /// restore or invalidate anything after this is called. Consumes
     /// `self` so the guard is unambiguously released.
@@ -1003,6 +1033,22 @@ impl Drop for ManifestTransaction {
                 .is_some_and(|orig| orig.matches_path(&entry.path).unwrap_or(false))
             {
                 // Avoid needlessly rewriting an untouched file on rollback.
+                continue;
+            }
+            if let Some(rebased_bytes) = entry.rebased_original.as_ref().and_then(|slot| {
+                slot.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone()
+            }) {
+                let rebased_fp = PathFingerprint::File(FileFingerprint::from_bytes(&rebased_bytes));
+                if !rebased_fp.matches_path(&entry.path).unwrap_or(false)
+                    && let Err(e) = lpm_common::write_file_atomic(&entry.path, &rebased_bytes)
+                {
+                    tracing::error!(
+                        "manifest transaction rollback: failed to restore rebased {}: {e}",
+                        entry.path.display()
+                    );
+                }
                 continue;
             }
             match &mut entry.original {

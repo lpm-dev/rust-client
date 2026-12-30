@@ -25,6 +25,7 @@ pub fn resolver_error_to_lpm(error: ResolveError) -> LpmError {
         error @ ResolveError::PackageNotFound { .. } => LpmError::NotFound(error.to_string()),
         ResolveError::Internal(message) => LpmError::Internal(message),
         error @ ResolveError::Cancelled(_) => LpmError::Internal(error.to_string()),
+        ResolveError::PackageExtensionConflict { detail, .. } => LpmError::PackageJson(detail),
         error @ ResolveError::DependencyFetch { .. } => {
             LpmError::Registry(format!("resolution failed: {error}"))
         }

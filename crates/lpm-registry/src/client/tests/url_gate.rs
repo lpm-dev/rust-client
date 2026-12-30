@@ -166,6 +166,25 @@ fn check_tarball_url_scheme_rejects_http_non_localhost_without_insecure() {
 }
 
 #[test]
+fn check_tarball_url_scheme_rejects_relative_url_without_insecure_hint() {
+    let client = RegistryClient::new();
+    for raw in ["/pkg/-/pkg-1.0.0.tgz", "pkg-1.0.0.tgz", "not a url"] {
+        let msg = client
+            .check_tarball_url_scheme(raw)
+            .expect_err("relative tarball URL must be rejected")
+            .to_string();
+        assert!(
+            msg.contains("not an absolute URL"),
+            "expected absolute-URL diagnostic for {raw:?}, got: {msg}"
+        );
+        assert!(
+            !msg.contains("--insecure"),
+            "relative URL diagnostic must not suggest --insecure for {raw:?}, got: {msg}"
+        );
+    }
+}
+
+#[test]
 fn check_tarball_url_scheme_allows_http_non_localhost_with_insecure() {
     // Directly exercises the new `--insecure` carve-out without
     // making a real HTTP request. The flag opts into HTTP

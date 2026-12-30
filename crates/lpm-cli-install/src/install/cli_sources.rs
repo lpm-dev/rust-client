@@ -306,16 +306,6 @@ pub(super) async fn resolve_cli_package_specs(
                             ),
                         });
                     }
-                    if target_manifest_dir.is_some() {
-                        source_resolution::validate_local_tarball_raw_path(&manifest_path)
-                            .map_err(|reason| LpmError::Usage {
-                                kind: lpm_common::UsageKind::InvalidValue,
-                                message: format!(
-                                    "invalid local tarball path '{}': {reason}",
-                                    lpm_common::sanitize_terminal_inline(&manifest_path)
-                                ),
-                            })?;
-                    }
                     if meta.len() > MAX_LOCAL_TARBALL_BYTES {
                         return Err(LpmError::DependencySource(format!(
                             "local tarball '{}' exceeds the maximum allowed size ({} bytes)",
@@ -566,19 +556,6 @@ pub(super) fn rebase_prepared_specs_for_member(
             reject_self_directory_dependency(&spec.raw, &abs_target, target_manifest_dir)?;
         }
         let rebased = manifest_relative_path(invocation_dir, target_manifest_dir, raw_path);
-        if spec.source_kind == Some(PreparedSourceKind::LocalTarball) {
-            source_resolution::validate_local_tarball_raw_path(&rebased).map_err(|reason| {
-                LpmError::Usage {
-                    kind: lpm_common::UsageKind::InvalidValue,
-                    message: format!(
-                        "local tarball '{}' resolves to '{}' relative to target '{}': {reason}",
-                        lpm_common::sanitize_terminal_inline(&spec.raw),
-                        lpm_common::sanitize_terminal_inline(&rebased),
-                        target_manifest_dir.display(),
-                    ),
-                }
-            })?;
-        }
         let mut updated = spec.clone();
         updated.intent = crate::save_spec::UserSaveIntent::Source(format!("{prefix}:{rebased}"));
         out.push(updated);
@@ -988,8 +965,11 @@ mod tests {
         .await
         .unwrap()
         .specs;
-        let rebase_err = rebase_prepared_specs_for_member(&root_resolved, ws, &app).unwrap_err();
-        assert_eq!(rebase_err.error_code(), "usage");
+        let rebased = rebase_prepared_specs_for_member(&root_resolved, ws, &app).unwrap();
+        assert_eq!(
+            rebased[0].intent,
+            UserSaveIntent::Source("file:../../bundle.tgz".into())
+        );
     }
 
     #[tokio::test]
@@ -1040,9 +1020,12 @@ mod tests {
             rebased_for_app[0].intent,
             UserSaveIntent::Source("file:./bundle.tgz".into())
         );
-        let other_err =
-            rebase_prepared_specs_for_member(&deferred_tarball, &app_src, &other).unwrap_err();
-        assert_eq!(other_err.error_code(), "usage");
+        let rebased_for_other =
+            rebase_prepared_specs_for_member(&deferred_tarball, &app_src, &other).unwrap();
+        assert_eq!(
+            rebased_for_other[0].intent,
+            UserSaveIntent::Source("file:../app/bundle.tgz".into())
+        );
 
         // Running `lpm install . --filter app` from packages/lib.
         let deferred_dot = resolve_cli_package_specs(&client, &lib, None, &[".".into()], options)

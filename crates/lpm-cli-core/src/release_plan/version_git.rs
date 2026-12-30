@@ -7,11 +7,13 @@ pub(crate) fn create_version_commit_and_tag(
     old_head: &str,
     tag: &str,
     requested_message: &str,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<String, LpmError> {
     let runner = RecoveryVersionGitCommandRunner {
         working_directory: project_directory,
         #[cfg(not(unix))]
         display: _project_dir,
+        cancelled,
     };
     let prefix = require_version_git_success_with(&runner, ["rev-parse", "--show-prefix"])?;
     let mut repository_manifest = path_from_git_output(prefix.stdout)?;
@@ -159,6 +161,142 @@ struct RecoveryVersionGitCommandRunner<'a> {
     working_directory: &'a cap_std::fs::Dir,
     #[cfg(not(unix))]
     display: &'a Path,
+    cancelled: Option<&'a std::sync::atomic::AtomicBool>,
+}
+
+fn run_git_command_cancellable(
+    mut command: Command,
+    cancelled: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Output, LpmError> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    let Some(flag) = cancelled else {
+        return command.output().map_err(LpmError::Io);
+    };
+    if flag.load(Ordering::Acquire) {
+        return Err(LpmError::ExitCode(130));
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(LpmError::Io)?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_tx, stdout_rx) = std::sync::mpsc::channel();
+    let (stderr_tx, stderr_rx) = std::sync::mpsc::channel();
+    let _stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = stdout_tx.send(buf);
+    });
+    let _stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        let _ = stderr_tx.send(buf);
+    });
+    const BACKOFF_MICROS: [u64; 6] = [250, 500, 1_000, 2_000, 5_000, 10_000];
+    let mut backoff_idx = 0usize;
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(LpmError::Io)? {
+            break status;
+        }
+        if flag.load(Ordering::Acquire) {
+            // Re-check exit status first so a command that already finished
+            // cleanly is not misclassified as interrupted.
+            if let Some(status) = child.try_wait().map_err(LpmError::Io)? {
+                if status.success() {
+                    break status;
+                }
+                return Err(LpmError::ExitCode(130));
+            }
+            // Ask Git to exit cleanly with SIGTERM first so it can release
+            // `.git/index.lock` before we escalate to SIGKILL.
+            #[cfg(unix)]
+            let mut exited_gracefully = false;
+            #[cfg(unix)]
+            if let Ok(pid) = i32::try_from(child.id())
+                && pid > 0
+            {
+                // SAFETY: `pid` belongs to our still-unreaped child process.
+                let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let mut grace_idx = 0usize;
+                while Instant::now() < deadline {
+                    if let Ok(Some(_)) = child.try_wait() {
+                        exited_gracefully = true;
+                        break;
+                    }
+                    let delay = BACKOFF_MICROS[grace_idx.min(BACKOFF_MICROS.len() - 1)];
+                    grace_idx = grace_idx.saturating_add(1);
+                    std::thread::sleep(Duration::from_micros(delay));
+                }
+            }
+            #[cfg(unix)]
+            if !exited_gracefully {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            return Err(LpmError::ExitCode(130));
+        }
+        let delay = BACKOFF_MICROS[backoff_idx.min(BACKOFF_MICROS.len() - 1)];
+        backoff_idx = backoff_idx.saturating_add(1);
+        std::thread::sleep(Duration::from_micros(delay));
+    };
+    const CANCEL_PIPE_DRAIN_GRACE: Duration = Duration::from_millis(200);
+    let collect_pipe = |rx: std::sync::mpsc::Receiver<Vec<u8>>| -> Result<Vec<u8>, LpmError> {
+        let mut pipe_idx = 0usize;
+        let mut cancel_deadline: Option<Instant> = None;
+        loop {
+            let wait = if let Some(deadline) = cancel_deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(LpmError::ExitCode(130));
+                }
+                remaining.min(Duration::from_millis(10))
+            } else {
+                let delay = BACKOFF_MICROS[pipe_idx.min(BACKOFF_MICROS.len() - 1)];
+                pipe_idx = pipe_idx.saturating_add(1);
+                Duration::from_micros(delay)
+            };
+            match rx.recv_timeout(wait) {
+                Ok(bytes) => return Ok(bytes),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(Vec::new()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if flag.load(Ordering::Acquire) {
+                        if !status.success() {
+                            return Err(LpmError::ExitCode(130));
+                        }
+                        cancel_deadline
+                            .get_or_insert_with(|| Instant::now() + CANCEL_PIPE_DRAIN_GRACE);
+                    }
+                }
+            }
+        }
+    };
+    let stdout = collect_pipe(stdout_rx)?;
+    let stderr = collect_pipe(stderr_rx)?;
+    if !status.success() && flag.load(Ordering::Acquire) {
+        return Err(LpmError::ExitCode(130));
+    }
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 #[cfg(unix)]
@@ -186,7 +324,7 @@ impl VersionGitCommandRunner for RecoveryVersionGitCommandRunner<'_> {
                 }
             });
         }
-        command.output().map_err(LpmError::Io)
+        run_git_command_cancellable(command, self.cancelled)
     }
 }
 
@@ -236,11 +374,9 @@ impl VersionGitCommandRunner for RecoveryVersionGitCommandRunner<'_> {
                 self.display.display()
             )));
         }
-        Command::new("git")
-            .args(args)
-            .current_dir(self.display)
-            .output()
-            .map_err(LpmError::Io)
+        let mut command = Command::new("git");
+        command.args(args).current_dir(self.display);
+        run_git_command_cancellable(command, self.cancelled)
     }
 }
 
@@ -261,6 +397,7 @@ pub(super) fn recover_version_git_transaction(
         working_directory: &entry.target.parent,
         #[cfg(not(unix))]
         display: _display,
+        cancelled: None,
     };
     let prefix_output = require_version_git_success_with(
         &runner,

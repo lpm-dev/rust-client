@@ -533,6 +533,238 @@ pub(crate) fn ensure_no_pending_release_transaction(workspace_root: &Path) -> Re
     ensure_no_pending_release_transaction_in(&state)
 }
 
+/// Variant for `lpm install` / `lpm ci`: silently clears an orphaned journal
+/// (when no live `lpm version` holds the install lock) if every journaled
+/// manifest already matches its original bytes; otherwise emits an error
+/// naming `lpm version --abort`.
+pub(crate) fn ensure_no_pending_release_transaction_for_install(
+    workspace_root: &Path,
+    holds_install_lock: bool,
+) -> Result<(), LpmError> {
+    let canonical_root = canonical_workspace_root(workspace_root)?;
+    let root = open_root_directory_nofollow(&canonical_root)?;
+    let Some(state) = open_release_state_directory_from_open_root(&canonical_root, &root, false)?
+    else {
+        return Ok(());
+    };
+    let Some(journal_bytes) = read_existing_release_journal_bytes_in(&state)? else {
+        return Ok(());
+    };
+    let journal = parse_recovery_release_journal(&state, &journal_bytes)?;
+    validate_recovery_release_journal_header(&journal)?;
+    if journal.state == ReleaseApplyJournalState::Complete
+        || release_commit_is_durable_in(&state, &journal_bytes)?
+    {
+        return Ok(());
+    }
+
+    let try_clear_if_reverted = || -> Result<bool, LpmError> {
+        // Re-read the journal under the exclusive Install lock to avoid TOCTOU
+        // races with a release/version command that finished or started right
+        // before we acquired the lock.
+        let Some(locked_bytes) = read_existing_release_journal_bytes_in(&state)? else {
+            return Ok(true);
+        };
+        let locked_journal = parse_recovery_release_journal(&state, &locked_bytes)?;
+        validate_recovery_release_journal_header(&locked_journal)?;
+        if locked_journal.state == ReleaseApplyJournalState::Complete
+            || release_commit_is_durable_in(&state, &locked_bytes)?
+        {
+            return Ok(true);
+        }
+        if !locked_journal.change_files.is_empty()
+            || locked_journal.version_git.is_some()
+            || locked_journal.entries.is_empty()
+        {
+            return Ok(false);
+        }
+        for entry in &locked_journal.entries {
+            if !valid_sha256_hex(entry.original_sha256) {
+                return Ok(false);
+            }
+            let relative = decode_relative_path(entry.path)?;
+            let target = open_manifest_target(&root, &canonical_root, &relative)?;
+            let current = read_manifest_target(&target)?;
+            if sha256_hex(&current) != entry.original_sha256 {
+                return Ok(false);
+            }
+        }
+        remove_release_journal_in(&state)?;
+        Ok(true)
+    };
+
+    let cleared = if holds_install_lock {
+        try_clear_if_reverted()?
+    } else if let Ok(lock_dir) =
+        lpm_common::ProjectLockDirectory::open_or_create(&root, &canonical_root)
+    {
+        lpm_common::try_with_project_exclusive_lock(
+            lock_dir,
+            lpm_common::ProjectLockKind::Install,
+            try_clear_if_reverted,
+        )?
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    if cleared {
+        return Ok(());
+    }
+
+    Err(pending_release_transaction_error(
+        &state,
+        journal.operation.kind,
+    ))
+}
+
+fn pending_release_transaction_error(
+    state: &ReleaseStateDirectory,
+    kind: ReleaseTransactionOperationKind,
+) -> LpmError {
+    let journal_path = state.display.join(RELEASE_JOURNAL_FILE);
+    match kind {
+        ReleaseTransactionOperationKind::Version => LpmError::Release(format!(
+            "an interrupted version transaction is pending at {}. Run `lpm version --abort` to drop the pending journal and keep your current files, or re-run `lpm version` to finish recovering it.",
+            journal_path.display()
+        )),
+        ReleaseTransactionOperationKind::ReleaseApply => LpmError::Release(format!(
+            "an interrupted release manifest transaction is pending at {}. Re-run `lpm release apply` to finish recovering it.",
+            journal_path.display()
+        )),
+    }
+}
+
+pub(crate) fn abort_pending_release_transaction_in(
+    state: &ReleaseStateDirectory,
+) -> Result<bool, LpmError> {
+    let journal_bytes = read_existing_release_journal_bytes_in(state)?;
+    let commit_bytes =
+        read_private_state_file_capped(state, RELEASE_COMMIT_FILE, MAX_RELEASE_COMMIT_BYTES)?;
+    if journal_bytes.is_none() && commit_bytes.is_none() {
+        return Ok(false);
+    }
+    if let Some(ref bytes) = journal_bytes {
+        let journal_path = state.display.join(RELEASE_JOURNAL_FILE);
+        match parse_recovery_release_journal(state, bytes) {
+            Ok(journal) => {
+                if let Err(header_err) = validate_recovery_release_journal_header(&journal) {
+                    if journal.schema_version != RELEASE_JOURNAL_SCHEMA_VERSION
+                        || journal.operation.kind != ReleaseTransactionOperationKind::Version
+                    {
+                        return Err(header_err);
+                    }
+                    // Keep unsupported-platform or foreign path-encoding journals
+                    // intact if the caller cannot safely verify their provenance.
+                    if journal.path_encoding != release_path_encoding() {
+                        return Err(header_err);
+                    }
+                } else if journal.operation.kind != ReleaseTransactionOperationKind::Version {
+                    return Err(LpmError::Release(format!(
+                        "cannot abort a pending `lpm release apply` transaction at {} with `lpm version --abort`; re-run `lpm release apply` to recover it.",
+                        journal_path.display()
+                    )));
+                }
+            }
+            Err(_) => {
+                // Leniently inspect JSON structure before deleting so a newer
+                // schema, unknown kind, or partially damaged `release apply`
+                // journal is never silently discarded by `lpm version --abort`.
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                    let schema_ok = value
+                        .get("schema_version")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(RELEASE_JOURNAL_SCHEMA_VERSION));
+                    if !schema_ok {
+                        return Err(LpmError::Release(format!(
+                            "cannot abort pending transaction at {} with unsupported schema_version using `lpm version --abort`",
+                            journal_path.display()
+                        )));
+                    }
+                    let kind = value
+                        .get("operation")
+                        .and_then(|op| op.get("kind"))
+                        .and_then(serde_json::Value::as_str);
+                    match kind {
+                        Some("version") => {
+                            if let Some(enc) = value
+                                .get("path_encoding")
+                                .and_then(serde_json::Value::as_str)
+                                && enc != release_path_encoding()
+                            {
+                                return Err(LpmError::Release(format!(
+                                    "cannot abort pending transaction at {} with mismatched path_encoding `{enc}` using `lpm version --abort`",
+                                    journal_path.display()
+                                )));
+                            }
+                        }
+                        Some("release_apply") => {
+                            return Err(LpmError::Release(format!(
+                                "cannot abort a pending `lpm release apply` transaction at {} with `lpm version --abort`; re-run `lpm release apply` to recover it.",
+                                journal_path.display()
+                            )));
+                        }
+                        _ => {
+                            return Err(LpmError::Release(format!(
+                                "cannot abort pending transaction at {} with `lpm version --abort`: journal is not an `lpm version` transaction",
+                                journal_path.display()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref bytes) = commit_bytes {
+        let commit_path = state.display.join(RELEASE_COMMIT_FILE);
+        match serde_json::from_slice::<ReleaseApplyCommit>(bytes) {
+            Ok(commit) => {
+                if commit.schema_version != RELEASE_JOURNAL_SCHEMA_VERSION {
+                    return Err(LpmError::Release(format!(
+                        "cannot abort pending completion receipt at {} with unsupported schema_version using `lpm version --abort`",
+                        commit_path.display()
+                    )));
+                }
+                if commit
+                    .operation
+                    .as_ref()
+                    .is_none_or(|op| op.kind != ReleaseTransactionOperationKind::Version)
+                {
+                    return Err(LpmError::Release(format!(
+                        "cannot abort a pending `lpm release apply` completion receipt at {} with `lpm version --abort`; re-run `lpm release apply` to recover it.",
+                        commit_path.display()
+                    )));
+                }
+            }
+            Err(_) => {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                    let schema_ok = value
+                        .get("schema_version")
+                        .and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(RELEASE_JOURNAL_SCHEMA_VERSION));
+                    let is_version = value
+                        .get("operation")
+                        .and_then(|op| op.get("kind"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("version");
+                    if !schema_ok || !is_version {
+                        return Err(LpmError::Release(format!(
+                            "cannot abort a pending `lpm release apply` completion receipt at {} with `lpm version --abort`; re-run `lpm release apply` to recover it.",
+                            commit_path.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    if journal_bytes.is_some() {
+        remove_release_journal_in(state)?;
+    }
+    if let Some(bytes) = commit_bytes {
+        remove_release_commit_receipt_in(state, &bytes)?;
+    }
+    Ok(true)
+}
+
 pub(crate) fn ensure_no_pending_release_transaction_from_open_root(
     canonical_root: &Path,
     root: &cap_std::fs::Dir,
@@ -557,10 +789,10 @@ pub(super) fn ensure_no_pending_release_transaction_in(
     {
         return Ok(());
     }
-    Err(LpmError::Release(format!(
-        "an interrupted release manifest transaction is pending at {}. Re-run a mutating release apply, release publish, or version command to recover it before planning or dry-run publishing.",
-        state.display.join(RELEASE_JOURNAL_FILE).display()
-    )))
+    Err(pending_release_transaction_error(
+        state,
+        journal.operation.kind,
+    ))
 }
 
 pub(crate) fn has_release_transaction_from_open_root(

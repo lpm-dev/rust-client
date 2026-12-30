@@ -1193,13 +1193,12 @@ impl WorkspaceMemberIndex {
     ) {
         let entries = self.base_cache_entries.get_or_init(|| {
             let mut entries = Vec::with_capacity(self.members.len());
-            for member in &self.members {
-                if self
-                    .by_name
-                    .get(member.name.as_str())
-                    .is_some_and(|indices| indices.len() > 1)
-                {
-                    continue;
+            for (index, member) in self.members.iter().enumerate() {
+                if let Some(indices) = self.by_name.get(member.name.as_str()) {
+                    let resolved = self.resolve_name_indices(indices);
+                    if resolved.len() != 1 || resolved[0] != index {
+                        continue;
+                    }
                 }
                 let Some(info) = workspace_member_cache_info(member) else {
                     continue;
@@ -1234,11 +1233,35 @@ impl WorkspaceMemberIndex {
         &self.members
     }
 
+    fn resolve_name_indices(&self, indices: &[usize]) -> Vec<usize> {
+        if indices.len() <= 1 {
+            return indices.to_vec();
+        }
+        let Some(root) = self.workspace_root.as_deref() else {
+            return indices.to_vec();
+        };
+        let non_root: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&index| {
+                !lpm_workspace::is_same_directory(&self.members[index].package_dir, root)
+            })
+            .collect();
+        if non_root.is_empty() {
+            indices.to_vec()
+        } else {
+            non_root
+        }
+    }
+
     /// The uniquely named member `name`, or `None` when absent or ambiguous.
+    /// When the workspace root shares a name with one workspace member, prefer
+    /// the non-root member.
     pub(super) fn named(&self, name: &str) -> Option<&WorkspaceMemberLink> {
         let indices = self.by_name.get(name)?;
-        if indices.len() == 1 {
-            Some(&self.members[indices[0]])
+        let resolved = self.resolve_name_indices(indices);
+        if resolved.len() == 1 {
+            Some(&self.members[resolved[0]])
         } else {
             None
         }
@@ -1251,8 +1274,10 @@ impl WorkspaceMemberIndex {
         indices.iter().map(|&index| &self.members[index]).collect()
     }
 
-    /// Look up `name`, returning `Err(paths)` when multiple workspace members
-    /// share the same name so explicit `workspace:` references fail loudly.
+    /// Look up `name`, returning `Err(paths)` when multiple non-root workspace
+    /// members share the same name so explicit `workspace:` references fail
+    /// loudly. When the workspace root shares a name with one workspace member,
+    /// prefer the non-root member.
     pub(super) fn named_checked(
         &self,
         name: &str,
@@ -1260,12 +1285,13 @@ impl WorkspaceMemberIndex {
         let Some(indices) = self.by_name.get(name) else {
             return Ok(None);
         };
-        if indices.len() == 1 {
-            return Ok(Some(&self.members[indices[0]]));
+        let resolved = self.resolve_name_indices(indices);
+        if resolved.len() == 1 {
+            return Ok(Some(&self.members[resolved[0]]));
         }
-        let mut paths: Vec<&Path> = indices
-            .iter()
-            .map(|&index| self.members[index].package_dir.as_path())
+        let mut paths: Vec<&Path> = resolved
+            .into_iter()
+            .map(|index| self.members[index].package_dir.as_path())
             .collect();
         paths.sort_unstable();
         Err(paths)
@@ -1432,6 +1458,9 @@ fn workspace_package_link_source(
     package: &lpm_workspace::PackageJson,
     package_dir: &Path,
 ) -> Result<PathBuf, LpmError> {
+    if package.publish_config.link_directory == Some(false) {
+        return Ok(package_dir.to_path_buf());
+    }
     let Some(raw_directory) = package.publish_config.directory.as_deref() else {
         return Ok(package_dir.to_path_buf());
     };
@@ -1721,9 +1750,19 @@ pub(super) fn extract_workspace_protocol_deps(
     for (name, range) in &workspace_names {
         let target_name = lpm_workspace::parse_workspace_protocol(name, range)
             .map_or(name.as_str(), |(target, _)| target);
-        let matches: Vec<_> = linkable_workspace_packages(workspace)
+        let mut matches: Vec<_> = linkable_workspace_packages(workspace)
             .filter(|(package, _)| package.name.as_deref() == Some(target_name))
             .collect();
+        if matches.len() > 1 {
+            let non_root: Vec<_> = matches
+                .iter()
+                .copied()
+                .filter(|(_, dir)| !lpm_workspace::is_same_directory(dir, &workspace.root))
+                .collect();
+            if !non_root.is_empty() {
+                matches = non_root;
+            }
+        }
         if matches.len() > 1 {
             let mut paths: Vec<String> = matches
                 .iter()
@@ -2950,6 +2989,17 @@ impl Drop for WithheldInstallRecord {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.project_dir);
         WITHHELD_INSTALL_RECORD_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Mark the enclosing recursive workspace install (if any) so it withholds
+/// writing a fresh workspace sync-noop record (for example, when an optional
+/// download failed transiently or a manifest changed concurrently).
+pub(super) fn mark_recursive_install_records_withheld() {
+    if let Some(target) = recursive_target() {
+        target
+            .install_records_withheld
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 }
 

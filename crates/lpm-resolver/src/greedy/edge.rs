@@ -3,7 +3,7 @@ use super::policy::{PolicyBlock, handle_no_version, handle_policy_blocked};
 use super::prelude::*;
 use super::state::{ResolveState, ResolvedNodeBuilder};
 use super::types::{Edge, NodeId};
-use super::version::{VersionPick, find_best_version_with_policy_for_direct_edge};
+use super::version::{VersionPick, find_best_version_with_policy_for_parent_edge};
 
 #[inline]
 pub(super) fn is_direct_manifest_edge(edge: &Edge, state: &ResolveState) -> bool {
@@ -383,9 +383,14 @@ pub(super) fn process_edge_with_preferred(
     let natural_pick = preferred.map_or_else(
         || {
             let is_direct = is_direct_manifest_edge(edge, state);
-            find_best_version_with_policy_for_direct_edge(
+            let parent_ctx = (edge.parent != 0).then(|| {
+                let node = &state.nodes[edge.parent as usize];
+                (&node.canonical, &node.version)
+            });
+            find_best_version_with_policy_for_parent_edge(
                 &edge.canonical,
                 &edge.local_name,
+                parent_ctx,
                 info,
                 &edge.range,
                 &state.policy,
@@ -761,9 +766,14 @@ fn process_edge_inner(
         Some(selection) => selection,
         None => {
             let is_direct = is_direct_manifest_edge(edge, state);
-            let version = match find_best_version_with_policy_for_direct_edge(
+            let parent_ctx = (edge.parent != 0).then(|| {
+                let node = &state.nodes[edge.parent as usize];
+                (&node.canonical, &node.version)
+            });
+            let version = match find_best_version_with_policy_for_parent_edge(
                 &edge.canonical,
                 &edge.local_name,
+                parent_ctx,
                 info,
                 &edge.range,
                 &state.policy,
@@ -927,7 +937,20 @@ fn process_edge_inner(
             .split_targets()
             .contains(edge.canonical.as_canonical_cow().as_ref());
     let is_undeclared_root = is_root_edge && state.undeclared_root_names.contains(&edge.local_name);
-    let must_exact_match = (is_root_edge && !is_undeclared_root) || override_selected || split_gate;
+    let edge_pin_matched = !is_root_edge
+        && edge.range.dist_tag().is_none()
+        && state
+            .policy
+            .edge_pins_for(
+                &state.nodes[edge.parent as usize].canonical,
+                &state.nodes[edge.parent as usize].version,
+                &edge.local_name,
+            )
+            .is_some_and(|pins| pins.contains(&target_version));
+    let must_exact_match = (is_root_edge && !is_undeclared_root)
+        || override_selected
+        || split_gate
+        || edge_pin_matched;
     let root_id = if must_exact_match {
         None
     } else {

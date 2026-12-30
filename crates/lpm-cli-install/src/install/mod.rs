@@ -169,6 +169,7 @@ pub use replay::{ReplayStop, running_install_options};
 use reporting::*;
 use resolve::experimental as experimental_resolver;
 use resolve::*;
+pub use setup::auto_install_peers_enabled;
 pub use setup::validate_dependency_free_dev_config;
 use setup::*;
 use skills::*;
@@ -484,6 +485,7 @@ fn load_direct_pins_for_install(
     deps: &HashMap<String, String>,
     loaded_lockfile: Option<&lpm_lockfile::Lockfile>,
     lockfile_is_migrated: bool,
+    preferred_versions: &lpm_resolver::PreferredVersionSet,
     excluded: &HashSet<lpm_resolver::CanonicalKey>,
 ) -> Option<lpm_resolver::DirectPinSet> {
     let mut map = lpm_resolver::DirectPinMap::default();
@@ -533,7 +535,7 @@ fn load_direct_pins_for_install(
             let Ok(parsed) = parsed_range else {
                 continue;
             };
-            if parsed.dist_tag().is_none() || parsed.is_dist_tag_union_with_semver() {
+            if parsed.is_dist_tag_union_with_semver() {
                 continue;
             }
             let target_canonical = match alias.as_ref() {
@@ -547,12 +549,181 @@ fn load_direct_pins_for_install(
             }
             if let Some(root_res) = lockfile.root_resolutions.get(local_name)
                 && let Ok(version) = lpm_resolver::NpmVersion::parse(&root_res.version)
+                && preferred_versions
+                    .get(&target_canonical)
+                    .is_some_and(|versions| versions.contains(&version))
             {
                 map.insert(local_name.clone(), version);
             }
         }
     }
     (!map.is_empty()).then(|| lpm_resolver::DirectPinSet::new(map))
+}
+
+fn load_edge_pins_for_install(
+    project_dir: &Path,
+    lockfile_path: &Path,
+    routes: &RouteTable,
+    client: &lpm_registry::RegistryClient,
+    loaded_lockfile: Option<&lpm_lockfile::Lockfile>,
+    excluded: &HashSet<lpm_resolver::CanonicalKey>,
+) -> Option<Arc<lpm_resolver::EdgePinSet>> {
+    type LockfileStamp = (u64, u128);
+    type EdgePinsCacheEntry = (LockfileStamp, Option<Arc<lpm_resolver::EdgePinSet>>);
+    struct WorkspaceEdgePinsCache(std::sync::Mutex<HashMap<String, EdgePinsCacheEntry>>);
+
+    let collect_unfiltered =
+        |packages: &[&lpm_lockfile::LockedPackage]| -> Option<Arc<lpm_resolver::EdgePinSet>> {
+            let mut map = lpm_resolver::EdgePinMap::default();
+            let mut targets = lpm_resolver::EdgePinTargetMap::default();
+            for &parent in packages {
+                let parent_allowed = is_from_its_registry(parent, routes, client)
+                    || is_cross_mirror_registry_with_valid_integrity(parent);
+                if !parent_allowed {
+                    continue;
+                }
+                let Ok(parent_version) = lpm_resolver::NpmVersion::parse(&parent.version) else {
+                    continue;
+                };
+                let parent_canonical = lpm_resolver::CanonicalKey::from_dep_name(&parent.name);
+                for dep_spec in &parent.dependencies {
+                    let Some((dep_local, dep_ver_str)) = dep_spec.rsplit_once('@') else {
+                        continue;
+                    };
+                    if dep_local.is_empty() || dep_ver_str.is_empty() {
+                        continue;
+                    }
+                    let Ok(dep_version) = lpm_resolver::NpmVersion::parse(dep_ver_str) else {
+                        continue;
+                    };
+                    let target_name = parent
+                        .alias_dependencies
+                        .iter()
+                        .find(|pair| pair[0] == dep_local)
+                        .map_or(dep_local, |pair| pair[1].as_str());
+                    let target_canonical = lpm_resolver::CanonicalKey::from_dep_name(target_name);
+                    let key = (
+                        parent_canonical.clone(),
+                        parent_version.clone(),
+                        dep_local.to_string(),
+                    );
+                    targets.entry(key.clone()).or_insert(target_canonical);
+                    map.entry(key).or_default().push(dep_version);
+                }
+            }
+            (!map.is_empty())
+                .then(|| Arc::new(lpm_resolver::EdgePinSet::with_targets(map, targets)))
+        };
+
+    let active_path = workspace_lockfile::active_lockfile_path(project_dir);
+    let effective_path = if lockfile_path.exists() {
+        lockfile_path
+    } else {
+        active_path.as_path()
+    };
+
+    let lockfile_stamp = |path: &Path| -> (u64, u128) {
+        std::fs::metadata(path).ok().map_or((0, 0), |meta| {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            (meta.len(), mtime)
+        })
+    };
+    let same_lockfile_path = |left: &Path, right: &Path| -> bool {
+        left == right
+            || matches!(
+                (std::fs::canonicalize(left), std::fs::canonicalize(right)),
+                (Ok(a), Ok(b)) if a == b
+            )
+    };
+
+    let unfiltered = match crate::workspace_discovery_cache::active_workspace(project_dir) {
+        Some(workspace)
+            if same_lockfile_path(
+                effective_path,
+                &workspace.root.join(lpm_lockfile::LOCKFILE_NAME),
+            ) =>
+        {
+            let stamp = lockfile_stamp(effective_path);
+            let cache_key = format!(
+                "{}\0{}\0{}",
+                routes.routing_fingerprint(),
+                client.base_url(),
+                client.npm_registry_url(),
+            );
+            let cache = match crate::workspace_discovery_cache::memoized(&workspace, || {
+                Ok::<_, std::convert::Infallible>(WorkspaceEdgePinsCache(std::sync::Mutex::new(
+                    HashMap::new(),
+                )))
+            }) {
+                Ok(cache) => cache,
+                Err(never) => match never {},
+            };
+            if let Some((cached_stamp, cached_value)) = cache
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&cache_key)
+                .cloned()
+                && cached_stamp == stamp
+            {
+                cached_value
+            } else {
+                let computed = workspace_lockfile::with_existing_workspace_packages(
+                    effective_path,
+                    collect_unfiltered,
+                )
+                .flatten();
+                let mut guard = cache
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // Replace the previous stamp in place so stale lockfile
+                // generations are evicted rather than retained indefinitely.
+                guard.insert(cache_key, (stamp, computed.clone()));
+                computed
+            }
+        }
+        _ => {
+            if let Some(pins) = workspace_lockfile::with_existing_workspace_packages(
+                effective_path,
+                collect_unfiltered,
+            )
+            .flatten()
+            {
+                Some(pins)
+            } else if let Some(lockfile) = loaded_lockfile
+                && (!lockfile.packages.is_empty() || !lockfile.workspace_packages.is_empty())
+            {
+                let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
+                    .packages
+                    .iter()
+                    .chain(lockfile.workspace_packages.values())
+                    .collect();
+                collect_unfiltered(&packages)
+            } else {
+                workspace_lockfile::read_full_shared(effective_path)
+                    .ok()
+                    .and_then(|lockfile| {
+                        let packages: Vec<&lpm_lockfile::LockedPackage> = lockfile
+                            .packages
+                            .iter()
+                            .chain(lockfile.workspace_packages.values())
+                            .collect();
+                        collect_unfiltered(&packages)
+                    })
+            }
+        }
+    }?;
+
+    if excluded.is_empty() {
+        Some(unfiltered)
+    } else {
+        unfiltered.without_packages(excluded).map(Arc::new)
+    }
 }
 
 fn locked_importer_resolution_mode_matches(
@@ -2352,7 +2523,10 @@ async fn run_install_pipeline(
             )));
         }
     }
-    host::install_host().ensure_no_pending_release_transaction(&transaction_root)?;
+    let holds_install_lock =
+        workspace_lockfile::current_task_holds_install_lock_for(&transaction_root);
+    host::install_host()
+        .ensure_no_pending_release_transaction_for_install(&transaction_root, holds_install_lock)?;
     validation::validate_project_layout(project_dir)?;
     if expectations
         .dedupe_options
@@ -2995,12 +3169,48 @@ async fn run_with_options_under_store_lock_inner(
     emit_install_report: bool,
     reserve_stdout: bool,
     preloaded_route_table: Option<RouteTable>,
-    manifest_finalizer: Option<manifest::AddManifestFinalizer<'_>>,
+    mut manifest_finalizer: Option<manifest::AddManifestFinalizer<'_>>,
     lpm_root: &lpm_common::LpmRoot,
     allow_cold_empty_tarball_replay: bool,
 ) -> Result<InstallCompletion, LpmError> {
     let start = Instant::now();
     let install_accounting = ManagedInstallAccounting;
+    struct PostFetchManifestGuard<'b> {
+        staged: Option<&'b manifest::StagedManifest>,
+        rebased_original: Option<&'b std::sync::Mutex<Option<Vec<u8>>>>,
+        written: Option<manifest::PreFetchWrittenManifest>,
+    }
+    impl PostFetchManifestGuard<'_> {
+        fn take(&mut self) -> Option<manifest::PreFetchWrittenManifest> {
+            self.written.take()
+        }
+    }
+    impl Drop for PostFetchManifestGuard<'_> {
+        fn drop(&mut self) {
+            if let (Some(staged), Some(pre_fetch)) = (self.staged, self.written.take()) {
+                manifest::reconcile_post_fetch_concurrent_manifest_edit_on_failure(
+                    staged,
+                    &pre_fetch,
+                    |bytes| {
+                        if let Some(slot) = self.rebased_original {
+                            *slot
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(bytes.to_vec());
+                        }
+                    },
+                );
+            }
+        }
+    }
+    let inherited_pre_fetch_written = manifest_finalizer
+        .as_mut()
+        .and_then(|f| f.pre_fetch_written.take());
+    let mut pre_fetch_written_manifest = PostFetchManifestGuard {
+        staged: manifest_finalizer.as_ref().map(|f| f.staged),
+        rebased_original: manifest_finalizer.as_ref().and_then(|f| f.rebased_original),
+        written: inherited_pre_fetch_written,
+    };
     let has_unpublished_staged_manifest = manifest_finalizer.as_ref().is_some_and(|finalizer| {
         finalizer.staged.has_unpublished_changes()
             && !finalizer
@@ -4374,10 +4584,21 @@ async fn run_with_options_under_store_lock_inner(
                     &deps,
                     validated_lockfile.as_deref(),
                     lockfile_is_migrated,
+                    &preferred,
                     &excluded_staged,
                 ) {
                     resolver_policy =
                         resolver_policy.with_direct_preferred_versions(Arc::new(direct_pins));
+                }
+                if let Some(edge_pins) = load_edge_pins_for_install(
+                    project_dir,
+                    &lockfile_path,
+                    &route_table,
+                    &arc_client,
+                    validated_lockfile.as_deref(),
+                    &excluded_staged,
+                ) {
+                    resolver_policy = resolver_policy.with_edge_preferred_versions(edge_pins);
                 }
             }
         }
@@ -4506,6 +4727,16 @@ async fn run_with_options_under_store_lock_inner(
             .finalized
             .load(std::sync::atomic::Ordering::Acquire)
     {
+        finalizer.staged.validate_deferred_disk_manifest()?;
+    }
+    let mut concurrent_manifest_dep_drift = false;
+    let mut pre_fetch_structured_warnings: Vec<serde_json::Value> = Vec::new();
+    if let Some(finalizer) = manifest_finalizer.as_ref()
+        && finalizer.staged.has_deferred_buffer()
+        && !finalizer
+            .finalized
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
         let mut direct_versions = packages_for_lockfile
             .as_deref()
             .map(collect_direct_versions)
@@ -4515,16 +4746,30 @@ async fn run_with_options_under_store_lock_inner(
             &workspace_member_deps,
             &own_workspace_peers.declared,
         ));
-        let doc_mutated =
+        let finalized =
             manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
                 finalizer.staged,
                 &direct_versions,
                 finalizer.save_flags,
                 finalizer.save_config,
                 finalizer.catalog_policy,
+                json_output,
+                |bytes| finalizer.rebase_rollback_snapshot(bytes),
                 || finalizer.mark_manifest_written(),
             )?;
-        if doc_mutated {
+        pre_fetch_structured_warnings.extend(finalized.warnings);
+        if let (Some(written_doc), Some(written_fingerprint)) =
+            (finalized.written_doc, finalized.written_fingerprint)
+        {
+            pre_fetch_written_manifest.written = Some(manifest::PreFetchWrittenManifest {
+                baseline_doc: finalized.baseline_doc,
+                written_doc,
+                written_fingerprint,
+            });
+        }
+        if finalized.concurrent_dep_drift {
+            concurrent_manifest_dep_drift = true;
+        } else if finalized.doc_mutated {
             manifest::refresh_finalized_manifest_lockfile_state(
                 client,
                 &route_table,
@@ -5275,6 +5520,7 @@ async fn run_with_options_under_store_lock_inner(
         override_set: &override_set,
         auto_install_peers,
         frozen_lockfile_active,
+        ambient_peer_installs: &ambient_peer_installs_for_lockfile,
     }));
     let OnlineFetchPhaseResult {
         packages,
@@ -5304,6 +5550,7 @@ async fn run_with_options_under_store_lock_inner(
         blocked_set_prefetch,
         mut structured_warnings,
         needs_fresh_resolution_for_tarball_deps,
+        skipped_optional_downloads,
     } = match deferred_engine_check {
         // A mismatch fails the install without waiting for the downloads.
         Some(check) => {
@@ -5371,7 +5618,12 @@ async fn run_with_options_under_store_lock_inner(
             emit_install_report,
             reserve_stdout,
             Some(route_table),
-            manifest_finalizer,
+            {
+                if let Some(finalizer) = manifest_finalizer.as_mut() {
+                    finalizer.pre_fetch_written = pre_fetch_written_manifest.take();
+                }
+                manifest_finalizer
+            },
             lpm_root,
             false,
         ))
@@ -5870,26 +6122,53 @@ async fn run_with_options_under_store_lock_inner(
         .await,
     );
 
+    if !pre_fetch_structured_warnings.is_empty() {
+        structured_warnings.extend(pre_fetch_structured_warnings);
+    }
     let mut finalized_in_pipeline = manifest_finalizer.as_ref().is_some_and(|finalizer| {
         finalizer
             .finalized
             .load(std::sync::atomic::Ordering::Acquire)
     });
-    if let Some(finalizer) = manifest_finalizer {
+    if let Some(ref finalizer) = manifest_finalizer {
         let doc_mutated = if !finalized_in_pipeline {
-            let mut direct_versions = collect_direct_versions(&packages);
+            let mut direct_versions = packages_for_lockfile
+                .as_deref()
+                .map(collect_direct_versions)
+                .unwrap_or_default();
+            direct_versions.extend(collect_direct_versions(&packages));
             direct_versions.extend(workspace::declared_member_versions(
                 &workspace_member_deps,
                 &own_workspace_peers.declared,
             ));
-            manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+            let finalized =
+                manifest::finalize_packages_in_manifest_with_catalog_policy_changed_with_hook(
+                    finalizer.staged,
+                    &direct_versions,
+                    finalizer.save_flags,
+                    finalizer.save_config,
+                    finalizer.catalog_policy,
+                    json_output,
+                    |bytes| finalizer.rebase_rollback_snapshot(bytes),
+                    || finalizer.mark_manifest_written(),
+                )?;
+            structured_warnings.extend(finalized.warnings);
+            if finalized.concurrent_dep_drift {
+                concurrent_manifest_dep_drift = true;
+            }
+            finalized.doc_mutated
+        } else if let Some(ref pre_fetch) = pre_fetch_written_manifest.take() {
+            let reconciled = manifest::reconcile_post_fetch_concurrent_manifest_edit(
                 finalizer.staged,
-                &direct_versions,
-                finalizer.save_flags,
-                finalizer.save_config,
-                finalizer.catalog_policy,
-                || finalizer.mark_manifest_written(),
-            )?
+                pre_fetch,
+                json_output,
+                |bytes| finalizer.rebase_rollback_snapshot(bytes),
+            )?;
+            structured_warnings.extend(reconciled.warnings);
+            if reconciled.concurrent_dep_drift {
+                concurrent_manifest_dep_drift = true;
+            }
+            reconciled.doc_mutated
         } else {
             false
         };
@@ -5904,7 +6183,7 @@ async fn run_with_options_under_store_lock_inner(
         } else {
             false
         };
-        if doc_mutated || cleaned {
+        if (doc_mutated || cleaned) && !concurrent_manifest_dep_drift {
             manifest::refresh_finalized_manifest_lockfile_state(
                 client,
                 &route_table,
@@ -6186,6 +6465,15 @@ async fn run_with_options_under_store_lock_inner(
     // An unconfirmed attribution is the command's error, so the install
     // reports nothing of its own: `--json` prints only that error.
     if emit_install_report && completion.is_confirmed() {
+        let staged_add_names: Option<Vec<String>> = manifest_finalizer.as_ref().map(|finalizer| {
+            finalizer
+                .staged
+                .entries
+                .iter()
+                .filter(|entry| !matches!(entry.kind, manifest::StagedKind::Skipped))
+                .map(|entry| entry.name.clone())
+                .collect()
+        });
         emit_online_install_report(OnlineInstallReportInput {
             project_dir,
             lockfile_path: &lockfile_path,
@@ -6256,6 +6544,7 @@ async fn run_with_options_under_store_lock_inner(
             v2_link_task_timings,
             slow_package_timings: &slow_package_timings,
             pre_install_direct_versions: &pre_install_direct_versions,
+            staged_add_names: staged_add_names.as_deref(),
             latest_versions: &latest_versions,
             is_add_invocation,
             verbose,
@@ -6288,7 +6577,15 @@ async fn run_with_options_under_store_lock_inner(
     // delegated to `write_install_hash`, which also captures
     // manifest mtimes into the v2 file format so the next up-to-date
     // check can take the mtime fast path.
-    if omit_policy.is_default() {
+    if skipped_optional_downloads || concurrent_manifest_dep_drift {
+        // Skip recording an up-to-date install-hash, omit-state, or workspace
+        // sync-noop record when optional packages were transiently skipped or
+        // `package.json` dependencies changed concurrently, so the next install
+        // reconciles cleanly instead of reporting up-to-date.
+        let _ = std::fs::remove_file(project_dir.join(".lpm").join("install-hash"));
+        crate::install_state::remove_omit_install_state(project_dir);
+        workspace::mark_recursive_install_records_withheld();
+    } else if omit_policy.is_default() {
         let proof_context = if !catalogs_cleaned
             && (direct_versions_out.is_none() || finalized_in_pipeline)
             && policy_project_dir == project_dir

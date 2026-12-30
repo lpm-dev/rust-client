@@ -2057,6 +2057,8 @@ fn populate_link_entry_with_fresh_object_rejects_digest_transplant() {
         published_record: None,
         published_record_identity: None,
         manifest_name: None,
+        manifest_version: None,
+        verified_for: Vec::new(),
     };
     assert!(!fresh_a.object_integrity.as_str().is_empty());
 
@@ -16742,4 +16744,237 @@ fn linux_lazy_conversion_skips_without_evicting_legacy_ctime_drift_and_strips_ro
     );
     let rec4_after = crate::v2::object_record::read_object_record(&obj_dir4).unwrap();
     assert_eq!(rec4_after.expected_file_count, Some(2));
+}
+
+#[test]
+fn extracted_and_reusable_objects_record_manifest_identity_and_verified_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"baz","version":"1.0.0"}"# as &[u8],
+        ),
+        ("index.js", b"module.exports = 'baz';" as &[u8]),
+    ]);
+    let (extracted, sri, _) = store
+        .with_verified_coordinate("baz", "1.0.0")
+        .extract_object_from_bytes_with_fresh_integrity(&tgz, None)
+        .unwrap();
+    assert_eq!(extracted.manifest_name(), Some("baz"));
+    assert_eq!(extracted.manifest_version(), Some("1.0.0"));
+    assert!(extracted.has_verified_for("baz", "1.0.0"));
+    assert!(extracted.matches_requested_identity("baz", "1.0.0"));
+    assert!(!extracted.matches_requested_identity("bar", "1.0.0"));
+    assert!(!extracted.matches_requested_identity("baz", "2.0.0"));
+
+    assert!(store.has_object_or_adopted_for_package(&sri, "baz", "1.0.0"));
+    assert!(!store.has_object_or_adopted_for_package(&sri, "bar", "1.0.0"));
+    assert!(!store.has_object_or_adopted_for_package(&sri, "baz", "2.0.0"));
+
+    // Recording a second verified coordinate appends without dropping the first.
+    assert!(store.record_verified_for(&sri, "alias-pkg", "1.0.0"));
+    assert!(store.has_object_or_adopted_for_package(&sri, "alias-pkg", "1.0.0"));
+    let reusable = store.reusable_object(&sri).unwrap().unwrap();
+    assert!(reusable.matches_requested_identity("baz", "1.0.0"));
+    assert!(reusable.matches_requested_identity("alias-pkg", "1.0.0"));
+    assert!(!reusable.matches_requested_identity("other-pkg", "1.0.0"));
+
+    // When `verified_for` is non-empty, self-declared tarball manifest fields
+    // alone must never satisfy an unverified coordinate.
+    let lying_tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"left","version":"1.0.0"}"# as &[u8],
+        ),
+        ("index.js", b"module.exports = 'other';" as &[u8]),
+    ]);
+    let (_lying_extracted, lying_sri, _) = store
+        .with_verified_coordinate("other-pkg", "9.0.0")
+        .extract_object_from_bytes_with_fresh_integrity(&lying_tgz, None)
+        .unwrap();
+    let lying_reusable = store.reusable_object(&lying_sri).unwrap().unwrap();
+    assert!(lying_reusable.matches_requested_identity("other-pkg", "9.0.0"));
+    assert!(!lying_reusable.matches_requested_identity("left", "1.0.0"));
+    assert!(!store.has_object_or_adopted_for_package(&lying_sri, "left", "1.0.0"));
+
+    // Stripping both manifest_name and manifest_version simulates an older record;
+    // one warm lookup backfills both together.
+    let mut legacy = read_object_record(&extracted.path).unwrap();
+    legacy.manifest_name = None;
+    legacy.manifest_version = None;
+    legacy.verified_for.clear();
+    replace_object_record(&extracted.path, &legacy).unwrap();
+
+    let backfilled = store.reusable_object(&sri).unwrap().unwrap();
+    assert_eq!(backfilled.manifest_name.as_deref(), Some("baz"));
+    assert_eq!(backfilled.manifest_version.as_deref(), Some("1.0.0"));
+    let on_disk = read_object_record(&extracted.path).unwrap();
+    assert_eq!(on_disk.manifest_name.as_deref(), Some("baz"));
+    assert_eq!(on_disk.manifest_version.as_deref(), Some("1.0.0"));
+}
+
+#[test]
+fn serialized_object_record_is_compatible_with_091_reader_and_round_trips_both_ways() {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Compat091MetadataBasis {
+        #[default]
+        Strict,
+        ClonePreserved,
+    }
+    #[derive(serde::Deserialize)]
+    struct Compat091TreeSnapshot {
+        schema: u32,
+        content_integrity: String,
+        metadata_integrity: String,
+        #[serde(default)]
+        metadata_basis: Compat091MetadataBasis,
+    }
+    #[derive(serde::Deserialize)]
+    struct Compat091ObjectRecord {
+        schema: u32,
+        source_sri: String,
+        object_integrity: String,
+        tree_snapshot: Compat091TreeSnapshot,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"compat-pkg","version":"2.3.4"}"# as &[u8],
+        ),
+        ("index.js", b"module.exports = 42;" as &[u8]),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_fresh_integrity(&tgz, None)
+        .unwrap();
+    assert!(store.record_verified_for(&sri, "compat-alias", "2.3.4"));
+
+    // Force StructuralWindow on the on-disk record so the wire encoding is
+    // verified deterministically regardless of host filesystem capabilities.
+    let mut sw_record = read_object_record(&extracted.path).unwrap();
+    sw_record.tree_snapshot = TreeSnapshot::for_structural_window(
+        &sw_record.tree_snapshot.content_integrity,
+        &sw_record.tree_snapshot.metadata_integrity,
+        1,
+        2,
+    );
+    replace_object_record(&extracted.path, &sw_record).unwrap();
+
+    // Read raw JSON written to disk.
+    let record_path = object_record_path(&extracted.path).unwrap();
+    let raw = std::fs::read_to_string(&record_path).unwrap();
+    assert!(raw.len() <= 8 * 1024, "record must stay within 8 KiB cap");
+    assert!(
+        !raw.contains("\"metadata_basis\":\"structural_window\""),
+        "wire format must not emit an unknown metadata_basis variant for 0.91 readers: {raw}"
+    );
+
+    // 1. New -> 0.91.0 direction: 0.91.0 deserializes cleanly and matches source integrity.
+    let parsed_091: Compat091ObjectRecord =
+        serde_json::from_str(&raw).expect("0.91 reader must deserialize current ObjectRecord");
+    assert_eq!(parsed_091.schema, 1);
+    assert_eq!(parsed_091.source_sri, sri);
+    assert_eq!(parsed_091.object_integrity, source_object_integrity(&sri));
+    assert_eq!(parsed_091.tree_snapshot.schema, 1);
+    assert_eq!(
+        parsed_091.tree_snapshot.content_integrity,
+        source_object_integrity(&sri)
+    );
+    assert!(!parsed_091.tree_snapshot.metadata_integrity.is_empty());
+    assert!(matches!(
+        parsed_091.tree_snapshot.metadata_basis,
+        Compat091MetadataBasis::Strict
+    ));
+
+    // Current reader still recovers MetadataBasis::StructuralWindow from the same file.
+    let current = read_object_record(&extracted.path).unwrap();
+    assert_eq!(
+        current.tree_snapshot.metadata_basis,
+        crate::v2::integrity::MetadataBasis::StructuralWindow
+    );
+
+    // 2. Legacy pre-fix nightly record with `"metadata_basis": "structural_window"` also loads.
+    let mut legacy_nightly: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    let snap_obj = legacy_nightly["tree_snapshot"].as_object_mut().unwrap();
+    snap_obj.remove("structural_window");
+    snap_obj.insert(
+        "metadata_basis".to_string(),
+        serde_json::Value::String("structural_window".to_string()),
+    );
+    std::fs::write(&record_path, serde_json::to_vec(&legacy_nightly).unwrap()).unwrap();
+    let from_nightly = read_object_record(&extracted.path)
+        .expect("legacy structural_window wire variant must still deserialize");
+    assert_eq!(
+        from_nightly.tree_snapshot.metadata_basis,
+        crate::v2::integrity::MetadataBasis::StructuralWindow
+    );
+
+    // 3. 0.91.0 -> New direction: minimal 0.91.0 record loads offline and backfills identity.
+    let minimal_091 = serde_json::json!({
+        "schema": 1,
+        "source_sri": sri,
+        "object_integrity": source_object_integrity(&sri),
+        "tree_snapshot": {
+            "schema": 1,
+            "content_integrity": source_object_integrity(&sri),
+            "metadata_integrity": parsed_091.tree_snapshot.metadata_integrity,
+        }
+    });
+    std::fs::write(&record_path, serde_json::to_vec(&minimal_091).unwrap()).unwrap();
+    let reused = store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("0.91.0 object must remain reusable offline by current store");
+    assert!(reused.matches_requested_identity("compat-pkg", "2.3.4"));
+    assert!(!reused.matches_requested_identity("other-pkg", "2.3.4"));
+}
+
+#[test]
+fn fused_cold_extract_seeds_verified_for_in_adopted_record_and_extracted_object() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at_with_policies(
+        dir.path(),
+        ObjectIntegrityPolicy::Source,
+        SecurityAnalysisPolicy::Disabled,
+    );
+    if !store.uses_direct_link_rename() {
+        return;
+    }
+    let key = arc_key("fused-verified-pkg", "1.0.0");
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"fused-verified-pkg","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'fused';\n"),
+    ]);
+    let sri = crate::compute_sri_hash(&tarball);
+    let spec = FusedLinkSpec {
+        graph_key: Arc::clone(&key),
+        deps: Vec::new(),
+        platform: Arc::new(sample_meta_platform()),
+    };
+
+    let res = store
+        .with_verified_coordinate("fused-verified-pkg", "1.0.0")
+        .extract_and_populate_link_from_owned_bytes_timed(tarball, &sri, Some(&sri), &spec)
+        .unwrap();
+    assert!(
+        res.link_entry.is_some(),
+        "scriptless Source-policy package should use fused cold extract"
+    );
+    assert!(
+        res.object.has_verified_for("fused-verified-pkg", "1.0.0"),
+        "fused ExtractedObject must already carry seeded verified_for"
+    );
+    let record = read_object_record(&res.object.path).unwrap();
+    assert!(
+        record.matches_requested_identity("fused-verified-pkg", "1.0.0"),
+        "published adopted ObjectRecord must persist seeded verified_for"
+    );
+    assert!(!record.matches_requested_identity("other-pkg", "1.0.0"));
 }

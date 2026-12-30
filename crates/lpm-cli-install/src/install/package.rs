@@ -550,9 +550,13 @@ impl InstallPackage {
                 }
                 _ => {
                     return self.integrity.as_deref().is_some_and(|sri| {
-                        v2_store
-                            .reusable_object_dir(sri)
-                            .is_ok_and(|object_dir| object_dir.is_some())
+                        let checked = v2_store.checked_pin(&self.name, &self.version, sri);
+                        let lookup_sri = checked.as_deref().unwrap_or(sri);
+                        v2_store.reusable_object(lookup_sri).is_ok_and(|obj| {
+                            obj.is_some_and(|reusable| {
+                                reusable.matches_requested_identity(&self.name, &self.version)
+                            })
+                        })
                     });
                 }
             }

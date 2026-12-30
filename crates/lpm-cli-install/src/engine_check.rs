@@ -307,9 +307,6 @@ impl DependencyEnginePolicy {
         required: &str,
         optional: bool,
     ) -> Result<bool, LpmError> {
-        if self.is_engine_checks_disabled() && self.json_output {
-            return Ok(true);
-        }
         match self.decide_dependency(package_name, package_version, required, optional)? {
             DependencyEngineDecision::Keep => Ok(true),
             DependencyEngineDecision::KeepWithWarning(warning) => {
@@ -338,9 +335,6 @@ impl DependencyEnginePolicy {
         is_direct: bool,
         optional: bool,
     ) -> Result<(), LpmError> {
-        if self.is_engine_checks_disabled() && self.json_output {
-            return Ok(());
-        }
         if !is_direct && !optional {
             match self.enforce_dependency(package_name, package_version, required, false) {
                 Ok(_) => return Ok(()),
@@ -425,34 +419,53 @@ impl DependencyEnginePolicy {
     }
 
     pub fn warn_dependency_mismatch(&self, warning: &str) {
-        if self.json_output {
-            return;
-        }
         if self.effective_node_version().is_none() {
             if !self
                 .emitted_missing_node_warning
                 .swap(true, Ordering::Relaxed)
             {
-                output::warn(warning);
+                crate::install::report_capture::push_structured_warning(serde_json::json!({
+                    "code": "engine_mismatch",
+                    "message": warning,
+                }));
+                if !self.json_output {
+                    output::warn(warning);
+                }
             }
             return;
         }
         let prev = self.emitted_dep_warnings.fetch_add(1, Ordering::Relaxed);
         if prev < MAX_DEPENDENCY_ENGINE_WARNINGS {
-            output::warn(warning);
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "engine_mismatch",
+                "message": warning,
+            }));
+            if !self.json_output {
+                output::warn(warning);
+            }
         } else if prev == MAX_DEPENDENCY_ENGINE_WARNINGS {
             let suffix = if !self.engine_strict.root {
                 "engine-strict disabled, ignoring"
             } else {
                 "set engine-strict = true to enforce"
             };
-            output::warn(&format!(
-                "additional dependencies declare incompatible engines.node ({suffix})"
-            ));
+            let summary =
+                format!("additional dependencies declare incompatible engines.node ({suffix})");
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "engine_mismatch",
+                "message": summary,
+            }));
+            if !self.json_output {
+                output::warn(&summary);
+            }
         }
     }
 
     pub fn warn(&self, warning: &str) {
+        crate::install::report_capture::push_structured_warning(serde_json::json!({
+            "code": "engine_mismatch",
+            "message": warning,
+        }));
         if !self.json_output {
             output::warn(warning);
         }
@@ -806,10 +819,15 @@ pub fn enforce_resolved_node_requirement_for_run(
     let result = policy.check_node_requirement(&required, source);
 
     if !engine_strict {
-        if let Err(mismatch) = result
-            && !json_output
-        {
-            output::warn(&format!("{mismatch} (engine-strict disabled, ignoring)"));
+        if let Err(mismatch) = result {
+            let warning = format!("{mismatch} (engine-strict disabled, ignoring)");
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "engine_mismatch",
+                "message": warning,
+            }));
+            if !json_output {
+                output::warn(&warning);
+            }
         }
         return Ok(());
     }
@@ -1034,18 +1052,23 @@ fn enforce_root_with_policy(
         return Ok(());
     }
 
-    if !policy.engine_strict.root && policy.json_output {
-        return Ok(());
-    }
-
     let lpm_result = check_lpm_engine(&root_pkg.engines);
     let node_result = root_pkg.engines.get("node").map_or(Ok(()), |required| {
         policy.check_node_requirement(required, "package.json > engines.node".to_string())
     });
 
     if !policy.engine_strict.root {
-        // Soft mode: surface mismatches as warnings once per workspace root, never abort.
+        // Soft mode: surface mismatches as structured warnings (for `--json`)
+        // and once per workspace root on stderr in human mode, never abort.
         let emit_once = |msg: &str| {
+            let warning = format!("{msg} (engine-strict disabled, ignoring)");
+            crate::install::report_capture::push_structured_warning(serde_json::json!({
+                "code": "engine_mismatch",
+                "message": warning,
+            }));
+            if policy.json_output {
+                return;
+            }
             static EMITTED: std::sync::OnceLock<
                 std::sync::Mutex<std::collections::HashSet<(PathBuf, String)>>,
             > = std::sync::OnceLock::new();
@@ -1058,17 +1081,13 @@ fn enforce_root_with_policy(
                 guard.insert(key)
             };
             if should_emit {
-                output::warn(&format!("{msg} (engine-strict disabled, ignoring)"));
+                output::warn(&warning);
             }
         };
-        if let Err(msg) = &lpm_result
-            && !policy.json_output
-        {
+        if let Err(msg) = &lpm_result {
             emit_once(&msg.to_string());
         }
-        if let Err(msg) = &node_result
-            && !policy.json_output
-        {
+        if let Err(msg) = &node_result {
             emit_once(&msg.to_string());
         }
         return Ok(());

@@ -3005,7 +3005,7 @@ async fn get_npm_version_metadata_direct_rejects_wrong_network_version_document(
     let version = "1.2.3";
 
     Mock::given(method("GET"))
-        .and(path(format!("/{pkg}/{version}")))
+        .and(path(format!("/{}/{version}", pkg.replacen('/', "%2f", 1))))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "name": "some-other-package",
             "version": version,
@@ -3078,7 +3078,7 @@ async fn get_npm_version_metadata_direct_uses_scoped_package_path() {
     let version = "2.0.0";
 
     Mock::given(method("GET"))
-        .and(path(format!("/{pkg}/{version}")))
+        .and(path(format!("/{}/{version}", pkg.replacen('/', "%2f", 1))))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "name": pkg,
             "version": version,
@@ -3113,7 +3113,7 @@ async fn get_npm_version_metadata_direct_refetches_wrong_cached_version_document
     let version = "3.2.1";
 
     Mock::given(method("GET"))
-        .and(path(format!("/{pkg}/{version}")))
+        .and(path(format!("/{}/{version}", pkg.replacen('/', "%2f", 1))))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "name": pkg,
             "version": version,

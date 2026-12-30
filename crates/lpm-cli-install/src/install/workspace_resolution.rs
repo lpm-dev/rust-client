@@ -1464,6 +1464,8 @@ fn dedupe_projected_importers_with_locked_siblings(
                     exclude_dirs,
                     route_table,
                     registry_client,
+                    projected,
+                    locked_donor_eligible,
                 )
             })
             .unwrap_or_default()
@@ -1506,16 +1508,14 @@ fn load_locked_workspace_sibling_donors(
     exclude_dirs: &[&Path],
     route_table: &lpm_registry::RouteTable,
     registry_client: &lpm_registry::RegistryClient,
+    projected: &[Option<lpm_resolver::ResolveResult>],
+    locked_donor_eligible: &[bool],
 ) -> Vec<lpm_resolver::ResolveResult> {
-    let lockfile_path = workspace_root.join(lpm_lockfile::LOCKFILE_NAME);
-    // Read the full workspace union lockfile directly (not `workspace_lockfile::
-    // read_full_shared`, which projects only the active single importer).
-    let Ok(lockfile) = lpm_lockfile::Lockfile::read_shared(&lockfile_path) else {
-        return Vec::new();
-    };
-    if !lockfile.has_workspace_projections() || lockfile.importers.is_empty() {
-        return Vec::new();
-    }
+    type LockfileStamp = (u64, u128);
+    type LockedDonorList = Arc<Vec<(String, Arc<lpm_resolver::ResolveResult>)>>;
+    type LockedDonorEntry = (LockfileStamp, LockedDonorList);
+    struct LockedDonorCache(std::sync::Mutex<HashMap<String, LockedDonorEntry>>);
+
     let canon_root =
         std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let excluded_importers: HashSet<String> = exclude_dirs
@@ -1531,56 +1531,160 @@ fn load_locked_workspace_sibling_donors(
         })
         .collect();
 
-    // Verify locked siblings still belong to the active workspace so stale
-    // deleted importers never donate packages.
-    let active_importers: Option<HashSet<String>> =
-        crate::workspace_discovery_cache::discover_workspace(workspace_root)
-            .ok()
-            .flatten()
-            .map(|ws| {
-                let mut set = HashSet::with_capacity(ws.members.len() + 1);
-                set.insert(".".to_string());
-                for member in &ws.members {
-                    let canon_member =
-                        std::fs::canonicalize(&member.path).unwrap_or_else(|_| member.path.clone());
-                    if let Ok(rel) = canon_member
-                        .strip_prefix(&canon_root)
-                        .or_else(|_| member.path.strip_prefix(workspace_root))
-                    {
-                        let key = rel.to_string_lossy().replace('\\', "/");
-                        if !key.is_empty() {
-                            set.insert(key);
+    let lockfile_path = workspace_root.join(lpm_lockfile::LOCKFILE_NAME);
+    let build_all_donors = || -> Vec<(String, Arc<lpm_resolver::ResolveResult>)> {
+        // Read the full workspace union lockfile directly (not `workspace_lockfile::
+        // read_full_shared`, which projects only the active single importer).
+        let Ok(lockfile) = lpm_lockfile::Lockfile::read_shared(&lockfile_path) else {
+            return Vec::new();
+        };
+        if !lockfile.has_workspace_projections() || lockfile.importers.is_empty() {
+            return Vec::new();
+        }
+        // Verify locked siblings still belong to the active workspace so stale
+        // deleted importers never donate packages.
+        let active_importers: Option<HashSet<String>> =
+            crate::workspace_discovery_cache::discover_workspace(workspace_root)
+                .ok()
+                .flatten()
+                .map(|ws| {
+                    let mut set = HashSet::with_capacity(ws.members.len() + 1);
+                    set.insert(".".to_string());
+                    for member in &ws.members {
+                        let canon_member = std::fs::canonicalize(&member.path)
+                            .unwrap_or_else(|_| member.path.clone());
+                        if let Ok(rel) = canon_member
+                            .strip_prefix(&canon_root)
+                            .or_else(|_| member.path.strip_prefix(workspace_root))
+                        {
+                            let key = rel.to_string_lossy().replace('\\', "/");
+                            if !key.is_empty() {
+                                set.insert(key);
+                            }
                         }
                     }
-                }
-                set
-            });
+                    set
+                });
 
-    let mut donors = Vec::new();
-    for (importer_key, snapshot) in &lockfile.importers {
-        if excluded_importers.contains(importer_key)
-            || active_importers
+        let mut donors = Vec::new();
+        for (importer_key, snapshot) in &lockfile.importers {
+            if active_importers
                 .as_ref()
                 .is_some_and(|active| !active.contains(importer_key))
-            || snapshot.dedupe_peer_dependents == Some(false)
-            || !snapshot.removed_peers.is_empty()
-            || !snapshot.patches.is_empty()
-            || !snapshot.overrides.is_empty()
-            || !snapshot.pnpm_overrides.is_empty()
-            || !snapshot.lpm_overrides.is_empty()
-            || !snapshot.resolutions.is_empty()
-            || snapshot.package_extensions_fingerprint.is_some()
-            || snapshot.locked_packages.is_empty()
-        {
-            continue;
+                || snapshot.dedupe_peer_dependents == Some(false)
+                || !snapshot.removed_peers.is_empty()
+                || !snapshot.patches.is_empty()
+                || !snapshot.overrides.is_empty()
+                || !snapshot.pnpm_overrides.is_empty()
+                || !snapshot.lpm_overrides.is_empty()
+                || !snapshot.resolutions.is_empty()
+                || snapshot.package_extensions_fingerprint.is_some()
+                || snapshot.locked_packages.is_empty()
+            {
+                continue;
+            }
+            if let Some(donor) =
+                locked_importer_as_donor_result(&lockfile, snapshot, route_table, registry_client)
+            {
+                donors.push((importer_key.clone(), Arc::new(donor)));
+            }
         }
-        if let Some(donor) =
-            locked_importer_as_donor_result(&lockfile, snapshot, route_table, registry_client)
-        {
-            donors.push(donor);
+        donors
+    };
+
+    let all_donors: LockedDonorList = if let Some(workspace) =
+        crate::workspace_discovery_cache::active_workspace(workspace_root)
+    {
+        let stamp = std::fs::metadata(&lockfile_path)
+            .ok()
+            .map_or((0, 0), |meta| {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                (meta.len(), mtime)
+            });
+        let cache_key = format!(
+            "{}\0{}\0{}",
+            route_table.routing_fingerprint(),
+            registry_client.base_url(),
+            registry_client.npm_registry_url(),
+        );
+        let cache = match crate::workspace_discovery_cache::memoized(&workspace, || {
+            Ok::<_, std::convert::Infallible>(LockedDonorCache(std::sync::Mutex::new(
+                HashMap::new(),
+            )))
+        }) {
+            Ok(cache) => cache,
+            Err(never) => match never {},
+        };
+        let existing = cache
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&cache_key)
+            .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+            .map(|(_, list)| Arc::clone(list));
+        if let Some(cached) = existing {
+            cached
+        } else {
+            let computed = Arc::new(build_all_donors());
+            let mut guard = cache
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Evict any prior lockfile stamp in place for this routing key.
+            guard.insert(cache_key, (stamp, Arc::clone(&computed)));
+            computed
+        }
+    } else {
+        Arc::new(build_all_donors())
+    };
+
+    // Expand donor selection to a fixed-point transitive closure: if a kept
+    // donor supplies optional peers for `A` (introducing `B`), any donor
+    // supplying optional peers for `B` is also retained so filtered/member
+    // installs match full workspace peer graphs while still avoiding clones of
+    // completely unrelated locked siblings.
+    let mut active_coords: HashSet<(String, &lpm_resolver::NpmVersion)> = projected
+        .iter()
+        .zip(locked_donor_eligible.iter())
+        .filter(|&(_, &elig)| elig)
+        .filter_map(|(slot, _)| slot.as_ref())
+        .flat_map(|res| res.packages.iter())
+        .map(|pkg| (pkg.package.canonical_name(), &pkg.version))
+        .collect();
+    let mut kept_donors = vec![false; all_donors.len()];
+    loop {
+        let mut added_any = false;
+        for (idx, (key, donor)) in all_donors.iter().enumerate() {
+            if kept_donors[idx] || excluded_importers.contains(key) {
+                continue;
+            }
+            let supplies_active_optional_peer = donor.packages.iter().any(|pkg| {
+                pkg.peers.iter().any(|peer| peer.optional)
+                    && active_coords.contains(&(pkg.package.canonical_name(), &pkg.version))
+            });
+            if supplies_active_optional_peer {
+                kept_donors[idx] = true;
+                added_any = true;
+                for pkg in &donor.packages {
+                    active_coords.insert((pkg.package.canonical_name(), &pkg.version));
+                }
+            }
+        }
+        if !added_any {
+            break;
         }
     }
-    donors
+
+    all_donors
+        .iter()
+        .zip(kept_donors)
+        .filter(|(_, keep)| *keep)
+        .map(|((_, donor), _)| (**donor).clone())
+        .collect()
 }
 
 fn locked_importer_as_donor_result(
@@ -1790,6 +1894,7 @@ pub(super) fn reconcile_ambient_peer_roots(
     packages: &mut [InstallPackage],
     ambient_peer_installs: &mut Vec<String>,
     manifest_dependencies: &HashSet<&str>,
+    root_required_peers: &HashSet<&str>,
     member_links: &HashSet<&str>,
 ) -> Result<(), LpmError> {
     // A dependency's automatic peer never holds a name the project's own
@@ -1828,6 +1933,9 @@ pub(super) fn reconcile_ambient_peer_roots(
         .collect::<HashSet<_>>();
     for package in packages.iter() {
         for peer in &package.peers {
+            if peer.optional {
+                continue;
+            }
             let Some(target) = package.peer_targets.get(&peer.local_name) else {
                 continue;
             };
@@ -1846,9 +1954,38 @@ pub(super) fn reconcile_ambient_peer_roots(
         .filter(|name| manifest_dependencies.contains(name.as_str()))
         .map(String::as_str)
         .collect::<HashSet<_>>();
+    let mut required_peer_targets: HashSet<String> = packages
+        .iter()
+        .flat_map(|package| package.peers.iter())
+        .filter(|peer| !peer.optional)
+        .map(|peer| peer.target_name.clone())
+        .collect();
+    required_peer_targets.extend(root_required_peers.iter().map(|name| (*name).to_string()));
+    let mut dropped_ambient: HashSet<String> = HashSet::new();
     ambient_peer_installs.retain(|name| {
-        !declared_root_links.contains(name.as_str()) && !member_links.contains(name.as_str())
+        let keep = !declared_root_links.contains(name.as_str())
+            && !member_links.contains(name.as_str())
+            && required_peer_targets.contains(name.as_str());
+        if !keep
+            && !declared_root_links.contains(name.as_str())
+            && !member_links.contains(name.as_str())
+        {
+            dropped_ambient.insert(name.clone());
+        }
+        keep
     });
+    if !dropped_ambient.is_empty() {
+        for package in packages.iter_mut().filter(|package| !package.is_direct) {
+            if let Some(names) = &mut package.root_link_names {
+                names.retain(|name| {
+                    manifest_dependencies.contains(name.as_str()) || !dropped_ambient.contains(name)
+                });
+                if names.is_empty() {
+                    package.root_link_names = None;
+                }
+            }
+        }
+    }
     ambient_peer_installs.sort_unstable();
     ambient_peer_installs.dedup();
 
@@ -1866,7 +2003,7 @@ pub(super) fn reconcile_ambient_peer_roots(
             .iter()
             .flat_map(|package| {
                 package.peers.iter().filter_map(|peer| {
-                    (peer.target_name == *ambient)
+                    (!peer.optional && peer.target_name == *ambient)
                         .then(|| package.peer_targets.get(&peer.local_name).copied())
                         .flatten()
                 })
@@ -3859,6 +3996,7 @@ mod tests {
             &mut ambient,
             &HashSet::from(["workspace-lib"]),
             &HashSet::new(),
+            &HashSet::new(),
         )
         .expect("reconcile declared workspace provider");
 
@@ -3902,6 +4040,7 @@ mod tests {
             &mut packages,
             &mut ambient,
             &HashSet::from(["react-17"]),
+            &HashSet::new(),
             &HashSet::new(),
         )
         .expect("reconcile canonical peer beside manifest alias");
@@ -3957,6 +4096,7 @@ mod tests {
             &mut packages,
             &mut ambient,
             &HashSet::from(["foo", "zz-p2"]),
+            &HashSet::new(),
             &HashSet::new(),
         )
         .expect("an unresolved optional declaration leaves the automatic peer its root");

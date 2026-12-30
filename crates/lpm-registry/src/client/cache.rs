@@ -1610,9 +1610,9 @@ impl RegistryClient {
                 }
                 crate::UpstreamRoute::Custom { target, auth } => {
                     let base_url = target.base_url.trim_end_matches('/');
-                    if let Ok(destination) =
-                        super::RequestDestination::parse(&format!("{base_url}/{name}"))
-                    {
+                    if let Ok(destination) = super::RequestDestination::parse(
+                        &super::metadata::npm_packument_url(base_url, name),
+                    ) {
                         let url = destination.as_str();
                         candidate_keys.push(format!(
                             "npm-full:{}:{url}",
@@ -2442,7 +2442,9 @@ impl RegistryClient {
             self.invalidate_public_npm_metadata(name, PublicNpmAccess::with_auth(auth));
             return;
         }
-        let Ok(destination) = RequestDestination::parse(&format!("{base_url}/{name}")) else {
+        let Ok(destination) =
+            RequestDestination::parse(&super::metadata::npm_packument_url(base_url, name))
+        else {
             return;
         };
         let url = destination.as_str();

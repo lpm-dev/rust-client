@@ -1526,6 +1526,9 @@ fn slim_error_lines(error: &lpm_common::LpmError) -> Vec<SlimErrorLine> {
             diagnostic_lines("Tunnel domain refused", Some(message), error)
         }
         lpm_common::LpmError::Store(reason) => diagnostic_lines("Store error", Some(reason), error),
+        lpm_common::LpmError::StoreObjectIdentityUnverified(reason) => {
+            diagnostic_lines("Store object identity unverified", Some(reason), error)
+        }
         lpm_common::LpmError::ProjectFile(reason) => {
             diagnostic_lines("Project file error", Some(reason), error)
         }

@@ -7,6 +7,18 @@ use super::*;
 mod preferred;
 pub(super) mod version_selection;
 
+/// Encode a scoped npm package name (`@scope/name`) as `@scope%2fname` for
+/// registry HTTP packument requests and cache keys.
+pub(super) fn npm_packument_url(base_url: &str, name: &str) -> String {
+    let base_url = base_url.trim_end_matches('/');
+    if name.starts_with('@') && name.contains('/') {
+        let encoded = name.replacen('/', "%2f", 1);
+        format!("{base_url}/{encoded}")
+    } else {
+        format!("{base_url}/{name}")
+    }
+}
+
 /// Caller-supplied hints from an already-validated abbreviated packument that
 /// allow public npm age-only release-time hydration to fetch just the tail
 /// (`206 Partial Content`) of multi-MB full packuments with fail-closed checks.
@@ -791,8 +803,7 @@ impl RegistryClient {
         name: &str,
         auth: Option<&crate::npmrc::RegistryAuth>,
     ) -> Option<String> {
-        let base_url = base_url.trim_end_matches('/');
-        let destination = RequestDestination::parse(&format!("{base_url}/{name}")).ok()?;
+        let destination = RequestDestination::parse(&npm_packument_url(base_url, name)).ok()?;
         let url = destination.as_str();
         Some(format!(
             "npm-full-resolver:{}:{url}",
@@ -2372,7 +2383,7 @@ impl RegistryClient {
             return finish!(Ok(cached));
         }
         let direct_cache_validator = self.read_cache_validator_async(&direct_cache_key).await;
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         tracing::debug!("fetching {name} from npm registry");
         let req = self
             .http
@@ -2616,7 +2627,7 @@ impl RegistryClient {
             .as_ref()
             .and_then(|validator| validator.age_seconds);
 
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         tracing::debug!("fetching {name} direct from npm registry");
         let req = self
             .npm_registry_get(&npm_url, "application/vnd.npm.install-v1+json", access)
@@ -3260,9 +3271,13 @@ impl RegistryClient {
             }
 
             let npm_url = if from_history {
-                format!("{}/{}", self.npm_registry_url, name)
+                npm_packument_url(&self.npm_registry_url, name)
             } else {
-                format!("{}/{}/{}", self.npm_registry_url, name, version)
+                format!(
+                    "{}/{}",
+                    npm_packument_url(&self.npm_registry_url, name),
+                    version
+                )
             };
             tracing::debug!("fetching {name}@{version} direct from npm registry");
             let req = self
@@ -3610,7 +3625,7 @@ impl RegistryClient {
             return finish!(Ok(cached));
         }
         let direct_cache_validator = self.read_cache_validator_async(&direct_cache_key).await;
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let req = self
             .http
             .for_url_inner(&npm_url)
@@ -3805,7 +3820,7 @@ impl RegistryClient {
         } else {
             None
         };
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let req = self
             .npm_registry_get(&npm_url, "application/json", PublicNpmAccess::ANONYMOUS)
             .await?;
@@ -3922,7 +3937,7 @@ impl RegistryClient {
         } else {
             None
         };
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let req = self
             .http
             .for_url_inner(&npm_url)
@@ -4852,7 +4867,7 @@ impl RegistryClient {
             }};
         }
 
-        let npm_url = format!("{}/{}", self.npm_registry_url, name);
+        let npm_url = npm_packument_url(&self.npm_registry_url, name);
         let lane = self.http.next_policy_lane();
 
         // Fast path for public npm age-only hydration: npm's CDN honours suffix
@@ -5194,7 +5209,7 @@ impl RegistryClient {
     ) -> lpm_common::BoxFuture<'fut, Result<ReleaseTimeMetadata, LpmError>> {
         Box::pin(async move {
             crate::timing::record_metadata_request(name);
-            let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+            let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
             let url = destination.as_str();
             let principal =
                 principal_fingerprint(auth, self.http.identity_fp_for_destination(&destination));
@@ -5942,7 +5957,7 @@ impl RegistryClient {
                 .await;
         }
         crate::timing::record_metadata_request(name);
-        let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+        let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
         let url = destination.as_str();
         let mut timings = PackageMetadataFetchTimings::default();
 
@@ -6221,7 +6236,7 @@ impl RegistryClient {
     ) -> Result<std::sync::Arc<PackageMetadata>, LpmError> {
         crate::timing::record_metadata_request(name);
         let base_url = base_url.trim_end_matches('/');
-        let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+        let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
         let cache_key = self
             .npm_custom_full_resolver_metadata_cache_key(base_url, name, auth)
             .ok_or_else(|| {
@@ -6394,7 +6409,7 @@ impl RegistryClient {
         use_cache: bool,
     ) -> Result<PackageMetadata, LpmError> {
         crate::timing::record_metadata_request(name);
-        let destination = RequestDestination::parse(&format!("{base_url}/{name}"))?;
+        let destination = RequestDestination::parse(&npm_packument_url(base_url, name))?;
         let url = destination.as_str();
         let cache_key = format!(
             "npm-full:{}:{url}",

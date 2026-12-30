@@ -138,11 +138,13 @@ impl EffectiveConfig {
         }
         add_save_entries(
             &mut entries,
+            &mut warnings,
+            &mut human_warnings,
             &project_toml,
             &project_toml_path,
             workspace_toml,
             &workspace_toml_path,
-            is_same_root,
+            (!is_same_root).then_some(workspace_root),
             &global,
             &global_path,
             &user_source,
@@ -336,68 +338,67 @@ fn push_entry_row(table: &mut install_ui::Table, entry: &EffectiveConfigEntry, k
 #[allow(clippy::too_many_arguments)]
 fn add_save_entries(
     entries: &mut Vec<EffectiveConfigEntry>,
+    warnings: &mut Vec<serde_json::Value>,
+    human_warnings: &mut Vec<String>,
     project: &toml::map::Map<String, toml::Value>,
     project_path: &Path,
     workspace: &toml::map::Map<String, toml::Value>,
     workspace_path: &Path,
-    is_same_root: bool,
+    workspace_root_for_member: Option<&Path>,
     global: &GlobalConfig,
     global_path: &Path,
     user_source: &str,
 ) -> Result<(), LpmError> {
-    let project_prefix = read_save_prefix(project, project_path)?;
-    let workspace_prefix = if is_same_root {
-        None
-    } else {
-        read_save_prefix(workspace, workspace_path)?
+    let resolved = crate::save_config::SaveConfigLoader::resolve_from_tables(
+        project,
+        project_path,
+        workspace,
+        workspace_path,
+        workspace_root_for_member,
+        global.table(),
+        global_path,
+    )?;
+    let source_label = |source: crate::save_config::SaveConfigSource| -> &str {
+        match source {
+            crate::save_config::SaveConfigSource::ProjectToml => PROJECT_TOML_SOURCE,
+            crate::save_config::SaveConfigSource::WorkspaceToml => WORKSPACE_TOML_SOURCE,
+            crate::save_config::SaveConfigSource::GlobalConfig => user_source,
+            crate::save_config::SaveConfigSource::Default => DEFAULT_SOURCE,
+        }
     };
-    let global_prefix = read_save_prefix(global.table(), global_path)?;
-    let prefix = project_prefix
-        .or(workspace_prefix)
-        .or(global_prefix)
+    let prefix = resolved
+        .config
+        .save_prefix
         .unwrap_or(crate::save_spec::SavePrefix::Caret)
         .as_str();
-    let project_exact = read_optional_bool_from_table(project, "save-exact", project_path)?;
-    let workspace_exact = if is_same_root {
-        None
-    } else {
-        read_optional_bool_from_table(workspace, "save-exact", workspace_path)?
-    };
-    let global_exact = read_optional_bool_from_table(global.table(), "save-exact", global_path)?;
-    let save_exact = project_exact
-        .or(workspace_exact)
-        .or(global_exact)
-        .unwrap_or(false);
-    let prefix_source = if project.contains_key("save-prefix") {
-        PROJECT_TOML_SOURCE
-    } else if !is_same_root && workspace.contains_key("save-prefix") {
-        "workspace lpm.toml"
-    } else if global.get_value("save-prefix").is_some() {
-        user_source
-    } else {
-        DEFAULT_SOURCE
-    };
-    let exact_source = if project.contains_key("save-exact") {
-        PROJECT_TOML_SOURCE
-    } else if !is_same_root && workspace.contains_key("save-exact") {
-        "workspace lpm.toml"
-    } else if global.get_value("save-exact").is_some() {
-        user_source
-    } else {
-        DEFAULT_SOURCE
-    };
     entries.push(EffectiveConfigEntry::new(
         "save-prefix",
         prefix,
-        prefix_source,
+        source_label(resolved.save_prefix_source),
         GROUP_SAVE,
     ));
     entries.push(EffectiveConfigEntry::new(
         "save-exact",
-        save_exact,
-        exact_source,
+        resolved.config.save_exact,
+        source_label(resolved.save_exact_source),
         GROUP_SAVE,
     ));
+    for ignored in resolved.ignored_member_keys {
+        let message = format!(
+            "ignoring `{}` in workspace member {}; workspace save policy is controlled by {}",
+            ignored.key,
+            ignored.member_path.display(),
+            ignored.workspace_root.join("lpm.toml").display(),
+        );
+        warnings.push(serde_json::json!({
+            "code": "workspace_member_save_config_ignored",
+            "key": ignored.key,
+            "member_path": ignored.member_path.display().to_string(),
+            "workspace_root": ignored.workspace_root.display().to_string(),
+            "message": message,
+        }));
+        human_warnings.push(message);
+    }
     Ok(())
 }
 
@@ -1656,8 +1657,13 @@ fn add_install_entries(
         GROUP_INSTALL,
     ));
     let global_auto_peers = read_optional_bool(global, "auto-install-peers", global_path)?;
+    let workspace_auto_peers = workspace_root_for_verify
+        .filter(|root| !lpm_workspace::is_same_directory(root, project_dir_for_verify))
+        .and(root_package.lpm.as_ref())
+        .and_then(|root_lpm| root_lpm.auto_install_peers);
     let auto_peers = lpm
         .and_then(|lpm| lpm.auto_install_peers)
+        .or(workspace_auto_peers)
         .or(global_auto_peers)
         .unwrap_or(true);
     entries.push(EffectiveConfigEntry::new(
@@ -1665,6 +1671,8 @@ fn add_install_entries(
         auto_peers,
         if lpm.and_then(|lpm| lpm.auto_install_peers).is_some() {
             PACKAGE_JSON_SOURCE
+        } else if workspace_auto_peers.is_some() {
+            "workspace package.json"
         } else if global_auto_peers.is_some() {
             user_source
         } else {
@@ -2225,19 +2233,7 @@ fn read_optional_bool(
         .ok_or_else(|| invalid_global_value(path, key, "true or false"))
 }
 
-fn read_optional_bool_from_table(
-    table: &toml::map::Map<String, toml::Value>,
-    key: &str,
-    path: &Path,
-) -> Result<Option<bool>, LpmError> {
-    let Some(value) = table.get(key) else {
-        return Ok(None);
-    };
-    crate::save_config::coerce_bool(value)
-        .map(Some)
-        .ok_or_else(|| invalid_global_value(path, key, "true or false"))
-}
-
+#[cfg(test)]
 fn read_save_prefix(
     table: &toml::map::Map<String, toml::Value>,
     path: &Path,

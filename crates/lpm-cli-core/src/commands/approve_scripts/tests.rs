@@ -2974,8 +2974,13 @@ async fn provenance_batch_treats_registry_transport_failure_as_degraded() {
 /// [`make_blocked`] gives it and no attestation.
 async fn registry_publishing(name: &str) -> wiremock::MockServer {
     let registry = wiremock::MockServer::start().await;
+    let packument_path = if name.starts_with('@') {
+        format!("/{}", name.replacen('/', "%2f", 1))
+    } else {
+        format!("/{name}")
+    };
     wiremock::Mock::given(wiremock::matchers::method("GET"))
-        .and(wiremock::matchers::path(format!("/{name}")))
+        .and(wiremock::matchers::path(packument_path))
         .respond_with(
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "name": name,

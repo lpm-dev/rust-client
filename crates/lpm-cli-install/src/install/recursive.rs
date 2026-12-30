@@ -3517,6 +3517,27 @@ async fn try_run_consolidated_workspace_warm_replay(
                 return Ok(None);
             }
         }
+        for prepared in &prepared_targets {
+            for pkg in &prepared.packages {
+                let is_local = matches!(
+                    pkg.source_kind(),
+                    Ok(lpm_lockfile::Source::Directory { .. })
+                        | Ok(lpm_lockfile::Source::Link { .. })
+                );
+                if is_local {
+                    continue;
+                }
+                let Some(sri) = pkg.integrity.as_deref() else {
+                    return Ok(None);
+                };
+                let Some(reusable) = validation.reusable(sri) else {
+                    return Ok(None);
+                };
+                if !reusable.matches_requested_identity(&pkg.name, &pkg.version) {
+                    return Ok(None);
+                }
+            }
+        }
 
         // Step 2: enter rollback transactions for every selected target and
         // build all LinkPlanV2s + deduplicated union GraphKey worklist.
@@ -4226,7 +4247,11 @@ fn maybe_spawn_workspace_replay_prefetch(
     let all_probed_present = prefetch_packages[..probe_count].iter().all(|package| {
         package.integrity.as_deref().is_some_and(|integrity| {
             let checked = store_v2.checked_pin(&package.name, &package.version, integrity);
-            store_v2.has_object_or_adopted(checked.as_deref().unwrap_or(integrity))
+            store_v2.has_object_or_adopted_for_package(
+                checked.as_deref().unwrap_or(integrity),
+                &package.name,
+                &package.version,
+            )
         })
     });
     if all_probed_present {
@@ -5295,6 +5320,13 @@ fn target_lockfile_is_replay_ready(
         .lpm
         .as_ref()
         .and_then(|lpm| lpm.auto_install_peers)
+        .or_else(|| {
+            workspace
+                .root_package
+                .lpm
+                .as_ref()
+                .and_then(|lpm| lpm.auto_install_peers)
+        })
         .or(global_auto_install_peers)
         .unwrap_or(true);
     if lockfile_needs_peer_state_repair(lockfile, auto_install_peers)

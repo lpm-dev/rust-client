@@ -597,6 +597,12 @@ pub(super) fn validate_frozen_importer_manifest_preflight(
         .lpm
         .as_ref()
         .and_then(|lpm| lpm.auto_install_peers)
+        .or_else(|| {
+            workspace_root
+                .lpm
+                .as_ref()
+                .and_then(|lpm| lpm.auto_install_peers)
+        })
         .or(global_auto_install_peers)
         .unwrap_or(true);
     let allow_unused_patches = resolve_allow_unused_patches(package, Some(workspace_root));

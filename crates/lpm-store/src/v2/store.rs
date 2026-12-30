@@ -117,7 +117,10 @@ const COMPAT_DIR: &str = "compat";
 const BUILDS_DIR: &str = "builds";
 
 enum FileCasSourceFinish {
-    Ready(Option<VerifiedObjectIntegrity>),
+    Ready {
+        integrity: Option<VerifiedObjectIntegrity>,
+        verified_coordinate_persisted: bool,
+    },
     Unusable,
 }
 
@@ -125,6 +128,7 @@ struct FileCasFinishContext<'a> {
     prepared: Option<&'a PreparedSourceRecord>,
     reuse_timings: Option<&'a mut ReusableObjectCheckTimings>,
     validation_batch: Option<&'a ReusableObjectValidationBatch>,
+    holds_adopt_write_lock: bool,
 }
 
 /// Bytes read from a tarball file at a time. A larger buffer than the
@@ -549,6 +553,63 @@ impl StoreV2Paths {
         })
     }
 
+    /// Lock-free read-only existence + identity probe covering `objects/<sri>/`
+    /// and adopted link directories. Used by hot replay/admit probes without
+    /// contending on global object-move locks.
+    pub fn has_object_or_adopted_for_package(&self, sri: &str, name: &str, version: &str) -> bool {
+        let Ok(canonical) = self.object_dir(sri) else {
+            return false;
+        };
+        let canonical_exists = super::integrity::is_real_directory(&canonical);
+        if let Some(record) = read_object_record(&canonical)
+            && record.source_sri == sri
+        {
+            let target_dir = if canonical_exists {
+                Some(canonical)
+            } else {
+                resolve_adopted_link_pkg_dir(self.root(), &record)
+            };
+            let Some(target_dir) = target_dir else {
+                return false;
+            };
+            if record.matches_requested_identity(name, version) {
+                return true;
+            }
+            if record.verified_for.is_empty()
+                && (record.manifest_name.is_none() || record.manifest_version.is_none())
+            {
+                let (disk_name, disk_version) = read_manifest_identity_from_dir(&target_dir);
+                return super::object_record::identity_matches_requested(
+                    record.manifest_name.as_deref().or(disk_name.as_deref()),
+                    record
+                        .manifest_version
+                        .as_deref()
+                        .or(disk_version.as_deref()),
+                    &record.verified_for,
+                    name,
+                    version,
+                );
+            }
+            return false;
+        }
+        if canonical_exists {
+            let sidecar_verified_for =
+                super::object_record::read_verified_for_sidecar(&canonical, sri);
+            if !sidecar_verified_for.is_empty() {
+                return super::object_record::identity_matches_requested(
+                    None,
+                    None,
+                    &sidecar_verified_for,
+                    name,
+                    version,
+                );
+            }
+            let (disk_name, disk_version) = read_manifest_identity_from_dir(&canonical);
+            return disk_name.as_deref() == Some(name) && disk_version.as_deref() == Some(version);
+        }
+        false
+    }
+
     /// Path that the sidecar would record for `sri` — the same as
     /// [`Self::object_dir`] but expressed relative to [`Self::root`]
     /// so the on-disk form is `$LPM_HOME`-portable.
@@ -930,6 +991,13 @@ pub struct ReusableObject {
     /// Cached `ObjectRecord::manifest_name` captured from `package.json` on
     /// cold extraction so warm hits can detect name mismatches without extra I/O.
     pub manifest_name: Option<String>,
+    /// Cached `ObjectRecord::manifest_version` captured from `package.json` on
+    /// cold extraction so warm hits can verify `(name, version)` binding without
+    /// extra I/O.
+    pub manifest_version: Option<String>,
+    /// Cached `ObjectRecord::verified_for` coordinates verified against this
+    /// object's integrity during cold downloads.
+    pub verified_for: Vec<String>,
     /// Present ONLY when this in-memory `ReusableObject` was converted from a
     /// canonical `objects/<sri>` `ExtractedObject` whose staging rename was won
     /// by THIS process (`DECISIONS.md` #10). Callers MUST re-verify
@@ -943,6 +1011,28 @@ pub struct ReusableObject {
     pub expected_total_bytes: Option<u64>,
 }
 
+impl ReusableObject {
+    /// Returns `true` iff this stored object is bound to `(name, version)` via
+    /// its recorded `package.json` identity or `verified_for` coordinates.
+    pub fn matches_requested_identity(&self, name: &str, version: &str) -> bool {
+        super::object_record::identity_matches_requested(
+            self.manifest_name.as_deref(),
+            self.manifest_version.as_deref(),
+            &self.verified_for,
+            name,
+            version,
+        )
+    }
+
+    pub fn warm_manifest_identity(&self) -> super::object_record::WarmManifestIdentity {
+        super::object_record::WarmManifestIdentity {
+            manifest_name: self.manifest_name.clone(),
+            manifest_version: self.manifest_version.clone(),
+            verified_for: self.verified_for.clone(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ReusableObjectValidationBatch {
     file_cas: Option<FileCasValidationBatch>,
@@ -952,24 +1042,41 @@ pub struct ReusableObjectValidationBatch {
     meta_dir_fd: Arc<std::sync::OnceLock<Option<std::os::fd::OwnedFd>>>,
 }
 
-fn parse_manifest_name_from_bytes(bytes: &[u8]) -> Option<String> {
+fn parse_manifest_identity_from_bytes(bytes: &[u8]) -> (Option<String>, Option<String>) {
     #[derive(serde::Deserialize)]
-    struct ManifestNameOnly {
+    struct ManifestIdentityOnly {
         #[serde(default)]
         name: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
     }
-    let text = std::str::from_utf8(bytes).ok()?;
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return (None, None);
+    };
     let stripped = lpm_common::strip_utf8_bom_str(text);
-    serde_json::from_str::<ManifestNameOnly>(stripped)
-        .ok()
-        .and_then(|m| m.name)
+    let Ok(parsed) = serde_json::from_str::<ManifestIdentityOnly>(stripped) else {
+        return (None, None);
+    };
+    let name = parsed
+        .name
         .map(super::object_record::clamp_manifest_name)
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty());
+    let version = parsed
+        .version
+        .map(super::object_record::clamp_manifest_version)
+        .filter(|version| !version.is_empty());
+    (name, version)
+}
+
+pub fn read_manifest_identity_from_dir(dir: &Path) -> (Option<String>, Option<String>) {
+    let Ok(bytes) = lpm_common::read_file_capped(&dir.join("package.json"), 1024 * 1024) else {
+        return (None, None);
+    };
+    parse_manifest_identity_from_bytes(&bytes)
 }
 
 pub fn read_manifest_name_from_dir(dir: &Path) -> Option<String> {
-    let bytes = lpm_common::read_file_capped(&dir.join("package.json"), 1024 * 1024).ok()?;
-    parse_manifest_name_from_bytes(&bytes)
+    read_manifest_identity_from_dir(dir).0
 }
 
 impl Store {
@@ -1032,21 +1139,25 @@ impl Store {
         }
     }
 
-    /// Opportunistically backfills `manifest_name` into a canonical store
-    /// `ObjectRecord` under non-blocking in-process and cross-process object
-    /// locks. Callers holding `object_move_lock(sri).read()` must drop that
-    /// guard first to avoid self-deadlock. Returns `true` iff the backfill
-    /// actually persisted on disk.
-    fn try_backfill_manifest_name_locked(
+    /// Opportunistically backfills `manifest_name` and `manifest_version` into a
+    /// canonical store `ObjectRecord` under non-blocking in-process and
+    /// cross-process object locks. Callers holding `object_move_lock(sri).read()`
+    /// must drop that guard first to avoid self-deadlock. Returns `true` iff the
+    /// backfill actually persisted on disk.
+    fn try_backfill_manifest_identity_locked(
         &self,
         sri: &str,
         object_dir: &Path,
         expected_record: &ObjectRecord,
-        manifest_name: &str,
+        manifest_name: Option<&str>,
+        manifest_version: Option<&str>,
     ) -> bool {
-        if expected_record.manifest_name.is_some()
+        let needs_name =
+            expected_record.manifest_name.is_none() && manifest_name.is_some_and(|n| !n.is_empty());
+        let needs_version = expected_record.manifest_version.is_none()
+            && manifest_version.is_some_and(|v| !v.is_empty());
+        if (!needs_name && !needs_version)
             || expected_record.adopted_link_pkg_dir.is_some()
-            || manifest_name.is_empty()
             || !super::integrity::is_real_directory(object_dir)
             || !self.is_store_writable_for_sidecar_update(object_dir)
         {
@@ -1058,11 +1169,94 @@ impl Store {
         let Ok(Some(_adopt_lock)) = self.try_acquire_object_adopt_lock(sri) else {
             return false;
         };
-        super::object_record::backfill_manifest_name_if_unchanged(
+        super::object_record::backfill_manifest_identity_if_unchanged(
             object_dir,
             expected_record,
             manifest_name,
+            manifest_version,
         )
+    }
+
+    #[cfg(test)]
+    fn try_backfill_manifest_name_locked(
+        &self,
+        sri: &str,
+        object_dir: &Path,
+        expected_record: &ObjectRecord,
+        manifest_name: &str,
+    ) -> bool {
+        self.try_backfill_manifest_identity_locked(
+            sri,
+            object_dir,
+            expected_record,
+            Some(manifest_name),
+            None,
+        )
+    }
+
+    /// Acquire `adopt-<sri>.lock` with a brief bounded retry loop so transient
+    /// contention from another sidecar update does not drop `verified_for`.
+    fn acquire_object_adopt_lock_with_retry(
+        &self,
+        sri: &str,
+    ) -> Result<Option<lpm_common::SingleFileExclusiveLockHandle>, LpmError> {
+        const RETRY_DELAYS_MS: &[u64] = &[1, 2, 5, 10, 20, 40, 80];
+        for &delay_ms in RETRY_DELAYS_MS {
+            match self.try_acquire_object_adopt_lock(sri)? {
+                Some(guard) => return Ok(Some(guard)),
+                None => {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                }
+            }
+        }
+        self.try_acquire_object_adopt_lock(sri)
+    }
+
+    /// Record that a cold download for `(name, version)` verified against
+    /// `sri`, appending `name@version` to the object record's bounded
+    /// `verified_for` list (or external v3 sidecar). Returns `(persisted,
+    /// new_record_identity)` so callers can refresh `ExtractedObject` fast-path
+    /// sidecar identities after atomic replacement.
+    pub fn record_verified_for_with_identity(
+        &self,
+        sri: &str,
+        name: &str,
+        version: &str,
+    ) -> (bool, Option<RecordFileIdentity>) {
+        if name.is_empty() || version.is_empty() {
+            return (false, None);
+        }
+        let Ok(object_dir) = self.paths.object_dir(sri) else {
+            return (false, None);
+        };
+        if !self.is_store_writable_for_sidecar_update(&object_dir) {
+            return (false, None);
+        }
+        let _move_write_guard = self
+            .object_move_lock(sri)
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Ok(Some(_adopt_lock)) = self.acquire_object_adopt_lock_with_retry(sri) else {
+            return (false, None);
+        };
+        if self.file_cas.is_some() {
+            let persisted = super::object_record::append_verified_for_sidecar_if_needed(
+                &object_dir,
+                sri,
+                name,
+                version,
+            );
+            return (persisted, None);
+        }
+        match super::object_record::append_verified_for_if_needed(&object_dir, sri, name, version) {
+            Some(new_identity) => (true, new_identity),
+            None => (false, None),
+        }
+    }
+
+    /// Record that a cold download for `(name, version)` verified against `sri`.
+    pub fn record_verified_for(&self, sri: &str, name: &str, version: &str) -> bool {
+        self.record_verified_for_with_identity(sri, name, version).0
     }
 
     fn try_refresh_timestamps_locked(
@@ -1326,37 +1520,75 @@ impl Store {
         }
     }
 
-    /// Reads the `manifest_name` for a warm-linked registry target using the
-    /// `ObjectRecord` sidecar when populated (zero `package.json` reads on
-    /// current v2 objects), falling back to `materialized_dir/package.json` for
-    /// legacy in-tree objects, pre-existing records without `manifest_name`,
-    /// missing sidecars, or file-CAS stores. Only names read from the canonical
+    /// Reads the cached manifest identity (`manifest_name`, `manifest_version`,
+    /// `verified_for`) for a warm-linked target using the `ObjectRecord`
+    /// sidecar when populated (zero `package.json` reads on current v2 objects),
+    /// falling back to `materialized_dir/package.json` for legacy in-tree
+    /// objects, pre-existing records without `manifest_name`/`manifest_version`,
+    /// missing sidecars, or file-CAS stores. Only values read from the canonical
     /// `object_dir` are eligible for global sidecar backfill.
-    pub fn read_warm_manifest_name(
+    pub fn read_warm_manifest_identity(
         &self,
         sri: &str,
         materialized_dir: &Path,
         meta_parent_verified: bool,
-    ) -> Option<String> {
+    ) -> super::object_record::WarmManifestIdentity {
         if self.file_cas.is_none()
             && meta_parent_verified
             && let Ok(object_dir) = self.paths.object_dir(sri)
             && let Some(record) =
                 super::object_record::read_object_record_with_parent_check(&object_dir, false)
         {
-            if let Some(manifest_name) = record.manifest_name {
-                return Some(manifest_name);
+            if record.manifest_name.is_some() && record.manifest_version.is_some() {
+                return super::object_record::WarmManifestIdentity {
+                    manifest_name: record.manifest_name,
+                    manifest_version: record.manifest_version,
+                    verified_for: record.verified_for,
+                };
             }
             if record.adopted_link_pkg_dir.is_none()
                 && super::integrity::is_real_directory(&object_dir)
-                && let Some(canonical_name) = read_manifest_name_from_dir(&object_dir)
             {
-                self.try_backfill_manifest_name_locked(sri, &object_dir, &record, &canonical_name);
-                return Some(canonical_name);
+                let (canonical_name, canonical_version) =
+                    read_manifest_identity_from_dir(&object_dir);
+                if canonical_name.is_some() || canonical_version.is_some() {
+                    self.try_backfill_manifest_identity_locked(
+                        sri,
+                        &object_dir,
+                        &record,
+                        canonical_name.as_deref(),
+                        canonical_version.as_deref(),
+                    );
+                    return super::object_record::WarmManifestIdentity {
+                        manifest_name: record.manifest_name.or(canonical_name),
+                        manifest_version: record.manifest_version.or(canonical_version),
+                        verified_for: record.verified_for,
+                    };
+                }
             }
-            return read_manifest_name_from_dir(materialized_dir);
+            let (mat_name, mat_version) = read_manifest_identity_from_dir(materialized_dir);
+            return super::object_record::WarmManifestIdentity {
+                manifest_name: record.manifest_name.or(mat_name),
+                manifest_version: record.manifest_version.or(mat_version),
+                verified_for: record.verified_for,
+            };
         }
-        read_manifest_name_from_dir(materialized_dir)
+        let (manifest_name, manifest_version) = read_manifest_identity_from_dir(materialized_dir);
+        super::object_record::WarmManifestIdentity {
+            manifest_name,
+            manifest_version,
+            verified_for: Vec::new(),
+        }
+    }
+
+    pub fn read_warm_manifest_name(
+        &self,
+        sri: &str,
+        materialized_dir: &Path,
+        meta_parent_verified: bool,
+    ) -> Option<String> {
+        self.read_warm_manifest_identity(sri, materialized_dir, meta_parent_verified)
+            .manifest_name
     }
 }
 
@@ -1372,6 +1604,8 @@ pub struct ExtractedObject {
     published_record: Option<Arc<ObjectRecord>>,
     published_record_identity: Option<RecordFileIdentity>,
     manifest_name: Option<String>,
+    manifest_version: Option<String>,
+    verified_for: Vec<String>,
 }
 
 impl ExtractedObject {
@@ -1447,16 +1681,87 @@ impl ExtractedObject {
         })
     }
 
+    pub fn manifest_version(&self) -> Option<&str> {
+        self.manifest_version.as_deref().or_else(|| {
+            self.published_record
+                .as_ref()
+                .and_then(|record| record.manifest_version.as_deref())
+        })
+    }
+
+    pub fn verified_for(&self) -> &[String] {
+        if !self.verified_for.is_empty() {
+            &self.verified_for
+        } else if let Some(record) = self.published_record.as_ref() {
+            &record.verified_for
+        } else {
+            &[]
+        }
+    }
+
+    pub fn matches_requested_identity(&self, name: &str, version: &str) -> bool {
+        super::object_record::identity_matches_requested(
+            self.manifest_name(),
+            self.manifest_version(),
+            self.verified_for(),
+            name,
+            version,
+        )
+    }
+
+    /// Returns `true` iff `(name, version)` is explicitly listed in `verified_for`.
+    pub fn has_verified_for(&self, name: &str, version: &str) -> bool {
+        self.verified_for().iter().any(|entry| {
+            entry
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('@'))
+                == Some(version)
+        })
+    }
+
+    /// Record a freshly verified `(name, version)` coordinate in memory on this
+    /// `ExtractedObject` after persisting it to the store sidecar.
+    pub fn record_verified_for_in_memory(&mut self, name: &str, version: &str) {
+        if self.verified_for.is_empty()
+            && let Some(record) = self.published_record.as_ref()
+            && !record.verified_for.is_empty()
+        {
+            self.verified_for = record.verified_for.clone();
+        }
+        if let Some(entry) = super::object_record::format_verified_for_entry(name, version)
+            && self.verified_for.len() < super::object_record::MAX_VERIFIED_FOR_ENTRIES
+            && !self.verified_for.iter().any(|existing| existing == &entry)
+        {
+            self.verified_for.push(entry);
+        }
+    }
+
+    /// Refresh the cached on-disk record file identity after an atomic sidecar
+    /// update (such as persisting `verified_for`) so downstream linkers keep
+    /// their single-`lstat` fast path and pre-rename directory binding.
+    pub fn refresh_published_record_identity(&mut self, identity: Option<RecordFileIdentity>) {
+        if let Some(mut new_identity) = identity {
+            if let Some(previous) = self.published_record_identity {
+                new_identity.preserve_dir_binding_from(previous);
+            }
+            self.published_record_identity = Some(new_identity);
+        }
+    }
+
     /// Convert a freshly extracted object into its `(source_sri, ReusableObject)`
     /// pair so callers in the same install can skip redundant disk re-validation.
     pub fn into_reusable(self) -> (String, ReusableObject) {
         let fallback_manifest_name = self.manifest_name.clone();
+        let fallback_manifest_version = self.manifest_version.clone();
+        let fallback_verified_for = self.verified_for.clone();
         let (
             readonly_files,
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
             manifest_name,
+            manifest_version,
+            verified_for,
             published_record_identity,
             expected_file_count,
             expected_total_bytes,
@@ -1473,6 +1778,8 @@ impl ExtractedObject {
                 self.no_optional_peers(),
                 self.no_lifecycle_scripts(),
                 self.manifest_name().map(str::to_string),
+                self.manifest_version().map(str::to_string),
+                self.verified_for().to_vec(),
                 self.published_record_identity,
                 expected_file_count,
                 expected_total_bytes,
@@ -1481,12 +1788,22 @@ impl ExtractedObject {
             && let Some(record) = read_object_record(&self.path)
             && record.source_sri == self.source_sri
         {
+            let mut merged_verified = record.verified_for;
+            for entry in fallback_verified_for {
+                if !merged_verified.iter().any(|e| e == &entry)
+                    && merged_verified.len() < super::object_record::MAX_VERIFIED_FOR_ENTRIES
+                {
+                    merged_verified.push(entry);
+                }
+            }
             (
                 record.readonly_files,
                 record.clean_package_root,
                 record.no_optional_peers,
                 record.no_lifecycle_scripts,
                 record.manifest_name.or(fallback_manifest_name),
+                record.manifest_version.or(fallback_manifest_version),
+                merged_verified,
                 None,
                 record.expected_file_count,
                 record.expected_total_bytes,
@@ -1498,6 +1815,8 @@ impl ExtractedObject {
                 false,
                 false,
                 fallback_manifest_name,
+                fallback_manifest_version,
+                fallback_verified_for,
                 None,
                 None,
                 None,
@@ -1513,6 +1832,8 @@ impl ExtractedObject {
                 no_optional_peers,
                 no_lifecycle_scripts,
                 manifest_name,
+                manifest_version,
+                verified_for,
                 published_record_identity,
                 expected_file_count,
                 expected_total_bytes,
@@ -1758,6 +2079,7 @@ pub struct Store {
     #[cfg(windows)]
     windows_direct_link_rename: Arc<std::sync::OnceLock<bool>>,
     allow_direct_link_rename: bool,
+    verified_coordinate: Option<Arc<(String, String)>>,
     #[cfg(target_os = "macos")]
     volume_is_apfs: Arc<std::sync::OnceLock<bool>>,
     #[cfg(target_os = "macos")]
@@ -2180,6 +2502,7 @@ impl Store {
             #[cfg(windows)]
             windows_direct_link_rename: Arc::new(std::sync::OnceLock::new()),
             allow_direct_link_rename: true,
+            verified_coordinate: None,
             #[cfg(target_os = "macos")]
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "macos")]
@@ -2259,6 +2582,7 @@ impl Store {
             #[cfg(windows)]
             windows_direct_link_rename: Arc::new(std::sync::OnceLock::new()),
             allow_direct_link_rename: true,
+            verified_coordinate: None,
             #[cfg(target_os = "macos")]
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "macos")]
@@ -2334,6 +2658,7 @@ impl Store {
             #[cfg(windows)]
             windows_direct_link_rename: Arc::new(std::sync::OnceLock::new()),
             allow_direct_link_rename: true,
+            verified_coordinate: None,
             #[cfg(target_os = "macos")]
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "macos")]
@@ -2402,6 +2727,7 @@ impl Store {
             #[cfg(windows)]
             windows_direct_link_rename: Arc::new(std::sync::OnceLock::new()),
             allow_direct_link_rename: true,
+            verified_coordinate: None,
             #[cfg(target_os = "macos")]
             volume_is_apfs: Arc::new(std::sync::OnceLock::new()),
             #[cfg(target_os = "macos")]
@@ -4473,6 +4799,93 @@ impl Store {
         self.paths.has_object_or_adopted(sri)
     }
 
+    /// Cheap existence and identity check covering both `objects/<sri>/` and
+    /// adopted link package directories. Returns `true` only when the stored
+    /// object exists AND is bound to `(name, version)` via `verified_for` (or
+    /// `manifest_name`+`manifest_version` for legacy records without `verified_for`).
+    ///
+    /// Uses a lock-free read-only probe on the hot path and avoids taking the
+    /// global object-move lock unless a legacy record requires identity backfill.
+    pub fn has_object_or_adopted_for_package(&self, sri: &str, name: &str, version: &str) -> bool {
+        let Ok(canonical) = self.paths.object_dir(sri) else {
+            return false;
+        };
+        let canonical_exists = super::integrity::is_real_directory(&canonical);
+        if self.file_cas.is_none()
+            && let Some(record) = read_object_record(&canonical)
+            && record.source_sri == sri
+        {
+            if canonical_exists && record.adopted_link_pkg_dir.is_none() {
+                if record.matches_requested_identity(name, version) {
+                    return true;
+                }
+                if !record.verified_for.is_empty() {
+                    return false;
+                }
+            }
+            let target_dir = if canonical_exists {
+                Some(canonical.clone())
+            } else {
+                let _move_read_guard = self
+                    .object_move_lock(sri)
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                resolve_adopted_link_pkg_dir(self.paths.root(), &record)
+            };
+            let Some(target_dir) = target_dir else {
+                return false;
+            };
+            if record.matches_requested_identity(name, version) {
+                return true;
+            }
+            if record.verified_for.is_empty()
+                && (record.manifest_name.is_none() || record.manifest_version.is_none())
+            {
+                let (disk_name, disk_version) = read_manifest_identity_from_dir(&target_dir);
+                let matched = super::object_record::identity_matches_requested(
+                    record.manifest_name.as_deref().or(disk_name.as_deref()),
+                    record
+                        .manifest_version
+                        .as_deref()
+                        .or(disk_version.as_deref()),
+                    &record.verified_for,
+                    name,
+                    version,
+                );
+                if canonical_exists
+                    && record.adopted_link_pkg_dir.is_none()
+                    && (disk_name.is_some() || disk_version.is_some())
+                {
+                    self.try_backfill_manifest_identity_locked(
+                        sri,
+                        &canonical,
+                        &record,
+                        disk_name.as_deref(),
+                        disk_version.as_deref(),
+                    );
+                }
+                return matched;
+            }
+            return false;
+        }
+        if canonical_exists {
+            let sidecar_verified_for =
+                super::object_record::read_verified_for_sidecar(&canonical, sri);
+            if !sidecar_verified_for.is_empty() {
+                return super::object_record::identity_matches_requested(
+                    None,
+                    None,
+                    &sidecar_verified_for,
+                    name,
+                    version,
+                );
+            }
+            let (disk_name, disk_version) = read_manifest_identity_from_dir(&canonical);
+            return disk_name.as_deref() == Some(name) && disk_version.as_deref() == Some(version);
+        }
+        false
+    }
+
     fn object_move_lock(&self, sri: &str) -> &'static std::sync::RwLock<()> {
         global_object_move_lock(self.paths.root(), sri)
     }
@@ -5059,6 +5472,9 @@ impl Store {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
+            if name_str.ends_with(super::object_record::VERIFIED_FOR_SIDECAR_EXTENSION) {
+                continue;
+            }
             let Some(segment) = name_str.strip_suffix(".json") else {
                 continue;
             };
@@ -5074,6 +5490,17 @@ impl Store {
             }
         }
         Ok(segments)
+    }
+
+    /// Return a shallow clone of this store handle that seeds `verified_for`
+    /// with `(name, version)` during initial object publication, avoiding an
+    /// extra lock + read + atomic sidecar rewrite on every cold package.
+    pub fn with_verified_coordinate(&self, name: &str, version: &str) -> Self {
+        let mut cloned = self.clone();
+        if !name.is_empty() && !version.is_empty() {
+            cloned.verified_coordinate = Some(Arc::new((name.to_owned(), version.to_owned())));
+        }
+        cloned
     }
 
     pub fn object_integrity_policy(&self) -> ObjectIntegrityPolicy {
@@ -5139,6 +5566,7 @@ impl Store {
                 prepared,
                 reuse_timings: None,
                 validation_batch: None,
+                holds_adopt_write_lock: false,
             },
         )
     }
@@ -5155,13 +5583,40 @@ impl Store {
             prepared,
             reuse_timings,
             validation_batch,
+            holds_adopt_write_lock,
         } = context;
         let Some(cas) = &self.file_cas else {
-            return Ok(FileCasSourceFinish::Ready(None));
+            return Ok(FileCasSourceFinish::Ready {
+                integrity: None,
+                verified_coordinate_persisted: false,
+            });
         };
         if let Some(prepared) = prepared {
             cas.publish_source_record(object_dir, prepared)?;
-            return Ok(FileCasSourceFinish::Ready(None));
+            let verified_coordinate_persisted = if let Some(coord) =
+                self.verified_coordinate.as_deref()
+                && self.is_store_writable_for_sidecar_update(object_dir)
+            {
+                if holds_adopt_write_lock {
+                    super::object_record::append_verified_for_sidecar_if_needed(
+                        object_dir, source_sri, &coord.0, &coord.1,
+                    )
+                } else if let Ok(Some(_adopt_lock)) =
+                    self.acquire_object_adopt_lock_with_retry(source_sri)
+                {
+                    super::object_record::append_verified_for_sidecar_if_needed(
+                        object_dir, source_sri, &coord.0, &coord.1,
+                    )
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            return Ok(FileCasSourceFinish::Ready {
+                integrity: None,
+                verified_coordinate_persisted,
+            });
         }
         let mut cas_timings = FileCasReuseTimings::default();
         let reuse_status = cas.source_reuse_status_with_timings_in_batch(
@@ -5174,7 +5629,12 @@ impl Store {
             reuse_timings.record_file_cas(cas_timings);
         }
         match reuse_status {
-            SourceReuseStatus::Reusable => return Ok(FileCasSourceFinish::Ready(None)),
+            SourceReuseStatus::Reusable => {
+                return Ok(FileCasSourceFinish::Ready {
+                    integrity: None,
+                    verified_coordinate_persisted: false,
+                });
+            }
             SourceReuseStatus::CorruptBlob => {
                 remove_unusable_object_dir(object_dir, "after v3 CAS blob corruption")?;
                 return Ok(FileCasSourceFinish::Unusable);
@@ -5197,9 +5657,10 @@ impl Store {
             snapshot_tree,
         )?;
         cas.publish_source_record(object_dir, &prepared)?;
-        Ok(FileCasSourceFinish::Ready(Some(
-            VerifiedObjectIntegrity::new(integrities.content),
-        )))
+        Ok(FileCasSourceFinish::Ready {
+            integrity: Some(VerifiedObjectIntegrity::new(integrities.content)),
+            verified_coordinate_persisted: false,
+        })
     }
 
     fn try_migrate_prior_virtual_object(
@@ -5722,9 +6183,15 @@ impl Store {
                         &record,
                     ) {
                         self.backfill_security_cache_if_enabled(&object_dir, sri);
-                        let manifest_name = record
-                            .manifest_name
-                            .or_else(|| read_manifest_name_from_dir(&object_dir));
+                        let (disk_name, disk_version) = if record.manifest_name.is_none()
+                            || record.manifest_version.is_none()
+                        {
+                            read_manifest_identity_from_dir(&object_dir)
+                        } else {
+                            (None, None)
+                        };
+                        let manifest_name = record.manifest_name.or(disk_name);
+                        let manifest_version = record.manifest_version.or(disk_version);
                         return Ok(Some(ReusableObject {
                             path: object_dir,
                             object_integrity: VerifiedObjectIntegrity::new_source(
@@ -5735,6 +6202,8 @@ impl Store {
                             no_optional_peers: record.no_optional_peers,
                             no_lifecycle_scripts: record.no_lifecycle_scripts,
                             manifest_name,
+                            manifest_version,
+                            verified_for: record.verified_for,
                             published_record_identity: None,
                             expected_file_count: record.expected_file_count,
                             expected_total_bytes: record.expected_total_bytes,
@@ -5743,9 +6212,14 @@ impl Store {
                 }
                 // Never write `.lpm-security.json` inside `links/<key>/node_modules/<pkg>/`
                 // — writing into an adopted link dir would race with metadata integrity checks.
-                let manifest_name = record
-                    .manifest_name
-                    .or_else(|| read_manifest_name_from_dir(&adopted_dir));
+                let (disk_name, disk_version) =
+                    if record.manifest_name.is_none() || record.manifest_version.is_none() {
+                        read_manifest_identity_from_dir(&adopted_dir)
+                    } else {
+                        (None, None)
+                    };
+                let manifest_name = record.manifest_name.or(disk_name);
+                let manifest_version = record.manifest_version.or(disk_version);
                 return Ok(Some(ReusableObject {
                     path: adopted_dir,
                     object_integrity: VerifiedObjectIntegrity::new_source(record.object_integrity),
@@ -5754,6 +6228,8 @@ impl Store {
                     no_optional_peers: record.no_optional_peers,
                     no_lifecycle_scripts: record.no_lifecycle_scripts,
                     manifest_name,
+                    manifest_version,
+                    verified_for: record.verified_for,
                     published_record_identity: None,
                     expected_file_count: record.expected_file_count,
                     expected_total_bytes: record.expected_total_bytes,
@@ -5769,8 +6245,8 @@ impl Store {
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
-            manifest_name,
-            pending_manifest_name_backfill,
+            manifest_identity,
+            pending_manifest_identity_backfill,
             mut pending_timestamp_refresh,
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             mut expected_file_count,
@@ -5787,6 +6263,7 @@ impl Store {
         else {
             return Ok(None);
         };
+        let mut manifest_identity = manifest_identity;
         if self.file_cas.is_some() {
             match self.finish_file_cas_source(
                 &object_dir,
@@ -5795,24 +6272,39 @@ impl Store {
                 None,
                 policy,
             )? {
-                FileCasSourceFinish::Ready(Some(refreshed)) => object_integrity = refreshed,
-                FileCasSourceFinish::Ready(None) => {}
+                FileCasSourceFinish::Ready {
+                    integrity: Some(refreshed),
+                    ..
+                } => object_integrity = refreshed,
+                FileCasSourceFinish::Ready {
+                    integrity: None, ..
+                } => {}
                 FileCasSourceFinish::Unusable => return Ok(None),
+            }
+            if manifest_identity.verified_for.is_empty() {
+                manifest_identity.verified_for =
+                    super::object_record::read_verified_for_sidecar(&object_dir, sri);
             }
         }
         let security_enabled = self.security_analysis_policy.is_enabled();
         drop(move_read_guard);
-        if let Some(pending) = pending_manifest_name_backfill
-            && self.try_backfill_manifest_name_locked(
+        if let Some(pending) = pending_manifest_identity_backfill
+            && self.try_backfill_manifest_identity_locked(
                 sri,
                 &object_dir,
                 &pending.expected_record,
-                &pending.manifest_name,
+                pending.manifest_name.as_deref(),
+                pending.manifest_version.as_deref(),
             )
             && let Some(ts_pending) = pending_timestamp_refresh.as_mut()
             && ts_pending.expected_record == pending.expected_record
         {
-            ts_pending.expected_record.manifest_name = Some(pending.manifest_name);
+            if ts_pending.expected_record.manifest_name.is_none() {
+                ts_pending.expected_record.manifest_name = pending.manifest_name;
+            }
+            if ts_pending.expected_record.manifest_version.is_none() {
+                ts_pending.expected_record.manifest_version = pending.manifest_version;
+            }
         }
         if let Some(pending) = pending_timestamp_refresh {
             self.try_refresh_timestamps_locked(sri, &object_dir, &pending);
@@ -5839,7 +6331,9 @@ impl Store {
             clean_package_root: clean_package_root && !security_enabled,
             no_optional_peers,
             no_lifecycle_scripts,
-            manifest_name,
+            manifest_name: manifest_identity.manifest_name,
+            manifest_version: manifest_identity.manifest_version,
+            verified_for: manifest_identity.verified_for,
             published_record_identity: None,
             expected_file_count,
             expected_total_bytes,
@@ -5943,9 +6437,15 @@ impl Store {
                         &record,
                     ) {
                         self.backfill_security_cache_if_enabled(&object_dir, sri);
-                        let manifest_name = record
-                            .manifest_name
-                            .or_else(|| read_manifest_name_from_dir(&object_dir));
+                        let (disk_name, disk_version) = if record.manifest_name.is_none()
+                            || record.manifest_version.is_none()
+                        {
+                            read_manifest_identity_from_dir(&object_dir)
+                        } else {
+                            (None, None)
+                        };
+                        let manifest_name = record.manifest_name.or(disk_name);
+                        let manifest_version = record.manifest_version.or(disk_version);
                         timings.total_ms = total_start.elapsed().as_millis();
                         return Ok((
                             Some(ReusableObject {
@@ -5958,6 +6458,8 @@ impl Store {
                                 no_optional_peers: record.no_optional_peers,
                                 no_lifecycle_scripts: record.no_lifecycle_scripts,
                                 manifest_name,
+                                manifest_version,
+                                verified_for: record.verified_for,
                                 published_record_identity: None,
                                 expected_file_count: record.expected_file_count,
                                 expected_total_bytes: record.expected_total_bytes,
@@ -5966,9 +6468,14 @@ impl Store {
                         ));
                     }
                 }
-                let manifest_name = record
-                    .manifest_name
-                    .or_else(|| read_manifest_name_from_dir(&adopted_dir));
+                let (disk_name, disk_version) =
+                    if record.manifest_name.is_none() || record.manifest_version.is_none() {
+                        read_manifest_identity_from_dir(&adopted_dir)
+                    } else {
+                        (None, None)
+                    };
+                let manifest_name = record.manifest_name.or(disk_name);
+                let manifest_version = record.manifest_version.or(disk_version);
                 timings.total_ms = total_start.elapsed().as_millis();
                 return Ok((
                     Some(ReusableObject {
@@ -5981,6 +6488,8 @@ impl Store {
                         no_optional_peers: record.no_optional_peers,
                         no_lifecycle_scripts: record.no_lifecycle_scripts,
                         manifest_name,
+                        manifest_version,
+                        verified_for: record.verified_for,
                         published_record_identity: None,
                         expected_file_count: record.expected_file_count,
                         expected_total_bytes: record.expected_total_bytes,
@@ -6035,8 +6544,8 @@ impl Store {
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
-            manifest_name,
-            pending_manifest_name_backfill,
+            manifest_identity,
+            pending_manifest_identity_backfill,
             mut pending_timestamp_refresh,
             #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             mut expected_file_count,
@@ -6054,6 +6563,7 @@ impl Store {
             timings.total_ms = total_start.elapsed().as_millis();
             return Ok((None, timings));
         };
+        let mut manifest_identity = manifest_identity;
         if self.file_cas.is_some() {
             match self.finish_file_cas_source_with_timings(
                 &object_dir,
@@ -6064,30 +6574,46 @@ impl Store {
                     prepared: None,
                     reuse_timings: Some(&mut timings),
                     validation_batch,
+                    holds_adopt_write_lock: false,
                 },
             )? {
-                FileCasSourceFinish::Ready(Some(refreshed)) => object_integrity = refreshed,
-                FileCasSourceFinish::Ready(None) => {}
+                FileCasSourceFinish::Ready {
+                    integrity: Some(refreshed),
+                    ..
+                } => object_integrity = refreshed,
+                FileCasSourceFinish::Ready {
+                    integrity: None, ..
+                } => {}
                 FileCasSourceFinish::Unusable => {
                     timings.removed_count = timings.removed_count.saturating_add(1);
                     timings.total_ms = total_start.elapsed().as_millis();
                     return Ok((None, timings));
                 }
             }
+            if manifest_identity.verified_for.is_empty() {
+                manifest_identity.verified_for =
+                    super::object_record::read_verified_for_sidecar(&object_dir, sri);
+            }
         }
         let security_enabled = self.security_analysis_policy.is_enabled();
         drop(move_read_guard);
-        if let Some(pending) = pending_manifest_name_backfill
-            && self.try_backfill_manifest_name_locked(
+        if let Some(pending) = pending_manifest_identity_backfill
+            && self.try_backfill_manifest_identity_locked(
                 sri,
                 &object_dir,
                 &pending.expected_record,
-                &pending.manifest_name,
+                pending.manifest_name.as_deref(),
+                pending.manifest_version.as_deref(),
             )
             && let Some(ts_pending) = pending_timestamp_refresh.as_mut()
             && ts_pending.expected_record == pending.expected_record
         {
-            ts_pending.expected_record.manifest_name = Some(pending.manifest_name);
+            if ts_pending.expected_record.manifest_name.is_none() {
+                ts_pending.expected_record.manifest_name = pending.manifest_name;
+            }
+            if ts_pending.expected_record.manifest_version.is_none() {
+                ts_pending.expected_record.manifest_version = pending.manifest_version;
+            }
         }
         if let Some(pending) = pending_timestamp_refresh {
             self.try_refresh_timestamps_locked(sri, &object_dir, &pending);
@@ -6118,7 +6644,9 @@ impl Store {
                 clean_package_root: clean_package_root && !security_enabled,
                 no_optional_peers,
                 no_lifecycle_scripts,
-                manifest_name,
+                manifest_name: manifest_identity.manifest_name,
+                manifest_version: manifest_identity.manifest_version,
+                verified_for: manifest_identity.verified_for,
                 published_record_identity: None,
                 expected_file_count,
                 expected_total_bytes,
@@ -6201,9 +6729,20 @@ impl Store {
         tarball_path: &Path,
         expected_integrity: &str,
     ) -> Result<(PathBuf, StageTimings), LpmError> {
+        self.extract_object_from_file_returning_object(tarball_path, expected_integrity)
+            .map(|(object, timings)| (object.path, timings))
+    }
+
+    /// Extract a tarball from `tarball_path` and return the resulting
+    /// [`ExtractedObject`] (including any seeded `verified_for` coordinates).
+    pub fn extract_object_from_file_returning_object(
+        &self,
+        tarball_path: &Path,
+        expected_integrity: &str,
+    ) -> Result<(ExtractedObject, StageTimings), LpmError> {
         let (file, _) =
             lpm_common::open_regular_file_nonblocking(tarball_path).map_err(LpmError::Io)?;
-        self.extract_object_from_file_handle(file, expected_integrity, None)
+        self.extract_object_from_file_handle_returning_object(file, expected_integrity, None)
     }
 
     /// Extract a tarball from an already-open regular file while verifying
@@ -6211,10 +6750,24 @@ impl Store {
     /// store hit, verifying the open file handle in a single streaming pass).
     pub fn extract_object_from_file_handle(
         &self,
-        mut file: std::fs::File,
+        file: std::fs::File,
         expected_integrity: &str,
         max_compressed_size: Option<u64>,
     ) -> Result<(PathBuf, StageTimings), LpmError> {
+        self.extract_object_from_file_handle_returning_object(
+            file,
+            expected_integrity,
+            max_compressed_size,
+        )
+        .map(|(object, timings)| (object.path, timings))
+    }
+
+    fn extract_object_from_file_handle_returning_object(
+        &self,
+        mut file: std::fs::File,
+        expected_integrity: &str,
+        max_compressed_size: Option<u64>,
+    ) -> Result<(ExtractedObject, StageTimings), LpmError> {
         use std::io::Seek as _;
 
         let metadata = file.metadata().map_err(LpmError::Io)?;
@@ -6251,7 +6804,7 @@ impl Store {
                 HashingReader::for_expected_integrity(size_limited, Some(expected_integrity))?;
             std::io::copy(&mut hashing_reader, &mut std::io::sink()).map_err(LpmError::Io)?;
             Self::verify_streamed_integrity(Some(expected_integrity), &hashing_reader)?;
-            return Ok((object.path, StageTimings::default()));
+            return Ok((object, StageTimings::default()));
         }
 
         let use_hybrid_buffered = lpm_extractor::file_fits_buffered_extraction(&file);
@@ -6280,7 +6833,6 @@ impl Store {
             prepared_cas,
             timings,
         )
-        .map(|(object, timings)| (object.path, timings))
     }
 
     /// Extract a tarball from an already-open regular file whose integrity was
@@ -6560,6 +7112,8 @@ impl Store {
                     published_record: None,
                     published_record_identity: None,
                     manifest_name: reusable.manifest_name,
+                    manifest_version: reusable.manifest_version,
+                    verified_for: reusable.verified_for,
                 },
                 link_entry: None,
                 source_sri: sri.to_string(),
@@ -6843,9 +7397,9 @@ impl Store {
             root_package_json,
             ..
         } = staged;
-        let fused_manifest_name = root_package_json
+        let (fused_manifest_name, fused_manifest_version) = root_package_json
             .as_deref()
-            .and_then(parse_manifest_name_from_bytes);
+            .map_or((None, None), parse_manifest_identity_from_bytes);
         let stats = streamed_integrities.stats;
         stage_timings.file_count = stats.file_count;
         stage_timings.dir_count = stats.dir_count;
@@ -6859,7 +7413,11 @@ impl Store {
             super::integrity::TreeSnapshot::of_object_tree(&streamed_integrities)
                 .with_clone_preserved(clone_preserved.clone()),
         )
-        .with_manifest_name(fused_manifest_name.clone());
+        .with_manifest_name(fused_manifest_name.clone())
+        .with_manifest_version(fused_manifest_version.clone());
+        if let Some(coord) = self.verified_coordinate.as_deref() {
+            adopted_record.add_verified_for(&coord.0, &coord.1);
+        }
         adopted_record.adopted_link_pkg_dir = Some(format!(
             "{LINKS_DIR}/{}/{LINK_NODE_MODULES}/{}",
             spec.graph_key.dir_name(),
@@ -7027,6 +7585,11 @@ impl Store {
         let object_integrity =
             FreshObjectIntegrity::new(VerifiedObjectIntegrity::new_source(object_identity))
                 .with_clone_preserved(clone_preserved);
+        let fused_verified_for = if adopted_record_ok {
+            adopted_record.verified_for.clone()
+        } else {
+            Vec::new()
+        };
         let object = ExtractedObject {
             path: object_dir,
             source_sri: sri.to_string(),
@@ -7034,6 +7597,8 @@ impl Store {
             published_record: adopted_record_ok.then(|| Arc::new(adopted_record)),
             published_record_identity,
             manifest_name: fused_manifest_name,
+            manifest_version: fused_manifest_version,
+            verified_for: fused_verified_for,
         };
         let link_entry = LinkEntry {
             link_dir: final_dir,
@@ -7131,11 +7696,16 @@ impl Store {
             None,
             policy,
         )? {
-            FileCasSourceFinish::Ready(Some(refreshed)) => {
+            FileCasSourceFinish::Ready {
+                integrity: Some(refreshed),
+                ..
+            } => {
                 object_integrity = refreshed;
                 true
             }
-            FileCasSourceFinish::Ready(None) => true,
+            FileCasSourceFinish::Ready {
+                integrity: None, ..
+            } => true,
             FileCasSourceFinish::Unusable => false,
         };
         if !reusable {
@@ -7143,30 +7713,50 @@ impl Store {
         }
 
         tracing::debug!(target = %object_dir.display(), "virtual store: object hit");
-        let (cached_manifest_name, pending_manifest_name_backfill) =
+        let (cached_manifest_identity, pending_manifest_identity_backfill) =
             if !super::integrity::object_identity_is_in_tree(object_dir) {
                 if let Some(record) = read_object_record(object_dir) {
-                    let (name, pending) =
-                        super::object_record::resolve_store_record_manifest_name_read_only(
+                    let (mut identity, pending) =
+                        super::object_record::resolve_store_record_manifest_identity_read_only(
                             object_dir, record,
                         );
-                    (
-                        name.or_else(|| read_manifest_name_from_dir(object_dir)),
-                        pending,
-                    )
+                    if identity.manifest_name.is_none() || identity.manifest_version.is_none() {
+                        let (disk_name, disk_version) = read_manifest_identity_from_dir(object_dir);
+                        identity.manifest_name = identity.manifest_name.or(disk_name);
+                        identity.manifest_version = identity.manifest_version.or(disk_version);
+                    }
+                    (identity, pending)
                 } else {
-                    (read_manifest_name_from_dir(object_dir), None)
+                    let (manifest_name, manifest_version) =
+                        read_manifest_identity_from_dir(object_dir);
+                    (
+                        super::object_record::WarmManifestIdentity {
+                            manifest_name,
+                            manifest_version,
+                            verified_for: Vec::new(),
+                        },
+                        None,
+                    )
                 }
             } else {
-                (read_manifest_name_from_dir(object_dir), None)
+                let (manifest_name, manifest_version) = read_manifest_identity_from_dir(object_dir);
+                (
+                    super::object_record::WarmManifestIdentity {
+                        manifest_name,
+                        manifest_version,
+                        verified_for: Vec::new(),
+                    },
+                    None,
+                )
             };
         drop(move_read_guard);
-        if let Some(pending) = pending_manifest_name_backfill {
-            self.try_backfill_manifest_name_locked(
+        if let Some(pending) = pending_manifest_identity_backfill {
+            self.try_backfill_manifest_identity_locked(
                 sri,
                 object_dir,
                 &pending.expected_record,
-                &pending.manifest_name,
+                pending.manifest_name.as_deref(),
+                pending.manifest_version.as_deref(),
             );
         }
         self.backfill_security_cache_if_enabled(object_dir, sri);
@@ -7176,7 +7766,9 @@ impl Store {
             object_integrity: FreshObjectIntegrity::new(object_integrity),
             published_record: None,
             published_record_identity: None,
-            manifest_name: cached_manifest_name,
+            manifest_name: cached_manifest_identity.manifest_name,
+            manifest_version: cached_manifest_identity.manifest_version,
+            verified_for: cached_manifest_identity.verified_for,
         }))
     }
 
@@ -8113,17 +8705,20 @@ impl Store {
             let _ = clean_package_root;
             false
         };
-        // Extract `manifest_name` before branching on v2 vs v3 file-CAS so both
-        // store layouts carry the tarball's declared package name.
+        // Extract `manifest_name` and `manifest_version` before branching on v2
+        // vs v3 file-CAS so both store layouts carry the tarball's declared
+        // package identity.
         let pkg_json_bytes_once = match root_package_json {
             Some(bytes) => Ok(bytes),
             None => lpm_common::read_file_capped(&tmp_dir.join("package.json"), 1024 * 1024)
                 .map_err(|_| ()),
         };
-        let extracted_manifest_name = pkg_json_bytes_once
+        let (extracted_manifest_name, extracted_manifest_version) = pkg_json_bytes_once
             .as_ref()
             .ok()
-            .and_then(|bytes| parse_manifest_name_from_bytes(bytes));
+            .map_or((None, None), |bytes| {
+                parse_manifest_identity_from_bytes(bytes)
+            });
         // The default store keeps an object's identity in one record beside
         // its tree. v3 keeps it in the tree, where its CAS source reads it.
         let (integrities, record) = if self.file_cas.is_none() {
@@ -8225,11 +8820,12 @@ impl Store {
                             (ino, mtime)
                         })
                 };
-            let record = ObjectRecord::new(sri, object_identity.clone(), tree_snapshot)
+            let mut record = ObjectRecord::new(sri, object_identity.clone(), tree_snapshot)
                 .with_materialization_flags(readonly_files, clean_package_root, no_optional_peers)
                 .with_no_lifecycle_scripts(no_lifecycle_scripts)
                 .with_has_bundled_node_modules(has_bundled_node_modules)
                 .with_manifest_name(extracted_manifest_name.clone())
+                .with_manifest_version(extracted_manifest_version.clone())
                 .with_content_expectations(
                     tree_content_digest,
                     expected_file_count,
@@ -8241,6 +8837,9 @@ impl Store {
                     package_json_ino,
                     package_json_mtime_nanos,
                 );
+            if let Some(coord) = self.verified_coordinate.as_deref() {
+                record.add_verified_for(&coord.0, &coord.1);
+            }
             let prepared_record = if self.force_reverify {
                 None
             } else {
@@ -8476,21 +9075,29 @@ impl Store {
                         }
                     }
                 }
-                if matches!(
-                    self.finish_file_cas_source(
-                        &object_dir,
-                        sri,
-                        false,
-                        prepared_cas.as_ref(),
-                        policy,
-                    )?,
-                    FileCasSourceFinish::Unusable
-                ) {
-                    return Err(LpmError::Store(format!(
-                        "freshly extracted v3 CAS source became unusable at {}",
-                        object_dir.display()
-                    )));
-                }
+                let cas_verified_persisted = match self.finish_file_cas_source_with_timings(
+                    &object_dir,
+                    sri,
+                    false,
+                    policy,
+                    FileCasFinishContext {
+                        prepared: prepared_cas.as_ref(),
+                        reuse_timings: None,
+                        validation_batch: None,
+                        holds_adopt_write_lock: force_adopt_write_lock.is_some(),
+                    },
+                )? {
+                    FileCasSourceFinish::Ready {
+                        verified_coordinate_persisted,
+                        ..
+                    } => verified_coordinate_persisted,
+                    FileCasSourceFinish::Unusable => {
+                        return Err(LpmError::Store(format!(
+                            "freshly extracted v3 CAS source became unusable at {}",
+                            object_dir.display()
+                        )));
+                    }
+                };
                 force_backup_guard.commit();
                 self.note_force_verified_sri(sri);
                 #[cfg(unix)]
@@ -8512,6 +9119,21 @@ impl Store {
                     .as_ref()
                     .and_then(|(record, _)| record.manifest_name.clone())
                     .or(extracted_manifest_name);
+                let published_manifest_version = record
+                    .as_ref()
+                    .and_then(|(record, _)| record.manifest_version.clone())
+                    .or(extracted_manifest_version);
+                let published_verified_for = if let Some((ref record, _)) = record {
+                    record.verified_for.clone()
+                } else if cas_verified_persisted
+                    && let Some(coord) = self.verified_coordinate.as_deref()
+                    && let Some(entry) =
+                        super::object_record::format_verified_for_entry(&coord.0, &coord.1)
+                {
+                    vec![entry]
+                } else {
+                    Vec::new()
+                };
                 Ok(ExtractedObject {
                     path: object_dir,
                     source_sri: sri.to_string(),
@@ -8521,6 +9143,8 @@ impl Store {
                         .flatten(),
                     published_record_identity,
                     manifest_name: published_manifest_name,
+                    manifest_version: published_manifest_version,
+                    verified_for: published_verified_for,
                 })
             }
             Err(error) if self.force_reverify => {
@@ -8558,10 +9182,15 @@ impl Store {
                     ))
                 })?;
                 match self.finish_file_cas_source(&object_dir, sri, false, None, policy)? {
-                    FileCasSourceFinish::Ready(Some(refreshed)) => {
+                    FileCasSourceFinish::Ready {
+                        integrity: Some(refreshed),
+                        ..
+                    } => {
                         object_integrity = refreshed;
                     }
-                    FileCasSourceFinish::Ready(None) => {}
+                    FileCasSourceFinish::Ready {
+                        integrity: None, ..
+                    } => {}
                     FileCasSourceFinish::Unusable => {
                         return Err(LpmError::Store(format!(
                             "v3 CAS extract collision left no reusable object at {}",
@@ -8578,6 +9207,10 @@ impl Store {
                     .as_ref()
                     .and_then(|(record, _)| record.manifest_name.clone())
                     .or(extracted_manifest_name);
+                let collision_manifest_version = record
+                    .as_ref()
+                    .and_then(|(record, _)| record.manifest_version.clone())
+                    .or(extracted_manifest_version);
                 Ok(ExtractedObject {
                     path: object_dir,
                     source_sri: sri.to_string(),
@@ -8585,6 +9218,8 @@ impl Store {
                     published_record: None,
                     published_record_identity: None,
                     manifest_name: collision_manifest_name,
+                    manifest_version: collision_manifest_version,
+                    verified_for: Vec::new(),
                 })
             }
         };
@@ -10625,6 +11260,9 @@ impl Store {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
+            if name_str.ends_with(super::object_record::VERIFIED_FOR_SIDECAR_EXTENSION) {
+                continue;
+            }
             let Some(segment) = name_str.strip_suffix(".json") else {
                 continue;
             };
@@ -11696,6 +12334,10 @@ impl Store {
                 };
                 if lpm_common::atomic_write::is_atomic_temp_name(name) {
                     None
+                } else if let Some(object_name) =
+                    name.strip_suffix(super::object_record::VERIFIED_FOR_SIDECAR_EXTENSION)
+                {
+                    Some(std::ffi::OsStr::new(object_name))
                 } else if let Some(object_name) = name.strip_suffix(".json") {
                     Some(std::ffi::OsStr::new(object_name))
                 } else {

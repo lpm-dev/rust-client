@@ -306,7 +306,7 @@ pub(super) fn maybe_spawn_fetch(
             .await
             .map_err(|_| LpmError::Internal("experimental resolver queue closed".into()))?;
         let queue_wait_ms = queue_start.elapsed().as_millis();
-        let (computed_sri, timings, _, _) = fetch_and_store_registry(
+        let (computed_sri, timings, _, extracted_obj) = fetch_and_store_registry(
             true,
             &client,
             &route_table,
@@ -324,6 +324,20 @@ pub(super) fn maybe_spawn_fetch(
         )
         .await
         .map_err(|error| package_fetch_error(error, &package))?;
+        if let Some(store_v2_arc) = store_v2_handle.as_ref()
+            && !extracted_obj
+                .as_ref()
+                .is_some_and(|obj| obj.has_verified_for(&package.name, &package.version))
+        {
+            let store_v2_bind = Arc::clone(store_v2_arc);
+            let sri_bind = computed_sri.clone();
+            let name_bind = package.name.clone();
+            let version_bind = package.version.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                store_v2_bind.record_verified_for(&sri_bind, &name_bind, &version_bind)
+            })
+            .await;
+        }
         Ok(FetchOutcome {
             key,
             package_display,

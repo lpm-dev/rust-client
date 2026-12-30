@@ -3595,7 +3595,9 @@ pub(super) async fn run_offline_install_phase(
         }
         to_check.push((index, stored));
     }
-    let missing: Vec<String> = if let Some(store_v2_ref) = store_v2.as_ref() {
+    let (missing, unverified_identities): (Vec<String>, Vec<String>) = if let Some(store_v2_ref) =
+        store_v2.as_ref()
+    {
         // Deduplicate SRIs before parallel object validation so peer-context
         // instances sharing an SRI never validate/migrate/remove the same
         // object directory concurrently.
@@ -3632,52 +3634,63 @@ pub(super) async fn run_offline_install_phase(
             }
         }
         let store_v2_bg = store_v2_ref.clone();
-        let unique_present: Vec<bool> = tokio::task::spawn_blocking(move || {
-            let batch = store_v2_bg.reusable_object_validation_batch();
-            let validate = |sri: &String| {
-                store_v2_bg
-                    .reusable_object_with_timings_in_batch(sri, &batch)
-                    .is_ok_and(|(object, _)| object.is_some())
-            };
-            if unique_sris.len() >= 64 {
-                let workers = lpm_common::resources::effective_cpu_count()
-                    .clamp(1, 8)
-                    .min(unique_sris.len());
-                let next_idx = std::sync::atomic::AtomicUsize::new(0);
-                let out: Vec<std::sync::atomic::AtomicBool> = (0..unique_sris.len())
-                    .map(|_| std::sync::atomic::AtomicBool::new(false))
-                    .collect();
-                std::thread::scope(|scope| {
-                    let run_worker = || loop {
-                        let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if idx >= unique_sris.len() {
-                            break;
+        let unique_identities: Vec<Option<lpm_store::v2::WarmManifestIdentity>> =
+            tokio::task::spawn_blocking(move || {
+                let batch = store_v2_bg.reusable_object_validation_batch();
+                let validate = |sri: &String| {
+                    store_v2_bg
+                        .reusable_object_with_timings_in_batch(sri, &batch)
+                        .ok()
+                        .and_then(|(object, _)| object.map(|obj| obj.warm_manifest_identity()))
+                };
+                if unique_sris.len() >= 64 {
+                    let workers = lpm_common::resources::effective_cpu_count()
+                        .clamp(1, 8)
+                        .min(unique_sris.len());
+                    let next_idx = std::sync::atomic::AtomicUsize::new(0);
+                    let out: Vec<std::sync::Mutex<Option<lpm_store::v2::WarmManifestIdentity>>> =
+                        (0..unique_sris.len())
+                            .map(|_| std::sync::Mutex::new(None))
+                            .collect();
+                    std::thread::scope(|scope| {
+                        let run_worker = || loop {
+                            let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= unique_sris.len() {
+                                break;
+                            }
+                            if let Some(identity) = validate(&unique_sris[idx])
+                                && let Ok(mut guard) = out[idx].lock()
+                            {
+                                *guard = Some(identity);
+                            }
+                        };
+                        for _ in 1..workers {
+                            let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
                         }
-                        if validate(&unique_sris[idx]) {
-                            out[idx].store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    };
-                    for _ in 1..workers {
-                        let _ = std::thread::Builder::new().spawn_scoped(scope, run_worker);
-                    }
-                    run_worker();
-                });
-                out.into_iter()
-                    .map(std::sync::atomic::AtomicBool::into_inner)
-                    .collect()
-            } else {
-                unique_sris.iter().map(validate).collect()
-            }
-        })
-        .await
-        .map_err(|e| LpmError::Store(format!("offline store validation task failed: {e}")))?;
+                        run_worker();
+                    });
+                    out.into_iter()
+                        .map(|m| m.into_inner().unwrap_or(None))
+                        .collect()
+                } else {
+                    unique_sris.iter().map(validate).collect()
+                }
+            })
+            .await
+            .map_err(|e| LpmError::Store(format!("offline store validation task failed: {e}")))?;
 
         let mut missing_list = Vec::new();
+        let mut unverified_list = Vec::new();
         for (index, slot) in sri_refs {
-            let in_store = slot.is_some_and(|id| unique_present[id]);
-            if !in_store {
-                let p = &locked[index];
-                missing_list.push(format!("{}@{}", p.name, p.version));
+            let p = &locked[index];
+            match slot.and_then(|id| unique_identities[id].as_ref()) {
+                None => {
+                    missing_list.push(format!("{}@{}", p.name, p.version));
+                }
+                Some(identity) if !identity.matches_requested_identity(&p.name, &p.version) => {
+                    unverified_list.push(format!("{}@{}", p.name, p.version));
+                }
+                Some(_) => {}
             }
         }
         for index in non_sri_indices {
@@ -3693,9 +3706,9 @@ pub(super) async fn run_offline_install_phase(
                 missing_list.push(format!("{}@{}", p.name, p.version));
             }
         }
-        missing_list
+        (missing_list, unverified_list)
     } else {
-        to_check
+        let missing_list = to_check
             .iter()
             .filter_map(|&(index, _)| {
                 let p = &locked[index];
@@ -3703,8 +3716,17 @@ pub(super) async fn run_offline_install_phase(
                 let in_store = p.store_has_for_install_layout(&store, None, project_dir);
                 (!in_store).then(|| format!("{}@{}", p.name, p.version))
             })
-            .collect()
+            .collect();
+        (missing_list, Vec::new())
     };
+    if !unverified_identities.is_empty() {
+        return Err(LpmError::StoreObjectIdentityUnverified(format!(
+            "{}: {} package(s) in the global store are not verified for the lockfile package identity: {}",
+            offline_subject(),
+            unverified_identities.len(),
+            unverified_identities[..unverified_identities.len().min(5)].join(", ")
+        )));
+    }
     if !missing.is_empty() {
         return Err(LpmError::NotFound(format!(
             "{}: {} package(s) not in the global store under the integrity lpm.lock pins: {}",
@@ -7146,12 +7168,50 @@ fn retain_reachable_edges(
 /// nothing is skipped, and what a kept package requires stays. So a
 /// provider only optional peers reach goes when a skipped package also
 /// depended on it, as the omit filter decides, and stays otherwise.
-fn prune_after_skipping(
+pub(super) fn prune_after_skipping(
     packages: &mut Vec<InstallPackage>,
     skipped: &[bool],
     ambient_peer_installs: &[String],
 ) {
+    let _ = prune_after_skipping_returning_kept(packages, skipped, ambient_peer_installs);
+}
+
+pub(super) fn prune_after_skipping_returning_kept(
+    packages: &mut Vec<InstallPackage>,
+    skipped: &[bool],
+    ambient_peer_installs: &[String],
+) -> Vec<bool> {
     let traversal = PackageTraversalIndex::new(packages);
+    // Cascade skipping backward across required dependency edges of optional
+    // ancestors: an optional package whose required dependency was skipped
+    // cannot load cleanly and must be omitted as well.
+    let mut effective_skipped = skipped.to_vec();
+    loop {
+        let mut changed = false;
+        for (index, package) in packages.iter().enumerate() {
+            if effective_skipped[index] || !package.optional {
+                continue;
+            }
+            let has_skipped_required_dep =
+                package.dependencies.iter().any(|(local_name, version)| {
+                    let is_optional_dep = package
+                        .optional_dependencies
+                        .as_ref()
+                        .is_some_and(|opts| opts.contains(local_name));
+                    !is_optional_dep
+                        && traversal
+                            .dependency(package, local_name, version)
+                            .is_some_and(|target| effective_skipped[target])
+                });
+            if has_skipped_required_dep {
+                effective_skipped[index] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
     let ambient_names: HashSet<&str> = ambient_peer_installs.iter().map(String::as_str).collect();
     // Each package's edges as (target, whether an optional peer edge), and
     // the roots, resolved once for the three passes.
@@ -7211,13 +7271,14 @@ fn prune_after_skipping(
         }
         reached
     };
-    let kept = |index: usize| !skipped[index];
+    let kept = |index: usize| !effective_skipped[index];
     let required_before = closure(&|_| true, &|_| false);
     let required_after = closure(&kept, &|_| false);
     let keep = closure(&kept, &|index| {
         required_after[index] || !required_before[index]
     });
     retain_packages(packages, &keep);
+    keep
 }
 
 /// The local folders a lockfile records as copies, written by an LPM CLI
@@ -8115,10 +8176,7 @@ pub(super) fn dependency_engine_check_timing(
         constrained = true;
         optional_constrained |= package.optional;
     }
-    if !constrained
-        || policy.node_resolution_is_ready()
-        || (policy.is_engine_checks_disabled() && policy.is_json_output())
-    {
+    if !constrained || policy.node_resolution_is_ready() {
         EngineCheckTiming::Now
     } else if fetch_leaves_project_untouched
         && !(optional_constrained && policy.skips_optional_mismatches())
@@ -8185,9 +8243,6 @@ pub(super) fn filter_dependency_engine_packages_for_install(
     policy: &crate::engine_check::DependencyEnginePolicy,
     ambient_peer_installs: &[String],
 ) -> Result<usize, LpmError> {
-    if policy.is_engine_checks_disabled() && policy.is_json_output() {
-        return Ok(0);
-    }
     let mut skipped: Option<Vec<bool>> = None;
     let mut skipped_count = 0usize;
     for (index, package) in packages.iter().enumerate() {
@@ -9378,9 +9433,6 @@ impl<'a> LocalSourceReplayIndex<'a> {
     fn allows_package(&mut self, package: &lpm_lockfile::LockedPackage) -> PackageReplayDecision {
         if let Some(Ok(lpm_lockfile::Source::Tarball { url })) = package.source_kind() {
             if let Some(path) = url.strip_prefix("file:") {
-                if validate_local_tarball_raw_path(path).is_err() {
-                    return PackageReplayDecision::RejectedUnsafe;
-                }
                 let declared = self
                     .deps
                     .values()

@@ -715,14 +715,20 @@ impl<'de> Deserialize<'de> for PackageJson {
                         mut map: A,
                     ) -> Result<Self::Value, A::Error> {
                         let mut directory = None;
+                        let mut link_directory = None;
                         while let Some(key) = map.next_key::<KeyStr<'de>>()? {
                             if key.0 == "directory" {
                                 directory = map.next_value::<LossyString>()?.0;
+                            } else if key.0 == "linkDirectory" {
+                                link_directory = map.next_value::<LossyBool>()?.0;
                             } else {
                                 let _ = map.next_value::<ValidatedIgnoredJson>()?;
                             }
                         }
-                        Ok(LossyPublishConfig(PublishConfig { directory }))
+                        Ok(LossyPublishConfig(PublishConfig {
+                            directory,
+                            link_directory,
+                        }))
                     }
                     fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
                         Ok(LossyPublishConfig(PublishConfig::default()))
@@ -1406,6 +1412,9 @@ fn bin_config_from_value(value: &serde_json::Value) -> Option<BinConfig> {
 pub struct PublishConfig {
     /// Path relative to the package root that contains the publishable package tree.
     pub directory: Option<String>,
+    /// When `Some(false)`, workspace links point to the member directory itself
+    /// rather than `publishConfig.directory`.
+    pub link_directory: Option<bool>,
 }
 
 /// Per-peer metadata from `peerDependenciesMeta`.

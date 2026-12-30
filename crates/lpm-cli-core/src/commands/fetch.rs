@@ -76,11 +76,17 @@ struct FetchTarget {
 struct FetchArtifactKey {
     integrity: String,
     source: FetchSource,
+    /// Registry targets must be verified per `(name, version)` coordinate so
+    /// two distinct registry packages sharing an integrity hash are never
+    /// coalesced into one verification and stamped together.
+    registry_coordinate: Option<(String, String)>,
 }
 
 impl PartialEq for FetchArtifactKey {
     fn eq(&self, other: &Self) -> bool {
-        self.integrity == other.integrity && self.source == other.source
+        self.integrity == other.integrity
+            && self.source == other.source
+            && self.registry_coordinate == other.registry_coordinate
     }
 }
 
@@ -88,6 +94,7 @@ impl Hash for FetchArtifactKey {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.integrity.hash(state);
         self.source.hash(state);
+        self.registry_coordinate.hash(state);
     }
 }
 
@@ -499,9 +506,12 @@ fn coalesce_fetch_targets(targets: Vec<FetchTarget>) -> Vec<FetchWork> {
     let mut artifacts: HashMap<FetchArtifactKey, Vec<FetchTarget>> =
         HashMap::with_capacity(targets.len());
     for target in targets {
+        let registry_coordinate = matches!(target.source, FetchSource::Registry { .. })
+            .then(|| (target.name.clone(), target.version.clone()));
         let key = FetchArtifactKey {
             integrity: target.integrity.clone(),
             source: target.source.clone(),
+            registry_coordinate,
         };
         artifacts.entry(key).or_default().push(target);
     }
@@ -527,11 +537,29 @@ async fn fetch_artifact(
         source,
         targets,
     } = work;
-    let cached = cached_targets(
-        &targets,
-        store_v2.is_some() || !matches!(source, FetchSource::Registry { .. }),
-        |target| is_cached(target, &store, store_v2.as_deref()),
-    );
+    let cached = if let Some(store_v2_arc) = store_v2.as_ref() {
+        let store_v2_bg = Arc::clone(store_v2_arc);
+        let integrity_bg = integrity.clone();
+        let reusable = tokio::task::spawn_blocking(move || {
+            store_v2_bg.reusable_object(&integrity_bg).ok().flatten()
+        })
+        .await
+        .unwrap_or(None);
+        targets
+            .iter()
+            .map(|target| {
+                reusable.as_ref().is_some_and(|obj| {
+                    obj.matches_requested_identity(&target.name, &target.version)
+                })
+            })
+            .collect()
+    } else {
+        cached_targets(
+            &targets,
+            !matches!(source, FetchSource::Registry { .. }),
+            |target| is_cached(target, &store, None),
+        )
+    };
     if cached.iter().all(|cached| *cached) {
         return Ok(targets
             .iter()
@@ -596,7 +624,22 @@ async fn fetch_artifact(
 
     let targets = tokio::task::spawn_blocking(move || -> Result<Vec<FetchTarget>, LpmError> {
         if let Some(store_v2) = store_v2 {
-            store_v2.extract_object_from_file(downloaded.file.path(), &downloaded.sri)?;
+            let store_for_extract = targets.first().map_or_else(
+                || (*store_v2).clone(),
+                |first| store_v2.with_verified_coordinate(&first.name, &first.version),
+            );
+            let (extracted, _) = store_for_extract.extract_object_from_file_returning_object(
+                downloaded.file.path(),
+                &downloaded.sri,
+            )?;
+            let mut bound = std::collections::HashSet::with_capacity(targets.len());
+            for target in &targets {
+                if bound.insert((&target.name, &target.version))
+                    && !extracted.has_verified_for(&target.name, &target.version)
+                {
+                    store_v2.record_verified_for(&downloaded.sri, &target.name, &target.version);
+                }
+            }
         } else {
             match source {
                 FetchSource::Registry { .. } => {
@@ -1082,8 +1125,12 @@ fn is_cached(
 ) -> bool {
     if let Some(store_v2) = store_v2 {
         return store_v2
-            .reusable_object_dir(&target.integrity)
-            .is_ok_and(|object_dir| object_dir.is_some());
+            .reusable_object(&target.integrity)
+            .is_ok_and(|obj| {
+                obj.is_some_and(|reusable| {
+                    reusable.matches_requested_identity(&target.name, &target.version)
+                })
+            });
     }
 
     match &target.source {
@@ -1291,12 +1338,54 @@ impl FetchPlatform {
         }
 
         let os = normalize_os(parts[0]);
+        if !VALID_PLATFORM_OS.contains(&os.as_str()) {
+            return Err(format!(
+                "unknown os {:?} in --platform {raw:?}; expected one of: {}",
+                parts[0].trim(),
+                VALID_PLATFORM_OS.join(", ")
+            ));
+        }
         let cpu = normalize_cpu(parts[1]);
-        let libc = (parts.len() == 3).then(|| parts[2].trim().to_ascii_lowercase());
+        if !VALID_PLATFORM_CPU.contains(&cpu.as_str()) {
+            return Err(format!(
+                "unknown arch {:?} in --platform {raw:?}; expected one of: {}",
+                parts[1].trim(),
+                VALID_PLATFORM_CPU.join(", ")
+            ));
+        }
+        let libc = if parts.len() == 3 {
+            let value = parts[2].trim().to_ascii_lowercase();
+            if value == "gnu" {
+                return Err(format!(
+                    "unknown libc \"gnu\" in --platform {raw:?}; did you mean \"glibc\"? (expected glibc or musl)"
+                ));
+            }
+            if !VALID_PLATFORM_LIBC.contains(&value.as_str()) {
+                return Err(format!(
+                    "unknown libc {:?} in --platform {raw:?}; expected glibc or musl",
+                    parts[2].trim()
+                ));
+            }
+            Some(value)
+        } else {
+            None
+        };
 
         Ok(Self { os, cpu, libc })
     }
 }
+
+const VALID_PLATFORM_OS: &[&str] = &[
+    "aix", "android", "cygwin", "darwin", "freebsd", "haiku", "linux", "netbsd", "openbsd",
+    "sunos", "win32",
+];
+
+const VALID_PLATFORM_CPU: &[&str] = &[
+    "arm", "arm64", "ia32", "loong64", "mips", "mipsel", "ppc", "ppc64", "riscv64", "s390",
+    "s390x", "x64",
+];
+
+const VALID_PLATFORM_LIBC: &[&str] = &["glibc", "musl"];
 
 fn normalize_os(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {

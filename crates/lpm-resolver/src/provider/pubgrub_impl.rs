@@ -92,23 +92,31 @@ impl LpmDependencyProvider {
             return Some(singleton.clone());
         }
 
+        let direct_pin = self
+            .policy
+            .direct_pin_for_edge(None, &key)
+            .filter(|version| range.contains(version) && !info.is_version_refused(version));
         let preferred_locked = self.policy.preferred_versions_for(&key);
-        if self.policy.enforces_locked_versions()
-            && info.workspace_versions.is_empty()
-            && let Some(preferred) = preferred_locked
-        {
-            for version in preferred {
-                if !range.contains(version) || info.is_version_refused(version) {
-                    continue;
-                }
-                if info.contains_version(version) {
-                    if version_allowed_by_policy(&key, info, version, &self.policy) {
-                        break;
-                    }
-                    continue;
-                }
-                if self.policy.is_locked_version_enforced(&key, version) {
+        if self.policy.enforces_locked_versions() && info.workspace_versions.is_empty() {
+            if let Some(pin) = direct_pin {
+                if !info.contains_version(pin) && self.policy.is_locked_version_enforced(&key, pin)
+                {
                     return None;
+                }
+            } else if let Some(preferred) = preferred_locked {
+                for version in preferred {
+                    if !range.contains(version) || info.is_version_refused(version) {
+                        continue;
+                    }
+                    if info.contains_version(version) {
+                        if version_allowed_by_policy(&key, info, version, &self.policy) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if self.policy.is_locked_version_enforced(&key, version) {
+                        return None;
+                    }
                 }
             }
         }
@@ -127,6 +135,12 @@ impl LpmDependencyProvider {
             }
         };
         let pick_preferred = |relax_age: bool| -> Option<NpmVersion> {
+            if let Some(pin) = direct_pin
+                && info.contains_version(pin)
+                && allowed_for(pin, relax_age)
+            {
+                return Some(pin.clone());
+            }
             let preferred = preferred_locked?;
             for version in preferred {
                 if !info.contains_version(version) {

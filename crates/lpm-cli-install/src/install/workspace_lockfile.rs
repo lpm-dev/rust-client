@@ -1075,9 +1075,9 @@ impl WorkspaceLockfileCoordinator {
             return !saw_unprobed_registry;
         }
         let is_present = |lp: &lpm_lockfile::LockedPackage| {
-            lp.integrity
-                .as_deref()
-                .is_some_and(|sri| store_paths.has_object_or_adopted(sri))
+            lp.integrity.as_deref().is_some_and(|sri| {
+                store_paths.has_object_or_adopted_for_package(sri, &lp.name, &lp.version)
+            })
         };
         if !top[..top_len].iter().flatten().all(|lp| is_present(lp)) {
             return false;
@@ -2670,7 +2670,8 @@ where
     let transaction = crate::trust_snapshot::scope_install(ACTIVE_PROJECT_INSTALL_ROOT.scope(
         canonical_root.clone(),
         ACTIVE_INSTALL_LOCK_ROOT.scope(canonical_root.clone(), async {
-            super::host::install_host().ensure_no_pending_release_transaction(&canonical_root)?;
+            super::host::install_host()
+                .ensure_no_pending_release_transaction_for_install(&canonical_root, true)?;
             crate::install_recovery::scope(&canonical_root, project_directory, future).await
         }),
     ));
@@ -5597,10 +5598,19 @@ mod tests {
             )
             .to_string()
         };
+        let seed_object = |sri: &str, name: &str, version: &str| {
+            let dir = store_paths.object_dir(sri).unwrap();
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+            )
+            .unwrap();
+        };
         let sri_opt = sri(b"optional-engine");
         let sri_req = sri(b"required-dep");
         let sri_extra = sri(b"extra-dep");
-        std::fs::create_dir_all(store_paths.object_dir(&sri_opt).unwrap()).unwrap();
+        seed_object(&sri_opt, "opt-big", "1.0.0");
 
         let mut opt_pkg = exact_package("opt-big", "1.0.0", "opt-big@1");
         opt_pkg.integrity = Some(sri_opt);
@@ -5628,13 +5638,20 @@ mod tests {
             "cached optional engine-constrained package must not mask uncached required packages"
         );
 
-        std::fs::create_dir_all(store_paths.object_dir(&sri_req).unwrap()).unwrap();
+        seed_object(&sri_req, "req-dep", "1.0.0");
         assert!(
             !coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths),
             "missing eligible package must still return false"
         );
 
-        std::fs::create_dir_all(store_paths.object_dir(&sri_extra).unwrap()).unwrap();
+        // Object carrying another package's identity must not satisfy the warm probe.
+        seed_object(&sri_extra, "other-pkg", "9.9.9");
+        assert!(
+            !coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths),
+            "mismatched package identity must not satisfy warm probe"
+        );
+
+        seed_object(&sri_extra, "extra-dep", "1.0.0");
         assert!(coordinator.probe_top_replay_candidates_present_in_store_v2(&store_paths));
     }
 

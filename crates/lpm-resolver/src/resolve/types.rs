@@ -425,6 +425,7 @@ pub(super) type PubGrubResult = Result<
 /// (e.g., `check_unmet_peers`) against the actual resolved tree. The
 /// `applied_overrides` vec is the override apply trace — every override
 /// the resolver honored, in `(package, raw_key)` order.
+#[derive(Clone)]
 pub struct ResolveResult {
     /// Resolved packages with dependency edges.
     pub packages: Vec<ResolvedPackage>,

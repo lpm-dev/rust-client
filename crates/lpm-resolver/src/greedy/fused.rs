@@ -3890,6 +3890,7 @@ pub(super) fn rerun_failure_in_request_order(error: &ResolveError) -> bool {
         },
         ResolveError::PeerConflict { .. }
         | ResolveError::InvalidPeerRange { .. }
+        | ResolveError::PackageExtensionConflict { .. }
         | ResolveError::Cancelled(_)
         | ResolveError::Internal(_) => false,
     }
@@ -4293,7 +4294,23 @@ pub(super) async fn resolve_fused_pass(
                                 edge.range.satisfies(v)
                             }) && !info_arc.is_version_refused(v)
                         });
-                    direct_pick.or_else(|| {
+                    let edge_pin_pick = (!is_direct_edge
+                        && edge.parent != 0
+                        && edge.range.dist_tag().is_none())
+                    .then(|| {
+                        let parent_node = &state.nodes[edge.parent as usize];
+                        policy.edge_pins_for(
+                            &parent_node.canonical,
+                            &parent_node.version,
+                            &edge.local_name,
+                        )
+                    })
+                    .flatten()
+                    .and_then(|list| {
+                        list.iter()
+                            .find(|v| edge.range.satisfies(v) && !info_arc.is_version_refused(v))
+                    });
+                    direct_pick.or(edge_pin_pick).or_else(|| {
                         if edge.range.dist_tag().is_some() {
                             return None;
                         }
@@ -4658,8 +4675,21 @@ pub(super) async fn resolve_fused_pass(
                         edge.range.satisfies(version)
                     }
                 });
+            let edge_pin_candidate =
+                (!is_direct_edge && edge.parent != 0 && edge.range.dist_tag().is_none())
+                    .then(|| {
+                        let parent_node = &state.nodes[edge.parent as usize];
+                        policy.edge_pins_for(
+                            &parent_node.canonical,
+                            &parent_node.version,
+                            &edge.local_name,
+                        )
+                    })
+                    .flatten()
+                    .and_then(|list| list.iter().find(|v| edge.range.satisfies(v)));
             let preferred_locked_edge = policy.has_preferred_versions()
                 && (direct_pin_candidate.is_some()
+                    || edge_pin_candidate.is_some()
                     || (edge.range.dist_tag().is_none()
                         && policy.preferred_versions_for(&canonical).is_some()));
             let preferred_locked_exact = (!overrides_match
@@ -4675,21 +4705,24 @@ pub(super) async fn resolve_fused_pass(
                         )
                 ))
             .then(|| {
-                direct_pin_candidate.map(ToString::to_string).or_else(|| {
-                    if edge.range.dist_tag().is_some() {
-                        return None;
-                    }
-                    policy
-                        .preferred_versions_for(&canonical)
-                        .and_then(|preferred| {
-                            let picked = if prefer_lowest_edge {
-                                preferred.iter().rev().find(|v| edge.range.satisfies(v))
-                            } else {
-                                preferred.iter().find(|v| edge.range.satisfies(v))
-                            };
-                            picked.map(ToString::to_string)
-                        })
-                })
+                direct_pin_candidate
+                    .or(edge_pin_candidate)
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        if edge.range.dist_tag().is_some() {
+                            return None;
+                        }
+                        policy
+                            .preferred_versions_for(&canonical)
+                            .and_then(|preferred| {
+                                let picked = if prefer_lowest_edge {
+                                    preferred.iter().rev().find(|v| edge.range.satisfies(v))
+                                } else {
+                                    preferred.iter().find(|v| edge.range.satisfies(v))
+                                };
+                                picked.map(ToString::to_string)
+                            })
+                    })
             })
             .flatten();
             let exact_is_preferred_only = preferred_locked_exact.is_some();

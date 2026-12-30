@@ -334,7 +334,8 @@ pub fn is_up_to_date(
         Some(project_lockfile)
     };
 
-    super::host::install_host().ensure_no_pending_release_transaction(project_dir)?;
+    super::host::install_host()
+        .ensure_no_pending_release_transaction_for_install(project_dir, false)?;
     super::validation::validate_project_layout(project_dir)?;
     super::setup::check_project_policy(
         &global,
@@ -3786,7 +3787,8 @@ pub fn try_workspace_up_to_date(
         return Ok(None);
     }
 
-    super::host::install_host().ensure_no_pending_release_transaction(workspace_root)?;
+    super::host::install_host()
+        .ensure_no_pending_release_transaction_for_install(workspace_root, false)?;
     super::validation::validate_project_layout(workspace_root)?;
     super::setup::check_project_policy(
         &global,

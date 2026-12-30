@@ -319,6 +319,58 @@ impl Drop for HandledSignals {
     }
 }
 
+/// Captures SIGINT and SIGTERM into an [`std::sync::atomic::AtomicBool`] while
+/// held so synchronous transactions (such as `lpm version`) can roll back
+/// cleanly and exit 130 instead of leaving an unfinished journal on disk.
+pub struct InterruptCancelGuard {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(unix)]
+    registrations: Vec<signal_hook::SigId>,
+    _handled: HandledSignals,
+}
+
+impl InterruptCancelGuard {
+    pub fn enter() -> std::io::Result<Self> {
+        let handled = HandledSignals::enter(&[Signal::Interrupt, Signal::Terminate]);
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        #[cfg(unix)]
+        {
+            let mut registrations = Vec::with_capacity(2);
+            for sig in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+                registrations.push(signal_hook::flag::register(
+                    sig,
+                    std::sync::Arc::clone(&flag),
+                )?);
+            }
+            Ok(Self {
+                flag,
+                registrations,
+                _handled: handled,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                flag,
+                _handled: handled,
+            })
+        }
+    }
+
+    pub fn flag(&self) -> &std::sync::atomic::AtomicBool {
+        &self.flag
+    }
+}
+
+impl Drop for InterruptCancelGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        for registration in self.registrations.drain(..) {
+            signal_hook::low_level::unregister(registration);
+        }
+    }
+}
+
 /// Whether a shutdown that must finish holds every signal, for tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn shutdown_held() -> bool {

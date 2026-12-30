@@ -464,7 +464,8 @@ use super::helpers::{
     argv_requests_top_level_version, build_install_global_overrides_with_excludes,
     cli_script_policy_override, command_allows_background_update,
     command_enforces_package_manager_check, command_may_exchange_for_reads,
-    command_needs_global_state, command_will_write_lockfile, install_omit_policy_from_cli,
+    command_needs_global_state, command_will_write_lockfile,
+    ensure_install_project_state_not_in_lpm_home, install_omit_policy_from_cli,
     maybe_emit_network_fs_warning, npmrc_project_dir, package_root_for, print_version_with_notice,
     project_relative_path, project_root_for, project_root_for_state, remove_created_manifest,
     resolve_install_project_dir, resolve_tunnel_bearer, should_suppress_update_banner,
@@ -681,6 +682,9 @@ pub(crate) fn run() -> Result<()> {
                 Ok(Some(switch_req)) => handle_package_manager_switch(&switch_req),
                 Ok(None) => {}
                 Err(error) => exit_with_lpm_error(&error, fast_lane.json),
+            }
+            if let Err(error) = ensure_install_project_state_not_in_lpm_home(&cwd) {
+                exit_with_lpm_error(&error, fast_lane.json);
             }
 
             let is_ci_subcommand = std::env::args_os()
@@ -3133,6 +3137,7 @@ async fn async_main(
         Commands::Version(args) => {
             let registry_args::VersionArgs {
                 bump,
+                abort,
                 dry_run,
                 no_git_tag_version,
                 tag_prefix,
@@ -3142,6 +3147,15 @@ async fn async_main(
                 &std::env::current_dir().map_err(lpm_common::LpmError::Io)?,
                 cli.json,
             );
+            if abort {
+                return commands::version::abort(&cwd, cli.json);
+            }
+            let bump = bump.ok_or_else(|| {
+                lpm_common::LpmError::Config(
+                    "missing version bump argument (or pass --abort to clear a pending transaction)"
+                        .into(),
+                )
+            })?;
             let message = commands::version::default_message(message);
             commands::version::run(
                 &cwd,

@@ -1054,6 +1054,60 @@ fn package_root_below(
     root
 }
 
+pub(super) fn ensure_install_project_state_not_in_lpm_home(
+    root: &std::path::Path,
+) -> Result<(), lpm_common::LpmError> {
+    use lpm_workspace::LpmHomeAtProjectState;
+
+    let active = lpm_common::LpmRoot::from_env().ok();
+    let user_home = dirs::home_dir();
+    let collision =
+        lpm_workspace::lpm_home_at_project_state(root, active.as_ref(), user_home.as_deref());
+    if matches!(collision, Some(LpmHomeAtProjectState::Active))
+        && lpm_workspace::is_project_config_root(root)
+    {
+        let explicit_lpm_home = std::env::var_os("LPM_HOME").is_some_and(|v| !v.is_empty());
+        // Allow container layouts like `HOME=/app` where `LPM_HOME` is unset
+        // so repeated installs in the same container work cleanly.
+        if !explicit_lpm_home {
+            return Ok(());
+        }
+    }
+    ensure_project_state_not_in_lpm_home(root)
+}
+
+pub(super) fn ensure_project_state_not_in_lpm_home(
+    root: &std::path::Path,
+) -> Result<(), lpm_common::LpmError> {
+    use lpm_workspace::LpmHomeAtProjectState;
+
+    let active = lpm_common::LpmRoot::from_env().ok();
+    let user_home = dirs::home_dir();
+    let message =
+        match lpm_workspace::lpm_home_at_project_state(root, active.as_ref(), user_home.as_deref())
+        {
+            None => return Ok(()),
+            Some(LpmHomeAtProjectState::Active) if lpm_workspace::is_project_config_root(root) => {
+                format!(
+                    "{} is LPM's own home, so the project can't keep its state there; set \
+                 LPM_HOME to a directory outside the project",
+                    lpm_common::project_state_dir(root).display()
+                )
+            }
+            Some(LpmHomeAtProjectState::Active) => format!(
+                "{} is not inside a project: its .lpm is LPM's own home. Run the command in a \
+             directory with a package.json or an lpm.json",
+                root.display()
+            ),
+            Some(LpmHomeAtProjectState::Default) => format!(
+                "{} is not inside a project: its .lpm is your default LPM home. Run the command in \
+             a directory with a package.json or an lpm.json",
+                root.display()
+            ),
+        };
+    Err(lpm_common::LpmError::ProjectFile(message))
+}
+
 /// [`project_root_for`] for a command that writes project state, which it
 /// refuses where the project's `.lpm` would be an LPM home, as
 /// [`lpm_workspace::lpm_home_at_project_state`] finds: in the home directory
@@ -1062,36 +1116,9 @@ pub(super) fn project_root_for_state(
     cwd: &std::path::Path,
     json_output: bool,
 ) -> Result<std::path::PathBuf, lpm_common::LpmError> {
-    use lpm_workspace::LpmHomeAtProjectState;
-
     let root = project_root_for(cwd, json_output);
-    let active = lpm_common::LpmRoot::from_env().ok();
-    let user_home = dirs::home_dir();
-    let message = match lpm_workspace::lpm_home_at_project_state(
-        &root,
-        active.as_ref(),
-        user_home.as_deref(),
-    ) {
-        None => return Ok(root),
-        Some(LpmHomeAtProjectState::Active) if lpm_workspace::is_project_config_root(&root) => {
-            format!(
-                "{} is LPM's own home, so the project can't keep its state there; set \
-                 LPM_HOME to a directory outside the project",
-                lpm_common::project_state_dir(&root).display()
-            )
-        }
-        Some(LpmHomeAtProjectState::Active) => format!(
-            "{} is not inside a project: its .lpm is LPM's own home. Run the command in a \
-             directory with a package.json or an lpm.json",
-            root.display()
-        ),
-        Some(LpmHomeAtProjectState::Default) => format!(
-            "{} is not inside a project: its .lpm is your default LPM home. Run the command in \
-             a directory with a package.json or an lpm.json",
-            root.display()
-        ),
-    };
-    Err(lpm_common::LpmError::ProjectFile(message))
+    ensure_project_state_not_in_lpm_home(&root)?;
+    Ok(root)
 }
 
 /// The directory whose `.npmrc` installs read for `cwd`, the workspace root
@@ -1151,9 +1178,11 @@ pub(super) fn resolve_install_project_dir(
         || cwd.join("Package.swift").is_file()
         || crate::xcode_project::find_xcodeproj_in_directory(cwd)?.is_some()
     {
+        ensure_install_project_state_not_in_lpm_home(cwd)?;
         return Ok((cwd.to_path_buf(), false));
     }
     if let Some(ancestor) = lpm_workspace::find_project_root(cwd) {
+        ensure_install_project_state_not_in_lpm_home(&ancestor)?;
         if !json_output {
             crate::install_ui::phase_untrusted(&format!(
                 "No package.json in {}; using {} (nearest ancestor manifest).",
@@ -1163,6 +1192,7 @@ pub(super) fn resolve_install_project_dir(
         }
         return Ok((ancestor, false));
     }
+    ensure_install_project_state_not_in_lpm_home(cwd)?;
     if !adding_packages {
         return Ok((cwd.to_path_buf(), false));
     }

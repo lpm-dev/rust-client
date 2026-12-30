@@ -28,17 +28,90 @@ const OBJECT_RECORD_EXTENSION: &str = ".json";
 const OBJECT_RECORD_MAX_BYTES: u64 = 8 * 1024;
 const SOURCE_SRI_MAX_BYTES: usize = 512;
 pub(crate) const MAX_RECORDED_MANIFEST_NAME_BYTES: usize = 256;
+pub(crate) const MAX_RECORDED_MANIFEST_VERSION_BYTES: usize = 256;
+pub(crate) const MAX_VERIFIED_FOR_ENTRIES: usize = 8;
+pub(crate) const MAX_VERIFIED_FOR_ENTRY_BYTES: usize =
+    MAX_RECORDED_MANIFEST_NAME_BYTES + 1 + MAX_RECORDED_MANIFEST_VERSION_BYTES;
 
-pub(crate) fn clamp_manifest_name(mut name: String) -> String {
-    if name.len() <= MAX_RECORDED_MANIFEST_NAME_BYTES {
-        return name;
+pub(crate) fn clamp_manifest_field(mut value: String, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value;
     }
-    let mut end = MAX_RECORDED_MANIFEST_NAME_BYTES;
-    while end > 0 && !name.is_char_boundary(end) {
+    let mut end = max_bytes;
+    while end > 0 && !value.is_char_boundary(end) {
         end -= 1;
     }
-    name.truncate(end);
-    name
+    value.truncate(end);
+    value
+}
+
+pub(crate) fn clamp_manifest_name(name: String) -> String {
+    clamp_manifest_field(name, MAX_RECORDED_MANIFEST_NAME_BYTES)
+}
+
+pub(crate) fn clamp_manifest_version(version: String) -> String {
+    clamp_manifest_field(version, MAX_RECORDED_MANIFEST_VERSION_BYTES)
+}
+
+pub(crate) fn valid_verified_for_entry(entry: &str) -> bool {
+    if entry.is_empty()
+        || entry.len() > MAX_VERIFIED_FOR_ENTRY_BYTES
+        || entry.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+    {
+        return false;
+    }
+    let Some(at) = entry.rfind('@') else {
+        return false;
+    };
+    at > 0 && at + 1 < entry.len()
+}
+
+pub(crate) fn format_verified_for_entry(name: &str, version: &str) -> Option<String> {
+    if name.is_empty() || version.is_empty() {
+        return None;
+    }
+    let entry = format!("{name}@{version}");
+    valid_verified_for_entry(&entry).then_some(entry)
+}
+
+pub(crate) fn identity_matches_requested(
+    manifest_name: Option<&str>,
+    manifest_version: Option<&str>,
+    verified_for: &[String],
+    name: &str,
+    version: &str,
+) -> bool {
+    if !verified_for.is_empty() {
+        return verified_for.iter().any(|entry| {
+            entry
+                .strip_prefix(name)
+                .and_then(|rest| rest.strip_prefix('@'))
+                == Some(version)
+        });
+    }
+    manifest_name == Some(name) && manifest_version == Some(version)
+}
+
+/// Cached manifest identity fields carried from an `ObjectRecord` (or read from
+/// `package.json` for legacy in-tree objects) so warm reuse can verify that an
+/// object answers for the requested `(name, version)` without extra disk I/O.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WarmManifestIdentity {
+    pub manifest_name: Option<String>,
+    pub manifest_version: Option<String>,
+    pub verified_for: Vec<String>,
+}
+
+impl WarmManifestIdentity {
+    pub fn matches_requested_identity(&self, name: &str, version: &str) -> bool {
+        identity_matches_requested(
+            self.manifest_name.as_deref(),
+            self.manifest_version.as_deref(),
+            &self.verified_for,
+            name,
+            version,
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +157,16 @@ pub(crate) struct ObjectRecord {
     /// identity without re-opening `package.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manifest_name: Option<String>,
+    /// `version` field parsed from the tarball's root `package.json` during
+    /// cold extraction, cached alongside `manifest_name` so warm hits can
+    /// verify both name and version without re-opening `package.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) manifest_version: Option<String>,
+    /// Bounded list of `name@version` coordinates whose downloaded bytes were
+    /// verified against this object's integrity hash when `package.json` name
+    /// or version differed from the requested coordinate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) verified_for: Vec<String>,
     /// Whether the extracted package tarball contained a top-level
     /// `node_modules` directory (bundled dependencies), letting flat hoisting
     /// skip `stat`ing `<source_dir>/node_modules` on warm hits when `Some(false)`.
@@ -296,6 +379,8 @@ impl ObjectRecord {
             no_optional_peers: false,
             no_lifecycle_scripts: false,
             manifest_name: None,
+            manifest_version: None,
+            verified_for: Vec::new(),
             has_bundled_node_modules: None,
             tree_content_digest: None,
             expected_file_count: None,
@@ -366,6 +451,37 @@ impl ObjectRecord {
         self
     }
 
+    pub(crate) fn with_manifest_version(mut self, manifest_version: Option<String>) -> Self {
+        self.manifest_version = manifest_version
+            .map(clamp_manifest_version)
+            .filter(|version| !version.is_empty());
+        self
+    }
+
+    pub(crate) fn matches_requested_identity(&self, name: &str, version: &str) -> bool {
+        identity_matches_requested(
+            self.manifest_name.as_deref(),
+            self.manifest_version.as_deref(),
+            &self.verified_for,
+            name,
+            version,
+        )
+    }
+
+    pub(crate) fn add_verified_for(&mut self, name: &str, version: &str) -> bool {
+        if self.verified_for.len() >= MAX_VERIFIED_FOR_ENTRIES {
+            return false;
+        }
+        let Some(entry) = format_verified_for_entry(name, version) else {
+            return false;
+        };
+        if self.verified_for.iter().any(|existing| existing == &entry) {
+            return false;
+        }
+        self.verified_for.push(entry);
+        true
+    }
+
     fn is_valid(&self) -> bool {
         self.schema == OBJECT_RECORD_SCHEMA
             && !self.source_sri.is_empty()
@@ -376,6 +492,14 @@ impl ObjectRecord {
             && self.manifest_name.as_deref().is_none_or(|name| {
                 !name.is_empty() && name.len() <= MAX_RECORDED_MANIFEST_NAME_BYTES
             })
+            && self.manifest_version.as_deref().is_none_or(|version| {
+                !version.is_empty() && version.len() <= MAX_RECORDED_MANIFEST_VERSION_BYTES
+            })
+            && self.verified_for.len() <= MAX_VERIFIED_FOR_ENTRIES
+            && self
+                .verified_for
+                .iter()
+                .all(|entry| valid_verified_for_entry(entry))
             && self
                 .adopted_link_pkg_dir
                 .as_deref()
@@ -662,6 +786,21 @@ impl RecordFileIdentity {
         }
     }
 
+    /// Preserve the directory binding from an earlier identity after an atomic
+    /// sidecar replacement (the object directory itself did not move).
+    pub(crate) fn preserve_dir_binding_from(&mut self, previous: Self) {
+        #[cfg(unix)]
+        if self.dir_dev_ino.is_none() {
+            self.dir_dev_ino = previous.dir_dev_ino;
+        }
+        #[cfg(windows)]
+        if self.dir_identity.is_none() {
+            self.dir_identity = previous.dir_identity;
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = previous;
+    }
+
     /// Bind this record identity to the pre-rename directory identity captured
     /// from the exclusively owned staging directory (`tmp_dir`) before
     /// `rename(tmp_dir, object_dir)`.
@@ -917,9 +1056,10 @@ pub(crate) fn replace_object_record(
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct PendingManifestNameBackfill {
+pub(crate) struct PendingManifestIdentityBackfill {
     pub(crate) expected_record: ObjectRecord,
-    pub(crate) manifest_name: String,
+    pub(crate) manifest_name: Option<String>,
+    pub(crate) manifest_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -996,56 +1136,233 @@ pub(crate) fn refresh_timestamps_if_unchanged(
 /// those locks and writes only when the canonical `object_dir` is still a real
 /// directory and the record on disk matches `expected_record` verbatim.
 /// Returns `true` iff the updated record was persisted.
-pub(crate) fn backfill_manifest_name_if_unchanged(
+pub(crate) fn backfill_manifest_identity_if_unchanged(
     object_dir: &Path,
     expected_record: &ObjectRecord,
-    manifest_name: &str,
+    manifest_name: Option<&str>,
+    manifest_version: Option<&str>,
 ) -> bool {
-    if expected_record.manifest_name.is_some()
-        || expected_record.adopted_link_pkg_dir.is_some()
-        || manifest_name.is_empty()
+    if expected_record.adopted_link_pkg_dir.is_some()
         || !super::integrity::is_real_directory(object_dir)
     {
+        return false;
+    }
+    let needs_name =
+        expected_record.manifest_name.is_none() && manifest_name.is_some_and(|n| !n.is_empty());
+    let needs_version = expected_record.manifest_version.is_none()
+        && manifest_version.is_some_and(|v| !v.is_empty());
+    if !needs_name && !needs_version {
         return false;
     }
     let Some(current) = read_object_record(object_dir) else {
         return false;
     };
-    if current != *expected_record
-        || current.adopted_link_pkg_dir.is_some()
-        || current.manifest_name.is_some()
-    {
+    if current != *expected_record || current.adopted_link_pkg_dir.is_some() {
         return false;
     }
-    let updated = current.with_manifest_name(Some(manifest_name.to_string()));
-    if !updated.is_valid() {
+    let mut updated = current;
+    if updated.manifest_name.is_none()
+        && let Some(name) = manifest_name
+    {
+        updated = updated.with_manifest_name(Some(name.to_string()));
+    }
+    if updated.manifest_version.is_none()
+        && let Some(version) = manifest_version
+    {
+        updated = updated.with_manifest_version(Some(version.to_string()));
+    }
+    if updated == *expected_record || !updated.is_valid() {
+        return false;
+    }
+    if updated
+        .to_bytes()
+        .is_ok_and(|bytes| (bytes.len() as u64) > OBJECT_RECORD_MAX_BYTES)
+    {
         return false;
     }
     replace_object_record(object_dir, &updated).is_ok()
 }
 
-/// Return `record.manifest_name` when present, or read `object_dir/package.json`
+/// Caller must hold both `object_move_lock(sri)` exclusively and the
+/// cross-process `adopt-<sri>.lock` exclusively. Appends `name@version` to
+/// `verified_for` when the object record is present and does not yet list
+/// `(name, version)` in `verified_for` (staying within the entry and byte caps).
+/// Returns `Some(new_identity)` when the coordinate is recorded (with `Some(id)`
+/// if the sidecar file was replaced atomically), or `None` if persistence failed.
+pub(crate) fn append_verified_for_if_needed(
+    object_dir: &Path,
+    expected_sri: &str,
+    name: &str,
+    version: &str,
+) -> Option<Option<RecordFileIdentity>> {
+    let mut current = read_object_record(object_dir)?;
+    if current.source_sri != expected_sri {
+        return None;
+    }
+    let entry = format_verified_for_entry(name, version)?;
+    if current
+        .verified_for
+        .iter()
+        .any(|existing| existing == &entry)
+    {
+        return Some(None);
+    }
+    if !current.add_verified_for(name, version) || !current.is_valid() {
+        return None;
+    }
+    if current
+        .to_bytes()
+        .is_ok_and(|bytes| (bytes.len() as u64) > OBJECT_RECORD_MAX_BYTES)
+    {
+        return None;
+    }
+    replace_object_record_with_identity(object_dir, &current).ok()
+}
+
+pub(crate) const VERIFIED_FOR_SIDECAR_EXTENSION: &str = ".verified.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct VerifiedForSidecar {
+    source_sri: String,
+    #[serde(default)]
+    verified_for: Vec<String>,
+}
+
+fn verified_for_sidecar_path(object_dir: &Path) -> Result<PathBuf, LpmError> {
+    let (Some(parent), Some(name)) = (object_dir.parent(), object_dir.file_name()) else {
+        return Err(LpmError::Store(format!(
+            "virtual-store object dir has no parent or name for its verified-for sidecar: {}",
+            object_dir.display()
+        )));
+    };
+    let mut file_name = OsString::with_capacity(name.len() + VERIFIED_FOR_SIDECAR_EXTENSION.len());
+    file_name.push(name);
+    file_name.push(VERIFIED_FOR_SIDECAR_EXTENSION);
+    let mut path = PathBuf::with_capacity(
+        parent.as_os_str().len() + OBJECT_METADATA_DIR.len() + file_name.len() + 2,
+    );
+    path.push(parent);
+    path.push(OBJECT_METADATA_DIR);
+    path.push(file_name);
+    Ok(path)
+}
+
+/// Read the external `verified_for` sidecar written for v3 file-CAS objects.
+pub(crate) fn read_verified_for_sidecar(object_dir: &Path, expected_sri: &str) -> Vec<String> {
+    let Ok(path) = verified_for_sidecar_path(object_dir) else {
+        return Vec::new();
+    };
+    if !parent_is_real_dir(&path) {
+        return Vec::new();
+    }
+    let Ok((bytes, _)) = lpm_common::read_file_capped_unlinked(&path, OBJECT_RECORD_MAX_BYTES)
+    else {
+        return Vec::new();
+    };
+    let Ok(sidecar) = serde_json::from_slice::<VerifiedForSidecar>(&bytes) else {
+        return Vec::new();
+    };
+    if sidecar.source_sri != expected_sri
+        || sidecar.verified_for.len() > MAX_VERIFIED_FOR_ENTRIES
+        || !sidecar
+            .verified_for
+            .iter()
+            .all(|entry| valid_verified_for_entry(entry))
+    {
+        return Vec::new();
+    }
+    sidecar.verified_for
+}
+
+/// Atomically append `name@version` to the external `verified_for` sidecar for
+/// a v3 file-CAS object (kept outside `objects/<sri>/` so tree hashes and
+/// hardlinks remain untouched).
+pub(crate) fn append_verified_for_sidecar_if_needed(
+    object_dir: &Path,
+    expected_sri: &str,
+    name: &str,
+    version: &str,
+) -> bool {
+    let Some(entry) = format_verified_for_entry(name, version) else {
+        return false;
+    };
+    let Ok(path) = verified_for_sidecar_path(object_dir) else {
+        return false;
+    };
+    let mut verified_for = read_verified_for_sidecar(object_dir, expected_sri);
+    if verified_for.iter().any(|existing| existing == &entry) {
+        return true;
+    }
+    if verified_for.len() >= MAX_VERIFIED_FOR_ENTRIES {
+        return false;
+    }
+    verified_for.push(entry);
+    let sidecar = VerifiedForSidecar {
+        source_sri: expected_sri.to_string(),
+        verified_for,
+    };
+    let Ok(bytes) = serde_json::to_vec(&sidecar) else {
+        return false;
+    };
+    if (bytes.len() as u64) > OBJECT_RECORD_MAX_BYTES {
+        return false;
+    }
+    if ensure_record_dir(&path).is_err() {
+        return false;
+    }
+    replace_record_bytes(&path, &bytes).is_ok()
+}
+
+/// Return `record`'s manifest identity when complete (or already backed by
+/// recorded `verified_for` coordinates), or read `object_dir/package.json`
 /// without mutating the sidecar so callers holding read locks can drop them
 /// before attempting a lock-coordinated backfill.
-pub(crate) fn resolve_store_record_manifest_name_read_only(
+pub(crate) fn resolve_store_record_manifest_identity_read_only(
     object_dir: &Path,
     record: ObjectRecord,
-) -> (Option<String>, Option<PendingManifestNameBackfill>) {
-    if let Some(name) = record.manifest_name {
-        return (Some(name), None);
+) -> (
+    WarmManifestIdentity,
+    Option<PendingManifestIdentityBackfill>,
+) {
+    if (record.manifest_name.is_some() && record.manifest_version.is_some())
+        || !record.verified_for.is_empty()
+    {
+        return (
+            WarmManifestIdentity {
+                manifest_name: record.manifest_name,
+                manifest_version: record.manifest_version,
+                verified_for: record.verified_for,
+            },
+            None,
+        );
     }
     if record.adopted_link_pkg_dir.is_some() || !super::integrity::is_real_directory(object_dir) {
-        return (None, None);
+        return (
+            WarmManifestIdentity {
+                manifest_name: record.manifest_name,
+                manifest_version: record.manifest_version,
+                verified_for: record.verified_for,
+            },
+            None,
+        );
     }
-    let Some(name) = super::store::read_manifest_name_from_dir(object_dir) else {
-        return (None, None);
-    };
+    let (disk_name, disk_version) = super::store::read_manifest_identity_from_dir(object_dir);
+    let resolved_name = record.manifest_name.clone().or(disk_name.clone());
+    let resolved_version = record.manifest_version.clone().or(disk_version.clone());
+    let needs_backfill = (record.manifest_name.is_none() && disk_name.is_some())
+        || (record.manifest_version.is_none() && disk_version.is_some());
+    let pending = needs_backfill.then(|| PendingManifestIdentityBackfill {
+        expected_record: record.clone(),
+        manifest_name: disk_name,
+        manifest_version: disk_version,
+    });
     (
-        Some(name.clone()),
-        Some(PendingManifestNameBackfill {
-            expected_record: record,
-            manifest_name: name,
-        }),
+        WarmManifestIdentity {
+            manifest_name: resolved_name,
+            manifest_version: resolved_version,
+            verified_for: record.verified_for,
+        },
+        pending,
     )
 }
 
@@ -1083,6 +1400,11 @@ pub(crate) fn replace_object_record_prepared(
 
 pub(crate) fn remove_object_record_best_effort(object_dir: &Path) {
     if let Ok(path) = object_record_path(object_dir)
+        && parent_is_real_dir(&path)
+    {
+        let _ = std::fs::remove_file(path);
+    }
+    if let Ok(path) = verified_for_sidecar_path(object_dir)
         && parent_is_real_dir(&path)
     {
         let _ = std::fs::remove_file(path);

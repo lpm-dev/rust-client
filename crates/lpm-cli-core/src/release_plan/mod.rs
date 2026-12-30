@@ -809,8 +809,9 @@ pub(crate) use planning::{
     plan_workspace_from_open_root, sorted_selected_indices, validate_workspace_internal_ranges,
 };
 pub(crate) use transaction::{
-    ensure_no_pending_release_transaction, ensure_no_pending_release_transaction_from_open_root,
-    has_release_transaction_from_open_root, recover_pending_release_transaction_from_open_root,
+    ensure_no_pending_release_transaction, ensure_no_pending_release_transaction_for_install,
+    ensure_no_pending_release_transaction_from_open_root, has_release_transaction_from_open_root,
+    recover_pending_release_transaction_from_open_root,
 };
 pub(crate) use version_git::create_version_commit_and_tag;
 

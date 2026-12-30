@@ -45,7 +45,35 @@
 
 use crate::save_spec::{SaveConfig, SavePrefix};
 use lpm_common::{LpmError, LpmRoot};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Origin tier that produced an effective save-policy setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveConfigSource {
+    ProjectToml,
+    WorkspaceToml,
+    GlobalConfig,
+    Default,
+}
+
+/// A save-policy key set in a workspace member's `lpm.toml` that was ignored
+/// because workspace save policy is owned by the workspace root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IgnoredMemberSaveKey {
+    pub key: &'static str,
+    pub member_path: PathBuf,
+    pub workspace_root: PathBuf,
+}
+
+/// Effective save-policy settings together with source attribution and any
+/// ignored workspace-member keys.
+#[derive(Debug, Clone)]
+pub struct ResolvedSaveConfig {
+    pub config: SaveConfig,
+    pub save_prefix_source: SaveConfigSource,
+    pub save_exact_source: SaveConfigSource,
+    pub ignored_member_keys: Vec<IgnoredMemberSaveKey>,
+}
 
 /// save-policy config loader. Resolves the effective
 /// [`SaveConfig`] for an install command from project + global TOML.
@@ -59,39 +87,79 @@ pub struct SaveConfigLoader;
 impl SaveConfigLoader {
     /// Build the effective [`SaveConfig`] for `project_dir`.
     ///
-    /// Reads `<project_dir>/lpm.toml` first, then the configured LPM root's `config.toml`,
-    /// then merges with built-in defaults. Per-project values win over
-    /// per-user values; either may be partially specified.
+    /// For standalone projects and workspace roots, reads `<project_dir>/lpm.toml`
+    /// first, then the configured LPM root's `config.toml`, then built-in defaults.
+    /// For workspace members, the owning workspace root's `lpm.toml` is authoritative
+    /// and member-level `save-prefix` / `save-exact` keys are ignored with a
+    /// deprecation warning so install and `config list` share identical policy rules.
     ///
-    /// Returns `Err(LpmError::Config)` if either file exists but is
+    /// Returns `Err(LpmError::Config)` if an active config file exists but is
     /// malformed (e.g. invalid TOML, `save-prefix = "*"`, unknown
     /// `save-prefix` value). Missing files are NOT errors — they fall
     /// through to the next tier.
     pub fn load_for_project(project_dir: &Path) -> Result<SaveConfig, LpmError> {
         let project_path = project_dir.join("lpm.toml");
         let project = read_save_keys_from_project_file(&project_path)?;
-        let workspace = match crate::workspace_discovery_cache::find_project_workspace(project_dir)
-        {
-            Ok(Some(ws))
-                if ws.declared && !lpm_workspace::is_same_directory(&ws.root, project_dir) =>
-            {
-                if project.save_prefix.is_some() || project.save_exact.is_some() {
-                    lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
-                        &project_path,
-                        &ws.root,
-                    );
+        let workspace_ctx =
+            match crate::workspace_discovery_cache::find_project_workspace(project_dir) {
+                Ok(Some(ws))
+                    if ws.declared && !lpm_workspace::is_same_directory(&ws.root, project_dir) =>
+                {
+                    if project.save_prefix.is_some() || project.save_exact.is_some() {
+                        lpm_cli_config::project_config::warn_deprecated_member_lpm_toml(
+                            &project_path,
+                            &ws.root,
+                        );
+                    }
+                    let workspace_keys =
+                        read_save_keys_from_project_file(&ws.root.join("lpm.toml"))?;
+                    Some((ws.root, workspace_keys))
                 }
-                read_save_keys_from_project_file(&ws.root.join("lpm.toml"))?
-            }
-            _ => RawSaveKeys::default(),
-        };
+                _ => None,
+            };
 
         let global = match global_config_path() {
             Some(ref p) => read_save_keys_from_global_file(p)?,
             None => RawSaveKeys::default(),
         };
 
-        Ok(merge_layers(project, workspace, global))
+        let resolved = resolve_save_config_keys(
+            project,
+            &project_path,
+            workspace_ctx.as_ref().map(|(root, _)| root.as_path()),
+            workspace_ctx.as_ref().map(|(_, keys)| keys),
+            global,
+        );
+        Ok(resolved.config)
+    }
+
+    /// Resolve effective save-policy settings and source attribution from
+    /// pre-loaded TOML tables (used by `lpm config list` so it matches
+    /// install precedence exactly).
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_from_tables(
+        project_table: &toml::map::Map<String, toml::Value>,
+        project_path: &Path,
+        workspace_table: &toml::map::Map<String, toml::Value>,
+        workspace_path: &Path,
+        workspace_root_for_member: Option<&Path>,
+        global_table: &toml::map::Map<String, toml::Value>,
+        global_path: &Path,
+    ) -> Result<ResolvedSaveConfig, LpmError> {
+        let project = read_save_keys_from_table(project_table, project_path)?;
+        let workspace = if workspace_root_for_member.is_some() {
+            Some(read_save_keys_from_table(workspace_table, workspace_path)?)
+        } else {
+            None
+        };
+        let global = read_save_keys_from_table(global_table, global_path)?;
+        Ok(resolve_save_config_keys(
+            project,
+            project_path,
+            workspace_root_for_member,
+            workspace.as_ref(),
+            global,
+        ))
     }
 }
 
@@ -104,7 +172,7 @@ fn global_config_path() -> Option<std::path::PathBuf> {
 /// Raw key snapshot from a single TOML file. `None` means the key is
 /// absent (fall through to the next tier); `Some` means the file
 /// explicitly set it.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RawSaveKeys {
     save_prefix: Option<SavePrefix>,
     save_exact: Option<bool>,
@@ -209,20 +277,80 @@ pub fn coerce_bool(value: &toml::Value) -> Option<bool> {
 /// contribute partially.
 #[cfg(test)]
 fn merge(project: RawSaveKeys, global: RawSaveKeys) -> SaveConfig {
-    merge_layers(project, RawSaveKeys::default(), global)
+    resolve_save_config_keys(project, Path::new("lpm.toml"), None, None, global).config
 }
 
-fn merge_layers(project: RawSaveKeys, workspace: RawSaveKeys, global: RawSaveKeys) -> SaveConfig {
-    SaveConfig {
-        save_prefix: project
-            .save_prefix
-            .or(workspace.save_prefix)
-            .or(global.save_prefix),
-        save_exact: project
-            .save_exact
-            .or(workspace.save_exact)
-            .or(global.save_exact)
-            .unwrap_or(false),
+fn resolve_save_config_keys(
+    project: RawSaveKeys,
+    project_path: &Path,
+    workspace_root_for_member: Option<&Path>,
+    workspace: Option<&RawSaveKeys>,
+    global: RawSaveKeys,
+) -> ResolvedSaveConfig {
+    let mut ignored_member_keys = Vec::new();
+    if let Some(workspace_root) = workspace_root_for_member {
+        if project.save_prefix.is_some() {
+            ignored_member_keys.push(IgnoredMemberSaveKey {
+                key: "save-prefix",
+                member_path: project_path.to_path_buf(),
+                workspace_root: workspace_root.to_path_buf(),
+            });
+        }
+        if project.save_exact.is_some() {
+            ignored_member_keys.push(IgnoredMemberSaveKey {
+                key: "save-exact",
+                member_path: project_path.to_path_buf(),
+                workspace_root: workspace_root.to_path_buf(),
+            });
+        }
+        let ws = workspace.copied().unwrap_or_default();
+        let (save_prefix, save_prefix_source) = if let Some(prefix) = ws.save_prefix {
+            (Some(prefix), SaveConfigSource::WorkspaceToml)
+        } else if let Some(prefix) = global.save_prefix {
+            (Some(prefix), SaveConfigSource::GlobalConfig)
+        } else {
+            (None, SaveConfigSource::Default)
+        };
+        let (save_exact, save_exact_source) = if let Some(exact) = ws.save_exact {
+            (exact, SaveConfigSource::WorkspaceToml)
+        } else if let Some(exact) = global.save_exact {
+            (exact, SaveConfigSource::GlobalConfig)
+        } else {
+            (false, SaveConfigSource::Default)
+        };
+        return ResolvedSaveConfig {
+            config: SaveConfig {
+                save_prefix,
+                save_exact,
+            },
+            save_prefix_source,
+            save_exact_source,
+            ignored_member_keys,
+        };
+    }
+
+    let (save_prefix, save_prefix_source) = if let Some(prefix) = project.save_prefix {
+        (Some(prefix), SaveConfigSource::ProjectToml)
+    } else if let Some(prefix) = global.save_prefix {
+        (Some(prefix), SaveConfigSource::GlobalConfig)
+    } else {
+        (None, SaveConfigSource::Default)
+    };
+    let (save_exact, save_exact_source) = if let Some(exact) = project.save_exact {
+        (exact, SaveConfigSource::ProjectToml)
+    } else if let Some(exact) = global.save_exact {
+        (exact, SaveConfigSource::GlobalConfig)
+    } else {
+        (false, SaveConfigSource::Default)
+    };
+    ResolvedSaveConfig {
+        config: SaveConfig {
+            save_prefix,
+            save_exact,
+        },
+        save_prefix_source,
+        save_exact_source,
+        ignored_member_keys,
     }
 }
 
@@ -638,6 +766,53 @@ some-future-key = 42
         let cfg = SaveConfigLoader::load_for_project(&member).unwrap();
         assert_eq!(cfg.save_prefix, Some(SavePrefix::Tilde));
         assert!(cfg.save_exact);
+    }
+
+    #[test]
+    fn workspace_root_save_policy_overrides_member_lpm_toml_and_reports_ignored_keys() {
+        let root = tempfile::tempdir().unwrap();
+        write_config(
+            &root.path().join("package.json"),
+            r#"{"name":"mono","private":true,"workspaces":["packages/*"]}"#,
+        );
+        write_config(&root.path().join("lpm.toml"), "save-prefix = \"~\"\n");
+        let member = root.path().join("packages").join("app");
+        write_config(
+            &member.join("package.json"),
+            r#"{"name":"@mono/app","version":"1.0.0"}"#,
+        );
+        write_config(
+            &member.join("lpm.toml"),
+            "save-prefix = \"^\"\nsave-exact = true\n",
+        );
+        let _home_lock = scoped_home_dir();
+        let cfg = SaveConfigLoader::load_for_project(&member).unwrap();
+        assert_eq!(cfg.save_prefix, Some(SavePrefix::Tilde));
+        assert!(!cfg.save_exact);
+
+        let member_table =
+            toml::from_str::<toml::Table>("save-prefix = \"^\"\nsave-exact = true\n").unwrap();
+        let workspace_table = toml::from_str::<toml::Table>("save-prefix = \"~\"\n").unwrap();
+        let resolved = SaveConfigLoader::resolve_from_tables(
+            &member_table,
+            &member.join("lpm.toml"),
+            &workspace_table,
+            &root.path().join("lpm.toml"),
+            Some(root.path()),
+            &toml::Table::new(),
+            Path::new("/tmp/config.toml"),
+        )
+        .unwrap();
+        assert_eq!(resolved.config.save_prefix, Some(SavePrefix::Tilde));
+        assert_eq!(resolved.save_prefix_source, SaveConfigSource::WorkspaceToml);
+        assert!(!resolved.config.save_exact);
+        assert_eq!(resolved.save_exact_source, SaveConfigSource::Default);
+        let ignored_keys: Vec<&str> = resolved
+            .ignored_member_keys
+            .iter()
+            .map(|entry| entry.key)
+            .collect();
+        assert_eq!(ignored_keys, vec!["save-prefix", "save-exact"]);
     }
 
     #[test]

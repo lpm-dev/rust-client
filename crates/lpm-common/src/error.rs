@@ -1101,6 +1101,15 @@ pub enum LpmError {
     #[diagnostic(code(lpm::store), help("{}", store_error_help(.0)))]
     Store(String),
 
+    #[error("store object identity unverified: {0}")]
+    #[diagnostic(
+        code(lpm::store_object_identity_unverified),
+        help(
+            "Run `lpm install` online to verify the package against its source, or inspect `lpm.lock` for mismatched integrity hashes."
+        )
+    )]
+    StoreObjectIdentityUnverified(String),
+
     /// LPM CLI refused to touch a project file, such as a secret file git
     /// tracks, or the project where it is, as on a drive that can't hold
     /// `node_modules`. The message names the fix.
@@ -2138,6 +2147,7 @@ impl LpmError {
             LpmError::TunnelAccess { .. } => "tunnel_access",
             LpmError::TunnelDomain { .. } => "tunnel_domain",
             LpmError::Store(_) => "store",
+            LpmError::StoreObjectIdentityUnverified(_) => "store_object_identity_unverified",
             LpmError::ProjectFile(_) => "project_file",
             LpmError::ProjectLayout(_) => "project_layout",
             LpmError::ExitCode(_) => "exit_code",
@@ -2605,6 +2615,7 @@ mod tests {
             LpmError::Tunnel("x".into()),
             LpmError::tunnel_access("plan_required", "x"),
             LpmError::Store("x".into()),
+            LpmError::StoreObjectIdentityUnverified("x".into()),
             LpmError::ProjectFile("x".into()),
             LpmError::ProjectLayout("x".into()),
             LpmError::ExitCode(1),
@@ -3080,6 +3091,10 @@ mod tests {
             "invalid_package_name"
         );
         assert_eq!(LpmError::Store("x".into()).error_code(), "store");
+        assert_eq!(
+            LpmError::StoreObjectIdentityUnverified("x".into()).error_code(),
+            "store_object_identity_unverified"
+        );
         assert_eq!(
             LpmError::ProjectLayout("x".into()).error_code(),
             "project_layout"
