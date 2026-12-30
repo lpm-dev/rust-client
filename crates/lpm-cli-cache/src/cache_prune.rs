@@ -50,7 +50,9 @@ use lpm_cli_ui::install_ui;
 use lpm_common::Timestamp;
 use lpm_common::timestamp::Duration as Age;
 use lpm_common::{
-    LpmError, LpmRoot, known_projects, sanitize_for_terminal, with_exclusive_lock, with_shared_lock,
+    LpmError, LpmRoot, known_projects, sanitize_for_terminal,
+    try_with_shared_lock_readonly_fallback, with_exclusive_lock,
+    with_shared_lock_readonly_fallback,
 };
 use lpm_store::v2::Store as V2Store;
 use serde::Serialize;
@@ -203,6 +205,8 @@ struct PruneDiscovery {
     projects: Arc<[PathBuf]>,
     root_link_dirs: Vec<HashSet<PathBuf>>,
     registry_entries_dropped: usize,
+    pending_registry_write: Option<known_projects::Registry>,
+    sweep_copy_owners: bool,
     analysis: PruneAnalysis,
     tombstones_pending: usize,
     tombstone_count_error: Option<String>,
@@ -325,7 +329,7 @@ pub fn preview_for_profile(root: &LpmRoot) -> Result<Option<PruneSummary>, LpmEr
     let flags = PruneFlags::default();
     let v2_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V2);
     let v3_store = V2Store::from_lpm_root_for_version(root, lpm_store::StoreVersion::V3);
-    lpm_common::try_with_shared_lock(root.store_lock(), || {
+    try_with_shared_lock_readonly_fallback(root.store_lock(), || {
         run_all_virtual_stores_locked(root, &v2_store, &v3_store, &flags, flags.max_age)
     })
 }
@@ -340,7 +344,7 @@ fn execute_prune(root: &LpmRoot, flags: &PruneFlags<'_>) -> Result<PruneSummary,
             run_all_virtual_stores_locked(root, &v2_store, &v3_store, flags, max_age)
         })
     } else {
-        with_shared_lock(root.store_lock(), || {
+        with_shared_lock_readonly_fallback(root.store_lock(), || {
             run_all_virtual_stores_locked(root, &v2_store, &v3_store, flags, max_age)
         })
     }
@@ -358,9 +362,12 @@ fn run_all_virtual_stores_locked(
         .then(|| lpm_common::filesystem_available_bytes(v3_store.paths().root()))
         .flatten();
     let stores = [v2_store, v3_store];
+    // Open existing store directories without creating missing generations
+    // (such as `v3/`) up front so `--apply` on a 100%-full disk never fails
+    // with ENOSPC before freeing orphaned objects.
     let directories = [
-        inventory::open_store(root, v2_store, flags.apply)?,
-        inventory::open_store(root, v3_store, flags.apply)?,
+        inventory::open_store(root, v2_store, false)?,
+        inventory::open_store(root, v3_store, false)?,
     ];
     for (store, directory) in stores.into_iter().zip(&directories) {
         if let Some(directory) = directory {
@@ -368,6 +375,8 @@ fn run_all_virtual_stores_locked(
         }
     }
     let discovery = discover_prune_inputs(root, &stores, flags, true)?;
+    let pending_registry_write = discovery.pending_registry_write;
+    let sweep_copy_owners = discovery.sweep_copy_owners;
     let mut roots = discovery.root_link_dirs.into_iter();
     let v2_roots = roots.next().expect("v2 store must have a root set");
     let v3_roots = roots.next().expect("v3 store must have a root set");
@@ -387,21 +396,23 @@ fn run_all_virtual_stores_locked(
             inventory::validate_deletion_parents(directory, store, plan)?;
         }
     }
+    let mut extra_freed_bytes = 0u64;
     if flags.apply {
-        apply_plan(
-            root,
-            v2_store,
-            &mut v2,
-            false,
-            directories[0].as_ref().expect("apply opens v2 store"),
-        )?;
-        apply_plan(
-            root,
-            v3_store,
-            &mut v3,
-            true,
-            directories[1].as_ref().expect("apply opens v3 store"),
-        )?;
+        let mut tombstones_handled = false;
+        if let Some(v2_dir) = directories[0].as_ref() {
+            apply_plan(root, v2_store, &mut v2, false, v2_dir)?;
+        } else {
+            v2.applied = true;
+        }
+        if let Some(v3_dir) = directories[1].as_ref() {
+            apply_plan(root, v3_store, &mut v3, true, v3_dir)?;
+            tombstones_handled = true;
+        } else {
+            v3.applied = true;
+        }
+        if !tombstones_handled {
+            sweep_global_tombstones_into_summary(root, &mut v3);
+        }
         for store in stores {
             if let Err(error) = store.sweep_checked_pins() {
                 tracing::debug!("left the records of checked pins as they are: {error}");
@@ -409,9 +420,27 @@ fn run_all_virtual_stores_locked(
             if let Err(error) = store.sweep_link_staging() {
                 tracing::debug!("left some abandoned link staging as it is: {error}");
             }
+            match store.sweep_abandoned_object_staging() {
+                Ok((_, freed)) => add_removed_bytes(&mut extra_freed_bytes, freed),
+                Err(error) => {
+                    tracing::debug!("left some abandoned object staging as it is: {error}");
+                }
+            }
+        }
+        if let Ok(freed) = sweep_abandoned_store_clean_retirements(&root.store_root()) {
+            add_removed_bytes(&mut extra_freed_bytes, freed);
+        }
+        // Rewrite `known-projects.json` and sweep copy owners AFTER freeing
+        // orphaned store objects so a 100%-full disk reclaims space first.
+        if let Some(registry) = pending_registry_write {
+            known_projects::write(&root.known_projects(), &registry)?;
+        }
+        if sweep_copy_owners {
+            lpm_store::CopyOwners::of(root).sweep()?;
         }
     }
     let mut summary = merge_prune_summaries(v2, v3);
+    add_removed_bytes(&mut summary.bytes_freed_or_eligible, extra_freed_bytes);
     summary.observed_physical_bytes_freed = free_before.and_then(|before| {
         lpm_common::filesystem_available_bytes(v3_store.paths().root())?.checked_sub(before)
     });
@@ -509,10 +538,49 @@ fn run_locked(
     handle_tombstones: bool,
     discovery: Option<StoreDiscovery>,
 ) -> Result<PruneSummary, LpmError> {
-    let mut summary = plan_locked(root, v2_store, flags, max_age, discovery)?;
+    let (store_discovery, pending_registry_write, sweep_copy_owners) = match discovery {
+        Some(d) => (Some(d), None, false),
+        None => {
+            let stores = [v2_store];
+            let d = discover_prune_inputs(root, &stores, flags, true)?;
+            let mut roots = d.root_link_dirs.into_iter();
+            let root_link_dirs = roots.next().expect("store must have a root set");
+            (
+                Some(StoreDiscovery {
+                    projects: d.projects,
+                    root_link_dirs,
+                    registry_entries_dropped: d.registry_entries_dropped,
+                    analysis: d.analysis,
+                    tombstones_pending: d.tombstones_pending,
+                    tombstone_count_error: d.tombstone_count_error,
+                }),
+                d.pending_registry_write,
+                d.sweep_copy_owners,
+            )
+        }
+    };
+    let mut summary = plan_locked(root, v2_store, flags, max_age, store_discovery)?;
     if flags.apply {
-        let directory = inventory::open_store(root, v2_store, true)?.expect("apply opens store");
-        apply_plan(root, v2_store, &mut summary, handle_tombstones, &directory)?;
+        if let Some(directory) = inventory::open_store(root, v2_store, false)? {
+            apply_plan(root, v2_store, &mut summary, handle_tombstones, &directory)?;
+        } else {
+            if handle_tombstones {
+                sweep_global_tombstones_into_summary(root, &mut summary);
+            }
+            summary.applied = true;
+        }
+        if let Ok((_, freed)) = v2_store.sweep_abandoned_object_staging() {
+            add_removed_bytes(&mut summary.bytes_freed_or_eligible, freed);
+        }
+        if let Ok(freed) = sweep_abandoned_store_clean_retirements(&root.store_root()) {
+            add_removed_bytes(&mut summary.bytes_freed_or_eligible, freed);
+        }
+        if let Some(registry) = pending_registry_write {
+            known_projects::write(&root.known_projects(), &registry)?;
+        }
+        if sweep_copy_owners {
+            lpm_store::CopyOwners::of(root).sweep()?;
+        }
     }
     Ok(summary)
 }
@@ -562,6 +630,63 @@ fn plan_locked(
     Ok(summary)
 }
 
+fn is_enospc_error(error: &LpmError) -> bool {
+    let LpmError::Io(io_err) = error else {
+        return false;
+    };
+    is_enospc_io(io_err)
+}
+
+fn is_enospc_io(io_err: &std::io::Error) -> bool {
+    matches!(
+        io_err.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    )
+}
+
+fn sweep_global_tombstones_into_summary(root: &LpmRoot, summary: &mut PruneSummary) {
+    match lpm_global::sweep_tombstones(root) {
+        Ok(sweep) => {
+            summary.tombstones_swept = sweep.swept.len();
+            summary.tombstones_retained = sweep.retained;
+            summary.tombstone_bytes_freed = sweep.freed_bytes;
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            tracing::warn!("cache prune: global tombstone sweep failed: {msg}");
+            summary.tombstone_sweep_error = Some(msg);
+        }
+    }
+}
+
+/// Sweep any `.tmp.clean.*` directories left inside `store_root` by an
+/// interrupted `lpm store clean`. Safe under the exclusive store lock.
+fn sweep_abandoned_store_clean_retirements(store_root: &Path) -> Result<u64, LpmError> {
+    const CLEAN_RETIRE_PREFIX: &str = ".tmp.clean.";
+    let entries = match std::fs::read_dir(store_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    let mut freed = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !name
+            .to_str()
+            .is_some_and(|s| s.starts_with(CLEAN_RETIRE_PREFIX))
+        {
+            continue;
+        }
+        match lpm_common::remove_path_entry_counting_freed_bytes(&entry.path()) {
+            Ok(bytes) => add_removed_bytes(&mut freed, bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(freed)
+}
+
 fn apply_plan(
     root: &LpmRoot,
     v2_store: &V2Store,
@@ -572,13 +697,27 @@ fn apply_plan(
     {
         summary.bytes_freed_or_eligible = 0;
         let prune_tombstone_path = v2_store.paths().root().join(".prune-tombstones");
-        let mut prune_tombstones = PruneTombstones::open_in(
+        let mut prune_tombstones = match PruneTombstones::open_in(
             directory.try_clone()?,
             &prune_tombstone_path,
             true,
             v2_store.uses_serialized_volume_metadata(),
-        )?
-        .expect("creating the prune tombstone root must return an open directory");
+        ) {
+            Ok(Some(tombstones)) => tombstones,
+            Ok(None) => unreachable!("creating the prune tombstone root must return Some"),
+            Err(err) if is_enospc_error(&err) => {
+                // On a 0-bytes-free filesystem where even creating
+                // `.prune-tombstones` returns ENOSPC, operate in direct-delete
+                // mode under the exclusive store lock so orphaned entries can
+                // be unlinked first to reclaim space.
+                PruneTombstones::direct_only(
+                    directory.try_clone()?,
+                    &prune_tombstone_path,
+                    v2_store.uses_serialized_volume_metadata(),
+                )
+            }
+            Err(err) => return Err(err),
+        };
         prune_tombstones.sweep()?;
         // When the registry is missing OR corrupt AND no explicit
         // `--project` was given, `compute_prune_plan` skipped the
@@ -676,18 +815,7 @@ fn apply_plan(
         // populated yet (registry writes are best-effort during
         // install per `crates/lpm-common/src/known_projects.rs:102`).
         if handle_tombstones {
-            match lpm_global::sweep_tombstones(root) {
-                Ok(sweep) => {
-                    summary.tombstones_swept = sweep.swept.len();
-                    summary.tombstones_retained = sweep.retained;
-                    summary.tombstone_bytes_freed = sweep.freed_bytes;
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    tracing::warn!("cache prune: global tombstone sweep failed: {msg}");
-                    summary.tombstone_sweep_error = Some(msg);
-                }
-            }
+            sweep_global_tombstones_into_summary(root, summary);
         }
         summary.applied = true;
     }
@@ -722,13 +850,26 @@ fn directory_sweep_workers(serialized_volume: bool) -> usize {
 
 struct PruneTombstones {
     store_directory: cap_std::fs::Dir,
-    directory: cap_std::fs::Dir,
+    directory: Option<cap_std::fs::Dir>,
     path: PathBuf,
     parent_dirs: HashMap<PathBuf, Option<cap_std::fs::Dir>>,
     sweep_workers: usize,
 }
 
 impl PruneTombstones {
+    fn direct_only(
+        store_directory: cap_std::fs::Dir,
+        path: &Path,
+        serialized_volume: bool,
+    ) -> Self {
+        Self {
+            store_directory,
+            directory: None,
+            path: path.to_path_buf(),
+            parent_dirs: HashMap::new(),
+            sweep_workers: directory_sweep_workers(serialized_volume),
+        }
+    }
     #[cfg(test)]
     fn open(path: &Path, create: bool) -> Result<Option<Self>, LpmError> {
         let parent_path = path.parent().ok_or_else(|| {
@@ -792,7 +933,7 @@ impl PruneTombstones {
         restrict_prune_tombstone_directory(&directory)?;
         Ok(Some(Self {
             store_directory: parent,
-            directory,
+            directory: Some(directory),
             path: path.to_path_buf(),
             parent_dirs: HashMap::new(),
             sweep_workers: directory_sweep_workers(serialized_volume),
@@ -800,8 +941,11 @@ impl PruneTombstones {
     }
 
     fn sweep(&self) -> Result<(), LpmError> {
+        let Some(directory) = self.directory.as_ref() else {
+            return Ok(());
+        };
         let mut names = Vec::new();
-        for entry in self.directory.entries()? {
+        for entry in directory.entries()? {
             names.push(entry?.file_name());
         }
         self.sweep_entries(&names)?;
@@ -890,7 +1034,9 @@ impl PruneTombstones {
         let suffix = rand::rng().next_u64();
         let label = source_name.to_string_lossy();
         let tombstone_name = format!("{label}.{suffix:016x}");
-        let tombstone_dir = &self.directory;
+        let Some(tombstone_dir) = self.directory.as_ref() else {
+            return Ok(None);
+        };
         if !self.parent_dirs.contains_key(relative) {
             if self.parent_dirs.len() >= MAX_CACHED_PRUNE_PARENT_DIRS {
                 self.parent_dirs.clear();
@@ -904,6 +1050,7 @@ impl PruneTombstones {
         match source_parent.rename(source_name, tombstone_dir, OsStr::new(&tombstone_name)) {
             Ok(()) => Ok(Some(OsString::from(tombstone_name))),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if is_enospc_io(&error) => Ok(None),
             Err(error) => Err(LpmError::Store(format!(
                 "cache prune: failed to tombstone {} under {}: {error}",
                 path.display(),
@@ -912,46 +1059,65 @@ impl PruneTombstones {
         }
     }
 
-    fn remove(&mut self, path: &Path) -> Result<u64, LpmError> {
-        let Some(tombstone_name) = self.stage_for_removal(path)? else {
+    fn remove_in_place_direct(&mut self, path: &Path) -> Result<u64, LpmError> {
+        let (relative, source_name) = self.resolve_target(path)?;
+        let Some(source_parent) = self.open_parent_dir(relative)? else {
             return Ok(0);
         };
-        Ok(
-            super::cache::remove_open_entry_with_size(&self.directory, &tombstone_name)?
-                .unwrap_or(0),
-        )
+        Ok(super::cache::remove_open_entry_with_size(source_parent, source_name)?.unwrap_or(0))
+    }
+
+    fn remove(&mut self, path: &Path) -> Result<u64, LpmError> {
+        if self.directory.is_none() {
+            return self.remove_in_place_direct(path);
+        }
+        let Some(tombstone_name) = self.stage_for_removal(path)? else {
+            // Either already absent or ENOSPC prevented tombstoning; try
+            // direct in-place removal (no-op if already absent).
+            return self.remove_in_place_direct(path);
+        };
+        let directory = self.directory.as_ref().expect("tombstone directory open");
+        Ok(super::cache::remove_open_entry_with_size(directory, &tombstone_name)?.unwrap_or(0))
     }
 
     fn remove_directories(&mut self, paths: &[PathBuf]) -> Result<u64, LpmError> {
         if paths.is_empty() {
             return Ok(0);
         }
-        if paths.len() < PARALLEL_TOMBSTONE_SWEEP_THRESHOLD || self.sweep_workers <= 1 {
+        if self.directory.is_none()
+            || paths.len() < PARALLEL_TOMBSTONE_SWEEP_THRESHOLD
+            || self.sweep_workers <= 1
+        {
             let mut total = 0u64;
             for path in paths {
                 add_removed_bytes(&mut total, self.remove(path)?);
             }
             return Ok(total);
         }
+        let mut total = 0u64;
         let mut staged = Vec::with_capacity(paths.len());
         for path in paths {
             if let Some(name) = self.stage_for_removal(path)? {
                 staged.push(name);
+            } else {
+                add_removed_bytes(&mut total, self.remove_in_place_direct(path)?);
             }
         }
-        self.sweep_entries(&staged)
+        add_removed_bytes(&mut total, self.sweep_entries(&staged)?);
+        Ok(total)
     }
 
     fn sweep_entries(&self, names: &[OsString]) -> Result<u64, LpmError> {
         if names.is_empty() {
             return Ok(0);
         }
+        let Some(directory) = self.directory.as_ref() else {
+            return Ok(0);
+        };
         if names.len() < PARALLEL_TOMBSTONE_SWEEP_THRESHOLD || self.sweep_workers <= 1 {
             let mut total = 0u64;
             for name in names {
-                if let Some(removed) =
-                    super::cache::remove_open_entry_with_size(&self.directory, name)?
-                {
+                if let Some(removed) = super::cache::remove_open_entry_with_size(directory, name)? {
                     add_removed_bytes(&mut total, removed);
                 }
             }
@@ -961,7 +1127,6 @@ impl PruneTombstones {
         let desired_helpers = self.sweep_workers.min(names.len()).saturating_sub(1);
         let next_index = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
-        let directory = &self.directory;
 
         let run_worker = || -> Result<u64, LpmError> {
             let mut local_bytes = 0u64;
@@ -1231,6 +1396,8 @@ fn discover_prune_inputs(
     let registry_path = root.known_projects();
     let mut projects = Vec::new();
     let mut registry_entries_dropped = 0usize;
+    let mut pending_registry_write = None;
+    let mut sweep_copy_owners = false;
     let mut analysis = PruneAnalysis::Available;
 
     if let Some(explicit) = flags.project {
@@ -1270,9 +1437,9 @@ fn discover_prune_inputs(
                 projects.extend(registry.projects.iter().map(|entry| entry.path.clone()));
                 if flags.apply {
                     if registry_entries_dropped > 0 {
-                        known_projects::write(&registry_path, &registry)?;
+                        pending_registry_write = Some(registry);
                     }
-                    lpm_store::CopyOwners::of(root).sweep()?;
+                    sweep_copy_owners = true;
                 }
             }
             Err(known_projects::LoadError::NotFound) => {
@@ -1314,6 +1481,8 @@ fn discover_prune_inputs(
         projects: projects.into(),
         root_link_dirs,
         registry_entries_dropped,
+        pending_registry_write,
+        sweep_copy_owners,
         analysis,
         tombstones_pending,
         tombstone_count_error,
@@ -1626,12 +1795,19 @@ fn compute_prune(
             adopted_objects_to_promote.push(segment.clone());
         }
     }
+    let max_age_std = max_age.and_then(|age| Duration::try_from(age).ok());
     for (object_dir, segment) in objects {
         object_entries_total += 1;
         if !object_referenced_segments.contains(segment.as_str()) {
-            object_entries_orphaned_count += 1;
-            if build_full_plan {
-                object_entries_orphaned.push(object_dir);
+            if let Some(max_age_std) = max_age_std
+                && object_is_within_max_age(&object_dir, &segment, max_age_std)
+            {
+                object_referenced_segments.insert(segment);
+            } else {
+                object_entries_orphaned_count += 1;
+                if build_full_plan {
+                    object_entries_orphaned.push(object_dir);
+                }
             }
         }
     }
@@ -2315,6 +2491,40 @@ fn dir_size(root: &Path) -> std::io::Result<u64> {
         }
     }
     Ok(total)
+}
+
+/// Whether an unreferenced v2 store object directory is newer than `max_age`
+/// (and should therefore be retained under `--max-age`). Checks the most
+/// recent modification time across the object directory, its metadata record,
+/// and its `package.json`, conservatively keeping objects on clock skew.
+fn object_is_within_max_age(object_dir: &Path, segment: &str, max_age: Duration) -> bool {
+    let mut latest: Option<std::time::SystemTime> = None;
+    let mut consider = |path: &Path| {
+        if let Ok(meta) = std::fs::symlink_metadata(path)
+            && let Ok(mtime) = meta.modified()
+        {
+            latest = Some(match latest {
+                Some(prev) if prev >= mtime => prev,
+                _ => mtime,
+            });
+        }
+    };
+    consider(object_dir);
+    consider(&object_dir.join("package.json"));
+    if let Some(objects_root) = object_dir.parent() {
+        consider(
+            &objects_root
+                .join(".lpm-object-meta")
+                .join(format!("{segment}.json")),
+        );
+    }
+    let Some(mtime) = latest else {
+        return true;
+    };
+    match mtime.elapsed() {
+        Ok(elapsed) => elapsed < max_age,
+        Err(_) => true,
+    }
 }
 
 /// LRU + crash-recovery orphan detection for the compat-island cache at
@@ -4250,6 +4460,175 @@ mod tests {
         assert!(
             err.to_string().contains("invalid hoisted-v2 manifest"),
             "expected fail-closed error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn cache_prune_max_age_retains_recent_unreferenced_objects_and_prunes_aged_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path());
+        let store = V2Store::from_lpm_root(&root);
+
+        let build_tgz = |body: &[u8]| {
+            use std::io::Write as _;
+            let mut tar_data = Vec::new();
+            {
+                let mut builder = tar::Builder::new(&mut tar_data);
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, "package/package.json", body)
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(&tar_data).unwrap();
+            enc.finish().unwrap()
+        };
+
+        let recent_tar = build_tgz(br#"{"name":"recent-pkg","version":"1.0.0"}"#);
+        let aged_tar = build_tgz(br#"{"name":"aged-pkg","version":"1.0.0"}"#);
+
+        let (recent_obj, _, _) = store.extract_object_from_bytes(&recent_tar, None).unwrap();
+        let (aged_obj, _, _) = store.extract_object_from_bytes(&aged_tar, None).unwrap();
+
+        let old_time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        let aged_seg = aged_obj.file_name().unwrap().to_str().unwrap();
+        let aged_meta = store
+            .paths()
+            .objects_root()
+            .join(".lpm-object-meta")
+            .join(format!("{aged_seg}.json"));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(aged_obj.join("package.json"))
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&aged_meta)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::File::open(&aged_obj)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0x02000000)
+                .open(&aged_obj)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+
+        known_projects::write(&root.known_projects(), &known_projects::Registry::new()).unwrap();
+
+        let flags = PruneFlags {
+            apply: true,
+            max_age: Some(Age::days(30)),
+            ..PruneFlags::default()
+        };
+        let summary = run_locked(&root, &store, &flags, flags.max_age, false, None).unwrap();
+        assert_eq!(summary.object_entries_total, 2);
+        assert_eq!(summary.object_entries_reachable, 1);
+        assert_eq!(summary.object_entries_orphaned.len(), 1);
+        assert_eq!(summary.object_entries_orphaned[0], aged_obj);
+        assert!(
+            recent_obj.exists(),
+            "brand-new unreferenced object must be retained under --max-age 30d"
+        );
+        assert!(
+            !aged_obj.exists(),
+            "aged unreferenced object must be pruned under --max-age 30d"
+        );
+    }
+
+    #[test]
+    fn cache_prune_apply_sweeps_abandoned_object_staging_and_clean_retirements_and_defers_registry_write()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let root = LpmRoot::from_dir(dir.path());
+        let store = V2Store::from_lpm_root(&root);
+        let objects_root = store.paths().objects_root();
+        std::fs::create_dir_all(&objects_root).unwrap();
+
+        let deleted_project = dir.path().join("deleted-project");
+        let mut reg = known_projects::Registry::new();
+        reg.projects.push(known_projects::Entry {
+            path: deleted_project,
+            last_seen: Timestamp::now(),
+        });
+        known_projects::write(&root.known_projects(), &reg).unwrap();
+        let before_registry = std::fs::read_to_string(root.known_projects()).unwrap();
+
+        let flags = PruneFlags {
+            apply: true,
+            ..PruneFlags::default()
+        };
+        let discovery = discover_prune_inputs(&root, &[&store], &flags, false).unwrap();
+        assert_eq!(discovery.registry_entries_dropped, 1);
+        assert!(discovery.pending_registry_write.is_some());
+        assert_eq!(
+            std::fs::read_to_string(root.known_projects()).unwrap(),
+            before_registry,
+            "discover_prune_inputs must not rewrite known-projects.json before apply_plan frees space"
+        );
+
+        let aged_tmp = objects_root.join("sha512-abandoned.tmp.0123456789abcdef");
+        std::fs::create_dir_all(&aged_tmp).unwrap();
+        std::fs::write(aged_tmp.join("half.js"), b"partial").unwrap();
+        let old_time = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(aged_tmp.join("half.js"))
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::File::open(&aged_tmp)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(0x02000000)
+                .open(&aged_tmp)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+        let leftover_clean = root.store_root().join(".tmp.clean.12345.fedcba9876543210");
+        std::fs::create_dir_all(&leftover_clean).unwrap();
+        std::fs::write(leftover_clean.join("leftover.bin"), b"leftover").unwrap();
+
+        let summary = run_locked(&root, &store, &flags, None, false, None).unwrap();
+        assert!(summary.applied);
+        assert!(summary.bytes_freed_or_eligible > 0);
+        assert!(!aged_tmp.exists(), "aged objects/*.tmp.* must be swept");
+        assert!(
+            !leftover_clean.exists(),
+            "leftover .tmp.clean.* dir must be swept"
+        );
+        let after_registry = known_projects::load(&root.known_projects());
+        assert!(
+            after_registry.projects.is_empty(),
+            "known-projects.json must be rewritten after apply_plan completes"
         );
     }
 

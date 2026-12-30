@@ -91,9 +91,11 @@ async fn prevalidate_v2_reusable_objects_source_policy_trusts_tampered_registry_
     let store = lpm_store::v2::Store::at(dir.path().join("store"));
     let tarball = build_minimal_tarball_with_pkg("tampered", "1.0.0");
     let (object_dir, sri, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
+    // Same-length byte tamper: Source policy skips per-file content hashing on
+    // warm hits while still enforcing structural completeness (file count + bytes).
     std::fs::write(
         object_dir.join("package.json"),
-        br#"{"name":"tampered","version":"1.0.0","changed":true}"#,
+        br#"{"name":"TAMPERED","version":"1.0.0"}"#,
     )
     .unwrap();
 
@@ -111,6 +113,33 @@ async fn prevalidate_v2_reusable_objects_source_policy_trusts_tampered_registry_
     assert_eq!(prevalidation.validation_timings.hit_count, 1);
     assert_eq!(prevalidation.validation_timings.removed_count, 0);
     assert!(object_dir.exists());
+}
+
+#[tokio::test]
+async fn prevalidate_v2_reusable_objects_source_policy_evicts_truncated_or_incomplete_objects() {
+    let _env = crate::test_env::ScopedEnv::update([("LPM_V2_OBJECT_INTEGRITY", None)]);
+    let dir = tempfile::tempdir().unwrap();
+    let store = lpm_store::v2::Store::at(dir.path().join("store"));
+    let tarball = build_minimal_tarball_with_pkg("truncated", "1.0.0");
+    let (object_dir, sri, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    std::fs::write(object_dir.join("package.json"), br#"{}"#).unwrap();
+
+    let mut pkg = fake_pkg("truncated", "1.0.0", true);
+    pkg.integrity = Some(sri);
+
+    let prevalidation =
+        prevalidate_v2_reusable_objects(&[pkg], &HashMap::new(), std::sync::Arc::new(store))
+            .await
+            .unwrap();
+
+    assert_eq!(prevalidation.candidate_count, 1);
+    assert_eq!(prevalidation.hit_count, 0);
+    assert_eq!(prevalidation.validation_timings.removed_count, 1);
+    assert!(
+        !object_dir.exists(),
+        "truncated store object must be evicted under Source policy"
+    );
 }
 
 #[tokio::test]

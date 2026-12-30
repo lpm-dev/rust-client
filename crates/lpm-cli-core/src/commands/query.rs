@@ -1237,7 +1237,9 @@ async fn evaluate_selector_bucket(
                             Ok(inv)
                         };
                     if let Some(root) = lpm_root.as_ref() {
-                        lpm_common::with_shared_lock(root.store_lock(), || load_local(Some(root)))?
+                        lpm_common::with_shared_lock_readonly_fallback(root.store_lock(), || {
+                            load_local(Some(root))
+                        })?
                     } else {
                         load_local(None)?
                     }
@@ -2087,13 +2089,15 @@ pub(crate) async fn run(
             };
 
         if let Some(ref root) = lpm_root {
-            lpm_common::with_shared_lock(root.store_lock(), || load_and_eval(Some(root)))?
+            lpm_common::with_shared_lock_readonly_fallback(root.store_lock(), || {
+                load_and_eval(Some(root))
+            })?
         } else {
             load_and_eval(None)?
         }
     } else if let Some(ref root) = lpm_root {
         let lock_path = root.store_lock();
-        lpm_common::with_shared_lock(lock_path, || {
+        lpm_common::with_shared_lock_readonly_fallback(lock_path, || {
             let mut inv = PackageInventory::from_discovery_with_options(
                 pre_discovery,
                 store_version,
@@ -2348,7 +2352,7 @@ pub(crate) async fn run(
         let needs_paths = !needs_enrich && !filter_requirements.analysis;
         if needs_enrich || needs_paths {
             if let Some(ref root) = lpm_root {
-                lpm_common::with_shared_lock(root.store_lock(), || {
+                lpm_common::with_shared_lock_readonly_fallback(root.store_lock(), || {
                     if needs_enrich {
                         enrich_local_display(
                             &mut inv,

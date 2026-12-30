@@ -1483,14 +1483,10 @@ impl V2LinkWrites {
     /// unchanged patched packages.
     pub fn has_matching_layout_snapshots(&self, policy: crate::v2::ObjectIntegrityPolicy) -> bool {
         self.entries.iter().all(|entry| {
-            let Ok(object_dir) = entry.store.paths().object_dir(&entry.meta.source_sri) else {
-                return false;
-            };
-            let Ok(expected_source) = crate::v2::integrity::object_integrity_for_link(
-                &object_dir,
-                &entry.meta.source_sri,
-                policy,
-            ) else {
+            let Ok((_, expected_source)) = entry
+                .store
+                .object_integrity_for_sri_with_policy(&entry.meta.source_sri, policy)
+            else {
                 return false;
             };
             crate::v2::integrity::read_link_tree_snapshot(&entry.link_dir).is_some_and(|snapshot| {
@@ -1511,12 +1507,9 @@ impl V2LinkWrites {
         policy: crate::v2::ObjectIntegrityPolicy,
     ) -> Result<(), lpm_common::LpmError> {
         for entry in &self.entries {
-            let object_dir = entry.store.paths().object_dir(&entry.meta.source_sri)?;
-            let expected_source = crate::v2::integrity::object_integrity_for_link(
-                &object_dir,
-                &entry.meta.source_sri,
-                policy,
-            )?;
+            let (_, expected_source) = entry
+                .store
+                .object_integrity_for_sri_with_policy(&entry.meta.source_sri, policy)?;
             let actual_patched =
                 crate::v2::tree_hash::compute_object_tree_integrities(&entry.package_dir)?;
             crate::v2::integrity::write_tree_snapshot_with_layout_content(

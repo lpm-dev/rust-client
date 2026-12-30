@@ -25,8 +25,9 @@ impl GlobalStateDirectories {
     }
 
     pub fn open_or_create(root: &LpmRoot) -> Result<Self, LpmError> {
-        ensure_real_lpm_home(root)?;
-        let home = cap_std::fs::Dir::open_ambient_dir(root.root(), cap_std::ambient_authority())
+        let resolved_home = resolve_lpm_home_directory(root, true)?
+            .expect("create_if_missing must return a resolved LPM home path");
+        let home = cap_std::fs::Dir::open_ambient_dir(&resolved_home, cap_std::ambient_authority())
             .map_err(|error| {
                 contextual_io_error(error, "LPM home directory", root.root(), "open")
             })?;
@@ -72,8 +73,9 @@ pub struct GlobalInstallsDirectory {
 
 impl GlobalInstallsDirectory {
     pub fn open_or_create(root: &LpmRoot) -> Result<Self, LpmError> {
-        ensure_real_lpm_home(root)?;
-        let home = cap_std::fs::Dir::open_ambient_dir(root.root(), cap_std::ambient_authority())
+        let resolved_home = resolve_lpm_home_directory(root, true)?
+            .expect("create_if_missing must return a resolved LPM home path");
+        let home = cap_std::fs::Dir::open_ambient_dir(&resolved_home, cap_std::ambient_authority())
             .map_err(|error| {
                 contextual_io_error(error, "LPM home directory", root.root(), "open")
             })?;
@@ -257,28 +259,15 @@ impl GlobalInstallsDirectory {
 }
 
 /// Opens LPM's global folder, `global` in the LPM home, as global installs
-/// open it: never through a link in place of the home or the folder.
+/// open it: follows a user-configured symlink at the LPM home root itself
+/// (matching `install`, `ci`, `doctor`, `store clean`, and `cache prune`),
+/// while never following symlinks or junctions inside the home directory.
 /// `Ok(None)` when either doesn't exist yet.
 pub fn open_global_directory(root: &LpmRoot) -> Result<Option<cap_std::fs::Dir>, LpmError> {
-    match std::fs::symlink_metadata(root.root()) {
-        Ok(metadata) if crate::is_symlink_or_junction(&metadata) || !metadata.is_dir() => {
-            return Err(LpmError::Io(std::io::Error::other(format!(
-                "refusing LPM home directory that is not a real directory: {}",
-                root.root().display()
-            ))));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => {
-            return Err(contextual_io_error(
-                error,
-                "LPM home directory",
-                root.root(),
-                "inspect",
-            ));
-        }
-    }
-    let home = cap_std::fs::Dir::open_ambient_dir(root.root(), cap_std::ambient_authority())
+    let Some(resolved_home) = resolve_lpm_home_directory(root, false)? else {
+        return Ok(None);
+    };
+    let home = cap_std::fs::Dir::open_ambient_dir(&resolved_home, cap_std::ambient_authority())
         .map_err(|error| contextual_io_error(error, "LPM home directory", root.root(), "open"))?;
     match home.open_dir_nofollow(Path::new("global")) {
         Ok(global) => Ok(Some(global)),
@@ -295,8 +284,9 @@ pub fn open_global_directory(root: &LpmRoot) -> Result<Option<cap_std::fs::Dir>,
 /// [`open_global_directory`], creating the LPM home and its global folder
 /// when missing.
 pub fn open_or_create_global_directory(root: &LpmRoot) -> Result<cap_std::fs::Dir, LpmError> {
-    ensure_real_lpm_home(root)?;
-    let home = cap_std::fs::Dir::open_ambient_dir(root.root(), cap_std::ambient_authority())
+    let resolved_home = resolve_lpm_home_directory(root, true)?
+        .expect("create_if_missing must return a resolved LPM home path");
+    let home = cap_std::fs::Dir::open_ambient_dir(&resolved_home, cap_std::ambient_authority())
         .map_err(|error| contextual_io_error(error, "LPM home directory", root.root(), "open"))?;
     open_or_create_directory(
         &home,
@@ -306,37 +296,119 @@ pub fn open_or_create_global_directory(root: &LpmRoot) -> Result<cap_std::fs::Di
     )
 }
 
-fn ensure_real_lpm_home(root: &LpmRoot) -> Result<(), LpmError> {
-    match std::fs::symlink_metadata(root.root()) {
-        Ok(metadata) if crate::is_symlink_or_junction(&metadata) || !metadata.is_dir() => {
+fn resolve_lpm_home_directory(
+    root: &LpmRoot,
+    create_if_missing: bool,
+) -> Result<Option<PathBuf>, LpmError> {
+    let home_path = root.root();
+    match std::fs::symlink_metadata(home_path) {
+        Ok(sym_meta) if crate::is_symlink_or_junction(&sym_meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt as _;
+                let uid = sym_meta.uid();
+                let euid = crate::current_uid();
+                if uid != euid && uid != 0 {
+                    return Err(LpmError::Io(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing symlinked LPM home directory not owned by the current user: {}",
+                            home_path.display()
+                        ),
+                    )));
+                }
+            }
+            let target_meta = match std::fs::metadata(home_path) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    return Err(LpmError::Io(std::io::Error::other(format!(
+                        "refusing dangling LPM home directory link: {}",
+                        home_path.display()
+                    ))));
+                }
+                Err(error) => {
+                    return Err(contextual_io_error(
+                        error,
+                        "LPM home directory",
+                        home_path,
+                        "inspect",
+                    ));
+                }
+            };
+            if !target_meta.is_dir() {
+                return Err(LpmError::Io(std::io::Error::other(format!(
+                    "refusing LPM home directory that is not a real directory: {}",
+                    home_path.display()
+                ))));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                let euid = crate::current_uid();
+                let target_uid = target_meta.uid();
+                let target_owner_ok = if create_if_missing {
+                    target_uid == euid
+                } else {
+                    target_uid == euid || target_uid == 0
+                };
+                if !target_owner_ok {
+                    return Err(LpmError::Io(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing symlinked LPM home directory whose target is not owned by the current user: {}",
+                            home_path.display()
+                        ),
+                    )));
+                }
+                let target_mode = target_meta.permissions().mode();
+                if (target_mode & 0o002) != 0 {
+                    return Err(LpmError::Io(std::io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing symlinked LPM home directory whose target is world-writable (mode {:04o}): {}",
+                            target_mode & 0o7777,
+                            home_path.display()
+                        ),
+                    )));
+                }
+            }
+            let resolved = std::fs::canonicalize(home_path).map_err(|error| {
+                contextual_io_error(error, "LPM home directory", home_path, "resolve")
+            })?;
+            return Ok(Some(resolved));
+        }
+        Ok(sym_meta) if !sym_meta.is_dir() => {
             return Err(LpmError::Io(std::io::Error::other(format!(
                 "refusing LPM home directory that is not a real directory: {}",
-                root.root().display()
+                home_path.display()
             ))));
         }
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(_) => return Ok(Some(home_path.to_path_buf())),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            if !create_if_missing {
+                return Ok(None);
+            }
+        }
         Err(error) => {
             return Err(contextual_io_error(
                 error,
                 "LPM home directory",
-                root.root(),
+                home_path,
                 "inspect",
             ));
         }
     }
-    ensure_owner_only_dir(root.root())
-        .map_err(|error| contextual_io_error(error, "LPM home directory", root.root(), "create"))?;
-    let metadata = std::fs::symlink_metadata(root.root()).map_err(|error| {
-        contextual_io_error(error, "LPM home directory", root.root(), "inspect")
-    })?;
+    ensure_owner_only_dir(home_path)
+        .map_err(|error| contextual_io_error(error, "LPM home directory", home_path, "create"))?;
+    let metadata = std::fs::symlink_metadata(home_path)
+        .map_err(|error| contextual_io_error(error, "LPM home directory", home_path, "inspect"))?;
     if crate::is_symlink_or_junction(&metadata) || !metadata.is_dir() {
         return Err(LpmError::Io(std::io::Error::other(format!(
             "refusing LPM home directory that is not a real directory: {}",
-            root.root().display()
+            home_path.display()
         ))));
     }
-    Ok(())
+    Ok(Some(home_path.to_path_buf()))
 }
 
 pub(crate) fn wrap_state_dir_io_error(
@@ -943,21 +1015,71 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn open_or_create_refuses_symlinked_lpm_home_without_touching_target() {
+    fn symlinked_lpm_home_root_is_accepted_while_dangling_and_nested_symlinks_are_refused() {
         let parent = TempDir::new().unwrap();
+        let real_home = TempDir::new().unwrap();
+        let home = parent.path().join("lpm-home");
+        symlink(real_home.path(), &home).unwrap();
+        let root = LpmRoot::from_dir(&home);
+
+        assert!(super::open_global_directory(&root).unwrap().is_none());
+        let _state = GlobalStateDirectories::open_or_create(&root)
+            .expect("user-owned symlinked LPM_HOME root must be accepted");
+        let _installs = GlobalInstallsDirectory::open_or_create(&root)
+            .expect("global installs under symlinked LPM_HOME root must open");
+        assert!(super::open_global_directory(&root).unwrap().is_some());
+        assert!(real_home.path().join("global/installs").is_dir());
+
+        // Symlinked subdirectory inside a symlinked LPM_HOME must still be refused.
         let victim = TempDir::new().unwrap();
         std::fs::write(victim.path().join("sentinel"), "keep").unwrap();
-        let home = parent.path().join("lpm-home");
-        symlink(victim.path(), &home).unwrap();
+        std::fs::remove_dir_all(real_home.path().join("global")).unwrap();
+        symlink(victim.path(), real_home.path().join("global")).unwrap();
+        let nested_err = GlobalInstallsDirectory::open_or_create(&root).unwrap_err();
+        assert!(nested_err.to_string().contains("global install directory"));
+        assert!(!victim.path().join("installs").exists());
 
-        let error = GlobalInstallsDirectory::open_or_create(&LpmRoot::from_dir(&home)).unwrap_err();
+        // World-writable target behind a user-owned LPM_HOME symlink must be refused.
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let ww_target = TempDir::new().unwrap();
+            std::fs::set_permissions(ww_target.path(), std::fs::Permissions::from_mode(0o777))
+                .unwrap();
+            let ww_home = parent.path().join("world-writable-home");
+            symlink(ww_target.path(), &ww_home).unwrap();
+            let ww_root = LpmRoot::from_dir(&ww_home);
+            let ww_read_err = super::open_global_directory(&ww_root).unwrap_err();
+            assert!(
+                ww_read_err.to_string().contains("world-writable"),
+                "read path must reject world-writable symlinked LPM_HOME target: {ww_read_err}"
+            );
+            let ww_write_err = GlobalInstallsDirectory::open_or_create(&ww_root).unwrap_err();
+            assert!(
+                ww_write_err.to_string().contains("world-writable"),
+                "write path must reject world-writable symlinked LPM_HOME target: {ww_write_err}"
+            );
+            let _ =
+                std::fs::set_permissions(ww_target.path(), std::fs::Permissions::from_mode(0o700));
+        }
 
-        assert!(error.to_string().contains("LPM home directory"));
-        assert_eq!(
-            std::fs::read_to_string(victim.path().join("sentinel")).unwrap(),
-            "keep"
-        );
-        assert!(!victim.path().join("global").exists());
+        // Dangling symlink at LPM_HOME must be refused without creating the target.
+        let missing_target = parent.path().join("does-not-exist");
+        let dangling_home = parent.path().join("dangling-home");
+        symlink(&missing_target, &dangling_home).unwrap();
+        let dangling_err =
+            GlobalInstallsDirectory::open_or_create(&LpmRoot::from_dir(&dangling_home))
+                .unwrap_err();
+        assert!(dangling_err.to_string().contains("dangling LPM home"));
+        assert!(!missing_target.exists());
+
+        // Symlink to a regular file at LPM_HOME must be refused.
+        let regular_file = parent.path().join("not-a-dir");
+        std::fs::write(&regular_file, "file").unwrap();
+        let file_home = parent.path().join("file-home");
+        symlink(&regular_file, &file_home).unwrap();
+        let file_err =
+            GlobalInstallsDirectory::open_or_create(&LpmRoot::from_dir(&file_home)).unwrap_err();
+        assert!(file_err.to_string().contains("LPM home directory"));
     }
 
     #[cfg(unix)]

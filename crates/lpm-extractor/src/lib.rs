@@ -3369,7 +3369,7 @@ where
     };
     let mut path_ledger_budget = PathLedgerBudget::new(limits.max_path_ledger_bytes);
     let needs_source_stamp =
-        compute_blake3 || !inspection_mode.is_private_staging() || current_collect_source_stamps();
+        !inspection_mode.is_private_staging() || current_collect_source_stamps();
     let mut output = OutputTree::new_with_private_staging(
         extraction_root,
         target_dir.to_path_buf(),

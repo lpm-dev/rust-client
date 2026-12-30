@@ -136,6 +136,10 @@ pub struct WarmObjectHints {
     /// link time before trusting cached flags or skipping per-file immutability
     /// probes (`DECISIONS.md` #10).
     pub published_record_identity: Option<lpm_store::v2::RecordFileIdentity>,
+    /// Expected regular package file count recorded at extraction time.
+    pub expected_file_count: Option<u64>,
+    /// Expected total unpacked byte length recorded at extraction time.
+    pub expected_total_bytes: Option<u64>,
 }
 
 /// One LinkTarget plus the source SRI needed to resolve its v2 object

@@ -211,9 +211,11 @@ pub use paths::{
     runs_inside_an_install, try_acquire_capability_exclusive_lock, try_acquire_exclusive_lock,
     try_acquire_existing_single_file_shared_lock, try_acquire_single_file_exclusive_lock_from_file,
     try_with_exclusive_lock, try_with_project_exclusive_lock_async, try_with_shared_lock,
-    with_capability_exclusive_lock, with_exclusive_lock, with_exclusive_lock_async,
-    with_project_exclusive_lock, with_project_exclusive_lock_async, with_project_shared_lock,
-    with_project_shared_lock_async, with_shared_lock, with_shared_lock_async,
+    try_with_shared_lock_readonly_fallback, with_capability_exclusive_lock, with_exclusive_lock,
+    with_exclusive_lock_async, with_project_exclusive_lock, with_project_exclusive_lock_async,
+    with_project_shared_lock, with_project_shared_lock_async, with_shared_lock,
+    with_shared_lock_async, with_shared_lock_async_readonly_fallback,
+    with_shared_lock_readonly_fallback,
 };
 pub use paths::{
     is_safe_node_modules_entry_name, is_valid_hoisted_rel_path, is_windows_reserved_component,

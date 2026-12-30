@@ -233,6 +233,37 @@ pub(crate) struct ProjectMaterializeHints {
     pub(crate) windows_refs_support: Option<Option<Option<u64>>>,
 }
 
+/// Regular-file tallies observed during file-by-file linking or copying,
+/// excluding optional root OS metadata files (`.DS_Store`, `Thumbs.db`,
+/// `desktop.ini`) to match the non-junk extraction expectations.
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+pub(crate) struct MaterializedFileCounts {
+    pub(crate) non_junk_files: u64,
+    pub(crate) non_junk_bytes: Option<u64>,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+impl MaterializedFileCounts {
+    pub(crate) fn matches_expected(&self, expected_files: u64, expected_bytes: u64) -> bool {
+        self.non_junk_files == expected_files
+            && self.non_junk_bytes.is_none_or(|b| b == expected_bytes)
+    }
+
+    pub(crate) fn total_files(&self) -> u64 {
+        self.non_junk_files
+    }
+
+    pub(crate) fn total_bytes(&self) -> Option<u64> {
+        self.non_junk_bytes
+    }
+}
+
+/// Materialized regular-file tally observed during file-by-file linking or
+/// copying (`Some(MaterializedFileCounts)`), or `None` when a whole-directory
+/// clone (`clonefile`) bypassed per-file traversal.
+pub(crate) type MaterializedFileTally = Option<MaterializedFileCounts>;
+
 /// Materialize a package tree from the global store into a project-local
 /// virtual store entry (`<virtual_store_root>/<key>/node_modules/<pkg>/`).
 ///
@@ -258,7 +289,7 @@ pub(crate) fn materialize_project_package_dir(
     warm_source: bool,
     excluded_root_names: &[&str],
     hints: ProjectMaterializeHints,
-) -> Result<(), LpmError> {
+) -> Result<MaterializedFileTally, LpmError> {
     #[cfg(target_os = "linux")]
     {
         // Always filter `excluded_root_names` on the root readdir (5 short
@@ -295,7 +326,8 @@ pub(crate) fn materialize_project_package_dir(
             warm_source,
             excluded_root_names,
             hints.clean_package_root,
-        )
+        )?;
+        Ok(None)
     }
 }
 
@@ -307,8 +339,8 @@ fn materialize_project_package_dir_windows(
     warm_source: bool,
     excluded_root_names: &[&str],
     hints: ProjectMaterializeHints,
-) -> Result<(), LpmError> {
-    use std::sync::atomic::{AtomicBool, Ordering};
+) -> Result<MaterializedFileTally, LpmError> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     #[derive(Clone, Copy)]
     struct WinWalkCfg<'a> {
@@ -316,6 +348,8 @@ fn materialize_project_package_dir_windows(
         warm_source: bool,
         refs_support: Option<Option<u64>>,
         allow_hardlinks: &'a AtomicBool,
+        observed_files: &'a AtomicU64,
+        observed_bytes: &'a AtomicU64,
     }
 
     fn process_single_dir_win(
@@ -371,7 +405,16 @@ fn materialize_project_package_dir_windows(
                 subdirs.push((src_buf.clone(), dst_buf.clone()));
             } else if file_type.is_file() {
                 let can_try_hardlink = cfg.allow_hardlinks.load(Ordering::Relaxed);
-                let known_len = Some(entry_meta.len());
+                let file_len = entry_meta.len();
+                let known_len = Some(file_len);
+                let is_root_os_junk = !excluded_root_names.is_empty()
+                    && file_name
+                        .to_str()
+                        .is_some_and(|n| matches!(n, ".DS_Store" | "Thumbs.db" | "desktop.ini"));
+                if !is_root_os_junk {
+                    cfg.observed_files.fetch_add(1, Ordering::Relaxed);
+                    cfg.observed_bytes.fetch_add(file_len, Ordering::Relaxed);
+                }
                 let file_can_hardlink = can_try_hardlink
                     && (!cfg.windows_verify_immutable
                         || (!entry_meta.permissions().readonly()
@@ -420,16 +463,26 @@ fn materialize_project_package_dir_windows(
         .unwrap_or_else(|| lpm_store::v2::windows_pair_refs_support(src, dst));
     let effective_hardlinks = allow_hardlinks && refs_support.is_none();
     let allow_hardlinks_atomic = AtomicBool::new(effective_hardlinks);
+    let observed_files = AtomicU64::new(0);
+    let observed_bytes = AtomicU64::new(0);
+    let finish_tally = || {
+        Some(MaterializedFileCounts {
+            non_junk_files: observed_files.load(Ordering::Relaxed),
+            non_junk_bytes: Some(observed_bytes.load(Ordering::Relaxed)),
+        })
+    };
     let cfg = WinWalkCfg {
         windows_verify_immutable: effective_hardlinks && !hints.source_known_readonly,
         warm_source,
         refs_support,
         allow_hardlinks: &allow_hardlinks_atomic,
+        observed_files: &observed_files,
+        observed_bytes: &observed_bytes,
     };
 
     let depth1 = process_single_dir_win(src, dst, cfg, excluded_root_names)?;
     if depth1.is_empty() {
-        return Ok(());
+        return Ok(finish_tally());
     }
 
     struct WinDirQueue {
@@ -540,7 +593,7 @@ fn materialize_project_package_dir_windows(
             {
                 return Err(err);
             }
-            return Ok(());
+            return Ok(finish_tally());
         }
     }
 
@@ -567,7 +620,7 @@ fn materialize_project_package_dir_windows(
     {
         return Err(err);
     }
-    Ok(())
+    Ok(finish_tally())
 }
 
 #[cfg(target_os = "linux")]
@@ -783,12 +836,12 @@ fn materialize_project_package_dir_linux(
     warm_source: bool,
     excluded_root_names: &[&str],
     hints: ProjectMaterializeHints,
-) -> Result<(), LpmError> {
+) -> Result<MaterializedFileTally, LpmError> {
     use std::cell::RefCell;
     use std::ffi::{CStr, CString};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     fn open_dir_fd(path: &Path) -> Result<OwnedFd, LpmError> {
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
@@ -824,6 +877,9 @@ fn materialize_project_package_dir_linux(
         warm_source: bool,
         source_known_readonly: bool,
         use_hardlinks: &'a AtomicBool,
+        observed_files: &'a AtomicU64,
+        observed_bytes: &'a AtomicU64,
+        all_sizes_observed: &'a AtomicBool,
     }
 
     thread_local! {
@@ -951,6 +1007,10 @@ fn materialize_project_package_dir_linux(
                             String::from_utf8_lossy(name_bytes)
                         )));
                     } else if d_type == libc::DT_REG {
+                        let is_root_os_junk = !excluded_root_names.is_empty()
+                            && matches!(name_bytes, b".DS_Store" | b"Thumbs.db" | b"desktop.ini");
+                        let mut observed_len: Option<u64> =
+                            cached_stat.map(|st| st.st_size.max(0) as u64);
                         let mut linked = false;
                         if cfg.use_hardlinks.load(Ordering::Relaxed) {
                             let can_link = if cfg.source_known_readonly {
@@ -972,6 +1032,9 @@ fn materialize_project_package_dir_linux(
                                             .then(|| unsafe { st.assume_init() })
                                     }
                                 };
+                                if let Some(st) = st {
+                                    observed_len = Some(st.st_size.max(0) as u64);
+                                }
                                 st.is_some_and(|st| {
                                     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
                                         && (st.st_mode & 0o222) == 0
@@ -999,13 +1062,25 @@ fn materialize_project_package_dir_linux(
                             }
                         }
                         if !linked {
-                            lpm_store::v2::linux_copy_file_at_writable_io(
+                            let copied_len = lpm_store::v2::linux_copy_file_at_writable_io(
                                 src_fd,
                                 dst_fd,
                                 c_name,
                                 cfg.warm_source,
                                 Some(cfg.dst_dev),
                             )?;
+                            observed_len = Some(copied_len);
+                        }
+                        if !is_root_os_junk {
+                            cfg.observed_files.fetch_add(1, Ordering::Relaxed);
+                            match observed_len {
+                                Some(len) => {
+                                    cfg.observed_bytes.fetch_add(len, Ordering::Relaxed);
+                                }
+                                None => {
+                                    cfg.all_sizes_observed.store(false, Ordering::Relaxed);
+                                }
+                            }
                         }
                     }
                 }
@@ -1039,11 +1114,25 @@ fn materialize_project_package_dir_linux(
     let use_hardlinks = AtomicBool::new(
         allow_hardlinks && euid != 0 && src_dev == dst_dev && !dst_supports_reflink,
     );
+    let observed_files = AtomicU64::new(0);
+    let observed_bytes = AtomicU64::new(0);
+    let all_sizes_observed = AtomicBool::new(true);
     let cfg = WalkCfg {
         dst_dev,
         warm_source,
         source_known_readonly: hints.source_known_readonly,
         use_hardlinks: &use_hardlinks,
+        observed_files: &observed_files,
+        observed_bytes: &observed_bytes,
+        all_sizes_observed: &all_sizes_observed,
+    };
+
+    let finish_tally = || {
+        let sizes_ok = all_sizes_observed.load(Ordering::Relaxed);
+        Some(MaterializedFileCounts {
+            non_junk_files: observed_files.load(Ordering::Relaxed),
+            non_junk_bytes: sizes_ok.then(|| observed_bytes.load(Ordering::Relaxed)),
+        })
     };
 
     let depth1 = process_single_dir(
@@ -1055,7 +1144,7 @@ fn materialize_project_package_dir_linux(
     drop(root_src_fd);
     drop(root_dst_fd);
     if depth1.is_empty() {
-        return Ok(());
+        return Ok(finish_tally());
     }
 
     // Shared per-directory work queue: keeps at most 2 open FDs per worker
@@ -1191,7 +1280,7 @@ fn materialize_project_package_dir_linux(
             {
                 return Err(err);
             }
-            return Ok(());
+            return Ok(finish_tally());
         }
     }
 
@@ -1215,7 +1304,7 @@ fn materialize_project_package_dir_linux(
         return Err(err);
     }
     helper_res?;
-    Ok(())
+    Ok(finish_tally())
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1285,6 +1374,48 @@ fn materialize_dir_recursive_with_hints(
     )
 }
 
+#[cfg(target_os = "macos")]
+fn restore_cloned_tree_owner_write_macos(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if lpm_common::is_symlink_or_junction(&meta) || !meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode() & 0o0777;
+        if (mode & 0o700) != 0o700 {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700));
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let child = entry.path();
+            let Ok(child_meta) = std::fs::symlink_metadata(&child) else {
+                continue;
+            };
+            if lpm_common::is_symlink_or_junction(&child_meta) {
+                continue;
+            }
+            if child_meta.is_dir() {
+                stack.push(child);
+            } else if child_meta.is_file() {
+                let child_mode = child_meta.permissions().mode() & 0o0777;
+                if (child_mode & 0o200) == 0 {
+                    let _ = std::fs::set_permissions(
+                        &child,
+                        std::fs::Permissions::from_mode(child_mode | 0o200),
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_dir_recursive_inner(
     src: &Path,
@@ -1305,9 +1436,23 @@ fn materialize_dir_recursive_inner(
     // `lpm store verify --deep --fix` backfilled it after `clean_package_root` was read.
     #[cfg(target_os = "macos")]
     if allow_clonefile && try_clonefile(src, dst) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Cloning from a read-only (`0555` / `chmod -R a-w`) global store
+        // preserves read-only directory/file modes in the CoW clone. Check the
+        // cloned root once (O(1) on normal `0755` stores) and recursively
+        // restore owner write permissions only when the cloned root lacks `0200`
+        // so `node_modules/` remains patchable and deletable (`rm -rf`).
+        let cloned_root_readonly = std::fs::symlink_metadata(dst)
+            .is_ok_and(|meta| (meta.permissions().mode() & 0o200) == 0);
+        if cloned_root_readonly {
+            restore_cloned_tree_owner_write_macos(dst);
+        }
+
         if !clean_root_0755 {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755));
+            if !cloned_root_readonly {
+                let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755));
+            }
             for &marker in excluded_root_names {
                 let path = dst.join(marker);
                 if path.symlink_metadata().is_ok() {
@@ -1316,7 +1461,8 @@ fn materialize_dir_recursive_inner(
             }
         } else if excluded_root_names.contains(&".lpm-security.json") {
             let path = dst.join(".lpm-security.json");
-            if path.symlink_metadata().is_ok() {
+            if path.symlink_metadata().is_ok() && std::fs::remove_file(&path).is_err() {
+                let _ = std::fs::set_permissions(dst, std::fs::Permissions::from_mode(0o755));
                 let _ = std::fs::remove_file(&path);
             }
         }

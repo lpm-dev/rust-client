@@ -14149,6 +14149,11 @@ fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces
         clean_package_root: false,
         root_package_json: None,
         has_root_binding_gyp: None,
+        tree_content_digest: None,
+        expected_file_count: None,
+        expected_total_bytes: None,
+        package_json_ino: None,
+        package_json_mtime_nanos: None,
     };
     let err = force_store
         .publish_staged_object(
@@ -14601,6 +14606,11 @@ fn force_reverify_publish_restores_backup_object_when_record_replacement_fails()
         clean_package_root: false,
         root_package_json: None,
         has_root_binding_gyp: None,
+        tree_content_digest: None,
+        expected_file_count: None,
+        expected_total_bytes: None,
+        package_json_ino: None,
+        package_json_mtime_nanos: None,
     };
 
     let record_path = object_record_path(&obj_path).unwrap();
@@ -14938,15 +14948,16 @@ fn source_policy_readonly_hardlink_writes_structural_window_snapshot_and_verifie
     ));
     assert!(record.tree_snapshot.is_valid());
 
-    // Deep verification passes cleanly on an untouched StructuralWindow object.
+    // Deep verification passes cleanly on an untouched StructuralWindow object
+    // and re-hashes actual file contents via the recorded BLAKE3 tree digest.
     let seg = extracted.path.file_name().unwrap().to_str().unwrap();
     let deep = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
     assert!(
         deep.issue.is_none(),
         "expected clean deep verify, got: {deep:?}"
     );
-    assert!(!deep.content_rehashed);
-    assert!(deep.metadata_compared);
+    assert!(deep.content_rehashed);
+    assert!(!deep.metadata_compared);
 
     // Switching to ObjectIntegrityPolicy::Tree recognizes no Tree baseline and
     // cleanly upgrades to Strict + EntryDigestV2.
@@ -15164,7 +15175,8 @@ fn structural_window_linux_hardlink_ctime_bump_stays_healthy_while_writable_bump
         "read-only hardlink ctime bump must stay healthy, got: {after_link:?}"
     );
 
-    // Making the file writable fails closed immediately.
+    // Making a readonly hardlink-shared object file writable must fail closed
+    // immediately even when `tree_content_digest` matches its bytes.
     std::fs::set_permissions(
         extracted.path.join("index.js"),
         std::fs::Permissions::from_mode(0o644),
@@ -15173,7 +15185,7 @@ fn structural_window_linux_hardlink_ctime_bump_stays_healthy_while_writable_bump
     let after_chmod = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
     assert!(
         after_chmod.issue.is_some(),
-        "chmod +w on a readonly StructuralWindow object must fail closed"
+        "chmod +w on a readonly hardlink object must fail closed even with a tree content digest"
     );
 }
 
@@ -15212,7 +15224,11 @@ fn structural_window_disables_fused_cold_extract_and_validates_strict_invariants
         );
         std::fs::set_permissions(&lib_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // Adding group/other exec bit on a non-executable file fails closed.
+        // For legacy StructuralWindow records without a tree content digest,
+        // adding group/other exec bit on a non-executable file fails closed.
+        let mut legacy_record = read_object_record(&extracted.path).unwrap();
+        legacy_record.tree_content_digest = None;
+        replace_object_record(&extracted.path, &legacy_record).unwrap();
         let index_js = lib_dir.join("index.js");
         let orig_mode = std::fs::symlink_metadata(&index_js)
             .unwrap()
@@ -15229,7 +15245,7 @@ fn structural_window_disables_fused_cold_extract_and_validates_strict_invariants
                 .unwrap()
                 .issue
                 .is_some(),
-            "mode-only exec bit tampering must fail StructuralWindow deep verify"
+            "mode-only exec bit tampering must fail legacy StructuralWindow deep verify"
         );
     }
 
@@ -15640,4 +15656,803 @@ fn readonly_adopt_lock_does_not_delete_valid_object_during_identity_rewrite() {
         reused.is_some(),
         "valid object must remain reusable when adopt lock is readonly"
     );
+}
+
+#[test]
+fn deep_verify_passes_after_metadata_only_changes_and_catches_byte_tampering() {
+    #[cfg(windows)]
+    fn restore_writable_dacl(path: &Path) {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .open(path)
+            .unwrap();
+        lpm_common::owner_only::protect_file(&file).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"meta-only","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 'untouched';\n"),
+    ]);
+    let (extracted, _, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let seg = extracted.path.file_name().unwrap().to_str().unwrap();
+    let index_js = extracted.path.join("index.js");
+
+    // Touch mtime/ctime without changing bytes or breaking read-only immutability.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let future_time = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&index_js)
+            .unwrap()
+            .set_modified(future_time)
+            .unwrap();
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(&index_js)
+            .unwrap()
+            .set_modified(future_time)
+            .unwrap();
+    }
+
+    let after_meta = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+    assert!(
+        after_meta.issue.is_none(),
+        "metadata-only changes preserving read-only posture must not trigger false corruption: {after_meta:?}"
+    );
+    assert!(after_meta.content_rehashed);
+    assert!(!after_meta.metadata_compared);
+
+    // Making a read-only hardlink object file writable must fail closed even with unchanged bytes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut ro_record = read_object_record(&extracted.path).unwrap();
+        ro_record.readonly_files = true;
+        replace_object_record(&extracted.path, &ro_record).unwrap();
+        std::fs::set_permissions(
+            extracted.path.join("package.json"),
+            std::fs::Permissions::from_mode(0o444),
+        )
+        .unwrap();
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(
+            store
+                .verify_object_dir_deep(&extracted.path, seg)
+                .unwrap()
+                .issue
+                .is_none(),
+            "readonly hardlink object with intact 0444 files must pass deep verify"
+        );
+
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let after_writable = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+        assert!(
+            after_writable.issue.is_some(),
+            "writable file in readonly hardlink object must fail deep verify: {after_writable:?}"
+        );
+        // Restore record flag & permissions for subsequent checks.
+        ro_record.readonly_files = false;
+        replace_object_record(&extracted.path, &ro_record).unwrap();
+        std::fs::set_permissions(
+            extracted.path.join("package.json"),
+            std::fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+
+        // World-writable and setuid regular files must fail closed even on writable objects.
+        let dir_w = tempfile::tempdir().unwrap();
+        let store_w = Store::at(dir_w.path()).with_readonly_hardlink_objects(false);
+        let (ex_w, _, _) = store_w
+            .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        let seg_w = ex_w.path.file_name().unwrap().to_str().unwrap();
+        let idx_w = ex_w.path.join("index.js");
+        std::fs::set_permissions(&idx_w, std::fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            store_w
+                .verify_object_dir_deep(&ex_w.path, seg_w)
+                .unwrap()
+                .issue
+                .is_some(),
+            "world-writable file must fail deep verify"
+        );
+        std::fs::set_permissions(&idx_w, std::fs::Permissions::from_mode(0o4444)).unwrap();
+        assert!(
+            store_w
+                .verify_object_dir_deep(&ex_w.path, seg_w)
+                .unwrap()
+                .issue
+                .is_some(),
+            "setuid file must fail deep verify"
+        );
+    }
+    #[cfg(windows)]
+    {
+        restore_writable_dacl(&index_js);
+        let after_writable = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+        assert!(
+            after_writable.issue.is_some(),
+            "writable file in readonly hardlink object must fail deep verify: {after_writable:?}"
+        );
+    }
+
+    // Same-length byte tampering must still fail closed.
+    std::fs::write(&index_js, b"module.exports = 'TAMPERED!';\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&index_js, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    let after_tamper = store.verify_object_dir_deep(&extracted.path, seg).unwrap();
+    assert!(after_tamper.content_rehashed);
+    assert!(
+        after_tamper.issue.is_some(),
+        "byte tampering must be detected by deep content verification: {after_tamper:?}"
+    );
+}
+
+#[test]
+fn reusable_object_evicts_incomplete_and_truncated_restored_store_objects() {
+    #[cfg(windows)]
+    fn restore_writable_dacl(path: &Path) {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
+        let file = std::fs::OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .open(path)
+            .unwrap();
+        lpm_common::owner_only::protect_file(&file).unwrap();
+    }
+
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"restore-pkg","version":"1.0.0"}"#,
+        ),
+        ("lib/main.js", b"module.exports = 'express-like';\n"),
+    ]);
+
+    for trust_restored in [false, true] {
+        let _trust = override_trust_restored_store_for_test(Some(trust_restored));
+
+        // Case 1: missing subdirectory/file after restore (directory mtime drifted).
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+        let (extracted, sri, _) = store
+            .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::remove_dir_all(extracted.path.join("lib")).unwrap();
+
+        let reused = store
+            .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        assert!(
+            reused.is_none(),
+            "missing files must evict damaged object (trust_restored={trust_restored})"
+        );
+        assert!(
+            !extracted.path.exists(),
+            "damaged object directory must be evicted from store"
+        );
+
+        // Case 2: emptied/truncated nested file in a restored archive (object_dir mtime drifted
+        // while package.json bytes remain completely untouched).
+        let dir2 = tempfile::tempdir().unwrap();
+        let store2 = Store::at(dir2.path()).with_readonly_hardlink_objects(true);
+        let (extracted2, sri2, _) = store2
+            .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(
+                extracted2.path.join("lib/main.js"),
+                std::fs::Permissions::from_mode(0o644),
+            );
+        }
+        #[cfg(windows)]
+        restore_writable_dacl(&extracted2.path.join("lib/main.js"));
+        std::fs::write(extracted2.path.join("lib/main.js"), b"").unwrap();
+        // Simulate archive restore producing a new object directory mtime without touching package.json.
+        let restore_probe = extracted2.path.join(".restore-probe");
+        std::fs::write(&restore_probe, b"").unwrap();
+        std::fs::remove_file(&restore_probe).unwrap();
+
+        let reused2 = store2
+            .reusable_object_with_policy(&sri2, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        assert!(
+            reused2.is_none(),
+            "truncated nested file with intact package.json in restored object must be evicted (trust_restored={trust_restored})"
+        );
+        assert!(!extracted2.path.exists());
+
+        // Case 3: tarball legitimately shipping a root `.DS_Store` must remain reusable without
+        // eviction even when another OS metadata file (`Thumbs.db`) is created post-extraction.
+        let ds_tarball = build_test_tarball(&[
+            ("package.json", br#"{"name":"ships-ds","version":"1.0.0"}"#),
+            (".DS_Store", b"shipped-finder-metadata"),
+            ("index.js", b"module.exports = 1;\n"),
+        ]);
+        let dir3 = tempfile::tempdir().unwrap();
+        let store3 = Store::at(dir3.path()).with_readonly_hardlink_objects(true);
+        let (extracted3, sri3, _) = store3
+            .extract_object_from_bytes_with_policy(&ds_tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(extracted3.path.join("Thumbs.db"), b"os-added-junk").unwrap();
+        let reused3 = store3
+            .reusable_object_with_policy(&sri3, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        assert!(
+            reused3.is_some(),
+            "tarball shipping root .DS_Store plus post-extract Thumbs.db must not be evicted (trust_restored={trust_restored})"
+        );
+        assert!(extracted3.path.exists());
+
+        // Case 3b: unchanged object_dir mtime + drifted object_dir inode/ctime + missing
+        // nested file (simulating a tar restore that preserved dir mtime while omitting
+        // `lib/main.js`, keeping `lib/` so even `object_dir` nlink is unchanged) must evict
+        // even when trust_restored=false.
+        let dir3b = tempfile::tempdir().unwrap();
+        let store3b = Store::at(dir3b.path()).with_readonly_hardlink_objects(true);
+        let (extracted3b, sri3b, _) = store3b
+            .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        let orig_dir_mtime = std::fs::symlink_metadata(&extracted3b.path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let orig_pkg_mtime = std::fs::symlink_metadata(extracted3b.path.join("package.json"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        #[cfg(unix)]
+        {
+            // Restore into a fresh directory (new object_dir inode + new ctime), keep
+            // `lib/` present without `lib/main.js`, and restore original `object_dir`
+            // and `package.json` mtimes.
+            let restored = extracted3b.path.with_extension("restored-copy");
+            std::fs::create_dir_all(restored.join("lib")).unwrap();
+            std::fs::copy(
+                extracted3b.path.join("package.json"),
+                restored.join("package.json"),
+            )
+            .unwrap();
+            let _ = std::fs::File::open(restored.join("package.json"))
+                .and_then(|f| f.set_modified(orig_pkg_mtime));
+            let _ = std::fs::File::open(&restored).and_then(|f| f.set_modified(orig_dir_mtime));
+            std::fs::remove_dir_all(&extracted3b.path).unwrap();
+            std::fs::rename(&restored, &extracted3b.path).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+            };
+            let _ = orig_pkg_mtime;
+            std::fs::remove_dir_all(extracted3b.path.join("lib")).unwrap();
+            let future = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .open(extracted3b.path.join("package.json"))
+                .unwrap()
+                .set_modified(future)
+                .unwrap();
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(&extracted3b.path)
+                .unwrap()
+                .set_modified(orig_dir_mtime)
+                .unwrap();
+        }
+        let reused3b = store3b
+            .reusable_object_with_policy(&sri3b, ObjectIntegrityPolicy::Source)
+            .unwrap();
+        assert!(
+            reused3b.is_none(),
+            "restored object with unchanged dir mtime and missing nested file must evict (trust_restored={trust_restored})"
+        );
+        assert!(!extracted3b.path.exists());
+
+        // Case 3c: in-place object_dir ctime drift (same dir inode & nlink & restored mtime,
+        // anchored object_dir_ctime_nanos via force_reverify) with missing nested `lib/main.js`
+        // must also evict cleanly even when trust_restored=false.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let dir3c = tempfile::tempdir().unwrap();
+            let store3c = Store::at(dir3c.path())
+                .with_readonly_hardlink_objects(true)
+                .with_force_reverify(true);
+            let (extracted3c, sri3c, _) = store3c
+                .extract_object_from_bytes_with_policy(
+                    &tarball,
+                    None,
+                    ObjectIntegrityPolicy::Source,
+                )
+                .unwrap();
+            let rec3c = read_object_record(&extracted3c.path).unwrap();
+            assert!(
+                rec3c.object_dir_ctime_nanos.is_some(),
+                "force_reverify post-rename publish must anchor object_dir_ctime_nanos"
+            );
+            let orig_dir_mtime = std::fs::symlink_metadata(&extracted3c.path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let orig_dir_mode = std::fs::symlink_metadata(&extracted3c.path)
+                .unwrap()
+                .permissions()
+                .mode();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::remove_file(extracted3c.path.join("lib/main.js")).unwrap();
+            // Bump object_dir ctime while keeping same inode, same nlink, and original mtime.
+            std::fs::set_permissions(&extracted3c.path, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(
+                &extracted3c.path,
+                std::fs::Permissions::from_mode(orig_dir_mode),
+            )
+            .unwrap();
+            let _ =
+                std::fs::File::open(&extracted3c.path).and_then(|f| f.set_modified(orig_dir_mtime));
+
+            let reuse_store3c = Store::at(dir3c.path()).with_readonly_hardlink_objects(true);
+            let reused3c = reuse_store3c
+                .reusable_object_with_policy(&sri3c, ObjectIntegrityPolicy::Source)
+                .unwrap();
+            assert!(
+                reused3c.is_none(),
+                "drifted object_dir ctime with unchanged mtime and missing nested file must evict (trust_restored={trust_restored})"
+            );
+            assert!(!extracted3c.path.exists());
+        }
+    }
+
+    // Case 4: self-healing drift refresh updates recorded object_dir_mtime_nanos on writable store.
+    let dir4 = tempfile::tempdir().unwrap();
+    let store4 = Store::at(dir4.path()).with_readonly_hardlink_objects(false);
+    let (extracted4, sri4, _) = store4
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let before_record = read_object_record(&extracted4.path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let drift_probe = extracted4.path.join(".drift-probe");
+    std::fs::write(&drift_probe, b"").unwrap();
+    std::fs::remove_file(&drift_probe).unwrap();
+    let drifted_mtime = std::fs::symlink_metadata(&extracted4.path)
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i128;
+    assert_ne!(before_record.object_dir_mtime_nanos, Some(drifted_mtime));
+    let reused4 = store4
+        .reusable_object_with_policy(&sri4, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    assert!(reused4.is_some());
+    let healed_record = read_object_record(&extracted4.path).unwrap();
+    assert_eq!(
+        healed_record.object_dir_mtime_nanos,
+        Some(drifted_mtime),
+        "successful completeness walk must self-heal object_dir_mtime_nanos on a writable store"
+    );
+}
+
+#[test]
+fn hardlink_creation_and_removal_triggers_zero_record_rewrites_on_warm_reuse() {
+    let _trust = override_trust_restored_store_for_test(Some(false));
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path()).with_readonly_hardlink_objects(true);
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"hl-zero-churn","version":"1.0.0"}"#,
+        ),
+        ("lib/main.js", b"module.exports = 'zero-churn';\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let record_path = object_record_path(&extracted.path).unwrap();
+    let before_record = read_object_record(&extracted.path).unwrap();
+    assert!(
+        before_record.object_dir_ctime_nanos.is_none(),
+        "initial pre-rename cold publish must leave object_dir_ctime_nanos unset"
+    );
+
+    #[cfg(unix)]
+    let snapshot_record_identity = |p: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = std::fs::symlink_metadata(p).unwrap();
+        (meta.dev(), meta.ino(), meta.mtime(), meta.mtime_nsec())
+    };
+    #[cfg(not(unix))]
+    let snapshot_record_identity = |p: &Path| {
+        let meta = std::fs::symlink_metadata(p).unwrap();
+        (meta.len(), meta.modified().unwrap())
+    };
+    let initial_identity = snapshot_record_identity(&record_path);
+
+    // Simulate hardlink materialization (`link`) + `rm -rf node_modules` (`unlink`),
+    // both of which bump `objects/<sri>/package.json`'s `st_ctime` on Linux/Unix.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let hardlink_dst = dir.path().join("linked-package.json");
+    std::fs::hard_link(extracted.path.join("package.json"), &hardlink_dst).unwrap();
+
+    let reused_after_link = store
+        .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    assert!(reused_after_link.is_some());
+    assert_eq!(
+        snapshot_record_identity(&record_path),
+        initial_identity,
+        "creating a hardlink to package.json must trigger 0 object record rewrites on warm reuse"
+    );
+    assert!(
+        read_object_record(&extracted.path)
+            .unwrap()
+            .object_dir_ctime_nanos
+            .is_none(),
+        "hardlink creation must trigger 0 completeness walks or drift refreshes"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::remove_file(&hardlink_dst).unwrap();
+
+    let reused_after_unlink = store
+        .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    assert!(reused_after_unlink.is_some());
+    assert_eq!(
+        snapshot_record_identity(&record_path),
+        initial_identity,
+        "removing a hardlink to package.json must trigger 0 object record rewrites on warm reuse"
+    );
+    assert!(
+        read_object_record(&extracted.path)
+            .unwrap()
+            .object_dir_ctime_nanos
+            .is_none(),
+        "hardlink removal must trigger 0 completeness walks or drift refreshes"
+    );
+}
+
+#[test]
+fn patched_link_snapshot_and_baseline_resolve_adopted_object_without_in_tree_sidecar() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"is-odd","version":"3.0.1"}"#),
+        (
+            "index.js",
+            b"module.exports = function(n) { return n % 2 === 1; };\n",
+        ),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let canonical_object_dir = store.paths.object_dir(&sri).unwrap();
+    assert_eq!(extracted.path, canonical_object_dir);
+
+    // Simulate a 0.91.0 Linux ext4 adopted object: move `objects/<sri>` into
+    // `links/<key>/node_modules/is-odd` with no in-tree `.lpm-object-integrity`.
+    let digest_hex = "c".repeat(64);
+    let link_key = "is-odd@3.0.1+cccccccccccccccc";
+    let adopted_link_dir = store.paths.links_root().join(link_key);
+    let adopted_pkg_dir = adopted_link_dir.join("node_modules").join("is-odd");
+    std::fs::create_dir_all(adopted_pkg_dir.parent().unwrap()).unwrap();
+    std::fs::rename(&canonical_object_dir, &adopted_pkg_dir).unwrap();
+    assert!(!canonical_object_dir.exists());
+    assert!(!adopted_pkg_dir.join(".lpm-object-integrity").exists());
+
+    let mut record = read_object_record(&canonical_object_dir).unwrap();
+    record.adopted_link_pkg_dir = Some(format!("links/{link_key}/node_modules/is-odd"));
+    record.adopted_link_graph_key_digest = Some(digest_hex.clone());
+    replace_object_record(&canonical_object_dir, &record).unwrap();
+
+    let object_path = store.paths.relative_object_path(&sri).unwrap();
+    let now = lpm_common::Timestamp::now();
+    let meta: crate::v2::link_meta::LinkMeta = serde_json::from_value(serde_json::json!({
+        "schema": 1,
+        "graph_key": link_key,
+        "graph_key_digest_hex": digest_hex,
+        "name": "is-odd",
+        "version": "3.0.1",
+        "source_sri": sri,
+        "object_path": object_path,
+        "deps": [],
+        "platform": { "os": "linux", "cpu": "arm64", "libc": null },
+        "created_at": now,
+        "last_referenced_at": now,
+    }))
+    .unwrap();
+    meta.write_to(&adopted_link_dir).unwrap();
+
+    // Materialize a patched project-local link directory and verify all
+    // snapshot/tree helpers resolve object integrity via the canonical ObjectRecord.
+    let project_link_dir = dir.path().join("project-link");
+    let patched_pkg_dir = project_link_dir.join("node_modules").join("is-odd");
+    std::fs::create_dir_all(&patched_pkg_dir).unwrap();
+    std::fs::copy(
+        adopted_pkg_dir.join("package.json"),
+        patched_pkg_dir.join("package.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        patched_pkg_dir.join("index.js"),
+        b"module.exports = function(n) { return n % 2 === 1; };\n// PATCHED\n",
+    )
+    .unwrap();
+
+    store
+        .record_patched_link_snapshot(&project_link_dir, &patched_pkg_dir, &sri)
+        .expect("record_patched_link_snapshot must resolve adopted object record without in-tree sidecar");
+    assert!(
+        store.verify_patched_link_snapshot(&project_link_dir, &patched_pkg_dir, &sri),
+        "verify_patched_link_snapshot must succeed for adopted object"
+    );
+
+    // An unpatched copy must match the adopted object tree cleanly.
+    let unpatched_pkg_dir = dir.path().join("unpatched-copy");
+    std::fs::create_dir_all(&unpatched_pkg_dir).unwrap();
+    std::fs::copy(
+        adopted_pkg_dir.join("package.json"),
+        unpatched_pkg_dir.join("package.json"),
+    )
+    .unwrap();
+    std::fs::copy(
+        adopted_pkg_dir.join("index.js"),
+        unpatched_pkg_dir.join("index.js"),
+    )
+    .unwrap();
+    assert!(
+        store.verify_project_link_tree_matches_object(&unpatched_pkg_dir, &sri),
+        "verify_project_link_tree_matches_object must resolve adopted object"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn readonly_objects_tier_permits_warm_object_reuse_without_chmod() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if lpm_common::current_uid() == 0 {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"ro-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let objects_root = store.paths.objects_root();
+    crate::v2::fs_util::invalidate_hardened_store_tier(&objects_root);
+    std::fs::set_permissions(&objects_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = Restore(objects_root.clone());
+
+    let reused = store
+        .reusable_object_with_policy(&sri, ObjectIntegrityPolicy::Source)
+        .expect("read-only 0500 objects tier must allow warm reuse")
+        .expect("cached object must still be reusable");
+    assert_eq!(reused.path, extracted.path);
+    assert_eq!(
+        std::fs::symlink_metadata(&objects_root)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o500,
+        "warm reuse must preserve read-only 0500 mode instead of chmodding back to 0700"
+    );
+}
+
+#[test]
+fn sweep_abandoned_object_staging_removes_only_aged_tmp_dirs() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let objects_root = store.paths.objects_root();
+    std::fs::create_dir_all(&objects_root).unwrap();
+
+    let aged = objects_root.join("sha512-aged.tmp.0123456789abcdef");
+    let fresh = objects_root.join("sha512-fresh.tmp.fedcba9876543210");
+    std::fs::create_dir_all(&aged).unwrap();
+    std::fs::write(aged.join("partial.js"), b"partial payload").unwrap();
+    std::fs::create_dir_all(&fresh).unwrap();
+    std::fs::write(fresh.join("live.js"), b"live payload").unwrap();
+
+    let old_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(aged.join("partial.js"))
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::File::open(&aged)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(0x02000000) // FILE_FLAG_BACKUP_SEMANTICS
+            .open(&aged)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+    }
+
+    let (removed, freed) = store.sweep_abandoned_object_staging().unwrap();
+    assert_eq!(removed, 1);
+    assert!(freed > 0);
+    assert!(!aged.exists(), "aged staging dir must be swept");
+    assert!(fresh.exists(), "fresh staging dir must be retained");
+}
+
+#[cfg(unix)]
+#[test]
+fn is_store_writable_for_sidecar_update_supports_user_symlinked_v2_root_and_rejects_readonly() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let real_v2 = dir.path().join("real-v2");
+    let sym_v2 = dir.path().join("sym-v2");
+    std::fs::create_dir_all(real_v2.join("objects/.lpm-object-meta")).unwrap();
+    std::os::unix::fs::symlink(&real_v2, &sym_v2).unwrap();
+
+    let store = Store::at(&sym_v2);
+    let obj_dir = store.paths.objects_root().join("sha512-deadbeef");
+    std::fs::create_dir_all(&obj_dir).unwrap();
+    assert!(
+        !store.paths.build_entry_locks_root().exists(),
+        "precondition: build-entry-locks does not exist yet"
+    );
+    assert!(
+        store.is_store_writable_for_sidecar_update(&obj_dir),
+        "writable user-owned symlinked store/v2 must allow sidecar updates before build-entry-locks exists"
+    );
+
+    // Making the symlinked v2 target 0555 must block sidecar updates (even as root).
+    std::fs::set_permissions(&real_v2, std::fs::Permissions::from_mode(0o555)).unwrap();
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _restore = Restore(real_v2);
+    assert!(
+        !store.is_store_writable_for_sidecar_update(&obj_dir),
+        "0555 symlinked store/v2 target must block sidecar updates"
+    );
+}
+
+#[test]
+fn dir_owner_and_mode_writable_enforces_strict_owner_even_for_root() {
+    assert!(!dir_owner_and_mode_writable(1000, 0o700, 0));
+    assert!(dir_owner_and_mode_writable(0, 0o700, 0));
+    assert!(!dir_owner_and_mode_writable(0, 0o555, 0));
+    assert!(dir_owner_and_mode_writable(1000, 0o700, 1000));
+    assert!(!dir_owner_and_mode_writable(1000, 0o555, 1000));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn evict_incomplete_object_preserves_replacement_object_and_skips_when_adopt_lock_held() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::at(dir.path());
+    let tarball = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"evict-race","version":"1.0.0"}"#,
+        ),
+        ("index.js", b"module.exports = 'fresh';\n"),
+    ]);
+    let (extracted, sri, _) = store
+        .extract_object_from_bytes_with_policy(&tarball, None, ObjectIntegrityPolicy::Source)
+        .unwrap();
+    let obj_dir = extracted.path;
+    let record_path = object_record_path(&obj_dir).unwrap();
+    let old_meta = std::fs::symlink_metadata(&obj_dir).unwrap();
+    let old_identity = (old_meta.dev(), old_meta.ino());
+
+    // Simulate another process replacing `obj_dir` with a freshly published directory
+    // before eviction runs: `evict_incomplete_object_if_identity_matches` must preserve
+    // both the replacement directory and its `<sri>.json` record.
+    let replacement = obj_dir.with_extension("replacement");
+    std::fs::create_dir_all(&replacement).unwrap();
+    std::fs::write(
+        replacement.join("package.json"),
+        br#"{"name":"evict-race","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        replacement.join("index.js"),
+        b"module.exports = 'replacement';\n",
+    )
+    .unwrap();
+    let aside = obj_dir.with_extension("aside");
+    std::fs::rename(&obj_dir, &aside).unwrap();
+    std::fs::rename(&replacement, &obj_dir).unwrap();
+    std::fs::remove_dir_all(&aside).unwrap();
+
+    let evicted = crate::v2::integrity::evict_incomplete_object_if_identity_matches(
+        &obj_dir,
+        old_identity,
+        "after concurrent replacement",
+    )
+    .unwrap();
+    assert!(
+        !evicted,
+        "eviction must not delete a concurrently replaced object directory"
+    );
+    assert!(
+        obj_dir.is_dir() && record_path.is_file(),
+        "replacement object directory and record must both remain intact"
+    );
+    assert_eq!(
+        std::fs::read_to_string(obj_dir.join("index.js")).unwrap(),
+        "module.exports = 'replacement';\n"
+    );
+
+    // Holding a shared lock on `adopt-<sri>.lock` must prevent non-blocking eviction
+    // without deadlocking or removing the object.
+    let current_meta = std::fs::symlink_metadata(&obj_dir).unwrap();
+    let current_identity = (current_meta.dev(), current_meta.ino());
+    let locks_root = store.paths.build_entry_locks_root();
+    std::fs::create_dir_all(locks_root).unwrap();
+    let adopt_lock_path = store.paths.object_adopt_lock_path(&sri).unwrap();
+    let _shared_adopt_lock = lpm_common::acquire_single_file_shared_lock(adopt_lock_path).unwrap();
+    let evicted_while_locked = crate::v2::integrity::evict_incomplete_object_if_identity_matches(
+        &obj_dir,
+        current_identity,
+        "while adopt lock held",
+    )
+    .unwrap();
+    assert!(
+        !evicted_while_locked,
+        "eviction must skip cleanly without deadlocking when adopt lock is held"
+    );
+    assert!(obj_dir.is_dir() && record_path.is_file());
 }

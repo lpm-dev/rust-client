@@ -5,6 +5,7 @@ use crate::install_ui;
 use lpm_common::color::Painted;
 use lpm_common::{
     LpmError, LpmRoot, format_bytes, sanitize_for_terminal, with_exclusive_lock, with_shared_lock,
+    with_shared_lock_readonly_fallback,
 };
 use lpm_store::PackageStore;
 use lpm_store::v2::LinkEntryFiles;
@@ -52,9 +53,15 @@ pub async fn run(action: StoreCmd, json_output: bool) -> Result<(), LpmError> {
     match action {
         StoreCmd::Verify { deep, fix } => {
             maintenance::ensure_directory(&root.store_root())?;
-            with_shared_lock(root.store_lock(), || {
-                run_verify(&root, &store, deep, fix, json_output)
-            })
+            if fix {
+                with_shared_lock(root.store_lock(), || {
+                    run_verify(&root, &store, deep, true, json_output)
+                })
+            } else {
+                with_shared_lock_readonly_fallback(root.store_lock(), || {
+                    run_verify(&root, &store, deep, false, json_output)
+                })
+            }
         }
         StoreCmd::Path => {
             let path = store.root().display().to_string();
@@ -78,6 +85,114 @@ pub async fn run(action: StoreCmd, json_output: bool) -> Result<(), LpmError> {
     }
 }
 
+const CLEAN_RETIRE_PREFIX: &str = ".tmp.clean.";
+
+fn should_fallback_clean_rename_to_direct_remove(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::StorageFull
+            | std::io::ErrorKind::QuotaExceeded
+            | std::io::ErrorKind::ResourceBusy
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    if err.kind() == std::io::ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(unix)]
+    if matches!(
+        err.raw_os_error(),
+        Some(libc::ENOSPC | libc::EDQUOT | libc::EBUSY)
+    ) {
+        return true;
+    }
+    false
+}
+
+/// Atomically retire `path` to a sibling `.tmp.clean.<pid>.<nonce>` path inside
+/// `store_root` so an interrupted `lpm store clean` never leaves half-deleted
+/// objects at live store paths. Returns `Ok(Some(retired_path))` when retired,
+/// `Ok(None)` when `path` was absent or already removed (e.g. symlink or
+/// direct-removal fallback on `ENOSPC`/`EDQUOT`/`EBUSY`/`PermissionDenied`),
+/// along with any bytes freed directly.
+fn retire_store_generation_for_clean(
+    store_root: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<(Option<std::path::PathBuf>, u64), LpmError> {
+    use rand::Rng as _;
+
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((None, 0)),
+        Err(error) => return Err(error.into()),
+    };
+    if lpm_common::is_symlink_or_junction(&meta) || !meta.is_dir() {
+        let freed = lpm_common::remove_path_entry_counting_freed_bytes(path)?;
+        return Ok((None, freed));
+    }
+    for _ in 0..8 {
+        let nonce: u64 = rand::rng().next_u64();
+        let retired = store_root.join(format!(
+            "{CLEAN_RETIRE_PREFIX}{}.{nonce:016x}",
+            std::process::id()
+        ));
+        match std::fs::rename(path, &retired) {
+            Ok(()) => return Ok((Some(retired), 0)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((None, 0)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) if should_fallback_clean_rename_to_direct_remove(&error) => {
+                // On a full filesystem (ENOSPC/EDQUOT) or when an OS handle
+                // blocks directory rename (EBUSY/Windows PermissionDenied),
+                // fall back to direct removal under the exclusive store lock
+                // so cleanup can still reclaim space.
+                let freed = lpm_common::remove_path_entry_counting_freed_bytes(path)?;
+                return Ok((None, freed));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Err(LpmError::Store(format!(
+        "failed to allocate temporary retirement path while cleaning {}",
+        path.display()
+    )))
+}
+
+/// Sweep any leftover `.tmp.clean.*` directories in `store_root` from an
+/// earlier interrupted `lpm store clean`. Safe to run whenever the caller
+/// holds the exclusive store lock.
+fn sweep_leftover_clean_retirements(
+    store_root: &std::path::Path,
+) -> Result<(usize, u64), LpmError> {
+    let entries = match std::fs::read_dir(store_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+        Err(error) => return Err(error.into()),
+    };
+    let mut swept = 0usize;
+    let mut freed_bytes = 0u64;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(CLEAN_RETIRE_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        match lpm_common::remove_path_entry_counting_freed_bytes(&path) {
+            Ok(bytes) => {
+                swept = swept.saturating_add(1);
+                freed_bytes = freed_bytes.saturating_add(bytes);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok((swept, freed_bytes))
+}
+
 /// Blunt store wipe — removes the v1, v2, and v3 store directories in their
 /// entirety.
 ///
@@ -87,22 +202,28 @@ pub async fn run(action: StoreCmd, json_output: bool) -> Result<(), LpmError> {
 /// `lpm cache prune --apply`, which is reference-aware and won't evict packages
 /// currently referenced by a project lockfile.
 ///
-///
 /// The human and JSON output cover all supported store versions so "Wiped
 /// package store" remains truthful across default and rollback layouts.
 ///
 /// The version subdirectories are the unit of removal so the
 /// outer `store/` dir (`.gc.lock`, other control files) stays intact.
 fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
+    let store_root = root.store_root();
     let v1 = root.store_v1();
-    let v2 = root.store_root().join("v2");
-    let v3 = root.store_root().join("v3");
+    let v2 = store_root.join("v2");
+    let v3 = store_root.join("v3");
+    let owners = store_root.join("owners");
+
+    // Sweep any leftover `.tmp.clean.*` directories from an earlier interrupted
+    // clean before checking whether anything exists to clean.
+    let (leftover_swept, leftover_bytes) = sweep_leftover_clean_retirements(&store_root)?;
 
     let v1_existed = maintenance::entry_exists(&v1)?;
     let v2_existed = maintenance::entry_exists(&v2)?;
     let v3_existed = maintenance::entry_exists(&v3)?;
+    let owners_existed = maintenance::entry_exists(&owners)?;
 
-    if !v1_existed && !v2_existed && !v3_existed {
+    if !v1_existed && !v2_existed && !v3_existed && !owners_existed && leftover_swept == 0 {
         if json_output {
             println!(
                 "{}",
@@ -114,20 +235,45 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
         return Ok(());
     }
 
-    // Counted while removing, so the store is walked once and a file
-    // hard-linked within it counts once.
-    let remove = |path: &std::path::Path, existed: bool| -> Result<u64, LpmError> {
-        if existed {
-            Ok(lpm_common::remove_path_entry_counting_freed_bytes(path)?)
-        } else {
-            Ok(0)
+    // Atomically retire every live generation directory to a sibling
+    // `.tmp.clean.<pid>.<nonce>` path BEFORE recursively deleting any bytes,
+    // so an interrupted clean (Ctrl-C / SIGKILL) never leaves half-deleted
+    // objects visible under `v2/objects/`.
+    let (v1_retired, v1_direct_bytes) = if v1_existed {
+        retire_store_generation_for_clean(&store_root, &v1)?
+    } else {
+        (None, 0)
+    };
+    let (v2_retired, v2_direct_bytes) = if v2_existed {
+        retire_store_generation_for_clean(&store_root, &v2)?
+    } else {
+        (None, 0)
+    };
+    let (v3_retired, v3_direct_bytes) = if v3_existed {
+        retire_store_generation_for_clean(&store_root, &v3)?
+    } else {
+        (None, 0)
+    };
+    let (owners_retired, _) = if owners_existed {
+        retire_store_generation_for_clean(&store_root, &owners)?
+    } else {
+        (None, 0)
+    };
+
+    // Now recursively remove the retired directories, counting freed bytes once
+    // per hard-linked file.
+    let delete_retired = |retired: Option<std::path::PathBuf>| -> Result<u64, LpmError> {
+        match retired {
+            Some(path) => Ok(lpm_common::remove_path_entry_counting_freed_bytes(&path)?),
+            None => Ok(0),
         }
     };
-    let v1_bytes = remove(&v1, v1_existed)?;
-    let v2_bytes = remove(&v2, v2_existed)?;
-    let v3_bytes = remove(&v3, v3_existed)?;
-    let owners = root.store_root().join("owners");
-    remove(&owners, maintenance::entry_exists(&owners)?)?;
+    let v1_bytes = v1_direct_bytes.saturating_add(delete_retired(v1_retired)?);
+    let v2_bytes = v2_direct_bytes
+        .saturating_add(delete_retired(v2_retired)?)
+        .saturating_add(leftover_bytes);
+    let v3_bytes = v3_direct_bytes.saturating_add(delete_retired(v3_retired)?);
+    let _ = delete_retired(owners_retired)?;
 
     let bytes_before = v1_bytes + v2_bytes + v3_bytes;
     let affected_global_tools = if !json_output && (v2_existed || v3_existed) {
@@ -171,7 +317,9 @@ fn run_clean(root: &LpmRoot, json_output: bool) -> Result<(), LpmError> {
         ));
         eprintln!(
             "  {}",
-            install_ui::dim("Use `lpm install` to repopulate from lockfiles.")
+            install_ui::dim(
+                "Existing self-contained projects and global tools remain usable; run `lpm install --force` (or reinstall global tools) to repopulate the shared store."
+            )
         );
         if affected_global_tools > 0 {
             let noun = if affected_global_tools == 1 {
@@ -515,15 +663,7 @@ fn run_verify(
     let mut packages: Vec<StoreVerifyEntry> = list_v1_verify_entries(store)?;
     let v2_listing = list_v2_verify_entries(lpm_root)?;
     let v3_listing = list_virtual_verify_entries(lpm_root, lpm_store::StoreVersion::V3)?;
-    let local_listing = if deep {
-        list_project_local_verify_entries(lpm_root)
-    } else {
-        VirtualVerifyListing {
-            packages: Vec::new(),
-            issues: Vec::new(),
-            linked_directories: 0,
-        }
-    };
+    let local_listing = list_project_local_verify_entries(lpm_root);
     let virtual_link_count = v2_listing.links() + v3_listing.links() + local_listing.links();
     let mut sidecar_issues = v2_listing.issues;
     sidecar_issues.extend(v3_listing.issues);
@@ -548,17 +688,9 @@ fn run_verify(
             .iter()
             .map(|issue| format!("v3 CAS — {}", sanitize_for_terminal(issue))),
     );
-    let v2_object_entries = if deep {
-        v2_store.iter_all_object_entries_for_verify()?
-    } else {
-        Vec::new()
-    };
-    let v2_adopted_segments = if deep {
-        v2_store.all_adopted_object_record_segments_for_verify()?
-    } else {
-        Vec::new()
-    };
-    let has_v2_deep_targets = !v2_object_entries.is_empty() || !v2_adopted_segments.is_empty();
+    let v2_object_entries = v2_store.iter_all_object_entries_for_verify()?;
+    let v2_adopted_segments = v2_store.all_adopted_object_record_segments_for_verify()?;
+    let has_v2_object_targets = !v2_object_entries.is_empty() || !v2_adopted_segments.is_empty();
     let verify_counts = StoreVerifyCounts {
         links: virtual_link_count,
         objects: virtual_object_paths
@@ -582,7 +714,7 @@ fn run_verify(
     if packages.is_empty()
         && corrupted.is_empty()
         && verify_counts.is_empty()
-        && !has_v2_deep_targets
+        && !has_v2_object_targets
     {
         if json_output {
             let mut result = build_verify_envelope(true, deep, 0, 0, 0, &[], 0, 0);
@@ -600,6 +732,7 @@ fn run_verify(
     }
 
     let mut verified = 0u32;
+    let mut cache_evicted_entries = 0u32;
     let mut compared_links = 0u32;
     let mut v2_objects_checked = 0usize;
     let mut v2_objects_content_rehashed = 0usize;
@@ -616,6 +749,7 @@ fn run_verify(
         safe_name: String,
         safe_version: String,
         referenced_object_failed: bool,
+        cache_evicted: bool,
         compared_lockfile: bool,
         corrupted: Vec<String>,
         passed: bool,
@@ -642,6 +776,7 @@ fn run_verify(
             safe_name,
             safe_version,
             referenced_object_failed: false,
+            cache_evicted: false,
             compared_lockfile: false,
             corrupted: Vec::new(),
             passed: false,
@@ -692,38 +827,49 @@ fn run_verify(
                 store_version.unwrap_or(lpm_store::StoreVersion::V2),
                 object_path.clone(),
             )) {
-                outcome.referenced_object_failed = true;
-                outcome.corrupted.push(format!(
-                    "{}@{} — referenced object missing: {safe_object_path}",
-                    outcome.safe_name, outcome.safe_version
-                ));
-                return outcome;
-            }
-            let expected_tree_digest = if *store_version == Some(lpm_store::StoreVersion::V3) {
-                match v3_store.file_cas_tree_digest(source_sri) {
-                    Ok(digest) => digest,
-                    Err(error) => {
-                        outcome.corrupted.push(format!(
-                            "{}@{} — invalid CAS source record: {}",
-                            outcome.safe_name,
-                            outcome.safe_version,
-                            sanitize_for_terminal(&error.to_string())
-                        ));
-                        return outcome;
-                    }
+                if local_virtual_store_root.is_some() {
+                    // Project-local and global-install `.lpm/` trees are
+                    // self-contained; if the shared global store cache was
+                    // cleaned (`lpm store clean`), still validate the local
+                    // package directory/manifest and report the entry as
+                    // unverified due to global cache eviction (not corrupted).
+                    outcome.cache_evicted = true;
+                } else {
+                    outcome.referenced_object_failed = true;
+                    outcome.corrupted.push(format!(
+                        "{}@{} — referenced object missing: {safe_object_path}",
+                        outcome.safe_name, outcome.safe_version
+                    ));
+                    return outcome;
                 }
-            } else {
-                None
-            };
-            if tree_digest.as_deref() != expected_tree_digest.as_deref() {
-                outcome.corrupted.push(format!(
-                    "{}@{} — CAS tree reference mismatch",
-                    outcome.safe_name, outcome.safe_version
-                ));
-                return outcome;
             }
-            outcome.security_cache_object_dir = paths.resolved_object_dir(source_sri).ok();
-            outcome.security_cache_source_sri = Some(source_sri.to_owned());
+            if !outcome.cache_evicted {
+                let expected_tree_digest = if *store_version == Some(lpm_store::StoreVersion::V3) {
+                    match v3_store.file_cas_tree_digest(source_sri) {
+                        Ok(digest) => digest,
+                        Err(error) => {
+                            outcome.corrupted.push(format!(
+                                "{}@{} — invalid CAS source record: {}",
+                                outcome.safe_name,
+                                outcome.safe_version,
+                                sanitize_for_terminal(&error.to_string())
+                            ));
+                            return outcome;
+                        }
+                    }
+                } else {
+                    None
+                };
+                if tree_digest.as_deref() != expected_tree_digest.as_deref() {
+                    outcome.corrupted.push(format!(
+                        "{}@{} — CAS tree reference mismatch",
+                        outcome.safe_name, outcome.safe_version
+                    ));
+                    return outcome;
+                }
+                outcome.security_cache_object_dir = paths.resolved_object_dir(source_sri).ok();
+                outcome.security_cache_source_sri = Some(source_sri.to_owned());
+            }
         }
 
         let verify_root = local_virtual_store_root.as_deref().unwrap_or(&store_root);
@@ -882,6 +1028,173 @@ fn run_verify(
         packages.iter().enumerate().map(check_entry).collect()
     };
 
+    // Verify all v2 store objects BEFORE running any `--fix` security analysis
+    // or writing `.lpm-security.json` so tampered or corrupted store objects
+    // are never analyzed and cached under their original tarball `source_sri`.
+    let mut corrupted_v2_object_paths: HashSet<String> = HashSet::new();
+    {
+        enum V2ObjectVerifyTarget {
+            Dir(std::path::PathBuf, String),
+            Adopted(String),
+        }
+        let mut object_targets: Vec<V2ObjectVerifyTarget> = v2_object_entries
+            .into_iter()
+            .map(|(dir, segment)| V2ObjectVerifyTarget::Dir(dir, segment))
+            .collect();
+        // Always verify adopted objects: link comparison only checks
+        // metadata and cannot catch same-size/same-mtime tampering or a
+        // redirected link sidecar.
+        object_targets.extend(
+            v2_adopted_segments
+                .into_iter()
+                .map(V2ObjectVerifyTarget::Adopted),
+        );
+        if deep {
+            let verify_one = |target: &V2ObjectVerifyTarget| {
+                let object_rel = match target {
+                    V2ObjectVerifyTarget::Dir(_, segment)
+                    | V2ObjectVerifyTarget::Adopted(segment) => format!("objects/{segment}"),
+                };
+                let result = match target {
+                    V2ObjectVerifyTarget::Dir(dir, segment) => {
+                        v2_store.verify_object_dir_deep(dir, segment)
+                    }
+                    V2ObjectVerifyTarget::Adopted(segment) => {
+                        v2_store.verify_adopted_object_deep(segment)
+                    }
+                };
+                (object_rel, result)
+            };
+            let outcomes: Vec<(
+                String,
+                Result<lpm_store::v2::V2ObjectVerifyOutcome, LpmError>,
+            )> = if object_targets.len() >= 2 {
+                run_bounded_verify_pool(
+                    compare_files_threads(object_targets.len()),
+                    "lpm-store-verify-v2-objects",
+                    object_targets.as_slice(),
+                    |targets| {
+                        use rayon::prelude::*;
+                        targets.par_iter().map(verify_one).collect()
+                    },
+                    |targets| targets.iter().map(verify_one).collect(),
+                )
+            } else {
+                object_targets.iter().map(verify_one).collect()
+            };
+            for (object_rel, outcome) in outcomes {
+                v2_objects_checked += 1;
+                match outcome {
+                    Ok(checked) => {
+                        if checked.content_rehashed {
+                            v2_objects_content_rehashed += 1;
+                        } else if checked.metadata_compared {
+                            v2_objects_metadata_only += 1;
+                        }
+                        if let Some(issue) = checked.issue {
+                            referenced_objects_ok = false;
+                            corrupted_v2_object_paths.insert(object_rel);
+                            corrupted.push(sanitize_for_terminal(&issue));
+                        }
+                    }
+                    Err(error) => {
+                        referenced_objects_ok = false;
+                        corrupted_v2_object_paths.insert(object_rel);
+                        corrupted.push(format!(
+                            "v2 object verification failed: {}",
+                            sanitize_for_terminal(&error.to_string())
+                        ));
+                    }
+                }
+            }
+        } else {
+            let verify_one_fast = |target: &V2ObjectVerifyTarget| {
+                let object_rel = match target {
+                    V2ObjectVerifyTarget::Dir(_, segment)
+                    | V2ObjectVerifyTarget::Adopted(segment) => format!("objects/{segment}"),
+                };
+                let result = match target {
+                    V2ObjectVerifyTarget::Dir(dir, segment) => {
+                        v2_store.verify_object_dir_fast(dir, segment)
+                    }
+                    V2ObjectVerifyTarget::Adopted(segment) => {
+                        v2_store.verify_adopted_object_fast(segment)
+                    }
+                };
+                (object_rel, result)
+            };
+            let outcomes: Vec<(String, Result<Option<String>, LpmError>)> =
+                if object_targets.len() >= 4 {
+                    run_bounded_verify_pool(
+                        stage_one_verify_threads(object_targets.len()),
+                        "lpm-store-verify-v2-objects-fast",
+                        object_targets.as_slice(),
+                        |targets| {
+                            use rayon::prelude::*;
+                            targets.par_iter().map(verify_one_fast).collect()
+                        },
+                        |targets| targets.iter().map(verify_one_fast).collect(),
+                    )
+                } else {
+                    object_targets.iter().map(verify_one_fast).collect()
+                };
+            for (object_rel, outcome) in outcomes {
+                v2_objects_checked += 1;
+                match outcome {
+                    Ok(Some(issue)) => {
+                        referenced_objects_ok = false;
+                        corrupted_v2_object_paths.insert(object_rel);
+                        corrupted.push(sanitize_for_terminal(&issue));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        referenced_objects_ok = false;
+                        corrupted_v2_object_paths.insert(object_rel);
+                        corrupted.push(format!(
+                            "v2 object verification failed: {}",
+                            sanitize_for_terminal(&error.to_string())
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    // What became of each link's files, `None` where that isn't checked.
+    // Cache-evicted entries have no global backing store object to verify
+    // against; never trust a co-located project-local snapshot as a substitute.
+    let compare_files = |outcome: &EntryStageOneOutcome| {
+        let entry = &packages[outcome.entry_index];
+        let is_checked = deep
+            && outcome.passed
+            && !outcome.cache_evicted
+            && !entry.unshared
+            && entry.store_version == Some(lpm_store::StoreVersion::V2);
+        let source_sri = entry.inline_integrity.as_deref().filter(|_| is_checked)?;
+        let link_dir = entry
+            .dir
+            .ancestors()
+            .nth(entry.name.split('/').count() + 1)?;
+        v2_store
+            .link_entry_files(link_dir, &entry.name, source_sri)
+            .transpose()
+    };
+    let mut linked_files: Vec<Option<Result<LinkEntryFiles, LpmError>>> = if deep {
+        run_bounded_verify_pool(
+            compare_files_threads(stage_one_outcomes.len()),
+            "lpm-store-verify-files",
+            stage_one_outcomes.as_slice(),
+            |outcomes| {
+                use rayon::prelude::*;
+                outcomes.par_iter().map(compare_files).collect::<Vec<_>>()
+            },
+            |outcomes| outcomes.iter().map(compare_files).collect(),
+        )
+    } else {
+        Vec::new()
+    };
+    linked_files.resize_with(stage_one_outcomes.len(), || None);
+
     let mut security_checked_objects = HashSet::new();
     struct SecurityVerifyJob {
         entry_index: usize,
@@ -889,6 +1202,7 @@ fn run_verify(
         safe_version: String,
         security_cache_dir: std::path::PathBuf,
         source_integrity: Option<String>,
+        allow_fix_write: bool,
     }
     enum SecurityVerifyOutcome {
         DirectoryChanged(String),
@@ -913,12 +1227,31 @@ fn run_verify(
         NoIntegrity,
     }
 
+    let cas_has_issues = !cas_verification.issues.is_empty();
     let mut security_jobs = Vec::new();
-    for outcome in &stage_one_outcomes {
-        if !outcome.passed || !deep {
+    for (outcome, link_files_res) in stage_one_outcomes.iter().zip(&linked_files) {
+        if !outcome.passed || !deep || outcome.cache_evicted {
             continue;
         }
         let entry = &packages[outcome.entry_index];
+        // Never analyze or refresh `.lpm-security.json` for a v2 store object
+        // that failed deep integrity verification, or for v3 CAS objects when
+        // CAS verification reported any issues.
+        if entry.store_version == Some(lpm_store::StoreVersion::V2)
+            && entry
+                .object_path
+                .as_deref()
+                .is_some_and(|path| corrupted_v2_object_paths.contains(path))
+        {
+            continue;
+        }
+        if entry.store_version == Some(lpm_store::StoreVersion::V3) && cas_has_issues {
+            continue;
+        }
+        let files_changed_or_unreadable = matches!(
+            link_files_res,
+            Some(Ok(LinkEntryFiles::Changed)) | Some(Err(_))
+        );
         // Virtual-store links strip `.lpm-security.json`; installs read the
         // analysis from the shared object directory, so verify checks it there.
         let security_cache_dir = outcome
@@ -942,40 +1275,12 @@ fn run_verify(
                 .security_cache_source_sri
                 .clone()
                 .or_else(|| lpm_store::read_recorded_source_integrity(&entry.dir)),
+            allow_fix_write: fix && !files_changed_or_unreadable,
         });
     }
 
-    // What became of each link's files, `None` where that isn't checked.
-    let compare_files = |outcome: &EntryStageOneOutcome| {
-        let entry = &packages[outcome.entry_index];
-        let is_checked = deep
-            && outcome.passed
-            && !entry.unshared
-            && entry.store_version == Some(lpm_store::StoreVersion::V2);
-        let source_sri = entry.inline_integrity.as_deref().filter(|_| is_checked)?;
-        let link_dir = entry
-            .dir
-            .ancestors()
-            .nth(entry.name.split('/').count() + 1)?;
-        v2_store
-            .link_entry_files(link_dir, &entry.name, source_sri)
-            .transpose()
-    };
-    let compare_all_files = || {
-        run_bounded_verify_pool(
-            compare_files_threads(stage_one_outcomes.len()),
-            "lpm-store-verify-files",
-            stage_one_outcomes.as_slice(),
-            |outcomes| {
-                use rayon::prelude::*;
-                outcomes.par_iter().map(compare_files).collect::<Vec<_>>()
-            },
-            |outcomes| outcomes.iter().map(compare_files).collect(),
-        )
-    };
     let mut security_outcomes_by_entry: std::collections::HashMap<usize, SecurityVerifyOutcome> =
         std::collections::HashMap::with_capacity(security_jobs.len());
-    let mut linked_files = Vec::new();
     if deep && !security_jobs.is_empty() {
         let v2_links_root = v2_paths.links_root();
         let v3_links_root = v3_paths.links_root();
@@ -1046,9 +1351,9 @@ fn run_verify(
 
             let is_adopted_link_dir = job.security_cache_dir.starts_with(&v2_links_root)
                 || job.security_cache_dir.starts_with(&v3_links_root);
-            // Compare and (when --fix is active) repair through the pinned
-            // directory handle immediately so both analyses drop before the
-            // worker returns.
+            // Compare and (when --fix is active and object + link passed deep
+            // integrity verification) repair through the pinned directory
+            // handle immediately so both analyses drop before the worker returns.
             let cache = match cached {
                 Some(ref cached_analysis) if security_analysis_matches(cached_analysis, &fresh) => {
                     None
@@ -1067,14 +1372,25 @@ fn run_verify(
                         }
                     };
                     let fix_result = match job.source_integrity.as_deref() {
-                        Some(source_integrity) if fix && !is_adopted_link_dir => {
-                            Some(write_security_cache_for_verify_in_dir(
+                        Some(source_integrity)
+                            if job.allow_fix_write && !is_adopted_link_dir && !link_differs =>
+                        {
+                            let write_res = write_security_cache_for_verify_in_dir(
                                 &cache_dir,
                                 &fresh,
                                 source_integrity,
                                 &job.safe_name,
                                 &job.safe_version,
-                            ))
+                            );
+                            if write_res.is_ok()
+                                && entry.store_version == Some(lpm_store::StoreVersion::V2)
+                            {
+                                v2_store.refresh_object_dir_mtime_after_security_write(
+                                    &job.security_cache_dir,
+                                    source_integrity,
+                                );
+                            }
+                            Some(write_res)
                         }
                         _ => None,
                     };
@@ -1090,34 +1406,23 @@ fn run_verify(
             )
         };
 
-        let analyze_all = || -> Vec<_> {
-            if security_jobs.len() >= 2 {
-                let threads = deep_security_verify_threads(security_jobs.len());
-                run_bounded_verify_pool(
-                    threads,
-                    "lpm-store-verify-deep",
-                    security_jobs,
-                    |jobs| {
-                        use rayon::prelude::*;
-                        jobs.into_par_iter().map(run_security_job).collect()
-                    },
-                    |jobs| jobs.into_iter().map(run_security_job).collect(),
-                )
-            } else {
-                security_jobs.into_iter().map(run_security_job).collect()
-            }
+        let analyzed: Vec<_> = if security_jobs.len() >= 2 {
+            let threads = deep_security_verify_threads(security_jobs.len());
+            run_bounded_verify_pool(
+                threads,
+                "lpm-store-verify-deep",
+                security_jobs,
+                |jobs| {
+                    use rayon::prelude::*;
+                    jobs.into_par_iter().map(run_security_job).collect()
+                },
+                |jobs| jobs.into_iter().map(run_security_job).collect(),
+            )
+        } else {
+            security_jobs.into_iter().map(run_security_job).collect()
         };
-        std::thread::scope(|scope| {
-            let comparing = std::thread::Builder::new().spawn_scoped(scope, compare_all_files);
-            security_outcomes_by_entry.extend(analyze_all());
-            linked_files = match comparing.map(std::thread::ScopedJoinHandle::join) {
-                Ok(Ok(compared)) => compared,
-                Ok(Err(panic)) => std::panic::resume_unwind(panic),
-                Err(_) => compare_all_files(),
-            };
-        });
+        security_outcomes_by_entry.extend(analyzed);
     }
-    linked_files.resize_with(stage_one_outcomes.len(), || None);
 
     for (mut outcome, linked_files) in stage_one_outcomes.into_iter().zip(linked_files) {
         if outcome.referenced_object_failed {
@@ -1128,6 +1433,10 @@ fn run_verify(
         }
         corrupted.append(&mut outcome.corrupted);
         if !outcome.passed {
+            continue;
+        }
+        if outcome.cache_evicted {
+            cache_evicted_entries += 1;
             continue;
         }
         let linked_files = match linked_files.transpose() {
@@ -1220,69 +1529,6 @@ fn run_verify(
         }
     }
 
-    if deep {
-        enum V2ObjectVerifyTarget {
-            Dir(std::path::PathBuf, String),
-            Adopted(String),
-        }
-        let mut object_targets: Vec<V2ObjectVerifyTarget> = v2_object_entries
-            .into_iter()
-            .map(|(dir, segment)| V2ObjectVerifyTarget::Dir(dir, segment))
-            .collect();
-        // Always deep-verify adopted objects: link comparison only checks
-        // metadata and cannot catch same-size/same-mtime tampering or a
-        // redirected link sidecar.
-        object_targets.extend(
-            v2_adopted_segments
-                .into_iter()
-                .map(V2ObjectVerifyTarget::Adopted),
-        );
-        let verify_one = |target: &V2ObjectVerifyTarget| match target {
-            V2ObjectVerifyTarget::Dir(dir, segment) => {
-                v2_store.verify_object_dir_deep(dir, segment)
-            }
-            V2ObjectVerifyTarget::Adopted(segment) => v2_store.verify_adopted_object_deep(segment),
-        };
-        let outcomes: Vec<Result<lpm_store::v2::V2ObjectVerifyOutcome, LpmError>> =
-            if object_targets.len() >= 2 {
-                run_bounded_verify_pool(
-                    compare_files_threads(object_targets.len()),
-                    "lpm-store-verify-v2-objects",
-                    object_targets.as_slice(),
-                    |targets| {
-                        use rayon::prelude::*;
-                        targets.par_iter().map(verify_one).collect()
-                    },
-                    |targets| targets.iter().map(verify_one).collect(),
-                )
-            } else {
-                object_targets.iter().map(verify_one).collect()
-            };
-        for outcome in outcomes {
-            v2_objects_checked += 1;
-            match outcome {
-                Ok(checked) => {
-                    if checked.content_rehashed {
-                        v2_objects_content_rehashed += 1;
-                    } else if checked.metadata_compared {
-                        v2_objects_metadata_only += 1;
-                    }
-                    if let Some(issue) = checked.issue {
-                        referenced_objects_ok = false;
-                        corrupted.push(sanitize_for_terminal(&issue));
-                    }
-                }
-                Err(error) => {
-                    referenced_objects_ok = false;
-                    corrupted.push(format!(
-                        "v2 object verification failed: {}",
-                        sanitize_for_terminal(&error.to_string())
-                    ));
-                }
-            }
-        }
-    }
-
     if !json_output {
         lockfile_verification.print_scope();
     }
@@ -1332,22 +1578,39 @@ fn run_verify(
             result["linked_packages_compared"] = serde_json::json!(compared_links);
         }
         attach_cas_verification(&mut result, &cas_verification, deep);
-        if deep && v2_objects_checked > 0 {
+        if v2_objects_checked > 0 {
             result["v2_objects"] = serde_json::json!({
                 "checked": v2_objects_checked,
                 "content_rehashed": v2_objects_content_rehashed,
                 "metadata_only": v2_objects_metadata_only,
             });
-            if v2_objects_content_rehashed > 0 && v2_objects_metadata_only == 0 {
+            if deep
+                && v2_objects_content_rehashed > 0
+                && v2_objects_metadata_only == 0
+                && cache_evicted_entries == 0
+            {
                 result["bytes_integrity_recomputed"] = serde_json::json!(true);
             }
+        }
+        if cache_evicted_entries > 0 {
+            result["cache_evicted_entries"] = serde_json::json!(cache_evicted_entries);
+            result["bytes_integrity_recomputed"] = serde_json::json!(false);
         }
         lockfile_verification.attach(&mut result, deep);
         println!("{}", serde_json::to_string_pretty(&result).unwrap());
     } else if corrupted.is_empty() {
         if referenced_objects_ok {
             if deep {
-                if v2_objects_metadata_only == 0 {
+                if cache_evicted_entries > 0 {
+                    install_ui::done_untrusted(&format!(
+                        "Checked cached referenced objects ({cache_evicted_entries} self-contained {} not verified — global cache evicted)",
+                        if cache_evicted_entries == 1 {
+                            "entry"
+                        } else {
+                            "entries"
+                        }
+                    ));
+                } else if v2_objects_metadata_only == 0 {
                     install_ui::done("Checked every referenced object hash");
                 } else if v2_objects_content_rehashed == 0 {
                     install_ui::done_untrusted(&format!(
@@ -1358,6 +1621,15 @@ fn run_verify(
                         "Checked every referenced object ({v2_objects_content_rehashed} content-rehashed, {v2_objects_metadata_only} metadata-only)"
                     ));
                 }
+            } else if cache_evicted_entries > 0 {
+                install_ui::done_untrusted(&format!(
+                    "Checked cached referenced object paths ({cache_evicted_entries} self-contained {} have no cached global copy)",
+                    if cache_evicted_entries == 1 {
+                        "entry"
+                    } else {
+                        "entries"
+                    }
+                ));
             } else {
                 install_ui::done("Checked every referenced object path is present");
             }
@@ -1404,12 +1676,25 @@ fn run_verify(
         } else {
             install_ui::done_untrusted(&format!("Store presence checked · {msg}"));
         }
+        if cache_evicted_entries > 0 {
+            eprintln!(
+                "  {}",
+                install_ui::dim(&format!(
+                    "Note: {cache_evicted_entries} self-contained project/global {} not verified (global cache evicted, for example after `lpm store clean`); run `lpm install --force` in a project or reinstall global tools (`lpm global remove <pkg> && lpm install -g <pkg>`) to repopulate the shared store and verify file contents.",
+                    if cache_evicted_entries == 1 {
+                        "entry was"
+                    } else {
+                        "entries were"
+                    }
+                ))
+            );
+        }
         if deep {
             // A clean exit doesn't attest to every byte on disk.
             eprintln!(
                 "  {}",
                 install_ui::dim(
-                    "Note: --deep verifies v2 object snapshots, compares linked v2 files with their store objects, and re-hashes v3 CAS blobs; v1 directories are checked by their markers only."
+                    "Note: --deep verifies v2 object file contents, compares linked v2 files with their store objects, and re-hashes v3 CAS blobs; v1 directories are checked by their markers only."
                 )
             );
         }
@@ -1433,9 +1718,11 @@ fn run_verify(
         }
         eprintln!();
         eprintln!(
-            "    Fix: {} && {}",
+            "    Fix: {} && {} (for global tools: {} && {})",
             "lpm cache prune --apply".bold(),
-            "lpm install --force".bold()
+            "lpm install --force".bold(),
+            "lpm global remove <pkg>".bold(),
+            "lpm install -g <pkg>".bold()
         );
     }
 
@@ -1727,8 +2014,6 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
         candidate_projects.push(cwd);
     }
 
-    let v2_paths = lpm_store::v2::StoreV2Paths::from_lpm_root(lpm_root);
-    let v3_paths = lpm_store::v2::StoreV2Paths::from_lpm_root_v3(lpm_root);
     let mut visited_stores: HashSet<std::path::PathBuf> = HashSet::new();
     let mut packages = Vec::new();
     let mut issues = Vec::new();
@@ -1745,6 +2030,29 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
         let Ok(canonical_store) = store_root.canonicalize() else {
             continue;
         };
+        // Reconcile the project's ownership manifest so deleted owned graph
+        // directories in `node_modules/.lpm/` are flagged instead of silently
+        // skipped.
+        if let Some(manifest) = lpm_linker::v2::ProjectOwnershipManifest::read_from(&project)
+            && manifest
+                .resolve_virtual_store_root(&project)
+                .and_then(|p| p.canonicalize().ok())
+                .as_deref()
+                == Some(canonical_store.as_path())
+        {
+            for store_key in &manifest.store_keys {
+                let key_dir = canonical_store.join(store_key);
+                match key_dir.symlink_metadata() {
+                    Ok(md) if md.is_dir() && !lpm_common::is_symlink_or_junction(&md) => {}
+                    _ => {
+                        issues.push(format!(
+                            "project-local link {} — referenced by ownership manifest but missing or invalid",
+                            sanitize_for_terminal(store_key),
+                        ));
+                    }
+                }
+            }
+        }
         if !visited_stores.insert(canonical_store.clone()) {
             continue;
         }
@@ -1779,14 +2087,11 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
                         }
                         continue;
                     }
-                    let store_version = if meta.tree_digest.is_some()
-                        || (v3_paths
-                            .resolved_object_dir(&meta.source_sri)
-                            .is_ok_and(|p| p.is_dir())
-                            && !v2_paths
-                                .resolved_object_dir(&meta.source_sri)
-                                .is_ok_and(|p| p.is_dir()))
-                    {
+                    // Preserve the entry's original v2 vs v3 generation based on
+                    // its own sidecar metadata (`tree_digest` is populated iff
+                    // the link came from v3 CAS), rather than guessing from
+                    // whichever global cache generation currently exists.
+                    let store_version = if meta.tree_digest.is_some() {
                         lpm_store::StoreVersion::V3
                     } else {
                         lpm_store::StoreVersion::V2
@@ -1821,6 +2126,7 @@ fn list_project_local_verify_entries(lpm_root: &LpmRoot) -> VirtualVerifyListing
         ))
     });
     issues.sort();
+    issues.dedup();
     VirtualVerifyListing {
         packages,
         issues,
@@ -2899,5 +3205,181 @@ mod tests {
         let err = run_verify(&lpm_root, &store, true, false, true)
             .expect_err("store verify --deep must fail when an adopted link sidecar is redirected to another source_sri");
         assert!(matches!(err, LpmError::ExitCode(1)));
+    }
+
+    fn seed_project_local_v2_install(
+        lpm_root: &LpmRoot,
+        project_dir: &std::path::Path,
+        name: &str,
+        version: &str,
+    ) -> (String, std::path::PathBuf, std::path::PathBuf) {
+        use lpm_store::v2::link_meta::LinkMeta;
+
+        let store_v2 = lpm_store::v2::Store::from_lpm_root(lpm_root);
+        let tarball = test_tarball_with_index(name, version);
+        let sri = lpm_store::compute_sri_hash(&tarball);
+        let object_path = store_v2.paths().relative_object_path(&sri).unwrap();
+        let object_dir = store_v2.paths().object_dir(&sri).unwrap();
+        store_v2.extract_object(&sri, &tarball).unwrap();
+
+        let link_key = format!("{name}@{version}+1111111111111111");
+        let local_lpm = project_dir.join("node_modules").join(".lpm");
+        let link_dir = local_lpm.join(&link_key);
+        let pkg_dir = link_dir.join("node_modules").join(name);
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::copy(
+            object_dir.join("package.json"),
+            pkg_dir.join("package.json"),
+        )
+        .unwrap();
+        std::fs::copy(object_dir.join("index.js"), pkg_dir.join("index.js")).unwrap();
+
+        let now = lpm_common::Timestamp::now();
+        let meta: LinkMeta = serde_json::from_value(serde_json::json!({
+            "schema": 1,
+            "graph_key": link_key,
+            "graph_key_digest_hex":
+                "1111111111111111111111111111111111111111111111111111111111111111",
+            "name": name,
+            "version": version,
+            "source_sri": sri,
+            "object_path": object_path,
+            "deps": [],
+            "platform": { "os": "darwin", "cpu": "arm64", "libc": null },
+            "created_at": now,
+            "last_referenced_at": now,
+        }))
+        .unwrap();
+        meta.write_to(&link_dir).unwrap();
+        let mut reg = lpm_common::known_projects::Registry::new();
+        reg.projects.push(lpm_common::known_projects::Entry {
+            path: project_dir.canonicalize().unwrap(),
+            last_seen: lpm_common::Timestamp::now(),
+        });
+        lpm_common::known_projects::write(&lpm_root.known_projects(), &reg).unwrap();
+
+        (sri, object_dir, pkg_dir)
+    }
+
+    #[test]
+    fn fast_verify_checks_project_local_layout_and_catches_emptied_objects_and_missing_meta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_root = LpmRoot::from_dir(tmp.path().join("home"));
+        let project_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let store = PackageStore::from_root(&lpm_root);
+
+        let (_sri, object_dir, _pkg_dir) =
+            seed_project_local_v2_install(&lpm_root, &project_dir, "local-pkg", "1.0.0");
+
+        // Healthy project-local install passes fast verify.
+        run_verify(&lpm_root, &store, false, false, true)
+            .expect("healthy project-local install must pass fast verify");
+
+        // Emptying the global v2 object dir must fail fast verify.
+        std::fs::remove_file(object_dir.join("package.json")).unwrap();
+        std::fs::remove_file(object_dir.join("index.js")).unwrap();
+        let err = run_verify(&lpm_root, &store, false, false, true)
+            .expect_err("fast verify must detect emptied v2 object directory");
+        assert!(matches!(err, LpmError::ExitCode(1)), "got: {err:?}");
+
+        // Restore files, then corrupt `.lpm-object-meta/<hash>.json` -> must fail fast verify.
+        std::fs::write(
+            object_dir.join("package.json"),
+            r#"{"name":"local-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            object_dir.join("index.js"),
+            b"module.exports = 'original';\n",
+        )
+        .unwrap();
+        let seg = object_dir.file_name().unwrap().to_str().unwrap();
+        let meta_path = lpm_root
+            .store_root()
+            .join("v2/objects/.lpm-object-meta")
+            .join(format!("{seg}.json"));
+        std::fs::write(&meta_path, b"{not json").unwrap();
+        let err2 = run_verify(&lpm_root, &store, false, false, true)
+            .expect_err("fast verify must detect malformed object metadata record");
+        assert!(matches!(err2, LpmError::ExitCode(1)), "got: {err2:?}");
+
+        // Removing the metadata record completely must also fail fast verify.
+        std::fs::remove_file(&meta_path).unwrap();
+        let err3 = run_verify(&lpm_root, &store, false, false, true)
+            .expect_err("fast verify must detect missing object metadata record");
+        assert!(matches!(err3, LpmError::ExitCode(1)), "got: {err3:?}");
+    }
+
+    #[test]
+    fn store_verify_passes_for_intact_project_local_install_after_store_clean() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_root = LpmRoot::from_dir(tmp.path().join("home"));
+        let project_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let store = PackageStore::from_root(&lpm_root);
+
+        let (_sri, _object_dir, pkg_dir) =
+            seed_project_local_v2_install(&lpm_root, &project_dir, "clean-pkg", "1.0.0");
+
+        run_clean(&lpm_root, true).unwrap();
+        assert!(!lpm_root.store_root().join("v2").exists());
+
+        // Intact project-local install must NOT be flagged as corrupted after store clean.
+        run_verify(&lpm_root, &store, false, false, true).expect(
+            "fast verify must treat intact project-local entries after store clean as clean",
+        );
+        run_verify(&lpm_root, &store, true, false, true).expect(
+            "deep verify must treat intact project-local entries after store clean as clean",
+        );
+
+        // Deleting package.json from the self-contained project-local install must still fail.
+        std::fs::remove_file(pkg_dir.join("package.json")).unwrap();
+        let err = run_verify(&lpm_root, &store, true, false, true)
+            .expect_err("broken project-local install must still fail verify after store clean");
+        assert!(matches!(err, LpmError::ExitCode(1)), "got: {err:?}");
+    }
+
+    #[test]
+    fn store_verify_fix_refuses_to_write_security_cache_for_tampered_v2_object() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_root = LpmRoot::from_dir(tmp.path().join("home"));
+        let project_dir = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let store = PackageStore::from_root(&lpm_root);
+
+        let (_sri, object_dir, _pkg_dir) =
+            seed_project_local_v2_install(&lpm_root, &project_dir, "tamper-fix", "1.0.0");
+
+        // Remove any pre-existing security cache, then tamper with the v2 store object.
+        let sec_cache = object_dir.join(".lpm-security.json");
+        let _ = std::fs::remove_file(&sec_cache);
+        let mut content = std::fs::read_to_string(object_dir.join("index.js")).unwrap();
+        content.push_str("\neval('tampered');\n");
+        std::fs::write(object_dir.join("index.js"), content).unwrap();
+
+        let err = run_verify(&lpm_root, &store, true, true, true)
+            .expect_err("store verify --fix must fail on tampered v2 object");
+        assert!(matches!(err, LpmError::ExitCode(1)), "got: {err:?}");
+        assert!(
+            !sec_cache.exists(),
+            "store verify --fix must never write .lpm-security.json for a tampered v2 store object"
+        );
+    }
+
+    #[test]
+    fn store_clean_sweeps_leftover_clean_retirements_and_leaves_no_tmp_clean_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_root = LpmRoot::from_dir(tmp.path());
+        let store_root = lpm_root.store_root();
+        let leftover = store_root.join(".tmp.clean.99999.0123456789abcdef");
+        std::fs::create_dir_all(&leftover).unwrap();
+        std::fs::write(leftover.join("stale.bin"), b"stale").unwrap();
+
+        run_clean(&lpm_root, true).unwrap();
+        assert!(
+            !leftover.exists(),
+            "store clean must sweep leftover .tmp.clean.* directories"
+        );
     }
 }

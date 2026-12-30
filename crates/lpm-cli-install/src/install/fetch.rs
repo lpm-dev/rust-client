@@ -2511,6 +2511,8 @@ pub(super) async fn run_online_fetch_phase(
                         no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
                         source_dir: Some(reusable_object.path.clone()),
                         published_record_identity: reusable_object.published_record_identity,
+                        expected_file_count: reusable_object.expected_file_count,
+                        expected_total_bytes: reusable_object.expected_total_bytes,
                     });
                     cached_link_jobs.push(p.unpacked_size, Arc::new(target));
                 }
@@ -2549,6 +2551,8 @@ pub(super) async fn run_online_fetch_phase(
                     no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
                     source_dir: Some(reusable_object.path.clone()),
                     published_record_identity: reusable_object.published_record_identity,
+                    expected_file_count: reusable_object.expected_file_count,
+                    expected_total_bytes: reusable_object.expected_total_bytes,
                 });
                 cached_link_jobs.push(p.unpacked_size, Arc::new(target));
             }
@@ -3990,45 +3994,49 @@ pub(super) async fn run_online_fetch_phase(
                                 reusable_object.path.clone(),
                             );
                         }
-                        let v2_link_h: Option<V2LinkHandle> =
-                            if let (Some(plan), Some(target), Some(store_v2)) = (
-                                v2_plan_arc.as_ref(),
-                                v2_target_for_pkg.as_ref(),
-                                store_v2_ref.as_ref(),
-                            ) {
-                                if let Ok(graph_key) = plan.graph_key_for(target)
-                                    && let Some(ready) =
-                                        coord.get_fused_v2_link(store_v2, &graph_key, target)
-                                {
-                                    Some(V2LinkHandle::Ready(Box::new(ready)))
-                                } else {
-                                    let plan_c = std::sync::Arc::clone(plan);
-                                    let mut target_c = (**target).clone();
-                                    target_c.verified_object_integrity =
-                                        Some(reusable_object.object_integrity);
-                                    target_c.warm_object_hints =
-                                        Some(lpm_linker::v2::WarmObjectHints {
-                                            readonly_files: reusable_object.readonly_files,
-                                            clean_package_root: reusable_object.clean_package_root,
-                                            no_optional_peers: reusable_object.no_optional_peers,
-                                            no_lifecycle_scripts: reusable_object
-                                                .no_lifecycle_scripts,
-                                            source_dir: Some(reusable_object.path.clone()),
-                                            published_record_identity: reusable_object
-                                                .published_record_identity,
-                                        });
-                                    let store_c = std::sync::Arc::clone(store_v2);
-                                    Some(spawn_v2_link_task(
-                                        plan_c,
-                                        Arc::new(target_c),
-                                        store_c,
-                                        Arc::clone(&v2_link_task_semaphore_c),
-                                        workspace_coordinator_c.clone(),
-                                    )?)
-                                }
+                        let v2_link_h: Option<V2LinkHandle> = if let (
+                            Some(plan),
+                            Some(target),
+                            Some(store_v2),
+                        ) = (
+                            v2_plan_arc.as_ref(),
+                            v2_target_for_pkg.as_ref(),
+                            store_v2_ref.as_ref(),
+                        ) {
+                            if let Ok(graph_key) = plan.graph_key_for(target)
+                                && let Some(ready) =
+                                    coord.get_fused_v2_link(store_v2, &graph_key, target)
+                            {
+                                Some(V2LinkHandle::Ready(Box::new(ready)))
                             } else {
-                                None
-                            };
+                                let plan_c = std::sync::Arc::clone(plan);
+                                let mut target_c = (**target).clone();
+                                target_c.verified_object_integrity =
+                                    Some(reusable_object.object_integrity);
+                                target_c.warm_object_hints =
+                                    Some(lpm_linker::v2::WarmObjectHints {
+                                        readonly_files: reusable_object.readonly_files,
+                                        clean_package_root: reusable_object.clean_package_root,
+                                        no_optional_peers: reusable_object.no_optional_peers,
+                                        no_lifecycle_scripts: reusable_object.no_lifecycle_scripts,
+                                        source_dir: Some(reusable_object.path.clone()),
+                                        published_record_identity: reusable_object
+                                            .published_record_identity,
+                                        expected_file_count: reusable_object.expected_file_count,
+                                        expected_total_bytes: reusable_object.expected_total_bytes,
+                                    });
+                                let store_c = std::sync::Arc::clone(store_v2);
+                                Some(spawn_v2_link_task(
+                                    plan_c,
+                                    Arc::new(target_c),
+                                    store_c,
+                                    Arc::clone(&v2_link_task_semaphore_c),
+                                    workspace_coordinator_c.clone(),
+                                )?)
+                            }
+                        } else {
+                            None
+                        };
                         overall.inc(1);
                         spec_tracker_c.mark_consumed_if_completed(&package_key);
                         return Ok::<FetchTaskResult, LpmError>((

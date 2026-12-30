@@ -27,7 +27,7 @@ pub async fn run_secrets(
 
     let lpm_root = lpm_common::LpmRoot::from_env()?;
     let (total_packages, packages_with_secrets) =
-        lpm_common::with_shared_lock(lpm_root.store_lock(), || {
+        lpm_common::with_shared_lock_readonly_fallback(lpm_root.store_lock(), || {
             scan_installed_packages(project_dir, &lpm_root)
         })?;
 

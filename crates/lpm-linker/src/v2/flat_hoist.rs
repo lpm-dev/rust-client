@@ -1899,8 +1899,21 @@ pub fn link_packages_flat_hoisted(
                     let seq = FLAT_STAGE_COUNTER.fetch_add(1, Ordering::Relaxed);
                     let stage_dir =
                         parent_dir.join(format!("{FLAT_STAGE_PREFIX}{}-{seq}", std::process::id()));
+                    #[cfg(any(target_os = "linux", windows))]
+                    let expected_completeness = if v2t.target.materialization
+                        == Materialization::CasBacked
+                        && v2t.fresh_object.is_none()
+                    {
+                        if let Some(hints) = v2t.warm_object_hints.as_ref() {
+                            hints.expected_file_count.zip(hints.expected_total_bytes)
+                        } else {
+                            store.object_completeness_expectations(&v2t.source_sri)
+                        }
+                    } else {
+                        None
+                    };
                     let materialize_res = (|| -> Result<(), LpmError> {
-                        crate::materialize::materialize_project_package_dir(
+                        let observed_tally = crate::materialize::materialize_project_package_dir(
                             &source_dir,
                             &stage_dir,
                             item.allow_hardlinks,
@@ -1908,6 +1921,24 @@ pub fn link_packages_flat_hoisted(
                             STORE_INTERNAL_MARKERS,
                             hints,
                         )?;
+                        #[cfg(any(target_os = "linux", windows))]
+                        if let (Some((expected_files, expected_bytes)), Some(observed)) =
+                            (expected_completeness, observed_tally)
+                            && !observed.matches_expected(expected_files, expected_bytes)
+                        {
+                            store.evict_damaged_object(&v2t.source_sri);
+                            return Err(LpmError::Store(format!(
+                                "store object for {}@{} is incomplete or damaged (expected {expected_files} files / {expected_bytes} bytes, found {} files{}); evicted from store — re-run install to re-download",
+                                v2t.target.name,
+                                v2t.target.version,
+                                observed.total_files(),
+                                observed
+                                    .total_bytes()
+                                    .map_or_else(String::new, |b| format!(" / {b} bytes")),
+                            )));
+                        }
+                        #[cfg(not(any(target_os = "linux", windows)))]
+                        let _ = observed_tally;
                         #[cfg(all(unix, not(target_os = "linux")))]
                         if item.needs_owner_writable {
                             lpm_store::v2::ensure_tree_regular_files_owner_writable(&stage_dir)?;

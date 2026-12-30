@@ -4,7 +4,6 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use lpm_common::LpmError;
-#[cfg(any(not(target_os = "linux"), test))]
 use lpm_common::is_symlink_or_junction;
 use lpm_extractor::{ExtractedDirStamp, ExtractedFileDigest, ExtractedFileStamp, ExtractedTree};
 use serde::{Deserialize, Serialize};
@@ -500,6 +499,25 @@ impl StreamedTreeBuilder {
     }
 }
 
+pub(crate) fn is_root_os_junk_relative_path(path: &Path) -> bool {
+    let mut comps = path.components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(name)), None)
+            if name
+                .to_str()
+                .is_some_and(|n| matches!(n, ".DS_Store" | "Thumbs.db" | "desktop.ini"))
+    )
+}
+
+pub(crate) struct ExtractedTreeIntegritiesWithBlake3 {
+    pub(crate) integrities: TreeIntegrities,
+    pub(crate) clone_preserved: Option<ClonePreservedDigests>,
+    pub(crate) tree_content_digest: Option<String>,
+    pub(crate) non_junk_files: u64,
+    pub(crate) non_junk_bytes: u64,
+}
+
 /// The integrities [`StreamedTreeBuilder::finish`] computes by walking the
 /// extracted tree, computed instead from what extraction recorded as it
 /// ended: each file's stamp and BLAKE3 digest, and each directory's stamp.
@@ -515,7 +533,8 @@ pub(crate) fn extracted_tree_integrities(
     tree: &ExtractedTree,
     with_clone_preserved: bool,
 ) -> Option<(TreeIntegrities, Option<ClonePreservedDigests>)> {
-    extracted_tree_integrities_with_source_content(tree, with_clone_preserved, None)
+    extracted_tree_integrities_with_source_content_and_blake3(tree, with_clone_preserved, None)
+        .map(|out| (out.integrities, out.clone_preserved))
 }
 
 #[cfg(unix)]
@@ -534,14 +553,14 @@ fn cmp_unix_relative_path_bytes(a: &Path, b: &Path) -> std::cmp::Ordering {
 /// Like [`extracted_tree_integrities`], but when `source_content_override` is
 /// `Some(source_object_integrity)` (under `ObjectIntegrityPolicy::Source`),
 /// skips the `EntryDigestV2` `content_root` SHA-256 and records the
-/// source-derived content identity directly; future `Tree` policy or `--deep`
-/// verification upgrades the baseline on demand via
-/// `source_object_lacks_tree_baseline`.
-pub(crate) fn extracted_tree_integrities_with_source_content(
+/// source-derived content identity directly, while also returning the inline
+/// `lpm-tree-content-blake3-v1` digest computed in the same sorted pass when
+/// per-file extraction digests are available.
+pub(crate) fn extracted_tree_integrities_with_source_content_and_blake3(
     tree: &ExtractedTree,
     with_clone_preserved: bool,
     source_content_override: Option<String>,
-) -> Option<(TreeIntegrities, Option<ClonePreservedDigests>)> {
+) -> Option<ExtractedTreeIntegritiesWithBlake3> {
     if source_content_override.is_none() && !tree.digests_computed {
         return None;
     }
@@ -587,12 +606,19 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
         h.update(b"lpm-tree-entry-digest-v2\0");
         h
     });
+    let mut blake3_content = tree.digests_computed.then(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(b"lpm-tree-content-blake3-v1\0");
+        h
+    });
     let mut metadata_hasher = if with_clone_preserved {
         TreeMetadataHasher::with_clone_preserved()
     } else {
         TreeMetadataHasher::new()
     };
     let mut stats = ObjectTreeStats::default();
+    let mut non_junk_files = 0u64;
+    let mut non_junk_bytes = 0u64;
     let mut relative = Vec::with_capacity(128);
     for (path, entry) in entries {
         let rel_bytes: &[u8] = {
@@ -648,6 +674,11 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
                 if let Some(root) = content_root.as_mut() {
                     hash_entry_digest_record(root, b"dir", rel_bytes, dir_mode, 0, None);
                 }
+                if let Some(b3) = blake3_content.as_mut() {
+                    b3.update(b"dir\0");
+                    b3.update(&(rel_bytes.len() as u64).to_le_bytes());
+                    b3.update(rel_bytes);
+                }
                 metadata_hasher.update_fields(
                     b"dir",
                     rel_bytes,
@@ -661,6 +692,10 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
             Entry::File(file, stamp) => {
                 stats.file_count = stats.file_count.saturating_add(1);
                 stats.unpacked_bytes = stats.unpacked_bytes.saturating_add(stamp.size);
+                if !is_root_os_junk_relative_path(path) {
+                    non_junk_files = non_junk_files.saturating_add(1);
+                    non_junk_bytes = non_junk_bytes.saturating_add(stamp.size);
+                }
                 #[cfg(unix)]
                 let (file_mode, file_ctime_ns) = (stamp.mode, i128::from(stamp.ctime_ns));
                 #[cfg(not(unix))]
@@ -674,6 +709,13 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
                         stamp.size,
                         Some(&file.blake3_digest),
                     );
+                }
+                if let Some(b3) = blake3_content.as_mut() {
+                    b3.update(b"file\0");
+                    b3.update(&(rel_bytes.len() as u64).to_le_bytes());
+                    b3.update(rel_bytes);
+                    b3.update(&file.size.to_le_bytes());
+                    b3.update(&file.blake3_digest);
                 }
                 metadata_hasher.update_fields(
                     b"file",
@@ -701,26 +743,32 @@ pub(crate) fn extracted_tree_integrities_with_source_content(
         ),
         (None, None) => unreachable!("content_root is initialized whenever override is None"),
     };
-    Some((
-        TreeIntegrities {
+    let tree_content_digest = blake3_content.map(|h| format!("blake3-{}", h.finalize().to_hex()));
+    Some(ExtractedTreeIntegritiesWithBlake3 {
+        integrities: TreeIntegrities {
             content,
             metadata: metadata.metadata,
             metadata_no_ctime: metadata.metadata_no_ctime,
             stats,
             content_schema,
         },
-        preserved,
-    ))
+        clone_preserved: preserved,
+        tree_content_digest,
+        non_junk_files,
+        non_junk_bytes,
+    })
 }
 
-/// Compute an in-memory structural SHA-256 digest and tree stats directly from
-/// the tar extraction ledger without touching any extracted files or
-/// directories on disk. Used with [`MetadataBasis::StructuralWindow`] under
-/// default `ObjectIntegrityPolicy::Source` private-staging extraction.
+/// Compute an in-memory structural SHA-256 digest, tree stats, optional
+/// inline BLAKE3 content digest, and non-OS-junk `(file_count, total_bytes)`
+/// directly from the tar extraction ledger in a single sorted pass without
+/// touching any extracted files or directories on disk. Used with
+/// [`MetadataBasis::StructuralWindow`] under default
+/// `ObjectIntegrityPolicy::Source` private-staging extraction.
 pub(crate) fn extracted_tree_structural_digest(
     tree: &ExtractedTree,
     use_read_only_hardlink_objects: bool,
-) -> Option<(String, ObjectTreeStats)> {
+) -> Option<(String, ObjectTreeStats, Option<String>, u64, u64)> {
     enum Entry<'a> {
         Directory,
         File(&'a ExtractedFileDigest),
@@ -752,7 +800,14 @@ pub(crate) fn extracted_tree_structural_digest(
 
     let mut hasher = Sha256::new();
     hasher.update(b"lpm-tree-structural-v1\0");
+    let mut blake3_content = tree.digests_computed.then(|| {
+        let mut h = blake3::Hasher::new();
+        h.update(b"lpm-tree-content-blake3-v1\0");
+        h
+    });
     let mut stats = ObjectTreeStats::default();
+    let mut non_junk_files = 0u64;
+    let mut non_junk_bytes = 0u64;
     let mut relative = Vec::with_capacity(128);
     #[cfg(unix)]
     let readonly_flag = u8::from(use_read_only_hardlink_objects);
@@ -809,10 +864,19 @@ pub(crate) fn extracted_tree_structural_digest(
                 hasher.update(b"dir\0");
                 hasher.update((rel_bytes.len() as u64).to_le_bytes());
                 hasher.update(rel_bytes);
+                if let Some(b3) = blake3_content.as_mut() {
+                    b3.update(b"dir\0");
+                    b3.update(&(rel_bytes.len() as u64).to_le_bytes());
+                    b3.update(rel_bytes);
+                }
             }
             Entry::File(file) => {
                 stats.file_count = stats.file_count.saturating_add(1);
                 stats.unpacked_bytes = stats.unpacked_bytes.saturating_add(file.size);
+                if !is_root_os_junk_relative_path(path) {
+                    non_junk_files = non_junk_files.saturating_add(1);
+                    non_junk_bytes = non_junk_bytes.saturating_add(file.size);
+                }
                 #[cfg(unix)]
                 let flags = [readonly_flag, file.exec_bits & 0o111];
                 #[cfg(not(unix))]
@@ -822,11 +886,597 @@ pub(crate) fn extracted_tree_structural_digest(
                 hasher.update(rel_bytes);
                 hasher.update(file.size.to_le_bytes());
                 hasher.update(flags);
+                if let Some(b3) = blake3_content.as_mut() {
+                    b3.update(b"file\0");
+                    b3.update(&(rel_bytes.len() as u64).to_le_bytes());
+                    b3.update(rel_bytes);
+                    b3.update(&file.size.to_le_bytes());
+                    b3.update(&file.blake3_digest);
+                }
             }
         }
     }
 
-    Some((format!("sha256-{}", hex::encode(hasher.finalize())), stats))
+    let tree_content_digest = blake3_content.map(|h| format!("blake3-{}", h.finalize().to_hex()));
+    Some((
+        format!("sha256-{}", hex::encode(hasher.finalize())),
+        stats,
+        tree_content_digest,
+        non_junk_files,
+        non_junk_bytes,
+    ))
+}
+
+pub(crate) fn valid_blake3_tree_digest(digest: &str) -> bool {
+    let Some(hex_part) = digest.strip_prefix("blake3-") else {
+        return false;
+    };
+    hex_part.len() == 64
+        && hex_part
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Compute a content-only BLAKE3 digest plus `(file_count, total_bytes)`
+/// directly from an extracted tree's in-memory per-file BLAKE3 digests,
+/// independent of filesystem timestamps and permission bits.
+pub(crate) fn extracted_tree_blake3_content_digest(
+    tree: &ExtractedTree,
+) -> Option<(String, u64, u64)> {
+    if !tree.digests_computed {
+        return None;
+    }
+    enum Entry<'a> {
+        Directory,
+        File(&'a ExtractedFileDigest),
+    }
+
+    let dir_count_hint = tree
+        .directories
+        .as_ref()
+        .map_or(tree.directory_paths.len(), Vec::len);
+    let mut entries: Vec<(&Path, Entry<'_>)> =
+        Vec::with_capacity(tree.files.len() + dir_count_hint);
+    if let Some(directories) = tree.directories.as_deref() {
+        for directory in directories {
+            if !starts_with_object_metadata_name(&directory.relative_path) {
+                entries.push((&directory.relative_path, Entry::Directory));
+            }
+        }
+    } else {
+        for directory in &tree.directory_paths {
+            if !starts_with_object_metadata_name(directory) {
+                entries.push((directory.as_path(), Entry::Directory));
+            }
+        }
+    }
+    for file in &tree.files {
+        if starts_with_object_metadata_name(&file.relative_path) {
+            if file.relative_path.components().nth(1).is_some() {
+                return None;
+            }
+            continue;
+        }
+        entries.push((&file.relative_path, Entry::File(file)));
+    }
+    #[cfg(unix)]
+    entries.sort_unstable_by(|(a, _), (b, _)| cmp_unix_relative_path_bytes(a, b));
+    #[cfg(not(unix))]
+    entries.sort_unstable_by_key(|(path, _)| *path);
+    if entries.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return None;
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lpm-tree-content-blake3-v1\0");
+    let mut file_count = 0u64;
+    let mut total_bytes = 0u64;
+    let mut relative = Vec::with_capacity(128);
+
+    for (path, entry) in entries {
+        let rel_bytes: &[u8] = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+                let raw = path.as_os_str().as_bytes();
+                let already_canonical = !raw.is_empty()
+                    && raw[0] != b'/'
+                    && raw[raw.len() - 1] != b'/'
+                    && !raw.windows(2).any(|w| w == b"//")
+                    && !raw
+                        .split(|&b| b == b'/')
+                        .any(|seg| seg == b"." || seg == b"..");
+                if already_canonical {
+                    raw
+                } else {
+                    relative.clear();
+                    for component in path.components() {
+                        let std::path::Component::Normal(name) = component else {
+                            return None;
+                        };
+                        if !relative.is_empty() {
+                            relative.push(b'/');
+                        }
+                        push_os_str_bytes(&mut relative, name);
+                    }
+                    &relative
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                relative.clear();
+                for component in path.components() {
+                    let std::path::Component::Normal(name) = component else {
+                        return None;
+                    };
+                    if !relative.is_empty() {
+                        relative.push(b'/');
+                    }
+                    push_os_str_bytes(&mut relative, name);
+                }
+                &relative
+            }
+        };
+        match entry {
+            Entry::Directory => {
+                hasher.update(b"dir\0");
+                hasher.update(&(rel_bytes.len() as u64).to_le_bytes());
+                hasher.update(rel_bytes);
+            }
+            Entry::File(file) => {
+                if !is_root_os_junk_relative_path(path) {
+                    file_count = file_count.saturating_add(1);
+                    total_bytes = total_bytes.saturating_add(file.size);
+                }
+                hasher.update(b"file\0");
+                hasher.update(&(rel_bytes.len() as u64).to_le_bytes());
+                hasher.update(rel_bytes);
+                hasher.update(&file.size.to_le_bytes());
+                hasher.update(&file.blake3_digest);
+            }
+        }
+    }
+
+    Some((
+        format!("blake3-{}", hasher.finalize().to_hex()),
+        file_count,
+        total_bytes,
+    ))
+}
+
+/// Walk an extracted object directory on disk and compute its content-only
+/// `lpm-tree-content-blake3-v1` digest plus `(file_count, total_bytes)`.
+/// Rejects symlinks, special files, world-writable directories/files, and
+/// setuid/setgid files while ignoring timestamps and ordinary read/write
+/// permission differences (except when `require_readonly_files` is set, in
+/// which case hardlink-shared read-only immutability is enforced).
+pub(crate) fn compute_object_tree_blake3_content_digest(
+    dir: &Path,
+    ignore_os_junk: bool,
+    require_readonly_files: bool,
+) -> Result<(String, u64, u64), LpmError> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"lpm-tree-content-blake3-v1\0");
+    let mut file_count = 0u64;
+    let mut total_bytes = 0u64;
+    let mut relative = Vec::with_capacity(128);
+    let mut bulk_buffer = if cfg!(target_os = "macos") {
+        vec![0; 64 * 1024]
+    } else {
+        Vec::new()
+    };
+    let mut io_buffer = vec![0u8; 64 * 1024];
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let root_fd = has_persistent_root_fd_headroom()
+        .then(|| open_root_dir_fd(dir).ok())
+        .flatten();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let root_identity =
+        dir_identity_before_walk(dir, root_fd.as_ref().map(std::os::fd::AsFd::as_fd));
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn open_regular_file_at(
+        dir_fd: std::os::fd::RawFd,
+        name: &OsStr,
+        display_path: &Path,
+    ) -> Result<std::fs::File, LpmError> {
+        use std::ffi::CString;
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+
+        let c_name = CString::new(name.as_bytes()).map_err(|_| {
+            LpmError::Store(format!(
+                "failed to open store object file {}: filename contains NUL",
+                display_path.display()
+            ))
+        })?;
+        // SAFETY: `dir_fd` is a valid confined open directory descriptor and `c_name` is NUL-terminated.
+        // `O_NONBLOCK` prevents blocking if a regular file was concurrently replaced with a FIFO.
+        let fd = unsafe {
+            libc::openat(
+                dir_fd,
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(LpmError::Store(format!(
+                "failed to open store object file {}: {error}",
+                display_path.display()
+            )));
+        }
+        // SAFETY: `fd` is a newly opened descriptor owned exclusively here.
+        Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn walk_dir(
+        root: &Path,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] root_fd: Option<
+            std::os::fd::BorrowedFd<'_>,
+        >,
+        dir: &Path,
+        relative: &mut Vec<u8>,
+        hasher: &mut blake3::Hasher,
+        file_count: &mut u64,
+        total_bytes: &mut u64,
+        ignore_os_junk: bool,
+        require_readonly_files: bool,
+        bulk_buffer: &mut Vec<u8>,
+        io_buffer: &mut [u8],
+    ) -> Result<(), LpmError> {
+        let entries = read_object_tree_entries_for_walk(
+            root,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            root_fd,
+            dir,
+            bulk_buffer,
+        )?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut dir_fd: Option<std::os::fd::OwnedFd> = None;
+        let mut path = dir.to_path_buf();
+        for entry in entries {
+            let is_root_os_junk = dir == root
+                && entry.kind == ObjectTreeEntryKind::File
+                && entry
+                    .name
+                    .to_str()
+                    .is_some_and(|name| matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini"));
+            if ignore_os_junk && is_root_os_junk {
+                continue;
+            }
+            let relative_len = relative.len();
+            if relative_len != 0 {
+                relative.push(b'/');
+            }
+            push_os_str_bytes(relative, &entry.name);
+            match entry.kind {
+                ObjectTreeEntryKind::Directory => {
+                    #[cfg(unix)]
+                    if (entry.mode & 0o002) != 0 {
+                        return Err(LpmError::Store(format!(
+                            "world-writable directory inside store object: {}",
+                            dir.join(&entry.name).display()
+                        )));
+                    }
+                    // Release this directory's fd before descending so deep trees
+                    // never accumulate open directory descriptors on the stack.
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    {
+                        dir_fd = None;
+                    }
+                    hasher.update(b"dir\0");
+                    hasher.update(&(relative.len() as u64).to_le_bytes());
+                    hasher.update(relative.as_slice());
+                    path.push(&entry.name);
+                    walk_dir(
+                        root,
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        root_fd,
+                        &path,
+                        relative,
+                        hasher,
+                        file_count,
+                        total_bytes,
+                        false,
+                        require_readonly_files,
+                        bulk_buffer,
+                        io_buffer,
+                    )?;
+                    path.pop();
+                }
+                ObjectTreeEntryKind::File => {
+                    path.push(&entry.name);
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let mut file = {
+                        use std::os::fd::AsRawFd;
+                        let fd_ref = match dir_fd.as_ref() {
+                            Some(fd) => fd,
+                            None => dir_fd.insert(open_dir_confined_fd(root, root_fd, dir)?),
+                        };
+                        open_regular_file_at(fd_ref.as_raw_fd(), &entry.name, &path)?
+                    };
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    let mut file = lpm_common::open_nofollow(&path).map_err(|error| {
+                        LpmError::Store(format!(
+                            "failed to open store object file {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                    let meta = file.metadata().map_err(|error| {
+                        LpmError::Store(format!(
+                            "failed to inspect store object file {}: {error}",
+                            path.display()
+                        ))
+                    })?;
+                    if !meta.is_file() || is_symlink_or_junction(&meta) {
+                        return Err(LpmError::Store(format!(
+                            "non-regular file inside store object: {}",
+                            path.display()
+                        )));
+                    }
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt as _;
+                        let mode = meta.permissions().mode();
+                        if (mode & 0o002) != 0 {
+                            return Err(LpmError::Store(format!(
+                                "world-writable file inside store object: {}",
+                                path.display()
+                            )));
+                        }
+                        if (mode & 0o6000) != 0 {
+                            return Err(LpmError::Store(format!(
+                                "setuid/setgid file inside store object: {}",
+                                path.display()
+                            )));
+                        }
+                        if require_readonly_files && (mode & 0o222) != 0 {
+                            return Err(LpmError::Store(format!(
+                                "read-only store object file became writable (mode {:04o}): {}",
+                                mode & 0o7777,
+                                path.display()
+                            )));
+                        }
+                    }
+                    #[cfg(windows)]
+                    if require_readonly_files
+                        && lpm_common::windows_file_is_writable_nofollow(&path)
+                    {
+                        return Err(LpmError::Store(format!(
+                            "read-only store object file became writable: {}",
+                            path.display()
+                        )));
+                    }
+                    #[cfg(not(any(unix, windows)))]
+                    let _ = require_readonly_files;
+                    let mut file_hasher = blake3::Hasher::new();
+                    let mut read_total = 0u64;
+                    loop {
+                        let n = std::io::Read::read(&mut file, io_buffer).map_err(|error| {
+                            LpmError::Store(format!(
+                                "failed to read store object file {}: {error}",
+                                path.display()
+                            ))
+                        })?;
+                        if n == 0 {
+                            break;
+                        }
+                        read_total = read_total.saturating_add(n as u64);
+                        file_hasher.update(&io_buffer[..n]);
+                    }
+                    if !is_root_os_junk {
+                        *file_count = file_count.saturating_add(1);
+                        *total_bytes = total_bytes.saturating_add(read_total);
+                    }
+                    hasher.update(b"file\0");
+                    hasher.update(&(relative.len() as u64).to_le_bytes());
+                    hasher.update(relative.as_slice());
+                    hasher.update(&read_total.to_le_bytes());
+                    hasher.update(file_hasher.finalize().as_bytes());
+                    path.pop();
+                }
+                ObjectTreeEntryKind::Symlink | ObjectTreeEntryKind::Unsupported => {
+                    return Err(LpmError::Store(format!(
+                        "unsupported or symlink entry inside store object: {}",
+                        dir.join(&entry.name).display()
+                    )));
+                }
+            }
+            relative.truncate(relative_len);
+        }
+        Ok(())
+    }
+
+    walk_dir(
+        dir,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        root_fd.as_ref().map(std::os::fd::AsFd::as_fd),
+        dir,
+        &mut relative,
+        &mut hasher,
+        &mut file_count,
+        &mut total_bytes,
+        ignore_os_junk,
+        require_readonly_files,
+        &mut bulk_buffer,
+        &mut io_buffer,
+    )?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    verify_root_identity_after_walk(dir, root_identity)?;
+    Ok((
+        format!("blake3-{}", hasher.finalize().to_hex()),
+        file_count,
+        total_bytes,
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StructuralCompleteness {
+    Complete,
+    Incomplete {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        walked_root_identity: (u64, u64),
+    },
+    ConcurrentlySwapped,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn root_dir_identity_matches(root: &Path, expected: (u64, u64)) -> bool {
+    verify_root_identity_after_walk(root, Some(expected)).is_ok()
+}
+
+/// Fast metadata-only completeness check for an extracted object directory:
+/// verifies no symlinks/special files exist and that non-OS-junk regular file
+/// count and total byte length match the recorded extraction expectations.
+/// Returns `Ok(StructuralCompleteness::ConcurrentlySwapped)` if the tree root
+/// is missing before the walk or concurrently replaced/removed during the walk
+/// so callers never abort parallel installs or evict a freshly published
+/// valid object.
+pub(crate) fn verify_object_structural_completeness(
+    dir: &Path,
+    expected_file_count: u64,
+    expected_total_bytes: u64,
+) -> Result<StructuralCompleteness, LpmError> {
+    verify_object_structural_completeness_with_hook(
+        dir,
+        expected_file_count,
+        expected_total_bytes,
+        || {},
+    )
+}
+
+fn verify_object_structural_completeness_with_hook(
+    dir: &Path,
+    expected_file_count: u64,
+    expected_total_bytes: u64,
+    after_root_captured: impl FnOnce(),
+) -> Result<StructuralCompleteness, LpmError> {
+    let mut bulk_buffer = if cfg!(target_os = "macos") {
+        vec![0; 64 * 1024]
+    } else {
+        Vec::new()
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let root_fd = has_persistent_root_fd_headroom()
+        .then(|| open_root_dir_fd(dir).ok())
+        .flatten();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let Some(root_identity) =
+        dir_identity_before_walk(dir, root_fd.as_ref().map(std::os::fd::AsFd::as_fd))
+    else {
+        return Ok(StructuralCompleteness::ConcurrentlySwapped);
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(StructuralCompleteness::ConcurrentlySwapped);
+        }
+        Ok(_) => return Ok(StructuralCompleteness::Incomplete {}),
+        Err(error) => {
+            return Err(LpmError::Store(format!(
+                "failed to inspect virtual-store object directory at {}: {error}",
+                dir.display()
+            )));
+        }
+    }
+    after_root_captured();
+
+    #[derive(Default)]
+    struct Counts {
+        non_junk_files: u64,
+        non_junk_bytes: u64,
+    }
+
+    fn walk(
+        root: &Path,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] root_fd: Option<
+            std::os::fd::BorrowedFd<'_>,
+        >,
+        dir: &Path,
+        counts: &mut Counts,
+        bulk_buffer: &mut Vec<u8>,
+    ) -> Result<bool, LpmError> {
+        let entries = read_object_tree_entries_for_walk(
+            root,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            root_fd,
+            dir,
+            bulk_buffer,
+        )?;
+        let mut path = dir.to_path_buf();
+        for entry in entries {
+            if dir == root
+                && entry.kind == ObjectTreeEntryKind::File
+                && entry
+                    .name
+                    .to_str()
+                    .is_some_and(|name| matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini"))
+            {
+                continue;
+            }
+            match entry.kind {
+                ObjectTreeEntryKind::Directory => {
+                    path.push(&entry.name);
+                    let ok = walk(
+                        root,
+                        #[cfg(any(target_os = "linux", target_os = "macos"))]
+                        root_fd,
+                        &path,
+                        counts,
+                        bulk_buffer,
+                    )?;
+                    path.pop();
+                    if !ok {
+                        return Ok(false);
+                    }
+                }
+                ObjectTreeEntryKind::File => {
+                    counts.non_junk_files = counts.non_junk_files.saturating_add(1);
+                    counts.non_junk_bytes = counts.non_junk_bytes.saturating_add(entry.len);
+                }
+                ObjectTreeEntryKind::Symlink | ObjectTreeEntryKind::Unsupported => {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    let mut counts = Counts::default();
+    let walk_res = walk(
+        dir,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        root_fd.as_ref().map(std::os::fd::AsFd::as_fd),
+        dir,
+        &mut counts,
+        &mut bulk_buffer,
+    );
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if verify_root_identity_after_walk(dir, Some(root_identity)).is_err() {
+        return Ok(StructuralCompleteness::ConcurrentlySwapped);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    if walk_res.is_err()
+        && std::fs::symlink_metadata(dir)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(StructuralCompleteness::ConcurrentlySwapped);
+    }
+    let clean = walk_res?;
+    if clean
+        && counts.non_junk_files == expected_file_count
+        && counts.non_junk_bytes == expected_total_bytes
+    {
+        Ok(StructuralCompleteness::Complete)
+    } else {
+        Ok(StructuralCompleteness::Incomplete {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            walked_root_identity: root_identity,
+        })
+    }
 }
 
 /// Walk an extracted object tree on disk and verify that:
@@ -3364,5 +4014,48 @@ mod tests {
             cmp_unix_relative_path_bytes(Path::new("a/./b.js"), Path::new("a/b.js")),
             std::cmp::Ordering::Equal
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn verify_object_structural_completeness_returns_concurrently_swapped_on_root_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let obj = dir.path().join("obj");
+        let replacement = dir.path().join("replacement");
+        std::fs::create_dir_all(&obj).unwrap();
+        std::fs::write(obj.join("package.json"), b"{}").unwrap();
+        std::fs::create_dir_all(&replacement).unwrap();
+        std::fs::write(replacement.join("package.json"), b"{}").unwrap();
+        std::fs::write(replacement.join("index.js"), b"module.exports = 1;\n").unwrap();
+
+        let status = verify_object_structural_completeness_with_hook(&obj, 2, 22, || {
+            let aside = dir.path().join("aside");
+            std::fs::rename(&obj, &aside).unwrap();
+            std::fs::rename(&replacement, &obj).unwrap();
+        })
+        .expect("concurrent root replacement must not return an error");
+        assert_eq!(status, StructuralCompleteness::ConcurrentlySwapped);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn verify_object_structural_completeness_returns_concurrently_swapped_when_root_vanishes_mid_walk()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("already-gone");
+        let missing_status = verify_object_structural_completeness(&missing, 1, 2)
+            .expect("missing root before walk must return ConcurrentlySwapped");
+        assert_eq!(missing_status, StructuralCompleteness::ConcurrentlySwapped);
+
+        let obj = dir.path().join("vanishing-obj");
+        std::fs::create_dir_all(obj.join("lib")).unwrap();
+        std::fs::write(obj.join("package.json"), b"{}").unwrap();
+        std::fs::write(obj.join("lib/main.js"), b"export const x = 1;\n").unwrap();
+
+        let vanished_status = verify_object_structural_completeness_with_hook(&obj, 2, 22, || {
+            std::fs::remove_dir_all(&obj).unwrap();
+        })
+        .expect("mid-walk root removal causing ENOENT must return ConcurrentlySwapped, not Err");
+        assert_eq!(vanished_status, StructuralCompleteness::ConcurrentlySwapped);
     }
 }

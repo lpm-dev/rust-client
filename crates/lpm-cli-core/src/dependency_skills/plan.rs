@@ -620,7 +620,7 @@ fn plan(
     let found = if is_lpm_project {
         let lpm_root = lpm_common::LpmRoot::from_env()?;
         let lock = lpm_root.store_lock();
-        lpm_common::with_shared_lock(lock, || build(Some(&lpm_root)))?
+        lpm_common::with_shared_lock_readonly_fallback(lock, || build(Some(&lpm_root)))?
     } else {
         build(None)?
     };

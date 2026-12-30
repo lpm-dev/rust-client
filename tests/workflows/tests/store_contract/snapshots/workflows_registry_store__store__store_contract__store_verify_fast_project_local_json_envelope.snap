@@ -1,0 +1,34 @@
+---
+source: tests/workflows/tests/harnesses/../store_contract/mod.rs
+expression: fast_report
+---
+{
+  "success": true,
+  "check_kind": "presence",
+  "legacy_check_kind": "presence",
+  "bytes_integrity_recomputed": false,
+  "entries_verified": 1,
+  "verified": 1,
+  "unique_coords": 1,
+  "duplicated_entries": 0,
+  "corrupted": 0,
+  "issues": [],
+  "cas": {
+    "check_kind": "metadata",
+    "sources": 0,
+    "trees": 0,
+    "blobs": 0,
+    "blobs_rehashed": 0,
+    "materialized": 0,
+    "orphaned_sources": 0,
+    "orphaned_trees": 0,
+    "orphaned_blobs": 0,
+    "orphaned_materialized": 0,
+    "blob_integrity_recomputed": false
+  },
+  "v2_objects": {
+    "checked": 1,
+    "content_rehashed": 0,
+    "metadata_only": 0
+  }
+}

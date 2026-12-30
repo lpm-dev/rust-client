@@ -2224,7 +2224,7 @@ async fn run_install_pipeline(
         command_report: expectations.firewall_bypass_report.as_deref(),
         json_output,
     };
-    let install = lpm_common::with_shared_lock_async(
+    let install = lpm_common::with_shared_lock_async_readonly_fallback(
         store_lock_path,
         assert_send_install_future(run_with_options_under_store_lock(
             client,

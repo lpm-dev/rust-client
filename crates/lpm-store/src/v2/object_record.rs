@@ -84,6 +84,57 @@ pub(crate) struct ObjectRecord {
     /// identity without re-opening `package.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manifest_name: Option<String>,
+    /// Content-only BLAKE3 digest of all extracted directories and regular
+    /// files (relative paths, byte sizes, and file contents — independent of
+    /// timestamps and permission bits). Computed inline during extraction while
+    /// bytes are in memory so `lpm store verify --deep` can verify actual file
+    /// contents without false corruption on metadata-only changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tree_content_digest: Option<String>,
+    /// Total regular package file count recorded at extraction (excluding
+    /// internal store metadata sidecars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_file_count: Option<u64>,
+    /// Total unpacked byte length of regular package files recorded at
+    /// extraction (excluding internal store metadata sidecars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expected_total_bytes: Option<u64>,
+    /// Root `object_dir` mtime (Unix nanos) captured right before publish, used
+    /// as an O(1) drift signal for restored or externally modified objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) object_dir_mtime_nanos: Option<i128>,
+    /// Root `object_dir` ctime (Unix nanos). Left unset on initial pre-rename
+    /// cold publication (since `rename(2)` bumps directory `st_ctime`, and cold
+    /// publication avoids a second record write by anchoring `object_dir_ino`,
+    /// `object_dir_nlink`, `object_dir_mtime_nanos`, `package_json_ino`, and
+    /// `package_json_mtime_nanos`). Populated on post-rename verification and
+    /// self-heal (`force_reverify`, `PendingTimestampRefresh`, and
+    /// `.lpm-security.json` backfill). Unlike `package.json` `st_ctime`,
+    /// `object_dir` `st_ctime` is untouched by hardlinking/unlinking child
+    /// package files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) object_dir_ctime_nanos: Option<i128>,
+    /// Root `object_dir` inode number (Unix). Preserved across same-filesystem
+    /// publish `rename(2)` and untouched by child hardlinks, while changing
+    /// when a cache archive is restored into a new directory (note: bind mounts
+    /// across host/container namespaces may also report distinct inodes, which
+    /// triggers a one-time completeness check and self-heal on writable stores).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) object_dir_ino: Option<u64>,
+    /// Root `object_dir` link count (Unix). Preserved across publish `rename(2)`
+    /// and untouched by child hardlinks, while changing when subdirectories
+    /// (and on APFS, root entries) are removed even if `mtime` is forged back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) object_dir_nlink: Option<u64>,
+    /// Root `package.json` inode number (Unix). Preserved across publish
+    /// `rename(2)` and child hardlink/unlink, while changing on archive restore
+    /// or replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) package_json_ino: Option<u64>,
+    /// Root `package.json` mtime (Unix nanos). Preserved across publish
+    /// `rename(2)` and child hardlink/unlink, while changing on overwrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) package_json_mtime_nanos: Option<i128>,
 }
 
 const ADOPTED_LINK_PATH_MAX_BYTES: usize = 1024;
@@ -240,7 +291,41 @@ impl ObjectRecord {
             no_optional_peers: false,
             no_lifecycle_scripts: false,
             manifest_name: None,
+            tree_content_digest: None,
+            expected_file_count: None,
+            expected_total_bytes: None,
+            object_dir_mtime_nanos: None,
+            object_dir_ctime_nanos: None,
+            object_dir_ino: None,
+            object_dir_nlink: None,
+            package_json_ino: None,
+            package_json_mtime_nanos: None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_content_expectations(
+        mut self,
+        tree_content_digest: Option<String>,
+        expected_file_count: Option<u64>,
+        expected_total_bytes: Option<u64>,
+        object_dir_mtime_nanos: Option<i128>,
+        object_dir_ctime_nanos: Option<i128>,
+        object_dir_ino: Option<u64>,
+        object_dir_nlink: Option<u64>,
+        package_json_ino: Option<u64>,
+        package_json_mtime_nanos: Option<i128>,
+    ) -> Self {
+        self.tree_content_digest = tree_content_digest;
+        self.expected_file_count = expected_file_count;
+        self.expected_total_bytes = expected_total_bytes;
+        self.object_dir_mtime_nanos = object_dir_mtime_nanos;
+        self.object_dir_ctime_nanos = object_dir_ctime_nanos;
+        self.object_dir_ino = object_dir_ino;
+        self.object_dir_nlink = object_dir_nlink;
+        self.package_json_ino = package_json_ino;
+        self.package_json_mtime_nanos = package_json_mtime_nanos;
+        self
     }
 
     pub(crate) fn with_materialization_flags(
@@ -290,6 +375,10 @@ impl ObjectRecord {
                             .bytes()
                             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
                 })
+            && self
+                .tree_content_digest
+                .as_deref()
+                .is_none_or(super::tree_hash::valid_blake3_tree_digest)
     }
 
     /// Whether both records name the same source, policy identity and tree
@@ -756,36 +845,102 @@ pub(crate) struct PendingManifestNameBackfill {
     pub(crate) manifest_name: String,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct PendingTimestampRefresh {
+    pub(crate) expected_record: ObjectRecord,
+    pub(crate) object_dir_mtime_nanos: Option<i128>,
+    pub(crate) object_dir_ctime_nanos: Option<i128>,
+    pub(crate) object_dir_ino: Option<u64>,
+    pub(crate) object_dir_nlink: Option<u64>,
+    pub(crate) package_json_ino: Option<u64>,
+    pub(crate) package_json_mtime_nanos: Option<i128>,
+}
+
+/// Caller must hold both `object_move_lock(sri)` exclusively and the
+/// cross-process `adopt-<sri>.lock` exclusively. Re-reads the sidecar under
+/// those locks, skips read-only record directories without `chmod`ing them,
+/// and replaces only when `object_dir` is still a real directory and the
+/// on-disk record matches `expected_record` verbatim.
+pub(crate) fn refresh_timestamps_if_unchanged(
+    object_dir: &Path,
+    pending: &PendingTimestampRefresh,
+) {
+    if pending.expected_record.adopted_link_pkg_dir.is_some()
+        || !super::integrity::is_real_directory(object_dir)
+    {
+        return;
+    }
+    #[cfg(unix)]
+    if let Ok(record_path) = object_record_path(object_dir)
+        && let Some(meta_dir) = record_path.parent()
+        && let Ok(meta) = std::fs::symlink_metadata(meta_dir)
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        if (meta.permissions().mode() & 0o200) == 0 {
+            return;
+        }
+    }
+    let Some(mut current) = read_object_record(object_dir) else {
+        return;
+    };
+    if current != pending.expected_record || current.adopted_link_pkg_dir.is_some() {
+        return;
+    }
+    if let Some(m) = pending.object_dir_mtime_nanos {
+        current.object_dir_mtime_nanos = Some(m);
+    }
+    if let Some(c) = pending.object_dir_ctime_nanos {
+        current.object_dir_ctime_nanos = Some(c);
+    }
+    if let Some(i) = pending.object_dir_ino {
+        current.object_dir_ino = Some(i);
+    }
+    if let Some(n) = pending.object_dir_nlink {
+        current.object_dir_nlink = Some(n);
+    }
+    if let Some(i) = pending.package_json_ino {
+        current.package_json_ino = Some(i);
+    }
+    if let Some(m) = pending.package_json_mtime_nanos {
+        current.package_json_mtime_nanos = Some(m);
+    }
+    if current == pending.expected_record || !current.is_valid() {
+        return;
+    }
+    let _ = replace_object_record(object_dir, &current);
+}
+
 /// Caller must hold both `object_move_lock(sri)` exclusively and the
 /// cross-process `adopt-<sri>.lock` exclusively. Re-reads the sidecar under
 /// those locks and writes only when the canonical `object_dir` is still a real
 /// directory and the record on disk matches `expected_record` verbatim.
+/// Returns `true` iff the updated record was persisted.
 pub(crate) fn backfill_manifest_name_if_unchanged(
     object_dir: &Path,
     expected_record: &ObjectRecord,
     manifest_name: &str,
-) {
+) -> bool {
     if expected_record.manifest_name.is_some()
         || expected_record.adopted_link_pkg_dir.is_some()
         || manifest_name.is_empty()
         || !super::integrity::is_real_directory(object_dir)
     {
-        return;
+        return false;
     }
     let Some(current) = read_object_record(object_dir) else {
-        return;
+        return false;
     };
     if current != *expected_record
         || current.adopted_link_pkg_dir.is_some()
         || current.manifest_name.is_some()
     {
-        return;
+        return false;
     }
     let updated = current.with_manifest_name(Some(manifest_name.to_string()));
     if !updated.is_valid() {
-        return;
+        return false;
     }
-    let _ = replace_object_record(object_dir, &updated);
+    replace_object_record(object_dir, &updated).is_ok()
 }
 
 /// Return `record.manifest_name` when present, or read `object_dir/package.json`

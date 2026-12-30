@@ -1221,6 +1221,8 @@ pub(super) fn populate_project_link_entry(
         warm_source: bool,
         clean_package_root: bool,
         allow_hardlinks: bool,
+        #[cfg(any(target_os = "linux", windows))]
+        expected_completeness: Option<(u64, u64)>,
         materialize_hints: crate::materialize::ProjectMaterializeHints,
     }
     let prepared_mat = if v2t.target.materialization != Materialization::LinkedDirectory {
@@ -1371,11 +1373,24 @@ pub(super) fn populate_project_link_entry(
                 .then_some(ready_state.windows_refs_support)
                 .flatten(),
         };
+        #[cfg(any(target_os = "linux", windows))]
+        let expected_completeness = if v2t.target.materialization == Materialization::CasBacked
+            && !fresh_published_by_this_process
+        {
+            match (warm_hints_trustworthy, v2t.warm_object_hints.as_ref()) {
+                (true, Some(hints)) => hints.expected_file_count.zip(hints.expected_total_bytes),
+                _ => store.object_completeness_expectations(&v2t.source_sri),
+            }
+        } else {
+            None
+        };
         Some(PreparedMaterialization {
             source_dir,
             warm_source,
             clean_package_root,
             allow_hardlinks,
+            #[cfg(any(target_os = "linux", windows))]
+            expected_completeness,
             materialize_hints,
         })
     } else {
@@ -1457,7 +1472,7 @@ pub(super) fn populate_project_link_entry(
                 }
             }
         } else {
-            crate::materialize::materialize_project_package_dir(
+            let observed_tally = crate::materialize::materialize_project_package_dir(
                 &prepared.source_dir,
                 &staging_pkg_dir,
                 prepared.allow_hardlinks,
@@ -1465,6 +1480,24 @@ pub(super) fn populate_project_link_entry(
                 STORE_INTERNAL_MARKERS,
                 prepared.materialize_hints,
             )?;
+            #[cfg(any(target_os = "linux", windows))]
+            if let (Some((expected_files, expected_bytes)), Some(observed)) =
+                (prepared.expected_completeness, observed_tally)
+                && !observed.matches_expected(expected_files, expected_bytes)
+            {
+                store.evict_damaged_object(&v2t.source_sri);
+                return Err(LpmError::Store(format!(
+                    "store object for {}@{} is incomplete or damaged (expected {expected_files} files / {expected_bytes} bytes, found {} files{}); evicted from store — re-run install to re-download",
+                    v2t.target.name,
+                    v2t.target.version,
+                    observed.total_files(),
+                    observed
+                        .total_bytes()
+                        .map_or_else(String::new, |b| format!(" / {b} bytes")),
+                )));
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            let _ = observed_tally;
         }
 
         let post_stage_used = post_stage.is_some();

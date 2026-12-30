@@ -820,7 +820,7 @@ impl Drop for HeldLock {
 /// released once they've successfully acquired data-shared, so new
 /// writers can immediately raise their gate and queue.
 pub struct SharedLockHandle {
-    _data: HeldLock,
+    _data: Option<HeldLock>,
 }
 
 /// RAII handle for a single-file shared advisory lock.
@@ -1207,7 +1207,7 @@ fn try_acquire_shared_from_source(
         return Ok(None);
     }
     let handle = SharedLockHandle {
-        _data: HeldLock::new(data),
+        _data: Some(HeldLock::new(data)),
     };
     drop(intent);
     Ok(Some(handle))
@@ -1282,7 +1282,7 @@ fn acquire_shared_from_source(
         Some(&mut on_first_contention),
     )?;
     let handle = SharedLockHandle {
-        _data: HeldLock::new(data_rw),
+        _data: Some(HeldLock::new(data_rw)),
     };
 
     // Drop gate so new writers can raise it immediately.
@@ -1359,11 +1359,262 @@ fn acquire_exclusive_from_source(
     })
 }
 
+/// Whether a shared lock acquisition failure on `data_path` may safely degrade
+/// for **store read** operations:
+/// - only when opening failed with `PermissionDenied` or `ReadOnlyFilesystem`
+/// - only when the parent directory already exists as a real non-symlink dir
+///   that is genuinely read-only to this caller:
+///   - on Unix: never world-writable (`(mode & 0o002) != 0`), and either on a
+///     read-only filesystem (`EROFS`), or not group-writable (`(mode & 0o020) == 0`)
+///     and either non-writable (`(mode & 0o222) == 0`) owned by the current user
+///     or root, or root-owned while the caller is non-root. Never accepts a
+///     writable directory owned by another ordinary non-root UID.
+///   - on Windows/non-Unix: only `ReadOnlyFilesystem` (NTFS ignores
+///     `FILE_ATTRIBUTE_READONLY` on directories for file creation).
+/// - never when any existing lock file component is a symlink or non-regular file.
+///
+/// Exclusive locks and non-store shared locks never use this fallback.
+fn is_readonly_shared_lock_fallback_safe(data_path: &Path, err: &LpmError) -> bool {
+    let LpmError::Io(io_err) = err else {
+        return false;
+    };
+    let kind = io_err.kind();
+    if !matches!(
+        kind,
+        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return false;
+    }
+    let Some(parent) = data_path.parent() else {
+        return false;
+    };
+    let Ok(parent_meta) = std::fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if !parent_meta.is_dir() || crate::is_symlink_or_junction(&parent_meta) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let mode = parent_meta.permissions().mode();
+        if (mode & 0o002) != 0 {
+            return false;
+        }
+        let uid = parent_meta.uid();
+        let euid = crate::current_uid();
+        let dir_is_readonly_to_caller = if kind == std::io::ErrorKind::ReadOnlyFilesystem {
+            true
+        } else if (mode & 0o020) != 0 {
+            false
+        } else {
+            ((mode & 0o222) == 0 && (uid == euid || uid == 0)) || (uid == 0 && euid != 0)
+        };
+        if !dir_is_readonly_to_caller {
+            return false;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows/NTFS, `FILE_ATTRIBUTE_READONLY` on a directory is ignored
+        // for file creation; only genuine read-only filesystems may degrade.
+        if kind != std::io::ErrorKind::ReadOnlyFilesystem {
+            return false;
+        }
+    }
+    for component_path in [
+        data_path.to_path_buf(),
+        writer_intent_path_for(data_path),
+        writer_queue_path_for(data_path),
+    ] {
+        match std::fs::symlink_metadata(&component_path) {
+            Ok(meta) if meta.file_type().is_file() && !crate::is_symlink_or_junction(&meta) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// On Unix, when opening lock files read-write fails in a read-only store
+/// directory, first attempt `O_RDONLY` + `flock(LOCK_SH)` on any existing
+/// readable `WriterIntent` and `Data` lock files so active exclusive writers
+/// (`store clean`, `cache prune --apply`) still serialize readers rather than
+/// being bypassed lock-free. Only degrade to `_data: None` when the lock files
+/// do not exist or cannot be opened read-only.
+#[cfg(unix)]
+fn try_acquire_readonly_shared_lock_unix(
+    data_path: &Path,
+) -> Result<Option<SharedLockHandle>, LpmError> {
+    let intent_path = writer_intent_path_for(data_path);
+    let intent_guard = match crate::open_nofollow(&intent_path) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(LpmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-regular lock file component: {}",
+                        intent_path.display()
+                    ),
+                )));
+            }
+            let mut intent_rw = fd_lock::RwLock::new(file);
+            if !try_acquire(&mut intent_rw, LockMode::Shared)? {
+                return Ok(None);
+            }
+            Some(HeldLock::new(intent_rw))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(LpmError::Io(e)),
+    };
+
+    let data_handle = match crate::open_nofollow(data_path) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(LpmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-regular lock file component: {}",
+                        data_path.display()
+                    ),
+                )));
+            }
+            let mut data_rw = fd_lock::RwLock::new(file);
+            if !try_acquire(&mut data_rw, LockMode::Shared)? {
+                return Ok(None);
+            }
+            SharedLockHandle {
+                _data: Some(HeldLock::new(data_rw)),
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            SharedLockHandle { _data: None }
+        }
+        Err(e) => return Err(LpmError::Io(e)),
+    };
+    drop(intent_guard);
+    Ok(Some(data_handle))
+}
+
+#[cfg(unix)]
+fn acquire_readonly_shared_lock_unix(
+    data_path: &Path,
+    on_first_wait: impl FnOnce() + Send + 'static,
+) -> Result<SharedLockHandle, LpmError> {
+    if inherits_install_lock(data_path) {
+        return try_acquire_readonly_shared_lock_unix(data_path)?
+            .ok_or_else(lifecycle_lock_conflict);
+    }
+    let mut on_first_contention = test_lock_contention_callback(data_path);
+    let intent_path = writer_intent_path_for(data_path);
+    let intent_guard = match crate::open_nofollow(&intent_path) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(LpmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-regular lock file component: {}",
+                        intent_path.display()
+                    ),
+                )));
+            }
+            let mut intent_rw = fd_lock::RwLock::new(file);
+            poll_until_acquired(
+                &mut intent_rw,
+                LockMode::Shared,
+                Some(Box::new(on_first_wait)),
+                Some(&mut on_first_contention),
+            )?;
+            Some(HeldLock::new(intent_rw))
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            None
+        }
+        Err(e) => return Err(LpmError::Io(e)),
+    };
+
+    let data_handle = match crate::open_nofollow(data_path) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Err(LpmError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing non-regular lock file component: {}",
+                        data_path.display()
+                    ),
+                )));
+            }
+            let mut data_rw = fd_lock::RwLock::new(file);
+            poll_until_acquired(
+                &mut data_rw,
+                LockMode::Shared,
+                None,
+                Some(&mut on_first_contention),
+            )?;
+            SharedLockHandle {
+                _data: Some(HeldLock::new(data_rw)),
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            SharedLockHandle { _data: None }
+        }
+        Err(e) => return Err(LpmError::Io(e)),
+    };
+    drop(intent_guard);
+    Ok(data_handle)
+}
+
 fn acquire_shared_with_hint(
     data_path: &Path,
     on_first_wait: impl FnOnce() + Send + 'static,
 ) -> Result<SharedLockHandle, LpmError> {
     acquire_shared_from_source(&AmbientLockFileSource { data_path }, on_first_wait)
+}
+
+fn acquire_shared_with_hint_readonly_fallback(
+    data_path: &Path,
+    on_first_wait: impl FnOnce() + Send + 'static,
+) -> Result<SharedLockHandle, LpmError> {
+    match acquire_shared_from_source(&AmbientLockFileSource { data_path }, on_first_wait) {
+        Ok(handle) => Ok(handle),
+        Err(err) if is_readonly_shared_lock_fallback_safe(data_path, &err) => {
+            #[cfg(unix)]
+            {
+                acquire_readonly_shared_lock_unix(data_path, default_wait_hint)
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(SharedLockHandle { _data: None })
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 tokio::task_local! {
@@ -1448,6 +1699,25 @@ where
     body()
 }
 
+/// Store-read variant of [`with_shared_lock`] that safely falls back to
+/// read-only shared locking (`O_RDONLY` + `flock(LOCK_SH)` on existing lock
+/// files, degrading to lock-free only when lock files cannot be created in a
+/// genuinely read-only store directory). Must only be used for read-only store
+/// operations; writers and non-store locks must use [`with_shared_lock`].
+pub fn with_shared_lock_readonly_fallback<P, F, R>(lock_path: P, body: F) -> Result<R, LpmError>
+where
+    P: AsRef<Path>,
+    F: FnOnce() -> Result<R, LpmError>,
+{
+    let lock_path = lock_path.as_ref();
+    if shared_lock_held_by_caller(lock_path) {
+        return body();
+    }
+    let _h = acquire_shared_with_hint_readonly_fallback(lock_path, default_wait_hint)?;
+    let _scope = ThreadSharedLockScope::enter(lock_path);
+    body()
+}
+
 /// Run a synchronous body under a shared lock in a retained project directory.
 pub fn with_project_shared_lock<R>(
     lock_directory: ProjectLockDirectory,
@@ -1494,6 +1764,24 @@ pub async fn with_shared_lock_async<R>(
     let acquire_path = lock_path.clone();
     let _h = acquire_on_own_thread("lock task join", move || {
         acquire_shared_with_hint(&acquire_path, default_wait_hint)
+    })
+    .await?;
+    let mut held = TASK_SHARED_LOCKS.try_with(Clone::clone).unwrap_or_default();
+    held.push(lock_path);
+    TASK_SHARED_LOCKS.scope(held, body).await
+}
+
+/// Async store-read variant of [`with_shared_lock_readonly_fallback`].
+pub async fn with_shared_lock_async_readonly_fallback<R>(
+    lock_path: PathBuf,
+    body: impl std::future::Future<Output = Result<R, LpmError>>,
+) -> Result<R, LpmError> {
+    if shared_lock_held_by_caller(&lock_path) {
+        return body.await;
+    }
+    let acquire_path = lock_path.clone();
+    let _h = acquire_on_own_thread("lock task join", move || {
+        acquire_shared_with_hint_readonly_fallback(&acquire_path, default_wait_hint)
     })
     .await?;
     let mut held = TASK_SHARED_LOCKS.try_with(Clone::clone).unwrap_or_default();
@@ -2104,6 +2392,45 @@ where
     })?
     else {
         return Ok(None);
+    };
+    let _scope = ThreadSharedLockScope::enter(lock_path);
+    body().map(Some)
+}
+
+/// Non-blocking store-read variant of [`try_with_shared_lock`] with read-only
+/// fallback (still blocking/yielding `Ok(None)` when an active exclusive writer
+/// holds an existing readable lock file on Unix).
+pub fn try_with_shared_lock_readonly_fallback<P, F, R>(
+    lock_path: P,
+    body: F,
+) -> Result<Option<R>, LpmError>
+where
+    P: AsRef<Path>,
+    F: FnOnce() -> Result<R, LpmError>,
+{
+    let lock_path = lock_path.as_ref();
+    if shared_lock_held_by_caller(lock_path) {
+        return body().map(Some);
+    }
+    let _handle = match try_acquire_shared_from_source(&AmbientLockFileSource {
+        data_path: lock_path,
+    }) {
+        Ok(Some(handle)) => handle,
+        Ok(None) => return Ok(None),
+        Err(err) if is_readonly_shared_lock_fallback_safe(lock_path, &err) => {
+            #[cfg(unix)]
+            {
+                let Some(handle) = try_acquire_readonly_shared_lock_unix(lock_path)? else {
+                    return Ok(None);
+                };
+                handle
+            }
+            #[cfg(not(unix))]
+            {
+                SharedLockHandle { _data: None }
+            }
+        }
+        Err(err) => return Err(err),
     };
     let _scope = ThreadSharedLockScope::enter(lock_path);
     body().map(Some)
@@ -4172,6 +4499,146 @@ mod tests {
             "non-store symlinks under LPM_HOME must remain rejected"
         );
         assert!(!sec_victim.join("locks").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_lock_degrades_on_readonly_real_dir_while_exclusive_and_symlinks_fail_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // Skip if running as root (root bypasses 0555/0500 permissions).
+        if crate::current_uid() == 0 {
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let ro_dir = dir.path().join("readonly-store");
+        std::fs::create_dir(&ro_dir).unwrap();
+        let lock_path = ro_dir.join(".gc.lock");
+
+        // Pre-populate lock files, then make directory and lock files read-only.
+        with_shared_lock(&lock_path, || Ok::<_, LpmError>(())).unwrap();
+        for path in [
+            lock_path.clone(),
+            writer_intent_path_for(&lock_path),
+            writer_queue_path_for(&lock_path),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        struct RestorePerms(PathBuf);
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+                if let Ok(entries) = std::fs::read_dir(&self.0) {
+                    for e in entries.flatten() {
+                        let _ = std::fs::set_permissions(
+                            e.path(),
+                            std::fs::Permissions::from_mode(0o644),
+                        );
+                    }
+                }
+            }
+        }
+        let _restore = RestorePerms(ro_dir.clone());
+
+        // Plain `with_shared_lock` stays strict (no fallback for plugin/task/write locks).
+        assert!(
+            with_shared_lock(&lock_path, || Ok::<_, LpmError>(())).is_err(),
+            "strict with_shared_lock must fail closed on a read-only directory"
+        );
+        assert!(
+            try_with_shared_lock(&lock_path, || Ok::<_, LpmError>(())).is_err(),
+            "strict try_with_shared_lock must fail closed on a read-only directory"
+        );
+
+        assert_eq!(
+            with_shared_lock_readonly_fallback(&lock_path, || Ok::<_, LpmError>(11)).unwrap(),
+            11,
+            "store-read shared lock must succeed on a read-only real directory"
+        );
+        assert_eq!(
+            try_with_shared_lock_readonly_fallback(&lock_path, || Ok::<_, LpmError>(22)).unwrap(),
+            Some(22),
+            "store-read try_with_shared_lock must succeed on a read-only real directory"
+        );
+        assert!(
+            with_exclusive_lock(&lock_path, || Ok::<_, LpmError>(())).is_err(),
+            "with_exclusive_lock must still fail closed on a read-only directory"
+        );
+
+        // When an exclusive writer holds an existing lock file, O_RDONLY+flock
+        // fallback must still observe contention instead of bypassing lock-free.
+        {
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            for path in [
+                lock_path.clone(),
+                writer_intent_path_for(&lock_path),
+                writer_queue_path_for(&lock_path),
+            ] {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            let _exclusive = acquire_exclusive_lock(&lock_path).unwrap();
+            for path in [
+                lock_path.clone(),
+                writer_intent_path_for(&lock_path),
+                writer_queue_path_for(&lock_path),
+            ] {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            }
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert_eq!(
+                try_with_shared_lock_readonly_fallback(&lock_path, || Ok::<_, LpmError>(33))
+                    .unwrap(),
+                None,
+                "readonly fallback must respect active exclusive lock via O_RDONLY+flock"
+            );
+        }
+
+        // Group-writable and world-writable directories must fail closed even on fallback.
+        let gw_dir = dir.path().join("group-writable-store");
+        std::fs::create_dir(&gw_dir).unwrap();
+        let gw_lock = gw_dir.join(".gc.lock");
+        with_shared_lock(&gw_lock, || Ok::<_, LpmError>(())).unwrap();
+        for path in [
+            gw_lock.clone(),
+            writer_intent_path_for(&gw_lock),
+            writer_queue_path_for(&gw_lock),
+        ] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        std::fs::set_permissions(&gw_dir, std::fs::Permissions::from_mode(0o575)).unwrap();
+        let _restore_gw = RestorePerms(gw_dir);
+        assert!(
+            with_shared_lock_readonly_fallback(&gw_lock, || Ok::<_, LpmError>(())).is_err(),
+            "readonly fallback must refuse group-writable directory"
+        );
+
+        // Symlinked lock parent directory must still fail closed even when read-only.
+        let sym_parent = dir.path().join("sym-store");
+        std::os::unix::fs::symlink(&ro_dir, &sym_parent).unwrap();
+        assert!(
+            with_shared_lock_readonly_fallback(sym_parent.join(".gc.lock"), || Ok::<_, LpmError>(
+                ()
+            ))
+            .is_err(),
+            "shared lock must refuse symlinked parent directory"
+        );
+
+        // Symlinked lock component inside a read-only dir must fail closed.
+        let sym_dir = dir.path().join("sym-lock-dir");
+        std::fs::create_dir(&sym_dir).unwrap();
+        let target_file = dir.path().join("target.lock");
+        std::fs::write(&target_file, b"").unwrap();
+        std::os::unix::fs::symlink(&target_file, sym_dir.join(".gc.lock.writer-queue")).unwrap();
+        std::fs::set_permissions(&sym_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore_sym = RestorePerms(sym_dir.clone());
+        assert!(
+            with_shared_lock_readonly_fallback(sym_dir.join(".gc.lock"), || Ok::<_, LpmError>(()))
+                .is_err(),
+            "shared lock must refuse symlinked lock component even in a read-only directory"
+        );
     }
 }
 

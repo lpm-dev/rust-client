@@ -1,7 +1,9 @@
 pub(crate) mod graph;
 
 use crate::json_stream::{BorrowedJsonKey, StrictIgnoredJson};
-use lpm_common::{BoundedReadError, LpmError, LpmRoot, PackageInstanceId, with_shared_lock};
+use lpm_common::{
+    BoundedReadError, LpmError, LpmRoot, PackageInstanceId, with_shared_lock_readonly_fallback,
+};
 use lpm_lockfile::{LockedPackage, Lockfile};
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -213,7 +215,7 @@ pub(crate) fn read_installed_manifest_metadata_with_graph_filtered(
     let root = LpmRoot::from_env()?;
     let lock_path = root.store_lock();
     let root_for_lock = root;
-    with_shared_lock(lock_path, || {
+    with_shared_lock_readonly_fallback(lock_path, || {
         let baseline_index = lpm_store::V2BaselineIndex::for_project(project_dir, &root_for_lock);
         let store_version = lpm_store::StoreVersion::from_env();
         let store_links_roots = collect_store_links_roots(&root_for_lock);
