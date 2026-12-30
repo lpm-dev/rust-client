@@ -1,6 +1,6 @@
 use super::types::{
     AuthBuffer, AuthScope, OriginKey, OriginTlsOverrides, RegistryAuth, RegistryTarget, TaggedBool,
-    TaggedPath, TaggedRoot, TlsOverrides,
+    TaggedPackageImportMethod, TaggedPath, TaggedRoot, TlsOverrides,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -69,6 +69,8 @@ pub struct NpmrcConfig {
     pub hoist: Option<TaggedBool>,
     /// `dedupe-peer-dependents=true|false` parsed across merged `.npmrc` layers.
     pub dedupe_peer_dependents: Option<TaggedBool>,
+    /// `package-import-method=auto|hardlink|clone|copy|clone-or-copy` parsed across `.npmrc` layers.
+    pub package_import_method: Option<TaggedPackageImportMethod>,
 
     /// Raw auth state across all merged layers, indexed by origin. Each
     /// `AuthBuffer` holds tagged subkeys (value + source label + line)
@@ -302,6 +304,9 @@ impl NpmrcConfig {
         }
         if other.dedupe_peer_dependents.is_some() {
             self.dedupe_peer_dependents = other.dedupe_peer_dependents;
+        }
+        if other.package_import_method.is_some() {
+            self.package_import_method = other.package_import_method;
         }
         let unknown_capacity =
             lpm_common::NPMRC_DIAGNOSTIC_LIMIT.saturating_sub(self.unknown_configs.len());

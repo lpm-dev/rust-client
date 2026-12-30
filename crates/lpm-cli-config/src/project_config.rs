@@ -20,6 +20,7 @@ const TOP_LEVEL_KEYS: &[&str] = &[
     "save-exact",
     "prefer-offline",
     "resolution-mode",
+    "package-import-method",
     "pm-on-fail",
     "add",
     "workspace",
@@ -81,6 +82,9 @@ pub struct ProjectConfig {
     /// Default dependency resolution strategy (`"highest"` or `"lowest-direct"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolution_mode: Option<ResolutionModeSetting>,
+    /// How LPM materializes store files into `node_modules` (`"auto"`, `"hardlink"`, `"clone"`, or `"copy"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_import_method: Option<PackageImportMethodSetting>,
     /// Action when `packageManager` or `devEngines.packageManager` names another package manager.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pm_on_fail: Option<ProjectPmOnFailSetting>,
@@ -148,6 +152,60 @@ impl JsonSchema for ResolutionModeSetting {
             "type": "string",
             "pattern": "^\\s*([Hh][Ii][Gg][Hh][Ee][Ss][Tt]|[Ll][Oo][Ww][Ee][Ss][Tt]-[Dd][Ii][Rr][Ee][Cc][Tt])\\s*$",
             "examples": ["highest", "lowest-direct"]
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PackageImportMethodSetting {
+    Auto,
+    Hardlink,
+    Clone,
+    Copy,
+}
+
+impl PackageImportMethodSetting {
+    pub const fn to_method(self) -> lpm_common::PackageImportMethod {
+        match self {
+            Self::Auto => lpm_common::PackageImportMethod::Auto,
+            Self::Hardlink => lpm_common::PackageImportMethod::Hardlink,
+            Self::Clone => lpm_common::PackageImportMethod::Clone,
+            Self::Copy => lpm_common::PackageImportMethod::Copy,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PackageImportMethodSetting {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let trimmed = raw.trim();
+        match lpm_common::PackageImportMethod::parse(trimmed) {
+            Some(lpm_common::PackageImportMethod::Auto) => Ok(Self::Auto),
+            Some(lpm_common::PackageImportMethod::Hardlink) => Ok(Self::Hardlink),
+            Some(lpm_common::PackageImportMethod::Clone) => Ok(Self::Clone),
+            Some(lpm_common::PackageImportMethod::Copy) => Ok(Self::Copy),
+            None => Err(serde::de::Error::unknown_variant(
+                trimmed,
+                lpm_common::PACKAGE_IMPORT_METHOD_VALUES,
+            )),
+        }
+    }
+}
+
+impl JsonSchema for PackageImportMethodSetting {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PackageImportMethodSetting")
+    }
+
+    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "type": "string",
+            "pattern": "^\\s*([Aa][Uu][Tt][Oo]|[Hh][Aa][Rr][Dd][Ll][Ii][Nn][Kk]|[Cc][Ll][Oo][Nn][Ee]|[Cc][Oo][Pp][Yy])\\s*$",
+            "examples": ["auto", "hardlink", "clone", "copy"]
         })
     }
 }
@@ -783,6 +841,23 @@ pub fn validate_project_toml_table(
                 {
                     return Err(LpmError::Config(format!(
                         "{}: invalid `resolution-mode` `{}`; expected \"highest\" or \"lowest-direct\"",
+                        path.display(),
+                        truncate_key_for_display(trimmed)
+                    )));
+                }
+            }
+            "package-import-method" => {
+                let s = value.as_str().ok_or_else(|| {
+                    LpmError::Config(format!(
+                        "{}: `package-import-method` must be a string (\"auto\", \"hardlink\", \"clone\", or \"copy\"), got {}",
+                        path.display(),
+                        value.type_str()
+                    ))
+                })?;
+                let trimmed = s.trim();
+                if lpm_common::PackageImportMethod::parse(trimmed).is_none() {
+                    return Err(LpmError::Config(format!(
+                        "{}: invalid `package-import-method` `{}`; expected \"auto\", \"hardlink\", \"clone\", or \"copy\"",
                         path.display(),
                         truncate_key_for_display(trimmed)
                     )));
@@ -1963,6 +2038,37 @@ similar-to = "axios"
             assert!(
                 parse_and_validate_project_toml_str(invalid, p).is_err(),
                 "expected invalid [add.paths] to fail: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn package_import_method_in_lpm_toml_accepts_known_values_and_rejects_unknown_ones() {
+        let p = Path::new("lpm.toml");
+        for (raw, expected) in [
+            ("auto", lpm_common::PackageImportMethod::Auto),
+            ("hardlink", lpm_common::PackageImportMethod::Hardlink),
+            ("clone", lpm_common::PackageImportMethod::Clone),
+            ("copy", lpm_common::PackageImportMethod::Copy),
+            (" COPY ", lpm_common::PackageImportMethod::Copy),
+        ] {
+            let input = format!("package-import-method = \"{raw}\"\n");
+            parse_and_validate_project_toml_str(&input, p).unwrap();
+            let parsed = parse_project_config_str(&input, p).unwrap();
+            assert_eq!(
+                parsed.package_import_method.map(|m| m.to_method()),
+                Some(expected)
+            );
+        }
+
+        for invalid in [
+            "package-import-method = \"clone-or-copy\"\n",
+            "package-import-method = \"symlink\"\n",
+            "package-import-method = 123\n",
+        ] {
+            assert!(
+                parse_and_validate_project_toml_str(invalid, p).is_err(),
+                "invalid package-import-method must fail loudly: {invalid}"
             );
         }
     }

@@ -54,6 +54,7 @@ pub use approval::{
     authorize_persistent_trust_policy, authorize_persistent_trust_policy_exclude_clear,
     authorize_persistent_trust_policy_exclusion, authorize_persistent_trust_policy_ignore_after,
     authorize_persistent_typosquat_guard, authorize_persistent_unverifiable_registries,
+    enforce_managed_package_import_method, enforce_managed_package_import_method_for_config_set,
     ensure_global_trust_authorized, ensure_global_trust_candidate_authorized_from_trust,
     ensure_project_policy_authorized, ensure_project_scope_candidate_authorized,
     ensure_project_trust_candidate_authorized,

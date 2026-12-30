@@ -112,6 +112,16 @@ impl MonotonicControl for NpmFirewallMode {
     }
 }
 
+impl MonotonicControl for lpm_common::PackageImportMethod {
+    fn builtin_default() -> Self {
+        Self::Auto
+    }
+
+    fn loosens(self, floor: Self) -> bool {
+        Self::loosens(self, floor)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthorityDecision<T> {
     Allow(T),

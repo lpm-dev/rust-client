@@ -684,6 +684,15 @@ pub async fn run(
                     INTEGRITY_KEY => {
                         parse_integrity_policy_selection(value)?;
                     }
+                    lpm_common::PACKAGE_IMPORT_METHOD_KEY => {
+                        let requested = lpm_cli_config::parse_package_import_method(
+                            value,
+                            "lpm config set",
+                        )?;
+                        crate::security_approval::enforce_managed_package_import_method_for_config_set(
+                            requested,
+                        )?;
+                    }
                     TYPOSQUAT_GUARD_KEY => {
                         let requested = parse_typosquat_guard_selection(value)?;
                         crate::security_approval::authorize_persistent_typosquat_guard(
@@ -811,6 +820,15 @@ pub async fn run(
                                     .as_str()
                                     .to_string(),
                             )
+                        } else if key == lpm_common::PACKAGE_IMPORT_METHOD_KEY {
+                            toml::Value::String(
+                                lpm_cli_config::parse_package_import_method(
+                                    value,
+                                    "lpm config set",
+                                )?
+                                .as_str()
+                                .to_string(),
+                            )
                         } else if key == TYPOSQUAT_GUARD_KEY {
                             toml::Value::String(
                                 parse_typosquat_guard_selection(value)?.as_str().to_string(),
@@ -881,6 +899,12 @@ pub async fn run(
                 } else if key == INTEGRITY_KEY {
                     serde_json::Value::String(
                         parse_integrity_policy_selection(value)?
+                            .as_str()
+                            .to_string(),
+                    )
+                } else if key == lpm_common::PACKAGE_IMPORT_METHOD_KEY {
+                    serde_json::Value::String(
+                        lpm_cli_config::parse_package_import_method(value, "lpm config set")?
                             .as_str()
                             .to_string(),
                     )

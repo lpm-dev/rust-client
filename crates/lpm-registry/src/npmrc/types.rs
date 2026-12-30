@@ -74,6 +74,14 @@ pub struct TaggedBool {
     pub line: usize,
 }
 
+/// `package-import-method` setting tagged with its contributing source.
+#[derive(Clone, Debug)]
+pub struct TaggedPackageImportMethod {
+    pub value: lpm_common::PackageImportMethod,
+    pub source: String,
+    pub line: usize,
+}
+
 /// Filesystem path tagged with its contributing source — used for
 /// `certfile=` / `keyfile=` (global and per-origin). Path is stored
 /// verbatim from `.npmrc`; the loader resolves and reads at client-

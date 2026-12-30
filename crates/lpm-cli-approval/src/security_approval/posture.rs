@@ -192,6 +192,7 @@ fn load_effective_authorized_posture_inner(
             trust_policy: policy.trust_policy,
             trust_policy_ignore_after_secs: policy.trust_policy_ignore_after_secs,
             block_exotic_subdeps: policy.block_exotic_subdeps,
+            package_import_method: policy.package_import_method,
         })
         .unwrap_or_default();
 

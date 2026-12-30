@@ -20,7 +20,19 @@ pub(super) fn v2_link_task_concurrency(target_count: usize) -> usize {
 }
 
 pub(super) fn v2_cached_link_task_concurrency(target_count: usize) -> usize {
-    v2_link_task_concurrency_with_limit(target_count, V2_LINK_TASK_MAX_CONCURRENCY)
+    if let Some(configured) = std::env::var(ENV_V2_LINK_TASKS)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+    {
+        return configured.min(target_count.max(1));
+    }
+    let parallelism = lpm_common::resources::effective_cpu_count();
+    #[cfg(target_os = "macos")]
+    let desired = parallelism.clamp(2, 4);
+    #[cfg(not(target_os = "macos"))]
+    let desired = parallelism.clamp(1, 8);
+    lpm_common::resources::blocking_pool_batch_workers(desired).min(target_count.max(1))
 }
 
 fn v2_link_task_concurrency_with_limit(target_count: usize, limit: usize) -> usize {
@@ -439,7 +451,7 @@ pub(super) async fn prevalidate_v2_reusable_objects_with_fresh(
     let inline_source_check = store_v2.object_integrity_policy()
         == lpm_store::v2::ObjectIntegrityPolicy::Source
         && store_v2.supports_streamed_object_ingest()
-        && unique_candidates.len() <= 256;
+        && unique_candidates.len() <= 512;
     let mut concurrency = if inline_source_check {
         1
     } else {
@@ -554,12 +566,19 @@ mod cached_link_tests {
     #[test]
     fn fully_cached_link_width_bounds_macos_metadata_contention() {
         let _env = crate::test_env::ScopedEnv::update([("LPM_V2_LINK_TASKS", None)]);
-        let expected = if cfg!(target_os = "macos") {
-            v2_link_task_concurrency(100).min(16)
-        } else {
-            v2_link_task_concurrency(100)
-        };
-        assert_eq!(v2_cached_link_task_concurrency(100), expected);
+        let width_100 = v2_cached_link_task_concurrency(100);
+        assert!(width_100 >= 1);
+        #[cfg(target_os = "macos")]
+        assert!(
+            (2..=4).contains(&width_100),
+            "macOS cached link concurrency must stay within 2..=4, got {width_100}"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert!(
+            (1..=8).contains(&width_100),
+            "Linux/Windows cached link concurrency must stay within 1..=8, got {width_100}"
+        );
+        assert_eq!(v2_cached_link_task_concurrency(1), 1);
         assert_eq!(v2_cached_link_task_concurrency(0), 1);
     }
 

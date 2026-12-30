@@ -5743,3 +5743,59 @@ fn runtime_cli_approval_honors_unrestricted_cooldown_unlock_and_rejects_narrowed
         assert_eq!(err.error_code(), "managed_policy_denied");
     }
 }
+
+#[test]
+fn managed_package_import_method_enforces_floor_and_rejects_weaker_requests() {
+    let temp = tempdir().unwrap();
+    with_test_env(temp.path(), || {
+        write_managed_policy(temp.path(), "package-import-method = \"clone\"\n");
+        let effective = load_effective_authorized_posture_readonly().unwrap();
+        let managed = effective.managed_policy.as_ref().unwrap();
+        assert!(
+            managed
+                .enforced_controls
+                .iter()
+                .any(|c| c == lpm_common::PACKAGE_IMPORT_METHOD_KEY),
+            "enforced_controls must list package-import-method: {:?}",
+            managed.enforced_controls
+        );
+        assert!(
+            managed.warnings.is_empty(),
+            "package-import-method must not trigger unknown key warnings: {:?}",
+            managed.warnings
+        );
+        assert_eq!(
+            effective.managed_floors.package_import_method,
+            Some(lpm_common::PackageImportMethod::Clone)
+        );
+
+        let err_auto = enforce_managed_package_import_method(
+            &effective,
+            lpm_common::PackageImportMethod::Auto,
+            "lpm.toml",
+        )
+        .unwrap_err();
+        assert_eq!(err_auto.error_code(), "managed_policy_denied");
+
+        let err_hardlink = enforce_managed_package_import_method(
+            &effective,
+            lpm_common::PackageImportMethod::Hardlink,
+            lpm_common::ENV_PACKAGE_IMPORT_METHOD,
+        )
+        .unwrap_err();
+        assert_eq!(err_hardlink.error_code(), "managed_policy_denied");
+
+        enforce_managed_package_import_method(
+            &effective,
+            lpm_common::PackageImportMethod::Clone,
+            "lpm.toml",
+        )
+        .expect("matching managed floor must be allowed");
+        enforce_managed_package_import_method(
+            &effective,
+            lpm_common::PackageImportMethod::Copy,
+            "lpm.toml",
+        )
+        .expect("tightening past managed floor must be allowed");
+    });
+}

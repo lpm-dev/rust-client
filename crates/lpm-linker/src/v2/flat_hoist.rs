@@ -1311,6 +1311,22 @@ fn collect_bundled_slots_for_targets(
             target_to_unique_idx.push(None);
             continue;
         }
+        if v2t.target.materialization == Materialization::CasBacked {
+            let known_no_bundled = v2t
+                .verified_object_integrity
+                .as_ref()
+                .and_then(|v| v.has_bundled_node_modules())
+                == Some(false)
+                || v2t
+                    .fresh_object
+                    .as_ref()
+                    .and_then(|f| f.has_bundled_node_modules())
+                    == Some(false);
+            if known_no_bundled {
+                target_to_unique_idx.push(None);
+                continue;
+            }
+        }
         let Ok(source_dir) = resolve_package_source_dir(store, v2t) else {
             target_to_unique_idx.push(None);
             continue;
@@ -1613,7 +1629,7 @@ pub fn link_packages_flat_hoisted(
                         && !is_patched
                         && scope_allows_hl
                         && !source_has_scripts
-                        && super::project_store::package_import_method_allows_hardlinks()
+                        && plan.package_import_method.allows_hardlinks()
                 };
                 #[cfg(not(any(target_os = "linux", windows)))]
                 let allow_hardlinks = false;
@@ -1696,6 +1712,7 @@ pub fn link_packages_flat_hoisted(
     let force_relink = fresh_nm
         || store.force_reverify()
         || !plan.trust_existing_local_store
+        || plan.import_method_tightened
         || foreign_manager.is_some()
         || prev_virtual_manifest.is_some();
 
@@ -1837,6 +1854,15 @@ pub fn link_packages_flat_hoisted(
     let linked_count = AtomicUsize::new(0);
     let symlinked_count = AtomicUsize::new(0);
     let skipped_count = AtomicUsize::new(0);
+    #[cfg(target_os = "linux")]
+    let (linux_objects_root_dev, linux_nm_dev) = {
+        use std::os::unix::fs::MetadataExt as _;
+        let objects_dev = std::fs::metadata(store.paths().objects_root())
+            .ok()
+            .map(|m| m.dev());
+        let nm_dev = std::fs::metadata(&nm).ok().map(|m| m.dev());
+        (objects_dev, nm_dev)
+    };
 
     for depth in 1..=max_depth {
         let mut level_dirty: Vec<&PlannedMaterialization> = Vec::new();
@@ -1895,18 +1921,61 @@ pub fn link_packages_flat_hoisted(
                     }
                     let source_dir = resolve_package_source_dir(store, v2t)?;
                     let warm_source = v2t.fresh_object.is_none();
+                    let fresh_flags = v2t
+                        .fresh_object
+                        .as_ref()
+                        .filter(|o| o.path() == source_dir)
+                        .and_then(|o| o.materialization_flags());
                     let clean_package_root = v2t
                         .warm_object_hints
                         .as_ref()
                         .is_some_and(|h| h.clean_package_root)
+                        || fresh_flags.is_some_and(|(_, clean)| clean);
+                    let is_canonical_obj = v2t.target.materialization == Materialization::CasBacked
+                        && store
+                            .paths()
+                            .object_dir(&v2t.source_sri)
+                            .is_ok_and(|expected| expected == source_dir);
+                    let fresh_published_by_this_process = fresh_flags.is_some() && is_canonical_obj;
+                    let warm_published_by_this_process = is_canonical_obj
+                        && v2t
+                            .warm_object_hints
+                            .as_ref()
+                            .and_then(|h| h.published_record_identity)
+                            .is_some_and(|id| id.matches_object_dir(&source_dir));
+                    let record_readonly = fresh_flags
+                        .map(|(ro, _)| ro)
+                        .or_else(|| v2t.warm_object_hints.as_ref().map(|h| h.readonly_files))
+                        .unwrap_or(false);
+                    let source_known_readonly = record_readonly
+                        && (fresh_published_by_this_process || warm_published_by_this_process);
+                    #[cfg(target_os = "macos")]
+                    let object_dir_owner_writable = v2t
+                        .verified_object_integrity
+                        .as_ref()
+                        .is_some_and(|v| v.object_dir_owner_writable())
                         || v2t
                             .fresh_object
                             .as_ref()
-                            .and_then(|o| o.materialization_flags())
-                            .is_some_and(|(_, clean)| clean);
+                            .is_some_and(|f| f.object_dir_owner_writable());
                     let hints = crate::materialize::ProjectMaterializeHints {
+                        source_known_readonly,
                         clean_package_root,
-                        ..Default::default()
+                        allow_reflink: plan.package_import_method.allows_reflink(),
+                        #[cfg(target_os = "macos")]
+                        object_dir_owner_writable,
+                        #[cfg(target_os = "linux")]
+                        linux_src_dev: is_canonical_obj.then_some(linux_objects_root_dev).flatten(),
+                        #[cfg(target_os = "linux")]
+                        linux_dst_dev: linux_nm_dev,
+                        #[cfg(target_os = "linux")]
+                        linux_dst_base_fd: None,
+                        #[cfg(windows)]
+                        windows_refs_support: if !plan.package_import_method.allows_reflink() {
+                            Some(None)
+                        } else {
+                            None
+                        },
                     };
 
                     // Stage into a sibling temp dir and atomically rename into

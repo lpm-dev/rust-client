@@ -15,6 +15,16 @@ struct PreloadedLayer {
     opened: OpenedLayer,
 }
 
+/// A single `.npmrc` setting split by trust tier so callers enforcing
+/// user-is-floor precedence can distinguish `NPM_CONFIG_*` env vars,
+/// user/global `.npmrc` files, and repository-local `.npmrc` files.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LayeredNpmrcSetting {
+    pub env: Option<String>,
+    pub project: Option<String>,
+    pub user: Option<String>,
+}
+
 impl NpmrcConfig {
     /// Read `engine-strict=true|false` from a single `.npmrc` regular file,
     /// returning `None` when the file is missing, non-regular, unsafe to trust,
@@ -46,6 +56,70 @@ impl NpmrcConfig {
     pub fn read_setting(cwd: &Path, home: Option<&Path>, key: &str) -> Option<String> {
         let [values] = Self::read_settings(cwd, home, [key]);
         values?.pop()
+    }
+
+    /// Read `key` split across `NPM_CONFIG_<KEY>` env, project `.npmrc`, and
+    /// user/global `.npmrc` layers without collapsing a user/env floor beneath
+    /// a repository-local `.npmrc`.
+    pub fn read_setting_layers(cwd: &Path, home: Option<&Path>, key: &str) -> LayeredNpmrcSetting {
+        let variable = |name: &str| std::env::var(name).ok();
+        let name = key.replace('-', "_");
+        let env = [
+            format!("npm_config_{name}"),
+            format!("NPM_CONFIG_{}", name.to_ascii_uppercase()),
+        ]
+        .into_iter()
+        .find_map(|var| std::env::var(var).ok().filter(|value| !value.is_empty()));
+
+        let open = |path: &Path| {
+            read_text_regular_file_capped_with_metadata(path, NPMRC_FILE_SIZE_CAP_BYTES).ok()
+        };
+        let extract = |content: &str, metadata: &std::fs::Metadata, is_project: bool| {
+            if !lpm_common::npmrc_layer_permissions_safe_for_routing(metadata, is_project) {
+                return None;
+            }
+            let [values] = super::parse::setting_values(content, [key], &variable);
+            let mut values = values?;
+            values.retain(|value| !value.is_empty());
+            values.pop()
+        };
+
+        let mut project = None;
+        let candidate = cwd
+            .ancestors()
+            .filter(|directory| home != Some(*directory))
+            .find_map(|directory| {
+                let opened = open(&directory.join(".npmrc"))?;
+                super::parse::mentions_in_key(opened.0.as_bytes(), &[key])
+                    .then_some((directory, opened))
+            });
+        if let Some((directory, opened)) = candidate
+            && let Some(selected) = project_npmrc_dir(cwd, home)
+        {
+            let opened = if selected == directory {
+                Some(opened)
+            } else {
+                open(&selected.join(".npmrc"))
+            };
+            if let Some((content, metadata)) = &opened {
+                project = extract(content, metadata, true);
+            }
+        }
+
+        let opened_user = lpm_common::npm_user_config_path(home).and_then(|path| open(&path));
+        let user_ref = opened_user
+            .as_ref()
+            .map(|(content, metadata)| (content.as_str(), metadata));
+        let mut user = user_ref.and_then(|(content, metadata)| extract(content, metadata, false));
+        if user.is_none()
+            && let Some((content, metadata)) = open(
+                &lpm_common::npm_global_config_path_from_user_config(home, user_ref),
+            )
+        {
+            user = extract(&content, &metadata, false);
+        }
+
+        LayeredNpmrcSetting { env, project, user }
     }
 
     /// [`Self::read_setting`] without the values of the variables a file

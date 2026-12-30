@@ -1588,6 +1588,14 @@ pub(super) async fn run_link_and_finish(
     let authoritative_peer_context = !used_lockfile || lockfile_peer_context_authoritative;
     let link_start = Instant::now();
     let mut pre_sealed_patch_counts = SealedV2PatchCounts::new();
+    let package_import_method = {
+        let global_cfg = lpm_cli_config::GlobalConfig::load_checked()?;
+        crate::linker_config::resolve_effective_package_import_method(
+            project_dir,
+            &global_cfg,
+            None,
+        )?
+    };
     let store_v2_for_offline = store_version.uses_virtual_store().then(|| {
         Arc::new(
             lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
@@ -1596,7 +1604,7 @@ pub(super) async fn run_link_and_finish(
                 object_integrity_policy,
                 security_analysis_policy,
             )
-            .with_readonly_hardlink_objects(true)
+            .with_package_import_method(package_import_method)
             .with_warm_link_index_bypassed(force)
             .with_force_reverify(force),
         )

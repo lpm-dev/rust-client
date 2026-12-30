@@ -4671,12 +4671,15 @@ fn non_cow_linux_project_local_hardlinks_readonly_objects_verifies_deep_and_deta
         store_meta.nlink() >= 2,
         "hardlinked store object must report nlink >= 2"
     );
-    let write_err = std::fs::write(&live_index, b"attempted corruption").unwrap_err();
-    assert_eq!(
-        write_err.kind(),
-        std::io::ErrorKind::PermissionDenied,
-        "in-place writes to hardlinked read-only files must fail closed with EACCES"
-    );
+    // SAFETY: `geteuid` is always safe to call on Linux.
+    if unsafe { libc::geteuid() } != 0 {
+        let write_err = std::fs::write(&live_index, b"attempted corruption").unwrap_err();
+        assert_eq!(
+            write_err.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "in-place writes to hardlinked read-only files must fail closed with EACCES"
+        );
+    }
     assert_eq!(
         std::fs::read(&store_index).unwrap(),
         b"module.exports = 42;\n"
@@ -6549,4 +6552,84 @@ fn flat_hoisted_install_and_restore_round_trips_unix_linked_target_with_literal_
         std::fs::read_link(&nested_link).unwrap(),
         std::path::Path::new(r"../../../packages/we\ird")
     );
+}
+
+#[test]
+fn package_import_method_copy_produces_independent_owner_writable_files_and_detaches_on_tighten() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = V2Store::at(tmp.path().join("store"))
+        .with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let project = tmp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+
+    let tarball = build_test_tarball(&[
+        ("package.json", br#"{"name":"pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 'ok';\n"),
+    ]);
+    let (obj_dir, pkg_sri, _) = store.extract_object_from_bytes(&tarball, None).unwrap();
+    let target_auto = target("pkg", "1.0.0", &pkg_sri, true);
+
+    // 1. Initial install under `Auto` (hardlinks read-only files on Linux).
+    let plan_auto = link_v2_prepare(&project, vec![target_auto], &store, LinkerMode::Linked)
+        .unwrap()
+        .with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    link_packages_v2_with_plan(&project, plan_auto, &store, None).unwrap();
+
+    let live_index = project.join("node_modules/pkg/index.js");
+    #[cfg(unix)]
+    let store_index = obj_dir.join("index.js");
+    #[cfg(not(unix))]
+    let _ = &obj_dir;
+    assert_eq!(
+        std::fs::read_to_string(&live_index).unwrap(),
+        "module.exports = 'ok';\n"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let store_meta = std::fs::metadata(&store_index).unwrap();
+        let live_meta = std::fs::metadata(&live_index).unwrap();
+        assert_eq!(
+            (store_meta.dev(), store_meta.ino()),
+            (live_meta.dev(), live_meta.ino()),
+            "initial Auto install on Linux must hardlink the store inode"
+        );
+        assert!(live_meta.nlink() >= 2);
+        assert_eq!(live_meta.permissions().mode() & 0o222, 0);
+    }
+
+    // 2. Tighten `Auto` -> `Copy` on the same project and verify detachment into
+    // independent owner-writable files with a fresh inode.
+    let target_copy = target("pkg", "1.0.0", &pkg_sri, true);
+    let plan_copy = link_v2_prepare(&project, vec![target_copy], &store, LinkerMode::Linked)
+        .unwrap()
+        .with_package_import_method(lpm_common::PackageImportMethod::Copy)
+        .with_import_method_tightened(true);
+    link_packages_v2_with_plan(&project, plan_copy, &store, None).unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(&live_index).unwrap(),
+        "module.exports = 'ok';\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let store_meta = std::fs::metadata(&store_index).unwrap();
+        let live_meta = std::fs::metadata(&live_index).unwrap();
+        assert_eq!(
+            live_meta.nlink(),
+            1,
+            "Copy mode must detach hardlinks into independent files"
+        );
+        assert_ne!(
+            (store_meta.dev(), store_meta.ino()),
+            (live_meta.dev(), live_meta.ino()),
+            "Copy mode must produce a distinct inode from the store object"
+        );
+        assert_ne!(
+            live_meta.permissions().mode() & 0o200,
+            0,
+            "Copy mode must produce owner-writable files"
+        );
+    }
 }

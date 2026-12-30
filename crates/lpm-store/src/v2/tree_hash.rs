@@ -1343,6 +1343,22 @@ pub(crate) fn verify_object_structural_completeness(
         dir,
         expected_file_count,
         expected_total_bytes,
+        false,
+        || {},
+    )
+    .map(|(status, _)| status)
+}
+
+pub(crate) fn verify_object_structural_completeness_checking_readonly(
+    dir: &Path,
+    expected_file_count: u64,
+    expected_total_bytes: u64,
+) -> Result<(StructuralCompleteness, bool), LpmError> {
+    verify_object_structural_completeness_with_hook(
+        dir,
+        expected_file_count,
+        expected_total_bytes,
+        true,
         || {},
     )
 }
@@ -1351,8 +1367,9 @@ fn verify_object_structural_completeness_with_hook(
     dir: &Path,
     expected_file_count: u64,
     expected_total_bytes: u64,
+    check_readonly: bool,
     after_root_captured: impl FnOnce(),
-) -> Result<StructuralCompleteness, LpmError> {
+) -> Result<(StructuralCompleteness, bool), LpmError> {
     let mut bulk_buffer = if cfg!(target_os = "macos") {
         vec![0; 64 * 1024]
     } else {
@@ -1366,15 +1383,15 @@ fn verify_object_structural_completeness_with_hook(
     let Some(root_identity) =
         dir_identity_before_walk(dir, root_fd.as_ref().map(std::os::fd::AsFd::as_fd))
     else {
-        return Ok(StructuralCompleteness::ConcurrentlySwapped);
+        return Ok((StructuralCompleteness::ConcurrentlySwapped, false));
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     match std::fs::symlink_metadata(dir) {
         Ok(meta) if meta.is_dir() && !lpm_common::is_symlink_or_junction(&meta) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(StructuralCompleteness::ConcurrentlySwapped);
+            return Ok((StructuralCompleteness::ConcurrentlySwapped, false));
         }
-        Ok(_) => return Ok(StructuralCompleteness::Incomplete {}),
+        Ok(_) => return Ok((StructuralCompleteness::Incomplete {}, false)),
         Err(error) => {
             return Err(LpmError::Store(format!(
                 "failed to inspect virtual-store object directory at {}: {error}",
@@ -1384,10 +1401,11 @@ fn verify_object_structural_completeness_with_hook(
     }
     after_root_captured();
 
-    #[derive(Default)]
     struct Counts {
         non_junk_files: u64,
         non_junk_bytes: u64,
+        check_readonly: bool,
+        all_files_readonly: bool,
     }
 
     fn walk(
@@ -1436,6 +1454,26 @@ fn verify_object_structural_completeness_with_hook(
                 ObjectTreeEntryKind::File => {
                     counts.non_junk_files = counts.non_junk_files.saturating_add(1);
                     counts.non_junk_bytes = counts.non_junk_bytes.saturating_add(entry.len);
+                    if counts.check_readonly && counts.all_files_readonly {
+                        #[cfg(target_os = "linux")]
+                        {
+                            if (entry.mode & 0o222) != 0 {
+                                counts.all_files_readonly = false;
+                            }
+                        }
+                        #[cfg(windows)]
+                        {
+                            path.push(&entry.name);
+                            let immutable =
+                                std::fs::symlink_metadata(&path).is_ok_and(|m| {
+                                    m.file_type().is_file() && !m.permissions().readonly()
+                                }) && !lpm_common::windows_file_is_writable_nofollow(&path);
+                            path.pop();
+                            if !immutable {
+                                counts.all_files_readonly = false;
+                            }
+                        }
+                    }
                 }
                 ObjectTreeEntryKind::Symlink | ObjectTreeEntryKind::Unsupported => {
                     return Ok(false);
@@ -1445,7 +1483,12 @@ fn verify_object_structural_completeness_with_hook(
         Ok(true)
     }
 
-    let mut counts = Counts::default();
+    let mut counts = Counts {
+        non_junk_files: 0,
+        non_junk_bytes: 0,
+        check_readonly,
+        all_files_readonly: check_readonly && cfg!(any(target_os = "linux", windows)),
+    };
     let walk_res = walk(
         dir,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1456,26 +1499,29 @@ fn verify_object_structural_completeness_with_hook(
     );
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if verify_root_identity_after_walk(dir, Some(root_identity)).is_err() {
-        return Ok(StructuralCompleteness::ConcurrentlySwapped);
+        return Ok((StructuralCompleteness::ConcurrentlySwapped, false));
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     if walk_res.is_err()
         && std::fs::symlink_metadata(dir)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
     {
-        return Ok(StructuralCompleteness::ConcurrentlySwapped);
+        return Ok((StructuralCompleteness::ConcurrentlySwapped, false));
     }
     let clean = walk_res?;
     if clean
         && counts.non_junk_files == expected_file_count
         && counts.non_junk_bytes == expected_total_bytes
     {
-        Ok(StructuralCompleteness::Complete)
+        Ok((StructuralCompleteness::Complete, counts.all_files_readonly))
     } else {
-        Ok(StructuralCompleteness::Incomplete {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            walked_root_identity: root_identity,
-        })
+        Ok((
+            StructuralCompleteness::Incomplete {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                walked_root_identity: root_identity,
+            },
+            false,
+        ))
     }
 }
 
@@ -4028,12 +4074,13 @@ mod tests {
         std::fs::write(replacement.join("package.json"), b"{}").unwrap();
         std::fs::write(replacement.join("index.js"), b"module.exports = 1;\n").unwrap();
 
-        let status = verify_object_structural_completeness_with_hook(&obj, 2, 22, || {
-            let aside = dir.path().join("aside");
-            std::fs::rename(&obj, &aside).unwrap();
-            std::fs::rename(&replacement, &obj).unwrap();
-        })
-        .expect("concurrent root replacement must not return an error");
+        let (status, _) =
+            verify_object_structural_completeness_with_hook(&obj, 2, 22, false, || {
+                let aside = dir.path().join("aside");
+                std::fs::rename(&obj, &aside).unwrap();
+                std::fs::rename(&replacement, &obj).unwrap();
+            })
+            .expect("concurrent root replacement must not return an error");
         assert_eq!(status, StructuralCompleteness::ConcurrentlySwapped);
     }
 
@@ -4052,10 +4099,13 @@ mod tests {
         std::fs::write(obj.join("package.json"), b"{}").unwrap();
         std::fs::write(obj.join("lib/main.js"), b"export const x = 1;\n").unwrap();
 
-        let vanished_status = verify_object_structural_completeness_with_hook(&obj, 2, 22, || {
-            std::fs::remove_dir_all(&obj).unwrap();
-        })
-        .expect("mid-walk root removal causing ENOENT must return ConcurrentlySwapped, not Err");
+        let (vanished_status, _) =
+            verify_object_structural_completeness_with_hook(&obj, 2, 22, false, || {
+                std::fs::remove_dir_all(&obj).unwrap();
+            })
+            .expect(
+                "mid-walk root removal causing ENOENT must return ConcurrentlySwapped, not Err",
+            );
         assert_eq!(vanished_status, StructuralCompleteness::ConcurrentlySwapped);
     }
 }

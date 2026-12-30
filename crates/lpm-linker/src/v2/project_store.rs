@@ -67,10 +67,18 @@ static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 static SHARED_STORE_PUBLISH_EPOCH_SEQ: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SHARED_STORE_PUBLISH_EPOCHS: AtomicUsize = AtomicUsize::new(0);
 
+#[derive(Clone)]
+struct PublishedEpochEntry {
+    meta: LinkMeta,
+    import_method: lpm_common::PackageImportMethod,
+    copy_verified: bool,
+    full_detach_verified: bool,
+}
+
 struct SharedStorePublishEpochState {
     epoch: u64,
     ref_count: usize,
-    published: HashMap<String, LinkMeta>,
+    published: HashMap<String, PublishedEpochEntry>,
 }
 
 type SharedStoreEntryLockMap = HashMap<(PathBuf, String), Arc<std::sync::Mutex<()>>>;
@@ -179,7 +187,12 @@ impl SharedStorePublishCoordinator {
         )
     }
 
-    fn lookup_published(&self, canonical: &Path, epoch: u64, key_dir: &str) -> Option<LinkMeta> {
+    fn lookup_published(
+        &self,
+        canonical: &Path,
+        epoch: u64,
+        key_dir: &str,
+    ) -> Option<PublishedEpochEntry> {
         let epochs = self
             .epochs
             .lock()
@@ -190,7 +203,18 @@ impl SharedStorePublishCoordinator {
             .and_then(|state| state.published.get(key_dir).cloned())
     }
 
-    fn record_published(&self, canonical: &Path, epoch: u64, key_dir: String, meta: LinkMeta) {
+    #[allow(clippy::too_many_arguments)]
+    fn record_published(
+        &self,
+        canonical: &Path,
+        epoch: u64,
+        key_dir: String,
+        meta: LinkMeta,
+        import_method: lpm_common::PackageImportMethod,
+        copy_verified: bool,
+        full_detach_verified: bool,
+        replace: bool,
+    ) {
         let mut epochs = self
             .epochs
             .lock()
@@ -198,7 +222,53 @@ impl SharedStorePublishCoordinator {
         if let Some(state) = epochs.get_mut(canonical)
             && state.epoch == epoch
         {
-            state.published.insert(key_dir, meta);
+            let (effective_method, effective_copy_verified, effective_full_detach_verified) =
+                if replace {
+                    (import_method, copy_verified, full_detach_verified)
+                } else {
+                    state.published.get(&key_dir).map_or(
+                        (import_method, copy_verified, full_detach_verified),
+                        |prev| {
+                            (
+                                prev.import_method.stricter(import_method),
+                                prev.copy_verified || copy_verified,
+                                prev.full_detach_verified || full_detach_verified,
+                            )
+                        },
+                    )
+                };
+            state.published.insert(
+                key_dir,
+                PublishedEpochEntry {
+                    meta,
+                    import_method: effective_method,
+                    copy_verified: effective_copy_verified,
+                    full_detach_verified: effective_full_detach_verified,
+                },
+            );
+        }
+    }
+
+    fn upgrade_published_method(
+        &self,
+        canonical: &Path,
+        epoch: u64,
+        key_dir: &str,
+        import_method: lpm_common::PackageImportMethod,
+        copy_verified: bool,
+        full_detach_verified: bool,
+    ) {
+        let mut epochs = self
+            .epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(state) = epochs.get_mut(canonical)
+            && state.epoch == epoch
+            && let Some(entry) = state.published.get_mut(key_dir)
+        {
+            entry.import_method = entry.import_method.stricter(import_method);
+            entry.copy_verified |= copy_verified;
+            entry.full_detach_verified |= full_detach_verified;
         }
     }
 }
@@ -522,26 +592,29 @@ impl ActiveSharedStoreEpoch {
 #[derive(Clone)]
 pub(super) struct VirtualStoreReadyState {
     pub(super) created_fresh: bool,
-    pub(super) import_method_allows_hardlinks: bool,
+    pub(super) package_import_method: lpm_common::PackageImportMethod,
+    pub(super) import_method_tightened: bool,
     pub(super) needs_volume_populate_cap: bool,
     pub(super) store_index: Option<Arc<ProjectStoreIndex>>,
     pub(super) active_shared_store_epoch: Option<ActiveSharedStoreEpoch>,
     #[cfg(target_os = "linux")]
     pub(super) linux_dst_dev: Option<u64>,
     #[cfg(target_os = "linux")]
-    pub(super) linux_dst_supports_reflink: Option<bool>,
+    pub(super) linux_objects_root_dev: Option<u64>,
     #[cfg(target_os = "linux")]
-    pub(super) linux_euid: Option<libc::uid_t>,
+    pub(super) linux_vstore_fd: Option<Arc<std::os::fd::OwnedFd>>,
     #[cfg(windows)]
     pub(super) windows_refs_support: Option<Option<Option<u64>>>,
 }
 
 impl VirtualStoreReadyState {
-    pub(super) fn probe(virtual_store_root: &Path, store: &Store, created_fresh: bool) -> Self {
-        #[cfg(any(target_os = "linux", windows))]
-        let import_method_allows_hardlinks = package_import_method_allows_hardlinks();
-        #[cfg(not(any(target_os = "linux", windows)))]
-        let import_method_allows_hardlinks = false;
+    pub(super) fn probe(
+        virtual_store_root: &Path,
+        store: &Store,
+        created_fresh: bool,
+        package_import_method: lpm_common::PackageImportMethod,
+        import_method_tightened: bool,
+    ) -> Self {
         let needs_volume_populate_cap = Store::path_needs_project_populate_cap(virtual_store_root);
         let store_index = if created_fresh {
             None
@@ -552,38 +625,65 @@ impl VirtualStoreReadyState {
                 .map(Arc::new)
         };
         #[cfg(target_os = "linux")]
-        let (linux_dst_dev, linux_dst_supports_reflink, linux_euid) = {
+        let (linux_dst_dev, linux_objects_root_dev, linux_vstore_fd) = {
+            use std::ffi::CString;
+            use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+            use std::os::unix::ffi::OsStrExt as _;
             use std::os::unix::fs::MetadataExt as _;
-            let dst_dev = std::fs::metadata(virtual_store_root).ok().map(|m| m.dev());
-            let reflink = Some(lpm_store::v2::linux_dir_supports_reflink(
-                virtual_store_root,
-            ));
-            // SAFETY: `geteuid` has no preconditions.
-            let euid = Some(unsafe { libc::geteuid() });
-            (dst_dev, reflink, euid)
+
+            let vstore_fd = CString::new(virtual_store_root.as_os_str().as_bytes())
+                .ok()
+                .and_then(|c_path| {
+                    // SAFETY: `c_path` is NUL-terminated.
+                    let fd = unsafe {
+                        libc::open(
+                            c_path.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    // SAFETY: `fd` is a freshly opened directory descriptor owned exclusively here.
+                    (fd >= 0).then(|| Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }))
+                });
+            let dst_dev = vstore_fd
+                .as_ref()
+                .and_then(|fd| {
+                    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                    // SAFETY: `fd` is live and `st` is writable.
+                    let ok = unsafe { libc::fstat(fd.as_raw_fd(), st.as_mut_ptr()) } == 0;
+                    // SAFETY: `fstat` succeeded.
+                    ok.then(|| unsafe { st.assume_init().st_dev })
+                })
+                .or_else(|| std::fs::metadata(virtual_store_root).ok().map(|m| m.dev()));
+            let objects_root_dev = std::fs::metadata(store.paths().objects_root())
+                .ok()
+                .map(|m| m.dev());
+            (dst_dev, objects_root_dev, vstore_fd)
         };
         #[cfg(windows)]
-        let windows_refs_support = {
+        let windows_refs_support = if !package_import_method.allows_reflink() {
+            Some(None)
+        } else {
             let objects_root = store.paths().objects_root();
             objects_root.exists().then(|| {
                 lpm_store::v2::windows_pair_refs_support(&objects_root, virtual_store_root)
             })
         };
         let active_shared_store_epoch = ActiveSharedStoreEpoch::resolve(virtual_store_root);
-        #[cfg(not(windows))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         let _ = store;
         Self {
             created_fresh,
-            import_method_allows_hardlinks,
+            package_import_method,
+            import_method_tightened,
             needs_volume_populate_cap,
             store_index,
             active_shared_store_epoch,
             #[cfg(target_os = "linux")]
             linux_dst_dev,
             #[cfg(target_os = "linux")]
-            linux_dst_supports_reflink,
+            linux_objects_root_dev,
             #[cfg(target_os = "linux")]
-            linux_euid,
+            linux_vstore_fd,
             #[cfg(windows)]
             windows_refs_support,
         }
@@ -1129,6 +1229,10 @@ pub(super) fn populate_project_link_entry(
         ))
     })?;
     let started = std::time::Instant::now();
+    let tightened_to_copy = ready_state.import_method_tightened
+        && !ready_state.package_import_method.allows_reflink()
+        && v2t.target.materialization == Materialization::CasBacked;
+    let skip_same_epoch_reuse = force_restage;
     let effective_force = force_restage || store.force_reverify();
     let store_root = virtual_store_root;
 
@@ -1153,19 +1257,53 @@ pub(super) fn populate_project_link_entry(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     });
 
-    if !force_restage
+    if !skip_same_epoch_reuse
         && let Some((publish_coordinator, canonical_store_root, epoch)) = active_epoch
-        && let Some(published_meta) =
+        && let Some(published) =
             publish_coordinator.lookup_published(canonical_store_root, epoch, key.dir_name())
         && final_dir
             .symlink_metadata()
             .is_ok_and(|m| m.is_dir() && !is_symlink_or_junction(&m))
     {
-        if project_scope_requires_reuse_detach(v2t, defer_script_detach) {
+        let scope_detach = project_scope_requires_reuse_detach(v2t, defer_script_detach);
+        let is_cas = v2t.target.materialization == Materialization::CasBacked;
+        let waiter_tightened = ready_state.import_method_tightened;
+        let force_full_detach = scope_detach || waiter_tightened;
+        let needs_copy_upgrade = is_cas
+            && !ready_state.package_import_method.allows_reflink()
+            && (lpm_common::PackageImportMethod::tightens_materialization(
+                published.import_method,
+                ready_state.package_import_method,
+            ) || (waiter_tightened && !published.copy_verified));
+        let waiter_requires_detach =
+            scope_detach || (is_cas && !ready_state.package_import_method.allows_hardlinks());
+        let needs_hardlink_detach = waiter_requires_detach
+            && (published.import_method.allows_hardlinks()
+                || (force_full_detach && !published.full_detach_verified));
+        if needs_copy_upgrade {
+            let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+            crate::platform::upgrade_package_to_independent_copies(&pkg_dir)?;
+            publish_coordinator.upgrade_published_method(
+                canonical_store_root,
+                epoch,
+                key.dir_name(),
+                lpm_common::PackageImportMethod::Copy,
+                true,
+                true,
+            );
+        } else if needs_hardlink_detach {
             let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
             crate::platform::detach_package_hardlinks(&pkg_dir)?;
+            publish_coordinator.upgrade_published_method(
+                canonical_store_root,
+                epoch,
+                key.dir_name(),
+                lpm_common::PackageImportMethod::Clone,
+                false,
+                true,
+            );
         }
-        pending_store_index.insert(key.dir_name().to_owned(), published_meta);
+        pending_store_index.insert(key.dir_name().to_owned(), published.meta);
         return Ok(PopulatedEntry {
             key,
             freshly_populated: false,
@@ -1199,11 +1337,24 @@ pub(super) fn populate_project_link_entry(
         // If this project-scoped entry no longer allows hardlinks (e.g. user
         // added `lpm.unsharedPackages: ["@prisma/client"]`, switched to
         // `--policy=allow`, or a workspace member opted out), detach any
-        // previously hardlinked files into independent writable copies.
-        if project_scope_requires_reuse_detach(v2t, defer_script_detach) {
+        // previously hardlinked or reflinked files into independent writable copies.
+        let scope_detach = project_scope_requires_reuse_detach(v2t, defer_script_detach);
+        let is_cas = v2t.target.materialization == Materialization::CasBacked;
+        let cas_import_detach = is_cas && !ready_state.package_import_method.allows_hardlinks();
+        let (copy_verified, full_detach_verified) = if tightened_to_copy {
             let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
-            crate::platform::detach_package_hardlinks(&pkg_dir)?;
-        }
+            crate::platform::upgrade_package_to_independent_copies(&pkg_dir)?;
+            (true, true)
+        } else if scope_detach || cas_import_detach {
+            let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+            let full_walk = scope_detach || ready_state.import_method_tightened;
+            crate::platform::detach_package_hardlinks_if_needed(&pkg_dir, full_walk)?;
+            (false, full_walk)
+        } else if !is_cas {
+            (true, true)
+        } else {
+            (false, false)
+        };
         if let Some((publish_coordinator, canonical_store_root, epoch)) = active_epoch
             && let Some(meta) = pending_store_index
                 .get_cloned(key.dir_name())
@@ -1220,6 +1371,10 @@ pub(super) fn populate_project_link_entry(
                 epoch,
                 key.dir_name().to_owned(),
                 meta,
+                ready_state.package_import_method,
+                copy_verified,
+                full_detach_verified,
+                false,
             );
         }
         return Ok(PopulatedEntry {
@@ -1237,6 +1392,8 @@ pub(super) fn populate_project_link_entry(
         warm_source: bool,
         clean_package_root: bool,
         allow_hardlinks: bool,
+        #[cfg(target_os = "linux")]
+        known_no_lifecycle_scripts: bool,
         #[cfg(any(target_os = "linux", windows))]
         expected_completeness: Option<(u64, u64)>,
         materialize_hints: crate::materialize::ProjectMaterializeHints,
@@ -1291,14 +1448,16 @@ pub(super) fn populate_project_link_entry(
         let trusted_this_process_readonly =
             fresh_published_by_this_process || warm_published_by_this_process;
 
-        // Freshly published objects owned by this process (with verified
-        // on-disk record identity and canonical `objects/<sri>` path) skip
-        // per-file immutability stats directly. On warm Source-policy installs,
-        // use the `package.json` probe as a fast negative (immediately latching
-        // to copy mode if a restored cache stripped read-only permissions/DACLs),
-        // while still retaining per-file immutability checks during
-        // materialization so a partially restored writable file is never
-        // hardlinked into the shared global store (DECISIONS.md #10).
+        #[cfg(target_os = "macos")]
+        let object_dir_owner_writable = v2t
+            .verified_object_integrity
+            .as_ref()
+            .is_some_and(|v| v.object_dir_owner_writable())
+            || v2t
+                .fresh_object
+                .as_ref()
+                .is_some_and(|f| f.object_dir_owner_writable());
+
         #[cfg(target_os = "linux")]
         let (source_known_readonly, restored_cache_writable) = if record_readonly {
             if trusted_this_process_readonly {
@@ -1354,7 +1513,7 @@ pub(super) fn populate_project_link_entry(
             && post_stage.is_none()
             && v2t.target.patch_fingerprint.is_none()
             && project_scope_allows_hardlinks
-            && ready_state.import_method_allows_hardlinks
+            && ready_state.package_import_method.allows_hardlinks()
             && (defer_script_detach || !package_has_lifecycle_scripts(&source_dir));
         #[cfg(windows)]
         let allow_hardlinks = record_readonly
@@ -1363,7 +1522,7 @@ pub(super) fn populate_project_link_entry(
             && post_stage.is_none()
             && v2t.target.patch_fingerprint.is_none()
             && project_scope_allows_hardlinks
-            && ready_state.import_method_allows_hardlinks
+            && ready_state.package_import_method.allows_hardlinks()
             && (defer_script_detach || !package_has_lifecycle_scripts(&source_dir));
         #[cfg(not(any(target_os = "linux", windows)))]
         let allow_hardlinks = {
@@ -1371,23 +1530,32 @@ pub(super) fn populate_project_link_entry(
                 restored_cache_writable,
                 defer_script_detach,
                 project_scope_allows_hardlinks,
-                ready_state.import_method_allows_hardlinks,
+                ready_state.package_import_method,
             );
             false
         };
         let materialize_hints = crate::materialize::ProjectMaterializeHints {
             source_known_readonly,
             clean_package_root,
+            allow_reflink: ready_state.package_import_method.allows_reflink(),
+            #[cfg(target_os = "macos")]
+            object_dir_owner_writable,
+            #[cfg(target_os = "linux")]
+            linux_src_dev: is_canonical_object_dir
+                .then_some(ready_state.linux_objects_root_dev)
+                .flatten(),
             #[cfg(target_os = "linux")]
             linux_dst_dev: ready_state.linux_dst_dev,
             #[cfg(target_os = "linux")]
-            linux_dst_supports_reflink: ready_state.linux_dst_supports_reflink,
-            #[cfg(target_os = "linux")]
-            linux_euid: ready_state.linux_euid,
+            linux_dst_base_fd: None,
             #[cfg(windows)]
-            windows_refs_support: (v2t.target.materialization == Materialization::CasBacked)
-                .then_some(ready_state.windows_refs_support)
-                .flatten(),
+            windows_refs_support: if !ready_state.package_import_method.allows_reflink() {
+                Some(None)
+            } else {
+                (v2t.target.materialization == Materialization::CasBacked)
+                    .then_some(ready_state.windows_refs_support)
+                    .flatten()
+            },
         };
         #[cfg(any(target_os = "linux", windows))]
         let expected_completeness = if v2t.target.materialization == Materialization::CasBacked
@@ -1405,6 +1573,16 @@ pub(super) fn populate_project_link_entry(
             warm_source,
             clean_package_root,
             allow_hardlinks,
+            #[cfg(target_os = "linux")]
+            known_no_lifecycle_scripts: v2t
+                .fresh_object
+                .as_ref()
+                .is_some_and(|o| o.no_lifecycle_scripts())
+                || (warm_hints_trustworthy
+                    && v2t
+                        .warm_object_hints
+                        .as_ref()
+                        .is_some_and(|h| h.no_lifecycle_scripts)),
             #[cfg(any(target_os = "linux", windows))]
             expected_completeness,
             materialize_hints,
@@ -1422,16 +1600,37 @@ pub(super) fn populate_project_link_entry(
     // single-flight claimed graph key, stage directly into `final_dir` to save
     // `.tmp-stage-*` mkdir + rename syscalls per package.
     let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
-    let direct_stage = direct_stage_eligible && std::fs::create_dir(&final_dir).is_ok();
-    let staging_dir = if direct_stage {
-        final_dir.clone()
+    #[cfg(target_os = "linux")]
+    let linux_vstore_raw_fd = ready_state
+        .linux_vstore_fd
+        .as_ref()
+        .map(|fd| std::os::fd::AsRawFd::as_raw_fd(fd.as_ref()));
+    let direct_stage = if direct_stage_eligible {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(vstore_fd) = linux_vstore_raw_fd {
+                linux_mkdirat_name(vstore_fd, key.dir_name()).is_ok()
+            } else {
+                std::fs::create_dir(&final_dir).is_ok()
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            std::fs::create_dir(&final_dir).is_ok()
+        }
     } else {
-        let staging_name = format!(
+        false
+    };
+    let staging_name_owned;
+    let (staging_dir, staging_rel_name): (PathBuf, &str) = if direct_stage {
+        (final_dir.clone(), key.dir_name())
+    } else {
+        staging_name_owned = format!(
             ".tmp-stage-{}-{}-{seq}",
             std::process::id(),
             &key.digest_hex()[..12]
         );
-        store_root.join(staging_name)
+        (store_root.join(&staging_name_owned), &staging_name_owned)
     };
     struct StagingCleanup(Option<PathBuf>);
     impl Drop for StagingCleanup {
@@ -1445,19 +1644,109 @@ pub(super) fn populate_project_link_entry(
     }
     let mut staging_cleanup = StagingCleanup(Some(staging_dir.clone()));
     let staging_nm = staging_dir.join("node_modules");
-    if direct_stage {
-        std::fs::create_dir(&staging_nm)
+    #[cfg(target_os = "linux")]
+    let staging_nm_fd: Option<std::os::fd::OwnedFd> = if let Some(vstore_fd) = linux_vstore_raw_fd {
+        if !direct_stage {
+            linux_mkdirat_name(vstore_fd, staging_rel_name).map_err(|e| {
+                LpmError::Store(format!(
+                    "project-local virtual store: failed to create staging dir {}: {e}",
+                    staging_dir.display()
+                ))
+            })?;
+        }
+        let stage_fd = linux_openat_dir(vstore_fd, staging_rel_name).map_err(|e| {
+            LpmError::Store(format!(
+                "project-local virtual store: failed to open staging dir {}: {e}",
+                staging_dir.display()
+            ))
+        })?;
+        linux_mkdirat_name(std::os::fd::AsRawFd::as_raw_fd(&stage_fd), "node_modules").map_err(
+            |e| {
+                LpmError::Store(format!(
+                    "project-local virtual store: failed to create staging dir {}: {e}",
+                    staging_nm.display()
+                ))
+            },
+        )?;
+        let nm_fd = linux_openat_dir(std::os::fd::AsRawFd::as_raw_fd(&stage_fd), "node_modules")
+            .map_err(|e| {
+                LpmError::Store(format!(
+                    "project-local virtual store: failed to open staging dir {}: {e}",
+                    staging_nm.display()
+                ))
+            })?;
+        Some(nm_fd)
     } else {
-        std::fs::create_dir_all(&staging_nm)
+        if direct_stage {
+            std::fs::create_dir(&staging_nm)
+        } else {
+            std::fs::create_dir_all(&staging_nm)
+        }
+        .map_err(|e| {
+            LpmError::Store(format!(
+                "project-local virtual store: failed to create staging dir {}: {e}",
+                staging_nm.display()
+            ))
+        })?;
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = staging_rel_name;
+        if direct_stage {
+            std::fs::create_dir(&staging_nm)
+        } else {
+            std::fs::create_dir_all(&staging_nm)
+        }
+        .map_err(|e| {
+            LpmError::Store(format!(
+                "project-local virtual store: failed to create staging dir {}: {e}",
+                staging_nm.display()
+            ))
+        })?;
     }
-    .map_err(|e| {
-        LpmError::Store(format!(
-            "project-local virtual store: failed to create staging dir {}: {e}",
-            staging_nm.display()
-        ))
-    })?;
 
     let staging_pkg_dir = staging_nm.join(&v2t.target.name);
+    #[cfg(target_os = "linux")]
+    let staging_scope_fd: Option<std::os::fd::OwnedFd> =
+        if let Some((scope, _)) = v2t.target.name.split_once('/') {
+            if let Some(ref nm_fd) = staging_nm_fd {
+                let nm_raw = std::os::fd::AsRawFd::as_raw_fd(nm_fd);
+                match linux_mkdirat_name(nm_raw, scope) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => {
+                        return Err(LpmError::Store(format!(
+                            "project-local virtual store: failed to create scope dir {}/{}: {e}",
+                            staging_nm.display(),
+                            scope
+                        )));
+                    }
+                }
+                Some(linux_openat_dir(nm_raw, scope).map_err(|e| {
+                    LpmError::Store(format!(
+                        "project-local virtual store: failed to open scope dir {}/{}: {e}",
+                        staging_nm.display(),
+                        scope
+                    ))
+                })?)
+            } else {
+                if let Some(parent) = staging_pkg_dir.parent()
+                    && parent != staging_nm
+                {
+                    std::fs::create_dir_all(parent).map_err(|e| {
+                        LpmError::Store(format!(
+                            "project-local virtual store: failed to create scope dir {}: {e}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                None
+            }
+        } else {
+            None
+        };
+    #[cfg(not(target_os = "linux"))]
     if let Some(parent) = staging_pkg_dir.parent()
         && parent != staging_nm
     {
@@ -1471,8 +1760,27 @@ pub(super) fn populate_project_link_entry(
 
     let (post_stage_used, adopted_preclone, preclone_wait_ns) = if let Some(prepared) = prepared_mat
     {
-        let (adopted_preclone, preclone_wait_ns) =
-            store.try_adopt_precloned_package_dir(&prepared.source_dir, &staging_pkg_dir);
+        let can_adopt_preclone = store.has_active_link_preclones()
+            && prepared.materialize_hints.allow_reflink
+            && post_stage.is_none()
+            && v2t.target.patch_fingerprint.is_none()
+            && v2t.project_scope.is_none()
+            && {
+                #[cfg(target_os = "linux")]
+                {
+                    prepared.known_no_lifecycle_scripts
+                        || !package_has_lifecycle_scripts(&prepared.source_dir)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    true
+                }
+            };
+        let (adopted_preclone, preclone_wait_ns) = if can_adopt_preclone {
+            store.try_adopt_precloned_package_dir(&prepared.source_dir, &staging_pkg_dir)
+        } else {
+            (false, 0)
+        };
         if adopted_preclone {
             if !prepared.clean_package_root {
                 for marker in STORE_INTERNAL_MARKERS {
@@ -1488,13 +1796,46 @@ pub(super) fn populate_project_link_entry(
                 }
             }
         } else {
+            #[cfg(target_os = "linux")]
+            let mut hints = prepared.materialize_hints;
+            #[cfg(not(target_os = "linux"))]
+            let hints = prepared.materialize_hints;
+            #[cfg(target_os = "linux")]
+            let _staging_pkg_fd: Option<std::os::fd::OwnedFd> = {
+                let pkg_leaf = v2t
+                    .target
+                    .name
+                    .split_once('/')
+                    .map_or(v2t.target.name.as_str(), |(_, leaf)| leaf);
+                let parent_fd = staging_scope_fd
+                    .as_ref()
+                    .or(staging_nm_fd.as_ref())
+                    .map(std::os::fd::AsRawFd::as_raw_fd);
+                if let Some(parent_raw) = parent_fd {
+                    match linux_mkdirat_name(parent_raw, pkg_leaf) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            return Err(LpmError::Store(format!(
+                                "project-local virtual store: failed to create package dir {}: {e}",
+                                staging_pkg_dir.display()
+                            )));
+                        }
+                    }
+                    let pkg_fd = linux_openat_dir(parent_raw, pkg_leaf).ok();
+                    hints.linux_dst_base_fd = pkg_fd.as_ref().map(std::os::fd::AsRawFd::as_raw_fd);
+                    pkg_fd
+                } else {
+                    None
+                }
+            };
             let observed_tally = crate::materialize::materialize_project_package_dir(
                 &prepared.source_dir,
                 &staging_pkg_dir,
                 prepared.allow_hardlinks,
                 prepared.warm_source,
                 STORE_INTERNAL_MARKERS,
-                prepared.materialize_hints,
+                hints,
             )?;
             #[cfg(any(target_os = "linux", windows))]
             if let (Some((expected_files, expected_bytes)), Some(observed)) =
@@ -1570,6 +1911,9 @@ pub(super) fn populate_project_link_entry(
         (false, false, 0)
     };
 
+    #[cfg(target_os = "linux")]
+    drop(staging_scope_fd);
+
     // Create internal relative dep and peer symlinks inside `staging/node_modules/`.
     create_internal_dep_symlinks(
         &staging_nm,
@@ -1577,7 +1921,11 @@ pub(super) fn populate_project_link_entry(
         &v2t.target.name,
         &deps,
         store_root,
+        #[cfg(target_os = "linux")]
+        staging_nm_fd.as_ref(),
     )?;
+    #[cfg(target_os = "linux")]
+    drop(staging_nm_fd);
 
     // Write `LinkMeta` sidecar so `BuildCacheScratch`, `read_v2_graph_key_digest`,
     // and warm incremental installs recognize the entry.
@@ -1617,7 +1965,9 @@ pub(super) fn populate_project_link_entry(
         store.record_patched_link_snapshot(&staging_dir, &staging_pkg_dir, &v2t.source_sri)?;
     }
 
-    if !direct_stage {
+    let published_fresh = if direct_stage {
+        true
+    } else {
         // Atomically move `staging_dir` -> `final_dir` (swapping aside an existing dir
         // on forced restage, untrusted local store, post-stage patches, live directory
         // sources, or whenever the existing entry is incomplete/corrupt).
@@ -1636,10 +1986,11 @@ pub(super) fn populate_project_link_entry(
             store,
             trust_existing_local_store,
             defer_script_detach,
+            ready_state.package_import_method,
             ready_state.store_index.as_deref(),
             Some(pending_store_index),
-        )?;
-    }
+        )?
+    };
     staging_cleanup.0.take();
     // Record `LinkMeta` into the consolidated `.store-index` batch after the
     // entry directory is live (flushed once atomically on finalize/reconcile).
@@ -1650,11 +2001,36 @@ pub(super) fn populate_project_link_entry(
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let _ = _volume_permit;
     if let Some((publish_coordinator, canonical_store_root, epoch)) = active_epoch {
+        let is_cas = v2t.target.materialization == Materialization::CasBacked;
+        let (recorded_method, copy_verified, full_detach_verified) = if published_fresh {
+            (
+                ready_state.package_import_method,
+                !is_cas || !ready_state.package_import_method.allows_reflink(),
+                !is_cas || !ready_state.package_import_method.allows_hardlinks(),
+            )
+        } else {
+            let scope_detach = project_scope_requires_reuse_detach(v2t, defer_script_detach);
+            if is_cas && !ready_state.package_import_method.allows_reflink() {
+                (lpm_common::PackageImportMethod::Copy, true, true)
+            } else if scope_detach
+                || (is_cas && !ready_state.package_import_method.allows_hardlinks())
+            {
+                (lpm_common::PackageImportMethod::Clone, false, true)
+            } else if !is_cas {
+                (ready_state.package_import_method, true, true)
+            } else {
+                (ready_state.package_import_method, false, false)
+            }
+        };
         publish_coordinator.record_published(
             canonical_store_root,
             epoch,
             key.dir_name().to_owned(),
             meta.clone(),
+            recorded_method,
+            copy_verified,
+            full_detach_verified,
+            published_fresh,
         );
     }
     pending_store_index.insert(key.dir_name().to_owned(), meta);
@@ -1662,7 +2038,7 @@ pub(super) fn populate_project_link_entry(
     let elapsed = started.elapsed();
     Ok(PopulatedEntry {
         key,
-        freshly_populated: true,
+        freshly_populated: published_fresh,
         timings: LinkEntryTimings {
             total_ms: elapsed.as_millis(),
             populate_ns: u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX).max(1),
@@ -1845,9 +2221,10 @@ pub(super) fn resolve_package_source_dir(
             .warm_object_hints
             .as_ref()
             .and_then(|h| h.source_dir.as_ref())
-        && source_dir
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_dir() && !is_symlink_or_junction(&meta))
+        && (v2t.verified_object_integrity.is_some()
+            || source_dir
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.file_type().is_dir() && !is_symlink_or_junction(&meta)))
     {
         return Ok(source_dir.clone());
     }
@@ -1867,13 +2244,6 @@ pub(super) fn resolve_package_source_dir(
         "project-local virtual store: missing extracted store object for {}@{} ({})",
         v2t.target.name, v2t.target.version, v2t.source_sri
     )))
-}
-
-#[cfg(any(target_os = "linux", windows))]
-pub(super) fn package_import_method_allows_hardlinks() -> bool {
-    !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
-        .ok()
-        .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
 }
 
 #[cfg(any(target_os = "linux", windows, test))]
@@ -1915,12 +2285,52 @@ pub(super) fn package_has_lifecycle_scripts(source_dir: &Path) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn linux_mkdirat_name(parent_fd: std::os::fd::RawFd, name: &str) -> std::io::Result<()> {
+    use std::ffi::CString;
+
+    let c_name = CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dir name"))?;
+    // SAFETY: `parent_fd` is a live directory fd and `c_name` is NUL-terminated.
+    if unsafe { libc::mkdirat(parent_fd, c_name.as_ptr(), 0o755) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_openat_dir(
+    parent_fd: std::os::fd::RawFd,
+    name: &str,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd as _;
+
+    let c_name = CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dir name"))?;
+    // SAFETY: `parent_fd` is a live directory fd and `c_name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a freshly opened directory descriptor exclusively owned here.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
 fn create_internal_dep_symlinks(
     staging_nm: &Path,
     staging_pkg_dir: &Path,
     pkg_name: &str,
     deps: &[DepLink],
     store_root: &Path,
+    #[cfg(target_os = "linux")] existing_nm_fd: Option<&std::os::fd::OwnedFd>,
 ) -> Result<(), LpmError> {
     if deps.is_empty() {
         return Ok(());
@@ -1928,9 +2338,33 @@ fn create_internal_dep_symlinks(
     #[cfg(unix)]
     {
         use rustix::fs::{Mode, OFlags, mkdirat, open, symlinkat};
+        use std::os::fd::AsFd as _;
 
         let _ = store_root;
-        let nm_fd = open(
+        #[cfg(target_os = "linux")]
+        let opened_nm_fd = match existing_nm_fd {
+            Some(_) => None,
+            None => Some(
+                open(
+                    staging_nm,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    LpmError::Store(format!(
+                        "project-local virtual store: failed to open staging node_modules {}: {e}",
+                        staging_nm.display()
+                    ))
+                })?,
+            ),
+        };
+        #[cfg(target_os = "linux")]
+        let nm_fd = existing_nm_fd.map_or_else(
+            || opened_nm_fd.as_ref().expect("opened nm fd").as_fd(),
+            std::os::fd::AsFd::as_fd,
+        );
+        #[cfg(not(target_os = "linux"))]
+        let opened_nm_fd = open(
             staging_nm,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
@@ -1941,6 +2375,8 @@ fn create_internal_dep_symlinks(
                 staging_nm.display()
             ))
         })?;
+        #[cfg(not(target_os = "linux"))]
+        let nm_fd = opened_nm_fd.as_fd();
         let mut created_scopes: HashSet<&str> = HashSet::new();
         for dep in deps {
             if dep.local == pkg_name {
@@ -1975,7 +2411,7 @@ fn create_internal_dep_symlinks(
             if let Some((scope, _)) = dep.local.split_once('/')
                 && created_scopes.insert(scope)
             {
-                match mkdirat(&nm_fd, scope, Mode::from_raw_mode(0o755)) {
+                match mkdirat(nm_fd, scope, Mode::from_raw_mode(0o755)) {
                     Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                     Err(e) => {
                         return Err(LpmError::Store(format!(
@@ -1987,7 +2423,7 @@ fn create_internal_dep_symlinks(
                 }
             }
             let rel_target = relative_internal_dep_target(&dep.local, &dep.target);
-            symlinkat(&rel_target, &nm_fd, dep.local.as_str()).map_err(|e| {
+            symlinkat(&rel_target, nm_fd, dep.local.as_str()).map_err(|e| {
                 LpmError::Store(format!(
                     "project-local virtual store: failed to symlink {}/{} -> {}: {e}",
                     staging_nm.display(),
@@ -2099,18 +2535,19 @@ fn publish_project_link_dir(
     store: &Store,
     trust_existing_local_store: bool,
     defer_script_detach: bool,
+    package_import_method: lpm_common::PackageImportMethod,
     store_index: Option<&ProjectStoreIndex>,
     pending_store_index: Option<&lpm_store::v2::PendingStoreIndex>,
-) -> Result<(), LpmError> {
+) -> Result<bool, LpmError> {
     match lpm_common::rename_entry_with_retry(staging_dir, final_dir) {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(_) if final_dir.symlink_metadata().is_ok() => {
             // Under concurrent workspace member installs, if another worker already
             // published the identical, complete content-addressed graph key and we
             // are not forcing a replacement, keep the live entry untouched so
             // concurrent readers never observe a transiently missing directory.
-            // If this caller disallows writes-beside hardlinks while the winner
-            // may have hardlinked `@prisma/client`, detach before returning.
+            // Because the racing winner's import method is unknown, upgrade or
+            // detach unconditionally when this caller requires `Copy` or non-hardlink.
             if !replace_existing
                 && is_project_link_entry_reusable(
                     store_root,
@@ -2125,18 +2562,24 @@ fn publish_project_link_dir(
                 )
             {
                 let _ = remove_path_entry(staging_dir);
-                if project_scope_requires_reuse_detach(v2t, defer_script_detach) {
+                let scope_detach = project_scope_requires_reuse_detach(v2t, defer_script_detach);
+                let is_cas = v2t.target.materialization == Materialization::CasBacked;
+                let cas_import_detach = is_cas && !package_import_method.allows_hardlinks();
+                if is_cas && !package_import_method.allows_reflink() {
                     let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
-                    crate::platform::detach_package_hardlinks(&pkg_dir)?;
+                    crate::platform::upgrade_package_to_independent_copies(&pkg_dir)?;
+                } else if scope_detach || cas_import_detach {
+                    let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+                    crate::platform::detach_package_hardlinks_if_needed(&pkg_dir, true)?;
                 }
-                return Ok(());
+                return Ok(false);
             }
             let backup = store_root.join(format!(".tmp-old-{}-{seq}", std::process::id()));
             if lpm_common::rename_entry_with_retry(final_dir, &backup).is_ok() {
                 match lpm_common::rename_entry_with_retry(staging_dir, final_dir) {
                     Ok(()) => {
                         let _ = remove_path_entry(&backup);
-                        Ok(())
+                        Ok(true)
                     }
                     Err(err) => {
                         let _ = lpm_common::rename_entry_with_retry(&backup, final_dir);
@@ -2160,11 +2603,17 @@ fn publish_project_link_dir(
                 )
             {
                 let _ = remove_path_entry(staging_dir);
-                if project_scope_requires_reuse_detach(v2t, defer_script_detach) {
+                let scope_detach = project_scope_requires_reuse_detach(v2t, defer_script_detach);
+                let is_cas = v2t.target.materialization == Materialization::CasBacked;
+                let cas_import_detach = is_cas && !package_import_method.allows_hardlinks();
+                if is_cas && !package_import_method.allows_reflink() {
                     let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
-                    crate::platform::detach_package_hardlinks(&pkg_dir)?;
+                    crate::platform::upgrade_package_to_independent_copies(&pkg_dir)?;
+                } else if scope_detach || cas_import_detach {
+                    let pkg_dir = final_dir.join("node_modules").join(&v2t.target.name);
+                    crate::platform::detach_package_hardlinks_if_needed(&pkg_dir, true)?;
                 }
-                Ok(())
+                Ok(false)
             } else {
                 remove_path_entry(final_dir).map_err(|e| {
                     LpmError::Store(format!(
@@ -2178,7 +2627,8 @@ fn publish_project_link_dir(
                         staging_dir.display(),
                         final_dir.display()
                     ))
-                })
+                })?;
+                Ok(true)
             }
         }
         Err(e) => Err(LpmError::Store(format!(
@@ -2426,7 +2876,12 @@ fn write_hidden_fallback_entries(
             }
         };
 
-    if entries.len() > 64 {
+    #[cfg(unix)]
+    const PARALLEL_HIDDEN_SYMLINKS_MIN: usize = 257;
+    #[cfg(not(unix))]
+    const PARALLEL_HIDDEN_SYMLINKS_MIN: usize = 65;
+
+    if entries.len() >= PARALLEL_HIDDEN_SYMLINKS_MIN {
         let workers = std::thread::available_parallelism()
             .map_or(4, std::num::NonZeroUsize::get)
             .clamp(2, 4)
@@ -5213,7 +5668,13 @@ mod tests {
         // while multiple concurrent workers call `populate_project_link_entry` with
         // `trust_existing_local_store = false` (matching concurrent `lpm ci` members).
         let _epoch = enter_shared_store_publish_epoch(&store_root);
-        let ready = VirtualStoreReadyState::probe(&store_root, &store, true);
+        let ready = VirtualStoreReadyState::probe(
+            &store_root,
+            &store,
+            true,
+            lpm_common::PackageImportMethod::Auto,
+            false,
+        );
         let first = populate_project_link_entry(
             &store_root,
             &v2t,
@@ -5245,7 +5706,13 @@ mod tests {
                 let pd = &pending;
                 writers.push(scope.spawn(move || {
                     b.wait();
-                    let ready = VirtualStoreReadyState::probe(sr, st, false);
+                    let ready = VirtualStoreReadyState::probe(
+                        sr,
+                        st,
+                        false,
+                        lpm_common::PackageImportMethod::Auto,
+                        false,
+                    );
                     let res = populate_project_link_entry(
                         sr,
                         t,
@@ -5289,7 +5756,13 @@ mod tests {
         });
 
         // `force_restage = true` must bypass epoch reuse and re-publish cleanly.
-        let forced_ready = VirtualStoreReadyState::probe(&store_root, &store, false);
+        let forced_ready = VirtualStoreReadyState::probe(
+            &store_root,
+            &store,
+            false,
+            lpm_common::PackageImportMethod::Auto,
+            false,
+        );
         let forced = populate_project_link_entry(
             &store_root,
             &v2t,
@@ -5357,5 +5830,371 @@ mod tests {
             shared_root.join("ms@2.1.3+aaa").exists(),
             "live virtual-store keys must be preserved when pruning is deferred"
         );
+    }
+
+    #[test]
+    fn shared_store_publish_epoch_upgrades_tightened_copy_in_place_and_skips_subsequent_copy_members()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_home = tmp.path().join("home");
+        let lpm_root = lpm_common::LpmRoot::from_dir(lpm_home);
+        let store = Store::from_lpm_root(&lpm_root);
+        let sri = "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+        let obj_dir = store.paths().object_dir(sri).unwrap();
+        std::fs::create_dir_all(&obj_dir).unwrap();
+        std::fs::write(
+            obj_dir.join("package.json"),
+            r#"{"name":"epoch-copy-pkg","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(obj_dir.join("index.js"), b"module.exports = 'v1';\n").unwrap();
+
+        let store_root = tmp.path().join("workspace/node_modules/.lpm");
+        std::fs::create_dir_all(&store_root).unwrap();
+
+        let mut v2t = make_test_v2_target("epoch-copy-pkg", "1.0.0", true);
+        v2t.source_sri = sri.to_string();
+        Arc::make_mut(&mut v2t.target).store_path = obj_dir;
+        let platform = lpm_store::v2::PlatformTuple::current();
+        let key_map = crate::v2::keymap::derive_graph_keys(
+            &[Arc::new(v2t.clone())],
+            &platform,
+            lpm_store::v2::LinkerModeTag::Isolated,
+            None,
+        )
+        .unwrap();
+        let key = key_map.get_for(&v2t).unwrap().clone();
+        let final_dir = link_dir_in(&store_root, &key);
+        let pkg_dir = final_dir.join("node_modules").join("epoch-copy-pkg");
+        let meta_platform = Arc::new(LinkMetaPlatform {
+            os: platform.os.to_string(),
+            cpu: platform.cpu.to_string(),
+            libc: platform.libc,
+        });
+        let pending = lpm_store::v2::PendingStoreIndex::new();
+
+        let _epoch = enter_shared_store_publish_epoch(&store_root);
+
+        // 1. First member publishes under `Auto`.
+        let ready_auto = VirtualStoreReadyState::probe(
+            &store_root,
+            &store,
+            true,
+            lpm_common::PackageImportMethod::Auto,
+            false,
+        );
+        let first = populate_project_link_entry(
+            &store_root,
+            &v2t,
+            &store,
+            &key_map,
+            &meta_platform,
+            None,
+            false,
+            false,
+            true,
+            ready_auto,
+            false,
+            &pending,
+        )
+        .unwrap();
+        assert!(first.freshly_populated);
+
+        // Simulate post-install build output that must survive in-place Copy upgrade.
+        std::fs::write(pkg_dir.join(".lpm-built"), b"ok\n").unwrap();
+        std::fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+        std::fs::write(pkg_dir.join("dist/out.js"), b"export const x = 1;\n").unwrap();
+
+        #[cfg(unix)]
+        let (final_dir_ino_before, index_ino_before) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                std::fs::symlink_metadata(&final_dir).unwrap().ino(),
+                std::fs::symlink_metadata(pkg_dir.join("index.js"))
+                    .unwrap()
+                    .ino(),
+            )
+        };
+
+        // 2. Second member in the same publish epoch requires `Copy` (tightened):
+        // must upgrade files in place WITHOUT swapping `final_dir` or wiping `.lpm-built`.
+        let ready_copy_1 = VirtualStoreReadyState::probe(
+            &store_root,
+            &store,
+            false,
+            lpm_common::PackageImportMethod::Copy,
+            true,
+        );
+        let second = populate_project_link_entry(
+            &store_root,
+            &v2t,
+            &store,
+            &key_map,
+            &meta_platform,
+            None,
+            false,
+            false,
+            true,
+            ready_copy_1,
+            false,
+            &pending,
+        )
+        .unwrap();
+        assert!(
+            !second.freshly_populated,
+            "tightened Copy member in active publish epoch must upgrade in place, not directory-swap"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join(".lpm-built")).unwrap(),
+            "ok\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join("dist/out.js")).unwrap(),
+            "export const x = 1;\n"
+        );
+        #[cfg(unix)]
+        let index_ino_after_copy_1 = {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            assert_eq!(
+                std::fs::symlink_metadata(&final_dir).unwrap().ino(),
+                final_dir_ino_before,
+                "final_dir inode must stay identical across in-place Copy upgrade"
+            );
+            let meta = std::fs::symlink_metadata(pkg_dir.join("index.js")).unwrap();
+            assert_eq!(meta.nlink(), 1);
+            assert_ne!(
+                meta.ino(),
+                index_ino_before,
+                "in-place Copy upgrade must replace file with an independent copy inode"
+            );
+            assert_ne!(meta.permissions().mode() & 0o200, 0);
+            meta.ino()
+        };
+
+        // 3. Third member in the same publish epoch also requires `Copy`: must skip
+        // redundant re-copy because epoch already recorded `Copy`.
+        let ready_copy_2 = VirtualStoreReadyState::probe(
+            &store_root,
+            &store,
+            false,
+            lpm_common::PackageImportMethod::Copy,
+            true,
+        );
+        let third = populate_project_link_entry(
+            &store_root,
+            &v2t,
+            &store,
+            &key_map,
+            &meta_platform,
+            None,
+            false,
+            false,
+            true,
+            ready_copy_2,
+            false,
+            &pending,
+        )
+        .unwrap();
+        assert!(!third.freshly_populated);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                std::fs::symlink_metadata(pkg_dir.join("index.js"))
+                    .unwrap()
+                    .ino(),
+                index_ino_after_copy_1,
+                "subsequent Copy member in the same publish epoch must skip redundant re-copy"
+            );
+        }
+
+        // 4. Forced fresh restage under `Auto` must overwrite the epoch's recorded
+        // `Copy` method back to `Auto`, so a subsequent `Copy` member upgrades the
+        // freshly restaged files in place instead of assuming they are still `Copy`.
+        let ready_auto_force = VirtualStoreReadyState::probe(
+            &store_root,
+            &store,
+            false,
+            lpm_common::PackageImportMethod::Auto,
+            false,
+        );
+        let fourth = populate_project_link_entry(
+            &store_root,
+            &v2t,
+            &store,
+            &key_map,
+            &meta_platform,
+            None,
+            true,
+            false,
+            true,
+            ready_auto_force,
+            false,
+            &pending,
+        )
+        .unwrap();
+        assert!(fourth.freshly_populated);
+        #[cfg(unix)]
+        let index_ino_after_forced_auto = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(pkg_dir.join("index.js"))
+                .unwrap()
+                .ino()
+        };
+
+        let ready_copy_3 = VirtualStoreReadyState::probe(
+            &store_root,
+            &store,
+            false,
+            lpm_common::PackageImportMethod::Copy,
+            true,
+        );
+        let fifth = populate_project_link_entry(
+            &store_root,
+            &v2t,
+            &store,
+            &key_map,
+            &meta_platform,
+            None,
+            false,
+            false,
+            true,
+            ready_copy_3,
+            false,
+            &pending,
+        )
+        .unwrap();
+        assert!(!fifth.freshly_populated);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_ne!(
+                std::fs::symlink_metadata(pkg_dir.join("index.js"))
+                    .unwrap()
+                    .ino(),
+                index_ino_after_forced_auto,
+                "forced Auto restage must overwrite epoch method so subsequent Copy member upgrades in place"
+            );
+        }
+
+        // 5. New steady-state warm epoch: two non-tightened `Copy` members reusing
+        // an existing entry must leave file inodes untouched (0 rewrites), while a
+        // subsequent tightened `Copy` member still upgrades in place once.
+        drop(_epoch);
+        let _epoch_steady = enter_shared_store_publish_epoch(&store_root);
+        #[cfg(unix)]
+        let index_ino_before_steady = {
+            use std::os::unix::fs::MetadataExt as _;
+            std::fs::symlink_metadata(pkg_dir.join("index.js"))
+                .unwrap()
+                .ino()
+        };
+        for _ in 0..2 {
+            let ready_steady = VirtualStoreReadyState::probe(
+                &store_root,
+                &store,
+                false,
+                lpm_common::PackageImportMethod::Copy,
+                false,
+            );
+            let reused = populate_project_link_entry(
+                &store_root,
+                &v2t,
+                &store,
+                &key_map,
+                &meta_platform,
+                None,
+                false,
+                true,
+                true,
+                ready_steady,
+                false,
+                &pending,
+            )
+            .unwrap();
+            assert!(!reused.freshly_populated);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                std::fs::symlink_metadata(pkg_dir.join("index.js"))
+                    .unwrap()
+                    .ino(),
+                index_ino_before_steady,
+                "two non-tightened Copy members reusing a warm entry must perform zero rewrites"
+            );
+        }
+
+        let ready_tightened = VirtualStoreReadyState::probe(
+            &store_root,
+            &store,
+            false,
+            lpm_common::PackageImportMethod::Copy,
+            true,
+        );
+        let upgraded_after_steady = populate_project_link_entry(
+            &store_root,
+            &v2t,
+            &store,
+            &key_map,
+            &meta_platform,
+            None,
+            false,
+            true,
+            true,
+            ready_tightened,
+            false,
+            &pending,
+        )
+        .unwrap();
+        assert!(!upgraded_after_steady.freshly_populated);
+        #[cfg(unix)]
+        let index_ino_after_steady_tighten = {
+            use std::os::unix::fs::MetadataExt as _;
+            let ino = std::fs::symlink_metadata(pkg_dir.join("index.js"))
+                .unwrap()
+                .ino();
+            assert_ne!(
+                ino, index_ino_before_steady,
+                "tightened Copy member after unverified warm reuse must upgrade in place"
+            );
+            ino
+        };
+
+        let ready_tightened_2 = VirtualStoreReadyState::probe(
+            &store_root,
+            &store,
+            false,
+            lpm_common::PackageImportMethod::Copy,
+            true,
+        );
+        let skipped_after_verify = populate_project_link_entry(
+            &store_root,
+            &v2t,
+            &store,
+            &key_map,
+            &meta_platform,
+            None,
+            false,
+            true,
+            true,
+            ready_tightened_2,
+            false,
+            &pending,
+        )
+        .unwrap();
+        assert!(!skipped_after_verify.freshly_populated);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(
+                std::fs::symlink_metadata(pkg_dir.join("index.js"))
+                    .unwrap()
+                    .ino(),
+                index_ino_after_steady_tighten,
+                "subsequent tightened Copy member after copy_verified must skip redundant rewrite"
+            );
+        }
     }
 }

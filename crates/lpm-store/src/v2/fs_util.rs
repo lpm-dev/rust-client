@@ -3266,6 +3266,7 @@ pub(crate) mod linux_copy {
             false,
             None,
             true,
+            true,
         );
         if copied.is_err() {
             drop(destination);
@@ -3372,6 +3373,24 @@ pub(crate) mod linux_copy {
         warm_source: bool,
         known_dst_dev: Option<u64>,
     ) -> std::io::Result<u64> {
+        copy_file_at_writable_io_with_reflink(
+            src_dir_fd,
+            dst_dir_fd,
+            name,
+            warm_source,
+            known_dst_dev,
+            true,
+        )
+    }
+
+    pub fn copy_file_at_writable_io_with_reflink(
+        src_dir_fd: RawFd,
+        dst_dir_fd: RawFd,
+        name: &CStr,
+        warm_source: bool,
+        known_dst_dev: Option<u64>,
+        allow_reflink: bool,
+    ) -> std::io::Result<u64> {
         copy_file_at_io_with_mode(
             src_dir_fd,
             dst_dir_fd,
@@ -3380,6 +3399,7 @@ pub(crate) mod linux_copy {
             known_dst_dev,
             true,
             false,
+            allow_reflink,
         )
         .map(|(_, len)| len)
         .map_err(|(_, error)| error)
@@ -3397,6 +3417,7 @@ pub(crate) mod linux_copy {
             .map_err(|(_, error)| error)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_open_files(
         source: &mut File,
         destination: &mut File,
@@ -3405,6 +3426,7 @@ pub(crate) mod linux_copy {
         warm_source: bool,
         known_dst_dev: Option<u64>,
         need_metadata: bool,
+        allow_reflink: bool,
     ) -> std::io::Result<Option<Metadata>> {
         fill(
             source,
@@ -3412,6 +3434,7 @@ pub(crate) mod linux_copy {
             source_metadata,
             warm_source,
             known_dst_dev,
+            allow_reflink,
         )?;
         let mut dst_meta = destination.metadata()?;
         if (dst_meta.permissions().mode() & 0o7777) != mode {
@@ -3459,6 +3482,7 @@ pub(crate) mod linux_copy {
             warm_source,
             known_dst_dev,
             true,
+            true,
         );
         copied.map_err(|error| {
             drop(destination);
@@ -3482,10 +3506,12 @@ pub(crate) mod linux_copy {
             known_dst_dev,
             false,
             true,
+            true,
         )
         .map(|(meta, _)| meta)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_file_at_io_with_mode(
         src_dir_fd: RawFd,
         dst_dir_fd: RawFd,
@@ -3494,6 +3520,7 @@ pub(crate) mod linux_copy {
         known_dst_dev: Option<u64>,
         ensure_owner_writable: bool,
         need_metadata: bool,
+        allow_reflink: bool,
     ) -> Result<(Option<Metadata>, u64), (&'static str, std::io::Error)> {
         // SAFETY: `src_dir_fd` is an open directory descriptor and `name` is NUL-terminated.
         let src_fd = unsafe {
@@ -3542,6 +3569,7 @@ pub(crate) mod linux_copy {
             warm_source,
             known_dst_dev,
             need_metadata,
+            allow_reflink,
         );
         copied.map(|meta| (meta, source_len)).map_err(|error| {
             drop(destination);
@@ -3559,8 +3587,12 @@ pub(crate) mod linux_copy {
         source_metadata: &Metadata,
         warm_source: bool,
         known_dst_dev: Option<u64>,
+        allow_reflink: bool,
     ) -> std::io::Result<()> {
         let len = source_metadata.len();
+        if !allow_reflink {
+            return copy_through_buffer(source, destination, len);
+        }
         let src_dev = source_metadata.dev();
         let non_reflink_device = NO_REFLINK_DEVICES.contains(src_dev);
         let threshold = if warm_source || non_reflink_device {

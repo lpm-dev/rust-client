@@ -1,7 +1,7 @@
 use super::config::NpmrcConfig;
 use super::types::{
-    AuthScope, RegistryTarget, TaggedBool, TaggedPath, TaggedRoot, TaggedValue,
-    TrustedProjectAuthScopes,
+    AuthScope, RegistryTarget, TaggedBool, TaggedPackageImportMethod, TaggedPath, TaggedRoot,
+    TaggedValue, TrustedProjectAuthScopes,
 };
 use lpm_common::{
     TLS_MATERIAL_FILE_SIZE_CAP_BYTES, interpolate_npmrc_env, parse_npmrc_ini_settings,
@@ -1259,6 +1259,23 @@ fn classify_and_apply(key: &str, value: &str, context: ApplyContext<'_>, cfg: &m
             None => cfg.push_warning(source_label, || {
                 format!(
                     "{source_label}:{lineno}: dedupe-peer-dependents expects true or false; skipped"
+                )
+            }),
+        }
+        return;
+    }
+    if key == lpm_common::PACKAGE_IMPORT_METHOD_KEY {
+        match lpm_common::PackageImportMethod::parse_npmrc(value) {
+            Some(parsed) => {
+                cfg.package_import_method = Some(TaggedPackageImportMethod {
+                    value: parsed,
+                    source: source_label.to_string(),
+                    line: lineno,
+                });
+            }
+            None => cfg.push_error(source_label, || {
+                format!(
+                    "{source_label}:{lineno}: invalid `package-import-method` value '{value}'; must be one of: auto | hardlink | clone | copy | clone-or-copy"
                 )
             }),
         }
@@ -3769,5 +3786,28 @@ mod tests {
                 "unenforced security/runtime key {unenforced_security_key:?} must not be silently swallowed"
             );
         }
+    }
+
+    #[test]
+    fn npmrc_parses_package_import_method_and_clone_or_copy_alias_and_rejects_unknown() {
+        let cfg = NpmrcConfig::parse("package-import-method=clone-or-copy\n", "test", &no_env);
+        assert!(cfg.errors.is_empty(), "unexpected errors: {:?}", cfg.errors);
+        assert_eq!(
+            cfg.package_import_method.as_ref().map(|m| m.value),
+            Some(lpm_common::PackageImportMethod::Clone)
+        );
+
+        let cfg_copy = NpmrcConfig::parse("package-import-method=copy\n", "test", &no_env);
+        assert!(cfg_copy.errors.is_empty());
+        assert_eq!(
+            cfg_copy.package_import_method.as_ref().map(|m| m.value),
+            Some(lpm_common::PackageImportMethod::Copy)
+        );
+
+        let cfg_invalid = NpmrcConfig::parse("package-import-method=bogus\n", "test", &no_env);
+        assert!(
+            !cfg_invalid.errors.is_empty(),
+            "unknown package-import-method must record a parse error"
+        );
     }
 }

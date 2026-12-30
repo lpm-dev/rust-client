@@ -548,6 +548,7 @@ fn policy_value_has_enforced_controls(value: &toml::Value) -> bool {
         || table.contains_key(lpm_cli_config::trust_policy_config::TRUST_POLICY_KEY)
         || table.contains_key(lpm_cli_config::trust_policy_config::TRUST_POLICY_IGNORE_AFTER_KEY)
         || table.contains_key(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY)
+        || table.contains_key(lpm_common::PACKAGE_IMPORT_METHOD_KEY)
         || table.contains_key(MIN_LPM_VERSION_POLICY_KEY)
         || table.contains_key(lpm_common::key_storage::ALLOW_FILE_KEY_STORAGE_POLICY_KEY)
         || table.contains_key(lpm_common::key_storage::TRUST_COMMITTED_APPROVALS_POLICY_KEY)
@@ -1661,6 +1662,31 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
             })
         })
         .transpose()?;
+    let package_import_method = table
+        .get(lpm_common::PACKAGE_IMPORT_METHOD_KEY)
+        .map(|value| {
+            let raw = value.as_str().ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "must set `{}` to one of: {}",
+                        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+                        lpm_common::PACKAGE_IMPORT_METHOD_VALUES.join(" | ")
+                    ),
+                )
+            })?;
+            lpm_common::PackageImportMethod::parse(raw).ok_or_else(|| {
+                managed_policy_error(
+                    &path,
+                    format!(
+                        "has invalid `{}` value `{raw}`; expected one of: {}",
+                        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+                        lpm_common::PACKAGE_IMPORT_METHOD_VALUES.join(" | ")
+                    ),
+                )
+            })
+        })
+        .transpose()?;
     let min_lpm_version = table
         .get(MIN_LPM_VERSION_POLICY_KEY)
         .map(|value| {
@@ -1780,6 +1806,9 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         enforced_controls
             .push(lpm_cli_config::exotic_subdeps_config::BLOCK_EXOTIC_SUBDEPS_KEY.to_string());
     }
+    if package_import_method.is_some() {
+        enforced_controls.push(lpm_common::PACKAGE_IMPORT_METHOD_KEY.to_string());
+    }
     if min_lpm_version.is_some() {
         enforced_controls.push(MIN_LPM_VERSION_POLICY_KEY.to_string());
     }
@@ -1820,6 +1849,7 @@ fn load_managed_policy_from_disk(path: PathBuf) -> Result<Option<ManagedPolicy>,
         trust_policy,
         trust_policy_ignore_after_secs,
         block_exotic_subdeps,
+        package_import_method,
         min_lpm_version,
         allow_file_key_storage,
         trust_committed_approvals,
@@ -1997,6 +2027,7 @@ const TOP_LEVEL_MANAGED_KEYS: &[&str] = &[
     "trust-policy",
     "trust-policy-ignore-after-secs",
     "block-exotic-subdeps",
+    "package-import-method",
     "min-lpm-version",
     "allow-file-key-storage",
     "trust-committed-approvals",

@@ -41,6 +41,47 @@ fn managed_policy_write_error(
     )
 }
 
+/// Fail closed with [`LpmError::ManagedPolicyDenied`] when a managed security
+/// policy enforces a stricter `package-import-method` than `requested`.
+pub fn enforce_managed_package_import_method(
+    effective: &EffectiveAuthorizedPosture,
+    requested: lpm_common::PackageImportMethod,
+    source: &str,
+) -> Result<(), LpmError> {
+    let Some(enforced) = effective.managed_floors.package_import_method else {
+        return Ok(());
+    };
+    if !requested.loosens(enforced) {
+        return Ok(());
+    }
+    let policy_path = effective
+        .managed_policy
+        .as_ref()
+        .map_or("managed security policy", |status| status.path.as_str());
+    Err(managed_policy_denied_error(
+        policy_path,
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+        enforced.as_str(),
+        requested.as_str(),
+        format!(
+            "managed security policy `{policy_path}` enforces `{} = \"{}\"`; `{source}` cannot weaken it to \"{}\"",
+            lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+            enforced.as_str(),
+            requested.as_str(),
+        ),
+        Some(source.to_string()),
+    ))
+}
+
+/// Fail closed with [`LpmError::ManagedPolicyDenied`] when saving a global
+/// `package-import-method` weaker than the active managed security policy.
+pub fn enforce_managed_package_import_method_for_config_set(
+    requested: lpm_common::PackageImportMethod,
+) -> Result<(), LpmError> {
+    let effective = super::posture::load_effective_authorized_posture_readonly()?;
+    enforce_managed_package_import_method(&effective, requested, "config")
+}
+
 /// A machine security setting a save persists, with the value it asks for.
 #[derive(Clone, Copy, Debug)]
 pub enum PersistentSecuritySetting {
@@ -457,6 +498,7 @@ pub(super) fn managed_policy_blocks_scope_direct(
         trust_policy: policy.trust_policy,
         trust_policy_ignore_after_secs: policy.trust_policy_ignore_after_secs,
         block_exotic_subdeps: policy.block_exotic_subdeps,
+        package_import_method: policy.package_import_method,
     };
     let min_ver = policy.min_lpm_version.as_ref().map(ToString::to_string);
     let (control, enforced) =

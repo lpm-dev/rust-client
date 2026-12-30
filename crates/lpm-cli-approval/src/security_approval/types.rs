@@ -434,6 +434,7 @@ pub struct ManagedPolicyFloors {
     pub trust_policy: Option<lpm_common::TrustPolicyMode>,
     pub trust_policy_ignore_after_secs: Option<Option<u64>>,
     pub block_exotic_subdeps: Option<bool>,
+    pub package_import_method: Option<lpm_common::PackageImportMethod>,
 }
 
 impl ManagedPolicyFloors {
@@ -637,6 +638,7 @@ pub(super) struct ManagedPolicy {
     /// `Some(None)` means the managed policy explicitly sets `0` (enforce on all ages).
     pub(super) trust_policy_ignore_after_secs: Option<Option<u64>>,
     pub(super) block_exotic_subdeps: Option<bool>,
+    pub(super) package_import_method: Option<lpm_common::PackageImportMethod>,
     pub(super) min_lpm_version: Option<lpm_semver::Version>,
     pub(super) allow_file_key_storage: Option<bool>,
     pub(super) trust_committed_approvals: Option<bool>,

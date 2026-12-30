@@ -57,6 +57,7 @@ pub(super) struct InstallSetupContext {
     pub(super) strict_peer_dependencies: bool,
     pub(super) pubgrub_opt_out: bool,
     pub(super) configured_linker_mode: lpm_linker::LinkerMode,
+    pub(super) package_import_method: lpm_common::PackageImportMethod,
     pub(super) peer_conflict_auto_isolation_allowed: bool,
     pub(super) auto_isolated_peer_conflicts: bool,
     pub(super) linker_mode: lpm_linker::LinkerMode,
@@ -302,6 +303,11 @@ pub(super) fn prepare_install_setup_context(
         Some(&pkg),
     )
     .map_err(LpmError::Config)?;
+    let package_import_method = crate::linker_config::resolve_effective_package_import_method(
+        input.project_dir,
+        &global_config,
+        Some(&effective_posture),
+    )?;
     let peer_conflict_auto_isolation_allowed = matches!(
         linker_source,
         crate::linker_config::LinkerModeSource::Default
@@ -379,6 +385,7 @@ pub(super) fn prepare_install_setup_context(
         strict_peer_dependencies,
         pubgrub_opt_out,
         configured_linker_mode,
+        package_import_method,
         peer_conflict_auto_isolation_allowed,
         auto_isolated_peer_conflicts,
         linker_mode,

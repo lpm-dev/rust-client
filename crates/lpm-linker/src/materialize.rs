@@ -1,7 +1,7 @@
 use crate::platform::create_fs_symlink;
 use lpm_common::LpmError;
 use std::path::Path;
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(windows)]
 use std::path::PathBuf;
 
 #[cfg(any(target_os = "linux", windows))]
@@ -213,24 +213,54 @@ pub(crate) fn copy_dir_recursive_excluding(
 /// Pre-computed per-install / per-object hints to avoid repeated per-package
 /// syscalls (`geteuid`, `stat`, `dir_supports_reflink`, per-file `fstatat`, and
 /// macOS post-`clonefile` `chmod`/marker `lstat`s).
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ProjectMaterializeHints {
     /// True when the global store object's regular files are known immutable
-    /// (`0o444`/`0o555` on Linux non-CoW, or No-Write-Data DACL on Windows NTFS).
+    /// (`0o444`/`0o555` on Linux, or No-Write-Data DACL on Windows NTFS).
     #[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
     pub(crate) source_known_readonly: bool,
     /// True when the global store object has no internal `.lpm-*`/`.integrity`
     /// markers inside its tree and (on macOS) already carries `0o755` root mode.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) clean_package_root: bool,
+    /// True when CoW reflinks / `clonefile` / ReFS block clones are permitted
+    /// (`false` under `package-import-method = copy`).
+    pub(crate) allow_reflink: bool,
+    /// True when the macOS source object directory was verified owner-writable
+    /// (`mode & 0o200 != 0`) so post-`clonefile` root `lstat` can be skipped.
+    #[cfg(target_os = "macos")]
+    pub(crate) object_dir_owner_writable: bool,
+    #[cfg(target_os = "linux")]
+    pub(crate) linux_src_dev: Option<u64>,
     #[cfg(target_os = "linux")]
     pub(crate) linux_dst_dev: Option<u64>,
+    /// Pre-opened destination package root directory fd on Linux (created via
+    /// `mkdirat` from cached `vstore_fd`), letting materialization skip
+    /// `create_dir_all(dst)` and `open(dst)`.
     #[cfg(target_os = "linux")]
-    pub(crate) linux_dst_supports_reflink: Option<bool>,
-    #[cfg(target_os = "linux")]
-    pub(crate) linux_euid: Option<libc::uid_t>,
+    pub(crate) linux_dst_base_fd: Option<std::os::fd::RawFd>,
     #[cfg(windows)]
     pub(crate) windows_refs_support: Option<Option<Option<u64>>>,
+}
+
+impl Default for ProjectMaterializeHints {
+    fn default() -> Self {
+        Self {
+            source_known_readonly: false,
+            clean_package_root: false,
+            allow_reflink: true,
+            #[cfg(target_os = "macos")]
+            object_dir_owner_writable: false,
+            #[cfg(target_os = "linux")]
+            linux_src_dev: None,
+            #[cfg(target_os = "linux")]
+            linux_dst_dev: None,
+            #[cfg(target_os = "linux")]
+            linux_dst_base_fd: None,
+            #[cfg(windows)]
+            windows_refs_support: None,
+        }
+    }
 }
 
 /// Regular-file tallies observed during file-by-file linking or copying,
@@ -326,6 +356,9 @@ pub(crate) fn materialize_project_package_dir(
             warm_source,
             excluded_root_names,
             hints.clean_package_root,
+            hints.allow_reflink,
+            #[cfg(target_os = "macos")]
+            hints.object_dir_owner_writable,
         )?;
         Ok(None)
     }
@@ -426,6 +459,7 @@ fn materialize_project_package_dir_windows(
                         cfg.warm_source,
                         cfg.refs_support,
                         known_len,
+                        cfg.refs_support.is_some(),
                     )?;
                 } else if let Err(e) = std::fs::hard_link(&src_buf, &dst_buf) {
                     let is_cross_device = e.kind() == std::io::ErrorKind::CrossesDevices;
@@ -448,6 +482,7 @@ fn materialize_project_package_dir_windows(
                             cfg.refs_support
                         },
                         known_len,
+                        !is_cross_device && cfg.refs_support.is_some(),
                     )?;
                 }
             }
@@ -458,9 +493,13 @@ fn materialize_project_package_dir_windows(
     }
 
     std::fs::create_dir_all(dst)?;
-    let refs_support = hints
-        .windows_refs_support
-        .unwrap_or_else(|| lpm_store::v2::windows_pair_refs_support(src, dst));
+    let refs_support = if !hints.allow_reflink {
+        None
+    } else {
+        hints
+            .windows_refs_support
+            .unwrap_or_else(|| lpm_store::v2::windows_pair_refs_support(src, dst))
+    };
     let effective_hardlinks = allow_hardlinks && refs_support.is_none();
     let allow_hardlinks_atomic = AtomicBool::new(effective_hardlinks);
     let observed_files = AtomicU64::new(0);
@@ -861,6 +900,22 @@ fn materialize_project_package_dir_linux(
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    fn open_dir_at_fd(base_fd: libc::c_int, rel: &CStr) -> Result<OwnedFd, LpmError> {
+        // SAFETY: `base_fd` is a live open directory fd and `rel` is NUL-terminated.
+        let fd = unsafe {
+            libc::openat(
+                base_fd,
+                rel.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(LpmError::Io(std::io::Error::last_os_error()));
+        }
+        // SAFETY: `fd` is an exclusively owned open directory descriptor.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
     fn stat_fd(fd: libc::c_int) -> std::io::Result<libc::stat> {
         let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
         // SAFETY: `fd` is a live descriptor and `st` is writable.
@@ -875,6 +930,7 @@ fn materialize_project_package_dir_linux(
     struct WalkCfg<'a> {
         dst_dev: u64,
         warm_source: bool,
+        allow_reflink: bool,
         source_known_readonly: bool,
         use_hardlinks: &'a AtomicBool,
         observed_files: &'a AtomicU64,
@@ -1055,20 +1111,22 @@ fn materialize_project_package_dir_linux(
                                     linked = true;
                                 } else {
                                     let err = std::io::Error::last_os_error();
-                                    if err.raw_os_error() == Some(libc::EXDEV) {
+                                    if linkat_error_latches_hardlinks_off(err.raw_os_error()) {
                                         cfg.use_hardlinks.store(false, Ordering::Relaxed);
                                     }
                                 }
                             }
                         }
                         if !linked {
-                            let copied_len = lpm_store::v2::linux_copy_file_at_writable_io(
-                                src_fd,
-                                dst_fd,
-                                c_name,
-                                cfg.warm_source,
-                                Some(cfg.dst_dev),
-                            )?;
+                            let copied_len =
+                                lpm_store::v2::linux_copy_file_at_writable_io_with_reflink(
+                                    src_fd,
+                                    dst_fd,
+                                    c_name,
+                                    cfg.warm_source,
+                                    Some(cfg.dst_dev),
+                                    cfg.allow_reflink,
+                                )?;
                             observed_len = Some(copied_len);
                         }
                         if !is_root_os_junk {
@@ -1095,31 +1153,37 @@ fn materialize_project_package_dir_linux(
         Ok(child_dirs)
     }
 
-    std::fs::create_dir_all(dst)?;
     let root_src_fd = open_dir_fd(src)?;
-    let root_dst_fd = open_dir_fd(dst)?;
-    let src_dev = stat_fd(root_src_fd.as_raw_fd())?.st_dev as u64;
+    let root_dst_owned = match hints.linux_dst_base_fd {
+        Some(_) => None,
+        None => {
+            std::fs::create_dir_all(dst)?;
+            Some(open_dir_fd(dst)?)
+        }
+    };
+    let root_dst_raw_fd = hints
+        .linux_dst_base_fd
+        .unwrap_or_else(|| root_dst_owned.as_ref().expect("opened dst fd").as_raw_fd());
+    let src_dev = match hints.linux_src_dev {
+        Some(dev) => dev,
+        None => stat_fd(root_src_fd.as_raw_fd())?.st_dev as u64,
+    };
     let dst_dev = match hints.linux_dst_dev {
         Some(dev) => dev,
-        None => stat_fd(root_dst_fd.as_raw_fd())?.st_dev as u64,
+        None => stat_fd(root_dst_raw_fd)?.st_dev as u64,
     };
-    let euid = hints.linux_euid.unwrap_or_else(|| {
-        static LINUX_EUID: std::sync::OnceLock<libc::uid_t> = std::sync::OnceLock::new();
-        // SAFETY: `geteuid` has no preconditions and is thread-safe.
-        *LINUX_EUID.get_or_init(|| unsafe { libc::geteuid() })
-    });
-    let dst_supports_reflink = hints
-        .linux_dst_supports_reflink
-        .unwrap_or_else(|| lpm_store::v2::linux_dir_supports_reflink(dst));
-    let use_hardlinks = AtomicBool::new(
-        allow_hardlinks && euid != 0 && src_dev == dst_dev && !dst_supports_reflink,
-    );
+    let use_hardlinks = AtomicBool::new(should_use_linux_hardlinks(
+        allow_hardlinks,
+        src_dev,
+        dst_dev,
+    ));
     let observed_files = AtomicU64::new(0);
     let observed_bytes = AtomicU64::new(0);
     let all_sizes_observed = AtomicBool::new(true);
     let cfg = WalkCfg {
         dst_dev,
         warm_source,
+        allow_reflink: hints.allow_reflink,
         source_known_readonly: hints.source_known_readonly,
         use_hardlinks: &use_hardlinks,
         observed_files: &observed_files,
@@ -1137,39 +1201,30 @@ fn materialize_project_package_dir_linux(
 
     let depth1 = process_single_dir(
         root_src_fd.as_raw_fd(),
-        root_dst_fd.as_raw_fd(),
+        root_dst_raw_fd,
         cfg,
         excluded_root_names,
     )?;
-    drop(root_src_fd);
-    drop(root_dst_fd);
     if depth1.is_empty() {
         return Ok(finish_tally());
     }
 
-    // Shared per-directory work queue: keeps at most 2 open FDs per worker
-    // regardless of tree depth, drains small packages single-threaded, and
-    // fans out across helper workers once >= 12 directories are queued (fixing
-    // deep/wide single-branch packages like `next/dist/*`).
+    // Shared per-directory work queue using paths relative to `root_src_fd` /
+    // `root_dst_raw_fd` so every subdir opens via `openat` without repeating
+    // root-to-leaf path traversal and keeps open FDs bounded regardless of depth.
     struct DirQueue {
-        items: Vec<(PathBuf, PathBuf)>,
+        items: Vec<CString>,
         pending: usize,
         err: Option<LpmError>,
     }
-    let init_items: Vec<(PathBuf, PathBuf)> = depth1
-        .into_iter()
-        .map(|name| {
-            let os = std::ffi::OsStr::from_bytes(name.as_bytes());
-            (src.join(os), dst.join(os))
-        })
-        .collect();
-    let init_len = init_items.len();
+    let init_len = depth1.len();
     let queue = std::sync::Mutex::new(DirQueue {
-        items: init_items,
+        items: depth1,
         pending: init_len,
         err: None,
     });
     let cv = std::sync::Condvar::new();
+    let root_src_raw_fd = root_src_fd.as_raw_fd();
 
     let drain_until = |stop_at: usize| {
         // Guard against panic while `g.pending` counts a popped item so
@@ -1197,7 +1252,7 @@ fn materialize_project_package_dir_linux(
             }
         }
         loop {
-            let (s, d) = {
+            let rel = {
                 let mut g = queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1209,8 +1264,8 @@ fn materialize_project_package_dir_linux(
                     if g.items.len() >= stop_at {
                         return;
                     }
-                    if let Some(pair) = g.items.pop() {
-                        break pair;
+                    if let Some(item) = g.items.pop() {
+                        break item;
                     }
                     g = cv
                         .wait(g)
@@ -1222,16 +1277,24 @@ fn materialize_project_package_dir_linux(
                 cv: &cv,
                 armed: true,
             };
-            let res = (|| -> Result<Vec<(PathBuf, PathBuf)>, LpmError> {
-                let sfd = open_dir_fd(&s)?;
-                let dfd = open_dir_fd(&d)?;
+            let res = (|| -> Result<Vec<CString>, LpmError> {
+                let sfd = open_dir_at_fd(root_src_raw_fd, &rel)?;
+                let dfd = open_dir_at_fd(root_dst_raw_fd, &rel)?;
                 let kids = process_single_dir(sfd.as_raw_fd(), dfd.as_raw_fd(), cfg, &[])?;
-                let mut kid_paths = Vec::with_capacity(kids.len());
+                let rel_bytes = rel.as_bytes();
+                let mut kid_rels = Vec::with_capacity(kids.len());
                 for kid in &kids {
-                    let os = std::ffi::OsStr::from_bytes(kid.as_bytes());
-                    kid_paths.push((s.join(os), d.join(os)));
+                    let kid_bytes = kid.as_bytes();
+                    let mut joined = Vec::with_capacity(rel_bytes.len() + 1 + kid_bytes.len());
+                    joined.extend_from_slice(rel_bytes);
+                    joined.push(b'/');
+                    joined.extend_from_slice(kid_bytes);
+                    let c_joined = CString::new(joined).map_err(|_| {
+                        LpmError::Store("invalid NUL byte in child relative path".to_owned())
+                    })?;
+                    kid_rels.push(c_joined);
                 }
-                Ok(kid_paths)
+                Ok(kid_rels)
             })();
             // Inner lock block so `g` always drops BEFORE `panic_guard` on unwind,
             // preventing self-deadlock on the non-reentrant `std::sync::Mutex`.
@@ -1240,11 +1303,11 @@ fn materialize_project_package_dir_linux(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 match res {
-                    Ok(kid_paths) => {
-                        let added = kid_paths.len();
+                    Ok(kid_rels) => {
+                        let added = kid_rels.len();
                         if added > 0 {
                             g.items.reserve(added);
-                            g.items.extend(kid_paths);
+                            g.items.extend(kid_rels);
                             g.pending += added;
                         }
                         g.pending -= 1;
@@ -1265,7 +1328,7 @@ fn materialize_project_package_dir_linux(
         }
     };
 
-    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 12;
+    const INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS: usize = 32;
     drain_until(INTRA_PKG_PARALLEL_MIN_QUEUED_DIRS);
     {
         let g = queue
@@ -1307,18 +1370,19 @@ fn materialize_project_package_dir_linux(
     Ok(finish_tally())
 }
 
-#[cfg(all(test, target_os = "linux"))]
-fn should_use_linux_hardlinks(
-    allow_hardlinks: bool,
-    src_dev: u64,
-    dst_dev: u64,
-    euid: libc::uid_t,
-    dst: &Path,
-) -> bool {
-    allow_hardlinks
-        && euid != 0
-        && src_dev == dst_dev
-        && !lpm_store::v2::linux_dir_supports_reflink(dst)
+#[cfg(target_os = "linux")]
+#[inline]
+fn linkat_error_latches_hardlinks_off(raw_errno: Option<i32>) -> bool {
+    matches!(
+        raw_errno,
+        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM)
+    )
+}
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn should_use_linux_hardlinks(allow_hardlinks: bool, src_dev: u64, dst_dev: u64) -> bool {
+    allow_hardlinks && src_dev == dst_dev
 }
 
 fn materialize_dir_recursive(
@@ -1336,9 +1400,13 @@ fn materialize_dir_recursive(
         warm_source,
         excluded_root_names,
         false,
+        true,
+        #[cfg(target_os = "macos")]
+        false,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialize_dir_recursive_with_hints(
     src: &Path,
     dst: &Path,
@@ -1347,10 +1415,14 @@ fn materialize_dir_recursive_with_hints(
     warm_source: bool,
     excluded_root_names: &[&str],
     clean_root_0755: bool,
+    allow_reflink: bool,
+    #[cfg(target_os = "macos")] object_dir_owner_writable: bool,
 ) -> Result<(), LpmError> {
     let mut allow_hardlinks = allow_hardlinks;
     #[cfg(windows)]
-    let refs_support = {
+    let refs_support = if !allow_reflink {
+        None
+    } else {
         std::fs::create_dir_all(dst)?;
         lpm_store::v2::windows_pair_refs_support(src, dst)
     };
@@ -1367,10 +1439,13 @@ fn materialize_dir_recursive_with_hints(
         windows_verify_immutable,
         warm_source,
         refs_support,
-        true,
+        allow_reflink,
+        allow_reflink,
         true,
         excluded_root_names,
         clean_root_0755,
+        #[cfg(target_os = "macos")]
+        object_dir_owner_writable,
     )
 }
 
@@ -1425,26 +1500,22 @@ fn materialize_dir_recursive_inner(
     warm_source: bool,
     refs_support: Option<Option<u64>>,
     allow_clonefile: bool,
+    allow_reflink: bool,
     create_parents: bool,
     excluded_root_names: &[&str],
     clean_root_0755: bool,
+    #[cfg(target_os = "macos")] object_dir_owner_writable: bool,
 ) -> Result<(), LpmError> {
-    // On macOS, try clonefile first (copies entire directory tree as CoW in one syscall).
-    // Clean v2 registry objects already carry `0o755` root mode and zero extraction-time
-    // markers, so `try_clonefile` skips the post-clone `chmod` and legacy marker checks,
-    // still stripping `.lpm-security.json` in case a concurrent process or
-    // `lpm store verify --deep --fix` backfilled it after `clean_package_root` was read.
     #[cfg(target_os = "macos")]
     if allow_clonefile && try_clonefile(src, dst) {
         use std::os::unix::fs::PermissionsExt;
 
-        // Cloning from a read-only (`0555` / `chmod -R a-w`) global store
-        // preserves read-only directory/file modes in the CoW clone. Check the
-        // cloned root once (O(1) on normal `0755` stores) and recursively
-        // restore owner write permissions only when the cloned root lacks `0200`
-        // so `node_modules/` remains patchable and deletable (`rm -rf`).
-        let cloned_root_readonly = std::fs::symlink_metadata(dst)
-            .is_ok_and(|meta| (meta.permissions().mode() & 0o200) == 0);
+        let cloned_root_readonly = if object_dir_owner_writable {
+            false
+        } else {
+            std::fs::symlink_metadata(dst)
+                .is_ok_and(|meta| (meta.permissions().mode() & 0o200) == 0)
+        };
         if cloned_root_readonly {
             restore_cloned_tree_owner_write_macos(dst);
         }
@@ -1538,7 +1609,14 @@ fn materialize_dir_recursive_inner(
             #[cfg(not(windows))]
             let file_can_hardlink = *allow_hardlinks;
             if !file_can_hardlink {
-                copy_regular_file(&src_path, &dst_path, warm_source, refs_support, known_len)?;
+                copy_regular_file(
+                    &src_path,
+                    &dst_path,
+                    warm_source,
+                    refs_support,
+                    known_len,
+                    allow_reflink,
+                )?;
             } else if let Err(e) = std::fs::hard_link(&src_path, &dst_path) {
                 // Short-circuit cross-device (`EXDEV`) failures for the rest of
                 // this directory tree so we don't pay a failed `link(2)` syscall
@@ -1559,6 +1637,7 @@ fn materialize_dir_recursive_inner(
                     false,
                     if is_cross_device { None } else { refs_support },
                     known_len,
+                    allow_reflink,
                 )?;
             }
         }
@@ -1574,8 +1653,11 @@ fn materialize_dir_recursive_inner(
             warm_source,
             refs_support,
             false,
+            allow_reflink,
             false,
             &[],
+            false,
+            #[cfg(target_os = "macos")]
             false,
         )?;
     }
@@ -1589,10 +1671,11 @@ fn copy_regular_file(
     warm_source: bool,
     refs_support: Option<Option<u64>>,
     known_len: Option<u64>,
+    allow_reflink: bool,
 ) -> Result<(), LpmError> {
     #[cfg(target_os = "linux")]
     {
-        let _ = (refs_support, known_len);
+        let _ = (refs_support, known_len, allow_reflink);
         if warm_source {
             lpm_store::v2::linux_copy_file_warm_io(src, dst)?;
         } else {
@@ -1602,6 +1685,7 @@ fn copy_regular_file(
     }
     #[cfg(windows)]
     {
+        let _ = allow_reflink;
         lpm_store::v2::windows_copy_file_io_with_refs(
             src,
             dst,
@@ -1611,9 +1695,43 @@ fn copy_regular_file(
         )?;
         Ok(())
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
     {
         let _ = (warm_source, refs_support, known_len);
+        if allow_reflink {
+            std::fs::copy(src, dst)?;
+        } else {
+            use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+            let mut source = lpm_common::open_nofollow(src)?;
+            let src_meta = source.metadata()?;
+            if !src_meta.is_file() {
+                return Err(LpmError::Store(format!(
+                    "refusing to copy non-regular file while linking package store entry: {}",
+                    src.display()
+                )));
+            }
+            let mode = (src_meta.permissions().mode() & 0o777) | 0o200;
+            let mut destination = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(dst)?;
+            if let Err(err) = std::io::copy(&mut source, &mut destination) {
+                drop(destination);
+                let _ = std::fs::remove_file(dst);
+                return Err(err.into());
+            }
+            if let Err(err) = destination.set_permissions(std::fs::Permissions::from_mode(mode)) {
+                drop(destination);
+                let _ = std::fs::remove_file(dst);
+                return Err(err.into());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (warm_source, refs_support, known_len, allow_reflink);
         std::fs::copy(src, dst)?;
         Ok(())
     }
@@ -1696,8 +1814,11 @@ mod tests {
                 false,
                 None,
                 false,
+                true,
                 false,
                 &[],
+                false,
+                #[cfg(target_os = "macos")]
                 false,
             )
             .is_err(),
@@ -1720,8 +1841,11 @@ mod tests {
                     false,
                     None,
                     false,
+                    true,
                     false,
                     &[],
+                    false,
+                    #[cfg(target_os = "macos")]
                     false,
                 )
                 .is_err(),
@@ -1732,24 +1856,26 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn linux_hardlink_guard_disables_hardlinks_for_root_euid() {
-        let dir = tempfile::tempdir().unwrap();
+    fn linux_hardlinks_enable_uniformly_on_same_device_and_latch_on_fatal_errnos() {
         assert!(
-            !should_use_linux_hardlinks(true, 1, 1, 0, dir.path()),
-            "root (UID 0) must never hardlink shared CAS objects"
+            should_use_linux_hardlinks(true, 1, 1),
+            "same-device Linux volumes must enable read-only hardlinks uniformly"
         );
         assert!(
-            !should_use_linux_hardlinks(false, 1, 1, 1000, dir.path()),
+            !should_use_linux_hardlinks(false, 1, 1),
             "allow_hardlinks=false must disable hardlinks"
         );
         assert!(
-            !should_use_linux_hardlinks(true, 1, 2, 1000, dir.path()),
+            !should_use_linux_hardlinks(true, 1, 2),
             "cross-device src/dst must disable hardlinks"
         );
-        let expected = !lpm_store::v2::linux_dir_supports_reflink(dir.path());
-        assert_eq!(
-            should_use_linux_hardlinks(true, 1, 1, 1000, dir.path()),
-            expected
+        assert!(linkat_error_latches_hardlinks_off(Some(libc::EXDEV)));
+        assert!(linkat_error_latches_hardlinks_off(Some(libc::EOPNOTSUPP)));
+        assert!(linkat_error_latches_hardlinks_off(Some(libc::ENOSYS)));
+        assert!(linkat_error_latches_hardlinks_off(Some(libc::EPERM)));
+        assert!(
+            !linkat_error_latches_hardlinks_off(Some(libc::EMLINK)),
+            "EMLINK must stay per-file fallback without latching hardlinks off"
         );
     }
 
@@ -1759,7 +1885,7 @@ mod tests {
      {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
-        struct RestoreDirMode(PathBuf);
+        struct RestoreDirMode(std::path::PathBuf);
         impl Drop for RestoreDirMode {
             fn drop(&mut self) {
                 let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));

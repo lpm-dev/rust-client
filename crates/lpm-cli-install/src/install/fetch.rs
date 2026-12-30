@@ -1946,6 +1946,16 @@ pub(super) async fn run_online_fetch_phase(
                 if isolate_for_strict_hoist {
                     plan = plan.with_isolated_virtual_store()?;
                 }
+                let resolved_import_method = store_v2.package_import_method();
+                let recorded_import_method =
+                    crate::linker_config::recorded_install_hash_package_import_method(
+                        &project_dir_buf,
+                    );
+                let import_method_tightened =
+                    crate::linker_config::package_import_method_tightened(
+                        recorded_import_method,
+                        resolved_import_method,
+                    );
                 let trust_local_store = allow_trust_local_store
                     && crate::linker_config::should_trust_existing_local_store(
                         &project_dir_buf,
@@ -1967,6 +1977,8 @@ pub(super) async fn run_online_fetch_phase(
                     };
                 let mut plan = plan
                     .with_strict_hoist(strict_hoist)
+                    .with_package_import_method(resolved_import_method)
+                    .with_import_method_tightened(import_method_tightened)
                     .with_trust_existing_local_store(trust_local_store)
                     .with_deferred_store_pruning(defer_store_pruning)
                     .with_defer_script_detach(defer_script_detach)
@@ -7759,9 +7771,18 @@ fn run_inline_project_link(
         Ok((materialized, freshly_populated, link_timings)) => {
             let ms = link_start.elapsed().as_millis();
             if let Some(claim) = workspace_claim {
+                let (materialized_import_method, copy_verified, full_detach_verified) =
+                    workspace_materialization::effective_materialized_import_method(
+                        &link.plan,
+                        &target_with_fresh,
+                        freshly_populated,
+                    );
                 claim.complete(Ok(workspace_materialization::LinkMaterialization {
                     materialized: materialized.clone(),
                     freshly_populated,
+                    materialized_import_method,
+                    copy_verified,
+                    full_detach_verified,
                     ms,
                     timings: link_timings,
                     waits: super::timing::LinkTaskWaits::default(),

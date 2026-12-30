@@ -420,13 +420,78 @@ fn configured_v2_store_for_fetch(
 ) -> Result<Arc<lpm_store::v2::Store>, LpmError> {
     let object_integrity_policy =
         crate::commands::config::resolve_object_integrity_policy(global_config)?;
+    let user_method = global_config.get_package_import_method()?;
+    let env_method = lpm_cli_config::read_package_import_method_env()?;
+    let home = lpm_common::npm_home_dir();
+    let npmrc_layers = lpm_registry::NpmrcConfig::read_setting_layers(
+        Path::new("."),
+        home.as_deref(),
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+    );
+    let npm_config_env = npmrc_layers
+        .env
+        .as_deref()
+        .map(|raw| {
+            lpm_cli_config::parse_npmrc_package_import_method(
+                raw,
+                "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+            )
+        })
+        .transpose()?;
+    let user_npmrc = npmrc_layers
+        .user
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, "~/.npmrc"))
+        .transpose()?;
+    let posture = crate::security_approval::load_effective_authorized_posture_readonly()?;
+    if let Some(method) = env_method {
+        crate::security_approval::enforce_managed_package_import_method(
+            &posture,
+            method,
+            lpm_common::ENV_PACKAGE_IMPORT_METHOD,
+        )?;
+    }
+    if let Some(method) = npm_config_env {
+        crate::security_approval::enforce_managed_package_import_method(
+            &posture,
+            method,
+            "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+        )?;
+    }
+    if let Some(method) = user_method {
+        crate::security_approval::enforce_managed_package_import_method(
+            &posture,
+            method,
+            "~/.lpm/config.toml",
+        )?;
+    }
+    if let Some(method) = user_npmrc {
+        crate::security_approval::enforce_managed_package_import_method(
+            &posture, method, "~/.npmrc",
+        )?;
+    }
+    let package_import_method = lpm_cli_config::resolve_package_import_method_layers(
+        lpm_cli_config::PackageImportMethodInputs {
+            managed: posture.managed_floors.package_import_method,
+            user: user_method,
+            user_npmrc,
+            project_toml: None,
+            npmrc: None,
+            npm_config_env,
+            env: env_method,
+            force_security_floor: global_config
+                .get_bool("force-security-floor")
+                .unwrap_or(false),
+        },
+    )
+    .method;
     Ok(Arc::new(
         lpm_store::v2::Store::from_lpm_root_for_version_with_object_integrity_policy(
             lpm_root,
             store_version,
             object_integrity_policy,
         )
-        .with_readonly_hardlink_objects(true),
+        .with_package_import_method(package_import_method),
     ))
 }
 
@@ -1750,6 +1815,39 @@ mod tests {
         assert_eq!(
             kept_names,
             std::collections::BTreeSet::from(["child-a", "child-b", "wrapper"])
+        );
+    }
+
+    #[test]
+    fn configured_v2_store_for_fetch_fails_closed_on_unreadable_managed_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let lpm_home = dir.path().join("lpm-home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let broken_policy = dir.path().join("broken-policy.toml");
+        std::fs::write(&broken_policy, "not valid toml = [[[\n").unwrap();
+
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(broken_policy.as_os_str().to_os_string()),
+            ),
+            (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+            ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+        ]);
+
+        let root = LpmRoot::from_dir(lpm_home);
+        let cfg = crate::commands::config::GlobalConfig::empty();
+        let err = configured_v2_store_for_fetch(&root, &cfg, lpm_store::StoreVersion::V2)
+            .expect_err("broken managed policy must fail closed on lpm fetch");
+        assert!(
+            matches!(err, LpmError::Config(_)),
+            "expected Config error for broken managed policy, got: {err:?}"
+        );
+        assert_eq!(err.error_code(), "config");
+        assert!(
+            err.to_string().contains("managed security policy"),
+            "expected managed security policy diagnostic, got: {err}"
         );
     }
 }

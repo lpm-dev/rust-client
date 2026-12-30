@@ -1824,6 +1824,7 @@ fn config_list_json_reports_every_known_effective_key() {
             "verify-deps-before-run",
             "resolution-mode",
             "linker",
+            "package-import-method",
             "workspace-concurrency",
             "tunnel.relay-url",
         ]
@@ -4351,4 +4352,125 @@ fn config_set_key_storage_file_persists_and_enforces_managed_policy_and_anti_dow
             "expected wrong vault key diagnostic, got:\n{wrong_err}"
         );
     }
+}
+
+#[tokio::test]
+async fn install_honors_env_and_managed_policy_package_import_method_copy_end_to_end() {
+    use support::mock_registry::MockRegistry;
+
+    let mock = MockRegistry::start().await;
+    mock.with_manifest_package(
+        serde_json::json!({
+            "name": "copy-check-pkg",
+            "version": "1.0.0",
+            "main": "index.js"
+        }),
+        &[("index.js", b"module.exports = 'copied';\n")],
+    )
+    .await;
+
+    // 1. Event-driven install under `LPM_PACKAGE_IMPORT_METHOD=copy` produces
+    // independent owner-writable files (`nlink == 1`) and records `im:copy`.
+    let env_project = TempProject::empty(
+        r#"{
+            "name": "env-copy-project",
+            "version": "1.0.0",
+            "dependencies": {
+                "copy-check-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    let env_out = support::lpm_with_registry(&env_project, &mock.url())
+        .env("LPM_PACKAGE_IMPORT_METHOD", "copy")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run lpm install with LPM_PACKAGE_IMPORT_METHOD=copy");
+    assert!(
+        env_out.status.success(),
+        "install with LPM_PACKAGE_IMPORT_METHOD=copy failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&env_out.stdout),
+        String::from_utf8_lossy(&env_out.stderr),
+    );
+    let env_index = env_project
+        .path()
+        .join("node_modules/copy-check-pkg/index.js");
+    assert_eq!(
+        std::fs::read_to_string(&env_index).unwrap(),
+        "module.exports = 'copied';\n"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let meta = std::fs::metadata(&env_index).unwrap();
+        assert_eq!(meta.nlink(), 1, "Copy install must produce nlink == 1");
+        assert_ne!(
+            meta.permissions().mode() & 0o200,
+            0,
+            "Copy install must produce owner-writable files"
+        );
+    }
+    let install_hash =
+        std::fs::read_to_string(env_project.path().join(".lpm/install-hash")).unwrap();
+    assert!(
+        install_hash.lines().any(|line| line == "im:copy"),
+        "install-hash must record im:copy:\n{install_hash}"
+    );
+
+    // 2. Managed security policy `package-import-method = "copy"` enforces `nlink == 1`
+    // copies and denies weaker `LPM_PACKAGE_IMPORT_METHOD=hardlink`.
+    let managed_project = TempProject::empty(
+        r#"{
+            "name": "managed-copy-project",
+            "version": "1.0.0",
+            "dependencies": {
+                "copy-check-pkg": "^1.0.0"
+            }
+        }"#,
+    );
+    let policy_path = managed_project.home().join("managed-policy.toml");
+    std::fs::write(&policy_path, "package-import-method = \"copy\"\n").unwrap();
+
+    let denied = support::lpm_with_registry(&managed_project, &mock.url())
+        .env("LPM_SECURITY_POLICY_PATH", &policy_path)
+        .env("LPM_PACKAGE_IMPORT_METHOD", "hardlink")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run lpm install with weaker env under managed copy policy");
+    assert!(
+        !denied.status.success(),
+        "managed copy policy must reject LPM_PACKAGE_IMPORT_METHOD=hardlink"
+    );
+
+    let allowed = support::lpm_with_registry(&managed_project, &mock.url())
+        .env("LPM_SECURITY_POLICY_PATH", &policy_path)
+        .env_remove("LPM_PACKAGE_IMPORT_METHOD")
+        .args(["install", "--no-security-summary", "--no-skills"])
+        .output()
+        .expect("run lpm install under managed copy policy");
+    assert!(
+        allowed.status.success(),
+        "install under managed copy policy failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&allowed.stdout),
+        String::from_utf8_lossy(&allowed.stderr),
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+        let managed_index = managed_project
+            .path()
+            .join("node_modules/copy-check-pkg/index.js");
+        let meta = std::fs::metadata(&managed_index).unwrap();
+        assert_eq!(
+            meta.nlink(),
+            1,
+            "managed copy policy must produce nlink == 1"
+        );
+        assert_ne!(meta.permissions().mode() & 0o200, 0);
+    }
+    let managed_hash =
+        std::fs::read_to_string(managed_project.path().join(".lpm/install-hash")).unwrap();
+    assert!(
+        managed_hash.lines().any(|line| line == "im:copy"),
+        "managed copy install-hash must record im:copy:\n{managed_hash}"
+    );
 }

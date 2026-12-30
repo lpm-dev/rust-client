@@ -948,6 +948,8 @@ pub struct ReusableObjectValidationBatch {
     file_cas: Option<FileCasValidationBatch>,
     objects_tier_hardened: Arc<std::sync::atomic::AtomicBool>,
     meta_dir_verified: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(unix)]
+    meta_dir_fd: Arc<std::sync::OnceLock<Option<std::os::fd::OwnedFd>>>,
 }
 
 fn parse_manifest_name_from_bytes(bytes: &[u8]) -> Option<String> {
@@ -1084,6 +1086,246 @@ impl Store {
         super::object_record::refresh_timestamps_if_unchanged(object_dir, pending);
     }
 
+    /// Lazily convert a pre-existing writable (`0644`/`0755`) Linux store object
+    /// to read-only (`0444`/`0555`) regular files in place.
+    ///
+    /// Order invariant: strictly verify the old `ObjectRecord` FIRST so tampered
+    /// objects are never blessed, `fchmod` regular files in place (preserving
+    /// directories at `0755` and keeping all 6 drift anchors untouched), populate
+    /// `tree_content_digest` + `expected_file_count` + `expected_total_bytes` if
+    /// absent, and atomically write `ObjectRecord { readonly_files: true }`.
+    /// Skips quietly once per run on ROFS or foreign-owned stores.
+    #[cfg(target_os = "linux")]
+    fn try_convert_writable_object_to_readonly_locked(
+        &self,
+        sri: &str,
+        object_dir: &Path,
+        policy: ObjectIntegrityPolicy,
+    ) -> LazyReadonlyConversionOutcome {
+        use std::sync::atomic::Ordering;
+
+        if !self.readonly_hardlink_objects
+            || !self.package_import_method.allows_hardlinks()
+            || self.file_cas.is_some()
+            || policy != ObjectIntegrityPolicy::Source
+            || self.force_reverify
+            || self
+                .lazy_readonly_conversion_disabled
+                .load(Ordering::Relaxed)
+            || self
+                .lazy_readonly_conversion_skipped
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(sri)
+            || !super::integrity::is_real_directory(object_dir)
+        {
+            return LazyReadonlyConversionOutcome::Skipped;
+        }
+        let mark_skipped = || {
+            self.lazy_readonly_conversion_skipped
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(sri.to_owned());
+        };
+        if !self.is_store_writable_for_sidecar_update(object_dir) {
+            self.lazy_readonly_conversion_disabled
+                .store(true, Ordering::Relaxed);
+            return LazyReadonlyConversionOutcome::Skipped;
+        }
+        let Ok(_move_write_guard) = self.object_move_lock(sri).try_write() else {
+            return LazyReadonlyConversionOutcome::Skipped;
+        };
+        let Ok(Some(_adopt_lock)) = self.try_acquire_object_adopt_lock(sri) else {
+            return LazyReadonlyConversionOutcome::Skipped;
+        };
+        if super::integrity::object_identity_is_in_tree(object_dir) {
+            mark_skipped();
+            return LazyReadonlyConversionOutcome::Skipped;
+        }
+        let Some(mut record) = super::object_record::read_object_record(object_dir) else {
+            return LazyReadonlyConversionOutcome::Skipped;
+        };
+        if record.source_sri != sri
+            || record.readonly_files
+            || record.adopted_link_pkg_dir.is_some()
+            || record.object_integrity != source_object_integrity(sri)
+        {
+            if record.adopted_link_pkg_dir.is_some()
+                || record.object_integrity != source_object_integrity(sri)
+            {
+                mark_skipped();
+            }
+            return LazyReadonlyConversionOutcome::Skipped;
+        }
+
+        // Verify the old record strictly BEFORE touching any permissions.
+        // Evict ONLY on confirmed content-digest mismatch; metadata/ctime drift
+        // (e.g. legacy store restored via tar/cp/Docker layer) or transient I/O
+        // errors return `Skipped` so valid store objects remain reusable offline.
+        let (blake3_digest, file_count, total_bytes) = if let Some(expected_blake3) =
+            record.tree_content_digest.as_deref()
+        {
+            let Ok((actual_digest, files, bytes)) =
+                super::tree_hash::compute_object_tree_blake3_content_digest(
+                    object_dir, false, false,
+                )
+            else {
+                return LazyReadonlyConversionOutcome::Skipped;
+            };
+            if actual_digest == expected_blake3 {
+                (actual_digest, files, bytes)
+            } else {
+                // Retry with root OS metadata (`.DS_Store`, `Thumbs.db`,
+                // `desktop.ini`) excluded before concluding corruption, matching
+                // `verify_object_dir_deep`.
+                let Ok((cleaned_digest, cleaned_files, cleaned_bytes)) =
+                    super::tree_hash::compute_object_tree_blake3_content_digest(
+                        object_dir, true, false,
+                    )
+                else {
+                    return LazyReadonlyConversionOutcome::Skipped;
+                };
+                if cleaned_digest == expected_blake3 {
+                    if try_strip_root_os_junk_files(object_dir).is_err() {
+                        return LazyReadonlyConversionOutcome::Skipped;
+                    }
+                    (cleaned_digest, cleaned_files, cleaned_bytes)
+                } else {
+                    let _ = super::integrity::remove_unusable_object_dir(
+                        object_dir,
+                        "lazy readonly conversion integrity mismatch",
+                    );
+                    return LazyReadonlyConversionOutcome::EvictedCorrupt;
+                }
+            }
+        } else {
+            let verified_old = if record.tree_snapshot.metadata_basis
+                == MetadataBasis::StructuralWindow
+            {
+                match verify_structural_window_record(
+                    object_dir,
+                    &record,
+                    ObjectIntegrityPolicy::Source,
+                    false,
+                ) {
+                    Ok(true) => true,
+                    Ok(false) => {
+                        mark_skipped();
+                        return LazyReadonlyConversionOutcome::Skipped;
+                    }
+                    Err(_) => return LazyReadonlyConversionOutcome::Skipped,
+                }
+            } else {
+                let Ok(actual_meta) = compute_tree_metadata_integrities(object_dir) else {
+                    return LazyReadonlyConversionOutcome::Skipped;
+                };
+                let strict_match = actual_meta.metadata == record.tree_snapshot.metadata_integrity
+                    || (trust_restored_store_enabled(policy)
+                        && record.tree_snapshot.metadata_integrity_no_ctime.as_deref()
+                            == Some(actual_meta.metadata_no_ctime.as_str()));
+                if strict_match {
+                    true
+                } else if record.tree_snapshot.content_integrity
+                    != source_object_integrity(&record.source_sri)
+                {
+                    let schema = record.tree_snapshot.content_schema();
+                    match compute_object_tree_integrities_for_schema(object_dir, schema) {
+                        Ok(tree) if tree.content == record.tree_snapshot.content_integrity => true,
+                        Ok(_) => {
+                            let _ = super::integrity::remove_unusable_object_dir(
+                                object_dir,
+                                "lazy readonly conversion content integrity mismatch",
+                            );
+                            return LazyReadonlyConversionOutcome::EvictedCorrupt;
+                        }
+                        Err(_) => return LazyReadonlyConversionOutcome::Skipped,
+                    }
+                } else {
+                    // Legacy source-policy record without a content digest whose
+                    // metadata/ctime drifted (e.g. cache restore or container
+                    // copy): leave intact and reusable instead of evicting, and
+                    // memoize so this process does not re-walk on every check.
+                    mark_skipped();
+                    return LazyReadonlyConversionOutcome::Skipped;
+                }
+            };
+            if !verified_old {
+                mark_skipped();
+                return LazyReadonlyConversionOutcome::Skipped;
+            }
+            if try_strip_root_os_junk_files(object_dir).is_err() {
+                return LazyReadonlyConversionOutcome::Skipped;
+            }
+            let Ok((digest, files, bytes)) =
+                super::tree_hash::compute_object_tree_blake3_content_digest(
+                    object_dir, false, false,
+                )
+            else {
+                return LazyReadonlyConversionOutcome::Skipped;
+            };
+            // Persist `tree_content_digest` + completeness counts BEFORE `fchmod`
+            // so a crash mid-conversion leaves a verifiable BLAKE3 anchor.
+            record.tree_content_digest = Some(digest.clone());
+            if record.expected_file_count.is_none() {
+                record.expected_file_count = Some(files);
+            }
+            if record.expected_total_bytes.is_none() {
+                record.expected_total_bytes = Some(bytes);
+            }
+            if let Err(err) = super::object_record::replace_object_record(object_dir, &record) {
+                if let LpmError::Io(io_err) = &err
+                    && matches!(
+                        io_err.raw_os_error(),
+                        Some(libc::EROFS | libc::EACCES | libc::EPERM)
+                    )
+                {
+                    self.lazy_readonly_conversion_disabled
+                        .store(true, Ordering::Relaxed);
+                }
+                return LazyReadonlyConversionOutcome::Skipped;
+            }
+            (digest, files, bytes)
+        };
+
+        match fchmod_regular_files_readonly_in_place(object_dir) {
+            Ok(()) => {}
+            Err(err) => {
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EROFS | libc::EACCES | libc::EPERM)
+                ) {
+                    self.lazy_readonly_conversion_disabled
+                        .store(true, Ordering::Relaxed);
+                }
+                return LazyReadonlyConversionOutcome::Skipped;
+            }
+        }
+
+        let Ok(post_meta) = compute_tree_metadata_integrities(object_dir) else {
+            return LazyReadonlyConversionOutcome::Skipped;
+        };
+        record
+            .tree_snapshot
+            .reset_to_strict_metadata(post_meta.metadata, post_meta.metadata_no_ctime);
+        record.readonly_files = true;
+        if record.tree_content_digest.is_none() {
+            record.tree_content_digest = Some(blake3_digest);
+        }
+        if record.expected_file_count.is_none() {
+            record.expected_file_count = Some(file_count);
+        }
+        if record.expected_total_bytes.is_none() {
+            record.expected_total_bytes = Some(total_bytes);
+        }
+        if super::object_record::replace_object_record(object_dir, &record).is_err() {
+            return LazyReadonlyConversionOutcome::Skipped;
+        }
+        LazyReadonlyConversionOutcome::Converted {
+            files: record.expected_file_count.unwrap_or(file_count),
+            bytes: record.expected_total_bytes.unwrap_or(total_bytes),
+        }
+    }
+
     /// Reads the `manifest_name` for a warm-linked registry target using the
     /// `ObjectRecord` sidecar when populated (zero `package.json` reads on
     /// current v2 objects), falling back to `materialized_dir/package.json` for
@@ -1155,6 +1397,18 @@ impl ExtractedObject {
             return None;
         }
         Some((record.readonly_files, record.clean_package_root))
+    }
+
+    /// Cached `has_bundled_node_modules` hint from this process's cold extraction.
+    pub fn has_bundled_node_modules(&self) -> Option<bool> {
+        self.published_record
+            .as_ref()
+            .and_then(|record| record.has_bundled_node_modules)
+    }
+
+    /// Freshly published objects always carry `0o755` owner-writable root dir mode.
+    pub fn object_dir_owner_writable(&self) -> bool {
+        self.published_record.is_some()
     }
 
     /// Returns `true` when this process won the canonical `objects/<sri>`
@@ -1469,6 +1723,11 @@ pub struct Store {
     /// tree digests on non-reflink Linux volumes so project-local virtual
     /// stores can safely hardlink immutable global objects.
     readonly_hardlink_objects: bool,
+    package_import_method: lpm_common::PackageImportMethod,
+    #[cfg(target_os = "linux")]
+    lazy_readonly_conversion_disabled: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "linux")]
+    lazy_readonly_conversion_skipped: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     /// SRIs already freshly published or deeply verified during this `Store`
     /// handle's `--force` run, avoiding repeated tree walks across shared link
     /// entries and workspace members.
@@ -1770,6 +2029,19 @@ impl Store {
             .clone()
     }
 
+    /// Returns `true` when a background link-preclone session is currently
+    /// active on this store handle.
+    pub fn has_active_link_preclones(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.link_preclones().is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     /// Adopt a precloned copy of `object_dir` (if a background preclone worker
     /// produced one during resolution) into `destination` via rename.
     /// Returns `(adopted, preclone_wait_ns)`.
@@ -1883,6 +2155,13 @@ impl Store {
             bypass_warm_index: false,
             force_reverify: false,
             readonly_hardlink_objects: false,
+            package_import_method: lpm_common::PackageImportMethod::Auto,
+            #[cfg(target_os = "linux")]
+            lazy_readonly_conversion_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            lazy_readonly_conversion_skipped: Arc::new(std::sync::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
             verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
@@ -1955,6 +2234,13 @@ impl Store {
             bypass_warm_index: false,
             force_reverify: false,
             readonly_hardlink_objects: false,
+            package_import_method: lpm_common::PackageImportMethod::Auto,
+            #[cfg(target_os = "linux")]
+            lazy_readonly_conversion_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            lazy_readonly_conversion_skipped: Arc::new(std::sync::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
             verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
@@ -2023,6 +2309,13 @@ impl Store {
             bypass_warm_index: false,
             force_reverify: false,
             readonly_hardlink_objects: false,
+            package_import_method: lpm_common::PackageImportMethod::Auto,
+            #[cfg(target_os = "linux")]
+            lazy_readonly_conversion_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            lazy_readonly_conversion_skipped: Arc::new(std::sync::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
             verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
@@ -2084,6 +2377,13 @@ impl Store {
             bypass_warm_index: false,
             force_reverify: false,
             readonly_hardlink_objects: false,
+            package_import_method: lpm_common::PackageImportMethod::Auto,
+            #[cfg(target_os = "linux")]
+            lazy_readonly_conversion_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
+            lazy_readonly_conversion_skipped: Arc::new(std::sync::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
             verified_force_sris: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             #[cfg(unix)]
             link_preclones: Arc::new(std::sync::RwLock::new(None)),
@@ -2167,11 +2467,30 @@ impl Store {
     }
 
     /// Enable read-only (`0o444`/`0o555`) object extraction with BLAKE3 tree
-    /// digests on Linux non-CoW volumes so project-local virtual stores can
-    /// safely hardlink global CAS files without writable shared inodes.
+    /// digests on Linux and Windows local volumes so project-local virtual
+    /// stores can safely hardlink global CAS files without writable shared inodes.
     pub fn with_readonly_hardlink_objects(mut self, enabled: bool) -> Self {
         self.readonly_hardlink_objects = enabled;
         self
+    }
+
+    /// Configure the active [`lpm_common::PackageImportMethod`] for object
+    /// extraction and materialization on this store handle.
+    ///
+    /// Keeps virtual-store project-local object optimizations (such as lazy
+    /// structural snapshots) enabled under every import method; only read-only
+    /// file extraction and hardlink conversion are gated on
+    /// `method.allows_hardlinks()`.
+    pub fn with_package_import_method(mut self, method: lpm_common::PackageImportMethod) -> Self {
+        self.package_import_method = method;
+        self.readonly_hardlink_objects = true;
+        self
+    }
+
+    /// Active [`lpm_common::PackageImportMethod`] configured on this store handle.
+    #[inline]
+    pub fn package_import_method(&self) -> lpm_common::PackageImportMethod {
+        self.package_import_method
     }
 
     /// Return `(expected_file_count, expected_total_bytes)` recorded at
@@ -5445,15 +5764,18 @@ impl Store {
         let mut unused_timings = ReusableObjectCheckTimings::default();
         let Some(VerifiedObjectDetails {
             integrity: mut object_integrity,
-            readonly_files,
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            mut readonly_files,
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
             manifest_name,
             pending_manifest_name_backfill,
             mut pending_timestamp_refresh,
-            expected_file_count,
-            expected_total_bytes,
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            mut expected_file_count,
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            mut expected_total_bytes,
         }) = object_integrity_with_flags_or_remove_with_timings(
             &object_dir,
             "before cache reuse",
@@ -5495,6 +5817,20 @@ impl Store {
         if let Some(pending) = pending_timestamp_refresh {
             self.try_refresh_timestamps_locked(sri, &object_dir, &pending);
         }
+        #[cfg(target_os = "linux")]
+        if !readonly_files {
+            match self.try_convert_writable_object_to_readonly_locked(sri, &object_dir, policy) {
+                LazyReadonlyConversionOutcome::Converted { files, bytes } => {
+                    readonly_files = true;
+                    expected_file_count = expected_file_count.or(Some(files));
+                    expected_total_bytes = expected_total_bytes.or(Some(bytes));
+                }
+                LazyReadonlyConversionOutcome::EvictedCorrupt => {
+                    return Ok(None);
+                }
+                LazyReadonlyConversionOutcome::Skipped => {}
+            }
+        }
         self.backfill_security_cache_if_enabled(&object_dir, sri);
         Ok(Some(ReusableObject {
             path: object_dir,
@@ -5526,6 +5862,8 @@ impl Store {
                 .map(|_| FileCasValidationBatch::default()),
             objects_tier_hardened: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             meta_dir_verified: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(unix)]
+            meta_dir_fd: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -5564,28 +5902,34 @@ impl Store {
         let dir_verified_real = object_meta
             .as_ref()
             .is_ok_and(|meta| meta.is_dir() && !lpm_common::is_symlink_or_junction(meta));
-        let (dir_mtime_nanos, dir_ctime_nanos, dir_ino, dir_nlink) = object_meta
-            .as_ref()
-            .ok()
-            .filter(|_| dir_verified_real)
-            .map_or((None, None, None, None), |meta| {
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .and_then(|d| i128::try_from(d.as_nanos()).ok());
-                #[cfg(unix)]
-                let (ctime, ino, nlink) = {
-                    use std::os::unix::fs::MetadataExt as _;
-                    let ctime = i128::from(meta.ctime())
-                        .checked_mul(1_000_000_000)
-                        .and_then(|s| s.checked_add(i128::from(meta.ctime_nsec())));
-                    (ctime, Some(meta.ino()), Some(meta.nlink()))
-                };
-                #[cfg(not(unix))]
-                let (ctime, ino, nlink) = (None, None, None);
-                (mtime, ctime, ino, nlink)
-            });
+        let (dir_mtime_nanos, dir_ctime_nanos, dir_ino, dir_nlink, dir_owner_writable) =
+            object_meta
+                .as_ref()
+                .ok()
+                .filter(|_| dir_verified_real)
+                .map_or((None, None, None, None, None), |meta| {
+                    let mtime = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .and_then(|d| i128::try_from(d.as_nanos()).ok());
+                    #[cfg(unix)]
+                    let (ctime, ino, nlink, owner_writable) = {
+                        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+                        let ctime = i128::from(meta.ctime())
+                            .checked_mul(1_000_000_000)
+                            .and_then(|s| s.checked_add(i128::from(meta.ctime_nsec())));
+                        (
+                            ctime,
+                            Some(meta.ino()),
+                            Some(meta.nlink()),
+                            Some((meta.permissions().mode() & 0o200) != 0),
+                        )
+                    };
+                    #[cfg(not(unix))]
+                    let (ctime, ino, nlink, owner_writable) = (None, None, None, None);
+                    (mtime, ctime, ino, nlink, owner_writable)
+                });
         if object_missing && !self.try_migrate_prior_virtual_object(sri, policy)? {
             if let Some((adopted_dir, record)) =
                 self.resolve_adopted_object_dir(&object_dir, sri, policy)
@@ -5654,8 +5998,11 @@ impl Store {
             dir_ctime_nanos,
             dir_ino,
             dir_nlink,
+            dir_owner_writable,
             tier_already_hardened: false,
             meta_parent_verified: false,
+            #[cfg(unix)]
+            meta_dir_fd: None,
         };
         if let Some(batch) = validation_batch {
             use std::sync::atomic::Ordering;
@@ -5672,18 +6019,29 @@ impl Store {
                 batch.meta_dir_verified.store(true, Ordering::Release);
                 hints.meta_parent_verified = true;
             }
+            #[cfg(unix)]
+            if hints.meta_parent_verified {
+                use std::os::fd::AsRawFd as _;
+                let cached = batch
+                    .meta_dir_fd
+                    .get_or_init(|| super::object_record::open_meta_dir_fd(&object_dir));
+                hints.meta_dir_fd = cached.as_ref().map(|fd| fd.as_raw_fd());
+            }
         }
         let Some(VerifiedObjectDetails {
             integrity: mut object_integrity,
-            readonly_files,
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            mut readonly_files,
             clean_package_root,
             no_optional_peers,
             no_lifecycle_scripts,
             manifest_name,
             pending_manifest_name_backfill,
             mut pending_timestamp_refresh,
-            expected_file_count,
-            expected_total_bytes,
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            mut expected_file_count,
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            mut expected_total_bytes,
         }) = object_integrity_with_flags_or_remove_with_timings(
             &object_dir,
             "before cache reuse",
@@ -5733,6 +6091,22 @@ impl Store {
         }
         if let Some(pending) = pending_timestamp_refresh {
             self.try_refresh_timestamps_locked(sri, &object_dir, &pending);
+        }
+        #[cfg(target_os = "linux")]
+        if !readonly_files {
+            match self.try_convert_writable_object_to_readonly_locked(sri, &object_dir, policy) {
+                LazyReadonlyConversionOutcome::Converted { files, bytes } => {
+                    readonly_files = true;
+                    expected_file_count = expected_file_count.or(Some(files));
+                    expected_total_bytes = expected_total_bytes.or(Some(bytes));
+                }
+                LazyReadonlyConversionOutcome::EvictedCorrupt => {
+                    timings.removed_count = timings.removed_count.saturating_add(1);
+                    timings.total_ms = total_start.elapsed().as_millis();
+                    return Ok((None, timings));
+                }
+                LazyReadonlyConversionOutcome::Skipped => {}
+            }
         }
         self.backfill_security_cache_if_enabled(&object_dir, sri);
         timings.total_ms = total_start.elapsed().as_millis();
@@ -6427,6 +6801,7 @@ impl Store {
                     clean_package_root: false,
                     root_package_json: staged.root_package_json,
                     has_root_binding_gyp: staged.has_root_binding_gyp,
+                    has_bundled_node_modules: staged.has_bundled_node_modules,
                     tree_content_digest: staged.tree_content_digest,
                     expected_file_count: staged.expected_file_count,
                     expected_total_bytes: staged.expected_total_bytes,
@@ -7076,24 +7451,13 @@ impl Store {
                 )
         };
         #[cfg(target_os = "linux")]
-        let use_read_only_hardlink_objects = {
-            static LINUX_EUID: std::sync::OnceLock<libc::uid_t> = std::sync::OnceLock::new();
-            // SAFETY: `geteuid` has no preconditions and is thread-safe.
-            let euid = *LINUX_EUID.get_or_init(|| unsafe { libc::geteuid() });
-            self.readonly_hardlink_objects
-                && self.file_cas.is_none()
-                && euid != 0
-                && !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
-                    .ok()
-                    .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
-                && !super::fs_util::linux_copy::dir_supports_reflink(tmp_dir)
-        };
+        let use_read_only_hardlink_objects = self.readonly_hardlink_objects
+            && self.file_cas.is_none()
+            && self.package_import_method.allows_hardlinks();
         #[cfg(windows)]
         let use_read_only_hardlink_objects = self.readonly_hardlink_objects
             && self.file_cas.is_none()
-            && !std::env::var("LPM_PACKAGE_IMPORT_METHOD")
-                .ok()
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("copy"))
+            && self.package_import_method.allows_hardlinks()
             && super::fs_util::windows_copy::dir_is_local_ntfs(tmp_dir);
         #[cfg(not(any(target_os = "linux", windows)))]
         let use_read_only_hardlink_objects = false;
@@ -7289,6 +7653,21 @@ impl Store {
                 return Err(extract_err);
             }
         };
+        let has_bundled_node_modules = Some(
+            extracted.directory_paths.iter().any(|p| {
+                p.components().next().is_some_and(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("node_modules"))
+                })
+            }) || extracted.files.iter().any(|f| {
+                f.relative_path.components().next().is_some_and(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("node_modules"))
+                })
+            }),
+        );
 
         let computed_sri = match &mut tarball_input {
             TarballInput::LocalFile {
@@ -7489,6 +7868,7 @@ impl Store {
                 clean_package_root,
                 root_package_json,
                 has_root_binding_gyp,
+                has_bundled_node_modules,
                 tree_content_digest,
                 expected_file_count: Some(non_junk_files),
                 expected_total_bytes: Some(non_junk_bytes),
@@ -7503,6 +7883,7 @@ impl Store {
                 clean_package_root,
                 root_package_json,
                 has_root_binding_gyp,
+                has_bundled_node_modules,
                 tree_content_digest: recorded.tree_content_digest,
                 expected_file_count: Some(recorded.non_junk_files),
                 expected_total_bytes: Some(recorded.non_junk_bytes),
@@ -7547,6 +7928,7 @@ impl Store {
                             clean_package_root,
                             root_package_json,
                             has_root_binding_gyp,
+                            has_bundled_node_modules,
                             tree_content_digest: fallback_digest,
                             expected_file_count: fallback_files,
                             expected_total_bytes: fallback_bytes,
@@ -7563,6 +7945,7 @@ impl Store {
                         clean_package_root,
                         root_package_json,
                         has_root_binding_gyp,
+                        has_bundled_node_modules,
                         tree_content_digest,
                         expected_file_count,
                         expected_total_bytes,
@@ -7587,6 +7970,7 @@ impl Store {
                         clean_package_root,
                         root_package_json,
                         has_root_binding_gyp,
+                        has_bundled_node_modules,
                         tree_content_digest,
                         expected_file_count,
                         expected_total_bytes,
@@ -7703,6 +8087,7 @@ impl Store {
             clean_package_root,
             root_package_json,
             has_root_binding_gyp,
+            has_bundled_node_modules,
             tree_content_digest,
             expected_file_count,
             expected_total_bytes,
@@ -7843,6 +8228,7 @@ impl Store {
             let record = ObjectRecord::new(sri, object_identity.clone(), tree_snapshot)
                 .with_materialization_flags(readonly_files, clean_package_root, no_optional_peers)
                 .with_no_lifecycle_scripts(no_lifecycle_scripts)
+                .with_has_bundled_node_modules(has_bundled_node_modules)
                 .with_manifest_name(extracted_manifest_name.clone())
                 .with_content_expectations(
                     tree_content_digest,
@@ -11866,6 +12252,7 @@ struct StagedTreeDigests {
     clean_package_root: bool,
     root_package_json: Option<Vec<u8>>,
     has_root_binding_gyp: Option<bool>,
+    has_bundled_node_modules: Option<bool>,
     tree_content_digest: Option<String>,
     expected_file_count: Option<u64>,
     expected_total_bytes: Option<u64>,
@@ -13810,15 +14197,29 @@ fn timed_volume_populate_permit() -> (VolumePopulatePermit, u64) {
 /// `Thumbs.db`, `desktop.ini`) from a verified adopted package directory before
 /// copying or promoting it. Only removes regular non-symlink files.
 fn strip_root_os_junk_files(dir: &Path) {
+    let _ = try_strip_root_os_junk_files(dir);
+}
+
+/// Fallible removal of root-level OS file-manager junk files (`.DS_Store`,
+/// `Thumbs.db`, `desktop.ini`). Returns an error if a present regular junk
+/// file cannot be unlinked (for example on a read-only directory).
+fn try_strip_root_os_junk_files(dir: &Path) -> std::io::Result<()> {
     for name in [".DS_Store", "Thumbs.db", "desktop.ini"] {
         let candidate = dir.join(name);
-        if candidate
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_file())
-        {
-            let _ = std::fs::remove_file(&candidate);
+        match candidate.symlink_metadata() {
+            Ok(meta) if meta.file_type().is_file() => {
+                if let Err(err) = std::fs::remove_file(&candidate)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(err);
+                }
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
+    Ok(())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -13859,6 +14260,9 @@ impl Store {
     /// metadata lock serializes link writes, so the link phase waits on each
     /// copy, and their clones make the copies cheap.
     pub fn copies_link_entries_early(&self) -> bool {
+        if !self.package_import_method.allows_reflink() {
+            return false;
+        }
         #[cfg(test)]
         if self.copies_link_entries_early_on_any_volume {
             return true;
@@ -14707,6 +15111,179 @@ fn verify_structural_window_record(
         return Ok(true);
     }
     Ok(false)
+}
+
+#[cfg(target_os = "linux")]
+enum LazyReadonlyConversionOutcome {
+    Skipped,
+    Converted { files: u64, bytes: u64 },
+    EvictedCorrupt,
+}
+
+#[cfg(target_os = "linux")]
+fn fchmod_regular_files_readonly_in_place(root: &Path) -> std::io::Result<()> {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    const MAX_TRAVERSAL_DEPTH: usize = 256;
+
+    struct DirStream(*mut libc::DIR);
+    impl DirStream {
+        fn from_fd(fd: OwnedFd) -> std::io::Result<Self> {
+            let raw_fd = fd.into_raw_fd();
+            // SAFETY: `raw_fd` is an owned directory descriptor; `fdopendir` takes ownership on success.
+            let dir = unsafe { libc::fdopendir(raw_fd) };
+            if dir.is_null() {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: `fdopendir` failed, so we still own `raw_fd`.
+                unsafe {
+                    libc::close(raw_fd);
+                }
+                return Err(err);
+            }
+            Ok(Self(dir))
+        }
+
+        fn as_raw_fd(&self) -> libc::c_int {
+            // SAFETY: `self.0` is a live `DIR*`.
+            unsafe { libc::dirfd(self.0) }
+        }
+    }
+    impl Drop for DirStream {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is exclusively owned by this `DirStream`.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+
+    fn walk(root: &Path, dir_fd: OwnedFd, dir_path: &Path, depth: usize) -> std::io::Result<()> {
+        if depth > MAX_TRAVERSAL_DEPTH {
+            return Err(std::io::Error::other(
+                "store object directory nesting exceeded conversion limit",
+            ));
+        }
+        let dir_stream = DirStream::from_fd(dir_fd)?;
+        let raw_dir_fd = dir_stream.as_raw_fd();
+        loop {
+            // SAFETY: `__errno_location` returns this thread's valid errno pointer.
+            unsafe {
+                *libc::__errno_location() = 0;
+            }
+            // SAFETY: `dir_stream.0` is a live `DIR*`.
+            let entry = unsafe { libc::readdir(dir_stream.0) };
+            if entry.is_null() {
+                // SAFETY: reading thread-local errno immediately after `readdir`.
+                let err_code = unsafe { *libc::__errno_location() };
+                if err_code != 0 {
+                    return Err(std::io::Error::from_raw_os_error(err_code));
+                }
+                break;
+            }
+            // SAFETY: `entry` is non-null and `d_name` is NUL-terminated.
+            let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            let name_bytes = c_name.to_bytes();
+            if name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            let os_name = OsStr::from_bytes(name_bytes);
+            if super::tree_hash::is_object_metadata_sidecar_name(root, dir_path, os_name) {
+                continue;
+            }
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: `raw_dir_fd` is live, `c_name` is NUL-terminated, `st` is writable.
+            if unsafe {
+                libc::fstatat(
+                    raw_dir_fd,
+                    c_name.as_ptr(),
+                    st.as_mut_ptr(),
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            // SAFETY: `fstatat` initialized `st`.
+            let st = unsafe { st.assume_init() };
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFDIR => {
+                    // SAFETY: `raw_dir_fd` is live and `c_name` is NUL-terminated.
+                    let child_fd = unsafe {
+                        libc::openat(
+                            raw_dir_fd,
+                            c_name.as_ptr(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                        )
+                    };
+                    if child_fd < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // SAFETY: `child_fd` is exclusively owned.
+                    let child_fd = unsafe { OwnedFd::from_raw_fd(child_fd) };
+                    walk(root, child_fd, &dir_path.join(os_name), depth + 1)?;
+                }
+                libc::S_IFREG => {
+                    // SAFETY: `raw_dir_fd` is live and `c_name` is NUL-terminated.
+                    let file_fd = unsafe {
+                        libc::openat(
+                            raw_dir_fd,
+                            c_name.as_ptr(),
+                            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+                        )
+                    };
+                    if file_fd < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // SAFETY: `file_fd` is exclusively owned.
+                    let file_fd = unsafe { OwnedFd::from_raw_fd(file_fd) };
+                    let mut fst = std::mem::MaybeUninit::<libc::stat>::uninit();
+                    // SAFETY: `file_fd` is live and `fst` is writable.
+                    if unsafe { libc::fstat(file_fd.as_raw_fd(), fst.as_mut_ptr()) } != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // SAFETY: `fstat` initialized `fst`.
+                    let fst = unsafe { fst.assume_init() };
+                    if (fst.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                        return Err(std::io::Error::other(
+                            "store object entry changed away from regular file during conversion",
+                        ));
+                    }
+                    let old_mode = fst.st_mode & 0o7777;
+                    let new_mode = 0o444 | (old_mode & 0o111);
+                    if old_mode != new_mode {
+                        // SAFETY: `file_fd` is a verified regular file descriptor.
+                        if unsafe { libc::fchmod(file_fd.as_raw_fd(), new_mode) } != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                }
+                _ => {
+                    return Err(std::io::Error::other(
+                        "refusing to convert store object containing symlink or special file",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    let c_root = CString::new(root.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
+    // SAFETY: `c_root` is NUL-terminated.
+    let root_fd = unsafe {
+        libc::open(
+            c_root.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `root_fd` is a live owned directory descriptor.
+    let root_fd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+    walk(root, root_fd, root, 0)
 }
 
 mod checked_pins;

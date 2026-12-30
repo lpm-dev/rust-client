@@ -14149,6 +14149,7 @@ fn force_reverify_publish_preserves_existing_record_when_swap_fails_and_replaces
         clean_package_root: false,
         root_package_json: None,
         has_root_binding_gyp: None,
+        has_bundled_node_modules: None,
         tree_content_digest: None,
         expected_file_count: None,
         expected_total_bytes: None,
@@ -14606,6 +14607,7 @@ fn force_reverify_publish_restores_backup_object_when_record_replacement_fails()
         clean_package_root: false,
         root_package_json: None,
         has_root_binding_gyp: None,
+        has_bundled_node_modules: None,
         tree_content_digest: None,
         expected_file_count: None,
         expected_total_bytes: None,
@@ -16455,4 +16457,289 @@ fn evict_incomplete_object_preserves_replacement_object_and_skips_when_adopt_loc
         "eviction must skip cleanly without deadlocking when adopt lock is held"
     );
     assert!(obj_dir.is_dir() && record_path.is_file());
+}
+
+#[test]
+fn warm_reusable_object_propagates_bundled_node_modules_and_owner_writable_hints() {
+    let dir = tempfile::tempdir().unwrap();
+    let store =
+        Store::at(dir.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+
+    let plain_tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"plain-pkg","version":"1.0.0"}"#),
+        ("index.js", b"module.exports = 1;\n"),
+    ]);
+    let (_, plain_sri, _) = store.extract_object_from_bytes(&plain_tgz, None).unwrap();
+
+    let bundled_tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"bundled-pkg","version":"1.0.0"}"#,
+        ),
+        (
+            "node_modules/inner/package.json",
+            br#"{"name":"inner","version":"1.0.0"}"#,
+        ),
+    ]);
+    let (_, bundled_sri, _) = store.extract_object_from_bytes(&bundled_tgz, None).unwrap();
+
+    let batch = store.reusable_object_validation_batch();
+    let (plain_reuse, _) = store
+        .reusable_object_with_timings_in_batch(&plain_sri, &batch)
+        .unwrap();
+    let plain_reuse = plain_reuse.expect("plain object must be reusable");
+    assert_eq!(
+        plain_reuse.object_integrity.has_bundled_node_modules(),
+        Some(false)
+    );
+    #[cfg(unix)]
+    assert!(plain_reuse.object_integrity.object_dir_owner_writable());
+
+    let (bundled_reuse, _) = store
+        .reusable_object_with_timings_in_batch(&bundled_sri, &batch)
+        .unwrap();
+    let bundled_reuse = bundled_reuse.expect("bundled object must be reusable");
+    assert_eq!(
+        bundled_reuse.object_integrity.has_bundled_node_modules(),
+        Some(true)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_lazy_conversion_fchmods_writable_object_preserving_anchors_and_refuses_tampered() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+    let dir = tempfile::tempdir().unwrap();
+    let writable_store =
+        Store::at(dir.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let tgz = build_test_tarball(&[
+        ("package.json", br#"{"name":"lazy-conv","version":"1.0.0"}"#),
+        ("lib/index.js", b"module.exports = 42;\n"),
+    ]);
+    let (obj_dir, sri, _) = writable_store
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    let record_before = crate::v2::object_record::read_object_record(&obj_dir).unwrap();
+    assert!(
+        !record_before.readonly_files,
+        "Copy import method must extract writable store objects"
+    );
+    assert_ne!(
+        std::fs::symlink_metadata(obj_dir.join("lib/index.js"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o222,
+        0
+    );
+
+    let dir_meta_before = std::fs::symlink_metadata(&obj_dir).unwrap();
+    let pkg_meta_before = std::fs::symlink_metadata(obj_dir.join("package.json")).unwrap();
+
+    // Warm reuse under `Auto` lazily converts the verified writable object in place.
+    let auto_store =
+        Store::at(dir.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused = auto_store
+        .reusable_object(&sri)
+        .unwrap()
+        .expect("object must remain reusable after lazy conversion");
+    assert!(reused.readonly_files);
+    assert!(
+        !reused.object_integrity.source_known_readonly(),
+        "cross-process warm reuse must not skip per-file mode verification"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(obj_dir.join("lib/index.js"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(obj_dir.join("lib"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755,
+        "directories must remain 0755 during lazy conversion"
+    );
+    let dir_meta_after = std::fs::symlink_metadata(&obj_dir).unwrap();
+    let pkg_meta_after = std::fs::symlink_metadata(obj_dir.join("package.json")).unwrap();
+    assert_eq!(dir_meta_before.ino(), dir_meta_after.ino());
+    assert_eq!(dir_meta_before.nlink(), dir_meta_after.nlink());
+    assert_eq!(
+        dir_meta_before.modified().unwrap(),
+        dir_meta_after.modified().unwrap()
+    );
+    assert_eq!(pkg_meta_before.ino(), pkg_meta_after.ino());
+    assert_eq!(
+        pkg_meta_before.modified().unwrap(),
+        pkg_meta_after.modified().unwrap()
+    );
+    let record_after = crate::v2::object_record::read_object_record(&obj_dir).unwrap();
+    assert!(record_after.readonly_files);
+    assert!(record_after.tree_content_digest.is_some());
+    assert_eq!(record_after.expected_file_count, Some(2));
+
+    // A tampered writable object must be evicted rather than blessed or reused.
+    let dir2 = tempfile::tempdir().unwrap();
+    let writable_store2 =
+        Store::at(dir2.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir2, sri2, _) = writable_store2
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    std::fs::write(obj_dir2.join("lib/index.js"), b"module.exports = 99;\n").unwrap();
+    let auto_store2 =
+        Store::at(dir2.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    assert!(
+        auto_store2.reusable_object(&sri2).unwrap().is_none(),
+        "tampered writable object must be evicted during lazy conversion"
+    );
+    assert!(
+        !obj_dir2.exists(),
+        "evicted tampered object directory must be removed"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_lazy_conversion_skips_without_evicting_legacy_ctime_drift_and_strips_root_os_junk() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let tgz = build_test_tarball(&[
+        (
+            "package.json",
+            br#"{"name":"legacy-drift","version":"1.0.0"}"#,
+        ),
+        ("lib/index.js", b"module.exports = 7;\n"),
+    ]);
+
+    // 1. Legacy record without `tree_content_digest` + drifted metadata/ctime
+    // (as after CI cache tar/untar or `cp -a`) must skip conversion cleanly
+    // without evicting the valid offline store object.
+    let dir1 = tempfile::tempdir().unwrap();
+    let writable_store1 =
+        Store::at(dir1.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir1, sri1, _) = writable_store1
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    let mut legacy_rec = crate::v2::object_record::read_object_record(&obj_dir1).unwrap();
+    legacy_rec.tree_content_digest = None;
+    let drifted_meta = format!("sha256-{}", "0".repeat(64));
+    legacy_rec
+        .tree_snapshot
+        .reset_to_strict_metadata(drifted_meta.clone(), drifted_meta);
+    crate::v2::object_record::replace_object_record(&obj_dir1, &legacy_rec).unwrap();
+    assert!(
+        crate::v2::object_record::read_object_record(&obj_dir1).is_some(),
+        "test fixture must write a syntactically valid legacy ObjectRecord"
+    );
+
+    let auto_store1 =
+        Store::at(dir1.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused1 = auto_store1
+        .reusable_object(&sri1)
+        .unwrap()
+        .expect("legacy record with drifted metadata must stay reusable without eviction");
+    assert!(
+        !reused1.readonly_files,
+        "legacy drifted record must be skipped rather than blindly marked readonly"
+    );
+    assert!(
+        obj_dir1.is_dir(),
+        "legacy drifted object must not be evicted"
+    );
+    assert!(
+        auto_store1
+            .lazy_readonly_conversion_skipped
+            .read()
+            .unwrap()
+            .contains(&sri1),
+        "permanently skipped drifted legacy object must be memoized in-process"
+    );
+    let _adopt_lock_held = auto_store1.try_acquire_object_adopt_lock(&sri1).unwrap();
+    let reused1_again = auto_store1
+        .reusable_object(&sri1)
+        .unwrap()
+        .expect("memoized skipped legacy object remains reusable");
+    assert!(!reused1_again.readonly_files);
+    drop(_adopt_lock_held);
+
+    // 2. Transient I/O error (e.g. a non-regular entry or unreadable subdir
+    // during digest walk) must return Skipped without evicting the object.
+    let dir2 = tempfile::tempdir().unwrap();
+    let writable_store2 =
+        Store::at(dir2.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir2, sri2, _) = writable_store2
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    // Place a dangling symlink inside `lib/` so `compute_object_tree_blake3_content_digest`
+    // returns an error (refusing symlinks) rather than a digest mismatch.
+    std::os::unix::fs::symlink("/nonexistent-target", obj_dir2.join("lib/dangling")).unwrap();
+    let auto_store2 =
+        Store::at(dir2.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused2 = auto_store2
+        .reusable_object(&sri2)
+        .unwrap()
+        .expect("digest-walk I/O error during lazy conversion must not evict object");
+    assert!(!reused2.readonly_files);
+    assert!(obj_dir2.is_dir());
+
+    // 3. Valid BLAKE3 object with a stray root `.DS_Store` must retry with root
+    // OS junk excluded, strip `.DS_Store`, and convert cleanly instead of evicting.
+    let dir3 = tempfile::tempdir().unwrap();
+    let writable_store3 =
+        Store::at(dir3.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir3, sri3, _) = writable_store3
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    std::fs::write(obj_dir3.join(".DS_Store"), b"finder-junk").unwrap();
+    let auto_store3 =
+        Store::at(dir3.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused3 = auto_store3
+        .reusable_object(&sri3)
+        .unwrap()
+        .expect("valid object with stray root .DS_Store must convert, not evict");
+    assert!(reused3.readonly_files);
+    assert!(!obj_dir3.join(".DS_Store").exists());
+    assert_eq!(
+        std::fs::symlink_metadata(obj_dir3.join("lib/index.js"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o444
+    );
+
+    // 4. Legacy no-digest verified record with a root `.DS_Store` must strip
+    // `.DS_Store` before computing `tree_content_digest` and setting `readonly_files = true`.
+    let dir4 = tempfile::tempdir().unwrap();
+    let writable_store4 =
+        Store::at(dir4.path()).with_package_import_method(lpm_common::PackageImportMethod::Copy);
+    let (obj_dir4, sri4, _) = writable_store4
+        .extract_object_from_bytes(&tgz, None)
+        .unwrap();
+    std::fs::write(obj_dir4.join(".DS_Store"), b"legacy-junk").unwrap();
+    let actual_meta4 = crate::v2::tree_hash::compute_tree_metadata_integrities(&obj_dir4).unwrap();
+    let mut rec4 = crate::v2::object_record::read_object_record(&obj_dir4).unwrap();
+    rec4.tree_content_digest = None;
+    rec4.tree_snapshot
+        .reset_to_strict_metadata(actual_meta4.metadata, actual_meta4.metadata_no_ctime);
+    crate::v2::object_record::replace_object_record(&obj_dir4, &rec4).unwrap();
+    let auto_store4 =
+        Store::at(dir4.path()).with_package_import_method(lpm_common::PackageImportMethod::Auto);
+    let reused4 = auto_store4
+        .reusable_object(&sri4)
+        .unwrap()
+        .expect("verified legacy no-digest object with root .DS_Store must convert cleanly");
+    assert!(reused4.readonly_files);
+    assert!(
+        !obj_dir4.join(".DS_Store").exists(),
+        "root .DS_Store must be stripped before computing tree_content_digest in no-digest branch"
+    );
+    let rec4_after = crate::v2::object_record::read_object_record(&obj_dir4).unwrap();
+    assert_eq!(rec4_after.expected_file_count, Some(2));
 }

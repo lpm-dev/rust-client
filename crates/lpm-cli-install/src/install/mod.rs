@@ -2754,6 +2754,7 @@ async fn run_with_options_under_store_lock_inner(
         strict_peer_dependencies,
         pubgrub_opt_out,
         configured_linker_mode,
+        package_import_method,
         peer_conflict_auto_isolation_allowed,
         auto_isolated_peer_conflicts,
         linker_mode,
@@ -3648,11 +3649,12 @@ async fn run_with_options_under_store_lock_inner(
         if store_version.uses_virtual_store() {
             Some(
                 if let Some(coordinator) = workspace_materialization::current() {
-                    let shared = coordinator.shared_v2_store(
+                    let shared = coordinator.shared_v2_store_with_import_method(
                         lpm_root,
                         store_version,
                         object_integrity_policy,
                         security_analysis_policy,
+                        package_import_method,
                     );
                     if force {
                         std::sync::Arc::new(
@@ -3673,7 +3675,7 @@ async fn run_with_options_under_store_lock_inner(
                             object_integrity_policy,
                             security_analysis_policy,
                         )
-                        .with_readonly_hardlink_objects(true)
+                        .with_package_import_method(package_import_method)
                         .with_warm_link_index_bypassed(force)
                         .with_force_reverify(force),
                     )

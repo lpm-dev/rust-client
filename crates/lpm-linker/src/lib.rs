@@ -18,7 +18,10 @@ pub mod v2;
 mod validation;
 
 pub use layout::{InstallHealth, LayoutPaths, LinkerLayout};
-pub use platform::detach_package_hardlinks;
+pub use platform::{
+    detach_package_hardlinks, detach_package_hardlinks_if_needed,
+    upgrade_package_to_independent_copies,
+};
 pub use types::{
     FinalizeResult, LinkDependency, LinkResult, LinkTarget, LinkerMode, Materialization,
     MaterializedPackage, OnePackageResult,

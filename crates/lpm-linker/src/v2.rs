@@ -247,6 +247,12 @@ pub struct LinkPlanV2 {
     /// because lifecycle execution always calls `detach_package_hardlinks`
     /// before running scripts.
     pub defer_script_detach: bool,
+    /// Active package import method controlling hardlink / CoW clone / copy
+    /// materialization from the global store into `node_modules/`.
+    pub package_import_method: lpm_common::PackageImportMethod,
+    /// True when the active import method tightened relative to the previous
+    /// recorded install (e.g. `auto`/`hardlink` -> `clone`/`copy` or `clone` -> `copy`).
+    pub import_method_tightened: bool,
     /// When `true` (shared recursive workspace install where neither dependency
     /// auto-build nor member lifecycle scripts will run before commit), skip
     /// the per-member additive hidden-fallback pass and let the single
@@ -330,7 +336,7 @@ impl LinkPlanV2 {
         #[cfg_attr(not(windows), allow(unused_mut))]
         if let Some(state) = ready.as_mut() {
             #[cfg(windows)]
-            if state.windows_refs_support.is_none() {
+            if self.package_import_method.allows_reflink() && state.windows_refs_support.is_none() {
                 let objects_root = store.paths().objects_root();
                 if objects_root.exists() {
                     state.windows_refs_support = Some(lpm_store::v2::windows_pair_refs_support(
@@ -350,6 +356,8 @@ impl LinkPlanV2 {
             &self.virtual_store_root,
             store,
             created_fresh,
+            self.package_import_method,
+            self.import_method_tightened,
         );
         *ready = Some(state.clone());
         Ok(state)
@@ -400,11 +408,40 @@ impl LinkPlanV2 {
         self
     }
 
+    /// Configure the typed package import method for this link plan.
+    pub fn with_package_import_method(mut self, method: lpm_common::PackageImportMethod) -> Self {
+        self.package_import_method = method;
+        self
+    }
+
+    /// Record whether the active import method tightened compared to the
+    /// previous install so existing entries are detached or restaged.
+    pub fn with_import_method_tightened(mut self, tightened: bool) -> Self {
+        self.import_method_tightened = tightened;
+        self
+    }
+
     /// Whether reusing an existing project-local entry for `target` under this
-    /// plan requires detaching previously hardlinked writes-beside files
-    /// (`@prisma/client`).
+    /// plan requires detaching previously hardlinked files (either because of a
+    /// writes-beside project scope like `@prisma/client` or because the active
+    /// `package-import-method` disallows hardlinks for a CAS-backed package).
     pub fn requires_reuse_detach(&self, target: &V2Target) -> bool {
         project_store::project_scope_requires_reuse_detach(target, self.defer_script_detach)
+            || (target.target.materialization == Materialization::CasBacked
+                && !self.package_import_method.allows_hardlinks())
+    }
+
+    /// Whether reusing an existing project-local entry for `target` under this
+    /// plan requires project-scoped hardlink detachment (`@prisma/client`).
+    pub fn requires_project_scope_reuse_detach(&self, target: &V2Target) -> bool {
+        project_store::project_scope_requires_reuse_detach(target, self.defer_script_detach)
+    }
+
+    /// Whether a reuse detach on `target` must always walk every file rather
+    /// than trusting an O(1) `package.json` `nlink == 1` probe.
+    pub fn requires_full_reuse_detach_walk(&self, target: &V2Target) -> bool {
+        self.import_method_tightened
+            || project_store::project_scope_requires_reuse_detach(target, self.defer_script_detach)
     }
 
     /// Defer the per-member additive hidden-fallback write in a shared
@@ -948,6 +985,8 @@ fn link_v2_prepare_inner(
         trust_existing_local_store: true,
         defer_store_pruning: false,
         defer_script_detach: false,
+        package_import_method: lpm_common::PackageImportMethod::Auto,
+        import_method_tightened: false,
         defer_hidden_fallback: false,
         single_flight_shared_store: false,
         shared_store_created_fresh: false,
@@ -1133,6 +1172,9 @@ pub fn link_v2_try_warm_hit(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
+    if plan.import_method_tightened && !plan.package_import_method.allows_reflink() {
+        return Ok(None);
+    }
     let Some(pkg_dir) = project_store::try_warm_project_link_hit(
         &plan.virtual_store_root,
         target,
@@ -1146,7 +1188,10 @@ pub fn link_v2_try_warm_hit(
         return Ok(None);
     };
     if plan.requires_reuse_detach(target) {
-        crate::platform::detach_package_hardlinks(&pkg_dir)?;
+        crate::platform::detach_package_hardlinks_if_needed(
+            &pkg_dir,
+            plan.requires_full_reuse_detach_walk(target),
+        )?;
     }
     let elapsed_ms = start.elapsed().as_millis();
     let mat = MaterializedPackage {

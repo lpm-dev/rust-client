@@ -129,6 +129,11 @@ pub fn is_up_to_date(
     )
     .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
+    let package_import_method = crate::linker_config::resolve_effective_package_import_method(
+        project_dir,
+        &global,
+        Some(&effective_posture),
+    )?;
     let store_version = lpm_store::StoreVersion::from_env();
     let hash_context = crate::install_state::InstallHashContext {
         dependency_engine_key: cached_engine.key,
@@ -163,16 +168,18 @@ pub fn is_up_to_date(
                 && proof.auto_install_peers == auto_install_peers))
         && proof.routes_fingerprint == routes.routing_fingerprint()
         && !ancestors.has_ancestor_lockfile
-        && let Some(mtime_match) = crate::install_state::check_cached_state_mtime_match(
-            project_dir,
-            &lock_path,
-            package_json,
-            &cached_state,
-            linker,
-            integrity,
-            store_version,
-            hash_context,
-        )
+        && let Some(mtime_match) =
+            crate::install_state::check_cached_state_mtime_match_with_import_method(
+                project_dir,
+                &lock_path,
+                package_json,
+                &cached_state,
+                linker,
+                integrity,
+                store_version,
+                hash_context,
+                Some(package_import_method),
+            )
         && mtime_match.lock_size > 0
     {
         // `package_json` is already in memory, so verifying its digest costs microseconds
@@ -1145,6 +1152,8 @@ pub struct WorkspaceSyncNoopTarget {
     watched_subdirs: Vec<WatchedSubdirStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     script_policy: Option<RecordedTargetScriptPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_import_method: Option<String>,
 }
 
 /// Layout-aware O(1) store/layout identity reader for a project or workspace
@@ -1257,6 +1266,50 @@ fn workspace_targets_linker_matches(
     true
 }
 
+fn workspace_targets_import_method_matches(
+    workspace_root: &Path,
+    global: &lpm_cli_config::GlobalConfig,
+    effective_posture: Option<&crate::security_approval::EffectiveAuthorizedPosture>,
+    root_import_method: lpm_common::PackageImportMethod,
+    state: &WorkspaceSyncNoopState,
+) -> bool {
+    let default_recorded = state
+        .package_import_method
+        .as_deref()
+        .unwrap_or(lpm_common::PackageImportMethod::Auto.as_str());
+    for target in &state.targets {
+        let recorded = target
+            .package_import_method
+            .as_deref()
+            .unwrap_or(default_recorded);
+        if target.rel_path == "." {
+            if recorded != root_import_method.as_str() {
+                return false;
+            }
+            continue;
+        }
+        let target_dir = workspace_root.join(&target.rel_path);
+        let may_differ = recorded != root_import_method.as_str()
+            || target.lpm_toml_stamp.is_some()
+            || target_dir.join("lpm.toml").exists()
+            || target_dir.join(".npmrc").exists();
+        if !may_differ {
+            continue;
+        }
+        let Ok(current) = crate::linker_config::resolve_effective_package_import_method(
+            &target_dir,
+            global,
+            effective_posture,
+        ) else {
+            return false;
+        };
+        if current.as_str() != recorded {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct WorkspaceSyncNoopState {
     schema: u32,
@@ -1272,6 +1325,8 @@ struct WorkspaceSyncNoopState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     virtual_store_id: Option<String>,
     integrity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_import_method: Option<String>,
     store_version: String,
     platform: String,
     auto_install_peers: bool,
@@ -1581,6 +1636,22 @@ fn check_workspace_fresh_fast_inner(
     let Ok(integrity) = lpm_cli_config::resolve_object_integrity_policy(global) else {
         return WorkspaceFastFreshness::Stale;
     };
+    let Ok(effective_posture) =
+        crate::security_approval::load_effective_authorized_posture_readonly()
+    else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    let Ok(package_import_method) = crate::linker_config::resolve_effective_package_import_method(
+        workspace_root,
+        global,
+        Some(&effective_posture),
+    ) else {
+        return WorkspaceFastFreshness::Stale;
+    };
+    let recorded_import_method = state
+        .package_import_method
+        .as_deref()
+        .unwrap_or(lpm_common::PackageImportMethod::Auto.as_str());
     let auto_install_peers = super::setup::resolve_auto_install_peers(root_package, global);
     let dedupe_peer_dependents = super::setup::resolve_dedupe_peer_dependents(
         workspace_root,
@@ -1600,6 +1671,7 @@ fn check_workspace_fresh_fast_inner(
         || strict_hoist != state.strict_hoist
         || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
+        || package_import_method.as_str() != recorded_import_method
         || auto_install_peers != state.auto_install_peers
         || dedupe_peer_dependents != state.dedupe_peer_dependents
         || !workspace_targets_linker_matches(
@@ -1607,6 +1679,13 @@ fn check_workspace_fresh_fast_inner(
             root_package,
             global,
             cli_linker,
+            &state,
+        )
+        || !workspace_targets_import_method_matches(
+            workspace_root,
+            global,
+            Some(&effective_posture),
+            package_import_method,
             &state,
         )
     {
@@ -2474,6 +2553,9 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
         .map_err(|e| format!("linker: {e}"))?;
         let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)
             .map_err(|e| format!("integrity: {e}"))?;
+        let package_import_method =
+            crate::linker_config::resolve_effective_package_import_method(root, &global, None)
+                .map_err(|e| format!("package-import-method: {e}"))?;
         let store_version = lpm_store::StoreVersion::from_env();
         let platform = current_platform_key();
         let auto_install_peers =
@@ -2886,6 +2968,15 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 )
                 .map_err(|e| format!("target script policy {}: {e}", input.path.display()))?;
             let script_policy = RecordedTargetScriptPolicy::from_config(&target_script_policy);
+            let target_import_method =
+                crate::linker_config::resolve_effective_package_import_method(
+                    input.path,
+                    &global,
+                    Some(&effective_posture),
+                )
+                .map_err(|e| {
+                    format!("target package-import-method {}: {e}", input.path.display())
+                })?;
             targets.push(WorkspaceSyncNoopTarget {
                 name: input.name.to_string(),
                 rel_path,
@@ -2911,6 +3002,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
                 manifest_stamp,
                 watched_subdirs,
                 script_policy,
+                package_import_method: Some(target_import_method.as_str().to_string()),
             });
         }
 
@@ -2945,6 +3037,7 @@ pub(super) fn write_workspace_sync_noop_state_with_flags(
             strict_hoist,
             virtual_store_id,
             integrity: integrity.as_str().to_string(),
+            package_import_method: Some(package_import_method.as_str().to_string()),
             store_version: store_version.to_string(),
             platform,
             auto_install_peers,
@@ -3441,6 +3534,15 @@ pub fn try_workspace_up_to_date(
     )
     .map_err(LpmError::Config)?;
     let integrity = lpm_cli_config::resolve_object_integrity_policy(&global)?;
+    let package_import_method = crate::linker_config::resolve_effective_package_import_method(
+        workspace_root,
+        &global,
+        Some(&effective_posture),
+    )?;
+    let recorded_import_method = state
+        .package_import_method
+        .as_deref()
+        .unwrap_or(lpm_common::PackageImportMethod::Auto.as_str());
     let platform = current_platform_key();
     let auto_install_peers = super::setup::resolve_auto_install_peers(&package, &global);
     let dedupe_peer_dependents = super::setup::resolve_dedupe_peer_dependents(
@@ -3461,6 +3563,7 @@ pub fn try_workspace_up_to_date(
         || strict_hoist != state.strict_hoist
         || current_virtual_store_id != state.virtual_store_id
         || integrity.as_str() != state.integrity
+        || package_import_method.as_str() != recorded_import_method
         || store_version.to_string() != state.store_version
         || platform != state.platform
         || auto_install_peers != state.auto_install_peers
@@ -3470,6 +3573,13 @@ pub fn try_workspace_up_to_date(
             &package,
             &global,
             effective_cli_linker,
+            &state,
+        )
+        || !workspace_targets_import_method_matches(
+            workspace_root,
+            &global,
+            Some(&effective_posture),
+            package_import_method,
             &state,
         )
     {
@@ -6385,6 +6495,7 @@ mod tests {
                 strict_hoist: false,
                 virtual_store_id: None,
                 integrity: "source".to_string(),
+                package_import_method: Some("auto".to_string()),
                 store_version: "v2".to_string(),
                 platform: "darwin/arm64/none".to_string(),
                 auto_install_peers: true,
@@ -6435,6 +6546,7 @@ mod tests {
                         manifest_stamp: None,
                         watched_subdirs: Vec::new(),
                         script_policy: None,
+                        package_import_method: None,
                     },
                     super::WorkspaceSyncNoopTarget {
                         name: "app".to_string(),
@@ -6458,6 +6570,7 @@ mod tests {
                         manifest_stamp: None,
                         watched_subdirs: Vec::new(),
                         script_policy: None,
+                        package_import_method: None,
                     },
                 ],
             }
@@ -6530,6 +6643,7 @@ mod tests {
             strict_hoist: false,
             virtual_store_id: None,
             integrity: "source".to_string(),
+            package_import_method: Some("auto".to_string()),
             store_version: lpm_store::StoreVersion::from_env().to_string(),
             platform: crate::install_state::current_platform_key(),
             auto_install_peers: false,
@@ -6579,6 +6693,7 @@ mod tests {
                 manifest_stamp: None,
                 watched_subdirs: Vec::new(),
                 script_policy: None,
+                package_import_method: None,
             }],
         };
         std::fs::write(

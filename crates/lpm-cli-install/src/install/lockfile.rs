@@ -2775,6 +2775,14 @@ pub(super) async fn run_offline_install_phase(
     let store =
         PackageStore::from_root_with_security_analysis_policy(lpm_root, security_analysis_policy);
     let requested_v2_mode = store_version.uses_virtual_store();
+    let package_import_method = {
+        let global_cfg = lpm_cli_config::GlobalConfig::load_checked()?;
+        crate::linker_config::resolve_effective_package_import_method(
+            project_dir,
+            &global_cfg,
+            None,
+        )?
+    };
     let store_v2 = requested_v2_mode.then(|| {
         lpm_store::v2::Store::from_lpm_root_for_version_with_policies(
             lpm_root,
@@ -2782,7 +2790,7 @@ pub(super) async fn run_offline_install_phase(
             object_integrity_policy,
             security_analysis_policy,
         )
-        .with_readonly_hardlink_objects(true)
+        .with_package_import_method(package_import_method)
     });
     let checked_pins = store_v2
         .as_ref()

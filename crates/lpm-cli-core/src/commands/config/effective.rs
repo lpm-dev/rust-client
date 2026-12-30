@@ -177,6 +177,7 @@ impl EffectiveConfig {
         )?;
         add_install_entries(
             &mut entries,
+            &project_dir,
             &package_json,
             root_package,
             &project_toml,
@@ -187,6 +188,7 @@ impl EffectiveConfig {
             &global_path,
             &user_source,
             workspace_detected,
+            &posture,
         )?;
         add_workspace_entry(
             &mut entries,
@@ -1445,6 +1447,7 @@ fn add_firewall_policy_entries(
 #[allow(clippy::too_many_arguments)]
 fn add_install_entries(
     entries: &mut Vec<EffectiveConfigEntry>,
+    project_dir: &Path,
     package: &lpm_workspace::PackageJson,
     root_package: &lpm_workspace::PackageJson,
     project_toml: &toml::map::Map<String, toml::Value>,
@@ -1455,6 +1458,7 @@ fn add_install_entries(
     global_path: &Path,
     user_source: &str,
     workspace_detected: bool,
+    posture: &EffectiveAuthorizedPosture,
 ) -> Result<(), LpmError> {
     let root_dir = if workspace_detected {
         workspace_toml_path.parent()
@@ -1871,6 +1875,95 @@ fn add_install_entries(
             }
             crate::linker_config::LinkerModeSource::Default => DEFAULT_SOURCE,
         },
+        GROUP_INSTALL,
+    ));
+
+    let read_toml_import_method =
+        |table: &toml::map::Map<String, toml::Value>,
+         path: &Path|
+         -> Result<Option<lpm_common::PackageImportMethod>, LpmError> {
+            let Some(val) = table.get(lpm_common::PACKAGE_IMPORT_METHOD_KEY) else {
+                return Ok(None);
+            };
+            let raw = val.as_str().ok_or_else(|| {
+                LpmError::Config(format!(
+                    "`{}` in {} must be a string",
+                    lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+                    path.display()
+                ))
+            })?;
+            lpm_cli_config::parse_package_import_method(raw, &path.display().to_string()).map(Some)
+        };
+    let user_import_method = global.get_package_import_method()?;
+    let env_import_method = lpm_cli_config::read_package_import_method_env()?;
+    let (project_import_method, toml_source_label) =
+        match read_toml_import_method(project_toml, project_toml_path)? {
+            Some(method) => (Some(method), PROJECT_TOML_SOURCE),
+            None if workspace_toml_path != project_toml_path => {
+                match read_toml_import_method(workspace_toml, workspace_toml_path)? {
+                    Some(method) => (Some(method), WORKSPACE_TOML_SOURCE),
+                    None => (None, PROJECT_TOML_SOURCE),
+                }
+            }
+            None => (None, PROJECT_TOML_SOURCE),
+        };
+    let home = lpm_common::npm_home_dir();
+    let npmrc_layers = lpm_registry::NpmrcConfig::read_setting_layers(
+        project_dir,
+        home.as_deref(),
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+    );
+    let npm_config_env_method = npmrc_layers
+        .env
+        .as_deref()
+        .map(|raw| {
+            lpm_cli_config::parse_npmrc_package_import_method(
+                raw,
+                "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+            )
+        })
+        .transpose()?;
+    let project_npmrc_method = npmrc_layers
+        .project
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, &project_npmrc_source))
+        .transpose()?;
+    let user_npmrc_method = npmrc_layers
+        .user
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, &user_npmrc_source))
+        .transpose()?;
+
+    let resolved_import_method = lpm_cli_config::resolve_package_import_method_layers(
+        lpm_cli_config::PackageImportMethodInputs {
+            managed: posture.managed_floors.package_import_method,
+            user: user_import_method,
+            user_npmrc: user_npmrc_method,
+            project_toml: project_import_method,
+            npmrc: project_npmrc_method,
+            npm_config_env: npm_config_env_method,
+            env: env_import_method,
+            force_security_floor: global.get_bool("force-security-floor").unwrap_or(false),
+        },
+    );
+    let import_method_source = match resolved_import_method.source {
+        lpm_cli_config::PackageImportMethodSource::ManagedPolicy => {
+            lpm_cli_config::PackageImportMethodSource::ManagedPolicy.as_str()
+        }
+        lpm_cli_config::PackageImportMethodSource::EnvVar => lpm_common::ENV_PACKAGE_IMPORT_METHOD,
+        lpm_cli_config::PackageImportMethodSource::NpmConfigEnv => {
+            "NPM_CONFIG_PACKAGE_IMPORT_METHOD"
+        }
+        lpm_cli_config::PackageImportMethodSource::ProjectToml => toml_source_label,
+        lpm_cli_config::PackageImportMethodSource::Npmrc => project_npmrc_source.as_str(),
+        lpm_cli_config::PackageImportMethodSource::GlobalConfig => user_source,
+        lpm_cli_config::PackageImportMethodSource::UserNpmrc => user_npmrc_source.as_str(),
+        lpm_cli_config::PackageImportMethodSource::Default => DEFAULT_SOURCE,
+    };
+    entries.push(EffectiveConfigEntry::new(
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+        resolved_import_method.method.as_str(),
+        import_method_source,
         GROUP_INSTALL,
     ));
     Ok(())
@@ -2500,5 +2593,103 @@ mod tests {
             .unwrap();
         assert_eq!(excludes.value, serde_json::json!(["root-exempt"]));
         assert_eq!(excludes.source, WORKSPACE_PACKAGE_JSON_SOURCE);
+    }
+
+    #[test]
+    fn effective_config_inherits_package_import_method_from_workspace_lpm_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_root = dir.path().join("ws");
+        let member_dir = ws_root.join("packages").join("app");
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            ws_root.join("package.json"),
+            serde_json::json!({
+                "name": "mono-root",
+                "private": true,
+                "workspaces": ["packages/*"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            ws_root.join("lpm.toml"),
+            "package-import-method = \"copy\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("package.json"),
+            serde_json::json!({
+                "name": "@mono/app",
+                "version": "1.0.0"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let lpm_home = dir.path().join("lpm-home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let missing_policy = dir.path().join("missing-policy.toml");
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", None),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(missing_policy.as_os_str().to_os_string()),
+            ),
+            (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+            ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ("npm_config_package_import_method", None),
+            ("NPM_CONFIG_USERCONFIG", None),
+        ]);
+        let effective = EffectiveConfig::load(&member_dir).unwrap();
+        let entry = effective
+            .entries
+            .iter()
+            .find(|e| e.key == lpm_common::PACKAGE_IMPORT_METHOD_KEY)
+            .expect("effective config must report package-import-method");
+        assert_eq!(entry.value, serde_json::json!("copy"));
+        assert_eq!(entry.source, WORKSPACE_TOML_SOURCE);
+    }
+
+    #[test]
+    fn effective_config_clamps_weaker_import_method_to_managed_policy_instead_of_erroring() {
+        let dir = tempfile::tempdir().unwrap();
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::write(
+            project_dir.join("package.json"),
+            r#"{"name":"proj","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_dir.join("lpm.toml"),
+            "package-import-method = \"hardlink\"\n",
+        )
+        .unwrap();
+
+        let lpm_home = dir.path().join("lpm-home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let policy_path = dir.path().join("managed-policy.toml");
+        std::fs::write(&policy_path, "package-import-method = \"copy\"\n").unwrap();
+        let _env = crate::test_env::ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            ("LPM_KEY_STORAGE", None),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(policy_path.as_os_str().to_os_string()),
+            ),
+            (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+            ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ("npm_config_package_import_method", None),
+            ("NPM_CONFIG_USERCONFIG", None),
+        ]);
+        let effective = EffectiveConfig::load(&project_dir).unwrap();
+        let entry = effective
+            .entries
+            .iter()
+            .find(|e| e.key == lpm_common::PACKAGE_IMPORT_METHOD_KEY)
+            .expect("effective config must report package-import-method");
+        assert_eq!(entry.value, serde_json::json!("copy"));
+        assert_eq!(entry.source, "managed security policy");
     }
 }

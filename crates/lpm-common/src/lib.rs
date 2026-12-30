@@ -34,6 +34,7 @@ pub mod override_selector;
 pub mod own_thread;
 #[cfg(windows)]
 pub mod owner_only;
+pub mod package_import_method;
 pub mod package_instance;
 pub mod package_name;
 #[cfg(unix)]
@@ -192,6 +193,10 @@ pub use npmrc::{
     npmrc_layer_permissions_safe_for_routing, parse_npmrc_ini_settings, push_npmrc_diagnostic,
 };
 pub use override_selector::{split_override_selector_segments, split_yarn_resolution_segments};
+pub use package_import_method::{
+    ENV_PACKAGE_IMPORT_METHOD, PACKAGE_IMPORT_METHOD_KEY, PACKAGE_IMPORT_METHOD_VALUES,
+    PackageImportMethod,
+};
 pub use package_instance::{PackageInstanceId, ResolutionNodeId, artifact_binding_id};
 pub use package_name::PackageName;
 #[cfg(windows)]

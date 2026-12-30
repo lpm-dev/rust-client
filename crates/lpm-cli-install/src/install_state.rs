@@ -1462,6 +1462,11 @@ pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_
     else {
         return invalid_integrity_state(project_dir, pkg_content, linker_mode);
     };
+    let Ok(resolved_import_method) =
+        crate::linker_config::resolve_effective_package_import_method(project_dir, cfg, None)
+    else {
+        return invalid_integrity_state(project_dir, pkg_content, linker_mode);
+    };
     let mut install_state = check_install_state_with_paths(
         FreshnessPaths {
             project_dir,
@@ -1471,6 +1476,7 @@ pub fn check_install_state_with_parsed_manifest_and_lazy_lockfile_with_security_
             enforce_node_modules_mtime: true,
             allow_restamp_install_hash: false,
             manifest_already_parsed: true,
+            resolved_import_method: Some(resolved_import_method),
         },
         pkg_content,
         linker_mode,
@@ -1548,6 +1554,11 @@ pub fn check_install_state_with_content_and_config(
     else {
         return invalid_integrity_state(project_dir, pkg_content, linker_mode);
     };
+    let Ok(resolved_import_method) =
+        crate::linker_config::resolve_effective_package_import_method(project_dir, cfg, None)
+    else {
+        return invalid_integrity_state(project_dir, pkg_content, linker_mode);
+    };
     let mut install_state = check_install_state_with_paths(
         FreshnessPaths {
             project_dir,
@@ -1557,6 +1568,7 @@ pub fn check_install_state_with_content_and_config(
             enforce_node_modules_mtime: true,
             allow_restamp_install_hash: true,
             manifest_already_parsed: false,
+            resolved_import_method: Some(resolved_import_method),
         },
         pkg_content,
         linker_mode,
@@ -1754,6 +1766,7 @@ pub fn check_install_state_with_recorded_state(
             enforce_node_modules_mtime: true,
             allow_restamp_install_hash: true,
             manifest_already_parsed: false,
+            resolved_import_method: None,
         },
         pkg_content,
         linker_mode,
@@ -1786,6 +1799,7 @@ pub fn check_install_state_with_lockfile(
             enforce_node_modules_mtime: true,
             allow_restamp_install_hash: true,
             manifest_already_parsed: false,
+            resolved_import_method: None,
         },
         pkg_content,
         linker_mode,
@@ -1992,6 +2006,11 @@ fn check_recorded_install_state(
             project_dir,
             pkg_content,
             linker_mode,
+        )
+        || !package_import_method_current_with_resolved(
+            cached_hash_file,
+            project_dir,
+            paths.resolved_import_method,
         )
         || !unshared_packages_current(cached_hash_file, project_dir, pkg_content, || {
             project_dir.join(lpm_lockfile::LOCKFILE_NAME).exists()
@@ -3852,6 +3871,41 @@ fn strict_hoist_and_virtual_store_current(
     virtual_store_current_for_project_with_strict(install_hash, project_dir, member_strict, &global)
 }
 
+fn package_import_method_current_with_resolved(
+    install_hash: &str,
+    project_dir: &Path,
+    resolved: Option<lpm_common::PackageImportMethod>,
+) -> bool {
+    let current = match resolved {
+        Some(method) => method,
+        None => {
+            let Ok(global) = lpm_cli_config::GlobalConfig::load_checked() else {
+                return false;
+            };
+            let Ok(method) = crate::linker_config::resolve_effective_package_import_method(
+                project_dir,
+                &global,
+                None,
+            ) else {
+                return false;
+            };
+            method
+        }
+    };
+    match install_hash
+        .lines()
+        .find_map(|line| line.strip_prefix("im:"))
+    {
+        Some(recorded) => recorded == current.as_str(),
+        None => current == lpm_common::PackageImportMethod::Auto,
+    }
+}
+
+#[cfg(test)]
+fn package_import_method_current(install_hash: &str, project_dir: &Path) -> bool {
+    package_import_method_current_with_resolved(install_hash, project_dir, None)
+}
+
 fn current_virtual_store_signature_with_strict(
     project_dir: &Path,
     member_strict: bool,
@@ -3988,6 +4042,7 @@ struct FreshnessPaths<'a> {
     enforce_node_modules_mtime: bool,
     allow_restamp_install_hash: bool,
     manifest_already_parsed: bool,
+    resolved_import_method: Option<lpm_common::PackageImportMethod>,
 }
 
 impl<'a> FreshnessPaths<'a> {
@@ -4584,8 +4639,33 @@ pub fn check_cached_state_mtime_match(
     store_version: lpm_store::StoreVersion,
     context: InstallHashContext<'_>,
 ) -> Option<CachedMtimeMatch> {
+    check_cached_state_mtime_match_with_import_method(
+        project_dir,
+        lock_path,
+        pkg_content,
+        cached_state,
+        linker_mode,
+        object_integrity_policy,
+        store_version,
+        context,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn check_cached_state_mtime_match_with_import_method(
+    project_dir: &Path,
+    lock_path: &Path,
+    pkg_content: &str,
+    cached_state: &str,
+    linker_mode: lpm_linker::LinkerMode,
+    object_integrity_policy: ObjectIntegrityPolicy,
+    store_version: lpm_store::StoreVersion,
+    context: InstallHashContext<'_>,
+    resolved_import_method: Option<lpm_common::PackageImportMethod>,
+) -> Option<CachedMtimeMatch> {
     let platform = PlatformTuple::current();
-    try_mtime_fast_path_with_cached_content(
+    try_mtime_fast_path_with_options(
         project_dir,
         lock_path,
         pkg_content,
@@ -4595,6 +4675,8 @@ pub fn check_cached_state_mtime_match(
         &platform,
         store_version,
         context,
+        true,
+        resolved_import_method,
     )
     .map(|(_, sizes)| sizes)
 }
@@ -4620,11 +4702,13 @@ fn try_mtime_fast_path(
         store_version,
         context,
         paths.enforce_node_modules_mtime,
+        paths.resolved_import_method,
     )
     .map(|(state, _)| state)
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn try_mtime_fast_path_with_cached_content(
     project_dir: &Path,
     lock_path: &Path,
@@ -4647,6 +4731,7 @@ fn try_mtime_fast_path_with_cached_content(
         store_version,
         context,
         true,
+        None,
     )
 }
 
@@ -4662,6 +4747,7 @@ fn try_mtime_fast_path_with_options(
     store_version: lpm_store::StoreVersion,
     context: InstallHashContext<'_>,
     enforce_node_modules_mtime: bool,
+    resolved_import_method: Option<lpm_common::PackageImportMethod>,
 ) -> Option<(InstallState, CachedMtimeMatch)> {
     let nm = project_dir.join("node_modules");
     if !nm.exists() {
@@ -4729,6 +4815,11 @@ fn try_mtime_fast_path_with_options(
         || !install_script_rules_current(content)
         || !workspace_links_current(content, project_dir)
         || !strict_hoist_and_virtual_store_current(content, project_dir, pkg_content, linker_mode)
+        || !package_import_method_current_with_resolved(
+            content,
+            project_dir,
+            resolved_import_method,
+        )
         || !unshared_packages_current(content, project_dir, pkg_content, || {
             lock_path.parent() == Some(project_dir)
         })
@@ -5844,6 +5935,17 @@ fn write_install_hash_with_metadata(
     };
     content.push_str("h:");
     content.push_str(strict_hoist_tag);
+    content.push('\n');
+    let import_method = crate::linker_config::resolve_effective_package_import_method(
+        project_dir,
+        &global_cfg,
+        None,
+    )
+    .map_err(|err| {
+        std::io::Error::other(format!("failed to resolve package-import-method: {err}"))
+    })?;
+    content.push_str("im:");
+    content.push_str(import_method.as_str());
     content.push('\n');
     let (vs_rel, vs_id) = current_virtual_store_signature(project_dir, linker_mode);
     content.push_str("vs:");
@@ -7515,6 +7617,7 @@ mod tests {
             Some(format!("y:{INSTALL_LAYOUT_EPOCH}").as_str())
         );
         assert_eq!(lines.next(), Some("h:flat"));
+        assert_eq!(lines.next(), Some("im:auto"));
         assert_eq!(lines.next(), Some("vs:flat:none"));
         assert_eq!(lines.next(), Some("u:project:none"));
         assert_eq!(
@@ -8111,6 +8214,7 @@ mod tests {
                 enforce_node_modules_mtime: true,
                 allow_restamp_install_hash: true,
                 manifest_already_parsed: false,
+                resolved_import_method: None,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Isolated,
@@ -8133,6 +8237,7 @@ mod tests {
                 enforce_node_modules_mtime: true,
                 allow_restamp_install_hash: true,
                 manifest_already_parsed: false,
+                resolved_import_method: None,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Hoisted,
@@ -8175,6 +8280,7 @@ mod tests {
                 enforce_node_modules_mtime: true,
                 allow_restamp_install_hash: true,
                 manifest_already_parsed: false,
+                resolved_import_method: None,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Hoisted,
@@ -8218,6 +8324,7 @@ mod tests {
                 enforce_node_modules_mtime: true,
                 allow_restamp_install_hash: true,
                 manifest_already_parsed: false,
+                resolved_import_method: None,
             },
             &pkg_content,
             lpm_linker::LinkerMode::Hoisted,
@@ -10948,6 +11055,72 @@ mod tests {
         assert_eq!(
             out_a, out_b,
             "local folder copy section must produce identical bytes regardless of workspace root sort order"
+        );
+    }
+
+    #[test]
+    fn install_hash_records_import_method_and_invalidates_when_tightened() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path();
+        let pkg = r#"{"name":"app","version":"1.0.0"}"#;
+        std::fs::write(p.join("package.json"), pkg).unwrap();
+        std::fs::create_dir_all(p.join("node_modules/.lpm")).unwrap();
+        let manifest = lpm_linker::v2::ProjectOwnershipManifest {
+            schema_version: 1,
+            layout: "v2".to_string(),
+            linker_mode: "linked".to_string(),
+            strict_hoist: false,
+            virtual_store_rel: Some(".".to_string()),
+            root_entries: Default::default(),
+            bin_shims: Default::default(),
+            store_keys: Default::default(),
+        };
+        manifest.write_atomic(p).unwrap();
+
+        let recorded = {
+            let _env = crate::test_env::ScopedEnv::update([
+                (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ]);
+            let hash = compute_install_hash_v8(
+                pkg,
+                "",
+                b"",
+                lpm_linker::LinkerMode::Linked,
+                ObjectIntegrityPolicy::Source,
+                &PlatformTuple::current(),
+            );
+            write_install_hash(p, &hash, lpm_linker::LinkerMode::Linked).unwrap();
+            let recorded = std::fs::read_to_string(p.join(".lpm/install-hash")).unwrap();
+            assert!(
+                recorded.lines().any(|line| line == "im:auto"),
+                "install-hash must record active im:<method>: {recorded}"
+            );
+            assert!(
+                package_import_method_current(&recorded, p),
+                "unchanged import method must remain current"
+            );
+            recorded
+        };
+
+        let _copy_env = crate::test_env::ScopedEnv::update([
+            (lpm_common::ENV_PACKAGE_IMPORT_METHOD, Some("copy".into())),
+            ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+        ]);
+        assert!(
+            !package_import_method_current(&recorded, p),
+            "tightening import method from auto to copy must invalidate install-hash"
+        );
+
+        // Legacy install-hash without `im:` stays valid for `auto` but invalidates on `copy`.
+        let legacy: String = recorded
+            .lines()
+            .filter(|line| !line.starts_with("im:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !package_import_method_current(&legacy, p),
+            "legacy install-hash without im: must invalidate when copy is active"
         );
     }
 }

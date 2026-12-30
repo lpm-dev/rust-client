@@ -618,6 +618,157 @@ pub fn should_trust_existing_local_store(
     false
 }
 
+/// Resolve the effective [`lpm_common::PackageImportMethod`] under the
+/// monotonic managed-policy + user-is-floor precedence hierarchy
+/// (`~/.lpm/config.toml` -> `lpm.toml` -> `.npmrc` -> `LPM_PACKAGE_IMPORT_METHOD`).
+///
+/// Fails loudly with `LpmError::Config` on unknown values and fails closed with
+/// `LpmError::ManagedPolicyDenied` when any explicit layer attempts to weaken
+/// below an active managed security policy floor.
+pub fn resolve_effective_package_import_method(
+    project_dir: &Path,
+    cfg: &GlobalConfig,
+    effective_posture: Option<&crate::security_approval::EffectiveAuthorizedPosture>,
+) -> Result<lpm_common::PackageImportMethod, lpm_common::LpmError> {
+    let user = cfg.get_package_import_method()?;
+    let env = lpm_cli_config::read_package_import_method_env()?;
+    let project_toml = match lpm_cli_config::project_config::load_project_config_dir(project_dir)?
+        .and_then(|project_cfg| project_cfg.package_import_method.map(|m| m.to_method()))
+    {
+        Some(method) => Some(method),
+        None => {
+            let ws_root = if let Some((_, Some(ws))) =
+                crate::workspace_discovery_cache::active_workspace_linker_context(project_dir)
+            {
+                Some(ws.root.clone())
+            } else if let Ok(Some(loc)) = lpm_workspace::find_workspace_location(project_dir)
+                && loc.undeclared_project.is_none()
+                && !lpm_workspace::is_same_directory(&loc.root, project_dir)
+            {
+                Some(loc.root)
+            } else {
+                None
+            };
+            match ws_root {
+                Some(root) => lpm_cli_config::project_config::load_project_config_dir(&root)?
+                    .and_then(|ws_cfg| ws_cfg.package_import_method.map(|m| m.to_method())),
+                None => None,
+            }
+        }
+    };
+    let home = lpm_common::npm_home_dir();
+    let npmrc_layers = lpm_registry::NpmrcConfig::read_setting_layers(
+        project_dir,
+        home.as_deref(),
+        lpm_common::PACKAGE_IMPORT_METHOD_KEY,
+    );
+    let npm_config_env = npmrc_layers
+        .env
+        .as_deref()
+        .map(|raw| {
+            lpm_cli_config::parse_npmrc_package_import_method(
+                raw,
+                "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+            )
+        })
+        .transpose()?;
+    let project_npmrc = npmrc_layers
+        .project
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, ".npmrc"))
+        .transpose()?;
+    let user_npmrc = npmrc_layers
+        .user
+        .as_deref()
+        .map(|raw| lpm_cli_config::parse_npmrc_package_import_method(raw, "~/.npmrc"))
+        .transpose()?;
+
+    let owned_posture;
+    let posture = match effective_posture {
+        Some(posture) => posture,
+        None => {
+            owned_posture = crate::security_approval::load_effective_authorized_posture_readonly()?;
+            &owned_posture
+        }
+    };
+    if let Some(method) = env {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture,
+            method,
+            lpm_common::ENV_PACKAGE_IMPORT_METHOD,
+        )?;
+    }
+    if let Some(method) = npm_config_env {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture,
+            method,
+            "NPM_CONFIG_PACKAGE_IMPORT_METHOD",
+        )?;
+    }
+    if let Some(method) = project_toml {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture, method, "lpm.toml",
+        )?;
+    }
+    if let Some(method) = project_npmrc {
+        crate::security_approval::enforce_managed_package_import_method(posture, method, ".npmrc")?;
+    }
+    if let Some(method) = user {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture,
+            method,
+            "~/.lpm/config.toml",
+        )?;
+    }
+    if let Some(method) = user_npmrc {
+        crate::security_approval::enforce_managed_package_import_method(
+            posture, method, "~/.npmrc",
+        )?;
+    }
+
+    let resolved = lpm_cli_config::resolve_package_import_method_layers(
+        lpm_cli_config::PackageImportMethodInputs {
+            managed: posture.managed_floors.package_import_method,
+            user,
+            user_npmrc,
+            project_toml,
+            npmrc: project_npmrc,
+            npm_config_env,
+            env,
+            force_security_floor: cfg.get_bool("force-security-floor").unwrap_or(false),
+        },
+    );
+    Ok(resolved.method)
+}
+
+/// Returns `true` when moving from `recorded` (defaulting to `Auto` for legacy
+/// installs) to `current` tightens on-disk materialization guarantees enough
+/// to require detaching hardlinks or restaging independent copies.
+pub fn package_import_method_tightened(
+    recorded: Option<lpm_common::PackageImportMethod>,
+    current: lpm_common::PackageImportMethod,
+) -> bool {
+    lpm_common::PackageImportMethod::tightens_materialization(
+        recorded.unwrap_or(lpm_common::PackageImportMethod::Auto),
+        current,
+    )
+}
+
+/// Read the previously recorded `im:<method>` tag from `<project_dir>/.lpm/install-hash`.
+pub fn recorded_install_hash_package_import_method(
+    project_dir: &Path,
+) -> Option<lpm_common::PackageImportMethod> {
+    let content = lpm_common::read_text_file_capped(
+        &project_dir.join(".lpm").join("install-hash"),
+        lpm_common::STATE_FILE_SIZE_CAP_BYTES,
+    )
+    .ok()?;
+    content
+        .lines()
+        .find_map(|line| line.strip_prefix("im:"))
+        .and_then(lpm_common::PackageImportMethod::parse)
+}
+
 /// Configure `strict_hoist`, mixed-workspace virtual store isolation,
 /// local-store reuse trust, and recursive deferred pruning on a prepared
 /// [`lpm_linker::v2::LinkPlanV2`].
@@ -627,7 +778,8 @@ pub fn configure_link_plan_for_project(
     allow_trust_existing_local_store: bool,
 ) -> Result<lpm_linker::v2::LinkPlanV2, lpm_common::LpmError> {
     let cli_override = current_strict_hoist_override();
-    let cfg = GlobalConfig::load();
+    let cfg = GlobalConfig::load_checked()?;
+    let package_import_method = resolve_effective_package_import_method(project_dir, &cfg, None)?;
     let pkg_content = lpm_common::read_text_file_capped(
         &project_dir.join("package.json"),
         lpm_common::CONFIG_FILE_SIZE_CAP_BYTES,
@@ -658,6 +810,14 @@ pub fn configure_link_plan_for_project(
         let shared_index = coordinator.shared_store_index_for(&plan.virtual_store_root);
         plan = plan.with_shared_store_index(shared_index);
     }
+    let recorded_import_method = recorded_install_hash_package_import_method(project_dir);
+    let import_method_tightened =
+        package_import_method_tightened(recorded_import_method, package_import_method);
+    // Keep `trust_existing_local_store` enabled on tightened (non-`--force`)
+    // reinstalls so isolated virtual-store entries reuse and upgrade files in
+    // place (preserving `.lpm-built` and build artifacts without directory
+    // swaps), while flat-hoisted installs still force relink via
+    // `plan.import_method_tightened`.
     let trust_existing_local_store = allow_trust_existing_local_store
         && if plan.linker_mode == LinkerMode::Hoisted {
             should_trust_existing_flat_hoisted_store(project_dir)
@@ -670,6 +830,8 @@ pub fn configure_link_plan_for_project(
         };
     Ok(plan
         .with_strict_hoist(strict_hoist)
+        .with_package_import_method(package_import_method)
+        .with_import_method_tightened(import_method_tightened)
         .with_trust_existing_local_store(trust_existing_local_store)
         .with_deferred_store_pruning(crate::commands::install::in_recursive_install()))
 }
@@ -1154,5 +1316,323 @@ mod tests {
 
         let err = resolve_effective_linker_with_source(None, &pkg, &global, &project).unwrap_err();
         assert!(err.contains("expected string"), "{err}");
+    }
+
+    #[test]
+    fn package_import_method_precedence_honors_user_floor_npmrc_alias_and_rejects_invalid() {
+        let (_dir, project, _pkg) = empty_single_package();
+        let empty_cfg = GlobalConfig::empty();
+
+        {
+            let _env = ScopedEnv::update([
+                (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ]);
+
+            // `.npmrc` `clone-or-copy` maps to `Clone` when user config is unset.
+            std::fs::write(
+                project.join(".npmrc"),
+                "package-import-method=clone-or-copy\n",
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &empty_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Clone
+            );
+
+            // User floor (`copy`) cannot be weakened by `lpm.toml` (`hardlink`) or `.npmrc`.
+            std::fs::write(
+                project.join("lpm.toml"),
+                "package-import-method = \"hardlink\"\n",
+            )
+            .unwrap();
+            let copy_cfg = GlobalConfig::from_value(
+                toml::from_str("package-import-method = \"copy\"\n").unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &copy_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Copy
+            );
+        }
+
+        // Invalid `LPM_PACKAGE_IMPORT_METHOD` fails loudly.
+        {
+            let _bad = ScopedEnv::update([
+                (
+                    lpm_common::ENV_PACKAGE_IMPORT_METHOD,
+                    Some("invalid-method".into()),
+                ),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ]);
+            assert!(resolve_effective_package_import_method(&project, &empty_cfg, None).is_err());
+        }
+
+        // Valid `LPM_PACKAGE_IMPORT_METHOD=copy` tightens over repo config.
+        {
+            let _copy_env = ScopedEnv::update([
+                (lpm_common::ENV_PACKAGE_IMPORT_METHOD, Some("copy".into())),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ]);
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &empty_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Copy
+            );
+        }
+    }
+
+    #[test]
+    fn npmrc_user_floor_and_npm_config_env_cannot_be_weakened_by_repo_config() {
+        let (_dir, project, _pkg) = empty_single_package();
+        let fake_home = tempfile::tempdir().unwrap();
+        let user_npmrc = fake_home.path().join(".npmrc");
+        std::fs::write(&user_npmrc, "package-import-method=copy\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&user_npmrc, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::write(project.join(".npmrc"), "package-import-method=hardlink\n").unwrap();
+        std::fs::write(
+            project.join("lpm.toml"),
+            "package-import-method = \"hardlink\"\n",
+        )
+        .unwrap();
+        let empty_cfg = GlobalConfig::empty();
+
+        // User `~/.npmrc` (`copy`) acts as a user floor that repo `.npmrc` and
+        // `lpm.toml` (`hardlink`) cannot weaken.
+        {
+            let _env = ScopedEnv::update([
+                (
+                    "NPM_CONFIG_USERCONFIG",
+                    Some(user_npmrc.as_os_str().to_os_string()),
+                ),
+                (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+                ("npm_config_package_import_method", None),
+            ]);
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &empty_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Copy
+            );
+        }
+
+        // `NPM_CONFIG_PACKAGE_IMPORT_METHOD=copy` cannot be weakened by repo
+        // `.npmrc` or `lpm.toml` (`hardlink`).
+        {
+            let _env = ScopedEnv::update([
+                ("NPM_CONFIG_USERCONFIG", None),
+                (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+                ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", Some("copy".into())),
+                ("npm_config_package_import_method", None),
+            ]);
+            assert_eq!(
+                resolve_effective_package_import_method(&project, &empty_cfg, None).unwrap(),
+                lpm_common::PackageImportMethod::Copy
+            );
+        }
+
+        // Materialization tightening semantics: Hardlink -> Auto does not tighten,
+        // while Hardlink/Auto -> Clone/Copy and Clone -> Copy do tighten.
+        assert!(!package_import_method_tightened(
+            Some(lpm_common::PackageImportMethod::Hardlink),
+            lpm_common::PackageImportMethod::Auto,
+        ));
+        assert!(package_import_method_tightened(
+            Some(lpm_common::PackageImportMethod::Auto),
+            lpm_common::PackageImportMethod::Clone,
+        ));
+        assert!(package_import_method_tightened(
+            Some(lpm_common::PackageImportMethod::Clone),
+            lpm_common::PackageImportMethod::Copy,
+        ));
+    }
+
+    #[test]
+    fn configure_link_plan_tightening_preserves_build_artifacts_and_upgrades_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lpm_home = tmp.path().join("home");
+        std::fs::create_dir_all(&lpm_home).unwrap();
+        let missing_policy = tmp.path().join("missing-policy.toml");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("package.json"),
+            r#"{"name":"tighten-in-place","version":"1.0.0","dependencies":{"pkg":"1.0.0"}}"#,
+        )
+        .unwrap();
+
+        let _env = ScopedEnv::update([
+            ("LPM_HOME", Some(lpm_home.as_os_str().to_os_string())),
+            (
+                "LPM_SECURITY_POLICY_PATH",
+                Some(missing_policy.as_os_str().to_os_string()),
+            ),
+            ("NPM_CONFIG_USERCONFIG", None),
+            (lpm_common::ENV_PACKAGE_IMPORT_METHOD, None),
+            ("NPM_CONFIG_PACKAGE_IMPORT_METHOD", None),
+            ("npm_config_package_import_method", None),
+        ]);
+
+        // Build a minimal valid package tarball and extract it into the v2 store.
+        let mut tar_buf = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_buf);
+            for (rel, body) in [
+                (
+                    "package/package.json",
+                    br#"{"name":"pkg","version":"1.0.0"}"#.as_slice(),
+                ),
+                ("package/index.js", b"module.exports = 'v1';\n".as_slice()),
+            ] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(body.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder.append_data(&mut header, rel, body).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &tar_buf).unwrap();
+        let tarball = gz.finish().unwrap();
+
+        let store_auto = lpm_store::v2::Store::at(tmp.path().join("store"))
+            .with_package_import_method(lpm_common::PackageImportMethod::Auto);
+        let (obj_dir, pkg_sri, _) = store_auto
+            .extract_object_from_bytes(&tarball, None)
+            .unwrap();
+        let make_target = || lpm_linker::v2::V2Target {
+            instance_id: lpm_common::PackageInstanceId::derive(
+                "pkg",
+                "1.0.0",
+                "registry",
+                "pkg@1.0.0",
+            ),
+            target: std::sync::Arc::new(lpm_linker::LinkTarget {
+                name: "pkg".to_string(),
+                version: "1.0.0".to_string(),
+                store_path: obj_dir.clone(),
+                dependencies: Vec::new(),
+                aliases: std::collections::HashMap::new(),
+                is_direct: true,
+                root_link_names: None,
+                wrapper_id: None,
+                materialization: lpm_linker::Materialization::CasBacked,
+                peers: Vec::new(),
+                patch_fingerprint: None,
+            }),
+            dependency_targets: std::collections::HashMap::new(),
+            peer_targets: std::collections::HashMap::new(),
+            source_sri: pkg_sri.clone(),
+            project_scope: None,
+            project_scope_writes_beside_only: false,
+            verified_object_integrity: None,
+            fresh_object: None,
+            warm_object_hints: None,
+        };
+
+        // 1. Initial `Auto` install via production `configure_link_plan_for_project`.
+        let raw_auto = lpm_linker::v2::link_v2_prepare(
+            &project,
+            vec![make_target()],
+            &store_auto,
+            LinkerMode::Linked,
+        )
+        .unwrap();
+        let plan_auto = configure_link_plan_for_project(&project, raw_auto, true).unwrap();
+        assert_eq!(
+            plan_auto.package_import_method,
+            lpm_common::PackageImportMethod::Auto
+        );
+        let vstore_root = plan_auto.virtual_store_root.clone();
+        let graph_key = plan_auto.graph_key_for(&make_target()).unwrap();
+        lpm_linker::v2::link_packages_v2_with_plan(&project, plan_auto, &store_auto, None).unwrap();
+
+        let final_dir = vstore_root.join(graph_key.dir_name());
+        let pkg_dir = final_dir.join("node_modules/pkg");
+        std::fs::write(pkg_dir.join(".lpm-built"), b"built\n").unwrap();
+        std::fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+        std::fs::write(
+            pkg_dir.join("dist/artifact.js"),
+            b"export const built = 1;\n",
+        )
+        .unwrap();
+
+        // Record the virtual-store generation id and `im:auto` in `.lpm/install-hash`
+        // matching what a completed install writes so reuse trust is active.
+        let gen_id = lpm_linker::v2::read_virtual_store_id(&vstore_root)
+            .expect("virtual store generation id must exist after link");
+        std::fs::create_dir_all(project.join(".lpm")).unwrap();
+        std::fs::write(
+            project.join(".lpm/install-hash"),
+            format!("v8\nvs:v2:{gen_id}\nim:auto\n"),
+        )
+        .unwrap();
+
+        #[cfg(unix)]
+        let (final_dir_ino_before, store_index_ino) = {
+            use std::os::unix::fs::MetadataExt as _;
+            (
+                std::fs::symlink_metadata(&final_dir).unwrap().ino(),
+                std::fs::symlink_metadata(obj_dir.join("index.js"))
+                    .unwrap()
+                    .ino(),
+            )
+        };
+
+        // 2. Tighten to `Copy` in `lpm.toml` and relink via production
+        // `configure_link_plan_for_project`: must keep `trust_existing_local_store = true`
+        // and upgrade files in place without swapping `final_dir` or wiping `.lpm-built`.
+        std::fs::write(
+            project.join("lpm.toml"),
+            "package-import-method = \"copy\"\n",
+        )
+        .unwrap();
+        let store_copy = lpm_store::v2::Store::at(tmp.path().join("store"))
+            .with_package_import_method(lpm_common::PackageImportMethod::Copy);
+        let raw_copy = lpm_linker::v2::link_v2_prepare(
+            &project,
+            vec![make_target()],
+            &store_copy,
+            LinkerMode::Linked,
+        )
+        .unwrap();
+        let plan_copy = configure_link_plan_for_project(&project, raw_copy, true).unwrap();
+        assert_eq!(
+            plan_copy.package_import_method,
+            lpm_common::PackageImportMethod::Copy
+        );
+        assert!(plan_copy.import_method_tightened);
+        assert!(
+            plan_copy.trust_existing_local_store,
+            "tightened non-force reinstall must preserve trust_existing_local_store for in-place upgrade"
+        );
+        lpm_linker::v2::link_packages_v2_with_plan(&project, plan_copy, &store_copy, None).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join(".lpm-built")).unwrap(),
+            "built\n",
+            "in-place tightening must preserve .lpm-built"
+        );
+        assert_eq!(
+            std::fs::read_to_string(pkg_dir.join("dist/artifact.js")).unwrap(),
+            "export const built = 1;\n",
+            "in-place tightening must preserve generated build outputs"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            assert_eq!(
+                std::fs::symlink_metadata(&final_dir).unwrap().ino(),
+                final_dir_ino_before,
+                "tightened Copy reinstall must upgrade in place without directory-swapping final_dir"
+            );
+            let live_meta = std::fs::symlink_metadata(pkg_dir.join("index.js")).unwrap();
+            assert_eq!(live_meta.nlink(), 1);
+            assert_ne!(live_meta.ino(), store_index_ino);
+            assert_ne!(live_meta.permissions().mode() & 0o200, 0);
+        }
     }
 }

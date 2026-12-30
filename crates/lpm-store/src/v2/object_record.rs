@@ -84,6 +84,11 @@ pub(crate) struct ObjectRecord {
     /// identity without re-opening `package.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) manifest_name: Option<String>,
+    /// Whether the extracted package tarball contained a top-level
+    /// `node_modules` directory (bundled dependencies), letting flat hoisting
+    /// skip `stat`ing `<source_dir>/node_modules` on warm hits when `Some(false)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) has_bundled_node_modules: Option<bool>,
     /// Content-only BLAKE3 digest of all extracted directories and regular
     /// files (relative paths, byte sizes, and file contents — independent of
     /// timestamps and permission bits). Computed inline during extraction while
@@ -291,6 +296,7 @@ impl ObjectRecord {
             no_optional_peers: false,
             no_lifecycle_scripts: false,
             manifest_name: None,
+            has_bundled_node_modules: None,
             tree_content_digest: None,
             expected_file_count: None,
             expected_total_bytes: None,
@@ -342,6 +348,14 @@ impl ObjectRecord {
 
     pub(crate) fn with_no_lifecycle_scripts(mut self, no_lifecycle_scripts: bool) -> Self {
         self.no_lifecycle_scripts = no_lifecycle_scripts;
+        self
+    }
+
+    pub(crate) fn with_has_bundled_node_modules(
+        mut self,
+        has_bundled_node_modules: Option<bool>,
+    ) -> Self {
+        self.has_bundled_node_modules = has_bundled_node_modules;
         self
     }
 
@@ -460,20 +474,83 @@ pub(crate) fn read_object_record_with_parent_check(
             return None;
         }
     };
-    match serde_json::from_str::<ObjectRecord>(&text) {
+    parse_valid_object_record(&text)
+}
+
+#[cfg(unix)]
+pub(crate) fn open_meta_dir_fd(object_dir: &Path) -> Option<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let record_path = object_record_path(object_dir).ok()?;
+    let meta_dir = record_path.parent()?;
+    if !parent_is_real_dir(&record_path) {
+        return None;
+    }
+    let c_path = CString::new(meta_dir.as_os_str().as_bytes()).ok()?;
+    // SAFETY: `c_path` is NUL-terminated.
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    // SAFETY: `fd` is a freshly opened directory descriptor exclusively owned here.
+    (fd >= 0).then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+pub(crate) fn read_object_record_from_meta_dir_fd(
+    meta_dir_fd: std::os::fd::RawFd,
+    object_dir: &Path,
+) -> Option<ObjectRecord> {
+    use std::ffi::CString;
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let name = object_dir.file_name()?;
+    let mut name_bytes = Vec::with_capacity(name.as_bytes().len() + OBJECT_RECORD_EXTENSION.len());
+    name_bytes.extend_from_slice(name.as_bytes());
+    name_bytes.extend_from_slice(OBJECT_RECORD_EXTENSION.as_bytes());
+    let c_name = CString::new(name_bytes).ok()?;
+    // SAFETY: `meta_dir_fd` is a verified directory fd and `c_name` is NUL-terminated.
+    let fd = unsafe {
+        libc::openat(
+            meta_dir_fd,
+            c_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `fd` is exclusively owned by `file`.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > OBJECT_RECORD_MAX_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    let mut limited = file.take(OBJECT_RECORD_MAX_BYTES + 1);
+    limited.read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > OBJECT_RECORD_MAX_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    parse_valid_object_record(text)
+}
+
+fn parse_valid_object_record(text: &str) -> Option<ObjectRecord> {
+    match serde_json::from_str::<ObjectRecord>(text) {
         Ok(record) if record.is_valid() => Some(record),
         Ok(_) => {
-            tracing::debug!(
-                target = %path.display(),
-                "virtual store: ignoring object record with invalid values"
-            );
+            tracing::debug!("virtual store: ignoring object record with invalid values");
             None
         }
         Err(error) => {
-            tracing::debug!(
-                target = %path.display(),
-                "virtual store: ignoring malformed object record: {error}"
-            );
+            tracing::debug!("virtual store: ignoring malformed object record: {error}");
             None
         }
     }
@@ -854,6 +931,7 @@ pub(crate) struct PendingTimestampRefresh {
     pub(crate) object_dir_nlink: Option<u64>,
     pub(crate) package_json_ino: Option<u64>,
     pub(crate) package_json_mtime_nanos: Option<i128>,
+    pub(crate) clear_readonly_files: bool,
 }
 
 /// Caller must hold both `object_move_lock(sri)` exclusively and the
@@ -903,6 +981,9 @@ pub(crate) fn refresh_timestamps_if_unchanged(
     }
     if let Some(m) = pending.package_json_mtime_nanos {
         current.package_json_mtime_nanos = Some(m);
+    }
+    if pending.clear_readonly_files {
+        current.readonly_files = false;
     }
     if current == pending.expected_record || !current.is_valid() {
         return;

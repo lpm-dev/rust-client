@@ -221,6 +221,9 @@ pub(super) fn create_root_symlinks(
         }
     }
 
+    #[cfg(unix)]
+    const PARALLEL_ROOT_SYMLINKS_MIN: usize = 257;
+    #[cfg(not(unix))]
     const PARALLEL_ROOT_SYMLINKS_MIN: usize = 16;
     #[cfg(target_os = "macos")]
     const PARALLEL_ROOT_SYMLINKS_MAX_WORKERS: usize = 2;
